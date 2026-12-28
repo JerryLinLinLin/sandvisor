@@ -6,6 +6,7 @@ using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -541,7 +542,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                                 ? Guid.NewGuid().ToString("N")
                                 : safeRequestId,
                             Success: false,
-                            ErrorMessage: ex.Message);
+                            ErrorMessage: DiagnosticRedactor.SanitizeModelErrorMessage(ex.Message));
                     }
 
                     double elapsedMs = Stopwatch.GetElapsedTime(dispatchStart).TotalMilliseconds;
@@ -553,7 +554,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                             safeRequestId,
                             caller.ProcessId,
                             elapsedMs,
-                            response.ErrorMessage ?? "Unknown error");
+                            DiagnosticRedactor.SanitizeModelErrorMessage(response.ErrorMessage ?? "Unknown error"));
                     }
                     else
                     {

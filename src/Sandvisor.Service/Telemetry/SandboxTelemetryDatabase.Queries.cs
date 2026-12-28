@@ -36,11 +36,79 @@ internal sealed partial class SandboxTelemetryDatabase
         process_start_key, parent_process_start_key, creator_process_id, creation_method, boot_seq
         """;
 
+    private const string FileEventSelectColumns = """
+        sequence, timestamp_utc, action, path, process_name, process_id,
+        size_bytes, sha256, can_extract, source, old_path, process_start_key
+        """;
+
+    private const string FileEventSelectColumnsWithHostVerified = $"""
+        {FileEventSelectColumns},
+        {FileEventHostVerifiedSelectExpr}
+        """;
+
+    private const string RegistryEventSelectColumns = """
+        sequence, timestamp_utc, action, key_path, value_name, value_data,
+        process_name, process_id, is_persistence, source, process_start_key
+        """;
+
+    private const string NetworkEventSelectColumns = """
+        sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
+        process_name, process_id, is_blocked, bytes_sent, source, process_start_key
+        """;
+
+    private const string ApiEventSelectColumns = """
+        sequence, timestamp_utc, api_id, category, api_name, module_name,
+        arguments_summary, return_status, process_name, process_id, thread_id,
+        process_start_key, caller_trust_tier, caller_module, flags, detail, source
+        """;
+
+    private const string SecuritySignalSelectColumns = """
+        sequence, timestamp_utc, signal_code, category, severity, trust_level,
+        score, summary, detail, process_name, process_id, process_start_key, source
+        """;
+
+    private const string ArtifactSelectColumns = """
+        normalized_path, file_name, initial_action, first_sequence, latest_sequence,
+        last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
+        source, is_from_disk_scan, is_host_verified
+        """;
+
+    private static string BuildFileEventHostVerifiedSelectExpr(string tableAlias) =>
+        $"CASE WHEN {tableAlias}.can_extract = 1 AND {tableAlias}.source = 4 AND UPPER({tableAlias}.action) = 'MEMORYCAPTURE' THEN EXISTS (SELECT 1 FROM artifacts a WHERE a.normalized_path = {tableAlias}.path AND a.is_host_verified = 1 AND a.can_extract = 1) ELSE 0 END";
+
+    private readonly record struct SandboxCounterSnapshot(
+        int Processes,
+        int Artifacts,
+        int ExtractableArtifacts,
+        int Files,
+        int Registry,
+        int PersistenceReg,
+        int Network,
+        int BlockedNet,
+        int Api,
+        int SecuritySignals,
+        int DetectionFindings,
+        int DetectionAlerts);
+
+    private readonly record struct CachedProcessTreeNode(
+        string InstanceKey,
+        int BootSeq,
+        int ProcessId,
+        ulong ProcessStartKey,
+        long StartedAtTicks,
+        int Depth,
+        bool HasChildren,
+        int DescendantCount);
+
     private readonly record struct ProcessLocateKey(
         int? BootSeq,
         ulong? ProcessStartKey,
         int? ProcessId,
         long? StartedAtTicks);
+
+    // Process tree structural cache keyed by atomic _processRevision (guarded by _readLock).
+    private long _cachedProcessTreeRevision = -1;
+    private List<CachedProcessTreeNode>? _cachedProcessTreeNodes;
 
     public TelemetrySummaryResponse GetSummary(
         string? sandboxNameOverride,
@@ -48,6 +116,7 @@ internal sealed partial class SandboxTelemetryDatabase
         bool isMonitoringEnabled,
         bool canOfflineScan,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
+        string? ifNoneMatchEtag = null,
         bool isArchived = false,
         LifecycleMode? lifecycleModeOverride = null,
         bool hasDiskBacking = true,
@@ -62,15 +131,84 @@ internal sealed partial class SandboxTelemetryDatabase
                 ? sandboxNameOverride.Trim()
                 : SandboxName;
 
-            int processCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM processes;");
-            int artifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
-            int fileCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM file_events;");
-            int registryCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM registry_events;");
-            int networkCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM network_events;");
-            int apiCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM api_events;");
-            int securitySignalCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM security_signals;");
-            string extractableWhere = hasDiskBacking ? "can_extract = 1" : HostOnlyArtifactExtractableSql;
-            bool hasExtractable = ExecuteReadScalarLongLocked($"SELECT EXISTS(SELECT 1 FROM artifacts WHERE {extractableWhere} LIMIT 1);") != 0;
+            // Capture one consistent post-commit snapshot of all revisions/flags BEFORE computing ETag
+            // and issuing SQLite WAL reads so ETag, revision fields, and returned rows never drift.
+            long snapshotLastSequence = CurrentGlobalSequence;
+            long snapshotProcessRevision = ProcessRevision;
+            long snapshotAnalysisRevision = AnalysisRevision;
+            long snapshotReportRevision = ReportRevision;
+            long snapshotPruneRevision = PruneRevision;
+            bool snapshotHasOfflineScan = HasOfflineScanSnapshot;
+            DateTimeOffset? snapshotLastOfflineScanUtc = LastOfflineScanUtcSnapshot;
+            bool snapshotIsForensicHold = IsForensicHoldActive;
+            string? snapshotForensicHoldReason = ForensicHoldReason;
+            bool snapshotHasCoverageGap = HasCoverageGap;
+            string? snapshotCoverageGapReason = CoverageGapReason;
+            bool effectiveIsArchived = isArchived || IsArchived;
+            LifecycleMode effectiveLifecycle = lifecycleModeOverride ?? LifecycleMode;
+            DateTimeOffset? effectiveArchivedAtUtc = archivedAtUtcOverride ?? ArchivedAtUtc;
+            long clampedExtraStorageBytes = Math.Max(0L, extraStorageBytes);
+
+            string etag = ComputeCompositeEtag(
+                snapshotLastSequence,
+                snapshotProcessRevision,
+                snapshotAnalysisRevision,
+                snapshotReportRevision,
+                snapshotPruneRevision,
+                snapshotHasOfflineScan,
+                snapshotIsForensicHold,
+                isRunning,
+                isMonitoringEnabled,
+                canOfflineScan,
+                agentHealth,
+                effectiveIsArchived,
+                hasDiskBacking,
+                effectiveName);
+            if (!string.IsNullOrWhiteSpace(ifNoneMatchEtag)
+                && string.Equals(ifNoneMatchEtag.Trim(), etag, StringComparison.Ordinal))
+            {
+                return new TelemetrySummaryResponse(
+                    SandboxId: SandboxId,
+                    SandboxName: effectiveName,
+                    IsRunning: isRunning,
+                    IsMonitoringEnabled: isMonitoringEnabled,
+                    CanOfflineScan: canOfflineScan,
+                    HasOfflineScan: snapshotHasOfflineScan,
+                    LastOfflineScanUtc: snapshotLastOfflineScanUtc,
+                    LastSequence: snapshotLastSequence,
+                    DatabaseSizeBytes: 0,
+                    ProcessCount: 0,
+                    ArtifactCount: 0,
+                    FileCount: 0,
+                    RegistryCount: 0,
+                    NetworkCount: 0,
+                    HasExtractableArtifacts: false,
+                    GraphProcesses: [],
+                    GraphFiles: [],
+                    GraphRegistry: [],
+                    GraphNetwork: [],
+                    AgentHealth: agentHealth,
+                    Etag: etag,
+                    NotModified: true,
+                    IsForensicHoldActive: snapshotIsForensicHold,
+                    ForensicHoldReason: snapshotForensicHoldReason,
+                    ProcessRevision: snapshotProcessRevision,
+                    AnalysisRevision: snapshotAnalysisRevision,
+                    ReportRevision: snapshotReportRevision,
+                    HasCoverageGap: snapshotHasCoverageGap,
+                    CoverageGapReason: snapshotCoverageGapReason,
+                    IsArchived: effectiveIsArchived,
+                    LifecycleMode: effectiveLifecycle,
+                    HasDisk: hasDiskBacking,
+                    ArchivedAtUtc: effectiveArchivedAtUtc,
+                    TotalStorageBytes: 0);
+            }
+
+            // O(1) counter read from sandbox_counters (eliminates 7 full-table COUNT(*) scans).
+            SandboxCounterSnapshot counters = ReadCountersLocked();
+            bool hasExtractable = hasDiskBacking
+                ? counters.ExtractableArtifacts > 0
+                : ExecuteReadScalarLongLocked($"SELECT EXISTS(SELECT 1 FROM artifacts WHERE {HostOnlyArtifactExtractableSql} LIMIT 1);") != 0;
 
             List<TelemetryProcessRecord> graphProcesses = ReadProcessesLocked(
                 $"""
@@ -80,41 +218,14 @@ internal sealed partial class SandboxTelemetryDatabase
                 LIMIT {GraphMaxProcesses};
                 """);
 
-            List<TelemetryFileEvent> graphFiles = ReadFileEventsLocked(
-                $"""
-                SELECT sequence, timestamp_utc, action, path, process_name, process_id,
-                       size_bytes, sha256, can_extract, source,
-                       {FileEventHostVerifiedSelectExpr}
-                FROM file_events
-                ORDER BY {(hasDiskBacking ? "can_extract" : $"CASE WHEN {HostOnlyFileExtractableSql} THEN 1 ELSE 0 END")} DESC,
-                         CASE WHEN UPPER(action) = 'DELETED' THEN 1 ELSE 0 END DESC,
-                         sequence ASC
-                LIMIT {GraphMaxFiles};
-                """,
-                hasDiskBacking: hasDiskBacking);
-
-            List<TelemetryRegistryEvent> graphRegistry = ReadRegistryEventsLocked(
-                $"""
-                SELECT sequence, timestamp_utc, action, key_path, value_name, value_data,
-                       process_name, process_id, is_persistence, source
-                FROM registry_events
-                ORDER BY is_persistence DESC, sequence ASC
-                LIMIT {GraphMaxRegistry};
-                """);
-
-            List<TelemetryNetworkEvent> graphNetwork = ReadNetworkEventsLocked(
-                $"""
-                SELECT sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
-                       process_name, process_id, is_blocked, bytes_sent, source
-                FROM network_events
-                ORDER BY is_blocked DESC, sequence ASC
-                LIMIT {GraphMaxNetwork};
-                """);
+            // Two-step partial-index Top-N queries (O(log N) instead of full-table temp B-tree sorts).
+            List<TelemetryFileEvent> graphFiles = QueryTopGraphFilesTwoStepLocked(hasDiskBacking);
+            List<TelemetryRegistryEvent> graphRegistry = QueryTopGraphRegistryTwoStepLocked();
+            List<TelemetryNetworkEvent> graphNetwork = QueryTopGraphNetworkTwoStepLocked();
 
             List<TelemetrySecuritySignal> securitySignals = ReadSecuritySignalsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, signal_code, category, severity, trust_level,
-                       score, summary, detail, process_name, process_id, process_start_key, source
+                SELECT {SecuritySignalSelectColumns}
                 FROM security_signals
                 ORDER BY sequence DESC
                 LIMIT {SummaryMaxSecuritySignals};
@@ -171,7 +282,8 @@ internal sealed partial class SandboxTelemetryDatabase
             Dictionary<int, string> pathsByPid = QueryProcessImagePathsByPidLocked(referencedPids);
             Dictionary<string, string> iconsByPath = QueryIconsForPathsLocked(graphProcessPaths);
             long dbSizeBytes = GetDatabaseSizeBytesLocked();
-            long totalStorageBytes = dbSizeBytes + Math.Max(0L, extraStorageBytes);
+            long totalStorageBytes = dbSizeBytes + clampedExtraStorageBytes;
+            TryReadLatestDetectionScoreLocked(out int? safetyScore, out string? verdict);
 
             return new TelemetrySummaryResponse(
                 SandboxId: SandboxId,
@@ -179,15 +291,15 @@ internal sealed partial class SandboxTelemetryDatabase
                 IsRunning: isRunning,
                 IsMonitoringEnabled: isMonitoringEnabled,
                 CanOfflineScan: canOfflineScan,
-                HasOfflineScan: HasOfflineScanSnapshot,
-                LastOfflineScanUtc: LastOfflineScanUtcSnapshot,
-                LastSequence: CurrentGlobalSequence,
+                HasOfflineScan: snapshotHasOfflineScan,
+                LastOfflineScanUtc: snapshotLastOfflineScanUtc,
+                LastSequence: snapshotLastSequence,
                 DatabaseSizeBytes: dbSizeBytes,
-                ProcessCount: processCount,
-                ArtifactCount: artifactCount,
-                FileCount: fileCount,
-                RegistryCount: registryCount,
-                NetworkCount: networkCount,
+                ProcessCount: counters.Processes,
+                ArtifactCount: counters.Artifacts,
+                FileCount: counters.Files,
+                RegistryCount: counters.Registry,
+                NetworkCount: counters.Network,
                 HasExtractableArtifacts: hasExtractable,
                 GraphProcesses: graphProcesses,
                 GraphFiles: graphFiles,
@@ -196,14 +308,26 @@ internal sealed partial class SandboxTelemetryDatabase
                 GraphProcessImagePathsByPid: pathsByPid,
                 ProcessIconsBase64: iconsByPath,
                 AgentHealth: agentHealth,
-                ApiCount: apiCount,
-                SecuritySignalCount: securitySignalCount,
+                ApiCount: counters.Api,
+                SecuritySignalCount: counters.SecuritySignals,
                 SecuritySignals: securitySignals,
                 LatestHealthMetrics: latestHealthMetrics,
-                IsArchived: isArchived || IsArchived,
-                LifecycleMode: lifecycleModeOverride ?? LifecycleMode,
+                Etag: etag,
+                NotModified: false,
+                IsForensicHoldActive: snapshotIsForensicHold,
+                ForensicHoldReason: snapshotForensicHoldReason,
+                ProcessRevision: snapshotProcessRevision,
+                AnalysisRevision: snapshotAnalysisRevision,
+                ReportRevision: snapshotReportRevision,
+                SafetyScore: safetyScore,
+                Verdict: verdict,
+                DetectionAlertCount: counters.DetectionAlerts,
+                HasCoverageGap: snapshotHasCoverageGap,
+                CoverageGapReason: snapshotCoverageGapReason,
+                IsArchived: effectiveIsArchived,
+                LifecycleMode: effectiveLifecycle,
                 HasDisk: hasDiskBacking,
-                ArchivedAtUtc: archivedAtUtcOverride ?? ArchivedAtUtc,
+                ArchivedAtUtc: effectiveArchivedAtUtc,
                 TotalStorageBytes: totalStorageBytes);
         }
     }
@@ -226,13 +350,23 @@ internal sealed partial class SandboxTelemetryDatabase
         {
             ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-            int processCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM processes;");
-            int artifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
-            string extractableWhere = hasDiskBacking ? "can_extract = 1" : HostOnlyArtifactExtractableSql;
-            int extractableArtifactCount = (int)ExecuteReadScalarLongLocked($"SELECT COUNT(*) FROM artifacts WHERE {extractableWhere};");
-            int persistenceCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM registry_events WHERE is_persistence = 1;");
-            int blockedNetworkCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM network_events WHERE is_blocked = 1;");
-            DateTimeOffset? lastEventUtc = QueryLatestTelemetryTimestampLocked();
+            SandboxCounterSnapshot counters = ReadCountersLocked();
+            int extractableArtifactCount = hasDiskBacking
+                ? counters.ExtractableArtifacts
+                : (int)ExecuteReadScalarLongLocked($"SELECT COUNT(*) FROM artifacts WHERE {HostOnlyArtifactExtractableSql};");
+            DateTimeOffset? lastEventUtc = LastEventUtcSnapshot;
+            if (!lastEventUtc.HasValue
+                && (counters.Processes > 0
+                    || counters.Artifacts > 0
+                    || counters.Files > 0
+                    || counters.Registry > 0
+                    || counters.Network > 0
+                    || counters.Api > 0
+                    || counters.SecuritySignals > 0))
+            {
+                lastEventUtc = QueryLatestTelemetryTimestampLocked();
+            }
+
             long storageSizeBytes = GetDatabaseSizeBytesLocked() + Math.Max(0L, extraStorageBytes);
 
             string? primaryIconBase64 = null;
@@ -241,16 +375,22 @@ internal sealed partial class SandboxTelemetryDatabase
                 primaryIconBase64 = QueryPrimaryProcessIconBase64Locked();
             }
 
+            TryReadLatestDetectionScoreLocked(out int? safetyScore, out string? verdict);
+
             return new TelemetrySandboxOverviewItem(
                 SandboxId: SandboxId,
                 IsMonitoringEnabled: isMonitoringEnabled,
-                ProcessCount: processCount,
-                ArtifactCount: artifactCount,
+                ProcessCount: counters.Processes,
+                ArtifactCount: counters.Artifacts,
                 ExtractableArtifactCount: extractableArtifactCount,
-                PersistenceCount: persistenceCount,
-                BlockedNetworkCount: blockedNetworkCount,
+                PersistenceCount: counters.PersistenceReg,
+                BlockedNetworkCount: counters.BlockedNet,
                 LastEventUtc: lastEventUtc,
                 PrimaryProcessIconBase64: primaryIconBase64,
+                SafetyScore: safetyScore,
+                Verdict: verdict,
+                DetectionAlertCount: counters.DetectionAlerts,
+                IsForensicHoldActive: IsForensicHoldActive,
                 SandboxName: !string.IsNullOrWhiteSpace(sandboxNameOverride) ? sandboxNameOverride.Trim() : SandboxName,
                 IsArchived: isArchived || IsArchived,
                 LifecycleMode: lifecycleModeOverride ?? LifecycleMode,
@@ -283,21 +423,15 @@ internal sealed partial class SandboxTelemetryDatabase
                 ? sandboxNameOverride.Trim()
                 : SandboxName;
 
-            int processCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM processes;");
-            int artifactCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM artifacts;");
-            string extractableWhere = hasDiskBacking ? "can_extract = 1" : HostOnlyArtifactExtractableSql;
-            int extractableArtifactCount = (int)ExecuteReadScalarLongLocked($"SELECT COUNT(*) FROM artifacts WHERE {extractableWhere};");
-            int fileCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM file_events;");
-            int registryCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM registry_events;");
-            int networkCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM network_events;");
-            int apiCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM api_events;");
-            int securitySignalCount = (int)ExecuteReadScalarLongLocked("SELECT COUNT(*) FROM security_signals;");
+            SandboxCounterSnapshot counters = ReadCountersLocked();
+            int extractableArtifactCount = hasDiskBacking
+                ? counters.ExtractableArtifacts
+                : (int)ExecuteReadScalarLongLocked($"SELECT COUNT(*) FROM artifacts WHERE {HostOnlyArtifactExtractableSql};");
             long storageSizeBytes = GetDatabaseSizeBytesLocked() + Math.Max(0L, extraStorageBytes);
 
             List<TelemetrySecuritySignal> signals = ReadSecuritySignalsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, signal_code, category, severity, trust_level,
-                       score, summary, detail, process_name, process_id, process_start_key, source
+                SELECT {SecuritySignalSelectColumns}
                 FROM security_signals
                 ORDER BY severity DESC, sequence DESC
                 LIMIT {ReportMaxSecuritySignals};
@@ -313,20 +447,17 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetryArtifactRecord> artifacts = ReadArtifactsLocked(
                 $"""
-                SELECT normalized_path, file_name, initial_action, first_sequence, latest_sequence,
-                       last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
-                       source, is_from_disk_scan, is_host_verified
+                SELECT {ArtifactSelectColumns}
                 FROM artifacts
                 ORDER BY latest_sequence DESC
                 LIMIT {ReportMaxArtifacts};
                 """,
                 hasDiskBacking: hasDiskBacking);
 
+            string fileSelectCols = hasDiskBacking ? FileEventSelectColumns : FileEventSelectColumnsWithHostVerified;
             List<TelemetryFileEvent> files = ReadFileEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, action, path, process_name, process_id,
-                       size_bytes, sha256, can_extract, source,
-                       {FileEventHostVerifiedSelectExpr}
+                SELECT {fileSelectCols}
                 FROM file_events
                 ORDER BY sequence ASC
                 LIMIT {ReportMaxEventsPerTable};
@@ -335,8 +466,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetryRegistryEvent> registry = ReadRegistryEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, action, key_path, value_name, value_data,
-                       process_name, process_id, is_persistence, source
+                SELECT {RegistryEventSelectColumns}
                 FROM registry_events
                 ORDER BY is_persistence DESC, sequence ASC
                 LIMIT {ReportMaxEventsPerTable};
@@ -344,8 +474,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetryNetworkEvent> network = ReadNetworkEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
-                       process_name, process_id, is_blocked, bytes_sent, source
+                SELECT {NetworkEventSelectColumns}
                 FROM network_events
                 ORDER BY is_blocked DESC, sequence ASC
                 LIMIT {ReportMaxEventsPerTable};
@@ -353,9 +482,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetryApiEvent> apiEvents = ReadApiEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, api_id, category, api_name, module_name,
-                       arguments_summary, return_status, process_name, process_id, thread_id,
-                       process_start_key, caller_trust_tier, caller_module, flags, detail, source
+                SELECT {ApiEventSelectColumns}
                 FROM api_events
                 ORDER BY caller_trust_tier DESC, sequence ASC
                 LIMIT {ReportMaxEventsPerTable};
@@ -376,14 +503,14 @@ internal sealed partial class SandboxTelemetryDatabase
                 HasOfflineScan: HasOfflineScanSnapshot,
                 LastOfflineScanUtc: LastOfflineScanUtcSnapshot,
                 StorageSizeBytes: storageSizeBytes,
-                ProcessCount: processCount,
-                ArtifactCount: artifactCount,
+                ProcessCount: counters.Processes,
+                ArtifactCount: counters.Artifacts,
                 ExtractableArtifactCount: extractableArtifactCount,
-                FileCount: fileCount,
-                RegistryCount: registryCount,
-                NetworkCount: networkCount,
-                ApiCount: apiCount,
-                SecuritySignalCount: securitySignalCount,
+                FileCount: counters.Files,
+                RegistryCount: counters.Registry,
+                NetworkCount: counters.Network,
+                ApiCount: counters.Api,
+                SecuritySignalCount: counters.SecuritySignals,
                 SecuritySignals: signals,
                 Processes: processes,
                 Artifacts: artifacts,
@@ -392,6 +519,238 @@ internal sealed partial class SandboxTelemetryDatabase
                 Network: network,
                 ApiEvents: apiEvents);
         }
+    }
+
+    public Dictionary<string, string> GetProcessIcons(IReadOnlyList<string> imagePaths)
+    {
+        ArgumentNullException.ThrowIfNull(imagePaths);
+        if (imagePaths.Count == 0)
+        {
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        lock (_readLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            return QueryIconsForPathsLocked(imagePaths, MaxProcessIconsQueryBase64Chars);
+        }
+    }
+
+    private SandboxCounterSnapshot ReadCountersLocked()
+    {
+        int processes = 0;
+        int artifacts = 0;
+        int extractableArtifacts = 0;
+        int files = 0;
+        int registry = 0;
+        int persistenceReg = 0;
+        int network = 0;
+        int blockedNet = 0;
+        int api = 0;
+        int securitySignals = 0;
+        int detectionFindings = 0;
+        int detectionAlerts = 0;
+
+        using SqliteCommand cmd = _readConnection.CreateCommand();
+        cmd.CommandText = "SELECT metric, value FROM sandbox_counters;";
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            string metric = reader.GetString(0);
+            int val = (int)Math.Clamp(reader.GetInt64(1), 0L, int.MaxValue);
+            switch (metric)
+            {
+                case CounterMetricProcesses:
+                    processes = val;
+                    break;
+                case CounterMetricArtifacts:
+                    artifacts = val;
+                    break;
+                case CounterMetricExtractableArtifacts:
+                    extractableArtifacts = val;
+                    break;
+                case CounterMetricFiles:
+                    files = val;
+                    break;
+                case CounterMetricRegistry:
+                    registry = val;
+                    break;
+                case CounterMetricPersistenceReg:
+                    persistenceReg = val;
+                    break;
+                case CounterMetricNetwork:
+                    network = val;
+                    break;
+                case CounterMetricBlockedNet:
+                    blockedNet = val;
+                    break;
+                case CounterMetricApi:
+                    api = val;
+                    break;
+                case CounterMetricSecuritySignals:
+                    securitySignals = val;
+                    break;
+                case CounterMetricDetectionFindings:
+                    detectionFindings = val;
+                    break;
+                case CounterMetricDetectionAlerts:
+                    detectionAlerts = val;
+                    break;
+            }
+        }
+
+        return new SandboxCounterSnapshot(
+            processes,
+            artifacts,
+            extractableArtifacts,
+            files,
+            registry,
+            persistenceReg,
+            network,
+            blockedNet,
+            api,
+            securitySignals,
+            detectionFindings,
+            detectionAlerts);
+    }
+
+    private List<TelemetryFileEvent> QueryTopGraphFilesTwoStepLocked(bool hasDiskBacking)
+    {
+        if (!hasDiskBacking)
+        {
+            return ReadFileEventsLocked(
+                $"""
+                SELECT {FileEventSelectColumnsWithHostVerified}
+                FROM file_events
+                ORDER BY CASE WHEN {HostOnlyFileExtractableSql} THEN 1 ELSE 0 END DESC,
+                         CASE WHEN UPPER(action) = 'DELETED' THEN 1 ELSE 0 END DESC,
+                         sequence ASC
+                LIMIT {GraphMaxFiles};
+                """,
+                hasDiskBacking: false);
+        }
+
+        // Step 1: Extractable files (uses partial index idx_file_extractable_seq).
+        List<TelemetryFileEvent> results = ReadFileEventsLocked(
+            $"""
+            SELECT {FileEventSelectColumns}
+            FROM file_events
+            WHERE can_extract = 1
+            ORDER BY sequence ASC
+            LIMIT {GraphMaxFiles};
+            """,
+            hasDiskBacking: true);
+
+        if (results.Count >= GraphMaxFiles)
+        {
+            return results;
+        }
+
+        // Step 2: Deleted files not already included (uses partial index idx_file_deleted_seq).
+        int remaining = GraphMaxFiles - results.Count;
+        List<TelemetryFileEvent> deleted = ReadFileEventsLocked(
+            $"""
+            SELECT {FileEventSelectColumns}
+            FROM file_events
+            WHERE action = 'Deleted' AND can_extract = 0
+            ORDER BY sequence ASC
+            LIMIT @limit;
+            """,
+            parameters: null,
+            limit: remaining,
+            offset: null,
+            hasDiskBacking: true);
+        results.AddRange(deleted);
+
+        if (results.Count >= GraphMaxFiles)
+        {
+            return results;
+        }
+
+        // Step 3: Fill any remainder from normal file events in sequence order.
+        remaining = GraphMaxFiles - results.Count;
+        List<TelemetryFileEvent> fallback = ReadFileEventsLocked(
+            $"""
+            SELECT {FileEventSelectColumns}
+            FROM file_events
+            WHERE can_extract = 0 AND action <> 'Deleted'
+            ORDER BY sequence ASC
+            LIMIT @limit;
+            """,
+            parameters: null,
+            limit: remaining,
+            offset: null,
+            hasDiskBacking: true);
+        results.AddRange(fallback);
+        return results;
+    }
+
+    private List<TelemetryRegistryEvent> QueryTopGraphRegistryTwoStepLocked()
+    {
+        // Step 1: Persistence registry writes (uses partial index idx_registry_persistence_seq).
+        List<TelemetryRegistryEvent> results = ReadRegistryEventsLocked(
+            $"""
+            SELECT {RegistryEventSelectColumns}
+            FROM registry_events
+            WHERE is_persistence = 1
+            ORDER BY sequence ASC
+            LIMIT {GraphMaxRegistry};
+            """);
+
+        if (results.Count >= GraphMaxRegistry)
+        {
+            return results;
+        }
+
+        // Step 2: Fill remainder from non-persistence writes only if < GraphMaxRegistry.
+        int remaining = GraphMaxRegistry - results.Count;
+        List<TelemetryRegistryEvent> fallback = ReadRegistryEventsLocked(
+            $"""
+            SELECT {RegistryEventSelectColumns}
+            FROM registry_events
+            WHERE is_persistence = 0
+            ORDER BY sequence ASC
+            LIMIT @limit;
+            """,
+            parameters: null,
+            limit: remaining,
+            offset: null);
+        results.AddRange(fallback);
+        return results;
+    }
+
+    private List<TelemetryNetworkEvent> QueryTopGraphNetworkTwoStepLocked()
+    {
+        // Step 1: Blocked network connections (uses partial index idx_network_blocked_seq).
+        List<TelemetryNetworkEvent> results = ReadNetworkEventsLocked(
+            $"""
+            SELECT {NetworkEventSelectColumns}
+            FROM network_events
+            WHERE is_blocked = 1
+            ORDER BY sequence ASC
+            LIMIT {GraphMaxNetwork};
+            """);
+
+        if (results.Count >= GraphMaxNetwork)
+        {
+            return results;
+        }
+
+        // Step 2: Fill remainder from allowed connections only if < GraphMaxNetwork.
+        int remaining = GraphMaxNetwork - results.Count;
+        List<TelemetryNetworkEvent> fallback = ReadNetworkEventsLocked(
+            $"""
+            SELECT {NetworkEventSelectColumns}
+            FROM network_events
+            WHERE is_blocked = 0
+            ORDER BY sequence ASC
+            LIMIT @limit;
+            """,
+            parameters: null,
+            limit: remaining,
+            offset: null);
+        results.AddRange(fallback);
+        return results;
     }
 
     private DateTimeOffset? QueryLatestTelemetryTimestampLocked()
@@ -518,6 +877,8 @@ internal sealed partial class SandboxTelemetryDatabase
                     locateItemKey,
                     request.IncludeIcons,
                     request.FilterGroup,
+                    request.CursorSequence,
+                    request.CursorDirection,
                     hasDiskBacking),
                 TelemetryPageTab.Registry => QueryRegistryPageLocked(
                     requestedPage,
@@ -528,7 +889,9 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.SortDescending,
                     locateItemKey,
                     request.IncludeIcons,
-                    request.FilterGroup),
+                    request.FilterGroup,
+                    request.CursorSequence,
+                    request.CursorDirection),
                 TelemetryPageTab.Network => QueryNetworkPageLocked(
                     requestedPage,
                     pageSize,
@@ -538,7 +901,9 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.SortDescending,
                     locateItemKey,
                     request.IncludeIcons,
-                    request.FilterGroup),
+                    request.FilterGroup,
+                    request.CursorSequence,
+                    request.CursorDirection),
                 TelemetryPageTab.Api => QueryApiPageLocked(
                     requestedPage,
                     pageSize,
@@ -548,7 +913,21 @@ internal sealed partial class SandboxTelemetryDatabase
                     request.SortDescending,
                     locateItemKey,
                     request.IncludeIcons,
-                    request.FilterGroup),
+                    request.FilterGroup,
+                    request.CursorSequence,
+                    request.CursorDirection),
+                TelemetryPageTab.SecuritySignals => QuerySecuritySignalsPageLocked(
+                    requestedPage,
+                    pageSize,
+                    searchText,
+                    filterKey,
+                    sortColumn,
+                    request.SortDescending,
+                    locateItemKey,
+                    request.IncludeIcons,
+                    request.FilterGroup,
+                    request.CursorSequence,
+                    request.CursorDirection),
                 _ => new TelemetryPageResponse(
                     SandboxId: SandboxId,
                     Tab: request.Tab,
@@ -589,11 +968,10 @@ internal sealed partial class SandboxTelemetryDatabase
                 LIMIT {SnapshotMaxProcesses};
                 """);
 
+            string snapshotFileCols = hasDiskBacking ? FileEventSelectColumns : FileEventSelectColumnsWithHostVerified;
             List<TelemetryFileEvent> rawFiles = ReadFileEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, action, path, process_name, process_id,
-                       size_bytes, sha256, can_extract, source,
-                       {FileEventHostVerifiedSelectExpr}
+                SELECT {snapshotFileCols}
                 FROM file_events
                 WHERE sequence > @cursor
                 ORDER BY sequence ASC
@@ -604,8 +982,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetryRegistryEvent> rawRegistry = ReadRegistryEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, action, key_path, value_name, value_data,
-                       process_name, process_id, is_persistence, source
+                SELECT {RegistryEventSelectColumns}
                 FROM registry_events
                 WHERE sequence > @cursor
                 ORDER BY sequence ASC
@@ -615,8 +992,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetryNetworkEvent> rawNetwork = ReadNetworkEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
-                       process_name, process_id, is_blocked, bytes_sent, source
+                SELECT {NetworkEventSelectColumns}
                 FROM network_events
                 WHERE sequence > @cursor
                 ORDER BY sequence ASC
@@ -626,9 +1002,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetryApiEvent> rawApiEvents = ReadApiEventsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, api_id, category, api_name, module_name,
-                       arguments_summary, return_status, process_name, process_id, thread_id,
-                       process_start_key, caller_trust_tier, caller_module, flags, detail, source
+                SELECT {ApiEventSelectColumns}
                 FROM api_events
                 WHERE sequence > @cursor
                 ORDER BY sequence ASC
@@ -638,8 +1012,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
             List<TelemetrySecuritySignal> rawSignals = ReadSecuritySignalsLocked(
                 $"""
-                SELECT sequence, timestamp_utc, signal_code, category, severity, trust_level,
-                       score, summary, detail, process_name, process_id, process_start_key, source
+                SELECT {SecuritySignalSelectColumns}
                 FROM security_signals
                 ORDER BY sequence DESC
                 LIMIT {SummaryMaxSecuritySignals};
@@ -764,6 +1137,250 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         int count = processes.Count;
+        BuildProcessAdjacency(processes, out List<int> roots, out Dictionary<int, List<int>> childrenByParent, out Comparison<int> orderComparison);
+
+        var rows = new List<(TelemetryProcessRecord Process, int Depth)>(count);
+        var visited = new HashSet<int>(count);
+        var stack = new Stack<(int NodeIndex, int Depth)>();
+
+        void VisitIterative(int startNodeIndex)
+        {
+            stack.Push((startNodeIndex, 0));
+            while (stack.Count > 0)
+            {
+                (int nodeIndex, int depth) = stack.Pop();
+                if (!visited.Add(nodeIndex))
+                {
+                    continue;
+                }
+
+                rows.Add((processes[nodeIndex], depth));
+                if (childrenByParent.TryGetValue(nodeIndex, out List<int>? kids))
+                {
+                    int childDepth = Math.Min(depth + 1, MaxTreeDepth);
+                    for (int k = kids.Count - 1; k >= 0; k--)
+                    {
+                        int childIdx = kids[k];
+                        if (!visited.Contains(childIdx))
+                        {
+                            stack.Push((childIdx, childDepth));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < roots.Count; i++)
+        {
+            VisitIterative(roots[i]);
+        }
+
+        if (visited.Count < count)
+        {
+            var remaining = new List<int>(count - visited.Count);
+            for (int i = 0; i < count; i++)
+            {
+                if (!visited.Contains(i))
+                {
+                    remaining.Add(i);
+                }
+            }
+
+            remaining.Sort(orderComparison);
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                VisitIterative(remaining[i]);
+            }
+        }
+
+        return rows;
+    }
+
+    private List<CachedProcessTreeNode> GetOrBuildProcessTreeCacheLocked()
+    {
+        long currentRev = ProcessRevision;
+        if (_cachedProcessTreeNodes is not null && _cachedProcessTreeRevision == currentRev)
+        {
+            return _cachedProcessTreeNodes;
+        }
+
+        // Load ONLY lightweight structural columns (skip image_name, image_path, command_line)
+        // to build and cache the tree order, depths, HasChildren, and DescendantCount.
+        var instanceKeys = new List<string>();
+        var lightProcesses = new List<TelemetryProcessRecord>();
+
+        using (SqliteCommand cmd = _readConnection.CreateCommand())
+        {
+            cmd.CommandText = """
+                SELECT instance_key, process_id, parent_process_id,
+                       process_start_key, parent_process_start_key, creator_process_id, creation_method,
+                       started_at_ticks, exited_at_ticks, is_alive, is_tracked_root, boot_seq
+                FROM processes
+                ORDER BY is_alive DESC, started_at_ticks DESC
+                LIMIT @limit;
+                """;
+            cmd.Parameters.AddWithValue("@limit", MaxProcessRows);
+
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                instanceKeys.Add(reader.GetString(0));
+                lightProcesses.Add(new TelemetryProcessRecord(
+                    ProcessId: reader.GetInt32(1),
+                    ParentProcessId: reader.GetInt32(2),
+                    ImageName: string.Empty,
+                    ImagePath: null,
+                    CommandLine: null,
+                    StartedAtUtc: FromUtcTicks(reader.GetInt64(7)),
+                    ExitedAtUtc: reader.IsDBNull(8) ? null : FromUtcTicks(reader.GetInt64(8)),
+                    ExitCode: null,
+                    IsAlive: reader.GetInt32(9) != 0,
+                    IsTrackedRoot: reader.GetInt32(10) != 0,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: unchecked((ulong)reader.GetInt64(3)),
+                    ParentProcessStartKey: unchecked((ulong)reader.GetInt64(4)),
+                    CreatorProcessId: reader.GetInt32(5),
+                    CreationMethod: reader.IsDBNull(6) ? null : TruncateNullable(reader.GetString(6), MaxCreationMethodChars),
+                    BootSeq: reader.IsDBNull(11) ? 1 : Math.Max(1, reader.GetInt32(11))));
+            }
+        }
+
+        List<CachedProcessTreeNode> built = BuildCachedProcessTreeNodes(instanceKeys, lightProcesses);
+        _cachedProcessTreeNodes = built;
+        _cachedProcessTreeRevision = currentRev;
+        return built;
+    }
+
+    private static List<CachedProcessTreeNode> BuildCachedProcessTreeNodes(
+        List<string> instanceKeys,
+        List<TelemetryProcessRecord> processes)
+    {
+        int count = processes.Count;
+        if (count == 0)
+        {
+            return [];
+        }
+
+        BuildProcessAdjacency(processes, out List<int> roots, out Dictionary<int, List<int>> childrenByParent, out Comparison<int> orderComparison);
+
+        // Iteratively compute DFS pre-order traversal, depths, HasChildren, and DescendantCount.
+        var orderedIndices = new List<int>(count);
+        var depths = new int[count];
+        var visited = new HashSet<int>(count);
+        var dfsStack = new Stack<(int NodeIndex, int Depth)>();
+
+        void VisitIterative(int startNodeIndex)
+        {
+            dfsStack.Push((startNodeIndex, 0));
+            while (dfsStack.Count > 0)
+            {
+                (int nodeIndex, int depth) = dfsStack.Pop();
+                if (!visited.Add(nodeIndex))
+                {
+                    continue;
+                }
+
+                orderedIndices.Add(nodeIndex);
+                depths[nodeIndex] = depth;
+
+                if (childrenByParent.TryGetValue(nodeIndex, out List<int>? kids))
+                {
+                    int childDepth = Math.Min(depth + 1, MaxTreeDepth);
+                    for (int k = kids.Count - 1; k >= 0; k--)
+                    {
+                        int childIdx = kids[k];
+                        if (!visited.Contains(childIdx))
+                        {
+                            dfsStack.Push((childIdx, childDepth));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < roots.Count; i++)
+        {
+            VisitIterative(roots[i]);
+        }
+
+        if (visited.Count < count)
+        {
+            var remaining = new List<int>(count - visited.Count);
+            for (int i = 0; i < count; i++)
+            {
+                if (!visited.Contains(i))
+                {
+                    remaining.Add(i);
+                }
+            }
+
+            remaining.Sort(orderComparison);
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                VisitIterative(remaining[i]);
+            }
+        }
+
+        // Compute DescendantCount in reverse pre-order (strictly bottom-up on the acyclic DFS forest).
+        var treeParent = new int[count];
+        Array.Fill(treeParent, -1);
+        var inTree = new HashSet<int>(count);
+        for (int i = 0; i < orderedIndices.Count; i++)
+        {
+            int nodeIdx = orderedIndices[i];
+            inTree.Add(nodeIdx);
+            if (childrenByParent.TryGetValue(nodeIdx, out List<int>? kids))
+            {
+                for (int k = 0; k < kids.Count; k++)
+                {
+                    int childIdx = kids[k];
+                    if (treeParent[childIdx] == -1 && !inTree.Contains(childIdx))
+                    {
+                        treeParent[childIdx] = nodeIdx;
+                    }
+                }
+            }
+        }
+
+        var descendantCounts = new int[count];
+        var directChildCounts = new int[count];
+        for (int i = orderedIndices.Count - 1; i >= 0; i--)
+        {
+            int nodeIdx = orderedIndices[i];
+            int parentIdx = treeParent[nodeIdx];
+            if (parentIdx >= 0)
+            {
+                directChildCounts[parentIdx]++;
+                descendantCounts[parentIdx] += 1 + descendantCounts[nodeIdx];
+            }
+        }
+
+        var result = new List<CachedProcessTreeNode>(orderedIndices.Count);
+        for (int i = 0; i < orderedIndices.Count; i++)
+        {
+            int nodeIdx = orderedIndices[i];
+            TelemetryProcessRecord p = processes[nodeIdx];
+            result.Add(new CachedProcessTreeNode(
+                InstanceKey: instanceKeys[nodeIdx],
+                BootSeq: Math.Max(1, p.BootSeq),
+                ProcessId: p.ProcessId,
+                ProcessStartKey: p.ProcessStartKey,
+                StartedAtTicks: p.StartedAtUtc.UtcTicks,
+                Depth: depths[nodeIdx],
+                HasChildren: directChildCounts[nodeIdx] > 0,
+                DescendantCount: descendantCounts[nodeIdx]));
+        }
+
+        return result;
+    }
+
+    private static void BuildProcessAdjacency(
+        List<TelemetryProcessRecord> processes,
+        out List<int> roots,
+        out Dictionary<int, List<int>> childrenByParent,
+        out Comparison<int> orderComparison)
+    {
+        int count = processes.Count;
         var byStartKey = new Dictionary<(int BootSeq, ulong StartKey), List<int>>(count);
         var byPid = new Dictionary<(int BootSeq, int Pid), List<int>>(count);
 
@@ -834,8 +1451,8 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        var childrenByParent = new Dictionary<int, List<int>>();
-        var roots = new List<int>();
+        childrenByParent = new Dictionary<int, List<int>>();
+        roots = new List<int>();
 
         for (int i = 0; i < count; i++)
         {
@@ -858,7 +1475,7 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        int CompareTreeIndexOrder(int leftIdx, int rightIdx)
+        orderComparison = (leftIdx, rightIdx) =>
         {
             TelemetryProcessRecord a = processes[leftIdx];
             TelemetryProcessRecord b = processes[rightIdx];
@@ -877,69 +1494,94 @@ internal sealed partial class SandboxTelemetryDatabase
 
             int pidCmp = a.ProcessId.CompareTo(b.ProcessId);
             return pidCmp != 0 ? pidCmp : a.ProcessStartKey.CompareTo(b.ProcessStartKey);
-        }
+        };
 
-        roots.Sort(CompareTreeIndexOrder);
+        roots.Sort(orderComparison);
         foreach (List<int> kids in childrenByParent.Values)
         {
-            kids.Sort(CompareTreeIndexOrder);
+            kids.Sort(orderComparison);
+        }
+    }
+
+    private Dictionary<string, TelemetryProcessRecord> ReadProcessesByInstanceKeysLocked(
+        List<string> instanceKeys)
+    {
+        var result = new Dictionary<string, TelemetryProcessRecord>(instanceKeys.Count, StringComparer.Ordinal);
+        if (instanceKeys.Count == 0)
+        {
+            return result;
         }
 
-        var rows = new List<(TelemetryProcessRecord Process, int Depth)>(count);
-        var visited = new HashSet<int>(count);
-        var stack = new Stack<(int NodeIndex, int Depth)>();
-
-        void VisitIterative(int startNodeIndex)
+        const int ChunkSize = 250;
+        for (int start = 0; start < instanceKeys.Count; start += ChunkSize)
         {
-            stack.Push((startNodeIndex, 0));
-            while (stack.Count > 0)
-            {
-                (int nodeIndex, int depth) = stack.Pop();
-                if (!visited.Add(nodeIndex))
-                {
-                    continue;
-                }
-
-                rows.Add((processes[nodeIndex], depth));
-                if (childrenByParent.TryGetValue(nodeIndex, out List<int>? kids))
-                {
-                    int childDepth = Math.Min(depth + 1, MaxTreeDepth);
-                    for (int k = kids.Count - 1; k >= 0; k--)
-                    {
-                        int childIdx = kids[k];
-                        if (!visited.Contains(childIdx))
-                        {
-                            stack.Push((childIdx, childDepth));
-                        }
-                    }
-                }
-            }
-        }
-
-        for (int i = 0; i < roots.Count; i++)
-        {
-            VisitIterative(roots[i]);
-        }
-
-        if (visited.Count < count)
-        {
-            var remaining = new List<int>(count - visited.Count);
+            int count = Math.Min(ChunkSize, instanceKeys.Count - start);
+            using SqliteCommand cmd = _readConnection.CreateCommand();
+            var inClause = new StringBuilder(count * 5);
             for (int i = 0; i < count; i++)
             {
-                if (!visited.Contains(i))
+                if (i > 0)
                 {
-                    remaining.Add(i);
+                    inClause.Append(", ");
                 }
+
+                string pName = string.Create(CultureInfo.InvariantCulture, $"@pk{i}");
+                inClause.Append(pName);
+                cmd.Parameters.AddWithValue(pName, instanceKeys[start + i]);
             }
 
-            remaining.Sort(CompareTreeIndexOrder);
-            for (int i = 0; i < remaining.Count; i++)
+            cmd.CommandText = $"""
+                SELECT instance_key, {ProcessSelectColumns}
+                FROM processes
+                WHERE instance_key IN ({inClause});
+                """;
+
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
             {
-                VisitIterative(remaining[i]);
+                string key = reader.GetString(0);
+                result[key] = new TelemetryProcessRecord(
+                    ProcessId: reader.GetInt32(1),
+                    ParentProcessId: reader.GetInt32(2),
+                    ImageName: TruncateNonNull(reader.GetString(3), MaxImageNameChars),
+                    ImagePath: reader.IsDBNull(4) ? null : TruncateNullable(reader.GetString(4), MaxPathChars),
+                    CommandLine: reader.IsDBNull(5) ? null : TruncateNullable(reader.GetString(5), MaxCommandLineChars),
+                    StartedAtUtc: FromUtcTicks(reader.GetInt64(6)),
+                    ExitedAtUtc: reader.IsDBNull(7) ? null : FromUtcTicks(reader.GetInt64(7)),
+                    ExitCode: reader.IsDBNull(8) ? null : reader.GetInt32(8),
+                    IsAlive: reader.GetInt32(9) != 0,
+                    IsTrackedRoot: reader.GetInt32(10) != 0,
+                    Source: (TelemetrySource)reader.GetInt32(11),
+                    ProcessStartKey: unchecked((ulong)reader.GetInt64(12)),
+                    ParentProcessStartKey: unchecked((ulong)reader.GetInt64(13)),
+                    CreatorProcessId: reader.GetInt32(14),
+                    CreationMethod: reader.IsDBNull(15) ? null : TruncateNullable(reader.GetString(15), MaxCreationMethodChars),
+                    BootSeq: reader.FieldCount > 16 && !reader.IsDBNull(16) ? Math.Max(1, reader.GetInt32(16)) : 1);
             }
         }
 
-        return rows;
+        return result;
+    }
+
+    private static bool MatchesCachedNodeLocateKey(CachedProcessTreeNode node, ProcessLocateKey locateKey)
+    {
+        if (locateKey.BootSeq.HasValue && node.BootSeq != locateKey.BootSeq.Value)
+        {
+            return false;
+        }
+
+        if (locateKey.ProcessStartKey.HasValue)
+        {
+            return node.ProcessStartKey == locateKey.ProcessStartKey.Value;
+        }
+
+        if (locateKey.ProcessId.HasValue && locateKey.StartedAtTicks.HasValue)
+        {
+            return node.ProcessId == locateKey.ProcessId.Value
+                && node.StartedAtTicks == locateKey.StartedAtTicks.Value;
+        }
+
+        return locateKey.ProcessId.HasValue && node.ProcessId == locateKey.ProcessId.Value;
     }
 
     private TelemetryPageResponse QueryProcessPageLocked(
@@ -969,26 +1611,17 @@ internal sealed partial class SandboxTelemetryDatabase
 
         if (isTreeMode)
         {
-            List<TelemetryProcessRecord> allProcesses = ReadProcessesLocked(
-                $"""
-                SELECT {ProcessSelectColumns}
-                FROM processes
-                ORDER BY is_alive DESC, started_at_ticks DESC
-                LIMIT @limit;
-                """,
-                limit: MaxProcessRows);
-
-            List<(TelemetryProcessRecord Process, int Depth)> treeRows = BuildIndentedProcessRows(allProcesses);
-            int totalCount = treeRows.Count;
+            List<CachedProcessTreeNode> cachedTree = GetOrBuildProcessTreeCacheLocked();
+            int totalCount = cachedTree.Count;
             int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
             int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
             int? locatedRowIndex = null;
 
             if (locateKey.HasValue)
             {
-                for (int i = 0; i < treeRows.Count; i++)
+                for (int i = 0; i < cachedTree.Count; i++)
                 {
-                    if (MatchesProcessLocateKey(treeRows[i].Process, locateKey.Value))
+                    if (MatchesCachedNodeLocateKey(cachedTree[i], locateKey.Value))
                     {
                         effectivePage = (i / pageSize) + 1;
                         locatedRowIndex = i % pageSize;
@@ -999,6 +1632,15 @@ internal sealed partial class SandboxTelemetryDatabase
 
             int skip = (effectivePage - 1) * pageSize;
             int take = Math.Min(pageSize, Math.Max(0, totalCount - skip));
+            var pageInstanceKeys = new List<string>(take);
+            for (int i = 0; i < take; i++)
+            {
+                pageInstanceKeys.Add(cachedTree[skip + i].InstanceKey);
+            }
+
+            // Fetch full wide columns (image_path, command_line) ONLY for the active page.
+            Dictionary<string, TelemetryProcessRecord> pageProcessMap = ReadProcessesByInstanceKeysLocked(pageInstanceKeys);
+
             var pagedProcesses = new List<TelemetryProcessRecord>(take);
             var pagedDepths = new List<int>(take);
             var imagePathsByPid = new Dictionary<int, string>();
@@ -1007,7 +1649,12 @@ internal sealed partial class SandboxTelemetryDatabase
 
             for (int i = 0; i < take; i++)
             {
-                (TelemetryProcessRecord proc, int depth) = treeRows[skip + i];
+                CachedProcessTreeNode node = cachedTree[skip + i];
+                if (!pageProcessMap.TryGetValue(node.InstanceKey, out TelemetryProcessRecord? proc))
+                {
+                    continue;
+                }
+
                 int rowBytes = EstimateProcessJsonBytes(proc) + 16;
                 string? trimmedPath = proc.ProcessId > 0 && !string.IsNullOrWhiteSpace(proc.ImagePath)
                     ? proc.ImagePath.Trim()
@@ -1023,7 +1670,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
                 remainingJsonBytes = Math.Max(0, remainingJsonBytes - rowBytes - pidMapBytes);
                 pagedProcesses.Add(proc);
-                pagedDepths.Add(depth);
+                pagedDepths.Add(node.Depth);
 
                 if (trimmedPath is not null)
                 {
@@ -1099,7 +1746,9 @@ internal sealed partial class SandboxTelemetryDatabase
         string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
         string orderByClause = BuildProcessOrderByClause(sortColumn, sortDescending);
 
-        int sqlTotalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM processes {whereClause};", parameters);
+        int sqlTotalCount = conditions.Count == 0
+            ? ReadCountersLocked().Processes
+            : ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM processes {whereClause};", parameters);
         int sqlTotalPages = Math.Max(1, (sqlTotalCount + pageSize - 1) / pageSize);
         int sqlEffectivePage = Math.Clamp(requestedPage, 1, sqlTotalPages);
         int? sqlLocatedRowIndex = null;
@@ -1115,14 +1764,17 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         int offset = (sqlEffectivePage - 1) * pageSize;
+        string procQuerySql = offset > 0
+            ? BuildDeferredJoinPageSql("processes", "instance_key", ProcessSelectColumns, whereClause, orderByClause)
+            : $"""
+              SELECT {ProcessSelectColumns}
+              FROM processes
+              {whereClause}
+              ORDER BY {orderByClause}
+              LIMIT @limit OFFSET @offset;
+              """;
         List<TelemetryProcessRecord> rows = ReadProcessesLocked(
-            $"""
-            SELECT {ProcessSelectColumns}
-            FROM processes
-            {whereClause}
-            ORDER BY {orderByClause}
-            LIMIT @limit OFFSET @offset;
-            """,
+            procQuerySql,
             parameters,
             pageSize,
             offset);
@@ -1234,7 +1886,23 @@ internal sealed partial class SandboxTelemetryDatabase
         string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
         string orderByClause = BuildArtifactOrderByClause(sortColumn, sortDescending, hasDiskBacking);
 
-        int totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM artifacts {whereClause};", parameters);
+        int totalCount;
+        if (conditions.Count == 0)
+        {
+            totalCount = ReadCountersLocked().Artifacts;
+        }
+        else if (hasDiskBacking
+            && conditions.Count == 1
+            && string.IsNullOrEmpty(searchText)
+            && string.Equals(filterKey, "Extractable", StringComparison.OrdinalIgnoreCase))
+        {
+            totalCount = ReadCountersLocked().ExtractableArtifacts;
+        }
+        else
+        {
+            totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM artifacts {whereClause};", parameters);
+        }
+
         int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
         int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
         int? locatedRowIndex = null;
@@ -1256,16 +1924,17 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         int offset = (effectivePage - 1) * pageSize;
+        string artifactSql = offset > 0
+            ? BuildDeferredJoinPageSql("artifacts", "normalized_path", ArtifactSelectColumns, whereClause, orderByClause)
+            : $"""
+              SELECT {ArtifactSelectColumns}
+              FROM artifacts
+              {whereClause}
+              ORDER BY {orderByClause}
+              LIMIT @limit OFFSET @offset;
+              """;
         List<TelemetryArtifactRecord> rows = ReadArtifactsLocked(
-            $"""
-            SELECT normalized_path, file_name, initial_action, first_sequence, latest_sequence,
-                   last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
-                   source, is_from_disk_scan, is_host_verified
-            FROM artifacts
-            {whereClause}
-            ORDER BY {orderByClause}
-            LIMIT @limit OFFSET @offset;
-            """,
+            artifactSql,
             parameters,
             pageSize,
             offset,
@@ -1307,6 +1976,8 @@ internal sealed partial class SandboxTelemetryDatabase
         string? locateItemKey,
         bool includeIcons,
         TelemetryFilterGroup? filterGroup,
+        long? cursorSequence,
+        string? cursorDirection,
         bool hasDiskBacking)
     {
         var conditions = new List<string>(3);
@@ -1372,7 +2043,9 @@ internal sealed partial class SandboxTelemetryDatabase
         string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
         string orderByClause = BuildFileOrderByClause(sortColumn, sortDescending);
 
-        int totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM file_events {whereClause};", parameters);
+        int totalCount = conditions.Count == 0
+            ? ReadCountersLocked().Files
+            : ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM file_events {whereClause};", parameters);
         int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
         int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
         int? locatedRowIndex = null;
@@ -1380,11 +2053,13 @@ internal sealed partial class SandboxTelemetryDatabase
         long? locateSeq = TryParseLocateLong(locateItemKey, "file:");
         if (totalCount > 0 && locateSeq.HasValue)
         {
-            long? index = LocateRowIndexLocked(
-                $"SELECT sequence, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM file_events {whereClause}",
-                "sequence = @locateKey",
+            long? index = LocateSequenceRowIndexLocked(
+                "file_events",
+                conditions,
                 parameters,
-                "@locateKey",
+                sortColumn,
+                sortDescending,
+                orderByClause,
                 locateSeq.Value);
             if (index.HasValue)
             {
@@ -1393,21 +2068,48 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        int offset = (effectivePage - 1) * pageSize;
-        List<TelemetryFileEvent> rows = ReadFileEventsLocked(
-            $"""
-            SELECT sequence, timestamp_utc, action, path, process_name, process_id,
-                   size_bytes, sha256, can_extract, source,
-                   {FileEventHostVerifiedSelectExpr}
-            FROM file_events
-            {whereClause}
-            ORDER BY {orderByClause}
-            LIMIT @limit OFFSET @offset;
-            """,
+        string fileSelectCols = hasDiskBacking ? FileEventSelectColumns : FileEventSelectColumnsWithHostVerified;
+        List<TelemetryFileEvent> rows;
+        if (TryBuildKeysetCursorQuery(
+            "file_events",
+            fileSelectCols,
+            conditions,
             parameters,
-            pageSize,
-            offset,
-            hasDiskBacking);
+            sortColumn,
+            sortDescending,
+            cursorSequence,
+            cursorDirection,
+            locateSeq,
+            out string cursorSql,
+            out List<SqliteParameter> cursorParams,
+            out bool reverseRows))
+        {
+            rows = ReadFileEventsLocked(cursorSql, cursorParams, pageSize, offset: null, hasDiskBacking: hasDiskBacking);
+            if (reverseRows && rows.Count > 1)
+            {
+                rows.Reverse();
+            }
+        }
+        else
+        {
+            int offset = (effectivePage - 1) * pageSize;
+            string sql = offset > 0
+                ? BuildDeferredJoinPageSql(
+                    "file_events",
+                    "sequence",
+                    FileEventSelectColumns,
+                    whereClause,
+                    orderByClause,
+                    extraOuterSelectExpression: hasDiskBacking ? null : BuildFileEventHostVerifiedSelectExpr("e"))
+                : $"""
+                  SELECT {fileSelectCols}
+                  FROM file_events
+                  {whereClause}
+                  ORDER BY {orderByClause}
+                  LIMIT @limit OFFSET @offset;
+                  """;
+            rows = ReadFileEventsLocked(sql, parameters, pageSize, offset, hasDiskBacking);
+        }
 
         var pids = new HashSet<int>();
         for (int i = 0; i < rows.Count; i++)
@@ -1444,7 +2146,9 @@ internal sealed partial class SandboxTelemetryDatabase
         bool sortDescending,
         string? locateItemKey,
         bool includeIcons,
-        TelemetryFilterGroup? filterGroup)
+        TelemetryFilterGroup? filterGroup,
+        long? cursorSequence,
+        string? cursorDirection)
     {
         var conditions = new List<string>(3);
         var parameters = new List<SqliteParameter>(4);
@@ -1496,7 +2200,22 @@ internal sealed partial class SandboxTelemetryDatabase
         string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
         string orderByClause = BuildRegistryOrderByClause(sortColumn, sortDescending);
 
-        int totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM registry_events {whereClause};", parameters);
+        int totalCount;
+        if (conditions.Count == 0)
+        {
+            totalCount = ReadCountersLocked().Registry;
+        }
+        else if (conditions.Count == 1
+            && string.IsNullOrEmpty(searchText)
+            && string.Equals(filterKey, "Persistence", StringComparison.OrdinalIgnoreCase))
+        {
+            totalCount = ReadCountersLocked().PersistenceReg;
+        }
+        else
+        {
+            totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM registry_events {whereClause};", parameters);
+        }
+
         int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
         int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
         int? locatedRowIndex = null;
@@ -1504,11 +2223,13 @@ internal sealed partial class SandboxTelemetryDatabase
         long? locateSeq = TryParseLocateLong(locateItemKey, "reg:");
         if (totalCount > 0 && locateSeq.HasValue)
         {
-            long? index = LocateRowIndexLocked(
-                $"SELECT sequence, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM registry_events {whereClause}",
-                "sequence = @locateKey",
+            long? index = LocateSequenceRowIndexLocked(
+                "registry_events",
+                conditions,
                 parameters,
-                "@locateKey",
+                sortColumn,
+                sortDescending,
+                orderByClause,
                 locateSeq.Value);
             if (index.HasValue)
             {
@@ -1517,19 +2238,41 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        int offset = (effectivePage - 1) * pageSize;
-        List<TelemetryRegistryEvent> rows = ReadRegistryEventsLocked(
-            $"""
-            SELECT sequence, timestamp_utc, action, key_path, value_name, value_data,
-                   process_name, process_id, is_persistence, source
-            FROM registry_events
-            {whereClause}
-            ORDER BY {orderByClause}
-            LIMIT @limit OFFSET @offset;
-            """,
+        List<TelemetryRegistryEvent> rows;
+        if (TryBuildKeysetCursorQuery(
+            "registry_events",
+            RegistryEventSelectColumns,
+            conditions,
             parameters,
-            pageSize,
-            offset);
+            sortColumn,
+            sortDescending,
+            cursorSequence,
+            cursorDirection,
+            locateSeq,
+            out string cursorSql,
+            out List<SqliteParameter> cursorParams,
+            out bool reverseRows))
+        {
+            rows = ReadRegistryEventsLocked(cursorSql, cursorParams, pageSize, offset: null);
+            if (reverseRows && rows.Count > 1)
+            {
+                rows.Reverse();
+            }
+        }
+        else
+        {
+            int offset = (effectivePage - 1) * pageSize;
+            string sql = offset > 0
+                ? BuildDeferredJoinPageSql("registry_events", "sequence", RegistryEventSelectColumns, whereClause, orderByClause)
+                : $"""
+                  SELECT {RegistryEventSelectColumns}
+                  FROM registry_events
+                  {whereClause}
+                  ORDER BY {orderByClause}
+                  LIMIT @limit OFFSET @offset;
+                  """;
+            rows = ReadRegistryEventsLocked(sql, parameters, pageSize, offset);
+        }
 
         var pids = new HashSet<int>();
         for (int i = 0; i < rows.Count; i++)
@@ -1566,7 +2309,9 @@ internal sealed partial class SandboxTelemetryDatabase
         bool sortDescending,
         string? locateItemKey,
         bool includeIcons,
-        TelemetryFilterGroup? filterGroup)
+        TelemetryFilterGroup? filterGroup,
+        long? cursorSequence,
+        string? cursorDirection)
     {
         var conditions = new List<string>(3);
         var parameters = new List<SqliteParameter>(4);
@@ -1618,7 +2363,25 @@ internal sealed partial class SandboxTelemetryDatabase
         string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
         string orderByClause = BuildNetworkOrderByClause(sortColumn, sortDescending);
 
-        int totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM network_events {whereClause};", parameters);
+        int totalCount;
+        if (conditions.Count == 0)
+        {
+            totalCount = ReadCountersLocked().Network;
+        }
+        else if (conditions.Count == 1 && string.IsNullOrEmpty(searchText) && string.Equals(filterKey, "Blocked", StringComparison.OrdinalIgnoreCase))
+        {
+            totalCount = ReadCountersLocked().BlockedNet;
+        }
+        else if (conditions.Count == 1 && string.IsNullOrEmpty(searchText) && string.Equals(filterKey, "Allowed", StringComparison.OrdinalIgnoreCase))
+        {
+            SandboxCounterSnapshot c = ReadCountersLocked();
+            totalCount = Math.Max(0, c.Network - c.BlockedNet);
+        }
+        else
+        {
+            totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM network_events {whereClause};", parameters);
+        }
+
         int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
         int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
         int? locatedRowIndex = null;
@@ -1626,11 +2389,13 @@ internal sealed partial class SandboxTelemetryDatabase
         long? locateSeq = TryParseLocateLong(locateItemKey, "net:");
         if (totalCount > 0 && locateSeq.HasValue)
         {
-            long? index = LocateRowIndexLocked(
-                $"SELECT sequence, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM network_events {whereClause}",
-                "sequence = @locateKey",
+            long? index = LocateSequenceRowIndexLocked(
+                "network_events",
+                conditions,
                 parameters,
-                "@locateKey",
+                sortColumn,
+                sortDescending,
+                orderByClause,
                 locateSeq.Value);
             if (index.HasValue)
             {
@@ -1639,19 +2404,41 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        int offset = (effectivePage - 1) * pageSize;
-        List<TelemetryNetworkEvent> rows = ReadNetworkEventsLocked(
-            $"""
-            SELECT sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
-                   process_name, process_id, is_blocked, bytes_sent, source
-            FROM network_events
-            {whereClause}
-            ORDER BY {orderByClause}
-            LIMIT @limit OFFSET @offset;
-            """,
+        List<TelemetryNetworkEvent> rows;
+        if (TryBuildKeysetCursorQuery(
+            "network_events",
+            NetworkEventSelectColumns,
+            conditions,
             parameters,
-            pageSize,
-            offset);
+            sortColumn,
+            sortDescending,
+            cursorSequence,
+            cursorDirection,
+            locateSeq,
+            out string cursorSql,
+            out List<SqliteParameter> cursorParams,
+            out bool reverseRows))
+        {
+            rows = ReadNetworkEventsLocked(cursorSql, cursorParams, pageSize, offset: null);
+            if (reverseRows && rows.Count > 1)
+            {
+                rows.Reverse();
+            }
+        }
+        else
+        {
+            int offset = (effectivePage - 1) * pageSize;
+            string sql = offset > 0
+                ? BuildDeferredJoinPageSql("network_events", "sequence", NetworkEventSelectColumns, whereClause, orderByClause)
+                : $"""
+                  SELECT {NetworkEventSelectColumns}
+                  FROM network_events
+                  {whereClause}
+                  ORDER BY {orderByClause}
+                  LIMIT @limit OFFSET @offset;
+                  """;
+            rows = ReadNetworkEventsLocked(sql, parameters, pageSize, offset);
+        }
 
         var pids = new HashSet<int>();
         for (int i = 0; i < rows.Count; i++)
@@ -1688,7 +2475,9 @@ internal sealed partial class SandboxTelemetryDatabase
         bool sortDescending,
         string? locateItemKey,
         bool includeIcons,
-        TelemetryFilterGroup? filterGroup)
+        TelemetryFilterGroup? filterGroup,
+        long? cursorSequence,
+        string? cursorDirection)
     {
         var conditions = new List<string>(3);
         var parameters = new List<SqliteParameter>(4);
@@ -1761,7 +2550,9 @@ internal sealed partial class SandboxTelemetryDatabase
         string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
         string orderByClause = BuildApiOrderByClause(sortColumn, sortDescending);
 
-        int totalCount = ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM api_events {whereClause};", parameters);
+        int totalCount = conditions.Count == 0
+            ? ReadCountersLocked().Api
+            : ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM api_events {whereClause};", parameters);
         int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
         int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
         int? locatedRowIndex = null;
@@ -1769,11 +2560,13 @@ internal sealed partial class SandboxTelemetryDatabase
         long? locateSeq = TryParseLocateLong(locateItemKey, "api:");
         if (totalCount > 0 && locateSeq.HasValue)
         {
-            long? index = LocateRowIndexLocked(
-                $"SELECT sequence, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM api_events {whereClause}",
-                "sequence = @locateKey",
+            long? index = LocateSequenceRowIndexLocked(
+                "api_events",
+                conditions,
                 parameters,
-                "@locateKey",
+                sortColumn,
+                sortDescending,
+                orderByClause,
                 locateSeq.Value);
             if (index.HasValue)
             {
@@ -1782,20 +2575,41 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
-        int offset = (effectivePage - 1) * pageSize;
-        List<TelemetryApiEvent> rows = ReadApiEventsLocked(
-            $"""
-            SELECT sequence, timestamp_utc, api_id, category, api_name, module_name,
-                   arguments_summary, return_status, process_name, process_id, thread_id,
-                   process_start_key, caller_trust_tier, caller_module, flags, detail, source
-            FROM api_events
-            {whereClause}
-            ORDER BY {orderByClause}
-            LIMIT @limit OFFSET @offset;
-            """,
+        List<TelemetryApiEvent> rows;
+        if (TryBuildKeysetCursorQuery(
+            "api_events",
+            ApiEventSelectColumns,
+            conditions,
             parameters,
-            pageSize,
-            offset);
+            sortColumn,
+            sortDescending,
+            cursorSequence,
+            cursorDirection,
+            locateSeq,
+            out string cursorSql,
+            out List<SqliteParameter> cursorParams,
+            out bool reverseRows))
+        {
+            rows = ReadApiEventsLocked(cursorSql, cursorParams, pageSize, offset: null);
+            if (reverseRows && rows.Count > 1)
+            {
+                rows.Reverse();
+            }
+        }
+        else
+        {
+            int offset = (effectivePage - 1) * pageSize;
+            string sql = offset > 0
+                ? BuildDeferredJoinPageSql("api_events", "sequence", ApiEventSelectColumns, whereClause, orderByClause)
+                : $"""
+                  SELECT {ApiEventSelectColumns}
+                  FROM api_events
+                  {whereClause}
+                  ORDER BY {orderByClause}
+                  LIMIT @limit OFFSET @offset;
+                  """;
+            rows = ReadApiEventsLocked(sql, parameters, pageSize, offset);
+        }
 
         var pids = new HashSet<int>();
         for (int i = 0; i < rows.Count; i++)
@@ -1821,6 +2635,343 @@ internal sealed partial class SandboxTelemetryDatabase
             ProcessImagePathsByPid: pidPaths,
             ProcessIconsBase64: icons,
             ApiEvents: rows);
+    }
+
+    private TelemetryPageResponse QuerySecuritySignalsPageLocked(
+        int requestedPage,
+        int pageSize,
+        string searchText,
+        string filterKey,
+        string? sortColumn,
+        bool sortDescending,
+        string? locateItemKey,
+        bool includeIcons,
+        TelemetryFilterGroup? filterGroup,
+        long? cursorSequence,
+        string? cursorDirection)
+    {
+        var conditions = new List<string>(3);
+        var parameters = new List<SqliteParameter>(4);
+
+        if (!string.Equals(filterKey, "All", StringComparison.OrdinalIgnoreCase))
+        {
+            switch (filterKey.ToUpperInvariant())
+            {
+                case "HOSTVERIFIED" or "HOST":
+                    conditions.Add("trust_level = 0");
+                    break;
+                case "GUESTREPORTED" or "GUEST":
+                    conditions.Add("trust_level = 1");
+                    break;
+                case "CRITICAL":
+                    conditions.Add("severity = 4");
+                    break;
+                case "HIGH":
+                    conditions.Add("severity = 3");
+                    break;
+                case "HIGHORCRITICAL" or "HIGHCRITICAL":
+                    conditions.Add("severity >= 3");
+                    break;
+                case "MEDIUM":
+                    conditions.Add("severity = 2");
+                    break;
+                case "LOW":
+                    conditions.Add("severity = 1");
+                    break;
+                case "INFO":
+                    conditions.Add("severity = 0");
+                    break;
+                case "ALERT" or "ALERTS" or "SUSPICIOUS":
+                    conditions.Add("severity >= 2");
+                    break;
+                default:
+                    conditions.Add("category = @filterCat COLLATE NOCASE");
+                    parameters.Add(new SqliteParameter("@filterCat", filterKey));
+                    break;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(searchText))
+        {
+            string pattern = BuildLikePattern(searchText);
+            conditions.Add("""
+                (signal_code LIKE @search ESCAPE '\' COLLATE NOCASE
+                 OR category LIKE @search ESCAPE '\' COLLATE NOCASE
+                 OR summary LIKE @search ESCAPE '\' COLLATE NOCASE
+                 OR (detail IS NOT NULL AND detail LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (process_name IS NOT NULL AND process_name LIKE @search ESCAPE '\' COLLATE NOCASE)
+                 OR (process_id > 0 AND CAST(process_id AS TEXT) LIKE @search ESCAPE '\'))
+                """);
+            parameters.Add(new SqliteParameter("@search", pattern));
+        }
+
+        if (TelemetryFilterSqlBuilder.TryBuildWhereFragment(
+            TelemetryPageTab.SecuritySignals,
+            filterGroup,
+            parameters,
+            out string filterGroupFragment))
+        {
+            conditions.Add(filterGroupFragment);
+        }
+
+        string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
+        string orderByClause = BuildSecuritySignalOrderByClause(sortColumn, sortDescending);
+
+        int totalCount = conditions.Count == 0
+            ? ReadCountersLocked().SecuritySignals
+            : ExecuteCountWithParametersLocked($"SELECT COUNT(*) FROM security_signals {whereClause};", parameters);
+        int totalPages = Math.Max(1, (totalCount + pageSize - 1) / pageSize);
+        int effectivePage = Math.Clamp(requestedPage, 1, totalPages);
+        int? locatedRowIndex = null;
+
+        long? locateSeq = TryParseLocateLong(locateItemKey, "sig:")
+            ?? TryParseLocateLong(locateItemKey, "signal:");
+        if (totalCount > 0 && locateSeq.HasValue)
+        {
+            long? index = LocateSequenceRowIndexLocked(
+                "security_signals",
+                conditions,
+                parameters,
+                sortColumn,
+                sortDescending,
+                orderByClause,
+                locateSeq.Value);
+            if (index.HasValue)
+            {
+                effectivePage = (int)(index.Value / pageSize) + 1;
+                locatedRowIndex = (int)(index.Value % pageSize);
+            }
+        }
+
+        List<TelemetrySecuritySignal> rows;
+        if (TryBuildKeysetCursorQuery(
+            "security_signals",
+            SecuritySignalSelectColumns,
+            conditions,
+            parameters,
+            sortColumn,
+            sortDescending,
+            cursorSequence,
+            cursorDirection,
+            locateSeq,
+            out string cursorSql,
+            out List<SqliteParameter> cursorParams,
+            out bool reverseRows))
+        {
+            rows = ReadSecuritySignalsLocked(cursorSql, cursorParams, pageSize, offset: null);
+            if (reverseRows && rows.Count > 1)
+            {
+                rows.Reverse();
+            }
+        }
+        else
+        {
+            int offset = (effectivePage - 1) * pageSize;
+            string sql = offset > 0
+                ? BuildDeferredJoinPageSql("security_signals", "sequence", SecuritySignalSelectColumns, whereClause, orderByClause)
+                : $"""
+                  SELECT {SecuritySignalSelectColumns}
+                  FROM security_signals
+                  {whereClause}
+                  ORDER BY {orderByClause}
+                  LIMIT @limit OFFSET @offset;
+                  """;
+            rows = ReadSecuritySignalsLocked(sql, parameters, pageSize, offset);
+        }
+
+        var pids = new HashSet<int>();
+        for (int i = 0; i < rows.Count; i++)
+        {
+            if (rows[i].ProcessId > 0)
+            {
+                pids.Add(rows[i].ProcessId);
+            }
+        }
+
+        Dictionary<int, string> pidPaths = QueryProcessImagePathsByPidLocked(pids);
+        Dictionary<string, string>? icons = includeIcons ? QueryIconsForPathsLocked(pidPaths.Values) : null;
+
+        return new TelemetryPageResponse(
+            SandboxId: SandboxId,
+            Tab: TelemetryPageTab.SecuritySignals,
+            Page: effectivePage,
+            PageSize: pageSize,
+            TotalCount: totalCount,
+            TotalPages: totalPages,
+            LastSequence: CurrentGlobalSequence,
+            LocatedRowIndexOnPage: locatedRowIndex,
+            ProcessImagePathsByPid: pidPaths,
+            ProcessIconsBase64: icons,
+            SecuritySignals: rows);
+    }
+
+    private static bool IsDefaultSequenceSort(string? sortColumn) =>
+        string.IsNullOrEmpty(sortColumn)
+        || string.Equals(sortColumn, "seq", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(sortColumn, "sequence", StringComparison.OrdinalIgnoreCase);
+
+    private long? LocateSequenceRowIndexLocked(
+        string tableName,
+        List<string> conditions,
+        List<SqliteParameter> baseParameters,
+        string? sortColumn,
+        bool sortDescending,
+        string orderByClause,
+        long targetSeq)
+    {
+        if (IsDefaultSequenceSort(sortColumn))
+        {
+            string andExisting = conditions.Count > 0 ? " AND " + string.Join(" AND ", conditions) : string.Empty;
+            using (SqliteCommand existsCmd = _readConnection.CreateCommand())
+            {
+                existsCmd.CommandText = $"SELECT 1 FROM {tableName} WHERE sequence = @targetSeq{andExisting} LIMIT 1;";
+                AddClonedParameters(existsCmd, baseParameters);
+                existsCmd.Parameters.AddWithValue("@targetSeq", targetSeq);
+                if (existsCmd.ExecuteScalar() is null or DBNull)
+                {
+                    return null;
+                }
+            }
+
+            string cmpOp = sortDescending ? ">" : "<";
+            using SqliteCommand countCmd = _readConnection.CreateCommand();
+            countCmd.CommandText = $"SELECT COUNT(*) FROM {tableName} WHERE sequence {cmpOp} @targetSeq{andExisting};";
+            AddClonedParameters(countCmd, baseParameters);
+            countCmd.Parameters.AddWithValue("@targetSeq", targetSeq);
+            object? scalar = countCmd.ExecuteScalar();
+            return scalar is null or DBNull ? 0L : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+        }
+
+        string whereClause = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : string.Empty;
+        return LocateRowIndexLocked(
+            $"SELECT sequence, (ROW_NUMBER() OVER (ORDER BY {orderByClause}) - 1) AS idx FROM {tableName} {whereClause}",
+            "sequence = @locateKey",
+            baseParameters,
+            "@locateKey",
+            targetSeq);
+    }
+
+    private static bool TryBuildKeysetCursorQuery(
+        string tableName,
+        string selectColumns,
+        List<string> baseConditions,
+        List<SqliteParameter> baseParameters,
+        string? sortColumn,
+        bool sortDescending,
+        long? cursorSequence,
+        string? cursorDirection,
+        long? locateSeq,
+        out string sql,
+        out List<SqliteParameter> effectiveParameters,
+        out bool reverseResults)
+    {
+        sql = string.Empty;
+        effectiveParameters = baseParameters;
+        reverseResults = false;
+
+        if (!cursorSequence.HasValue || locateSeq.HasValue || !IsDefaultSequenceSort(sortColumn))
+        {
+            return false;
+        }
+
+        bool isPrev = string.Equals(cursorDirection, TelemetryCursorDirections.Previous, StringComparison.OrdinalIgnoreCase);
+        string cmpOp;
+        string dir;
+        if (sortDescending)
+        {
+            if (isPrev)
+            {
+                cmpOp = ">";
+                dir = "ASC";
+                reverseResults = true;
+            }
+            else
+            {
+                cmpOp = "<";
+                dir = "DESC";
+            }
+        }
+        else
+        {
+            if (isPrev)
+            {
+                cmpOp = "<";
+                dir = "DESC";
+                reverseResults = true;
+            }
+            else
+            {
+                cmpOp = ">";
+                dir = "ASC";
+            }
+        }
+
+        var cursorConditions = new List<string>(baseConditions.Count + 1);
+        cursorConditions.AddRange(baseConditions);
+        cursorConditions.Add($"sequence {cmpOp} @cursorSeq");
+
+        effectiveParameters = new List<SqliteParameter>(baseParameters.Count + 1);
+        effectiveParameters.AddRange(baseParameters);
+        effectiveParameters.Add(new SqliteParameter("@cursorSeq", cursorSequence.Value));
+
+        string whereClause = "WHERE " + string.Join(" AND ", cursorConditions);
+        sql = $"""
+            SELECT {selectColumns}
+            FROM {tableName}
+            {whereClause}
+            ORDER BY sequence {dir}
+            LIMIT @limit;
+            """;
+        return true;
+    }
+
+    private static string BuildDeferredJoinPageSql(
+        string tableName,
+        string pkColumn,
+        string selectColumns,
+        string whereClause,
+        string orderByClause,
+        string? extraOuterSelectExpression = null)
+    {
+        string aliasedSelect = PrefixColumnsWithAlias(selectColumns, "e");
+        if (!string.IsNullOrWhiteSpace(extraOuterSelectExpression))
+        {
+            aliasedSelect = $"{aliasedSelect}, {extraOuterSelectExpression}";
+        }
+
+        return $"""
+            WITH page_keys(k, ord) AS (
+                SELECT {pkColumn}, ROW_NUMBER() OVER ()
+                FROM (
+                    SELECT {pkColumn}
+                    FROM {tableName}
+                    {whereClause}
+                    ORDER BY {orderByClause}
+                    LIMIT @limit OFFSET @offset
+                )
+            )
+            SELECT {aliasedSelect}
+            FROM page_keys p
+            INNER JOIN {tableName} e ON e.{pkColumn} = p.k
+            ORDER BY p.ord ASC;
+            """;
+    }
+
+    private static string PrefixColumnsWithAlias(string columnList, string alias)
+    {
+        string[] parts = columnList.Split(',', StringSplitOptions.RemoveEmptyEntries);
+        var sb = new StringBuilder(columnList.Length + (parts.Length * (alias.Length + 1)));
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(", ");
+            }
+
+            sb.Append(alias).Append('.').Append(parts[i].Trim());
+        }
+
+        return sb.ToString();
     }
 
     private long? LocateProcessRowIndexLocked(
@@ -2248,7 +3399,14 @@ internal sealed partial class SandboxTelemetryDatabase
             string action = TruncateNonNull(reader.GetString(2), MaxCreationMethodChars);
             TelemetrySource source = (TelemetrySource)reader.GetInt32(9);
             bool rawCanExtract = reader.GetInt32(8) != 0;
-            bool isHostVerifiedMemoryCapture = reader.GetInt32(10) != 0;
+            string? oldPath = reader.FieldCount > 10 && !reader.IsDBNull(10)
+                ? TruncateNullable(reader.GetString(10), MaxPathChars)
+                : null;
+            ulong processStartKey = reader.FieldCount > 11 && !reader.IsDBNull(11)
+                ? unchecked((ulong)reader.GetInt64(11))
+                : 0UL;
+            bool isHostVerifiedMemoryCapture = reader.FieldCount > 12 && !reader.IsDBNull(12)
+                && reader.GetInt32(12) != 0;
             bool effectiveCanExtract = rawCanExtract && (hasDiskBacking || isHostVerifiedMemoryCapture);
 
             results.Add(new TelemetryFileEvent(
@@ -2261,7 +3419,9 @@ internal sealed partial class SandboxTelemetryDatabase
                 SizeBytes: reader.GetInt64(6),
                 Sha256: reader.IsDBNull(7) ? null : TruncateNullable(reader.GetString(7), MaxCreationMethodChars),
                 CanExtract: effectiveCanExtract,
-                Source: source));
+                Source: source,
+                OldPath: oldPath,
+                ProcessStartKey: processStartKey));
         }
 
         return results;
@@ -2314,7 +3474,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 ProcessName: reader.IsDBNull(6) ? null : TruncateNullable(reader.GetString(6), MaxImageNameChars),
                 ProcessId: reader.GetInt32(7),
                 IsPersistence: reader.GetInt32(8) != 0,
-                Source: (TelemetrySource)reader.GetInt32(9)));
+                Source: (TelemetrySource)reader.GetInt32(9),
+                ProcessStartKey: reader.FieldCount > 10 && !reader.IsDBNull(10) ? unchecked((ulong)reader.GetInt64(10)) : 0UL));
         }
 
         return results;
@@ -2368,7 +3529,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 ProcessId: reader.GetInt32(7),
                 IsBlocked: reader.GetInt32(8) != 0,
                 BytesSent: reader.GetInt64(9),
-                Source: (TelemetrySource)reader.GetInt32(10)));
+                Source: (TelemetrySource)reader.GetInt32(10),
+                ProcessStartKey: reader.FieldCount > 11 && !reader.IsDBNull(11) ? unchecked((ulong)reader.GetInt64(11)) : 0UL));
         }
 
         return results;
@@ -2436,9 +3598,32 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private List<TelemetrySecuritySignal> ReadSecuritySignalsLocked(string sql)
     {
+        return ReadSecuritySignalsLocked(sql, parameters: null, limit: null, offset: null);
+    }
+
+    private List<TelemetrySecuritySignal> ReadSecuritySignalsLocked(
+        string sql,
+        List<SqliteParameter>? parameters,
+        int? limit,
+        int? offset)
+    {
         var results = new List<TelemetrySecuritySignal>();
         using SqliteCommand cmd = _readConnection.CreateCommand();
         cmd.CommandText = sql;
+        if (parameters is not null)
+        {
+            AddClonedParameters(cmd, parameters);
+        }
+
+        if (limit.HasValue)
+        {
+            cmd.Parameters.AddWithValue("@limit", limit.Value);
+        }
+
+        if (offset.HasValue)
+        {
+            cmd.Parameters.AddWithValue("@offset", offset.Value);
+        }
 
         using SqliteDataReader reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -3020,7 +4205,7 @@ internal sealed partial class SandboxTelemetryDatabase
         string initialAction = TruncateNonNull(reader.GetString(2), MaxCreationMethodChars);
         TelemetrySource source = (TelemetrySource)reader.GetInt32(11);
         bool rawCanExtract = reader.GetInt32(10) != 0;
-        bool isHostVerified = reader.GetInt32(13) != 0;
+        bool isHostVerified = reader.FieldCount > 13 && !reader.IsDBNull(13) && reader.GetInt32(13) != 0;
         bool effectiveCanExtract = rawCanExtract
             && (hasDiskBacking
                 || (isHostVerified
@@ -3191,6 +4376,30 @@ internal sealed partial class SandboxTelemetryDatabase
         };
     }
 
+    private static string BuildSecuritySignalOrderByClause(string? sortColumn, bool descending)
+    {
+        string dir = descending ? "DESC" : "ASC";
+        return (sortColumn?.ToUpperInvariant() ?? string.Empty) switch
+        {
+            "TIMESTAMP" or "TIMESTAMPUTC" or "TIME" => $"timestamp_utc {dir}, sequence {dir}",
+            "CODE" or "SIGNALCODE" => $"signal_code COLLATE NOCASE {dir}, sequence {dir}",
+            "CATEGORY" => $"category COLLATE NOCASE {dir}, sequence {dir}",
+            "SEVERITY" => $"severity {dir}, sequence {dir}",
+            "TRUST" or "TRUSTLEVEL" => $"trust_level {dir}, sequence {dir}",
+            "SCORE" => $"score {dir}, sequence {dir}",
+            "SUMMARY" => $"summary COLLATE NOCASE {dir}, sequence {dir}",
+            "PROCESS" => $"""
+                CASE
+                    WHEN process_name IS NOT NULL AND length(trim(process_name)) > 0 THEN
+                        CASE WHEN process_id > 0 THEN process_name || ' (' || CAST(process_id AS TEXT) || ')' ELSE process_name END
+                    WHEN process_id > 0 THEN 'PID ' || CAST(process_id AS TEXT)
+                    ELSE '—'
+                END COLLATE NOCASE {dir}, sequence {dir}
+                """,
+            _ => $"sequence {dir}",
+        };
+    }
+
     private static void AddClonedParameters(SqliteCommand target, List<SqliteParameter> source)
     {
         for (int i = 0; i < source.Count; i++)
@@ -3268,27 +4477,6 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         return null;
-    }
-
-    private static bool MatchesProcessLocateKey(TelemetryProcessRecord process, ProcessLocateKey locateKey)
-    {
-        if (locateKey.BootSeq.HasValue && Math.Max(1, process.BootSeq) != locateKey.BootSeq.Value)
-        {
-            return false;
-        }
-
-        if (locateKey.ProcessStartKey.HasValue)
-        {
-            return process.ProcessStartKey == locateKey.ProcessStartKey.Value;
-        }
-
-        if (locateKey.ProcessId.HasValue && locateKey.StartedAtTicks.HasValue)
-        {
-            return process.ProcessId == locateKey.ProcessId.Value
-                && process.StartedAtUtc.UtcTicks == locateKey.StartedAtTicks.Value;
-        }
-
-        return locateKey.ProcessId.HasValue && process.ProcessId == locateKey.ProcessId.Value;
     }
 
     private static long? TryParseLocateLong(string? locateKey, string prefix)

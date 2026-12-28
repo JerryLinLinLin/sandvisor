@@ -134,6 +134,9 @@ internal sealed class ActiveSandboxSession
     private readonly HashSet<string> _watchScheduledTaskNameSet = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<DateTimeOffset> _recentAgentRestartTimestamps = new();
     private readonly List<DateTimeOffset> _recentGuestRebootTimestamps = [];
+    private readonly Queue<(long Timestamp, string Endpoint, bool IsPrivateIp)> _recentWfpBlockedPackets = new();
+    private long _lastWfpBurstSignalTimestamp;
+    private long _lastWfpBreachSignalTimestamp;
     private readonly bool _canSaveVmState;
 
     private SandboxInstanceState _state;
@@ -1847,6 +1850,79 @@ internal sealed class ActiveSandboxSession
         lock (_stateLock)
         {
             return [.. _watchScheduledTaskNames];
+        }
+    }
+
+    public void RecordWfpBlockedPacketAndCheckAlert(
+        string? remoteEndpoint,
+        bool isPrivateIp,
+        long bytesSent,
+        out bool emitBurstSignal,
+        out bool emitBreachSignal)
+    {
+        const int BurstCountThreshold = 10;
+        const int BurstDistinctEndpointThreshold = 5;
+        const int LanBreachThreshold = 5;
+        const long ExfilBytesThreshold = 65_536L;
+        const int MaxWindowEntries = 512;
+
+        emitBurstSignal = false;
+        emitBreachSignal = false;
+
+        long now = Stopwatch.GetTimestamp();
+        TimeSpan window = TimeSpan.FromSeconds(60);
+        string normalizedEndpoint = string.IsNullOrWhiteSpace(remoteEndpoint) ? string.Empty : remoteEndpoint.Trim();
+
+        lock (_stateLock)
+        {
+            while (_recentWfpBlockedPackets.Count > 0
+                && Stopwatch.GetElapsedTime(_recentWfpBlockedPackets.Peek().Timestamp, now) > window)
+            {
+                _ = _recentWfpBlockedPackets.Dequeue();
+            }
+
+            if (_recentWfpBlockedPackets.Count >= MaxWindowEntries)
+            {
+                _ = _recentWfpBlockedPackets.Dequeue();
+            }
+
+            _recentWfpBlockedPackets.Enqueue((now, normalizedEndpoint, isPrivateIp));
+
+            int privateIpCount = 0;
+            var distinctEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach ((_, string ep, bool priv) in _recentWfpBlockedPackets)
+            {
+                if (priv)
+                {
+                    privateIpCount++;
+                }
+
+                if (ep.Length > 0)
+                {
+                    distinctEndpoints.Add(ep);
+                }
+            }
+
+            bool breachTriggered = bytesSent >= ExfilBytesThreshold
+                || string.Equals(normalizedEndpoint, "169.254.169.254", StringComparison.Ordinal)
+                || privateIpCount >= LanBreachThreshold;
+            if (breachTriggered
+                && (_lastWfpBreachSignalTimestamp == 0
+                    || Stopwatch.GetElapsedTime(_lastWfpBreachSignalTimestamp, now) >= window))
+            {
+                _lastWfpBreachSignalTimestamp = now;
+                emitBreachSignal = true;
+            }
+
+            bool burstTriggered = _recentWfpBlockedPackets.Count >= BurstCountThreshold
+                || distinctEndpoints.Count >= BurstDistinctEndpointThreshold;
+            if (burstTriggered
+                && (_lastWfpBurstSignalTimestamp == 0
+                    || Stopwatch.GetElapsedTime(_lastWfpBurstSignalTimestamp, now) >= window))
+            {
+                _lastWfpBurstSignalTimestamp = now;
+                emitBurstSignal = true;
+            }
         }
     }
 

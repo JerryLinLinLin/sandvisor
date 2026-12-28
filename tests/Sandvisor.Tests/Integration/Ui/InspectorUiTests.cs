@@ -32,6 +32,7 @@ using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
 using Sandvisor.Service.Ipc;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -199,7 +200,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.IsInspectorSelected);
             Assert.Equal(ReviewSandboxId, viewModel.Inspector.SelectedSandbox?.SandboxId);
 
-            // 3. Inspector exact 7-tab order (Graph, ProcessTree, Artifacts, Files, Registry, Network, API) + plain sandbox dropdown names.
+            // 3. Inspector exact 6-tab order (Analysis, Graph, Timeline, Artifacts, Report, Events) + plain sandbox dropdown names.
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             List<string> inspectorTabLabels = inspectorView
                 .GetVisualDescendants()
@@ -209,13 +210,12 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 .ToList();
             Assert.Equal(
                 [
+                    Loc.Instance.InspectorTabAnalysis,
                     Loc.Instance.InspectorTabGraph,
-                    Loc.Instance.InspectorTabProcessTree,
+                    Loc.Instance.InspectorTabTimeline,
                     Loc.Instance.InspectorTabArtifacts,
-                    Loc.Instance.InspectorTabFiles,
-                    Loc.Instance.InspectorTabRegistry,
-                    Loc.Instance.InspectorTabNetwork,
-                    Loc.Instance.InspectorTabApi,
+                    Loc.Instance.InspectorTabReport,
+                    Loc.Instance.InspectorTabEvents,
                 ],
                 inspectorTabLabels);
 
@@ -225,7 +225,11 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.DoesNotContain("Offline", s.Name, StringComparison.OrdinalIgnoreCase);
             });
 
-            // 4. Graph Tab: nodes + edges, filter chips, reset layout, poll stability, animation timer lifecycle, node selection -> detail drawer + DumpProcessMemory + Light/Dark screenshots.
+            // 4. Graph Tab: nodes + edges, filter chips, reset layout, poll stability, zero-CPU idle timer vs active drag timer, node selection -> detail drawer + DumpProcessMemory + Light/Dark screenshots.
+            Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+
             Assert.True(viewModel.Inspector.IsTabGraph);
             Assert.True(viewModel.Inspector.HasGraphNodes);
             Assert.NotEmpty(viewModel.Inspector.GraphModel.Edges);
@@ -245,19 +249,32 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.Same(graphBeforePoll, viewModel.Inspector.GraphModel);
 
-            // Switching Inspector tab Graph -> Files -> Graph stops and restarts animation timer cleanly when EnableAnimations == true.
+            // BehaviorGraphCanvas physics timer MUST stay false at rest (0% idle CPU even when EnableAnimations == true),
+            // start during active node drag/collision physics, and stop immediately when leaving Graph tab.
             BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
             Assert.NotNull(graphCanvas);
             Assert.True(viewModel.Inspector.IsAnimationEnabled);
+            Assert.False(graphCanvas.IsAnimationTimerRunning);
+
+            BehaviorGraphNode dragProbeNode = viewModel.Inspector.GraphModel.Nodes.First(n => n.Kind == BehaviorGraphNodeKind.Process && n.IsRoot);
+            Point? dragCanvasOrigin = graphCanvas.TranslatePoint(new Point(0, 0), window);
+            Assert.NotNull(dragCanvasOrigin);
+            Point dragProbeStart = dragCanvasOrigin.Value + graphCanvas.WorldToScreen(dragProbeNode.CurrentPosition);
+            Point dragProbeMove = dragProbeStart + new Point(18, 12);
+            window.MouseDown(dragProbeStart, MouseButton.Left, RawInputModifiers.None);
+            window.MouseMove(dragProbeMove, RawInputModifiers.None);
+            PumpUi(window);
             Assert.True(graphCanvas.IsAnimationTimerRunning);
 
             viewModel.Inspector.SelectTabFilesCommand.Execute(null);
             PumpUi(window);
             Assert.False(graphCanvas.IsAnimationTimerRunning);
+            window.MouseUp(dragProbeMove, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
 
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
-            Assert.True(graphCanvas.IsAnimationTimerRunning);
+            Assert.False(graphCanvas.IsAnimationTimerRunning);
 
             int fullNodeCount = viewModel.Inspector.GraphModel.Nodes.Count;
             viewModel.Inspector.ToggleGraphFilesCommand.Execute(null);
@@ -308,36 +325,26 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 n => n.Kind == BehaviorGraphNodeKind.Registry && string.Equals(n.SubLabel, "Persistence", StringComparison.Ordinal));
 
             Button? offlineScanBtn = inspectorView.FindControl<Button>("OfflineScanButton");
-            Button? exportAllBtn = inspectorView.FindControl<Button>("ExportAllArtifactsButton");
             Assert.NotNull(offlineScanBtn);
+            InspectorArtifactsView artifactsView = FindSingleDescendant<InspectorArtifactsView>(inspectorView);
+            Button? exportAllBtn = artifactsView.FindControl<Button>("ExportAllArtifactsButton");
             Assert.NotNull(exportAllBtn);
 
-            Point? exportLeft1160 = exportAllBtn.TranslatePoint(new Point(0, 0), inspectorView);
-            Point? exportRight1160 = exportAllBtn.TranslatePoint(new Point(exportAllBtn.Bounds.Width, 0), inspectorView);
             Point? scanRight1160 = offlineScanBtn.TranslatePoint(new Point(offlineScanBtn.Bounds.Width, 0), inspectorView);
-            Assert.NotNull(exportLeft1160);
-            Assert.NotNull(exportRight1160);
             Assert.NotNull(scanRight1160);
-            Assert.True(exportAllBtn.Bounds.Width > 100);
-            Assert.True(scanRight1160.Value.X <= exportLeft1160.Value.X + 0.5);
             Assert.True(
-                exportRight1160.Value.X <= inspectorView.Bounds.Width + 0.5,
-                $"ExportAllArtifactsButton clipped at 1160x700: right={exportRight1160.Value.X:F1}, viewWidth={inspectorView.Bounds.Width:F1}");
+                scanRight1160.Value.X <= inspectorView.Bounds.Width + 0.5,
+                $"OfflineScanButton clipped at 1160x700: right={scanRight1160.Value.X:F1}, viewWidth={inspectorView.Bounds.Width:F1}");
 
             window.Width = 820;
             window.Height = 560;
             PumpUi(window);
 
-            Point? exportLeft820 = exportAllBtn.TranslatePoint(new Point(0, 0), inspectorView);
-            Point? exportRight820 = exportAllBtn.TranslatePoint(new Point(exportAllBtn.Bounds.Width, 0), inspectorView);
             Point? scanRight820 = offlineScanBtn.TranslatePoint(new Point(offlineScanBtn.Bounds.Width, 0), inspectorView);
-            Assert.NotNull(exportLeft820);
-            Assert.NotNull(exportRight820);
             Assert.NotNull(scanRight820);
-            Assert.True(scanRight820.Value.X <= exportLeft820.Value.X + 0.5);
             Assert.True(
-                exportRight820.Value.X <= inspectorView.Bounds.Width + 0.5,
-                $"ExportAllArtifactsButton clipped at 820x560: right={exportRight820.Value.X:F1}, viewWidth={inspectorView.Bounds.Width:F1}");
+                scanRight820.Value.X <= inspectorView.Bounds.Width + 0.5,
+                $"OfflineScanButton clipped at 820x560: right={scanRight820.Value.X:F1}, viewWidth={inspectorView.Bounds.Width:F1}");
 
             window.Width = 1160;
             window.Height = 700;
@@ -378,7 +385,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Inspector.HasActiveTabFilters);
             Assert.NotEmpty(viewModel.Inspector.PagedProcesses);
             Assert.All(viewModel.Inspector.PagedProcesses, r => Assert.False(r.IsAlive));
-            viewModel.Inspector.ClearTabFilters(InspectorTab.ProcessTree);
+            viewModel.Inspector.ClearTabFilters(TelemetryPageTab.ProcessTree);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             Assert.False(viewModel.Inspector.HasActiveTabFilters);
             viewModel.Inspector.ProcessSearchText = "powershell";
@@ -390,20 +397,50 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Inspector.ProcessSearchText = string.Empty;
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
 
-            // 6. Files Tab: "Created" -> "新建", 50/page pagination (Page 1 -> Page 2), ALL 7 columns sortable, search + filter, Extract single & all + screenshot.
+            // 6. Files Tab: "Created" -> "新建", 500/page virtualized pagination (Page 1 -> Page 2), ALL 6 columns sortable, search + filter, Extract single & all + screenshot.
             viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
 
-            Assert.Equal(50, viewModel.Inspector.PagedFiles.Count);
+            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorEventsSubTab.Files, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(62, viewModel.Inspector.PagedFiles.Count);
             Assert.Equal(1, viewModel.Inspector.ActivePage);
-            Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
+            Assert.Equal(1, viewModel.Inspector.ActiveTotalPages);
             Assert.Equal(62, viewModel.Inspector.ActiveTotalCount);
-            Assert.False(viewModel.Inspector.CanGoPreviousPage);
-            Assert.True(viewModel.Inspector.CanGoNextPage);
             Assert.Contains(viewModel.Inspector.PagedFiles, f => string.Equals(f.ActionDisplay, "新建", StringComparison.Ordinal));
             Assert.DoesNotContain(viewModel.Inspector.PagedFiles, f => f.ActionDisplay.Contains("释放", StringComparison.Ordinal));
 
+            // Exercise multi-page 500-row virtualized paging (512 files -> Page 1: 500, Page 2: 12 -> Page 1: 500).
+            List<TelemetryFileEvent> bulkFiles = [.. reviewSnapshot.Files];
+            for (int f = 63; f <= 512; f++)
+            {
+                bulkFiles.Add(new TelemetryFileEvent(
+                    Sequence: f,
+                    TimestampUtc: DateTimeOffset.UtcNow.AddSeconds(-600 + f),
+                    Action: "Modified",
+                    Path: $@"C:\Users\admin\AppData\Local\Temp\bulk_{f:000}.tmp",
+                    ProcessName: "7z2409-x64.exe",
+                    ProcessId: 2048,
+                    SizeBytes: 512,
+                    Sha256: null,
+                    CanExtract: false));
+            }
+
+            backend.SetTelemetry(ReviewSandboxId, reviewSnapshot with { Files = bulkFiles, LastSequence = 1000 });
+            await viewModel.Inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            Assert.Equal(500, viewModel.Inspector.PagedFiles.Count);
+            Assert.Equal(1, viewModel.Inspector.ActivePage);
+            Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
+            Assert.Equal(512, viewModel.Inspector.ActiveTotalCount);
+            Assert.False(viewModel.Inspector.CanGoPreviousPage);
+            Assert.True(viewModel.Inspector.CanGoNextPage);
+
             viewModel.Inspector.NextPageCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
             Assert.Equal(2, viewModel.Inspector.ActivePage);
             Assert.Equal(12, viewModel.Inspector.PagedFiles.Count);
@@ -411,9 +448,15 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.False(viewModel.Inspector.CanGoNextPage);
 
             viewModel.Inspector.PreviousPageCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
             Assert.Equal(1, viewModel.Inspector.ActivePage);
-            Assert.Equal(50, viewModel.Inspector.PagedFiles.Count);
+            Assert.Equal(500, viewModel.Inspector.PagedFiles.Count);
+
+            backend.SetTelemetry(ReviewSandboxId, reviewSnapshot);
+            await viewModel.Inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
 
             foreach (string col in new[] { "Timestamp", "Action", "Path", "Process", "Size", "Sequence" })
             {
@@ -452,7 +495,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Inspector.HasActiveTabFilters);
             Assert.NotEmpty(viewModel.Inspector.PagedFiles);
             Assert.All(viewModel.Inspector.PagedFiles, f => Assert.True(f.CanExtract));
-            viewModel.Inspector.ClearTabFilters(InspectorTab.Files);
+            viewModel.Inspector.ClearTabFilters(TelemetryPageTab.Files);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             Assert.False(viewModel.Inspector.HasActiveTabFilters);
             viewModel.Inspector.FileSearchText = "updater.dll";
@@ -483,7 +526,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Inspector.HasActiveTabFilters);
             Assert.NotEmpty(viewModel.Inspector.PagedRegistry);
             Assert.All(viewModel.Inspector.PagedRegistry, r => Assert.True(r.IsPersistence));
-            viewModel.Inspector.ClearTabFilters(InspectorTab.Registry);
+            viewModel.Inspector.ClearTabFilters(TelemetryPageTab.Registry);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             Assert.False(viewModel.Inspector.HasActiveTabFilters);
 
@@ -504,7 +547,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Inspector.HasActiveTabFilters);
             Assert.NotEmpty(viewModel.Inspector.PagedNetwork);
             Assert.All(viewModel.Inspector.PagedNetwork, n => Assert.True(n.IsBlocked));
-            viewModel.Inspector.ClearTabFilters(InspectorTab.Network);
+            viewModel.Inspector.ClearTabFilters(TelemetryPageTab.Network);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             Assert.False(viewModel.Inspector.HasActiveTabFilters);
 
@@ -606,8 +649,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             @"\Device\HarddiskVolume3\Windows\Temp\internal.dat",
             "installer.exe", 2048, 256, null, CanExtract: false, TelemetrySource.LiveKernel));
 
-        // 5. 54 more surviving concrete artifacts (total surviving = 56 -> Page 1: 50, Page 2: 6).
-        for (int i = 1; i <= 54; i++)
+        // 5. 510 more surviving concrete artifacts (total surviving = 512 -> Page 1: 500, Page 2: 12).
+        for (int i = 1; i <= 510; i++)
         {
             bool extractable = i <= 40;
             artifactFiles.Add(new TelemetryFileEvent(
@@ -641,6 +684,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.NavigateInspectorCommand.Execute(null);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
@@ -699,15 +743,16 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Equal(1.0, graphCanvas.ZoomScale, precision: 3);
             Assert.Equal("100%", viewModel.Inspector.ZoomDisplayText);
 
-            // 3. Dedicated Artifacts (衍生物) Tab: deduplication, transient .tmp exclusion, Name asc default sort, ALL 6 cols sortable, search, filter, 50/page pagination, single-row extract + screenshot.
+            // 3. Dedicated Artifacts (衍生物) Tab: deduplication, transient .tmp exclusion, Name asc default sort, ALL 6 cols sortable, search, filter, 500/page pagination, single-row extract + screenshot.
             viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
 
             Assert.True(viewModel.Inspector.IsTabArtifacts);
             Assert.Equal(ArtifactSortColumn.Name, viewModel.Inspector.ArtifactSortColumn);
             Assert.False(viewModel.Inspector.ArtifactSortDescending);
-            Assert.Equal(56, viewModel.Inspector.ActiveTotalCount);
-            Assert.Equal(50, viewModel.Inspector.PagedArtifacts.Count);
+            Assert.Equal(512, viewModel.Inspector.ActiveTotalCount);
+            Assert.Equal(500, viewModel.Inspector.PagedArtifacts.Count);
             Assert.Equal(1, viewModel.Inspector.ActivePage);
             Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
             Assert.True(viewModel.Inspector.CanGoNextPage);
@@ -722,9 +767,10 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // Transient .tmp must NOT exist in Artifacts across either page, while remaining visible in Files tab!
             Assert.DoesNotContain(viewModel.Inspector.PagedArtifacts, a => a.FileName.Contains("scratch_ephemeral", StringComparison.OrdinalIgnoreCase));
             viewModel.Inspector.NextPageCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
             Assert.Equal(2, viewModel.Inspector.ActivePage);
-            Assert.Equal(6, viewModel.Inspector.PagedArtifacts.Count);
+            Assert.Equal(12, viewModel.Inspector.PagedArtifacts.Count);
             Assert.DoesNotContain(viewModel.Inspector.PagedArtifacts, a => a.FileName.Contains("scratch_ephemeral", StringComparison.OrdinalIgnoreCase));
             viewModel.Inspector.PreviousPageCommand.Execute(null);
             PumpUi(window);
@@ -776,7 +822,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.NotEmpty(viewModel.Inspector.PagedArtifacts);
             Assert.All(viewModel.Inspector.PagedArtifacts, a => Assert.True(a.CanExtract));
 
-            viewModel.Inspector.ClearTabFilters(InspectorTab.Artifacts);
+            viewModel.Inspector.ClearTabFilters(TelemetryPageTab.Artifacts);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             Assert.False(viewModel.Inspector.HasActiveTabFilters);
             viewModel.Inspector.ArtifactSearchText = "alpha_drop";
@@ -941,6 +987,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.NavigateInspectorCommand.Execute(null);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
@@ -1204,60 +1251,60 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 TelemetrySource.LiveKernel));
         }
 
-        // Put target extractable file on Page 3 (Sequence 118, index 117 when sorted asc by Sequence -> Page 3, row 17).
-        var files = new List<TelemetryFileEvent>(125);
-        for (int i = 1; i <= 125; i++)
+        // Put target extractable file on Page 3 (Sequence 1018 -> index 1017 at PageSize=500 -> Page 3).
+        var files = new List<TelemetryFileEvent>(1050);
+        for (int i = 1; i <= 1050; i++)
         {
-            bool isTarget = i == 118;
+            bool isTarget = i == 1018;
             files.Add(new TelemetryFileEvent(
                 Sequence: i,
-                TimestampUtc: now.AddSeconds(-130 + i),
+                TimestampUtc: now.AddSeconds(-1100 + i),
                 ProcessId: isTarget ? 2042 : 1001,
                 ProcessName: isTarget ? "AppInstaller.exe" : "rufus-4.15.exe",
                 Action: isTarget ? "Created" : "Modified",
                 Path: isTarget
                     ? @"C:\Users\admin\AppData\Local\SandvisorDrop\installed-payload.bin"
-                    : $@"C:\Users\admin\AppData\Local\Temp\stage-{i:000}.tmp",
+                    : $@"C:\Users\admin\AppData\Local\Temp\stage-{i:0000}.tmp",
                 SizeBytes: isTarget ? 2_457_600 : 1024 * i,
                 Sha256: isTarget ? "a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef" : null,
                 CanExtract: isTarget,
                 Source: TelemetrySource.LiveKernel));
         }
 
-        // Put a very long persistence Registry key on Page 3 (Sequence 112) to test both truncation/no-overflow AND Page 3 jump!
-        var registry = new List<TelemetryRegistryEvent>(120);
-        for (int i = 1; i <= 120; i++)
+        // Put a very long persistence Registry key on Page 3 (Sequence 1012 at PageSize=500) to test both truncation/no-overflow AND Page 3 jump!
+        var registry = new List<TelemetryRegistryEvent>(1040);
+        for (int i = 1; i <= 1040; i++)
         {
-            bool isPersistenceTarget = i == 112;
+            bool isPersistenceTarget = i == 1012;
             registry.Add(new TelemetryRegistryEvent(
                 Sequence: i,
-                TimestampUtc: now.AddSeconds(-125 + i),
+                TimestampUtc: now.AddSeconds(-1100 + i),
                 ProcessId: 2042,
                 ProcessName: "AppInstaller.exe",
                 Action: "SetValue",
                 KeyPath: isPersistenceTarget
                     ? @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\VeryLongSandvisorPersistenceEntryNameThatMustNeverOverflowIntoSourceProcessColumn"
-                    : $@"HKCU\Software\SandvisorTest\SubKey\Section_{i:000}\VeryLongRegistryPathSegmentForTruncationVerification",
-                ValueName: isPersistenceTarget ? "SandvisorAutoStartPayload" : $"SettingValue_{i:000}",
+                    : $@"HKCU\Software\SandvisorTest\SubKey\Section_{i:0000}\VeryLongRegistryPathSegmentForTruncationVerification",
+                ValueName: isPersistenceTarget ? "SandvisorAutoStartPayload" : $"SettingValue_{i:0000}",
                 ValueData: @"C:\Users\admin\AppData\Local\SandvisorDrop\installed-payload.bin --silent",
                 IsPersistence: isPersistenceTarget,
                 Source: TelemetrySource.LiveKernel));
         }
 
-        // Put a blocked network event on Page 2 (Sequence 58).
-        var network = new List<TelemetryNetworkEvent>(65);
-        for (int i = 1; i <= 65; i++)
+        // Put a blocked network event on Page 2 (Sequence 518 at PageSize=500).
+        var network = new List<TelemetryNetworkEvent>(540);
+        for (int i = 1; i <= 540; i++)
         {
-            bool isBlockedTarget = i == 58;
+            bool isBlockedTarget = i == 518;
             network.Add(new TelemetryNetworkEvent(
                 Sequence: i,
-                TimestampUtc: now.AddSeconds(-70 + i),
+                TimestampUtc: now.AddSeconds(-600 + i),
                 ProcessId: 2042,
                 ProcessName: "AppInstaller.exe",
                 Protocol: "TCP",
                 RemoteEndpoint: isBlockedTarget ? "192.168.1.50" : $"203.0.113.{(i % 200) + 1}",
                 RemotePort: (ushort)(isBlockedTarget ? 445 : 443),
-                DomainName: isBlockedTarget ? "lan-nas.internal.local" : $"cdn-{i:00}.example.net",
+                DomainName: isBlockedTarget ? "lan-nas.internal.local" : $"cdn-{i:000}.example.net",
                 BytesSent: 512 * i,
                 IsBlocked: isBlockedTarget,
                 Source: TelemetrySource.LiveKernel));
@@ -1274,7 +1321,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Files: files,
             Registry: registry,
             Network: network,
-            LastSequence: 500);
+            LastSequence: 1200);
 
         // Start with 0 sandboxes first to verify Inspector empty state, then switch to populated state!
         SandvisorStateDocument emptySandboxState = seedState with { Sandboxes = [] };
@@ -1424,13 +1471,15 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             ComboBox sandboxCombo = inspectorView.FindControl<ComboBox>("InspectorSandboxComboBox")!;
             StackPanel emptyState = inspectorView.FindControl<StackPanel>("InspectorEmptySandboxesState")!;
+            Grid detailStage = inspectorView.FindControl<Grid>("InspectorDetailStage")!;
             Grid activeWorkspace = inspectorView.FindControl<Grid>("InspectorActiveWorkspace")!;
 
             Assert.False(viewModel.Inspector.HasSandboxes);
             Assert.True(viewModel.Inspector.HasNoSandboxes);
             Assert.False(sandboxCombo.IsEnabled);
             Assert.True(emptyState.IsVisible);
-            Assert.False(activeWorkspace.IsVisible);
+            Assert.False(detailStage.IsVisible);
+            Assert.False(activeWorkspace.IsEffectivelyVisible);
             CaptureIfRequested(window, screenshotDir, "r2-inspector-empty-light.png");
 
             viewModel.Settings.SetThemeDarkCommand.Execute(null);
@@ -1490,6 +1539,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Inspector.ShowOverviewStage);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
             inspectorView = FindSingleDescendant<InspectorView>(window);
@@ -1502,8 +1552,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.False(emptyState.IsVisible);
             Assert.True(activeWorkspace.IsVisible);
 
-            // Select the Page-3 File graph node (file:118) while on Graph tab -> "查看详情" visible at top of drawer.
-            BehaviorGraphNode fileNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "file:118");
+            // Select the Page-3 File graph node (file:1018) while on Graph tab -> "查看详情" visible at top of drawer.
+            BehaviorGraphNode fileNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "file:1018");
             viewModel.Inspector.SelectGraphNode(fileNode);
             PumpUi(window);
 
@@ -1526,38 +1576,42 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // Set stale filter + search on Files tab before jumping -> jump clears them, closes Graph drawer, highlights Page 3 row WITHOUT opening Files drawer!
             viewModel.Inspector.FileSearchText = "nonexistent-filter-text";
             viewModel.Inspector.SetTabFilterGroup(
-                InspectorTab.Files,
+                TelemetryPageTab.Files,
                 new TelemetryFilterGroup(
                     TelemetryFilterLogic.And,
                     [new TelemetryFilterCondition("Action", TelemetryFilterOperator.Equals, "Deleted")]));
-            Assert.True(viewModel.Inspector.HasActiveFilterForTab(InspectorTab.Files));
+            Assert.True(viewModel.Inspector.HasActiveFilterForTab(TelemetryPageTab.Files));
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Files, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorEventsSubTab.Files, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.True(viewModel.Inspector.IsTabFiles);
             Assert.Equal(string.Empty, viewModel.Inspector.FileSearchText);
             Assert.False(viewModel.Inspector.HasActiveTabFilters);
-            Assert.Null(viewModel.Inspector.GetTabFilterGroup(InspectorTab.Files));
+            Assert.Null(viewModel.Inspector.GetTabFilterGroup(TelemetryPageTab.Files));
             Assert.Equal(3, viewModel.Inspector.ActivePage);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
             Assert.False(viewModel.Inspector.CanJumpToSelectedDetailTable);
-            InspectorFileRow jumpedFileRow = Assert.Single(viewModel.Inspector.PagedFiles, r => r.Sequence == 118);
+            InspectorFileRow jumpedFileRow = Assert.Single(viewModel.Inspector.PagedFiles, r => r.Sequence == 1018);
             Assert.True(jumpedFileRow.IsSelected);
             CaptureIfRequested(window, screenshotDir, "r2-inspector-files-light.png");
 
-            // Jump from Graph persistence Registry node (reg:112) -> lands on Registry tab Page 3 highlighted without drawer; clicking row opens drawer with Process Path!
+            // Jump from Graph persistence Registry node (reg:1012) -> lands on Registry sub-tab Page 3 highlighted without drawer; clicking row opens drawer with Process Path!
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
-            BehaviorGraphNode regNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "reg:112");
+            BehaviorGraphNode regNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "reg:1012");
             viewModel.Inspector.SelectGraphNode(regNode);
             PumpUi(window);
             Assert.True(viewModel.Inspector.CanJumpToSelectedDetailTable);
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Registry, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorEventsSubTab.Registry, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.True(viewModel.Inspector.IsTabRegistry);
             Assert.Equal(3, viewModel.Inspector.ActivePage);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
-            InspectorRegistryRow jumpedRegRow = Assert.Single(viewModel.Inspector.PagedRegistry, r => r.Sequence == 112);
+            InspectorRegistryRow jumpedRegRow = Assert.Single(viewModel.Inspector.PagedRegistry, r => r.Sequence == 1012);
             Assert.True(jumpedRegRow.IsSelected);
             viewModel.Inspector.SelectRegistryRowCommand.Execute(jumpedRegRow);
             PumpUi(window);
@@ -1568,12 +1622,12 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             // Verify Registry column resize & MinWidth clamping + ResetToAutoFit.
             double origKeyWidth = viewModel.Inspector.RegistryColumns.Col3;
-            viewModel.Inspector.ResizeTableColumn(InspectorTab.Registry, 3, 140.0);
+            viewModel.Inspector.ResizeTableColumn(TelemetryPageTab.Registry, 3, 140.0);
             Assert.True(viewModel.Inspector.RegistryColumns.HasUserResized);
             Assert.Equal(Math.Round(origKeyWidth + 140.0, 1), viewModel.Inspector.RegistryColumns.Col3);
-            viewModel.Inspector.ResizeTableColumn(InspectorTab.Registry, 0, -500.0);
+            viewModel.Inspector.ResizeTableColumn(TelemetryPageTab.Registry, 0, -500.0);
             Assert.Equal(viewModel.Inspector.RegistryColumns.GetMinWidth(0), viewModel.Inspector.RegistryColumns.Col0);
-            viewModel.Inspector.ResetTableColumns(InspectorTab.Registry);
+            viewModel.Inspector.ResetTableColumns(TelemetryPageTab.Registry);
             Assert.False(viewModel.Inspector.RegistryColumns.HasUserResized);
             PumpUi(window);
 
@@ -1584,17 +1638,19 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Settings.SetThemeLightCommand.Execute(null);
             PumpUi(window);
 
-            // Jump from Graph blocked Network node (net:58) -> lands on Network tab Page 2 highlighted without drawer; clicking row opens drawer with Process Path!
+            // Jump from Graph blocked Network node (net:518) -> lands on Network sub-tab Page 2 highlighted without drawer; clicking row opens drawer with Process Path!
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
-            BehaviorGraphNode netNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "net:58");
+            BehaviorGraphNode netNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "net:518");
             viewModel.Inspector.SelectGraphNode(netNode);
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Network, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorEventsSubTab.Network, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.True(viewModel.Inspector.IsTabNetwork);
             Assert.Equal(2, viewModel.Inspector.ActivePage);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
-            InspectorNetworkRow jumpedNetRow = Assert.Single(viewModel.Inspector.PagedNetwork, r => r.Sequence == 58);
+            InspectorNetworkRow jumpedNetRow = Assert.Single(viewModel.Inspector.PagedNetwork, r => r.Sequence == 518);
             Assert.True(jumpedNetRow.IsSelected);
             viewModel.Inspector.SelectNetworkRowCommand.Execute(jumpedNetRow);
             PumpUi(window);
@@ -1634,17 +1690,17 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             [@"C:\Windows\System32\notepad.exe"] = notepadIcon!,
         };
 
-        List<TelemetryFileEvent> files = new(115);
-        for (int i = 1; i <= 115; i++)
+        List<TelemetryFileEvent> files = new(1015);
+        for (int i = 1; i <= 1015; i++)
         {
-            bool isTarget = i == 108;
+            bool isTarget = i == 1008;
             files.Add(new TelemetryFileEvent(
                 Sequence: i,
-                TimestampUtc: now.AddSeconds(-120 + i),
+                TimestampUtc: now.AddSeconds(-1100 + i),
                 Action: isTarget ? "Created" : "Modified",
                 Path: isTarget
                     ? @"C:\Users\admin\Downloads\dropped_tool.exe"
-                    : $@"C:\Users\admin\AppData\Local\Temp\chunk-{i:000}.dat",
+                    : $@"C:\Users\admin\AppData\Local\Temp\chunk-{i:0000}.dat",
                 ProcessName: isTarget ? "notepad.exe" : "explorer.exe",
                 ProcessId: isTarget ? 2100 : 1100,
                 SizeBytes: isTarget ? 131072 : 512 * i,
@@ -1669,13 +1725,13 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Files: files,
             Registry:
             [
-                new(201, now.AddSeconds(-30), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "ToolEntry", @"C:\Users\admin\Downloads\dropped_tool.exe", "notepad.exe", 2100, IsPersistence: true),
+                new(1201, now.AddSeconds(-30), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "ToolEntry", @"C:\Users\admin\Downloads\dropped_tool.exe", "notepad.exe", 2100, IsPersistence: true),
             ],
             Network:
             [
-                new(301, now.AddSeconds(-15), "TCP", "192.168.1.50", "nas.local", 445, "notepad.exe", 2100, IsBlocked: true, BytesSent: 1024),
+                new(1301, now.AddSeconds(-15), "TCP", "192.168.1.50", "nas.local", 445, "notepad.exe", 2100, IsBlocked: true, BytesSent: 1024),
             ],
-            LastSequence: 301,
+            LastSequence: 1301,
             ProcessIconsBase64: iconMap);
 
         var backend = new RecordingBackendClient(seed, seedRunning);
@@ -1737,7 +1793,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // 3. Graph "查看详情" closes Graph drawer, lands on Page 3 with target row highlighted (IsSelected=true) and target drawer CLOSED!
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
-            BehaviorGraphNode targetFileNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "file:108");
+            BehaviorGraphNode targetFileNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Id == "file:1008");
             viewModel.Inspector.SelectGraphNode(targetFileNode);
             PumpUi(window);
             Assert.True(viewModel.Inspector.HasDetailDrawer);
@@ -1745,11 +1801,13 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
-            Assert.Equal(InspectorTab.Files, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorEventsSubTab.Files, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.True(viewModel.Inspector.IsTabFiles);
             Assert.Equal(3, viewModel.Inspector.ActivePage);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
             Assert.Null(viewModel.Inspector.SelectedGraphNodeId);
-            InspectorFileRow highlighted = Assert.Single(viewModel.Inspector.PagedFiles, f => f.Sequence == 108);
+            InspectorFileRow highlighted = Assert.Single(viewModel.Inspector.PagedFiles, f => f.Sequence == 1008);
             Assert.True(highlighted.IsSelected);
             CaptureIfRequested(window, screenshotDir, "r3-inspector-graph-jump-highlight-light.png");
 
@@ -2677,7 +2735,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.NotNull(columnFilterPopover);
             columnFilterPopover.PlacementTarget = actionFilterBtn;
 
-            viewModel.Inspector.OpenColumnFilter(InspectorTab.Files, "Action");
+            viewModel.Inspector.OpenColumnFilter(TelemetryPageTab.Files, "Action");
             Assert.True(viewModel.Inspector.IsColumnFilterPopoverOpen);
             InspectorColumnPopoverCheckItem createdOption = Assert.Single(
                 viewModel.Inspector.ColumnFilterEnumItems,
@@ -2940,7 +2998,9 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.ProcessTree, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorEventsSubTab.Processes, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.True(viewModel.Inspector.IsTabProcessTree);
             Assert.Null(viewModel.Inspector.SelectedDetail);
             InspectorProcessRow selectedOld = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.NodeKey == "proc:k:7001");
             InspectorProcessRow selectedNew = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.NodeKey == "proc:k:7002");
@@ -3741,7 +3801,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.False(viewModel.Inspector.HasDetailDrawer);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
-            ItemsControl apiItemsControl = Assert.IsType<ItemsControl>(inspectorView.FindControl<ItemsControl>("ApiItemsControl"));
+            InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
+            ListBox apiItemsControl = Assert.IsType<ListBox>(eventsView.FindControl<ListBox>("ApiItemsList"));
             Assert.True(apiItemsControl.IsVisible);
             List<Border> renderedRows = apiItemsControl
                 .GetVisualDescendants()
@@ -4049,6 +4110,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.NavigateInspectorCommand.Execute(null);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
             // 1. Behavior Graph (Scheme 1): red stroke + count=4 on sv_test_option_a_x64, count=0 on Go probe (GoTlsCaptured is informational!).
@@ -4683,7 +4745,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.False(viewModel.Inspector.HasOverviewSearchText);
                 Assert.Equal(4, viewModel.Inspector.RunningOverviewSandboxes.Count);
 
-                // 4. Single-click specimen -> enters Level 2 Detail View with Back button + Icon Dropdown + Graph running.
+                // 4. Single-click specimen -> enters Level 2 Detail View (Analysis default) with Back button + Icon Dropdown.
+                //    Graph physics timer stays false at idle (0% CPU at rest) and starts strictly during active drag/physics.
                 viewModel.Inspector.OpenSandboxDetailCommand.Execute(pdfOpt);
                 await viewModel.Inspector.RefreshTelemetryAsync();
                 PumpUi(window);
@@ -4691,7 +4754,25 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.True(viewModel.Inspector.IsDetailMode);
                 Assert.True(viewModel.Inspector.ShowDetailStage);
                 Assert.Equal(pPdf.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+                Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+                Assert.False(graphCanvas.IsAnimationTimerRunning);
+
+                viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+                PumpUi(window);
+                Assert.False(graphCanvas.IsAnimationTimerRunning);
+
+                BehaviorGraphNode dragNode = viewModel.Inspector.GraphModel.Nodes.First(n => n.Kind == BehaviorGraphNodeKind.Process);
+                Point? canvasOriginForDrag = graphCanvas.TranslatePoint(new Point(0, 0), window);
+                Assert.NotNull(canvasOriginForDrag);
+                Point dragStart = canvasOriginForDrag.Value + graphCanvas.WorldToScreen(dragNode.CurrentPosition);
+                Point dragEnd = dragStart + new Point(20, 12);
+                window.MouseDown(dragStart, MouseButton.Left, RawInputModifiers.None);
+                window.MouseMove(dragEnd, RawInputModifiers.None);
+                PumpUi(window);
                 Assert.True(graphCanvas.IsAnimationTimerRunning);
+                window.MouseUp(dragEnd, MouseButton.Left, RawInputModifiers.None);
+                PumpUi(window);
+
                 Button backBtn = Assert.IsType<Button>(inspectorView.FindControl<Button>("InspectorBackToOverviewButton"));
                 Assert.True(backBtn.IsVisible);
                 CaptureIfRequested(window, screenshotDir, "inspector-detail-with-back-light.png");
@@ -4793,6 +4874,365 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 {
                 }
             }
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task InspectorSixTabWorkspaceAnalysisNeutralStatesRadarsTimelineReportEventsAndForensicHoldEndToEnd()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        DateTimeOffset t0 = new(2026, 12, 24, 10, 0, 0, TimeSpan.Zero);
+        SandvisorStateDocument baseSeed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+
+        // Configure 3 sandboxes covering all 3 Analysis neutral states + active scored state:
+        // - ReviewSandboxId (running, monitored): starts waiting-for-data -> transitions to active scored + ForensicHold!
+        // - TriageSandboxId (stopped, unmonitored): AnalysisUnmonitoredState.
+        // - DevSandboxId (stopped, monitored, legacy raw rows with 0 slices): AnalysisLegacyUnscoredState.
+        List<SandboxProfile> profiles = [.. baseSeed.Sandboxes];
+        profiles[1] = profiles[1] with { EnableBehaviorMonitoring = false };
+        profiles[2] = profiles[2] with { EnableBehaviorMonitoring = true };
+        SandvisorStateDocument seed = baseSeed with { Sandboxes = profiles };
+
+        var backend = new RecordingBackendClient(seed, [CreateSeedRunning()[0]]);
+
+        // Waiting-for-data empty running snapshot initially on ReviewSandboxId.
+        backend.SetTelemetry(
+            ReviewSandboxId,
+            new SandboxTelemetrySnapshot(
+                SandboxId: ReviewSandboxId,
+                SandboxName: "7-Zip Review Lab",
+                IsRunning: true,
+                CanOfflineScan: true,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes: [],
+                Files: [],
+                Registry: [],
+                Network: [],
+                LastSequence: 0,
+                IsMonitoringEnabled: true));
+
+        // Legacy v5 unscored stopped sandbox on DevSandboxId (raw rows present, no slices).
+        backend.SetTelemetry(
+            DevSandboxId,
+            CreateStoppedTelemetrySnapshot(DevSandboxId, "Dev Workspace") with
+            {
+                Processes =
+                [
+                    new TelemetryProcessRecord(
+                        ProcessId: 1200,
+                        ParentProcessId: 400,
+                        ImageName: "legacy_tool.exe",
+                        ImagePath: @"C:\Tools\legacy_tool.exe",
+                        CommandLine: "legacy_tool.exe --run",
+                        StartedAtUtc: t0.AddMinutes(-10),
+                        ExitedAtUtc: t0.AddMinutes(-9),
+                        ExitCode: 0,
+                        IsAlive: false,
+                        IsTrackedRoot: true,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 12001ul),
+                ],
+                Files =
+                [
+                    new TelemetryFileEvent(
+                        Sequence: 1,
+                        TimestampUtc: t0.AddMinutes(-10),
+                        Action: "Created",
+                        Path: @"C:\Users\admin\Desktop\legacy_output.txt",
+                        ProcessName: "legacy_tool.exe",
+                        ProcessId: 1200,
+                        SizeBytes: 128,
+                        Sha256: null,
+                        CanExtract: false,
+                        Source: TelemetrySource.LiveKernel,
+                        ProcessStartKey: 12001ul),
+                ],
+                LastSequence = 1,
+                IsMonitoringEnabled = true,
+            });
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
+            InspectorReportView reportView = FindSingleDescendant<InspectorReportView>(inspectorView);
+            InspectorTimelineView timelineView = FindSingleDescendant<InspectorTimelineView>(inspectorView);
+            InspectorArtifactsView artifactsView = FindSingleDescendant<InspectorArtifactsView>(inspectorView);
+            InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
+
+            // 1. Analysis Neutral State 2: Monitored with 0 events -> Waiting for data (NEVER false-safe Green 100).
+            Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+            Assert.True(viewModel.Inspector.ShowAnalysisWaitingData);
+            Assert.False(viewModel.Inspector.ShowAnalysisActive);
+            Assert.Null(viewModel.Inspector.AnalysisCurrentScore);
+            Assert.True(analysisView.FindControl<StackPanel>("AnalysisWaitingDataState")!.IsVisible);
+
+            // 2. Analysis Neutral State 1: Unmonitored sandbox.
+            viewModel.Inspector.SelectSandboxById(TriageSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowAnalysisUnmonitored);
+            Assert.True(analysisView.FindControl<StackPanel>("AnalysisUnmonitoredState")!.IsVisible);
+
+            // 3. Analysis Neutral State 3: Legacy v5 unscored stopped sandbox.
+            viewModel.Inspector.SelectSandboxById(DevSandboxId);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowAnalysisLegacyUnscored);
+            Assert.True(analysisView.FindControl<StackPanel>("AnalysisLegacyUnscoredState")!.IsVisible);
+
+            // 4. Populate active scored telemetry (including 505 Files + Signals + Forensic Hold) on ReviewSandboxId!
+            List<TelemetryFileEvent> bigFiles = new(505);
+            for (int i = 1; i <= 505; i++)
+            {
+                bigFiles.Add(new TelemetryFileEvent(
+                    Sequence: i,
+                    TimestampUtc: t0.AddSeconds(i * 0.05),
+                    Action: i == 1 ? "Created" : "Modified",
+                    Path: $@"C:\Users\admin\Documents\doc_{i:000}.locked",
+                    ProcessName: "locker.exe",
+                    ProcessId: 4001,
+                    SizeBytes: 4096,
+                    Sha256: null,
+                    CanExtract: i <= 3,
+                    Source: TelemetrySource.LiveKernel,
+                    ProcessStartKey: 9001ul));
+            }
+
+            List<TelemetrySecuritySignal> signals =
+            [
+                new(601, t0.AddSeconds(26), "DirectSyscallDetected", "SyscallMonitor", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, 98, "Direct syscall observed", null, "locker.exe", 4001, 9001ul, TelemetrySource.UserApiHook),
+                new(602, t0.AddSeconds(27), "EtwEventWritePatched", "Integrity", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.HostVerified, 95, "Host-verified ETW patch", null, "locker.exe", 4001, 9001ul, TelemetrySource.HostAudit),
+            ];
+
+            List<TelemetryApiEvent> apis =
+            [
+                new(603, t0.AddSeconds(28), 0x0501u, "Crypto", "BCryptEncrypt", "bcrypt.dll", "len=4096", "0x00000000", "locker.exe", 4001, 4004, 9001ul, 1u, "locker.exe+0x1200", 0u, null, TelemetrySource.UserApiHook),
+            ];
+
+            backend.SetTelemetry(
+                ReviewSandboxId,
+                new SandboxTelemetrySnapshot(
+                    SandboxId: ReviewSandboxId,
+                    SandboxName: "7-Zip Review Lab",
+                    IsRunning: true,
+                    CanOfflineScan: true,
+                    HasOfflineScan: false,
+                    LastOfflineScanUtc: null,
+                    Processes:
+                    [
+                        new(4001, 1000, "locker.exe", @"C:\Samples\locker.exe", "locker.exe --encrypt", t0, IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 9001ul),
+                    ],
+                    Files: bigFiles,
+                    Registry:
+                    [
+                        new(604, t0.AddSeconds(29), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "Locker", @"C:\Samples\locker.exe", "locker.exe", 4001, IsPersistence: true),
+                    ],
+                    Network:
+                    [
+                        new(605, t0.AddSeconds(30), "TCP", "198.51.100.77", "c2.invalid", 443, "locker.exe", 4001, IsBlocked: true, BytesSent: 256),
+                    ],
+                    LastSequence: 605,
+                    IsMonitoringEnabled: true,
+                    ApiEvents: apis,
+                    SecuritySignals: signals));
+
+            List<DetectionFindingDto> findings =
+            [
+                new("f-spec-1", 1, AstaRuleLayer.Specific, "Specific.Ransomware.VssDeleteThenMassWrite", "g-ransom", "t-1", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, "Shadow copy deletion followed by mass encryption", "vssadmin delete shadows", ["T1490", "T1486"], 1, t0.AddSeconds(5), t0.AddSeconds(25), "locker.exe", 4001, IsStrong: true),
+                new("f-hook-1", 1, AstaRuleLayer.ApiHook, "Hooks.Crypto.MassEncrypt", "g-hook", "t-1", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, "Rapid BCryptEncrypt calls", "len=4096", ["T1486"], 4, t0.AddSeconds(10), t0.AddSeconds(28), "locker.exe", 4001),
+                new("f-gen-1", 1, AstaRuleLayer.Generic, "System.Persistence.RunKey", "g-run", "t-1", TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, "Run key persistence", "HKCU Run", ["T1547.001"], 1, t0.AddSeconds(29), t0.AddSeconds(29), "locker.exe", 4001),
+                new("f-cust-1", 1, AstaRuleLayer.Custom, "Custom.Lab.LockerExt", "g-custom", "t-1", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, "Custom .locked extension rule", ".locked", ["T1486"], 1, t0.AddSeconds(20), t0.AddSeconds(25), "locker.exe", 4001),
+            ];
+
+            backend.SetDetectionAnalysis(
+                ReviewSandboxId,
+                new DetectionAnalysisResponse(
+                    SandboxId: ReviewSandboxId,
+                    BootSeq: 1,
+                    AnalysisRevision: 1,
+                    HasData: true,
+                    IsLegacyUnscored: false,
+                    CurrentSafetyScore: 18,
+                    LowestSafetyScore: 18,
+                    LowestSafetyScoreElapsedSec: 25.0,
+                    Verdict: DetectionVerdict.Malicious,
+                    HardCeiling: 30,
+                    HasCoverageGap: false,
+                    CoverageGapReason: null,
+                    ActiveElapsedSec: 30.0,
+                    BenignRadarAxes: DetectionRadarAxes.BenignKeys.Select(static k => new DetectionRadarAxisDto(k, 5)).ToList(),
+                    MaliciousRadarAxes: DetectionRadarAxes.MaliciousKeys.Select(k => new DetectionRadarAxisDto(k, k == DetectionRadarAxes.Ransomware ? 96 : 12, k == DetectionRadarAxes.Ransomware)).ToList(),
+                    AttckHits:
+                    [
+                        new("T1490", "Impact", TelemetrySignalSeverity.Critical, 1, ["f-spec-1"]),
+                        new("T1486", "Impact", TelemetrySignalSeverity.Critical, 3, ["f-spec-1", "f-hook-1", "f-cust-1"]),
+                    ],
+                    Slices:
+                    [
+                        new(0, t0, t0.AddSeconds(10), 10.0, 72, -28, false, null, "Asta", [new("System.Persistence.RunKey", AstaRuleLayer.Generic, TelemetrySignalSeverity.Medium, 12.0, "Run key persistence")]),
+                        new(1, t0.AddSeconds(10), t0.AddSeconds(30), 30.0, 18, -54, false, null, "Asta+Julius", [new("Specific.Ransomware.VssDeleteThenMassWrite", AstaRuleLayer.Specific, TelemetrySignalSeverity.Critical, 60.0, "Shadow copy deletion")]),
+                    ],
+                    Findings: findings,
+                    ActiveDecisionModelName: "Built-in Offline Baseline",
+                    IsUsingOfflineBaseline: true));
+
+            backend.SetForensicHold(ReviewSandboxId, "Irreversible high-risk ransomware activity detected.");
+
+            viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
+            await viewModel.Inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            // ForensicHoldBanner renders cleanly when Forensic Hold is active.
+            Border forensicBanner = Assert.IsType<Border>(inspectorView.FindControl<Border>("ForensicHoldBanner"));
+            Assert.True(viewModel.Inspector.ShowForensicHoldBanner);
+            Assert.True(forensicBanner.IsVisible);
+
+            // Active Analysis tab: Score 18, dual 6-axis radars, 2 slices, drivers, ATT&CK hits.
+            Assert.True(viewModel.Inspector.ShowAnalysisActive);
+            Assert.True(analysisView.FindControl<Grid>("AnalysisActiveWorkspace")!.IsVisible);
+            Assert.Equal(18, viewModel.Inspector.AnalysisCurrentScore);
+            Assert.Equal(6, viewModel.Inspector.BenignRadarAxes.Count);
+            Assert.Equal(6, viewModel.Inspector.MaliciousRadarAxes.Count);
+            Assert.Equal(2, viewModel.Inspector.AnalysisScorePoints.Count);
+            Assert.Equal(2, viewModel.Inspector.AnalysisAttckHits.Count);
+            Assert.NotEmpty(viewModel.Inspector.SelectedPointDrivers);
+
+            // 5. Graph tab: GraphRenderCache rebuilds cleanly across Light -> Dark -> Light, 0 idle timer, active drag timer.
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+            BehaviorGraphCanvas graphCanvas = Assert.IsType<BehaviorGraphCanvas>(inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl"));
+            Assert.False(graphCanvas.IsAnimationTimerRunning);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+            Assert.False(graphCanvas.IsAnimationTimerRunning);
+
+            // 6. Timeline tab: Gantt spans, density buckets, event stream & notable-only filter.
+            viewModel.Inspector.SelectTabTimelineCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(timelineView.IsVisible);
+            Assert.True(viewModel.Inspector.HasTimelineProcessSpans);
+            Assert.True(viewModel.Inspector.HasTimelineEvents);
+            Assert.NotEmpty(viewModel.Inspector.TimelineDensityBuckets);
+
+            // 7. Artifacts tab renders cleanly with export button.
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.True(artifactsView.IsVisible);
+            Assert.NotEmpty(viewModel.Inspector.PagedArtifacts);
+
+            // 8. Report tab: 3 lifecycle states (waiting persistent -> waiting interim -> ready + R2 rule-layer filter!).
+            // 8a. Waiting persistent (CanGenerateInterim == false).
+            backend.SetDetectionReport(
+                ReviewSandboxId,
+                new DetectionReportResponse(ReviewSandboxId, 1, HasReport: false, CanGenerateInterim: false, CooldownRemainingSeconds: 0, IsGenerationInProgress: false, LatestReport: null));
+            viewModel.Inspector.SelectTabReportCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowReportWaitingPersistent);
+            Assert.True(reportView.FindControl<StackPanel>("ReportWaitingPersistentState")!.IsVisible);
+
+            // 8b. Waiting interim (running + CanGenerateInterim == true).
+            backend.SetDetectionReport(
+                ReviewSandboxId,
+                new DetectionReportResponse(ReviewSandboxId, 2, HasReport: false, CanGenerateInterim: true, CooldownRemainingSeconds: 0, IsGenerationInProgress: false, LatestReport: null));
+            await viewModel.Inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowReportWaitingInterim);
+            Assert.True(reportView.FindControl<StackPanel>("ReportWaitingInterimState")!.IsVisible);
+
+            // 8c. Generate report -> Ready state + R2 rule-layer filter (All=4, Specific=1, ApiHook=1, Generic=1, Custom=1).
+            await viewModel.Inspector.GenerateReportCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowReportReady);
+            Assert.True(reportView.FindControl<ScrollViewer>("ReportReadyScrollViewer")!.IsVisible);
+            Assert.Equal(4, viewModel.Inspector.FilteredReportFindings.Count);
+
+            viewModel.Inspector.SetReportRuleFilterCommand.Execute("Specific");
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.FilteredReportFindings);
+            Assert.Equal(AstaRuleLayer.Specific, viewModel.Inspector.FilteredReportFindings[0].Layer);
+
+            viewModel.Inspector.SetReportRuleFilterCommand.Execute("ApiHook");
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.FilteredReportFindings);
+            Assert.Equal(AstaRuleLayer.ApiHook, viewModel.Inspector.FilteredReportFindings[0].Layer);
+
+            viewModel.Inspector.SetReportRuleFilterCommand.Execute("Generic");
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.FilteredReportFindings);
+            Assert.Equal(AstaRuleLayer.Generic, viewModel.Inspector.FilteredReportFindings[0].Layer);
+
+            viewModel.Inspector.SetReportRuleFilterCommand.Execute("Custom");
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.FilteredReportFindings);
+            Assert.Equal(AstaRuleLayer.Custom, viewModel.Inspector.FilteredReportFindings[0].Layer);
+
+            viewModel.Inspector.SetReportRuleFilterCommand.Execute("All");
+            PumpUi(window);
+            Assert.Equal(4, viewModel.Inspector.FilteredReportFindings.Count);
+
+            // 9. Events tab: ALL 6 sub-tabs including Signals + 500-row virtualized ListBox!
+            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.True(eventsView.IsVisible);
+            Assert.Equal(InspectorEventsSubTab.Processes, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Single(viewModel.Inspector.PagedProcesses);
+
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Equal(500, viewModel.Inspector.PagedFiles.Count);
+            Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
+            ListBox fileList = Assert.IsType<ListBox>(eventsView.FindControl<ListBox>("FileItemsList"));
+            Assert.True(fileList.IsVisible);
+
+            viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.PagedRegistry);
+
+            viewModel.Inspector.SelectTabNetworkCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.PagedNetwork);
+
+            viewModel.Inspector.SelectTabApiCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.PagedApiEvents);
+
+            viewModel.Inspector.SelectTabSignalsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Equal(InspectorEventsSubTab.Signals, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(2, viewModel.Inspector.PagedSignals.Count);
+            ListBox signalList = Assert.IsType<ListBox>(eventsView.FindControl<ListBox>("SignalItemsList"));
+            Assert.True(signalList.IsVisible);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
         }
     }
 
@@ -5077,6 +5517,21 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Inspector.ShowDeleteDetailTelemetryButton);
             Assert.False(viewModel.Inspector.CanOpenSelectedSandboxSettings);
 
+            // Post-merge M2-1 regression: AnalysisUnmonitoredSettingsButton stays hidden for archived
+            // sandboxes and OpenSelectedSandboxSettingsCommand is a no-op (never jumps away to Settings).
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
+            PumpUi(window);
+            InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(window);
+            Button? unmonitoredSettingsBtn = analysisView.FindControl<Button>("AnalysisUnmonitoredSettingsButton");
+            Assert.NotNull(unmonitoredSettingsBtn);
+            Assert.False(unmonitoredSettingsBtn.IsVisible);
+            viewModel.Inspector.OpenSelectedSandboxSettingsCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(NavigationSection.Inspector, viewModel.CurrentSection);
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
             InspectorArtifactRow memArtifactRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "unpacked_payload.dll");
             InspectorArtifactRow diskArtifactRow = Assert.Single(viewModel.Inspector.PagedArtifacts, a => a.FileName == "stage2.dat");
             Assert.True(memArtifactRow.CanExtract);
@@ -5160,6 +5615,23 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Equal(TransientEphId, viewModel.Inspector.SelectedSandbox?.SandboxId);
             Assert.True(viewModel.Inspector.IsSelectedArchived);
             Assert.False(viewModel.Inspector.IsSelectedRunning);
+
+            // Post-merge M2-2 regression: MarkSandboxArchivedLocally patches loaded _summary immediately
+            // when a selected active sandbox is archived while Detail is open.
+            InspectorSandboxOption triageOpt = Assert.Single(viewModel.Inspector.Sandboxes, s => s.SandboxId == TriageSandboxId);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(triageOpt);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsSelectedRunning);
+            viewModel.Inspector.MarkSandboxArchivedLocally(TriageSandboxId);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsSelectedArchived);
+            Assert.False(viewModel.Inspector.IsSelectedRunning);
+            Assert.False(viewModel.Inspector.CanRunOfflineScan);
+            Assert.False(viewModel.Inspector.CanOpenSelectedSandboxSettings);
+            // Restore triageOpt to live running state via UpdateSandboxes for remaining assertions.
+            viewModel.Inspector.UpdateSandboxes(backend.CurrentState, seedRunning);
+            PumpUi(window);
 
             // 4. Delete confirmation modal from Overview Edit Mode (mixed archived + persistent).
             viewModel.Inspector.ReturnToOverviewCommand.Execute(null);

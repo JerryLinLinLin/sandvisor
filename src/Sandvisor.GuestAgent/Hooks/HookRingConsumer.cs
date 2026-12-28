@@ -1,9 +1,11 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
@@ -20,8 +22,18 @@ namespace Sandvisor.GuestAgent.Hooks;
 /// </summary>
 internal sealed unsafe class HookRingConsumer : IDisposable
 {
+    private readonly record struct ChildInjectWorkItem(
+        HookedProcessSession Parent,
+        uint ReqSeq,
+        uint ChildPid,
+        uint ChildTid,
+        ulong RawChildProc,
+        ulong RawChildThread);
+
     private const int SweepIntervalMs = 15;
     private const int FastDrainSweepIntervalMs = 2;
+    private const int ChildInjectWorkerCount = 2;
+    private const int ChildInjectChannelCapacity = 64;
     private const int MaxActiveHookSessions = 128;
     private const int DefaultMaxRecordsPerPidPerTick = 4096;
     private const int FastDrainMaxRecordsPerPidPerTick = 8192;
@@ -66,13 +78,16 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private readonly string? _memoryCaptureDirectory;
     private readonly ILogger? _logger;
 
+    private readonly Lock _lifecycleLock = new();
     private readonly Lock _sessionsLock = new();
     private readonly List<HookedProcessSession> _sessions = [];
     private readonly Queue<long> _recentCrashTimestamps = new();
     private readonly AutoResetEvent _wakeEvent = new(initialState: false);
     private readonly byte[] _scratchFrame = new byte[HookAbiConstants.MaxMemoryPayloadRecordBytes];
+    private readonly Channel<ChildInjectWorkItem> _childInjectChannel;
 
     private Thread? _consumerThread;
+    private Task[]? _childInjectWorkerTasks;
     private int _started;
     private int _stopRequested;
     private int _wakePending;
@@ -113,6 +128,13 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             ? null
             : Path.GetFullPath(memoryCaptureDirectory.Trim());
         _logger = logger;
+        _childInjectChannel = Channel.CreateBounded<ChildInjectWorkItem>(
+            new BoundedChannelOptions(ChildInjectChannelCapacity)
+            {
+                SingleReader = false,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait,
+            });
     }
 
     public int ActiveSessionCount
@@ -128,24 +150,38 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
     public void EnsureStarted()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _started) != 0 || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+        lock (_lifecycleLock)
         {
-            return;
-        }
+            if (Volatile.Read(ref _started) != 0 || Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
 
-        var thread = new Thread(RunConsumerLoop)
-        {
-            Name = "ApiHookRingConsumer",
-            IsBackground = true,
-            Priority = ThreadPriority.AboveNormal,
-        };
-        _consumerThread = thread;
-        thread.Start();
+            Task[] workers = new Task[ChildInjectWorkerCount];
+            for (int i = 0; i < workers.Length; i++)
+            {
+                workers[i] = Task.Run(() => ChildInjectWorkerPump.RunAsync(
+                    _childInjectChannel.Reader,
+                    ProcessChildInjectWorkItem));
+            }
+
+            _childInjectWorkerTasks = workers;
+
+            var thread = new Thread(RunConsumerLoop)
+            {
+                Name = "ApiHookRingConsumer",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal,
+            };
+            _consumerThread = thread;
+            Volatile.Write(ref _started, 1);
+            thread.Start();
+        }
     }
 
     public bool CanAcceptSession(int pid)
@@ -260,20 +296,47 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        Thread? thread;
+        Task[]? workerTasks;
+        lock (_lifecycleLock)
         {
-            return;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _stopRequested, 1);
+            thread = _consumerThread;
+            _consumerThread = null;
+            workerTasks = _childInjectWorkerTasks;
+            _childInjectWorkerTasks = null;
         }
 
-        Volatile.Write(ref _stopRequested, 1);
         SetAllSessionsKillSwitch(active: true);
         SignalWake();
 
-        Thread? thread = _consumerThread;
-        _consumerThread = null;
         if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
         {
             _ = thread.Join(TimeSpan.FromSeconds(3));
+        }
+
+        _ = _childInjectChannel.Writer.TryComplete();
+
+        if (workerTasks is not null && workerTasks.Length > 0)
+        {
+            try
+            {
+                _ = Task.WaitAll(workerTasks, TimeSpan.FromSeconds(3));
+            }
+            catch (AggregateException)
+            {
+            }
+        }
+
+        while (_childInjectChannel.Reader.TryRead(out ChildInjectWorkItem leftover))
+        {
+            AcknowledgeChildInjectMonotonic(leftover.Parent, leftover.ReqSeq);
+            leftover.Parent.ReleaseRef();
         }
 
         List<HookedProcessSession> toDispose;
@@ -309,6 +372,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private void RunConsumerLoop()
     {
         List<HookedProcessSession> snapshot = [];
+        List<HookedProcessSession> sleepSessions = [];
         List<HookedProcessSession> toRemove = [];
 
         while (Volatile.Read(ref _stopRequested) == 0 && Volatile.Read(ref _disposed) == 0)
@@ -412,9 +476,110 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
             if (!moreWorkPending && Volatile.Read(ref _stopRequested) == 0)
             {
-                _ = _wakeEvent.WaitOne(anyFastDrain ? FastDrainSweepIntervalMs : SweepIntervalMs);
+                sleepSessions.Clear();
+                CopyActiveSessionsWithRef(sleepSessions);
+                try
+                {
+                    SetSessionsConsumerSleeping(sleepSessions, 1u);
+                    Thread.MemoryBarrier();
+
+                    if (!HasAnyPendingWork(sleepSessions) && Volatile.Read(ref _stopRequested) == 0)
+                    {
+                        _ = _wakeEvent.WaitOne(anyFastDrain ? FastDrainSweepIntervalMs : SweepIntervalMs);
+                    }
+                }
+                finally
+                {
+                    SetSessionsConsumerSleeping(sleepSessions, 0u);
+                    for (int i = 0; i < sleepSessions.Count; i++)
+                    {
+                        sleepSessions[i].ReleaseRef();
+                    }
+
+                    sleepSessions.Clear();
+                }
             }
         }
+    }
+
+    private static void SetSessionsConsumerSleeping(List<HookedProcessSession> sessions, uint value)
+    {
+        for (int i = 0; i < sessions.Count; i++)
+        {
+            HookedProcessSession session = sessions[i];
+            if (session.IsDisposed || session.IsTampered)
+            {
+                continue;
+            }
+
+            SvControlPage* ctrl = session.ControlPage;
+            if (ctrl is not null)
+            {
+                Volatile.Write(ref ctrl->ConsumerSleeping, value);
+            }
+        }
+    }
+
+    private static bool HasAnyPendingWork(List<HookedProcessSession> sessions)
+    {
+        for (int i = 0; i < sessions.Count; i++)
+        {
+            HookedProcessSession session = sessions[i];
+            if (session.IsDisposed || session.IsTampered)
+            {
+                continue;
+            }
+
+            SvDataRingHeader* header = session.DataRingHeader;
+            byte* ringBase = session.RingPayloadBase;
+            uint capacity = session.RingCapacity;
+            if (header is null || ringBase is null || !ApiHookInjector.IsValidRingCapacity(capacity))
+            {
+                return true;
+            }
+
+            ulong writeReserve = Volatile.Read(ref header->WriteReserve);
+            ulong cursor = session.ReadCursor;
+            if (writeReserve > cursor)
+            {
+                ulong unread = writeReserve - cursor;
+                if (unread > capacity)
+                {
+                    return true;
+                }
+
+                uint mask = capacity - 1u;
+                uint offset = (uint)(cursor & mask);
+                uint tailAvail = capacity - offset;
+                if (tailAvail < (uint)sizeof(SvRingRecordHeader))
+                {
+                    return true;
+                }
+
+                SvRingRecordHeader* liveHeader = (SvRingRecordHeader*)(ringBase + offset);
+                if (Volatile.Read(ref liveHeader->CommitPos) == cursor + 1ul)
+                {
+                    return true;
+                }
+            }
+
+            uint childReqSeq = Volatile.Read(ref header->ChildRequestSeq);
+            if (childReqSeq != 0u
+                && (childReqSeq & 1u) == 0u
+                && childReqSeq != session.LastChildSeqDispatched
+                && unchecked((int)(childReqSeq - session.LastChildSeqDispatched)) > 0
+                && Volatile.Read(ref header->ChildLock) != 0u)
+            {
+                return true;
+            }
+
+            if (Volatile.Read(ref header->SnapHeadSeq) != session.LastSnapHeadSeqObserved)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private bool DrainSessionRing(
@@ -1321,7 +1486,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         if (reqSeq == 0u
             || (reqSeq & 1u) != 0u
             || lockBefore == 0u
-            || unchecked((int)(reqSeq - parent.LastChildSeqHandled)) <= 0)
+            || unchecked((int)(reqSeq - parent.LastChildSeqDispatched)) <= 0)
         {
             return;
         }
@@ -1333,7 +1498,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         ulong rawChildProc = header->ChildProcessHandle;
         ulong rawChildThread = header->ChildThreadHandle;
 
-        // Seqlock torn-read verification: abort safely without injecting if writer mutated
+        // Seqlock torn-read verification: abort safely without dispatching if writer mutated
         // sequence or released ChildLock while we were snapshotting the slot.
         Thread.MemoryBarrier();
         uint reqSeqAfter = Volatile.Read(ref header->ChildRequestSeq);
@@ -1345,31 +1510,137 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
         _ = childIsWow64;
 
+        // Synchronously record dispatch sequence on the consumer thread so subsequent ticks
+        // and Dekker sleep checks never re-dispatch the same child handoff request.
+        parent.LastChildSeqDispatched = reqSeq;
+
+        if (!_canInjectNewProcesses()
+            || childPid <= 4u
+            || childPid == (uint)Environment.ProcessId
+            || childPid == unchecked((uint)parent.Pid)
+            || childTid == 0u
+            || !CanAcceptSession(unchecked((int)childPid)))
+        {
+            AcknowledgeChildInjectMonotonic(parent, reqSeq);
+            return;
+        }
+
+        if (!parent.TryAddRef())
+        {
+            AcknowledgeChildInjectMonotonic(parent, reqSeq);
+            return;
+        }
+
+        var workItem = new ChildInjectWorkItem(
+            parent,
+            reqSeq,
+            childPid,
+            childTid,
+            rawChildProc,
+            rawChildThread);
+
+        if (!_childInjectChannel.Writer.TryWrite(workItem))
+        {
+            // Channel is full or completed: fail-open ACK immediately on the consumer thread
+            // so parent process creation never stalls waiting on the 1,500 ms handoff timeout.
+            AcknowledgeChildInjectMonotonic(parent, reqSeq);
+            parent.ReleaseRef();
+        }
+    }
+
+    private void ProcessChildInjectWorkItem(ChildInjectWorkItem item)
+    {
+        HookedProcessSession parent = item.Parent;
         try
         {
-            if (_canInjectNewProcesses()
-                && childPid > 4u
-                && childPid != (uint)Environment.ProcessId
-                && childPid != unchecked((uint)parent.Pid)
-                && childTid != 0u
-                && CanAcceptSession(unchecked((int)childPid)))
+            if (Volatile.Read(ref _stopRequested) != 0
+                || Volatile.Read(ref _disposed) != 0
+                || !IsChildInjectRequestStillActive(parent, item.ReqSeq))
             {
-                InjectNotifiedChildProcess(parent, childPid, childTid, rawChildProc, rawChildThread);
+                return;
+            }
+
+            if (_canInjectNewProcesses()
+                && item.ChildPid > 4u
+                && item.ChildPid != (uint)Environment.ProcessId
+                && item.ChildPid != unchecked((uint)parent.Pid)
+                && item.ChildTid != 0u
+                && CanAcceptSession(unchecked((int)item.ChildPid)))
+            {
+                InjectNotifiedChildProcess(
+                    parent,
+                    item.ReqSeq,
+                    item.ChildPid,
+                    item.ChildTid,
+                    item.RawChildProc,
+                    item.RawChildThread);
+            }
+        }
+        catch (Exception ex) when (ex is Win32Exception
+            or InvalidOperationException
+            or IOException
+            or UnauthorizedAccessException
+            or ObjectDisposedException)
+        {
+            if (_logger is not null)
+            {
+                HookRingConsumerLog.ChildInjectWorkerFailed(_logger, parent.Pid, item.ChildPid, ex);
             }
         }
         finally
         {
-            // Always acknowledge the monotonic sequence and wake parent's InjectAckEvent so
-            // parent process creation never stalls even if injection is disabled or skipped.
-            parent.LastChildSeqHandled = reqSeq;
-            Thread.MemoryBarrier();
-            Volatile.Write(ref control->LastInjectAckSeq, reqSeq);
-            TrySetEvent(parent.InjectAckEventHandle);
+            AcknowledgeChildInjectMonotonic(parent, item.ReqSeq);
+            parent.ReleaseRef();
         }
+    }
+
+    private static bool IsChildInjectRequestStillActive(HookedProcessSession parent, uint reqSeq)
+    {
+        if (parent.IsDisposed || parent.IsTampered)
+        {
+            return false;
+        }
+
+        SvDataRingHeader* header = parent.DataRingHeader;
+        if (header is null)
+        {
+            return false;
+        }
+
+        uint currentSeq = Volatile.Read(ref header->ChildRequestSeq);
+        uint currentLock = Volatile.Read(ref header->ChildLock);
+        return currentSeq == reqSeq && currentLock != 0u;
+    }
+
+    private static void AcknowledgeChildInjectMonotonic(HookedProcessSession parent, uint reqSeq)
+    {
+        SvControlPage* control = parent.ControlPage;
+        if (control is null || reqSeq == 0u)
+        {
+            return;
+        }
+
+        Thread.MemoryBarrier();
+        while (true)
+        {
+            uint currentAck = Volatile.Read(ref control->LastInjectAckSeq);
+            if (unchecked((int)(reqSeq - currentAck)) <= 0)
+            {
+                break;
+            }
+
+            if (Interlocked.CompareExchange(ref control->LastInjectAckSeq, reqSeq, currentAck) == currentAck)
+            {
+                break;
+            }
+        }
+
+        TrySetEvent(parent.InjectAckEventHandle);
     }
 
     private void InjectNotifiedChildProcess(
         HookedProcessSession parent,
+        uint reqSeq,
         uint childPid,
         uint childTid,
         ulong rawChildProc,
@@ -1384,6 +1655,12 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 string.Create(
                     CultureInfo.InvariantCulture,
                     $"Rejected pseudo-handle in ChildInjectSlot (childPid={childPid}, childTid={childTid}, procHandle=0x{rawChildProc:X}, threadHandle=0x{rawChildThread:X})."));
+            return;
+        }
+
+        // Re-verify before DuplicateHandle so we never duplicate a reused handle after parent timeout.
+        if (!IsChildInjectRequestStillActive(parent, reqSeq))
+        {
             return;
         }
 
@@ -1532,6 +1809,15 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             _telemetryCollector.PreTrackSuspendedChildPid(unchecked((int)childPid));
 
             if (!CanAcceptSession(unchecked((int)childPid)))
+            {
+                return;
+            }
+
+            // Re-verify immediately before queueing APC: if parent already timed out and resumed
+            // the child, abort cleanly instead of queueing Early-Bird APC onto a running thread.
+            if (Volatile.Read(ref _stopRequested) != 0
+                || Volatile.Read(ref _disposed) != 0
+                || !IsChildInjectRequestStillActive(parent, reqSeq))
             {
                 return;
             }
@@ -2019,4 +2305,23 @@ internal static partial class HookRingConsumerLog
         Level = LogLevel.Warning,
         Message = "Skipped TLV v2 decoding for PID {Pid} due to GeneratedAbiHash mismatch (ring=0x{RingAbiHash:X16}, expected=0x{ExpectedAbiHash:X16}).")]
     internal static partial void AbiHashMismatch(ILogger logger, int pid, ulong ringAbiHash, ulong expectedAbiHash);
+
+    [LoggerMessage(
+        EventId = 6305,
+        Level = LogLevel.Warning,
+        Message = "Async child hook injection failed for parent PID {ParentPid} child PID {ChildPid}.")]
+    internal static partial void ChildInjectWorkerFailed(ILogger logger, int parentPid, uint childPid, Exception exception);
+}
+
+file static class ChildInjectWorkerPump
+{
+    public static async Task RunAsync<TItem>(
+        ChannelReader<TItem> reader,
+        Action<TItem> handleItem)
+    {
+        await foreach (TItem item in reader.ReadAllAsync().ConfigureAwait(false))
+        {
+            handleItem(item);
+        }
+    }
 }

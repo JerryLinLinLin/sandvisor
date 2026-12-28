@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.App.Localization;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -115,6 +116,215 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
                 IpcCommands.UnmountSessionShare,
                 SandboxId: sandboxId,
                 ShareId: shareId),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> GetSandboxTelemetrySummaryAsync(
+        string sandboxId,
+        string? ifNoneMatchEtag = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetSandboxTelemetrySummary,
+                SandboxId: sandboxId,
+                IfNoneMatchEtag: ifNoneMatchEtag),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> GetTelemetryOverviewAsync(
+        string? ifNoneMatchEtag = null,
+        CancellationToken cancellationToken = default)
+    {
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetTelemetryOverview,
+                IfNoneMatchEtag: ifNoneMatchEtag),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> GetProcessIconsAsync(
+        GetProcessIconsRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetProcessIcons,
+                SandboxId: request.SandboxId,
+                ProcessIcons: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> QuerySandboxTimelineAsync(
+        SandboxTimelineRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.QuerySandboxTimeline,
+                SandboxId: request.SandboxId,
+                SandboxTimeline: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> GetDetectionAnalysisAsync(
+        DetectionAnalysisRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetDetectionAnalysis,
+                SandboxId: request.SandboxId,
+                DetectionAnalysis: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> GetDetectionReportAsync(
+        DetectionReportRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetDetectionReport,
+                SandboxId: request.SandboxId,
+                DetectionReport: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> GenerateReportAsync(
+        DetectionReportRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GenerateReport,
+                SandboxId: request.SandboxId,
+                DetectionReport: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> ListRulePacksAsync(CancellationToken cancellationToken = default)
+    {
+        return SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ListRulePacks),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> ToggleRulePackAsync(
+        ToggleRulePackRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.ToggleRulePack,
+                ToggleRulePack: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> ImportCustomRulePackAsync(
+        ImportCustomRulePackRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.ImportCustomRulePack,
+                ImportCustomRulePack: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> DeleteCustomRulePackAsync(
+        DeleteCustomRulePackRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.DeleteCustomRulePack,
+                DeleteCustomRulePack: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> ListModelProfilesAsync(CancellationToken cancellationToken = default)
+    {
+        return SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.ListModelProfiles),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> SaveModelProfileAsync(
+        SaveModelProfileRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.SaveModelProfile,
+                SaveModelProfile: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> DeleteModelProfileAsync(
+        DeleteModelProfileRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.DeleteModelProfile,
+                DeleteModelProfile: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> TestModelConnectionAsync(
+        TestModelConnectionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.TestModelConnection,
+                TestModelConnection: request),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> GetUserAiPreferencesAsync(CancellationToken cancellationToken = default)
+    {
+        return SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetUserAiPreferences),
+            cancellationToken);
+    }
+
+    public Task<IpcResponse> SaveUserAiPreferencesAsync(
+        SaveUserAiPreferencesRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.SaveUserAiPreferences,
+                SaveUserAiPreferences: request),
             cancellationToken);
     }
 
@@ -466,6 +676,13 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             || string.Equals(command, IpcCommands.GetSandboxTelemetrySummary, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetTelemetryOverview, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.QuerySandboxTelemetryPage, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetProcessIcons, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.QuerySandboxTimeline, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetDetectionAnalysis, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetDetectionReport, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.ListRulePacks, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.ListModelProfiles, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetUserAiPreferences, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.EnumerateHostAdapters, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.EnumerateHostVpnAdapters, StringComparison.OrdinalIgnoreCase);
     }

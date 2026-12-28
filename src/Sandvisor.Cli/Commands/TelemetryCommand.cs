@@ -1,11 +1,19 @@
 using System.Globalization;
+using System.Text;
 using Sandvisor.Cli.Infrastructure;
+using Sandvisor.Core.Detection;
+using Sandvisor.Core.Diagnostics;
+using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.Cli.Commands;
 
 internal static class TelemetryCommand
 {
+    private const int MaxTimelineDisplayRows = 24;
+    private const int MaxReportFindingsDisplayRows = 25;
+    private const string BuiltInOfflineModelProfileId = "builtin-offline";
+
     private static readonly string[] s_subcommands =
     [
         "list",
@@ -13,6 +21,9 @@ internal static class TelemetryCommand
         "query",
         "api",
         "signals",
+        "analysis",
+        "report",
+        "rules",
         "events",
         "scan",
         "extract",
@@ -20,6 +31,16 @@ internal static class TelemetryCommand
         "rename",
         "delete",
         "export",
+    ];
+
+    private static readonly string[] s_ruleSubcommands = ["list", "enable", "disable", "import", "delete"];
+
+    private static readonly AstaRuleLayer[] s_reportLayerOrder =
+    [
+        AstaRuleLayer.Specific,
+        AstaRuleLayer.ApiHook,
+        AstaRuleLayer.Generic,
+        AstaRuleLayer.Custom,
     ];
 
     private static readonly HashSet<string> s_processFilterFields = new(StringComparer.OrdinalIgnoreCase)
@@ -52,6 +73,12 @@ internal static class TelemetryCommand
         "seq", "sequence", "time", "process", "pid", "category", "api", "apiname",
         "module", "arguments", "result", "returnstatus", "caller", "callermodule",
         "callertier", "callertrusttier", "flagged", "source",
+    };
+
+    private static readonly HashSet<string> s_signalFilterFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "seq", "sequence", "code", "signalcode", "category", "severity", "trust",
+        "trustlevel", "score", "summary", "process", "pid", "source",
     };
 
     private static readonly Dictionary<string, string> s_processSortColumns = new(StringComparer.OrdinalIgnoreCase)
@@ -143,6 +170,21 @@ internal static class TelemetryCommand
         ["callertrusttier"] = "CallerTrustTier",
     };
 
+    private static readonly Dictionary<string, string> s_signalSortColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["seq"] = "Sequence",
+        ["sequence"] = "Sequence",
+        ["time"] = "Timestamp",
+        ["timestamp"] = "Timestamp",
+        ["timestamputc"] = "TimestampUtc",
+        ["severity"] = "Severity",
+        ["score"] = "Score",
+        ["code"] = "SignalCode",
+        ["signalcode"] = "SignalCode",
+        ["category"] = "Category",
+        ["process"] = "Process",
+    };
+
     public static async Task<int> ExecuteAsync(
         CliContext ctx,
         string[] args,
@@ -163,6 +205,9 @@ internal static class TelemetryCommand
             "query" => await HandleQueryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "api" => await HandleApiAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "signals" => await HandleSignalsAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "analysis" => await HandleAnalysisAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "report" => await HandleReportAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "rules" => await HandleRulesAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "events" => await HandleEventsAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "scan" => await HandleScanAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "extract" => await HandleExtractAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
@@ -650,7 +695,7 @@ internal static class TelemetryCommand
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor telemetry query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api> [options]",
+                "Usage: sandvisor telemetry query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api|signals> [options]",
                 command: Cmd);
         }
 
@@ -658,7 +703,7 @@ internal static class TelemetryCommand
         if (string.IsNullOrWhiteSpace(rawTab))
         {
             throw CliException.Usage(
-                "Option '--tab' is required. Valid tabs: processes, artifacts, files, registry, network, api.",
+                "Option '--tab' is required. Valid tabs: processes, artifacts, files, registry, network, api, signals.",
                 command: Cmd);
         }
 
@@ -851,13 +896,16 @@ internal static class TelemetryCommand
             new("severity", ExpectsValue: true),
             new("min-severity", ExpectsValue: true),
             new("pid", ExpectsValue: true),
+            new("page", ExpectsValue: true),
+            new("page-size", ExpectsValue: true),
+            new("search", ExpectsValue: true),
         ];
 
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
         if (parsed.Positionals.Count != 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor telemetry signals <sandbox-id-or-name> [--severity <info|low|medium|high|critical>] [--pid N]",
+                "Usage: sandvisor telemetry signals <sandbox-id-or-name> [--severity <info|low|medium|high|critical>] [--pid N] [--page N] [--page-size N] [--search text]",
                 command: Cmd);
         }
 
@@ -881,12 +929,142 @@ internal static class TelemetryCommand
         }
 
         int? pidFilter = parsed.GetInt("pid", 1, int.MaxValue, Cmd);
+        bool usePagedQuery = parsed.HasOption("page") || parsed.HasOption("page-size") || parsed.HasOption("search");
+        int page = parsed.GetInt("page", 1, 1_000_000, Cmd) ?? 1;
+        int pageSize = parsed.GetInt("page-size", 1, 200, Cmd) ?? 50;
+        string? searchText = parsed.GetValue("search");
 
         string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
             parsed.Positionals[0],
             ctx.Ipc,
             Cmd,
             cancellationToken).ConfigureAwait(false);
+
+        if (usePagedQuery)
+        {
+            TelemetryFilterGroup? pidFilterGroup = pidFilter.HasValue
+                ? new TelemetryFilterGroup(
+                    TelemetryFilterLogic.And,
+                    [new TelemetryFilterCondition("pid", TelemetryFilterOperator.Equals, pidFilter.Value.ToString(CultureInfo.InvariantCulture))])
+                : null;
+
+            var pageQuery = new TelemetryPageQueryRequest(
+                SandboxId: sandboxId,
+                Tab: TelemetryPageTab.SecuritySignals,
+                Page: page,
+                PageSize: pageSize,
+                SearchText: searchText,
+                FilterKey: null,
+                SortColumn: null,
+                SortDescending: false,
+                IncludeIcons: false,
+                FilterGroup: pidFilterGroup);
+
+            IpcResponse pageResponse = await ctx.Ipc.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.QuerySandboxTelemetryPage,
+                    SandboxId: sandboxId,
+                    TelemetryPageQuery: pageQuery),
+                Cmd,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!pageResponse.Success)
+            {
+                throw CliException.FromIpcResponse(pageResponse, $"Failed to query telemetry signals for '{sandboxId}'.", Cmd);
+            }
+
+            if (pageResponse.TelemetryPage is { SecuritySignals: not null } pageResp)
+            {
+                List<TelemetrySecuritySignal> pageFiltered = FilterSecuritySignals(
+                    pageResp.SecuritySignals,
+                    minSeverity,
+                    pidFilter,
+                    searchText: null);
+
+                int effectiveTotalPages = Math.Max(1, pageResp.TotalPages);
+                var pagedDto = new CliTelemetrySignalsDto(
+                    SandboxId: pageResp.SandboxId,
+                    SandboxName: null,
+                    IsRunning: null,
+                    AgentHealth: null,
+                    SecuritySignalCount: pageFiltered.Count,
+                    Signals: pageFiltered,
+                    LatestHealthMetrics: null,
+                    Page: pageResp.Page,
+                    PageSize: pageResp.PageSize,
+                    TotalCount: pageResp.TotalCount,
+                    TotalPages: effectiveTotalPages);
+
+                return WriteSignalsOutput(
+                    ctx,
+                    Cmd,
+                    pagedDto,
+                    header: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Sandbox {pageResp.SandboxId} | Page {pageResp.Page}/{effectiveTotalPages} | Security Signals: {pageFiltered.Count} (Total: {pageResp.TotalCount})"),
+                    truncationNote: null);
+            }
+
+            // Clean fallback to telemetry summary when the connected service does not populate paged SecuritySignals.
+            IpcResponse fallbackResponse = await ctx.Ipc.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.GetSandboxTelemetrySummary,
+                    SandboxId: sandboxId),
+                Cmd,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!fallbackResponse.Success || fallbackResponse.TelemetrySummary is null)
+            {
+                throw CliException.FromIpcResponse(fallbackResponse, $"Failed to query telemetry signals for '{sandboxId}'.", Cmd);
+            }
+
+            TelemetrySummaryResponse fallbackSummary = fallbackResponse.TelemetrySummary;
+            IReadOnlyList<TelemetrySecuritySignal> fallbackRaw = fallbackSummary.SecuritySignals ?? [];
+            List<TelemetrySecuritySignal> fallbackAll = FilterSecuritySignals(
+                fallbackRaw,
+                minSeverity,
+                pidFilter,
+                searchText);
+
+            int fallbackTotal = fallbackAll.Count;
+            int fallbackTotalPages = Math.Max(1, (fallbackTotal + pageSize - 1) / pageSize);
+            int effectivePage = Math.Clamp(page, 1, fallbackTotalPages);
+            int skip = (effectivePage - 1) * pageSize;
+            int take = Math.Max(0, Math.Min(pageSize, fallbackTotal - skip));
+            List<TelemetrySecuritySignal> pageSlice = take > 0
+                ? fallbackAll.GetRange(skip, take)
+                : [];
+
+            var fallbackDto = new CliTelemetrySignalsDto(
+                SandboxId: fallbackSummary.SandboxId,
+                SandboxName: fallbackSummary.SandboxName,
+                IsRunning: fallbackSummary.IsRunning,
+                AgentHealth: fallbackSummary.AgentHealth,
+                SecuritySignalCount: pageSlice.Count,
+                Signals: pageSlice,
+                LatestHealthMetrics: fallbackSummary.LatestHealthMetrics,
+                Page: effectivePage,
+                PageSize: pageSize,
+                TotalCount: fallbackTotal,
+                TotalPages: fallbackTotalPages);
+
+            string? fallbackNote = fallbackSummary.SecuritySignalCount > fallbackRaw.Count
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Note: Summary fallback is limited to the latest {fallbackRaw.Count} of {fallbackSummary.SecuritySignalCount} recorded security signals.")
+                : null;
+
+            return WriteSignalsOutput(
+                ctx,
+                Cmd,
+                fallbackDto,
+                header: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Sandbox {fallbackSummary.SandboxName} ({fallbackSummary.SandboxId}) | Page {effectivePage}/{fallbackTotalPages} | Security Signals: {pageSlice.Count} (Total: {fallbackTotal})"),
+                truncationNote: fallbackNote);
+        }
 
         IpcResponse response = await ctx.Ipc.SendAsync(
             new IpcRequest(
@@ -903,22 +1081,9 @@ internal static class TelemetryCommand
 
         TelemetrySummaryResponse s = response.TelemetrySummary;
         IReadOnlyList<TelemetrySecuritySignal> rawSignals = s.SecuritySignals ?? [];
-        List<TelemetrySecuritySignal> filtered = new(rawSignals.Count);
-        for (int i = 0; i < rawSignals.Count; i++)
-        {
-            if (minSeverity.HasValue && rawSignals[i].Severity < minSeverity.Value)
-            {
-                continue;
-            }
+        List<TelemetrySecuritySignal> filtered = FilterSecuritySignals(rawSignals, minSeverity, pidFilter, searchText: null);
 
-            if (pidFilter.HasValue && rawSignals[i].ProcessId != pidFilter.Value)
-            {
-                continue;
-            }
-
-            filtered.Add(rawSignals[i]);
-        }
-
+        bool isSummaryTruncated = s.SecuritySignalCount > rawSignals.Count;
         var dto = new CliTelemetrySignalsDto(
             SandboxId: s.SandboxId,
             SandboxName: s.SandboxName,
@@ -926,59 +1091,432 @@ internal static class TelemetryCommand
             AgentHealth: s.AgentHealth,
             SecuritySignalCount: filtered.Count,
             Signals: filtered,
-            LatestHealthMetrics: s.LatestHealthMetrics);
+            LatestHealthMetrics: s.LatestHealthMetrics,
+            TotalCount: isSummaryTruncated ? s.SecuritySignalCount : null);
 
+        string? note = isSummaryTruncated
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"Note: Showing the latest {rawSignals.Count} of {s.SecuritySignalCount} recorded security signals. Pass --page and --page-size to inspect all signals.")
+            : null;
+
+        return WriteSignalsOutput(
+            ctx,
+            Cmd,
+            dto,
+            header: string.Create(
+                CultureInfo.InvariantCulture,
+                $"Sandbox {s.SandboxName} ({s.SandboxId}) | Security Signals: {filtered.Count}"),
+            truncationNote: note);
+    }
+
+    private static async Task<int> HandleAnalysisAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry analysis";
+        CliOptionSpec[] specs =
+        [
+            new("boot-seq", ExpectsValue: true),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry analysis <sandbox-id-or-name> [--boot-seq N]",
+                command: Cmd);
+        }
+
+        int? bootSeq = parsed.GetInt("boot-seq", 1, int.MaxValue, Cmd);
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
+            parsed.Positionals[0],
+            ctx.Ipc,
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.GetDetectionAnalysis,
+                SandboxId: sandboxId,
+                DetectionAnalysis: new DetectionAnalysisRequest(sandboxId, BootSeq: bootSeq)),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.DetectionAnalysis is null)
+        {
+            throw CliException.FromIpcResponse(
+                response,
+                $"Failed to query detection analysis for '{sandboxId}'.",
+                Cmd);
+        }
+
+        DetectionAnalysisResponse analysis = response.DetectionAnalysis;
+        return ctx.Output.WriteResult(
+            Cmd,
+            analysis,
+            CliJsonContext.Default.DetectionAnalysisResponse,
+            writeHuman: () => WriteHumanAnalysis(ctx.Output.Stdout, analysis),
+            writeQuiet: () =>
+            {
+                string line = analysis.CurrentSafetyScore.HasValue
+                    ? string.Create(CultureInfo.InvariantCulture, $"{analysis.CurrentSafetyScore.Value} {analysis.Verdict}")
+                    : analysis.Verdict.ToString();
+                ctx.Output.Stdout.WriteLine(line);
+            });
+    }
+
+    private static async Task<int> HandleReportAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry report";
+        CliOptionSpec[] specs =
+        [
+            new("generate"),
+            new("model", ExpectsValue: true),
+            new("boot-seq", ExpectsValue: true),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry report <sandbox-id-or-name> [--generate] [--model <id-or-name>] [--boot-seq N]",
+                command: Cmd);
+        }
+
+        bool generate = parsed.HasFlag("generate");
+        string? rawModel = parsed.GetValue("model")?.Trim();
+        if (parsed.HasOption("model") && string.IsNullOrWhiteSpace(rawModel))
+        {
+            throw CliException.Usage("Option '--model' requires a non-empty model profile ID or name.", command: Cmd);
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawModel) && !generate)
+        {
+            throw CliException.Usage(
+                "Option '--model' requires '--generate'.",
+                hint: "Re-run with '--generate --model <id-or-name>' to generate a report with that model.",
+                command: Cmd);
+        }
+
+        int? bootSeq = parsed.GetInt("boot-seq", 1, int.MaxValue, Cmd);
+        string sandboxId = await ResourceResolver.ResolveTelemetrySandboxIdAsync(
+            parsed.Positionals[0],
+            ctx.Ipc,
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        string? resolvedModelProfileId = null;
+        if (generate && !string.IsNullOrWhiteSpace(rawModel))
+        {
+            resolvedModelProfileId = await ResolveAnalysisModelProfileIdAsync(
+                ctx,
+                rawModel,
+                Cmd,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                generate ? IpcCommandNames.GenerateReport : IpcCommandNames.GetDetectionReport,
+                SandboxId: sandboxId,
+                DetectionReport: new DetectionReportRequest(
+                    SandboxId: sandboxId,
+                    BootSeq: bootSeq,
+                    ForceRefresh: generate,
+                    LanguageCode: SandvisorLocalizer.EnglishLanguageCode,
+                    ModelProfileId: resolvedModelProfileId)),
+            Cmd,
+            cancellationToken,
+            defaultTimeout: generate ? TimeSpan.FromMinutes(3) : null).ConfigureAwait(false);
+
+        if (!response.Success || response.DetectionReport is null)
+        {
+            string fallbackErr = generate
+                ? $"Failed to generate detection report for '{sandboxId}'."
+                : $"Failed to query detection report for '{sandboxId}'.";
+            throw CliException.FromIpcResponse(response, fallbackErr, Cmd);
+        }
+
+        DetectionReportResponse reportResponse = response.DetectionReport;
         if (ctx.Output.IsJson)
         {
-            ctx.Output.WriteJsonSuccess(Cmd, dto, CliJsonContext.Default.CliTelemetrySignalsDto);
+            ctx.Output.WriteJsonSuccess(Cmd, reportResponse, CliJsonContext.Default.DetectionReportResponse);
             return CliExitCodes.Success;
         }
 
         if (ctx.Output.IsQuiet)
         {
-            for (int i = 0; i < filtered.Count; i++)
+            if (reportResponse.HasReport && reportResponse.LatestReport is not null)
             {
-                TelemetrySecuritySignal sig = filtered[i];
-                ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay($"{sig.SignalCode} ({sig.Severity})"));
+                DetectionReportDto latest = reportResponse.LatestReport;
+                ctx.Output.Stdout.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{latest.FinalSafetyScore} {latest.Verdict}"));
             }
 
             return CliExitCodes.Success;
         }
 
-        ctx.Output.Stdout.WriteLine(string.Create(
-            CultureInfo.InvariantCulture,
-            $"Sandbox {s.SandboxName} ({s.SandboxId}) | Security Signals: {filtered.Count}"));
-
-        if (filtered.Count == 0)
+        IReadOnlyList<DetectionFindingDto>? findings = null;
+        if (reportResponse.HasReport
+            && reportResponse.LatestReport is not null
+            && (reportResponse.LatestReport.Kpi.FindingCount > 0 || reportResponse.LatestReport.CitedFindingIds.Count > 0))
         {
-            ctx.Output.Stdout.WriteLine("No security signals recorded.");
-            return CliExitCodes.Success;
+            findings = await TryFetchAnalysisFindingsBestEffortAsync(
+                ctx,
+                sandboxId,
+                reportResponse.LatestReport.BootSeq,
+                Cmd,
+                cancellationToken).ConfigureAwait(false);
         }
 
-        var rows = new List<string[]>(filtered.Count);
-        for (int i = 0; i < filtered.Count; i++)
-        {
-            TelemetrySecuritySignal sig = filtered[i];
-            string proc = !string.IsNullOrWhiteSpace(sig.ProcessName)
-                ? (sig.ProcessId > 0 ? $"{sig.ProcessName} ({sig.ProcessId})" : sig.ProcessName)
-                : (sig.ProcessId > 0 ? $"PID {sig.ProcessId}" : "-");
-            rows.Add(
-            [
-                sig.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
-                sig.Severity.ToString(),
-                sig.TrustLevel == TelemetryTrustLevel.HostVerified ? "host" : "guest",
-                sig.Score.ToString(CultureInfo.InvariantCulture),
-                sig.SignalCode,
-                proc,
-                CliTextFormatter.Truncate(sig.Summary, 60),
-            ]);
-        }
-
-        CliTextFormatter.WriteTable(
-            ctx.Output.Stdout,
-            ["TIME", "SEVERITY", "TRUST", "SCORE", "CODE", "PROCESS", "SUMMARY"],
-            rows);
+        WriteHumanReport(ctx.Output.Stdout, reportResponse, findings);
         return CliExitCodes.Success;
+    }
+
+    private static async Task<int> HandleRulesAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        if (args.Length == 0)
+        {
+            return await HandleRulesListAsync(ctx, [], cancellationToken).ConfigureAwait(false);
+        }
+
+        string action = args[0].Trim().ToLowerInvariant();
+        string[] rest = args[1..];
+
+        return action switch
+        {
+            "list" or "ls" => await HandleRulesListAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "enable" => await HandleRulesToggleAsync(ctx, rest, enabled: true, cancellationToken).ConfigureAwait(false),
+            "disable" => await HandleRulesToggleAsync(ctx, rest, enabled: false, cancellationToken).ConfigureAwait(false),
+            "import" => await HandleRulesImportAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "delete" or "rm" => await HandleRulesDeleteAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            _ => throw CliArgumentParser.UnknownSubcommand("telemetry rules", action, s_ruleSubcommands),
+        };
+    }
+
+    private static async Task<int> HandleRulesListAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry rules list";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], Cmd);
+        if (parsed.Positionals.Count > 0)
+        {
+            throw CliException.Usage(
+                $"Unexpected positional argument '{parsed.Positionals[0]}'. Usage: sandvisor telemetry rules [list]",
+                command: Cmd);
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ListRulePacks),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.RulePacks is null)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to list detection rule packs.", Cmd);
+        }
+
+        ListRulePacksResponse packsResp = response.RulePacks;
+        return ctx.Output.WriteResult(
+            Cmd,
+            packsResp,
+            CliJsonContext.Default.ListRulePacksResponse,
+            writeHuman: () => WriteHumanRulePacksList(ctx.Output.Stdout, packsResp),
+            writeQuiet: () =>
+            {
+                for (int i = 0; i < packsResp.Packs.Count; i++)
+                {
+                    ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(packsResp.Packs[i].PackId));
+                }
+            });
+    }
+
+    private static async Task<int> HandleRulesToggleAsync(
+        CliContext ctx,
+        string[] args,
+        bool enabled,
+        CancellationToken cancellationToken)
+    {
+        string cmd = enabled ? "telemetry rules enable" : "telemetry rules disable";
+        string verb = enabled ? "enable" : "disable";
+        string pastVerb = enabled ? "Enabled" : "Disabled";
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], cmd);
+        if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
+        {
+            throw CliException.Usage($"Usage: sandvisor telemetry rules {verb} <pack-id>", command: cmd);
+        }
+
+        string packId = parsed.Positionals[0].Trim();
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.ToggleRulePack,
+                ToggleRulePack: new ToggleRulePackRequest(packId, enabled)),
+            cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to {verb} rule pack '{packId}'.", cmd);
+        }
+
+        if (response.RulePack is not null)
+        {
+            RulePackInfo pack = response.RulePack;
+            return ctx.Output.WriteResult(
+                cmd,
+                pack,
+                CliJsonContext.Default.RulePackInfo,
+                writeHuman: () =>
+                {
+                    ctx.Output.Stdout.WriteLine(
+                        $"{pastVerb} rule pack '{CliTextFormatter.SanitizeDisplay(pack.Name)}' ({CliTextFormatter.SanitizeDisplay(pack.PackId)}).");
+                    WriteRulePacksTable(ctx.Output.Stdout, [pack]);
+                },
+                writeQuiet: () => ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(pack.PackId)));
+        }
+
+        var fallbackDto = new CliSimpleActionDto(
+            Action: enabled ? "enabled" : "disabled",
+            TargetId: packId,
+            Message: $"{pastVerb} rule pack '{packId}'.");
+        return ctx.Output.WriteResult(
+            cmd,
+            fallbackDto,
+            CliJsonContext.Default.CliSimpleActionDto,
+            writeHuman: () => ctx.Output.Stdout.WriteLine($"{pastVerb} rule pack '{CliTextFormatter.SanitizeDisplay(packId)}'."),
+            writeQuiet: () => ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(packId)));
+    }
+
+    private static async Task<int> HandleRulesImportAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry rules import";
+        CliOptionSpec[] specs =
+        [
+            new("name", ExpectsValue: true),
+        ];
+
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, specs, Cmd);
+        if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
+        {
+            throw CliException.Usage(
+                "Usage: sandvisor telemetry rules import <json-path> [--name <display-name>]",
+                command: Cmd);
+        }
+
+        string normalizedPath = CliPathHelper.NormalizeLocalHostPath(
+            parsed.Positionals[0],
+            ctx.Env.CurrentDirectory,
+            "<json-path>",
+            Cmd);
+        if (!File.Exists(normalizedPath))
+        {
+            throw CliException.NotFound($"Rule pack file '{normalizedPath}' was not found.", command: Cmd);
+        }
+
+        string? displayName = parsed.GetValue("name")?.Trim();
+        if (string.IsNullOrWhiteSpace(displayName))
+        {
+            displayName = null;
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.ImportCustomRulePack,
+                ImportCustomRulePack: new ImportCustomRulePackRequest(normalizedPath, displayName)),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw CliException.FromIpcResponse(
+                response,
+                $"Failed to import custom rule pack from '{normalizedPath}'.",
+                Cmd);
+        }
+
+        if (response.RulePack is not null)
+        {
+            RulePackInfo pack = response.RulePack;
+            return ctx.Output.WriteResult(
+                Cmd,
+                pack,
+                CliJsonContext.Default.RulePackInfo,
+                writeHuman: () =>
+                {
+                    ctx.Output.Stdout.WriteLine(
+                        $"Imported custom rule pack '{CliTextFormatter.SanitizeDisplay(pack.Name)}' ({CliTextFormatter.SanitizeDisplay(pack.PackId)}).");
+                    WriteRulePacksTable(ctx.Output.Stdout, [pack]);
+                },
+                writeQuiet: () => ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(pack.PackId)));
+        }
+
+        var fallbackDto = new CliSimpleActionDto(
+            Action: "imported",
+            TargetId: normalizedPath,
+            Message: $"Imported custom rule pack from '{normalizedPath}'.");
+        return ctx.Output.WriteResult(
+            Cmd,
+            fallbackDto,
+            CliJsonContext.Default.CliSimpleActionDto,
+            writeHuman: () => ctx.Output.Stdout.WriteLine($"Imported custom rule pack from '{CliTextFormatter.SanitizeDisplay(normalizedPath)}'."),
+            writeQuiet: () => ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(normalizedPath)));
+    }
+
+    private static async Task<int> HandleRulesDeleteAsync(
+        CliContext ctx,
+        string[] args,
+        CancellationToken cancellationToken)
+    {
+        const string Cmd = "telemetry rules delete";
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], Cmd);
+        if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
+        {
+            throw CliException.Usage("Usage: sandvisor telemetry rules delete <pack-id>", command: Cmd);
+        }
+
+        string packId = parsed.Positionals[0].Trim();
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.DeleteCustomRulePack,
+                DeleteCustomRulePack: new DeleteCustomRulePackRequest(packId)),
+            Cmd,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success)
+        {
+            throw CliException.FromIpcResponse(response, $"Failed to delete custom rule pack '{packId}'.", Cmd);
+        }
+
+        var dto = new CliSimpleActionDto(
+            Action: "deleted",
+            TargetId: packId,
+            Message: $"Deleted custom rule pack '{packId}'.");
+        return ctx.Output.WriteResult(
+            Cmd,
+            dto,
+            CliJsonContext.Default.CliSimpleActionDto,
+            writeHuman: () => ctx.Output.Stdout.WriteLine($"Deleted custom rule pack '{CliTextFormatter.SanitizeDisplay(packId)}'."),
+            writeQuiet: () => ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(packId)));
     }
 
     private static async Task<int> HandleEventsAsync(
@@ -1272,8 +1810,9 @@ internal static class TelemetryCommand
         "registry" or "reg" => TelemetryPageTab.Registry,
         "network" or "net" => TelemetryPageTab.Network,
         "api" or "apis" or "api-events" => TelemetryPageTab.Api,
+        "signals" or "signal" or "security-signals" or "securitysignals" => TelemetryPageTab.SecuritySignals,
         _ => throw CliException.Usage(
-            $"Invalid --tab value '{raw}'. Valid tabs: processes, artifacts, files, registry, network, api.",
+            $"Invalid --tab value '{raw}'. Valid tabs: processes, artifacts, files, registry, network, api, signals.",
             command: "telemetry query"),
     };
 
@@ -1350,6 +1889,7 @@ internal static class TelemetryCommand
         TelemetryPageTab.Registry => s_registryFilterFields,
         TelemetryPageTab.Network => s_networkFilterFields,
         TelemetryPageTab.Api => s_apiFilterFields,
+        TelemetryPageTab.SecuritySignals => s_signalFilterFields,
         _ => s_processFilterFields,
     };
 
@@ -1363,6 +1903,7 @@ internal static class TelemetryCommand
             TelemetryPageTab.Registry => s_registrySortColumns,
             TelemetryPageTab.Network => s_networkSortColumns,
             TelemetryPageTab.Api => s_apiSortColumns,
+            TelemetryPageTab.SecuritySignals => s_signalSortColumns,
             _ => s_processSortColumns,
         };
 
@@ -1426,6 +1967,14 @@ internal static class TelemetryCommand
                         ? e.ApiName
                         : $"{e.ModuleName}!{e.ApiName}";
                     stdout.WriteLine(CliTextFormatter.SanitizeDisplay(name));
+                }
+
+                break;
+            case TelemetryPageTab.SecuritySignals when page.SecuritySignals is not null:
+                for (int i = 0; i < page.SecuritySignals.Count; i++)
+                {
+                    TelemetrySecuritySignal sig = page.SecuritySignals[i];
+                    stdout.WriteLine(CliTextFormatter.SanitizeDisplay($"{sig.SignalCode} ({sig.Severity})"));
                 }
 
                 break;
@@ -1526,10 +2075,995 @@ internal static class TelemetryCommand
                     }).ToArray());
                 break;
 
+            case TelemetryPageTab.SecuritySignals when page.SecuritySignals is { Count: > 0 }:
+                WriteSecuritySignalsTable(stdout, page.SecuritySignals);
+                break;
+
             default:
                 stdout.WriteLine("No records found.");
                 break;
         }
+    }
+
+    private static List<TelemetrySecuritySignal> FilterSecuritySignals(
+        IReadOnlyList<TelemetrySecuritySignal> signals,
+        TelemetrySignalSeverity? minSeverity,
+        int? pidFilter,
+        string? searchText)
+    {
+        string? trimmedSearch = string.IsNullOrWhiteSpace(searchText) ? null : searchText.Trim();
+        var filtered = new List<TelemetrySecuritySignal>(signals.Count);
+        for (int i = 0; i < signals.Count; i++)
+        {
+            TelemetrySecuritySignal sig = signals[i];
+            if (minSeverity.HasValue && sig.Severity < minSeverity.Value)
+            {
+                continue;
+            }
+
+            if (pidFilter.HasValue && sig.ProcessId != pidFilter.Value)
+            {
+                continue;
+            }
+
+            if (trimmedSearch is not null && !MatchesSignalSearch(sig, trimmedSearch))
+            {
+                continue;
+            }
+
+            filtered.Add(sig);
+        }
+
+        return filtered;
+    }
+
+    private static bool MatchesSignalSearch(TelemetrySecuritySignal sig, string query)
+    {
+        if (sig.SignalCode.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || sig.Category.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || sig.Summary.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(sig.Detail) && sig.Detail.Contains(query, StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(sig.ProcessName) && sig.ProcessName.Contains(query, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return sig.ProcessId > 0
+            && sig.ProcessId.ToString(CultureInfo.InvariantCulture).Contains(query, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int WriteSignalsOutput(
+        CliContext ctx,
+        string commandName,
+        CliTelemetrySignalsDto dto,
+        string header,
+        string? truncationNote)
+    {
+        if (ctx.Output.IsJson)
+        {
+            ctx.Output.WriteJsonSuccess(commandName, dto, CliJsonContext.Default.CliTelemetrySignalsDto);
+            return CliExitCodes.Success;
+        }
+
+        if (ctx.Output.IsQuiet)
+        {
+            for (int i = 0; i < dto.Signals.Count; i++)
+            {
+                TelemetrySecuritySignal sig = dto.Signals[i];
+                ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay($"{sig.SignalCode} ({sig.Severity})"));
+            }
+
+            return CliExitCodes.Success;
+        }
+
+        ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(header));
+        if (!string.IsNullOrWhiteSpace(truncationNote))
+        {
+            ctx.Output.Stdout.WriteLine(CliTextFormatter.SanitizeDisplay(truncationNote));
+        }
+
+        if (dto.Signals.Count == 0)
+        {
+            ctx.Output.Stdout.WriteLine("No security signals recorded.");
+            return CliExitCodes.Success;
+        }
+
+        WriteSecuritySignalsTable(ctx.Output.Stdout, dto.Signals);
+        return CliExitCodes.Success;
+    }
+
+    private static void WriteSecuritySignalsTable(
+        TextWriter stdout,
+        IReadOnlyList<TelemetrySecuritySignal> signals)
+    {
+        var rows = new List<string[]>(signals.Count);
+        for (int i = 0; i < signals.Count; i++)
+        {
+            TelemetrySecuritySignal sig = signals[i];
+            string proc = !string.IsNullOrWhiteSpace(sig.ProcessName)
+                ? (sig.ProcessId > 0 ? $"{sig.ProcessName} ({sig.ProcessId})" : sig.ProcessName)
+                : (sig.ProcessId > 0 ? $"PID {sig.ProcessId}" : "-");
+            rows.Add(
+            [
+                sig.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture),
+                sig.Severity.ToString(),
+                sig.TrustLevel == TelemetryTrustLevel.HostVerified ? "host" : "guest",
+                sig.Score.ToString(CultureInfo.InvariantCulture),
+                sig.SignalCode,
+                proc,
+                CliTextFormatter.Truncate(sig.Summary, 60),
+            ]);
+        }
+
+        CliTextFormatter.WriteTable(
+            stdout,
+            ["TIME", "SEVERITY", "TRUST", "SCORE", "CODE", "PROCESS", "SUMMARY"],
+            rows);
+    }
+
+    private static async Task<string> ResolveAnalysisModelProfileIdAsync(
+        CliContext ctx,
+        string rawModel,
+        string commandName,
+        CancellationToken cancellationToken)
+    {
+        bool requestsOffline = rawModel.Equals("offline", StringComparison.OrdinalIgnoreCase)
+            || rawModel.Equals("builtin", StringComparison.OrdinalIgnoreCase)
+            || rawModel.Equals("built-in", StringComparison.OrdinalIgnoreCase)
+            || rawModel.Equals("none", StringComparison.OrdinalIgnoreCase);
+
+        if (requestsOffline)
+        {
+            return BuiltInOfflineModelProfileId;
+        }
+
+        IpcResponse response = await ctx.Ipc.SendAsync(
+            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.ListModelProfiles),
+            commandName,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.ModelProfiles is null)
+        {
+            throw CliException.FromIpcResponse(response, "Failed to list configured AI model profiles.", commandName);
+        }
+
+        IReadOnlyList<ModelProfileSummaryDto> profiles = response.ModelProfiles.Profiles;
+
+        var analysisProfiles = new List<ModelProfileSummaryDto>(profiles.Count);
+        for (int i = 0; i < profiles.Count; i++)
+        {
+            if (profiles[i].Role == ModelRoleKind.AnalysisLlm)
+            {
+                analysisProfiles.Add(profiles[i]);
+            }
+        }
+
+        for (int i = 0; i < analysisProfiles.Count; i++)
+        {
+            if (string.Equals(analysisProfiles[i].ProfileId, rawModel, StringComparison.OrdinalIgnoreCase))
+            {
+                return analysisProfiles[i].ProfileId;
+            }
+        }
+
+        var matchedByName = new List<ModelProfileSummaryDto>();
+        for (int i = 0; i < analysisProfiles.Count; i++)
+        {
+            if (string.Equals(analysisProfiles[i].DisplayName, rawModel, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedByName.Add(analysisProfiles[i]);
+            }
+        }
+
+        if (matchedByName.Count == 1)
+        {
+            return matchedByName[0].ProfileId;
+        }
+
+        if (matchedByName.Count > 1)
+        {
+            string candidates = string.Join(", ", matchedByName.Select(static p => $"{p.ProfileId} ({p.DisplayName})"));
+            throw CliException.Usage(
+                $"Analysis model name '{rawModel}' is ambiguous. Matching profiles: {candidates}.",
+                hint: "Specify an exact profile ID with --model.",
+                command: commandName);
+        }
+
+        var matchedByModelId = new List<ModelProfileSummaryDto>();
+        for (int i = 0; i < analysisProfiles.Count; i++)
+        {
+            if (string.Equals(analysisProfiles[i].ModelId, rawModel, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedByModelId.Add(analysisProfiles[i]);
+            }
+        }
+
+        if (matchedByModelId.Count == 1)
+        {
+            return matchedByModelId[0].ProfileId;
+        }
+
+        if (matchedByModelId.Count > 1)
+        {
+            string candidates = string.Join(", ", matchedByModelId.Select(static p => $"{p.ProfileId} ({p.DisplayName})"));
+            throw CliException.Usage(
+                $"Analysis model identifier '{rawModel}' is ambiguous. Matching profiles: {candidates}.",
+                hint: "Specify an exact profile ID with --model.",
+                command: commandName);
+        }
+
+        for (int i = 0; i < profiles.Count; i++)
+        {
+            ModelProfileSummaryDto p = profiles[i];
+            if (p.Role != ModelRoleKind.AnalysisLlm
+                && (string.Equals(p.ProfileId, rawModel, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.DisplayName, rawModel, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.ModelId, rawModel, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw CliException.Usage(
+                    $"Model profile '{rawModel}' is configured for live decision scoring, not report analysis.",
+                    hint: "Select an analysis LLM profile or pass '--model offline' for the built-in deterministic summary.",
+                    command: commandName);
+            }
+        }
+
+        throw CliException.NotFound(
+            $"Analysis model profile '{rawModel}' was not found.",
+            hint: "Configure an analysis model profile in Settings or pass '--model offline' for the built-in deterministic summary.",
+            command: commandName);
+    }
+
+    private static async Task<IReadOnlyList<DetectionFindingDto>?> TryFetchAnalysisFindingsBestEffortAsync(
+        CliContext ctx,
+        string sandboxId,
+        int bootSeq,
+        string commandName,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            IpcResponse analysisResponse = await ctx.Ipc.SendAsync(
+                new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommandNames.GetDetectionAnalysis,
+                    SandboxId: sandboxId,
+                    DetectionAnalysis: new DetectionAnalysisRequest(sandboxId, BootSeq: bootSeq)),
+                commandName,
+                cancellationToken,
+                defaultTimeout: TimeSpan.FromSeconds(5),
+                allowUacRetry: false,
+                ignoreGlobalTimeoutOverride: true).ConfigureAwait(false);
+
+            if (analysisResponse.Success && analysisResponse.DetectionAnalysis is not null)
+            {
+                return analysisResponse.DetectionAnalysis.Findings;
+            }
+        }
+        catch (CliException)
+        {
+            // Findings enrichment is best-effort for human report rendering.
+        }
+
+        return null;
+    }
+
+    private static void WriteHumanAnalysis(TextWriter stdout, DetectionAnalysisResponse analysis)
+    {
+        string scoreText = analysis.CurrentSafetyScore.HasValue
+            ? string.Create(CultureInfo.InvariantCulture, $"{analysis.CurrentSafetyScore.Value}/100")
+            : "N/A";
+        string lowestText = analysis.LowestSafetyScore.HasValue
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"{analysis.LowestSafetyScore.Value}/100 (at {FormatElapsedMmSs(analysis.LowestSafetyScoreElapsedSec)})")
+            : "N/A";
+
+        string modelDisplay = string.IsNullOrWhiteSpace(analysis.ActiveDecisionModelName)
+            ? (analysis.IsUsingOfflineBaseline ? "Built-in Offline Baseline" : "Live Decision Model")
+            : analysis.ActiveDecisionModelName.Trim();
+        string decisionModelLine = analysis.IsUsingOfflineBaseline
+            ? $"{modelDisplay} (offline baseline)"
+            : string.Create(
+                CultureInfo.InvariantCulture,
+                $"{modelDisplay} (live decision model, calls: {analysis.DecisionCallsUsed}/{analysis.DecisionCallBudget})");
+
+        var pairs = new List<(string Key, string Value)>
+        {
+            ("Sandbox", string.Create(CultureInfo.InvariantCulture, $"{analysis.SandboxId} (boot #{analysis.BootSeq})")),
+            ("Safety Score", scoreText),
+            ("Lowest Score", lowestText),
+            ("Verdict", analysis.Verdict.ToString()),
+        };
+
+        if (analysis.HardCeiling < 100)
+        {
+            pairs.Add(("Hard Ceiling", string.Create(CultureInfo.InvariantCulture, $"{analysis.HardCeiling}/100")));
+        }
+
+        pairs.Add(("Active Runtime", FormatElapsedMmSs(analysis.ActiveElapsedSec)));
+        pairs.Add(("Decision Model", decisionModelLine));
+        pairs.Add(("Findings", analysis.Findings.Count.ToString(CultureInfo.InvariantCulture)));
+
+        CliTextFormatter.WriteKeyValues(stdout, pairs);
+
+        if (analysis.IsLegacyUnscored)
+        {
+            stdout.WriteLine("Notice: Legacy sandbox session predates behavior detection scoring.");
+        }
+        else if (!analysis.HasData)
+        {
+            stdout.WriteLine("No behavior detection analysis data recorded yet for this sandbox.");
+        }
+
+        if (analysis.HasCoverageGap)
+        {
+            string reason = CliTextFormatter.SanitizeDisplay(analysis.CoverageGapReason);
+            string notice = string.IsNullOrWhiteSpace(reason)
+                ? "Notice: Telemetry coverage gap detected. Some high-volume events may be incomplete."
+                : $"Notice: Telemetry coverage gap detected ({reason}). Some high-volume events may be incomplete.";
+            stdout.WriteLine(notice);
+        }
+
+        if (analysis.BenignRadarAxes.Count > 0 || analysis.MaliciousRadarAxes.Count > 0)
+        {
+            stdout.WriteLine();
+            stdout.WriteLine("Behavior Radar (0-100):");
+            int rowCount = Math.Max(analysis.BenignRadarAxes.Count, analysis.MaliciousRadarAxes.Count);
+            var radarRows = new List<string[]>(rowCount);
+            for (int i = 0; i < rowCount; i++)
+            {
+                string benignAxis = i < analysis.BenignRadarAxes.Count
+                    ? FormatRadarAxisLabel(analysis.BenignRadarAxes[i].AxisKey)
+                    : string.Empty;
+                string benignScore = i < analysis.BenignRadarAxes.Count
+                    ? analysis.BenignRadarAxes[i].Score.ToString(CultureInfo.InvariantCulture)
+                    : string.Empty;
+
+                string maliciousAxis = i < analysis.MaliciousRadarAxes.Count
+                    ? FormatRadarAxisLabel(analysis.MaliciousRadarAxes[i].AxisKey)
+                    : string.Empty;
+                string maliciousScore = string.Empty;
+                if (i < analysis.MaliciousRadarAxes.Count)
+                {
+                    DetectionRadarAxisDto mal = analysis.MaliciousRadarAxes[i];
+                    maliciousScore = mal.IsStrongFloorActive
+                        ? string.Create(CultureInfo.InvariantCulture, $"{mal.Score} [strong]")
+                        : mal.Score.ToString(CultureInfo.InvariantCulture);
+                }
+
+                radarRows.Add([benignAxis, benignScore, maliciousAxis, maliciousScore]);
+            }
+
+            CliTextFormatter.WriteTable(
+                stdout,
+                ["BENIGN AXIS", "SCORE", "MALICIOUS AXIS", "SCORE"],
+                radarRows);
+        }
+
+        if (analysis.AttckHits.Count > 0)
+        {
+            stdout.WriteLine();
+            stdout.WriteLine(string.Create(CultureInfo.InvariantCulture, $"MITRE ATT&CK Hits ({analysis.AttckHits.Count}):"));
+            var attckRows = new List<string[]>(analysis.AttckHits.Count);
+            for (int i = 0; i < analysis.AttckHits.Count; i++)
+            {
+                DetectionAttckHitDto hit = analysis.AttckHits[i];
+                attckRows.Add(
+                [
+                    hit.TechniqueId,
+                    string.IsNullOrWhiteSpace(hit.Tactic) ? "-" : hit.Tactic,
+                    hit.MaxSeverity.ToString(),
+                    hit.FindingCount.ToString(CultureInfo.InvariantCulture),
+                ]);
+            }
+
+            CliTextFormatter.WriteTable(
+                stdout,
+                ["TECHNIQUE", "TACTIC", "MAX SEVERITY", "FINDINGS"],
+                attckRows);
+        }
+        else if (analysis.HasData)
+        {
+            stdout.WriteLine();
+            stdout.WriteLine("MITRE ATT&CK Hits: none");
+        }
+
+        if (analysis.Slices.Count > 0)
+        {
+            List<DetectionSliceDto> keySlices = SelectKeyTimelineSlices(analysis.Slices, MaxTimelineDisplayRows);
+            string startElapsed = FormatElapsedMmSs(analysis.Slices[0].ActiveElapsedSec);
+            string endElapsed = FormatElapsedMmSs(analysis.Slices[^1].ActiveElapsedSec);
+
+            stdout.WriteLine();
+            stdout.WriteLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Score Timeline ({startElapsed}..{endElapsed}, {keySlices.Count} key point(s) of {analysis.Slices.Count} slices):"));
+
+            var sliceRows = new List<string[]>(keySlices.Count);
+            for (int i = 0; i < keySlices.Count; i++)
+            {
+                DetectionSliceDto slice = keySlices[i];
+                string deltaText = slice.SafetyDelta > 0
+                    ? string.Create(CultureInfo.InvariantCulture, $"+{slice.SafetyDelta}")
+                    : slice.SafetyDelta.ToString(CultureInfo.InvariantCulture);
+                sliceRows.Add(
+                [
+                    FormatElapsedMmSs(slice.ActiveElapsedSec),
+                    slice.SafetyScore.ToString(CultureInfo.InvariantCulture),
+                    deltaText,
+                    FormatSliceSource(slice.Source),
+                    FormatSliceNotes(slice),
+                ]);
+            }
+
+            CliTextFormatter.WriteTable(
+                stdout,
+                ["ELAPSED", "SCORE", "DELTA", "SOURCE", "DRIVERS / NOTES"],
+                sliceRows);
+        }
+    }
+
+    private static void WriteHumanReport(
+        TextWriter stdout,
+        DetectionReportResponse reportResponse,
+        IReadOnlyList<DetectionFindingDto>? findings)
+    {
+        if (!reportResponse.HasReport || reportResponse.LatestReport is null)
+        {
+            if (reportResponse.IsGenerationInProgress)
+            {
+                stdout.WriteLine($"Detection report generation is currently in progress for sandbox {CliTextFormatter.SanitizeDisplay(reportResponse.SandboxId)}.");
+                return;
+            }
+
+            stdout.WriteLine($"No detection report is available yet for sandbox {CliTextFormatter.SanitizeDisplay(reportResponse.SandboxId)}.");
+            if (reportResponse.CanGenerateInterim)
+            {
+                stdout.WriteLine($"Run 'sandvisor telemetry report {CliTextFormatter.SanitizeDisplay(reportResponse.SandboxId)} --generate' to generate an interim report.");
+            }
+            else if (reportResponse.CooldownRemainingSeconds > 0)
+            {
+                stdout.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Interim report generation is on cooldown ({reportResponse.CooldownRemainingSeconds}s remaining)."));
+            }
+
+            return;
+        }
+
+        DetectionReportDto report = reportResponse.LatestReport;
+        DetectionReportKpiDto kpi = report.Kpi;
+
+        string reportKindLabel = FormatReportKind(report.ReportKind);
+        if (report.IsStaleAfterOfflineScan)
+        {
+            reportKindLabel += " (stale after offline scan)";
+        }
+
+        string modelLabel = string.IsNullOrWhiteSpace(report.ModelDisplayName)
+            ? "Built-in Deterministic Summary"
+            : report.ModelDisplayName.Trim();
+        if (report.IsDeterministicFallback)
+        {
+            modelLabel += " (deterministic fallback)";
+        }
+
+        var pairs = new List<(string Key, string Value)>
+        {
+            ("Sandbox", string.Create(CultureInfo.InvariantCulture, $"{reportResponse.SandboxId} (boot #{report.BootSeq})")),
+            ("Report", reportKindLabel),
+            ("Generated", CliTextFormatter.FormatTimestamp(report.GeneratedUtc)),
+            ("Model", modelLabel),
+        };
+
+        if (!string.IsNullOrWhiteSpace(report.FallbackReason))
+        {
+            pairs.Add(("Fallback Reason", report.FallbackReason));
+        }
+
+        pairs.Add(("Verdict", report.Verdict.ToString()));
+        pairs.Add(("FinalScore", string.Create(CultureInfo.InvariantCulture, $"{kpi.FinalSafetyScore}/100")));
+        pairs.Add((
+            "LowestScore",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{kpi.LowestSafetyScore}/100 (at {FormatElapsedMmSs(kpi.LowestSafetyScoreElapsedSec)})")));
+        pairs.Add(("Active Runtime", FormatElapsedMmSs(kpi.ActiveElapsedSec)));
+        pairs.Add((
+            "Findings",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{kpi.FindingCount} ({kpi.HighCriticalFindingCount} high/critical)")));
+        pairs.Add(("ATT&CK", string.Create(CultureInfo.InvariantCulture, $"{kpi.AttckTechniqueCount} technique(s)")));
+        pairs.Add((
+            "Artifacts",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{kpi.ArtifactCount} (offline scan: {(kpi.HasOfflineScan ? "yes" : "no")})")));
+        pairs.Add(("Processes", kpi.ProcessCount.ToString(CultureInfo.InvariantCulture)));
+        pairs.Add(("Blocked Network", kpi.BlockedNetworkCount.ToString(CultureInfo.InvariantCulture)));
+        pairs.Add(("Persistence", kpi.PersistenceCount.ToString(CultureInfo.InvariantCulture)));
+        if (kpi.IsForensicHold)
+        {
+            pairs.Add(("Forensic Hold", "active"));
+        }
+
+        CliTextFormatter.WriteKeyValues(stdout, pairs);
+
+        var paragraphs = new List<string>();
+        bool hasSections = report.Sections is { Count: > 0 };
+        if (!string.IsNullOrWhiteSpace(report.ExecutiveSummary))
+        {
+            paragraphs.Add(report.ExecutiveSummary.Trim());
+        }
+
+        if (!hasSections && report.SummaryParagraphs is { Count: > 0 })
+        {
+            for (int i = 0; i < report.SummaryParagraphs.Count; i++)
+            {
+                string para = report.SummaryParagraphs[i]?.Trim() ?? string.Empty;
+                if (para.Length == 0)
+                {
+                    continue;
+                }
+
+                if (paragraphs.Count > 0 && string.Equals(paragraphs[0], para, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                paragraphs.Add(para);
+            }
+        }
+        else if (hasSections
+            && paragraphs.Count == 0
+            && report.SummaryParagraphs is { Count: > 0 }
+            && !string.IsNullOrWhiteSpace(report.SummaryParagraphs[0]))
+        {
+            paragraphs.Add(report.SummaryParagraphs[0].Trim());
+        }
+
+        if (paragraphs.Count > 0)
+        {
+            stdout.WriteLine();
+            stdout.WriteLine("Summary:");
+            for (int i = 0; i < paragraphs.Count; i++)
+            {
+                if (i > 0)
+                {
+                    stdout.WriteLine();
+                }
+
+                stdout.WriteLine(DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(paragraphs[i], preserveNewLines: true));
+            }
+        }
+
+        if (report.Sections is { Count: > 0 })
+        {
+            for (int i = 0; i < report.Sections.Count; i++)
+            {
+                DetectionReportSectionDto section = report.Sections[i];
+                if (string.IsNullOrWhiteSpace(section.Heading) && string.IsNullOrWhiteSpace(section.Body))
+                {
+                    continue;
+                }
+
+                stdout.WriteLine();
+                if (!string.IsNullOrWhiteSpace(section.Heading))
+                {
+                    stdout.WriteLine($"{CliTextFormatter.SanitizeDisplay(section.Heading)}:");
+                }
+
+                if (!string.IsNullOrWhiteSpace(section.Body))
+                {
+                    stdout.WriteLine(DiagnosticExceptionFormatter.SanitizeTerminalAndDisplayText(section.Body, preserveNewLines: true));
+                }
+
+                if (section.CitedFindingIds is { Count: > 0 })
+                {
+                    stdout.WriteLine($"  Cited Findings: {CliTextFormatter.SanitizeDisplay(string.Join(", ", section.CitedFindingIds))}");
+                }
+            }
+        }
+
+        WriteHumanReportFindings(stdout, reportResponse.SandboxId, report, findings);
+
+        if (report.RecommendedActions is { Count: > 0 })
+        {
+            stdout.WriteLine();
+            stdout.WriteLine("Recommended Actions:");
+            for (int i = 0; i < report.RecommendedActions.Count; i++)
+            {
+                string action = CliTextFormatter.SanitizeDisplay(report.RecommendedActions[i]);
+                if (!string.IsNullOrWhiteSpace(action))
+                {
+                    stdout.WriteLine($"  - {action}");
+                }
+            }
+        }
+    }
+
+    private static void WriteHumanReportFindings(
+        TextWriter stdout,
+        string sandboxId,
+        DetectionReportDto report,
+        IReadOnlyList<DetectionFindingDto>? findings)
+    {
+        if (findings is { Count: > 0 })
+        {
+            var citedSet = new HashSet<string>(report.CitedFindingIds ?? [], StringComparer.Ordinal);
+            var countsByLayer = new Dictionary<AstaRuleLayer, int>
+            {
+                [AstaRuleLayer.Specific] = 0,
+                [AstaRuleLayer.ApiHook] = 0,
+                [AstaRuleLayer.Generic] = 0,
+                [AstaRuleLayer.Custom] = 0,
+            };
+
+            var actionable = new List<DetectionFindingDto>(findings.Count);
+            for (int i = 0; i < findings.Count; i++)
+            {
+                DetectionFindingDto f = findings[i];
+                if (f.Severity == TelemetrySignalSeverity.Info && !citedSet.Contains(f.FindingId))
+                {
+                    continue;
+                }
+
+                actionable.Add(f);
+                countsByLayer[f.Layer] = countsByLayer.GetValueOrDefault(f.Layer) + 1;
+            }
+
+            if (actionable.Count == 0)
+            {
+                for (int i = 0; i < findings.Count; i++)
+                {
+                    DetectionFindingDto f = findings[i];
+                    actionable.Add(f);
+                    countsByLayer[f.Layer] = countsByLayer.GetValueOrDefault(f.Layer) + 1;
+                }
+            }
+
+            var groupedRows = new List<string[]>(Math.Min(actionable.Count, MaxReportFindingsDisplayRows));
+            for (int layerIndex = 0; layerIndex < s_reportLayerOrder.Length && groupedRows.Count < MaxReportFindingsDisplayRows; layerIndex++)
+            {
+                AstaRuleLayer layer = s_reportLayerOrder[layerIndex];
+                var layerItems = new List<DetectionFindingDto>();
+                for (int i = 0; i < actionable.Count; i++)
+                {
+                    if (actionable[i].Layer == layer)
+                    {
+                        layerItems.Add(actionable[i]);
+                    }
+                }
+
+                layerItems.Sort((a, b) =>
+                {
+                    int citedCmp = citedSet.Contains(b.FindingId).CompareTo(citedSet.Contains(a.FindingId));
+                    if (citedCmp != 0)
+                    {
+                        return citedCmp;
+                    }
+
+                    int sevCmp = b.Severity.CompareTo(a.Severity);
+                    if (sevCmp != 0)
+                    {
+                        return sevCmp;
+                    }
+
+                    int trustCmp = a.TrustLevel.CompareTo(b.TrustLevel);
+                    if (trustCmp != 0)
+                    {
+                        return trustCmp;
+                    }
+
+                    return b.Occurrences.CompareTo(a.Occurrences);
+                });
+
+                for (int i = 0; i < layerItems.Count && groupedRows.Count < MaxReportFindingsDisplayRows; i++)
+                {
+                    DetectionFindingDto f = layerItems[i];
+                    string actor = !string.IsNullOrWhiteSpace(f.LeadActor)
+                        ? (f.LeadPid > 0 ? $"{f.LeadActor} ({f.LeadPid})" : f.LeadActor)
+                        : (f.LeadPid > 0 ? $"PID {f.LeadPid}" : "-");
+                    string title = citedSet.Contains(f.FindingId) ? $"* {f.Title}" : f.Title;
+                    groupedRows.Add(
+                    [
+                        FormatRuleLayer(f.Layer),
+                        f.Severity.ToString(),
+                        f.TrustLevel == TelemetryTrustLevel.HostVerified ? "host" : "guest",
+                        f.RuleId,
+                        actor,
+                        f.Occurrences.ToString(CultureInfo.InvariantCulture),
+                        CliTextFormatter.Truncate(title, 52),
+                    ]);
+                }
+            }
+
+            stdout.WriteLine();
+            stdout.WriteLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Key Findings by Rule Layer (Specific: {countsByLayer[AstaRuleLayer.Specific]}, ApiHook: {countsByLayer[AstaRuleLayer.ApiHook]}, Generic: {countsByLayer[AstaRuleLayer.Generic]}, Custom: {countsByLayer[AstaRuleLayer.Custom]}):"));
+            CliTextFormatter.WriteTable(
+                stdout,
+                ["LAYER", "SEVERITY", "TRUST", "RULE", "ACTOR", "OCC", "TITLE"],
+                groupedRows);
+
+            if (actionable.Count > groupedRows.Count)
+            {
+                stdout.WriteLine(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"  (+{actionable.Count - groupedRows.Count} additional finding(s); run 'sandvisor telemetry analysis {CliTextFormatter.SanitizeDisplay(sandboxId)}' or pass --json for full details)"));
+            }
+
+            return;
+        }
+
+        if (report.CitedFindingIds is { Count: > 0 })
+        {
+            stdout.WriteLine();
+            stdout.WriteLine($"Cited Findings: {CliTextFormatter.SanitizeDisplay(string.Join(", ", report.CitedFindingIds))}");
+        }
+    }
+
+    private static void WriteHumanRulePacksList(TextWriter stdout, ListRulePacksResponse response)
+    {
+        IReadOnlyList<RulePackInfo> packs = response.Packs;
+        int enabledPacks = 0;
+        int activeRules = 0;
+        int totalRules = 0;
+        int customPacks = 0;
+        int customGraphRules = 0;
+
+        for (int i = 0; i < packs.Count; i++)
+        {
+            RulePackInfo pack = packs[i];
+            totalRules += pack.RuleCount;
+            if (pack.IsEnabled)
+            {
+                enabledPacks++;
+                activeRules += pack.RuleCount;
+            }
+
+            if (!pack.IsBuiltIn)
+            {
+                customPacks++;
+                customGraphRules += pack.GraphRuleCount;
+            }
+        }
+
+        stdout.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Rule Packs: {packs.Count} ({enabledPacks} enabled, {activeRules}/{totalRules} active rules; custom packs: {customPacks}/{response.MaxCustomPacks}, custom graph rules: {customGraphRules}/{response.MaxTotalCustomGraphRules})"));
+
+        if (packs.Count == 0)
+        {
+            stdout.WriteLine("No rule packs configured.");
+            return;
+        }
+
+        WriteRulePacksTable(stdout, packs);
+    }
+
+    private static void WriteRulePacksTable(TextWriter stdout, IReadOnlyList<RulePackInfo> packs)
+    {
+        var rows = new List<string[]>(packs.Count);
+        for (int i = 0; i < packs.Count; i++)
+        {
+            RulePackInfo pack = packs[i];
+            int activeCount = pack.IsEnabled ? pack.RuleCount : 0;
+            string rulesCell = pack.GraphRuleCount > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{activeCount}/{pack.RuleCount} ({pack.GraphRuleCount} graph)")
+                : string.Create(CultureInfo.InvariantCulture, $"{activeCount}/{pack.RuleCount}");
+            string origin = pack.IsBuiltIn ? "built-in" : "custom";
+            string statusCell = pack.IsEnabled ? $"enabled ({origin})" : $"disabled ({origin})";
+
+            rows.Add(
+            [
+                pack.PackId,
+                pack.Name,
+                FormatRuleLayer(pack.Layer),
+                rulesCell,
+                statusCell,
+            ]);
+        }
+
+        CliTextFormatter.WriteTable(
+            stdout,
+            ["PACK ID", "NAME", "LAYER", "ACTIVE/TOTAL RULES", "STATUS"],
+            rows);
+    }
+
+    private static List<DetectionSliceDto> SelectKeyTimelineSlices(
+        IReadOnlyList<DetectionSliceDto> slices,
+        int maxRows)
+    {
+        if (slices.Count <= 2)
+        {
+            return [.. slices];
+        }
+
+        var selected = new List<DetectionSliceDto>(Math.Min(slices.Count, maxRows));
+        for (int i = 0; i < slices.Count; i++)
+        {
+            DetectionSliceDto slice = slices[i];
+            bool isEndpoint = i == 0 || i == slices.Count - 1;
+            bool isSignificant = slice.SafetyDelta != 0
+                || slice.Drivers is { Count: > 0 }
+                || slice.IsPartial
+                || !string.IsNullOrWhiteSpace(slice.GapReason);
+
+            if (isEndpoint || isSignificant)
+            {
+                selected.Add(slice);
+            }
+        }
+
+        if (selected.Count <= maxRows)
+        {
+            return selected;
+        }
+
+        DetectionSliceDto first = selected[0];
+        DetectionSliceDto last = selected[^1];
+        var middle = new List<DetectionSliceDto>(selected.Count - 2);
+        for (int i = 1; i < selected.Count - 1; i++)
+        {
+            middle.Add(selected[i]);
+        }
+
+        middle.Sort(static (a, b) =>
+        {
+            int deltaCmp = Math.Abs(b.SafetyDelta).CompareTo(Math.Abs(a.SafetyDelta));
+            if (deltaCmp != 0)
+            {
+                return deltaCmp;
+            }
+
+            int gapCmp = b.IsPartial.CompareTo(a.IsPartial);
+            if (gapCmp != 0)
+            {
+                return gapCmp;
+            }
+
+            int driverCmp = (b.Drivers?.Count ?? 0).CompareTo(a.Drivers?.Count ?? 0);
+            if (driverCmp != 0)
+            {
+                return driverCmp;
+            }
+
+            return a.SliceIndex.CompareTo(b.SliceIndex);
+        });
+
+        int keepMiddle = Math.Max(0, maxRows - 2);
+        var reduced = new List<DetectionSliceDto>(keepMiddle + 2) { first };
+        for (int i = 0; i < keepMiddle && i < middle.Count; i++)
+        {
+            reduced.Add(middle[i]);
+        }
+
+        reduced.Add(last);
+        reduced.Sort(static (a, b) => a.SliceIndex.CompareTo(b.SliceIndex));
+        return reduced;
+    }
+
+    private static string FormatElapsedMmSs(double seconds)
+    {
+        double clamped = double.IsFinite(seconds) && seconds > 0.0 ? seconds : 0.0;
+        int totalSeconds = (int)Math.Round(clamped, MidpointRounding.AwayFromZero);
+        int minutes = totalSeconds / 60;
+        int remSeconds = totalSeconds % 60;
+        return string.Create(CultureInfo.InvariantCulture, $"{minutes:D2}:{remSeconds:D2}");
+    }
+
+    private static string FormatRuleLayer(AstaRuleLayer layer) => layer switch
+    {
+        AstaRuleLayer.Generic => "Generic",
+        AstaRuleLayer.ApiHook => "ApiHook",
+        AstaRuleLayer.Specific => "Specific",
+        AstaRuleLayer.Custom => "Custom",
+        _ => layer.ToString(),
+    };
+
+    private static string FormatReportKind(DetectionReportKind kind) => kind switch
+    {
+        DetectionReportKind.Final => "Final",
+        DetectionReportKind.ForensicHoldFinal => "Forensic Hold Final",
+        DetectionReportKind.InterimSnapshot => "Interim Snapshot",
+        _ => kind.ToString(),
+    };
+
+    private static string FormatRadarAxisLabel(string axisKey)
+    {
+        if (string.IsNullOrWhiteSpace(axisKey))
+        {
+            return "-";
+        }
+
+        return axisKey.Trim().ToLowerInvariant() switch
+        {
+            DetectionRadarAxes.Installer => "Installer",
+            DetectionRadarAxes.Updater => "Updater",
+            DetectionRadarAxes.Browser => "Browser",
+            DetectionRadarAxes.Developer => "Developer",
+            DetectionRadarAxes.Utility => "Utility",
+            DetectionRadarAxes.Office => "Office",
+            DetectionRadarAxes.Stealer => "Stealer",
+            DetectionRadarAxes.Ransomware => "Ransomware",
+            DetectionRadarAxes.Backdoor => "Backdoor",
+            DetectionRadarAxes.Miner => "Miner",
+            DetectionRadarAxes.Worm => "Worm",
+            DetectionRadarAxes.Loader => "Loader",
+            _ => CultureInfo.InvariantCulture.TextInfo.ToTitleCase(axisKey.Trim()),
+        };
+    }
+
+    private static string FormatSliceSource(string? source)
+    {
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            return "offline";
+        }
+
+        return source.Trim().ToLowerInvariant() switch
+        {
+            "offline" => "offline",
+            "decision_model" => "model",
+            "posterior_carry" => "model-carry",
+            _ => CliTextFormatter.SanitizeDisplay(source),
+        };
+    }
+
+    private static string FormatSliceNotes(DetectionSliceDto slice)
+    {
+        var sb = new StringBuilder();
+        if (slice.IsPartial)
+        {
+            if (string.IsNullOrWhiteSpace(slice.GapReason))
+            {
+                sb.Append("[partial]");
+            }
+            else
+            {
+                sb.Append("[partial: ");
+                sb.Append(CliTextFormatter.SanitizeDisplay(slice.GapReason));
+                sb.Append(']');
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(slice.GapReason))
+        {
+            sb.Append("[gap: ");
+            sb.Append(CliTextFormatter.SanitizeDisplay(slice.GapReason));
+            sb.Append(']');
+        }
+
+        if (slice.Drivers is { Count: > 0 })
+        {
+            int count = Math.Min(slice.Drivers.Count, 2);
+            for (int i = 0; i < count; i++)
+            {
+                DetectionSliceDriverDto driver = slice.Drivers[i];
+                if (sb.Length > 0)
+                {
+                    sb.Append("; ");
+                }
+
+                string label = !string.IsNullOrWhiteSpace(driver.Title) ? driver.Title : driver.RuleId;
+                sb.Append('[');
+                sb.Append(FormatRuleLayer(driver.Layer));
+                sb.Append("] ");
+                sb.Append(CliTextFormatter.SanitizeDisplay(label));
+                sb.Append(" (");
+                sb.Append(driver.Severity.ToString());
+                sb.Append(')');
+            }
+
+            if (slice.Drivers.Count > count)
+            {
+                sb.Append(string.Create(CultureInfo.InvariantCulture, $" (+{slice.Drivers.Count - count} more)"));
+            }
+        }
+
+        return sb.Length == 0 ? "-" : CliTextFormatter.Truncate(sb.ToString(), 64);
     }
 
     private static CliException UnknownSubcommand(string sub) =>

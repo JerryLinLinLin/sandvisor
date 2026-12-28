@@ -13,6 +13,7 @@ public sealed partial class InspectorViewModel
     private readonly SandboxLaunchIconCache _launchIconCache;
     private readonly bool _ownsLaunchIconCache;
     private long _overviewRequestVersion;
+    private string? _lastOverviewEtag;
     private HashSet<string>? _lastPrunedSandboxIds;
     private bool _hasLoadedOverviewOnce;
 
@@ -126,11 +127,13 @@ public sealed partial class InspectorViewModel
         SelectedDetail = null;
         _selectedDetailSourceRecord = null;
         SelectedGraphNodeId = null;
+        ClearTableRowSelectionsSilent();
     }
 
     [RelayCommand]
     private Task RefreshOverviewAsync()
     {
+        _lastOverviewEtag = null;
         return RefreshOverviewCoreAsync(CancellationToken.None);
     }
 
@@ -155,8 +158,8 @@ public sealed partial class InspectorViewModel
         }
 
         long requestVersion = ++_overviewRequestVersion;
-        IpcResponse response = await _backend.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetTelemetryOverview),
+        IpcResponse response = await _backend.GetTelemetryOverviewAsync(
+            ifNoneMatchEtag: _lastOverviewEtag,
             cancellationToken);
 
         if (_disposed || requestVersion != _overviewRequestVersion)
@@ -166,7 +169,15 @@ public sealed partial class InspectorViewModel
 
         if (response.Success && response.TelemetryOverview is TelemetryOverviewResponse overview)
         {
-            ApplyOverviewResponse(overview);
+            if (!string.IsNullOrWhiteSpace(overview.Etag))
+            {
+                _lastOverviewEtag = overview.Etag;
+            }
+
+            if (!overview.NotModified)
+            {
+                ApplyOverviewResponse(overview);
+            }
         }
         else if (!response.Success)
         {
@@ -268,6 +279,10 @@ public sealed partial class InspectorViewModel
                         PersistenceCount = item.PersistenceCount,
                         BlockedNetworkCount = item.BlockedNetworkCount,
                         LastEventUtc = item.LastEventUtc,
+                        SafetyScore = item.SafetyScore,
+                        Verdict = item.Verdict,
+                        DetectionAlertCount = item.DetectionAlertCount,
+                        IsForensicHoldActive = item.IsForensicHoldActive,
                     };
 
                     Sandboxes.Add(option);
@@ -284,6 +299,10 @@ public sealed partial class InspectorViewModel
                 option.PersistenceCount = item.PersistenceCount;
                 option.BlockedNetworkCount = item.BlockedNetworkCount;
                 option.LastEventUtc = item.LastEventUtc;
+                option.SafetyScore = item.SafetyScore;
+                option.Verdict = item.Verdict;
+                option.DetectionAlertCount = item.DetectionAlertCount;
+                option.IsForensicHoldActive = item.IsForensicHoldActive;
                 option.StorageSizeBytes = Math.Max(0L, item.StorageSizeBytes);
                 if (!option.IsRunning)
                 {

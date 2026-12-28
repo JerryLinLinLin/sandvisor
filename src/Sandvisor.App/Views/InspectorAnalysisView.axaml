@@ -1,0 +1,427 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="AnalysisRoot"
+             x:Class="Sandvisor.App.Views.InspectorAnalysisView"
+             x:DataType="vm:InspectorViewModel">
+
+  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <!-- NEUTRAL STATE 1: MONITORING DISABLED (Never False-Safe Green 100) -->
+    <StackPanel x:Name="AnalysisUnmonitoredState"
+                IsVisible="{Binding ShowAnalysisUnmonitored}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="10"
+                MaxWidth="420"
+                Margin="24">
+      <appControls:ScoreRingControl HorizontalAlignment="Center"
+                                    Score="{x:Null}"
+                                    Verdict="{Binding InspectorVerdictUnknown, Source={x:Static loc:Loc.Instance}}" />
+      <TextBlock Text="{Binding InspectorUnmonitoredTitle, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="15"
+                 FontWeight="SemiBold"
+                 Foreground="{DynamicResource InkBrush}"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <TextBlock Text="{Binding InspectorUnmonitoredDesc, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="12.5"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 TextWrapping="Wrap"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <Button x:Name="AnalysisUnmonitoredSettingsButton"
+              Classes="BtnSecondary"
+              Margin="0,6,0,0"
+              HorizontalAlignment="Center"
+              IsVisible="{Binding CanOpenSelectedSandboxSettings}"
+              Command="{Binding OpenSelectedSandboxSettingsCommand}"
+              Content="{Binding InspectorUnmonitoredAction, Source={x:Static loc:Loc.Instance}}" />
+    </StackPanel>
+
+    <!-- NEUTRAL STATE 2: 0 MONITORED EVENTS WAITING FOR DATA (Never False-Safe Green 100) -->
+    <StackPanel x:Name="AnalysisWaitingDataState"
+                IsVisible="{Binding ShowAnalysisWaitingData}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="10"
+                MaxWidth="420"
+                Margin="24">
+      <appControls:ScoreRingControl HorizontalAlignment="Center"
+                                    Score="{x:Null}"
+                                    Verdict="{Binding InspectorVerdictUnknown, Source={x:Static loc:Loc.Instance}}" />
+      <TextBlock Text="{Binding InspectorEmptyMonitoredTitle, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="15"
+                 FontWeight="SemiBold"
+                 Foreground="{DynamicResource InkBrush}"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <TextBlock Text="{Binding InspectorEmptyMonitoredDesc, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="12.5"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 TextWrapping="Wrap"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+    </StackPanel>
+
+    <!-- NEUTRAL STATE 3: LEGACY V5 UNSCORED STOPPED SANDBOX (Direct Jumps to Graph / Events) -->
+    <StackPanel x:Name="AnalysisLegacyUnscoredState"
+                IsVisible="{Binding ShowAnalysisLegacyUnscored}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Spacing="10"
+                MaxWidth="440"
+                Margin="24">
+      <appControls:ScoreRingControl HorizontalAlignment="Center"
+                                    Score="{x:Null}"
+                                    Verdict="{Binding InspectorVerdictUnknown, Source={x:Static loc:Loc.Instance}}" />
+      <TextBlock Text="{Binding InspectorLegacyUnscoredTitle, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="15"
+                 FontWeight="SemiBold"
+                 Foreground="{DynamicResource InkBrush}"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <TextBlock Text="{Binding InspectorLegacyUnscoredDesc, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="12.5"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 TextWrapping="Wrap"
+                 HorizontalAlignment="Center"
+                 TextAlignment="Center" />
+      <StackPanel Orientation="Horizontal"
+                  Spacing="8"
+                  HorizontalAlignment="Center"
+                  Margin="0,6,0,0">
+        <Button Classes="BtnSecondary Compact"
+                Command="{Binding SelectTabGraphCommand}"
+                Content="{Binding InspectorTabGraph, Source={x:Static loc:Loc.Instance}}" />
+        <Button Classes="BtnSecondary Compact"
+                Command="{Binding SelectTabEventsCommand}"
+                Content="{Binding InspectorTabEvents, Source={x:Static loc:Loc.Instance}}" />
+      </StackPanel>
+    </StackPanel>
+
+    <!-- ACTIVE LIVE ANALYSIS WORKSPACE (Responsive: 396,* side-by-side >= 660px; single-column scroll < 660px) -->
+    <Grid x:Name="AnalysisActiveWorkspace"
+          IsVisible="{Binding ShowAnalysisActive}">
+      <ScrollViewer x:Name="AnalysisCompactOuterScroller"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Disabled">
+        <Grid x:Name="AnalysisSplitGrid"
+              ColumnDefinitions="396,*"
+              RowDefinitions="*">
+          <!-- LEFT / TOP PANEL: Score Ring + Dual Hex Radars + Scrollable MITRE ATT&CK -->
+          <Border x:Name="AnalysisLeftPanelBorder"
+                  Grid.Column="0"
+                  Grid.Row="0"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,0,1,0">
+            <ScrollViewer x:Name="AnalysisLeftScrollViewer"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="16,14" Spacing="14">
+            <!-- Score Header -->
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <TextBlock Text="{Binding InspectorAnalysisSafetyScore, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkSecondaryBrush}" />
+                <controls:InfoTip Tip="{Binding InspectorAnalysisSafetyScoreTip, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <StackPanel Grid.Column="1"
+                          Orientation="Horizontal"
+                          Spacing="4"
+                          IsVisible="{Binding AnalysisHasCoverageGap}"
+                          VerticalAlignment="Center">
+                <controls:SvgIcon Kind="AlertTriangle" IconSize="13" Foreground="{DynamicResource DotWarnBrush}" />
+                <TextBlock Text="{Binding InspectorAnalysisPartialCoverage, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource DotWarnBrush}" />
+                <controls:InfoTip Tip="{Binding AnalysisCoverageGapTooltip}" />
+              </StackPanel>
+            </Grid>
+
+            <!-- Skia Score Ring -->
+            <appControls:ScoreRingControl HorizontalAlignment="Center"
+                                          Score="{Binding AnalysisCurrentScore}"
+                                          Verdict="{Binding AnalysisVerdictLabel}"
+                                          IsPartial="{Binding AnalysisHasCoverageGap}" />
+
+            <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+            <!-- Dual Hexagonal Radars -->
+            <StackPanel Spacing="8">
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <TextBlock Text="{Binding InspectorAnalysisBehaviorProfile, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12"
+                           FontWeight="Medium"
+                           Foreground="{DynamicResource InkSecondaryBrush}" />
+                <controls:InfoTip Tip="{Binding InspectorAnalysisBehaviorProfileTip, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <Grid ColumnDefinitions="*,10,*">
+                <Border Grid.Column="0"
+                        CornerRadius="8"
+                        Padding="4,8,4,4"
+                        Background="{DynamicResource MainBgBrush}"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="1">
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="{Binding InspectorAnalysisBenign, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               HorizontalAlignment="Center" />
+                    <appControls:HexRadarControl Axes="{Binding BenignRadarAxes}"
+                                                 IsMalicious="False"
+                                                 EmptyStateText="{Binding InspectorRadarEmptyBenign, Source={x:Static loc:Loc.Instance}}" />
+                  </StackPanel>
+                </Border>
+                <Border Grid.Column="2"
+                        CornerRadius="8"
+                        Padding="4,8,4,4"
+                        Background="{DynamicResource MainBgBrush}"
+                        BorderBrush="{DynamicResource LineBrush}"
+                        BorderThickness="1">
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="{Binding InspectorAnalysisMalicious, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource DangerBrush}"
+                               HorizontalAlignment="Center" />
+                    <appControls:HexRadarControl Axes="{Binding MaliciousRadarAxes}"
+                                                 IsMalicious="True"
+                                                 EmptyStateText="{Binding InspectorRadarEmptyMalicious, Source={x:Static loc:Loc.Instance}}" />
+                  </StackPanel>
+                </Border>
+              </Grid>
+            </StackPanel>
+
+            <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+            <!-- Scrollable MITRE ATT&CK List -->
+            <StackPanel Spacing="6">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6">
+                  <TextBlock Text="{Binding InspectorAnalysisAttckTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource InkSecondaryBrush}" />
+                  <controls:InfoTip Tip="{Binding InspectorAnalysisAttckTip, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+                <TextBlock Grid.Column="1"
+                           Text="{Binding AnalysisAttckHits.Count}"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkMutedBrush}" />
+              </Grid>
+
+              <TextBlock Text="{Binding InspectorAnalysisNoAttckHits, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         IsVisible="{Binding HasNoAnalysisAttckHits}" />
+
+              <Border CornerRadius="8"
+                      Background="{DynamicResource MainBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1"
+                      MaxHeight="132"
+                      IsVisible="{Binding HasAnalysisAttckHits}"
+                      ClipToBounds="True">
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                              VerticalScrollBarVisibility="Auto">
+                  <ItemsControl ItemsSource="{Binding AnalysisAttckHits}">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:InspectorAttckHitRow">
+                        <Button Classes="FlatRowBtn"
+                                Command="{Binding #AnalysisRoot.((vm:InspectorViewModel)DataContext).OpenAttckHitDetailCommand}"
+                                CommandParameter="{Binding}">
+                          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding TechniqueId}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1"
+                                       Text="{Binding Tactic}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding CountText}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource InkMutedBrush}"
+                                       VerticalAlignment="Center" />
+                          </Grid>
+                        </Button>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </ScrollViewer>
+              </Border>
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
+      </Border>
+
+      <!-- RIGHT / BOTTOM PANEL: Score Step-Line Curve + Active Model Indicator + Clickable Drivers -->
+      <ScrollViewer x:Name="AnalysisRightScrollViewer"
+                    Grid.Column="1"
+                    Grid.Row="0"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel x:Name="AnalysisRightContentStack" Margin="22,16" Spacing="16">
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <TextBlock Text="{Binding InspectorAnalysisScoreCurveTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <controls:InfoTip Tip="{Binding InspectorAnalysisScoreCurveTip, Source={x:Static loc:Loc.Instance}}" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+              <Button Classes="IconBtn"
+                      Width="26"
+                      Height="26"
+                      IsEnabled="{Binding CanStepPreviousScorePoint}"
+                      Command="{Binding StepPreviousScorePointCommand}"
+                      ToolTip.Tip="{Binding InspectorAnalysisPrevPointTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronLeft" IconSize="14" />
+              </Button>
+              <TextBlock Text="{Binding ActiveScorePointElapsedText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="12"
+                         VerticalAlignment="Center"
+                         Margin="4,0" />
+              <Button Classes="IconBtn"
+                      Width="26"
+                      Height="26"
+                      IsEnabled="{Binding CanStepNextScorePoint}"
+                      Command="{Binding StepNextScorePointCommand}"
+                      ToolTip.Tip="{Binding InspectorAnalysisNextPointTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronRight" IconSize="14" />
+              </Button>
+            </StackPanel>
+          </Grid>
+
+          <!-- Interactive Skia Step-Line Score Curve -->
+          <appControls:ScoreTimelineCanvas x:Name="AnalysisScoreTimeline"
+                                           Points="{Binding AnalysisScorePoints}"
+                                           DurationSeconds="{Binding AnalysisDurationSeconds}"
+                                           SelectedIndex="{Binding SelectedScorePointIndex, Mode=TwoWay}"
+                                           CoverageGaps="{Binding AnalysisCoverageGaps}" />
+
+          <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+          <!-- Selected Timestamp & Active Decision Model Bar -->
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <TextBlock Text="{Binding ActiveScorePointElapsedText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="12.5"
+                         FontWeight="SemiBold"
+                         VerticalAlignment="Center" />
+              <TextBlock Text="{Binding ActiveScorePointWallText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         VerticalAlignment="Center" />
+              <TextBlock Text="{Binding ActiveScorePointDeltaText}"
+                         IsVisible="{Binding IsActiveScorePointHeavyDrop}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="12.5"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource DangerBrush}"
+                         VerticalAlignment="Center" />
+              <TextBlock Text="{Binding ActiveScorePointDeltaText}"
+                         IsVisible="{Binding !IsActiveScorePointHeavyDrop}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="12.5"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+
+            <Button Grid.Column="1"
+                    Classes="BtnSecondary Compact"
+                    Command="{Binding ConfigureDecisionModelCommand}"
+                    ToolTip.Tip="{Binding InspectorAnalysisConfigureDecisionModelTooltip, Source={x:Static loc:Loc.Instance}}">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Activity" IconSize="13" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding ActiveDecisionModelDisplayName}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+          </Grid>
+
+          <!-- Drivers List -->
+          <TextBlock Text="{Binding InspectorAnalysisNoDrivers, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12.5"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     IsVisible="{Binding HasNoSelectedPointDrivers}" />
+
+          <Border CornerRadius="8"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  IsVisible="{Binding HasSelectedPointDrivers}"
+                  ClipToBounds="True">
+            <ItemsControl ItemsSource="{Binding SelectedPointDrivers}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorAnalysisDriverRow">
+                  <Button Classes="FlatRowBtn"
+                          Command="{Binding #AnalysisRoot.((vm:InspectorViewModel)DataContext).OpenAnalysisDriverDetailCommand}"
+                          CommandParameter="{Binding}">
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="10">
+                      <controls:SvgIcon Grid.Column="0"
+                                        Kind="{Binding Icon}"
+                                        IconSize="14"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding Title}"
+                                 FontSize="12.5"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                      <Border Grid.Column="2" Classes="SourceTag">
+                        <TextBlock Text="{Binding LayerLabel}" />
+                      </Border>
+                      <Border Grid.Column="3" Classes="SourceTag" IsVisible="{Binding HasAttckId}">
+                        <TextBlock Text="{Binding AttckId}" FontFamily="{StaticResource MonoFontFamily}" />
+                      </Border>
+                      <TextBlock Grid.Column="4"
+                                 Text="{Binding DeltaText}"
+                                 IsVisible="{Binding IsHeavyDrop}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource DangerBrush}"
+                                 Width="36"
+                                 TextAlignment="Right"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="4"
+                                 Text="{Binding DeltaText}"
+                                 IsVisible="{Binding !IsHeavyDrop}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 Width="36"
+                                 TextAlignment="Right"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+        </StackPanel>
+      </ScrollViewer>
+        </Grid>
+      </ScrollViewer>
+    </Grid>
+  </Panel>
+</UserControl>

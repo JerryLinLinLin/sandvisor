@@ -15,8 +15,8 @@ internal static class HookAbiConstants
     public const int MinRingCapacityBytes = 65536; // 64 KiB minimum (power of 2)
     public const int MaxRingCapacityBytes = 4194304; // 4 MiB maximum (power of 2)
     public const int DefaultRingCapacityBytes = 1048576; // 1 MiB (power of 2)
-    public const int ChildDefaultRingCapacityBytes = 262144; // 256 KiB default child ring
-    public const int ChildSteppedDownRingCapacityBytes = 131072; // 128 KiB stepped-down child ring
+    public const int ChildDefaultRingCapacityBytes = 524288; // 512 KiB default child ring
+    public const int ChildSteppedDownRingCapacityBytes = 262144; // 256 KiB stepped-down child ring
     public const int MaxRecordBytes = 2048;
     public const int MaxArgBytes = 512;
     public const int TlvMaxPayloadBytes = 1024;
@@ -41,6 +41,7 @@ internal static class HookAbiConstants
     public const uint ControlFlagNone = 0u;
     public const uint ControlFlagEnableUser32Hook = 0x0001u;
     public const uint ControlFlagEnableSyscallInstrumentation = 0x0002u;
+    public const uint ControlFlagEdgeWakeup = 0x0004u;
     public const uint BootstrapFlagNone = 0u;
     public const uint BootstrapFlagLateAttach = 0x0001u;
 
@@ -129,6 +130,7 @@ internal unsafe struct SvControlPage
     [FieldOffset(76)] public uint SnapCtrlReserved;
     [FieldOffset(80)] public fixed ulong SnapSlotClaimedSeq[HookAbiConstants.MemorySnapshotRingSlots];
     [FieldOffset(144)] public fixed ulong SnapSlotDoneSeq[HookAbiConstants.MemorySnapshotRingSlots];
+    [FieldOffset(208)] public uint ConsumerSleeping;
 }
 
 [StructLayout(LayoutKind.Explicit, Size = 64)]
@@ -331,7 +333,8 @@ internal static unsafe class HookAbiMetadata
             || (byte*)&ctrl.HookGroupDisableMask - (byte*)&ctrl != 64
             || (byte*)&ctrl.SnapAckSeq - (byte*)&ctrl != 72
             || (byte*)ctrl.SnapSlotClaimedSeq - (byte*)&ctrl != 80
-            || (byte*)ctrl.SnapSlotDoneSeq - (byte*)&ctrl != 144)
+            || (byte*)ctrl.SnapSlotDoneSeq - (byte*)&ctrl != 144
+            || (byte*)&ctrl.ConsumerSleeping - (byte*)&ctrl != 208)
         {
             throw new InvalidOperationException("SvControlPage field offset mismatch.");
         }

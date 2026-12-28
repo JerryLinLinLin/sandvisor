@@ -19,9 +19,9 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
 
     public InspectorTableColumnWidths(params InspectorColumnSpec[] specs)
     {
-        if (specs.Length is 0 or > 6)
+        if (specs.Length is 0 or > 8)
         {
-            throw new ArgumentOutOfRangeException(nameof(specs), "Table layout supports between 1 and 6 columns.");
+            throw new ArgumentOutOfRangeException(nameof(specs), "Table layout supports between 1 and 8 columns.");
         }
 
         _specs = specs;
@@ -51,6 +51,12 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
     public partial double Col5 { get; set; }
 
     [ObservableProperty]
+    public partial double Col6 { get; set; }
+
+    [ObservableProperty]
+    public partial double Col7 { get; set; }
+
+    [ObservableProperty]
     public partial double TotalWidth { get; set; }
 
     public double GetWidth(int columnIndex)
@@ -63,6 +69,8 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
             3 => Col3,
             4 => Col4,
             5 => Col5,
+            6 => Col6,
+            7 => Col7,
             _ => 0,
         };
     }
@@ -158,6 +166,12 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
                 break;
             case 5:
                 Col5 = width;
+                break;
+            case 6:
+                Col6 = width;
+                break;
+            case 7:
+                Col7 = width;
                 break;
         }
     }

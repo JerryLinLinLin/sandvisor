@@ -10,6 +10,7 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.App.ViewModels;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -1141,14 +1142,14 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.True(migratedChild.IsAlive);
             }
 
-            // Inspect migrated SQLite table directly to confirm schema_version='5' (v1->v2->v3->v4->v5) and synthesized instance_key values.
+            // Inspect migrated SQLite table directly to confirm schema_version='6' (v1->v6) and synthesized instance_key values.
             using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand verCmd = verifyConn.CreateCommand())
                 {
                     verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("5", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("6", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 Dictionary<int, string> keysByPid = [];
@@ -1384,7 +1385,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyConn.Open();
                 using SqliteCommand verCmd = verifyConn.CreateCommand();
                 verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("5", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("6", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             // 2. Run VhdxOfflineDiffer with the copied_in_files baseline:
@@ -3420,20 +3421,20 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                         ]));
             }
 
-            // Verify meta.schema_version == "5", PRAGMA user_version == 5, and PRAGMA mmap_size == 0.
+            // Verify meta.schema_version == "6", PRAGMA user_version == 6, and PRAGMA mmap_size == 0.
             using (var verifyConn = new SqliteConnection(v4Builder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand schemaCmd = verifyConn.CreateCommand())
                 {
                     schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("5", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("6", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand userVerCmd = verifyConn.CreateCommand())
                 {
                     userVerCmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(5L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal(6L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand mmapCmd = verifyConn.CreateCommand())
@@ -3449,70 +3450,251 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 }
             }
 
-            // 3. Downgrade protection: future v6 DB (both meta.schema_version='6' and PRAGMA user_version=6)
+            // 2b. Authentic legacy v5 -> v6 upgrade migration preserves all rows, creates .bak-v5,
+            //     backfills sandbox_counters, and upgrades schema_version / user_version to 6.
+            string v5DbPath = Path.Combine(workspace, "sbx-v5-legacy.db");
+            var v5Builder = new SqliteConnectionStringBuilder
+            {
+                DataSource = v5DbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+
+            try
+            {
+                using (var v5Conn = new SqliteConnection(v5Builder.ToString()))
+                {
+                    v5Conn.Open();
+                    using SqliteCommand cmd = v5Conn.CreateCommand();
+                    cmd.CommandText = """
+                        PRAGMA user_version = 5;
+                        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                        INSERT INTO meta (key, value) VALUES
+                            ('schema_version', '5'),
+                            ('sandbox_name', 'V5 Legacy Lab'),
+                            ('global_sequence', '5');
+                        CREATE TABLE processes (
+                            instance_key TEXT PRIMARY KEY,
+                            process_id INTEGER NOT NULL,
+                            parent_process_id INTEGER NOT NULL,
+                            process_start_key INTEGER NOT NULL DEFAULT 0,
+                            parent_process_start_key INTEGER NOT NULL DEFAULT 0,
+                            creator_process_id INTEGER NOT NULL DEFAULT 0,
+                            creation_method TEXT,
+                            image_name TEXT NOT NULL,
+                            image_path TEXT,
+                            command_line TEXT,
+                            started_at_ticks INTEGER NOT NULL,
+                            exited_at_ticks INTEGER,
+                            exit_code INTEGER,
+                            is_alive INTEGER NOT NULL,
+                            is_tracked_root INTEGER NOT NULL,
+                            source INTEGER NOT NULL
+                        );
+                        INSERT INTO processes (
+                            instance_key, process_id, parent_process_id, process_start_key, image_name,
+                            image_path, command_line, started_at_ticks, is_alive, is_tracked_root, source)
+                        VALUES ('k:55001', 5500, 400, 55001, 'legacy-v5.exe', 'C:\Apps\legacy-v5.exe',
+                            'legacy-v5.exe', @ticks, 0, 1, 0);
+                        CREATE TABLE artifacts (
+                            normalized_path TEXT PRIMARY KEY COLLATE NOCASE,
+                            file_name TEXT NOT NULL,
+                            initial_action TEXT NOT NULL,
+                            first_sequence INTEGER NOT NULL,
+                            latest_sequence INTEGER NOT NULL,
+                            last_write_utc TEXT NOT NULL,
+                            size_bytes INTEGER NOT NULL,
+                            sha256 TEXT,
+                            process_name TEXT,
+                            process_id INTEGER NOT NULL,
+                            can_extract INTEGER NOT NULL,
+                            source INTEGER NOT NULL,
+                            is_from_disk_scan INTEGER NOT NULL,
+                            is_host_verified INTEGER NOT NULL DEFAULT 0
+                        );
+                        INSERT INTO artifacts (
+                            normalized_path, file_name, initial_action, first_sequence, latest_sequence,
+                            last_write_utc, size_bytes, sha256, process_name, process_id, can_extract,
+                            source, is_from_disk_scan, is_host_verified)
+                        VALUES ('C:\Users\admin\Desktop\v5-drop.bin', 'v5-drop.bin', 'Created', 1, 1,
+                            @ts, 1024, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+                            'legacy-v5.exe', 5500, 1, 0, 0, 0);
+                        CREATE TABLE file_events (
+                            sequence INTEGER PRIMARY KEY,
+                            timestamp_utc TEXT NOT NULL,
+                            action TEXT NOT NULL,
+                            path TEXT NOT NULL,
+                            process_name TEXT,
+                            process_id INTEGER NOT NULL,
+                            size_bytes INTEGER NOT NULL,
+                            sha256 TEXT,
+                            can_extract INTEGER NOT NULL,
+                            source INTEGER NOT NULL
+                        );
+                        INSERT INTO file_events VALUES (1, @ts, 'Created', 'C:\Users\admin\Desktop\v5-drop.bin', 'legacy-v5.exe', 5500, 1024, NULL, 1, 0);
+                        CREATE TABLE registry_events (
+                            sequence INTEGER PRIMARY KEY,
+                            timestamp_utc TEXT NOT NULL,
+                            action TEXT NOT NULL,
+                            key_path TEXT NOT NULL,
+                            value_name TEXT,
+                            value_data TEXT,
+                            process_name TEXT,
+                            process_id INTEGER NOT NULL,
+                            is_persistence INTEGER NOT NULL,
+                            source INTEGER NOT NULL
+                        );
+                        INSERT INTO registry_events VALUES (2, @ts, 'SetValue', 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run', 'V5Run', 'C:\Apps\legacy-v5.exe', 'legacy-v5.exe', 5500, 1, 0);
+                        CREATE TABLE network_events (
+                            sequence INTEGER PRIMARY KEY,
+                            timestamp_utc TEXT NOT NULL,
+                            protocol TEXT NOT NULL,
+                            remote_endpoint TEXT NOT NULL,
+                            domain_name TEXT,
+                            remote_port INTEGER NOT NULL,
+                            process_name TEXT,
+                            process_id INTEGER NOT NULL,
+                            is_blocked INTEGER NOT NULL,
+                            bytes_sent INTEGER NOT NULL,
+                            source INTEGER NOT NULL
+                        );
+                        INSERT INTO network_events VALUES (3, @ts, 'TCP', '198.51.100.55', 'v5.example.test', 443, 'legacy-v5.exe', 5500, 1, 256, 0);
+                        CREATE TABLE api_events (
+                            sequence INTEGER PRIMARY KEY,
+                            timestamp_utc TEXT NOT NULL,
+                            api_id INTEGER NOT NULL,
+                            category TEXT NOT NULL,
+                            api_name TEXT NOT NULL,
+                            module_name TEXT,
+                            arguments_summary TEXT,
+                            return_status TEXT,
+                            process_name TEXT,
+                            process_id INTEGER NOT NULL,
+                            thread_id INTEGER NOT NULL,
+                            process_start_key INTEGER NOT NULL DEFAULT 0,
+                            caller_trust_tier INTEGER NOT NULL DEFAULT 0,
+                            caller_module TEXT,
+                            flags INTEGER NOT NULL DEFAULT 0,
+                            detail TEXT,
+                            source INTEGER NOT NULL DEFAULT 3
+                        );
+                        INSERT INTO api_events VALUES (4, @ts, 1300, 'CryptoTls', 'SSL_write', 'libssl', 'GET /v5', '0x10', 'legacy-v5.exe', 5500, 5504, 55001, 1, 'RVA+0x10', 0, NULL, 3);
+                        CREATE TABLE security_signals (
+                            sequence INTEGER PRIMARY KEY,
+                            timestamp_utc TEXT NOT NULL,
+                            signal_code TEXT NOT NULL,
+                            category TEXT NOT NULL,
+                            severity INTEGER NOT NULL,
+                            trust_level INTEGER NOT NULL,
+                            score INTEGER NOT NULL,
+                            summary TEXT NOT NULL,
+                            detail TEXT,
+                            process_name TEXT,
+                            process_id INTEGER NOT NULL,
+                            process_start_key INTEGER NOT NULL DEFAULT 0,
+                            source INTEGER NOT NULL
+                        );
+                        INSERT INTO security_signals VALUES (5, @ts, 'DirectSyscallDetected', 'SyscallMonitor', 4, 1, 95, 'Legacy v5 signal', NULL, 'legacy-v5.exe', 5500, 55001, 3);
+                        """;
+                    cmd.Parameters.AddWithValue("@ticks", seededTime.UtcTicks);
+                    cmd.Parameters.AddWithValue("@ts", seededIso);
+                    cmd.ExecuteNonQuery();
+                }
+
+                using (var migratedV5 = new SandboxTelemetryDatabase("sbx-v5-legacy", "V5 Legacy Lab", v5DbPath, NullLogger.Instance))
+                {
+                    Assert.True(File.Exists(v5DbPath + ".bak-v5"), "Expected pre-migration '.bak-v5' backup file.");
+                    TelemetrySummaryResponse v5Summary = migratedV5.GetSummary("V5 Legacy Lab", isRunning: false, isMonitoringEnabled: true, canOfflineScan: true);
+                    Assert.Equal(1, v5Summary.ProcessCount);
+                    Assert.Equal(1, v5Summary.ArtifactCount);
+                    Assert.Equal(1, v5Summary.FileCount);
+                    Assert.Equal(1, v5Summary.RegistryCount);
+                    Assert.Equal(1, v5Summary.NetworkCount);
+                    Assert.Equal(1, v5Summary.ApiCount);
+                    Assert.Equal(1, v5Summary.SecuritySignalCount);
+                }
+
+                using (var verifyV5 = new SqliteConnection(v5Builder.ToString()))
+                {
+                    verifyV5.Open();
+                    using SqliteCommand schemaCmd = verifyV5.CreateCommand();
+                    schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
+                    Assert.Equal("6", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+
+                    using SqliteCommand uvCmd = verifyV5.CreateCommand();
+                    uvCmd.CommandText = "PRAGMA user_version;";
+                    Assert.Equal(6L, Convert.ToInt64(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                }
+            }
+            finally
+            {
+                SandboxTelemetryDatabase.DeleteDatabaseFiles(v5DbPath);
+            }
+
+            // 3. Downgrade protection: future v7 DB (both meta.schema_version='7' and PRAGMA user_version=7)
             //    must refuse safely via SqliteException WITHOUT truncating, wiping, or mutating existing rows!
-            var v6Builder = new SqliteConnectionStringBuilder
+            var v7Builder = new SqliteConnectionStringBuilder
             {
                 DataSource = v6DbPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
                 Pooling = false,
             };
 
-            using (var v6Conn = new SqliteConnection(v6Builder.ToString()))
+            using (var v7Conn = new SqliteConnection(v7Builder.ToString()))
             {
-                v6Conn.Open();
-                using SqliteCommand cmd = v6Conn.CreateCommand();
+                v7Conn.Open();
+                using SqliteCommand cmd = v7Conn.CreateCommand();
                 cmd.CommandText = """
-                    PRAGMA user_version = 6;
+                    PRAGMA user_version = 7;
                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-                    INSERT INTO meta (key, value) VALUES ('schema_version', '6'), ('sandbox_name', 'Future V6 Box');
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '7'), ('sandbox_name', 'Future V7 Box');
                     CREATE TABLE future_sentinel (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-                    INSERT INTO future_sentinel (id, payload) VALUES (1, 'DO_NOT_WIPE_V6_DATA');
+                    INSERT INTO future_sentinel (id, payload) VALUES (1, 'DO_NOT_WIPE_V7_DATA');
                     """;
                 cmd.ExecuteNonQuery();
             }
 
-            long v6LengthBefore = new FileInfo(v6DbPath).Length;
-            SqliteException v6Ex = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v6-future", "Future V6 Box", v6DbPath, NullLogger.Instance));
-            Assert.Contains("6", v6Ex.Message, StringComparison.Ordinal);
+            long v7LengthBefore = new FileInfo(v6DbPath).Length;
+            SqliteException v7Ex = Assert.Throws<SqliteException>(
+                () => _ = new SandboxTelemetryDatabase("sbx-v7-future", "Future V7 Box", v6DbPath, NullLogger.Instance));
+            Assert.Contains("7", v7Ex.Message, StringComparison.Ordinal);
 
             // Confirm file was NOT truncated/wiped and sentinel row survived intact.
-            Assert.True(new FileInfo(v6DbPath).Length >= v6LengthBefore);
-            using (var verifyV6 = new SqliteConnection(v6Builder.ToString()))
+            Assert.True(new FileInfo(v6DbPath).Length >= v7LengthBefore);
+            using (var verifyV7 = new SqliteConnection(v7Builder.ToString()))
             {
-                verifyV6.Open();
-                using SqliteCommand checkVer = verifyV6.CreateCommand();
+                verifyV7.Open();
+                using SqliteCommand checkVer = verifyV7.CreateCommand();
                 checkVer.CommandText = "PRAGMA user_version;";
-                Assert.Equal(6L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal(7L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
 
-                using SqliteCommand checkMeta = verifyV6.CreateCommand();
+                using SqliteCommand checkMeta = verifyV7.CreateCommand();
                 checkMeta.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("6", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("7", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
 
-                using SqliteCommand checkSentinel = verifyV6.CreateCommand();
+                using SqliteCommand checkSentinel = verifyV7.CreateCommand();
                 checkSentinel.CommandText = "SELECT payload FROM future_sentinel WHERE id = 1;";
-                Assert.Equal("DO_NOT_WIPE_V6_DATA", Convert.ToString(checkSentinel.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("DO_NOT_WIPE_V7_DATA", Convert.ToString(checkSentinel.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
-            // Also refuse when ONLY PRAGMA user_version = 6 is set (even without meta table).
-            var v6UserVerBuilder = new SqliteConnectionStringBuilder
+            // Also refuse when ONLY PRAGMA user_version = 7 is set (even without meta table).
+            var v7UserVerBuilder = new SqliteConnectionStringBuilder
             {
                 DataSource = v6UserVerOnlyDbPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
                 Pooling = false,
             };
 
-            using (var v6UvConn = new SqliteConnection(v6UserVerBuilder.ToString()))
+            using (var v7UvConn = new SqliteConnection(v7UserVerBuilder.ToString()))
             {
-                v6UvConn.Open();
-                using SqliteCommand cmd = v6UvConn.CreateCommand();
-                cmd.CommandText = "PRAGMA user_version = 6; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
+                v7UvConn.Open();
+                using SqliteCommand cmd = v7UvConn.CreateCommand();
+                cmd.CommandText = "PRAGMA user_version = 7; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
                 cmd.ExecuteNonQuery();
             }
 
             _ = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v6-uv", "Future V6 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
+                () => _ = new SandboxTelemetryDatabase("sbx-v7-uv", "Future V7 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
         }
         finally
         {
@@ -5059,6 +5241,19 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 ownerCaller,
                 ct);
             Assert.True(renameResp.Success, renameResp.ErrorMessage);
+
+            // Post-merge M1-2 regression: generating a report on an archived/renamed sandbox resolves
+            // db.SandboxName without error even though the sandbox is absent from state.json & runtime.
+            IpcResponse archivedGenReportResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest(
+                    "rep-archived-1",
+                    IpcCommandNames.GenerateReport,
+                    SandboxId: ephId,
+                    DetectionReport: new DetectionReportRequest(ephId)),
+                ownerCaller,
+                ct);
+            Assert.True(archivedGenReportResp.Success, archivedGenReportResp.ErrorMessage);
+            Assert.NotNull(archivedGenReportResp.DetectionReport?.LatestReport);
 
             // 7. Empty unmonitored ephemeral DB is deleted on archive (no empty stub left behind).
             string emptyEphId = "eph-0000eeee";

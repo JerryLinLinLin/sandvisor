@@ -119,7 +119,7 @@ internal static class CliArgumentParser
         "--gpu", "--gpu-device", "--paths-file", "--operation-id",
         "--cpu", "--memory-mb", "--border-color", "--add-share", "--remove-share",
         "--host", "--guest", "--address", "--protocol", "--ports",
-        "--tab", "--page", "--page-size", "--logic", "--sort", "--after-seq",
+        "--tab", "--page", "--page-size", "--logic", "--sort", "--after-seq", "--boot-seq", "--model",
         "--path", "--output", "-o", "--pid", "--base-image", "--iso", "--index",
         "--actions", "--after", "--before", "--before-ts", "--limit", "--category", "--severity", "--min-severity",
         "--channel", "--ref", "--scope", "--project-dir", "--agent", "--dir",

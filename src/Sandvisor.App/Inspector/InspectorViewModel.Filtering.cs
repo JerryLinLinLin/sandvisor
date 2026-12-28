@@ -17,23 +17,24 @@ public sealed partial class InspectorViewModel
         public List<TelemetryFilterCondition> Conditions { get; } = [];
     }
 
-    private readonly Dictionary<InspectorTab, TabFilterState> _tabFilterStates = new()
+    private readonly Dictionary<TelemetryPageTab, TabFilterState> _tabFilterStates = new()
     {
-        [InspectorTab.ProcessTree] = new TabFilterState(),
-        [InspectorTab.Artifacts] = new TabFilterState(),
-        [InspectorTab.Files] = new TabFilterState(),
-        [InspectorTab.Registry] = new TabFilterState(),
-        [InspectorTab.Network] = new TabFilterState(),
-        [InspectorTab.Api] = new TabFilterState(),
+        [TelemetryPageTab.ProcessTree] = new TabFilterState(),
+        [TelemetryPageTab.Artifacts] = new TabFilterState(),
+        [TelemetryPageTab.Files] = new TabFilterState(),
+        [TelemetryPageTab.Registry] = new TabFilterState(),
+        [TelemetryPageTab.Network] = new TabFilterState(),
+        [TelemetryPageTab.Api] = new TabFilterState(),
+        [TelemetryPageTab.SecuritySignals] = new TabFilterState(),
     };
 
-    private readonly Dictionary<InspectorTab, IReadOnlyList<InspectorFilterFieldOption>> _tabFilterFields = [];
-    private readonly Dictionary<InspectorTab, IReadOnlyList<InspectorFilterPresetItem>> _tabFilterPresets = [];
+    private readonly Dictionary<TelemetryPageTab, IReadOnlyList<InspectorFilterFieldOption>> _tabFilterFields = [];
+    private readonly Dictionary<TelemetryPageTab, IReadOnlyList<InspectorFilterPresetItem>> _tabFilterPresets = [];
     private IReadOnlyList<InspectorFilterOperatorOption> _textOperators = [];
     private IReadOnlyList<InspectorFilterOperatorOption> _numericOperators = [];
     private IReadOnlyList<InspectorFilterOperatorOption> _enumOperators = [];
 
-    private InspectorTab _columnFilterTab = InspectorTab.ProcessTree;
+    private TelemetryPageTab _columnFilterTab = TelemetryPageTab.ProcessTree;
     private InspectorFilterFieldOption? _columnFilterField;
 
     // ---------- Active Tab Filter Chips Bar Properties ----------
@@ -46,9 +47,10 @@ public sealed partial class InspectorViewModel
 
     public string ActiveTabFilterCountText => ActiveTabFilterCount.ToString(CultureInfo.InvariantCulture);
 
-    public TelemetryFilterLogic ActiveTabFilterLogic => _tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state)
-        ? state.Logic
-        : TelemetryFilterLogic.And;
+    public TelemetryFilterLogic ActiveTabFilterLogic => ActiveTableTab is TelemetryPageTab tableTab
+        && _tabFilterStates.TryGetValue(tableTab, out TabFilterState? state)
+            ? state.Logic
+            : TelemetryFilterLogic.And;
 
     public bool IsActiveTabFilterLogicAnd => ActiveTabFilterLogic == TelemetryFilterLogic.And;
 
@@ -60,55 +62,67 @@ public sealed partial class InspectorViewModel
 
     // ---------- Per-Column Active Filter Funnel Indicators ----------
 
-    public bool IsProcColPidFiltered => IsColumnActivelyFiltered(InspectorTab.ProcessTree, "Pid");
+    public bool IsProcColPidFiltered => IsColumnActivelyFiltered(TelemetryPageTab.ProcessTree, "Pid");
 
-    public bool IsProcColNameFiltered => IsColumnActivelyFiltered(InspectorTab.ProcessTree, "ImageName");
+    public bool IsProcColNameFiltered => IsColumnActivelyFiltered(TelemetryPageTab.ProcessTree, "ImageName");
 
-    public bool IsProcColParentFiltered => IsColumnActivelyFiltered(InspectorTab.ProcessTree, "Ppid");
+    public bool IsProcColParentFiltered => IsColumnActivelyFiltered(TelemetryPageTab.ProcessTree, "Ppid");
 
-    public bool IsProcColStatusFiltered => IsColumnActivelyFiltered(InspectorTab.ProcessTree, "Status");
+    public bool IsProcColStatusFiltered => IsColumnActivelyFiltered(TelemetryPageTab.ProcessTree, "Status");
 
-    public bool IsArtColNameFiltered => IsColumnActivelyFiltered(InspectorTab.Artifacts, "FileName");
+    public bool IsArtColNameFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Artifacts, "FileName");
 
-    public bool IsArtColPathFiltered => IsColumnActivelyFiltered(InspectorTab.Artifacts, "Path");
+    public bool IsArtColPathFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Artifacts, "Path");
 
-    public bool IsArtColProcessFiltered => IsColumnActivelyFiltered(InspectorTab.Artifacts, "Process");
+    public bool IsArtColProcessFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Artifacts, "Process");
 
-    public bool IsArtColSizeFiltered => IsColumnActivelyFiltered(InspectorTab.Artifacts, "Size");
+    public bool IsArtColSizeFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Artifacts, "Size");
 
-    public bool IsArtColExtractFiltered => IsColumnActivelyFiltered(InspectorTab.Artifacts, "Extractable");
+    public bool IsArtColExtractFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Artifacts, "Extractable");
 
-    public bool IsFileColActionFiltered => IsColumnActivelyFiltered(InspectorTab.Files, "Action");
+    public bool IsFileColActionFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Files, "Action");
 
-    public bool IsFileColPathFiltered => IsColumnActivelyFiltered(InspectorTab.Files, "Path");
+    public bool IsFileColPathFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Files, "Path");
 
-    public bool IsFileColProcessFiltered => IsColumnActivelyFiltered(InspectorTab.Files, "Process");
+    public bool IsFileColProcessFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Files, "Process");
 
-    public bool IsFileColSizeFiltered => IsColumnActivelyFiltered(InspectorTab.Files, "Size");
+    public bool IsFileColSizeFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Files, "Size");
 
-    public bool IsRegColActionFiltered => IsColumnActivelyFiltered(InspectorTab.Registry, "Action");
+    public bool IsRegColActionFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Registry, "Action");
 
-    public bool IsRegColKeyFiltered => IsColumnActivelyFiltered(InspectorTab.Registry, "KeyPath");
+    public bool IsRegColKeyFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Registry, "KeyPath");
 
-    public bool IsRegColProcessFiltered => IsColumnActivelyFiltered(InspectorTab.Registry, "Process");
+    public bool IsRegColProcessFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Registry, "Process");
 
-    public bool IsNetColProtocolFiltered => IsColumnActivelyFiltered(InspectorTab.Network, "Protocol");
+    public bool IsNetColProtocolFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Network, "Protocol");
 
-    public bool IsNetColDestFiltered => IsColumnActivelyFiltered(InspectorTab.Network, "Destination");
+    public bool IsNetColDestFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Network, "Destination");
 
-    public bool IsNetColProcessFiltered => IsColumnActivelyFiltered(InspectorTab.Network, "Process");
+    public bool IsNetColProcessFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Network, "Process");
 
-    public bool IsNetColStatusFiltered => IsColumnActivelyFiltered(InspectorTab.Network, "Status");
+    public bool IsNetColStatusFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Network, "Status");
 
-    public bool IsApiColProcessFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Process");
+    public bool IsApiColProcessFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Api, "Process");
 
-    public bool IsApiColCategoryFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Category");
+    public bool IsApiColCategoryFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Api, "Category");
 
-    public bool IsApiColApiFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Api");
+    public bool IsApiColApiFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Api, "Api");
 
-    public bool IsApiColArgumentsFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Arguments");
+    public bool IsApiColArgumentsFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Api, "Arguments");
 
-    public bool IsApiColResultFiltered => IsColumnActivelyFiltered(InspectorTab.Api, "Result");
+    public bool IsApiColResultFiltered => IsColumnActivelyFiltered(TelemetryPageTab.Api, "Result");
+
+    public bool IsSigColSeverityFiltered => IsColumnActivelyFiltered(TelemetryPageTab.SecuritySignals, "Severity");
+
+    public bool IsSigColCodeFiltered => IsColumnActivelyFiltered(TelemetryPageTab.SecuritySignals, "SignalCode");
+
+    public bool IsSigColCategoryFiltered => IsColumnActivelyFiltered(TelemetryPageTab.SecuritySignals, "Category");
+
+    public bool IsSigColSummaryFiltered => IsColumnActivelyFiltered(TelemetryPageTab.SecuritySignals, "Summary");
+
+    public bool IsSigColProcessFiltered => IsColumnActivelyFiltered(TelemetryPageTab.SecuritySignals, "Process");
+
+    public bool IsSigColTrustFiltered => IsColumnActivelyFiltered(TelemetryPageTab.SecuritySignals, "TrustLevel");
 
     // ---------- Single-Column Filter Popover State ----------
 
@@ -156,7 +170,7 @@ public sealed partial class InspectorViewModel
 
     // ---------- Public Programmatic Filter API ----------
 
-    public TelemetryFilterGroup? GetTabFilterGroup(InspectorTab tab)
+    public TelemetryFilterGroup? GetTabFilterGroup(TelemetryPageTab tab)
     {
         if (!_tabFilterStates.TryGetValue(tab, out TabFilterState? state) || state.Conditions.Count == 0)
         {
@@ -166,12 +180,12 @@ public sealed partial class InspectorViewModel
         return new TelemetryFilterGroup(state.Logic, [.. state.Conditions]);
     }
 
-    public bool HasActiveFilterForTab(InspectorTab tab)
+    public bool HasActiveFilterForTab(TelemetryPageTab tab)
     {
         return _tabFilterStates.TryGetValue(tab, out TabFilterState? state) && state.Conditions.Count > 0;
     }
 
-    public void SetTabFilterGroup(InspectorTab tab, TelemetryFilterGroup? filterGroup)
+    public void SetTabFilterGroup(TelemetryPageTab tab, TelemetryFilterGroup? filterGroup)
     {
         if (!_tabFilterStates.TryGetValue(tab, out TabFilterState? state))
         {
@@ -198,12 +212,12 @@ public sealed partial class InspectorViewModel
         ApplyCommittedFilterChange(tab);
     }
 
-    public void ClearTabFilters(InspectorTab tab)
+    public void ClearTabFilters(TelemetryPageTab tab)
     {
         SetTabFilterGroup(tab, null);
     }
 
-    public void OpenColumnFilter(InspectorTab tab, string fieldKey)
+    public void OpenColumnFilter(TelemetryPageTab tab, string fieldKey)
     {
         InspectorFilterFieldOption? field = FindFieldOption(tab, fieldKey);
         if (field is null)
@@ -419,7 +433,8 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void OpenGlobalFilterDialog()
     {
-        if (SelectedTab == InspectorTab.Graph || !_tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state))
+        if (ActiveTableTab is not TelemetryPageTab tableTab
+            || !_tabFilterStates.TryGetValue(tableTab, out TabFilterState? state))
         {
             return;
         }
@@ -427,7 +442,7 @@ public sealed partial class InspectorViewModel
         IsColumnFilterPopoverOpen = false;
         DraftFilterLogic = state.Logic;
 
-        IReadOnlyList<InspectorFilterFieldOption> fields = _tabFilterFields[SelectedTab];
+        IReadOnlyList<InspectorFilterFieldOption> fields = _tabFilterFields[tableTab];
         DraftFilterRules.Clear();
         if (state.Conditions.Count > 0)
         {
@@ -441,7 +456,7 @@ public sealed partial class InspectorViewModel
             DraftFilterRules.Add(new InspectorFilterRuleRow(fields, GetOperatorsForKind));
         }
 
-        RebuildActiveTabPresets(SelectedTab);
+        RebuildActiveTabPresets(tableTab);
         IsFilterDialogOpen = true;
     }
 
@@ -466,7 +481,8 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void AddDraftFilterRule()
     {
-        if (!_tabFilterFields.TryGetValue(SelectedTab, out IReadOnlyList<InspectorFilterFieldOption>? fields))
+        if (ActiveTableTab is not TelemetryPageTab tableTab
+            || !_tabFilterFields.TryGetValue(tableTab, out IReadOnlyList<InspectorFilterFieldOption>? fields))
         {
             return;
         }
@@ -488,7 +504,8 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void ClearDraftFilterRules()
     {
-        if (!_tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state))
+        if (ActiveTableTab is not TelemetryPageTab tableTab
+            || !_tabFilterStates.TryGetValue(tableTab, out TabFilterState? state))
         {
             IsFilterDialogOpen = false;
             return;
@@ -499,13 +516,15 @@ public sealed partial class InspectorViewModel
         state.Logic = TelemetryFilterLogic.And;
         state.Conditions.Clear();
         IsFilterDialogOpen = false;
-        ApplyCommittedFilterChange(SelectedTab);
+        ApplyCommittedFilterChange(tableTab);
     }
 
     [RelayCommand]
     private void ApplyFilterPreset(InspectorFilterPresetItem? preset)
     {
-        if (preset is null || !_tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state))
+        if (preset is null
+            || ActiveTableTab is not TelemetryPageTab tableTab
+            || !_tabFilterStates.TryGetValue(tableTab, out TabFilterState? state))
         {
             return;
         }
@@ -518,13 +537,14 @@ public sealed partial class InspectorViewModel
         }
 
         IsFilterDialogOpen = false;
-        ApplyCommittedFilterChange(SelectedTab);
+        ApplyCommittedFilterChange(tableTab);
     }
 
     [RelayCommand]
     private void ApplyGlobalFilterDialog()
     {
-        if (!_tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state))
+        if (ActiveTableTab is not TelemetryPageTab tableTab
+            || !_tabFilterStates.TryGetValue(tableTab, out TabFilterState? state))
         {
             IsFilterDialogOpen = false;
             return;
@@ -542,7 +562,7 @@ public sealed partial class InspectorViewModel
         }
 
         IsFilterDialogOpen = false;
-        ApplyCommittedFilterChange(SelectedTab);
+        ApplyCommittedFilterChange(tableTab);
     }
 
     // ---------- Active Filter Chips Bar Commands ----------
@@ -550,7 +570,7 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void RemoveFilterChip(InspectorActiveFilterChip? chip)
     {
-        if (chip is null || !_tabFilterStates.TryGetValue(chip.Tab, out TabFilterState? state))
+        if (chip is null || !_tabFilterStates.TryGetValue(chip.TableTab, out TabFilterState? state))
         {
             return;
         }
@@ -558,14 +578,16 @@ public sealed partial class InspectorViewModel
         if (chip.Index >= 0 && chip.Index < state.Conditions.Count)
         {
             state.Conditions.RemoveAt(chip.Index);
-            ApplyCommittedFilterChange(chip.Tab);
+            ApplyCommittedFilterChange(chip.TableTab);
         }
     }
 
     [RelayCommand]
     private void ToggleActiveTabFilterLogic()
     {
-        if (!_tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state) || state.Conditions.Count < 2)
+        if (ActiveTableTab is not TelemetryPageTab tableTab
+            || !_tabFilterStates.TryGetValue(tableTab, out TabFilterState? state)
+            || state.Conditions.Count < 2)
         {
             return;
         }
@@ -573,25 +595,22 @@ public sealed partial class InspectorViewModel
         state.Logic = state.Logic == TelemetryFilterLogic.And
             ? TelemetryFilterLogic.Or
             : TelemetryFilterLogic.And;
-        ApplyCommittedFilterChange(SelectedTab);
+        ApplyCommittedFilterChange(tableTab);
     }
 
     [RelayCommand]
     private void ClearActiveTabFilters()
     {
-        if (!_tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state))
-        {
-            return;
-        }
-
-        if (state.Conditions.Count == 0)
+        if (ActiveTableTab is not TelemetryPageTab tableTab
+            || !_tabFilterStates.TryGetValue(tableTab, out TabFilterState? state)
+            || state.Conditions.Count == 0)
         {
             return;
         }
 
         state.Logic = TelemetryFilterLogic.And;
         state.Conditions.Clear();
-        ApplyCommittedFilterChange(SelectedTab);
+        ApplyCommittedFilterChange(tableTab);
     }
 
     // ---------- Internal Metadata & Sync Helpers ----------
@@ -611,7 +630,7 @@ public sealed partial class InspectorViewModel
         _enumOperators = [opEquals, opNotEquals];
 
         // 1. ProcessTree fields & presets
-        _tabFilterFields[InspectorTab.ProcessTree] =
+        _tabFilterFields[TelemetryPageTab.ProcessTree] =
         [
             new InspectorFilterFieldOption("Pid", InspectorFilterFieldKind.Numeric, () => Loc.Instance.InspectorColPid),
             new InspectorFilterFieldOption("ImageName", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColProcessName),
@@ -638,7 +657,7 @@ public sealed partial class InspectorViewModel
                 ]),
         ];
 
-        _tabFilterPresets[InspectorTab.ProcessTree] =
+        _tabFilterPresets[TelemetryPageTab.ProcessTree] =
         [
             new InspectorFilterPresetItem(
                 "Running",
@@ -661,7 +680,7 @@ public sealed partial class InspectorViewModel
         ];
 
         // 2. Artifacts fields & presets
-        _tabFilterFields[InspectorTab.Artifacts] =
+        _tabFilterFields[TelemetryPageTab.Artifacts] =
         [
             new InspectorFilterFieldOption("FileName", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColFileName),
             new InspectorFilterFieldOption("Path", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColPath),
@@ -686,7 +705,7 @@ public sealed partial class InspectorViewModel
                 ]),
         ];
 
-        _tabFilterPresets[InspectorTab.Artifacts] =
+        _tabFilterPresets[TelemetryPageTab.Artifacts] =
         [
             new InspectorFilterPresetItem(
                 "Extractable",
@@ -709,7 +728,7 @@ public sealed partial class InspectorViewModel
         ];
 
         // 3. Files fields & presets
-        _tabFilterFields[InspectorTab.Files] =
+        _tabFilterFields[TelemetryPageTab.Files] =
         [
             new InspectorFilterFieldOption(
                 "Action",
@@ -734,7 +753,7 @@ public sealed partial class InspectorViewModel
                 ]),
         ];
 
-        _tabFilterPresets[InspectorTab.Files] =
+        _tabFilterPresets[TelemetryPageTab.Files] =
         [
             new InspectorFilterPresetItem(
                 "Created",
@@ -757,7 +776,7 @@ public sealed partial class InspectorViewModel
         ];
 
         // 4. Registry fields & presets
-        _tabFilterFields[InspectorTab.Registry] =
+        _tabFilterFields[TelemetryPageTab.Registry] =
         [
             new InspectorFilterFieldOption(
                 "Action",
@@ -782,7 +801,7 @@ public sealed partial class InspectorViewModel
                 ]),
         ];
 
-        _tabFilterPresets[InspectorTab.Registry] =
+        _tabFilterPresets[TelemetryPageTab.Registry] =
         [
             new InspectorFilterPresetItem(
                 "Persistence",
@@ -805,7 +824,7 @@ public sealed partial class InspectorViewModel
         ];
 
         // 5. Network fields & presets
-        _tabFilterFields[InspectorTab.Network] =
+        _tabFilterFields[TelemetryPageTab.Network] =
         [
             new InspectorFilterFieldOption(
                 "Protocol",
@@ -829,7 +848,7 @@ public sealed partial class InspectorViewModel
             new InspectorFilterFieldOption("Port", InspectorFilterFieldKind.Numeric, () => Loc.Instance.InspectorFilterFieldPort),
         ];
 
-        _tabFilterPresets[InspectorTab.Network] =
+        _tabFilterPresets[TelemetryPageTab.Network] =
         [
             new InspectorFilterPresetItem(
                 "Blocked",
@@ -852,7 +871,7 @@ public sealed partial class InspectorViewModel
         ];
 
         // 6. API fields & presets (8 orthogonal industry-standard categories)
-        _tabFilterFields[InspectorTab.Api] =
+        _tabFilterFields[TelemetryPageTab.Api] =
         [
             new InspectorFilterFieldOption(
                 "Category",
@@ -895,7 +914,7 @@ public sealed partial class InspectorViewModel
             new InspectorFilterFieldOption("Time", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColTime),
         ];
 
-        _tabFilterPresets[InspectorTab.Api] =
+        _tabFilterPresets[TelemetryPageTab.Api] =
         [
             new InspectorFilterPresetItem(
                 "Crypto",
@@ -924,6 +943,54 @@ public sealed partial class InspectorViewModel
                 () => Loc.Instance.InspectorApiPresetUnbackedCaller,
                 TelemetryFilterLogic.And,
                 [new TelemetryFilterCondition("CallerTier", TelemetryFilterOperator.Equals, "2")]),
+        ];
+
+        // 7. Security Signals fields & presets
+        _tabFilterFields[TelemetryPageTab.SecuritySignals] =
+        [
+            new InspectorFilterFieldOption(
+                "Severity",
+                InspectorFilterFieldKind.Enum,
+                () => Loc.Instance.InspectorColSignalSeverity,
+                [
+                    new InspectorFilterEnumOption("Critical", () => Loc.Instance.InspectorSeverityCritical),
+                    new InspectorFilterEnumOption("High", () => Loc.Instance.InspectorSeverityHigh),
+                    new InspectorFilterEnumOption("Medium", () => Loc.Instance.InspectorSeverityMedium),
+                    new InspectorFilterEnumOption("Low", () => Loc.Instance.InspectorSeverityLow),
+                    new InspectorFilterEnumOption("Info", () => Loc.Instance.InspectorSeverityInfo),
+                ]),
+            new InspectorFilterFieldOption("SignalCode", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColSignalCode),
+            new InspectorFilterFieldOption("Category", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColSignalCategory),
+            new InspectorFilterFieldOption("Summary", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColSignalSummary),
+            new InspectorFilterFieldOption("Process", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColSourceProcess),
+            new InspectorFilterFieldOption("Pid", InspectorFilterFieldKind.Numeric, () => Loc.Instance.InspectorColPid),
+            new InspectorFilterFieldOption(
+                "TrustLevel",
+                InspectorFilterFieldKind.Enum,
+                () => Loc.Instance.InspectorColSignalTrust,
+                [
+                    new InspectorFilterEnumOption("HostVerified", () => Loc.Instance.InspectorTrustHostVerified),
+                    new InspectorFilterEnumOption("GuestReported", () => Loc.Instance.InspectorTrustGuestReported),
+                ]),
+        ];
+
+        _tabFilterPresets[TelemetryPageTab.SecuritySignals] =
+        [
+            new InspectorFilterPresetItem(
+                "CriticalHigh",
+                IconKind.AlertTriangle,
+                () => Loc.Instance.InspectorSeverityHigh,
+                TelemetryFilterLogic.Or,
+                [
+                    new TelemetryFilterCondition("Severity", TelemetryFilterOperator.Equals, "Critical"),
+                    new TelemetryFilterCondition("Severity", TelemetryFilterOperator.Equals, "High"),
+                ]),
+            new InspectorFilterPresetItem(
+                "HostVerified",
+                IconKind.Shield,
+                () => Loc.Instance.InspectorTrustHostVerified,
+                TelemetryFilterLogic.And,
+                [new TelemetryFilterCondition("TrustLevel", TelemetryFilterOperator.Equals, "HostVerified")]),
         ];
     }
 
@@ -978,7 +1045,7 @@ public sealed partial class InspectorViewModel
         SyncActiveTabFilterState();
     }
 
-    private void ClearTabFilterStateSilent(InspectorTab tab)
+    private void ClearTabFilterStateSilent(TelemetryPageTab tab)
     {
         if (_tabFilterStates.TryGetValue(tab, out TabFilterState? state))
         {
@@ -987,7 +1054,7 @@ public sealed partial class InspectorViewModel
         }
     }
 
-    private void SetTabFilterGroupSilent(InspectorTab tab, TelemetryFilterGroup? filterGroup)
+    private void SetTabFilterGroupSilent(TelemetryPageTab tab, TelemetryFilterGroup? filterGroup)
     {
         if (!_tabFilterStates.TryGetValue(tab, out TabFilterState? state))
         {
@@ -1015,7 +1082,8 @@ public sealed partial class InspectorViewModel
     private void SyncActiveTabFilterState()
     {
         ActiveTabFilterChips.Clear();
-        if (_tabFilterStates.TryGetValue(SelectedTab, out TabFilterState? state))
+        if (ActiveTableTab is TelemetryPageTab tableTab
+            && _tabFilterStates.TryGetValue(tableTab, out TabFilterState? state))
         {
             string logicLabel = state.Logic == TelemetryFilterLogic.Or
                 ? Loc.Instance.InspectorFilterLogicChipOr
@@ -1024,20 +1092,26 @@ public sealed partial class InspectorViewModel
             for (int i = 0; i < state.Conditions.Count; i++)
             {
                 TelemetryFilterCondition cond = state.Conditions[i];
-                string display = FormatFilterChipDisplay(SelectedTab, cond);
-                ActiveTabFilterChips.Add(new InspectorActiveFilterChip(i, SelectedTab, cond, display, logicLabel));
+                string display = FormatFilterChipDisplay(tableTab, cond);
+                ActiveTabFilterChips.Add(new InspectorActiveFilterChip(i, tableTab, cond, display, logicLabel));
             }
+
+            RebuildActiveTabPresets(tableTab);
+        }
+        else
+        {
+            ActiveTabPresets.Clear();
+            OnPropertyChanged(nameof(HasActiveTabPresets));
         }
 
-        RebuildActiveTabPresets(SelectedTab);
         NotifyActiveTabFilterSummary();
         NotifyColumnFilterIndicators();
     }
 
-    private void ApplyCommittedFilterChange(InspectorTab tab)
+    private void ApplyCommittedFilterChange(TelemetryPageTab tab)
     {
-        if (tab == InspectorTab.Api
-            && _tabFilterStates.TryGetValue(InspectorTab.Api, out TabFilterState? apiState)
+        if (tab == TelemetryPageTab.Api
+            && _tabFilterStates.TryGetValue(TelemetryPageTab.Api, out TabFilterState? apiState)
             && apiState.Conditions.Exists(static c => string.Equals(c.Field, "Category", StringComparison.OrdinalIgnoreCase)))
         {
             SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategoryAll);
@@ -1045,13 +1119,13 @@ public sealed partial class InspectorViewModel
 
         ResetPageForTab(tab);
         SyncActiveTabFilterState();
-        if (!_suppressTableQuery && SelectedTab == tab && tab != InspectorTab.Graph)
+        if (!_suppressTableQuery && ActiveTableTab == tab)
         {
             _activePageQueryTask = LoadTabPageAsync(tab);
         }
     }
 
-    private void RebuildActiveTabPresets(InspectorTab tab)
+    private void RebuildActiveTabPresets(TelemetryPageTab tab)
     {
         ActiveTabPresets.Clear();
         if (_tabFilterPresets.TryGetValue(tab, out IReadOnlyList<InspectorFilterPresetItem>? presets))
@@ -1075,7 +1149,7 @@ public sealed partial class InspectorViewModel
         };
     }
 
-    private InspectorFilterFieldOption? FindFieldOption(InspectorTab tab, string fieldKey)
+    private InspectorFilterFieldOption? FindFieldOption(TelemetryPageTab tab, string fieldKey)
     {
         if (!_tabFilterFields.TryGetValue(tab, out IReadOnlyList<InspectorFilterFieldOption>? fields))
         {
@@ -1093,7 +1167,7 @@ public sealed partial class InspectorViewModel
         return null;
     }
 
-    private bool IsColumnActivelyFiltered(InspectorTab tab, string fieldKey)
+    private bool IsColumnActivelyFiltered(TelemetryPageTab tab, string fieldKey)
     {
         if (!_tabFilterStates.TryGetValue(tab, out TabFilterState? state))
         {
@@ -1117,7 +1191,7 @@ public sealed partial class InspectorViewModel
             && !string.Equals(fieldKey, "Category", StringComparison.OrdinalIgnoreCase);
     }
 
-    private string FormatFilterChipDisplay(InspectorTab tab, TelemetryFilterCondition condition)
+    private string FormatFilterChipDisplay(TelemetryPageTab tab, TelemetryFilterCondition condition)
     {
         InspectorFilterFieldOption? field = FindFieldOption(tab, condition.Field);
         string fieldLabel = field?.Label ?? condition.Field;
@@ -1192,5 +1266,11 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(IsApiColApiFiltered));
         OnPropertyChanged(nameof(IsApiColArgumentsFiltered));
         OnPropertyChanged(nameof(IsApiColResultFiltered));
+        OnPropertyChanged(nameof(IsSigColSeverityFiltered));
+        OnPropertyChanged(nameof(IsSigColCodeFiltered));
+        OnPropertyChanged(nameof(IsSigColCategoryFiltered));
+        OnPropertyChanged(nameof(IsSigColSummaryFiltered));
+        OnPropertyChanged(nameof(IsSigColProcessFiltered));
+        OnPropertyChanged(nameof(IsSigColTrustFiltered));
     }
 }

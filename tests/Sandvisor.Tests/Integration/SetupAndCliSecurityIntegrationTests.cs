@@ -18,6 +18,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Service.Detection;
 using Sandvisor.Tests.Helpers;
 using Xunit;
 using CliProgram = Sandvisor.Cli.Program;
@@ -1066,6 +1067,17 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         string cleanRoot = CreateCleanDataRoot("clean-data-root");
         Assert.False(HasUserData(cleanRoot, cleanRoot, requireAdminOwner: false));
 
+        // 1b. Read-only inspection of ModelVaultStore and RulePackManager must lazily avoid creating
+        //     credentials\ and detection\ directories so clean uninstall stays green.
+        var vaultStore = new ModelVaultStore(cleanRoot);
+        var rulePackManager = new RulePackManager(cleanRoot);
+        _ = vaultStore.ListModelProfiles("S-1-5-21-1-2-3-1001");
+        _ = vaultStore.GetUserAiPreferences("S-1-5-21-1-2-3-1001");
+        _ = rulePackManager.ListRulePacks();
+        Assert.False(Directory.Exists(vaultStore.CredentialsDirectory));
+        Assert.False(Directory.Exists(rulePackManager.DetectionDirectory));
+        Assert.False(HasUserData(cleanRoot, cleanRoot, requireAdminOwner: false));
+
         // 2. Non-elevated ownership fail-safe returns true when requireAdminOwner is enabled.
         if (!ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
@@ -1088,6 +1100,9 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             @"activity\activity.db.corrupt-20261224-010203",
             @"activity\unexpected.db",
             @"activity\sub\activity.db",
+            @"credentials\S-1-5-21-1-2-3-1001.vault.bin",
+            @"detection\rule-config.json",
+            @"detection\custom\custom-pack.json",
         ];
 
         for (int i = 0; i < protectedRelativeFiles.Length; i++)

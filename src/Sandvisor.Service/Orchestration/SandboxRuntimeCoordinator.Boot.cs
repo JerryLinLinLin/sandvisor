@@ -977,6 +977,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                     await _vpnManager.TryDisableGuestTunnelBestEffortAsync(session.RuntimeVmId).ConfigureAwait(false);
                 }
 
+                // Flush buffered Asta markers, pending findings, and current active-time slice before
+                // .vmrs hibernation save so no buffered detection state is lost across save/resume.
+                InvokeFlushDetectionStateForSaveStateBestEffort(session.SandboxId);
+
                 if (session.RuntimeVmId != Guid.Empty)
                 {
                     _ = await _guestControlClient
@@ -1088,7 +1092,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                     if (session.LifecycleMode == LifecycleMode.Persistent && !session.IsTemplateMaintenance)
                     {
-                        InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+                        await InvokeTelemetrySandboxStoppedBestEffortAsync(session.SandboxId).ConfigureAwait(false);
                     }
 
                     session.State = SandboxInstanceState.Faulted;

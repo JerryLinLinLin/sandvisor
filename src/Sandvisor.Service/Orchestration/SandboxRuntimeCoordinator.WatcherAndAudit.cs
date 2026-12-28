@@ -25,6 +25,30 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class SandboxRuntimeCoordinator
 {
+    private Action<string, string?>? _onForensicHoldActivated;
+    private Func<string, bool, bool, CancellationToken, Task>? _onSandboxStoppedAsync;
+    private Func<string, string, string?, OfflineDiffResult, CancellationToken, Task>? _onForensicOfflineAuditCompleted;
+    private Func<string, string, string?, CancellationToken, Task>? _onForensicHoldFinalizeWithoutOfflineAudit;
+    private Action<string>? _onFlushDetectionStateForSaveState;
+
+    internal void AttachDetectionLifecycleHooks(
+        Action<string, string?> onForensicHoldActivated,
+        Func<string, bool, bool, CancellationToken, Task> onSandboxStoppedAsync,
+        Func<string, string, string?, OfflineDiffResult, CancellationToken, Task> onForensicOfflineAuditCompleted,
+        Func<string, string, string?, CancellationToken, Task> onForensicHoldFinalizeWithoutOfflineAudit,
+        Action<string>? onFlushDetectionStateForSaveState = null)
+    {
+        ArgumentNullException.ThrowIfNull(onForensicHoldActivated);
+        ArgumentNullException.ThrowIfNull(onSandboxStoppedAsync);
+        ArgumentNullException.ThrowIfNull(onForensicOfflineAuditCompleted);
+        ArgumentNullException.ThrowIfNull(onForensicHoldFinalizeWithoutOfflineAudit);
+        _onForensicHoldActivated = onForensicHoldActivated;
+        _onSandboxStoppedAsync = onSandboxStoppedAsync;
+        _onForensicOfflineAuditCompleted = onForensicOfflineAuditCompleted;
+        _onForensicHoldFinalizeWithoutOfflineAudit = onForensicHoldFinalizeWithoutOfflineAudit;
+        _onFlushDetectionStateForSaveState = onFlushDetectionStateForSaveState;
+    }
+
     private async Task WatchSessionLifecycleAsync(ActiveSandboxSession session)
     {
         CancellationToken watcherToken = session.WatcherCts.Token;
@@ -881,7 +905,91 @@ internal sealed partial class SandboxRuntimeCoordinator
         if (!IsOsNoiseNetworkEvent(ev, subnetCidr))
         {
             _ = matchedSession.IncrementHostNetworkObservedCount();
+            EvaluateHostWfpBlockedAlert(matchedSession, ev);
         }
+    }
+
+    private void EvaluateHostWfpBlockedAlert(ActiveSandboxSession session, TelemetryNetworkEvent ev)
+    {
+        bool isPrivateIp = IsPrivateRfc1918Endpoint(ev.RemoteEndpoint);
+        session.RecordWfpBlockedPacketAndCheckAlert(
+            ev.RemoteEndpoint,
+            isPrivateIp,
+            ev.BytesSent,
+            out bool emitBurstSignal,
+            out bool emitBreachSignal);
+
+        if (emitBreachSignal)
+        {
+            InvokeHostSecuritySignalSinkBestEffort(
+                session.SandboxId,
+                new TelemetrySecuritySignal(
+                    Sequence: 0,
+                    TimestampUtc: ev.TimestampUtc == default ? DateTimeOffset.UtcNow : ev.TimestampUtc.ToUniversalTime(),
+                    SignalCode: "WfpIsolationBreachAttempt",
+                    Category: "Network",
+                    Severity: TelemetrySignalSeverity.High,
+                    TrustLevel: TelemetryTrustLevel.HostVerified,
+                    Score: 90,
+                    Summary: "Host WFP intercepted a blocked isolation breach or covert exfiltration attempt",
+                    Detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"protocol={ev.Protocol}, endpoint={ev.RemoteEndpoint}:{ev.RemotePort}, bytesSent={ev.BytesSent}"),
+                    ProcessName: null,
+                    ProcessId: 0,
+                    ProcessStartKey: 0,
+                    Source: TelemetrySource.HostAudit));
+        }
+
+        if (emitBurstSignal)
+        {
+            InvokeHostSecuritySignalSinkBestEffort(
+                session.SandboxId,
+                new TelemetrySecuritySignal(
+                    Sequence: 0,
+                    TimestampUtc: ev.TimestampUtc == default ? DateTimeOffset.UtcNow : ev.TimestampUtc.ToUniversalTime(),
+                    SignalCode: "WfpBlockedBurst",
+                    Category: "Network",
+                    Severity: TelemetrySignalSeverity.High,
+                    TrustLevel: TelemetryTrustLevel.HostVerified,
+                    Score: 80,
+                    Summary: "Host WFP intercepted a burst of blocked outbound network connections",
+                    Detail: string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"protocol={ev.Protocol}, lastEndpoint={ev.RemoteEndpoint}:{ev.RemotePort}"),
+                    ProcessName: null,
+                    ProcessId: 0,
+                    ProcessStartKey: 0,
+                    Source: TelemetrySource.HostAudit));
+        }
+    }
+
+    private static bool IsPrivateRfc1918Endpoint(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint) || !IPAddress.TryParse(endpoint.Trim(), out IPAddress? ip))
+        {
+            return false;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (ip.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        Span<byte> b = stackalloc byte[4];
+        if (!ip.TryWriteBytes(b, out int written) || written != 4)
+        {
+            return false;
+        }
+
+        return b[0] == 10
+            || (b[0] == 172 && b[1] is >= 16 and <= 31)
+            || (b[0] == 192 && b[1] == 168);
     }
 
     private async Task<bool> IsHcsVmConfirmedRunningAsync(
@@ -1066,6 +1174,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         if (newlyHeld)
         {
+            InvokeForensicHoldActivatedBestEffort(session.SandboxId, detail);
             LogForensicHoldActivated(_logger, session.SandboxId, session.Name, detail);
             _activityLog?.Record(
                 ActivityCategory.Sandbox,
@@ -1127,8 +1236,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? existingHoldDir,
         string? emergencyVmrsPath)
     {
-        // Flush/close SQLite first so offline queries and preservation copies see clean state.
-        InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
+        // Flush/close SQLite first (deferring final report and keeping runtime state until after
+        // post-exit forensic audit commits) so offline queries see clean state.
+        await InvokeTelemetrySandboxStoppedBestEffortAsync(
+            session.SandboxId,
+            deferFinalReport: true,
+            clearRuntimeState: false).ConfigureAwait(false);
 
         // Run best-effort offline VHDX + pure-C# REGF dirty-hive + GuestAgent binary SHA-256 verification.
         if (!string.IsNullOrWhiteSpace(session.VhdxPath)
@@ -1136,9 +1249,20 @@ internal sealed partial class SandboxRuntimeCoordinator
             && HostEnvironmentService.IsRunningElevated())
         {
             await RunPostExitForensicOfflineAuditBestEffortAsync(session).ConfigureAwait(false);
-            // Re-flush SQLite after emitting any post-exit HostVerified Critical signals.
-            InvokeTelemetrySandboxStoppedBestEffort(session.SandboxId);
         }
+        else
+        {
+            await InvokeForensicHoldFinalizeWithoutOfflineAuditBestEffortAsync(session).ConfigureAwait(false);
+        }
+
+        // Final post-audit stop: flush any residual host feed, clear detection runtime state
+        // (disposing _hostCoalescers timer and removing _pipelines under _ingestLock), and close
+        // SQLite BEFORE File.Copy(telemetryDbPath, destDb) so zero handles/timers leak and zero
+        // concurrent async backfills mutate the preserved database.
+        await InvokeTelemetrySandboxStoppedBestEffortAsync(
+            session.SandboxId,
+            deferFinalReport: true,
+            clearRuntimeState: true).ConfigureAwait(false);
 
         if (!preserveEphemeralArtifacts)
         {
@@ -1307,10 +1431,23 @@ internal sealed partial class SandboxRuntimeCoordinator
                     }
                 }
             }
+
+            // Strictly AFTER offline VHDX/Hive audit finishes, feed diff (disk.file + entropy + disk.registry)
+            // into Asta/Julius, recompute final_safety_score, and persist the ForensicHoldFinal report.
+            if (_onForensicOfflineAuditCompleted is not null)
+            {
+                await _onForensicOfflineAuditCompleted(
+                    session.SandboxId,
+                    session.Name,
+                    session.IsTemplateMaintenance ? null : session.OwnerSid,
+                    diff,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             LogForensicHoldOperationWarning(_logger, session.SandboxId, "offline-forensic-audit", ex);
+            await InvokeForensicHoldFinalizeWithoutOfflineAuditBestEffortAsync(session).ConfigureAwait(false);
         }
     }
 
@@ -1708,15 +1845,71 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
-    private void InvokeTelemetrySandboxStoppedBestEffort(string sandboxId)
+    private async Task InvokeTelemetrySandboxStoppedBestEffortAsync(
+        string sandboxId,
+        bool deferFinalReport = false,
+        bool clearRuntimeState = true)
     {
         try
         {
-            _onSandboxStopped?.Invoke(sandboxId);
+            if (_onSandboxStoppedAsync is not null)
+            {
+                await _onSandboxStoppedAsync(sandboxId, deferFinalReport, clearRuntimeState, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                _onSandboxStopped?.Invoke(sandboxId);
+            }
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             LogTelemetryLifecycleHookWarning(_logger, sandboxId, "stopped", ex);
+        }
+    }
+
+    private void InvokeFlushDetectionStateForSaveStateBestEffort(string sandboxId)
+    {
+        try
+        {
+            _onFlushDetectionStateForSaveState?.Invoke(sandboxId);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "flush-save-state", ex);
+        }
+    }
+
+    private void InvokeForensicHoldActivatedBestEffort(string sandboxId, string? reason)
+    {
+        try
+        {
+            _onForensicHoldActivated?.Invoke(sandboxId, reason);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "forensic-hold-activated", ex);
+        }
+    }
+
+    private async Task InvokeForensicHoldFinalizeWithoutOfflineAuditBestEffortAsync(ActiveSandboxSession session)
+    {
+        if (_onForensicHoldFinalizeWithoutOfflineAudit is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _onForensicHoldFinalizeWithoutOfflineAudit(
+                session.SandboxId,
+                session.Name,
+                session.IsTemplateMaintenance ? null : session.OwnerSid,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, session.SandboxId, "forensic-hold-finalize", ex);
         }
     }
 

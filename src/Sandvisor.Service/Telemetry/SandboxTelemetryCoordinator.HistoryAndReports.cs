@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -74,6 +75,39 @@ internal sealed partial class SandboxTelemetryCoordinator
             DeleteSandboxTelemetry(trimmedId);
             return;
         }
+
+        // Enforce strict global lock ordering: NEVER acquire _ingestLock while holding slot.SyncRoot.
+        // Flush coalesced host telemetry, finalize any live detection session (for retained ephemeral
+        // sandboxes), and tear down detection runtime timers/pipelines BEFORE archiving and closing SQLite.
+        FlushHostFeedSynchronously(trimmedId);
+
+        StopDetectionFinalizationPlan? stopPlan = null;
+        if (!metadata.IsForensicHold && _pipelines.ContainsKey(trimmedId))
+        {
+            lock (GetIngestLock(trimmedId))
+            {
+                _ = TryExecuteWithDatabase(
+                    trimmedId,
+                    fallbackName: metadata.SandboxName,
+                    createIfMissing: false,
+                    preOpenGuard: null,
+                    db =>
+                    {
+                        if (!db.HasAnyRecordedTelemetry())
+                        {
+                            return false;
+                        }
+
+                        _ = db.MarkRunningProcessesExited(metadata.ArchivedAtUtc.ToUniversalTime());
+                        stopPlan = FinalizeDetectionOnPersistentStopLocked(db, trimmedId, deferFinalReport: false);
+                        return true;
+                    },
+                    out _,
+                    ownerSid: metadata.OwnerSid);
+            }
+        }
+
+        ClearDetectionRuntimeState(trimmedId);
 
         bool archived = false;
         while (true)
@@ -218,6 +252,41 @@ internal sealed partial class SandboxTelemetryCoordinator
         if (archived && enforceQuota && metadata.LifecycleMode == LifecycleMode.Ephemeral)
         {
             EnforceEphemeralRetentionQuota();
+        }
+
+        if (archived
+            && stopPlan is not null
+            && (stopPlan.FinalDecisionPlan is not null || stopPlan.GenerateFinalReport)
+            && TryGetDetectionToken(out CancellationToken detectionToken))
+        {
+            StopDetectionFinalizationPlan capturedPlan = stopPlan;
+            _ = Task.Run(
+                async () =>
+                {
+                    if (capturedPlan.FinalDecisionPlan is not null && capturedPlan.Pipeline is not null)
+                    {
+                        await ExecuteReservedFinalDecisionAndBackfillAsync(
+                            trimmedId,
+                            capturedPlan.SandboxName,
+                            capturedPlan.OwnerSid,
+                            capturedPlan.Pipeline,
+                            capturedPlan.FinalDecisionPlan,
+                            detectionToken).ConfigureAwait(false);
+                    }
+
+                    if (capturedPlan.GenerateFinalReport)
+                    {
+                        await TryGenerateLifecycleReportBestEffortAsync(
+                            trimmedId,
+                            capturedPlan.SandboxName,
+                            capturedPlan.OwnerSid,
+                            DetectionReportKind.Final,
+                            detectionToken).ConfigureAwait(false);
+                    }
+
+                    _archivedOverviewCache.TryRemove(trimmedId, out _);
+                },
+                CancellationToken.None);
         }
     }
 
@@ -841,6 +910,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                     ErrorMessage: SandvisorLocalizer.Format("ServiceErr.SandboxNotFound", id),
                     ErrorCode: IpcErrorCodes.NotFound);
             }
+
+            FlushHostFeedIfPending(id);
 
             bool hasDiskBacking = isRunning
                 || (!string.IsNullOrWhiteSpace(profile?.ActiveVhdxPath) && File.Exists(profile.ActiveVhdxPath));

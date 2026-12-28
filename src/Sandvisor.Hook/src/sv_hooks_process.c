@@ -821,23 +821,40 @@ static NTSTATUS NTAPI HookNtOpenProcess(_Out_ PHANDLE process_handle,
 static NTSTATUS NTAPI HookNtTerminateProcess(_In_opt_ HANDLE process_handle,
                                              _In_ NTSTATUS exit_status) {
   SvNtTerminateProcessFn orig = (SvNtTerminateProcessFn)g_orig_nt_terminate_process;
+  if ((process_handle == NULL || process_handle == SV_NT_CURRENT_PROCESS) &&
+      SvHookIsExitIntegrityChecked()) {
+    volatile NTSTATUS passthrough_status = orig(process_handle, exit_status);
+    return passthrough_status;
+  }
   uint32_t slot = 0u;
   if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
     volatile NTSTATUS passthrough_status = orig(process_handle, exit_status);
     return passthrough_status;
   }
+  const bool is_self = (process_handle == NULL || IsCurrentProcessHandle(process_handle));
+  if (is_self && SvHookIsExitIntegrityChecked()) {
+    SvReentrancyLeave(slot);
+    volatile NTSTATUS passthrough_status = orig(process_handle, exit_status);
+    return passthrough_status;
+  }
   const void* ret_addr = _ReturnAddress();
-  const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  if (target_pid != 0u && target_pid != SvGetCurrentProcessId()) {
-    const uint64_t aux = ((uint64_t)target_pid << 32) | (uint64_t)(uint32_t)exit_status;
-    SvTlvBuilder tlv;
-    SvTlvInit(&tlv);
-    (void)SvTlvAddHandlePid(&tlv, 0u, process_handle, target_pid);
-    (void)SvTlvAddNtStatus(&tlv, 1u, (int32_t)exit_status);
-    SvHookPublishTlvWithCaller(kSvApiNtTerminateProcess, kSvApiCatProcess, 0u, 0, &caller, aux,
-                               &tlv);
+  if (is_self) {
+    // Perform final integrity verification before terminating self (never inside
+    // DLL_PROCESS_DETACH under Loader Lock).
+    SvHookTriggerIntegrityCheckBeforeExit(&caller);
+  } else {
+    const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
+    if (target_pid != 0u && target_pid != SvGetCurrentProcessId()) {
+      const uint64_t aux = ((uint64_t)target_pid << 32) | (uint64_t)(uint32_t)exit_status;
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddHandlePid(&tlv, 0u, process_handle, target_pid);
+      (void)SvTlvAddNtStatus(&tlv, 1u, (int32_t)exit_status);
+      SvHookPublishTlvWithCaller(kSvApiNtTerminateProcess, kSvApiCatProcess, 0u, 0, &caller, aux,
+                                 &tlv);
+    }
   }
   SvReentrancyLeave(slot);
   volatile NTSTATUS status = orig(process_handle, exit_status);
@@ -1227,14 +1244,24 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
   SvClassifyCallerAddress(ret_addr, &caller);
 
   // 1. Detect write-enable on ntdll.dll / kernel32.dll / kernelbase.dll .text (unhooking prelude)
-  //    or amsi.dll .text (closes the 128-event short-lived-process AMSI patching race).
+  //    or amsi.dll .text (closes the short-lived-process AMSI patching race).
   //    Skip ntdll's own internal non-executable .mrdata toggles (LdrpProtectMrdata).
   const bool is_code_page = have_pre_mbi && IsExecProtection(pre_mbi.Protect);
+  const char* core_dll = NULL;
+  uint16_t core_len = 0u;
+  const bool in_core_dll = is_self_proc && captured_base != NULL &&
+                           SvModuleIsSystemCoreAddress(captured_base, &core_dll, &core_len) &&
+                           core_dll != NULL;
+  uintptr_t amsi_start = 0u;
+  uintptr_t amsi_end = 0u;
+  const bool in_amsi_dll =
+      is_self_proc && captured_base != NULL && SvModuleGetAmsiImageRange(&amsi_start, &amsi_end) &&
+      RangesOverlapPageRounded((uintptr_t)captured_base, (size_t)captured_size, amsi_start,
+                               amsi_end);
+
   if (is_self_proc && IsWriteProtection(new_protect) &&
       (is_code_page || caller.trust_tier >= kSvCallerTrustApp)) {
-    const char* core_dll = NULL;
-    uint16_t core_len = 0u;
-    if (SvModuleIsSystemCoreAddress(captured_base, &core_dll, &core_len) && core_dll != NULL) {
+    if (in_core_dll) {
       event_flags |= (uint16_t)kSvEventFlagUnhookSuspicious;
       SvRingIncrementUnhookDetected();
       SvHookPublishWithCaller(kSvApiUnhookAttempt, kSvApiCatUnhook, event_flags, (int32_t)status,
@@ -1245,11 +1272,7 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
                                         core_dll, core_len);
     }
 
-    uintptr_t amsi_start = 0u;
-    uintptr_t amsi_end = 0u;
-    if (captured_base != NULL && SvModuleGetAmsiImageRange(&amsi_start, &amsi_end) &&
-        RangesOverlapPageRounded((uintptr_t)captured_base, (size_t)captured_size, amsi_start,
-                                 amsi_end)) {
+    if (in_amsi_dll) {
       event_flags |= (uint16_t)kSvEventFlagUnhookSuspicious;
       if (SvMarkAmsiProtectTamperOnce()) {
         SvRingIncrementUnhookDetected();
@@ -1257,6 +1280,22 @@ static NTSTATUS NTAPI HookNtProtectVirtualMemory(_In_opt_ HANDLE process_handle,
                                           caller.trust_tier, caller.caller_rva,
                                           (uint64_t)new_protect, "amsi.dll", 8u);
       }
+    }
+  }
+
+  // Post-call immediate integrity sweep (10 ms dedup cooldown) when NtProtectVirtualMemory
+  // succeeds on a system module (ntdll/kernel32/kernelbase/amsi) or executable memory.
+  if (NT_SUCCESS(status) && is_self_proc && captured_base != NULL &&
+      (in_core_dll || in_amsi_dll || is_code_page || IsExecProtection(new_protect))) {
+    const bool is_sys_code_relock =
+        (in_core_dll || in_amsi_dll) && have_pre_mbi && IsWriteProtection(pre_mbi.Protect) &&
+        !IsWriteProtection(new_protect) &&
+        (is_code_page || IsExecProtection(new_protect) ||
+         !SvModuleIsNtdllDataAddress(captured_base));
+    if (is_sys_code_relock) {
+      SvHookTriggerIntegrityCheckSysRelock(&caller);
+    } else {
+      SvHookTriggerIntegrityCheck(&caller);
     }
   }
 
@@ -1406,6 +1445,14 @@ static NTSTATUS NTAPI HookNtMapViewOfSection(_In_ HANDLE section_handle, _In_ HA
     if (IsExecProtection(win32_protect) && caller.clr_engine_kind != (uint8_t)kSvClrEngineNone &&
         SvSyscallIcIsEnabled()) {
       SvSyscallIcRegisterClrJitAllocBase(mapped_base);
+    }
+    MEMORY_BASIC_INFORMATION mapped_mbi = {0};
+    SIZE_T mapped_mbi_len = 0u;
+    if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, mapped_base,
+                                        kSvMemoryBasicInformation, &mapped_mbi, sizeof(mapped_mbi),
+                                        &mapped_mbi_len)) &&
+        mapped_mbi.Type == MEM_IMAGE) {
+      SvHookTriggerIntegrityCheck(&caller);
     }
   }
 
@@ -3293,6 +3340,14 @@ static NTSTATUS NTAPI HookNtMapViewOfSectionEx(
     if (IsExecProtection(win32_protect) && caller.clr_engine_kind != (uint8_t)kSvClrEngineNone &&
         SvSyscallIcIsEnabled()) {
       SvSyscallIcRegisterClrJitAllocBase(mapped_base);
+    }
+    MEMORY_BASIC_INFORMATION mapped_mbi = {0};
+    SIZE_T mapped_mbi_len = 0u;
+    if (NT_SUCCESS(NtQueryVirtualMemory(SV_NT_CURRENT_PROCESS, mapped_base,
+                                        kSvMemoryBasicInformation, &mapped_mbi, sizeof(mapped_mbi),
+                                        &mapped_mbi_len)) &&
+        mapped_mbi.Type == MEM_IMAGE) {
+      SvHookTriggerIntegrityCheck(&caller);
     }
   }
 

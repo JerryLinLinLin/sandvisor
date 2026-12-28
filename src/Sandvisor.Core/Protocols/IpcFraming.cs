@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 
@@ -21,7 +22,7 @@ public static class IpcFraming
         ArgumentNullException.ThrowIfNull(jsonTypeInfo);
 
         using var frameStream = new PooledFrameStream(LengthPrefixSizeBytes);
-        using (var writer = new Utf8JsonWriter(frameStream))
+        using (var writer = new Utf8JsonWriter((IBufferWriter<byte>)frameStream))
         {
             JsonSerializer.Serialize(writer, message, jsonTypeInfo);
             writer.Flush();
@@ -39,7 +40,7 @@ public static class IpcFraming
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private sealed class PooledFrameStream : Stream
+    private sealed class PooledFrameStream : IBufferWriter<byte>, IDisposable
     {
         private const int MaxTotalBytes = LengthPrefixSizeBytes + MaxFrameSizeBytes;
 
@@ -60,78 +61,77 @@ public static class IpcFraming
 
         public ReadOnlyMemory<byte> WrittenMemory => _buffer.AsMemory(0, _index);
 
-        public override bool CanRead => false;
-
-        public override bool CanSeek => false;
-
-        public override bool CanWrite => true;
-
-        public override long Length => _index - _reservedPrefixBytes;
-
-        public override long Position
+        public void Advance(int count)
         {
-            get => _index - _reservedPrefixBytes;
-            set => throw new NotSupportedException();
-        }
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
 
-        public override void Flush()
-        {
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-            ValidateBufferArguments(buffer, offset, count);
-            Write(buffer.AsSpan(offset, count));
-        }
-
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            if (buffer.IsEmpty)
+            long nextIndex = (long)_index + count;
+            if (nextIndex > _buffer.Length)
             {
-                return;
+                throw new InvalidOperationException("Cannot advance past the end of the pooled frame buffer.");
             }
 
-            long nextPayloadLength = ((long)_index - _reservedPrefixBytes) + buffer.Length;
-            if (nextPayloadLength > MaxFrameSizeBytes)
+            if (nextIndex - _reservedPrefixBytes > MaxFrameSizeBytes)
             {
                 throw new InvalidDataException(
                     $"IPC frame payload length exceeds maximum allowed size of {MaxFrameSizeBytes} bytes.");
             }
 
-            int requiredTotal = checked(_index + buffer.Length);
-            if (requiredTotal > _buffer.Length)
-            {
-                long doubled = (long)_buffer.Length * 2L;
-                int nextSize = (int)Math.Min(Math.Max(doubled, requiredTotal), MaxTotalBytes);
-                byte[] next = ArrayPool<byte>.Shared.Rent(nextSize);
-                _buffer.AsSpan(0, _index).CopyTo(next);
-                ArrayPool<byte>.Shared.Return(_buffer);
-                _buffer = next;
-            }
-
-            buffer.CopyTo(_buffer.AsSpan(_index));
-            _index += buffer.Length;
+            _index = (int)nextIndex;
         }
 
-        protected override void Dispose(bool disposing)
+        public Memory<byte> GetMemory(int sizeHint = 0)
         {
-            if (disposing)
+            EnsureCapacity(sizeHint);
+            int available = Math.Min(_buffer.Length, MaxTotalBytes) - _index;
+            return _buffer.AsMemory(_index, available);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0)
+        {
+            EnsureCapacity(sizeHint);
+            int available = Math.Min(_buffer.Length, MaxTotalBytes) - _index;
+            return _buffer.AsSpan(_index, available);
+        }
+
+        private void EnsureCapacity(int sizeHint)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+
+            int required = sizeHint == 0 ? 1 : sizeHint;
+            int maxRemaining = MaxTotalBytes - _index;
+            if (required > maxRemaining)
             {
-                byte[] toReturn = _buffer;
-                _buffer = [];
-                if (toReturn.Length > 0)
-                {
-                    ArrayPool<byte>.Shared.Return(toReturn);
-                }
+                throw new InvalidDataException(
+                    $"IPC frame payload length exceeds maximum allowed size of {MaxFrameSizeBytes} bytes.");
             }
 
-            base.Dispose(disposing);
+            int available = Math.Min(_buffer.Length, MaxTotalBytes) - _index;
+            if (available >= required)
+            {
+                return;
+            }
+
+            long doubled = (long)_buffer.Length * 2L;
+            long neededTotal = (long)_index + required;
+            int nextSize = (int)Math.Min(Math.Max(doubled, neededTotal), MaxTotalBytes);
+            byte[] next = ArrayPool<byte>.Shared.Rent(nextSize);
+            _buffer.AsSpan(0, _index).CopyTo(next);
+            CryptographicOperations.ZeroMemory(_buffer);
+            ArrayPool<byte>.Shared.Return(_buffer);
+            _buffer = next;
+        }
+
+        public void Dispose()
+        {
+            byte[] toReturn = _buffer;
+            _buffer = [];
+            _index = 0;
+            if (toReturn.Length > 0)
+            {
+                CryptographicOperations.ZeroMemory(toReturn);
+                ArrayPool<byte>.Shared.Return(toReturn);
+            }
         }
     }
 
@@ -190,6 +190,7 @@ public static class IpcFraming
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(buffer.AsSpan(0, frameLength));
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
@@ -229,6 +230,7 @@ public static class IpcFraming
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(buffer.AsSpan(0, frameLength));
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
@@ -258,6 +260,7 @@ public static class IpcFraming
         }
         finally
         {
+            CryptographicOperations.ZeroMemory(buffer.AsSpan(0, totalLength));
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }

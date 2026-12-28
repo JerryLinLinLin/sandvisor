@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 
 namespace Sandvisor.Core.Models;
@@ -98,6 +99,21 @@ public static class IpcCommandNames
     public const string GetSandboxTelemetrySummary = "GetSandboxTelemetrySummary";
     public const string GetTelemetryOverview = "GetTelemetryOverview";
     public const string QuerySandboxTelemetryPage = "QuerySandboxTelemetryPage";
+    public const string GetProcessIcons = "GetProcessIcons";
+    public const string QuerySandboxTimeline = "QuerySandboxTimeline";
+    public const string GetDetectionAnalysis = "GetDetectionAnalysis";
+    public const string GetDetectionReport = "GetDetectionReport";
+    public const string GenerateReport = "GenerateReport";
+    public const string ListRulePacks = "ListRulePacks";
+    public const string ToggleRulePack = "ToggleRulePack";
+    public const string ImportCustomRulePack = "ImportCustomRulePack";
+    public const string DeleteCustomRulePack = "DeleteCustomRulePack";
+    public const string ListModelProfiles = "ListModelProfiles";
+    public const string SaveModelProfile = "SaveModelProfile";
+    public const string DeleteModelProfile = "DeleteModelProfile";
+    public const string TestModelConnection = "TestModelConnection";
+    public const string GetUserAiPreferences = "GetUserAiPreferences";
+    public const string SaveUserAiPreferences = "SaveUserAiPreferences";
     public const string RunOfflineDiskScan = "RunOfflineDiskScan";
     public const string ExtractArtifacts = "ExtractArtifacts";
     public const string DumpProcessMemory = "DumpProcessMemory";
@@ -276,6 +292,18 @@ public sealed record IpcRequest(
     ActivityCategory? ActivityCategoryFilter = null,
     ActivitySeverity? ActivitySeverityFilter = null,
     RecordClientActivityRequest? RecordClientActivity = null,
+    string? IfNoneMatchEtag = null,
+    GetProcessIconsRequest? ProcessIcons = null,
+    SandboxTimelineRequest? SandboxTimeline = null,
+    DetectionAnalysisRequest? DetectionAnalysis = null,
+    DetectionReportRequest? DetectionReport = null,
+    ToggleRulePackRequest? ToggleRulePack = null,
+    ImportCustomRulePackRequest? ImportCustomRulePack = null,
+    DeleteCustomRulePackRequest? DeleteCustomRulePack = null,
+    SaveModelProfileRequest? SaveModelProfile = null,
+    DeleteModelProfileRequest? DeleteModelProfile = null,
+    TestModelConnectionRequest? TestModelConnection = null,
+    SaveUserAiPreferencesRequest? SaveUserAiPreferences = null,
     bool? KeepTelemetry = null,
     DeleteTelemetryRequest? DeleteTelemetry = null,
     RenameTelemetryRequest? RenameTelemetry = null,
@@ -506,6 +534,16 @@ public sealed record IpcResponse(
     long? LatestActivityRevision = null,
     bool ActivityResetRequired = false,
     ActivityLogEntry? ActivityEntry = null,
+    GetProcessIconsResponse? ProcessIcons = null,
+    SandboxTimelineResponse? SandboxTimeline = null,
+    DetectionAnalysisResponse? DetectionAnalysis = null,
+    DetectionReportResponse? DetectionReport = null,
+    ListRulePacksResponse? RulePacks = null,
+    RulePackInfo? RulePack = null,
+    ListModelProfilesResponse? ModelProfiles = null,
+    ModelProfileSummaryDto? ModelProfile = null,
+    TestModelConnectionResponse? ModelConnectionTest = null,
+    UserAiPreferencesDto? UserAiPreferences = null,
     DeleteTelemetryResult? DeleteTelemetryResult = null,
     string? ExportedReportPath = null);
 
@@ -709,6 +747,59 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(IReadOnlyList<TelemetryFilterCondition>))]
 [JsonSerializable(typeof(TelemetryPageResponse))]
 [JsonSerializable(typeof(GuestTelemetryBatch))]
+[JsonSerializable(typeof(TelemetryProcessCpuDelta))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetryProcessCpuDelta>))]
+[JsonSerializable(typeof(TelemetryCategoryDropDelta))]
+[JsonSerializable(typeof(GetProcessIconsRequest))]
+[JsonSerializable(typeof(GetProcessIconsResponse))]
+[JsonSerializable(typeof(SandboxTimelineRequest))]
+[JsonSerializable(typeof(TimelineProcessSpanDto))]
+[JsonSerializable(typeof(IReadOnlyList<TimelineProcessSpanDto>))]
+[JsonSerializable(typeof(TimelineDensityBucketDto))]
+[JsonSerializable(typeof(IReadOnlyList<TimelineDensityBucketDto>))]
+[JsonSerializable(typeof(TimelineEventDto))]
+[JsonSerializable(typeof(IReadOnlyList<TimelineEventDto>))]
+[JsonSerializable(typeof(SandboxTimelineResponse))]
+[JsonSerializable(typeof(AstaRuleLayer))]
+[JsonSerializable(typeof(DetectionVerdict))]
+[JsonSerializable(typeof(DetectionReportKind))]
+[JsonSerializable(typeof(ModelProtocolKind))]
+[JsonSerializable(typeof(ModelRoleKind))]
+[JsonSerializable(typeof(ModelEndpointClass))]
+[JsonSerializable(typeof(DetectionRadarAxisDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionRadarAxisDto>))]
+[JsonSerializable(typeof(DetectionAnalysisRequest))]
+[JsonSerializable(typeof(DetectionSliceDriverDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionSliceDriverDto>))]
+[JsonSerializable(typeof(DetectionSliceDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionSliceDto>))]
+[JsonSerializable(typeof(DetectionFindingDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionFindingDto>))]
+[JsonSerializable(typeof(DetectionAttckHitDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionAttckHitDto>))]
+[JsonSerializable(typeof(DetectionAnalysisResponse))]
+[JsonSerializable(typeof(DetectionReportRequest))]
+[JsonSerializable(typeof(DetectionReportKpiDto))]
+[JsonSerializable(typeof(DetectionReportSectionDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionReportSectionDto>))]
+[JsonSerializable(typeof(DetectionReportDto))]
+[JsonSerializable(typeof(IReadOnlyList<DetectionReportDto>))]
+[JsonSerializable(typeof(DetectionReportResponse))]
+[JsonSerializable(typeof(RulePackInfo))]
+[JsonSerializable(typeof(IReadOnlyList<RulePackInfo>))]
+[JsonSerializable(typeof(ListRulePacksResponse))]
+[JsonSerializable(typeof(ToggleRulePackRequest))]
+[JsonSerializable(typeof(ImportCustomRulePackRequest))]
+[JsonSerializable(typeof(DeleteCustomRulePackRequest))]
+[JsonSerializable(typeof(ModelProfileSummaryDto))]
+[JsonSerializable(typeof(IReadOnlyList<ModelProfileSummaryDto>))]
+[JsonSerializable(typeof(ListModelProfilesResponse))]
+[JsonSerializable(typeof(SaveModelProfileRequest))]
+[JsonSerializable(typeof(DeleteModelProfileRequest))]
+[JsonSerializable(typeof(TestModelConnectionRequest))]
+[JsonSerializable(typeof(TestModelConnectionResponse))]
+[JsonSerializable(typeof(UserAiPreferencesDto))]
+[JsonSerializable(typeof(SaveUserAiPreferencesRequest))]
 [JsonSerializable(typeof(AppActivationMessage))]
 [JsonSerializable(typeof(GuestControlRequest))]
 [JsonSerializable(typeof(GuestControlResponse))]

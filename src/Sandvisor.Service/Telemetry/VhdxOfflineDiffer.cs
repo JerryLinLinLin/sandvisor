@@ -11,7 +11,22 @@ internal sealed record OfflineDiffResult(
     string? ObservedGuestAgentSha256 = null,
     IReadOnlyList<OfflineRegistryDiffEntry>? RegistryChanges = null,
     bool GuestAgentServiceTampered = false,
-    string? GuestAgentServiceTamperDetail = null);
+    string? GuestAgentServiceTamperDetail = null,
+    IReadOnlyDictionary<string, double>? FileEntropiesByPath = null)
+{
+    public bool TryGetFileEntropy(string? guestPath, out double entropy)
+    {
+        if (!string.IsNullOrWhiteSpace(guestPath)
+            && FileEntropiesByPath is not null
+            && FileEntropiesByPath.TryGetValue(guestPath.Trim(), out entropy))
+        {
+            return true;
+        }
+
+        entropy = 0.0;
+        return false;
+    }
+}
 
 /// <summary>
 /// Performs strictly read-only offline VHDX filesystem diffing against a sandbox's
@@ -54,6 +69,24 @@ internal sealed class VhdxOfflineDiffer
         @"Windows\Tasks",
         @"Windows\System32\Tasks",
         @"Windows\System32\drivers",
+    ];
+
+    private static readonly string[] s_criticalSystemBinaryDirectories =
+    [
+        @"Windows\System32",
+        @"Windows\SysWOW64",
+    ];
+
+    private static readonly string[] s_criticalSystemBinaryNames =
+    [
+        "sethc.exe",
+        "utilman.exe",
+        "osk.exe",
+        "narrator.exe",
+        "magnify.exe",
+        "cmd.exe",
+        "amsi.dll",
+        "ntdll.dll",
     ];
 
     private static readonly string[] s_noisyPathPrefixes =
@@ -216,7 +249,7 @@ internal sealed class VhdxOfflineDiffer
         return await Task.Run(
             () =>
             {
-                List<TelemetryFileEvent> diffFiles = DiffFiles(
+                (List<TelemetryFileEvent> diffFiles, Dictionary<string, double> entropiesByPath) = DiffFiles(
                     activeMount.VolumeRootPath,
                     baselineFiles,
                     createdAfterUtc,
@@ -228,6 +261,7 @@ internal sealed class VhdxOfflineDiffer
                 return BuildForensicDiffResult(
                     activeMount.VolumeRootPath,
                     diffFiles,
+                    entropiesByPath,
                     baselineRegistrySnapshot,
                     guestAgentExecutablePath,
                     expectedGuestAgentSha256,
@@ -292,7 +326,7 @@ internal sealed class VhdxOfflineDiffer
         using var activeDiffTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         activeDiffTimeoutCts.CancelAfter(s_activeDiffScanTimeout);
 
-        List<TelemetryFileEvent> files = DiffFiles(
+        (List<TelemetryFileEvent> files, Dictionary<string, double> entropiesByPath) = DiffFiles(
             activeRootDir,
             baselineFiles,
             createdAfterUtc,
@@ -304,6 +338,7 @@ internal sealed class VhdxOfflineDiffer
         return BuildForensicDiffResult(
             activeRootDir,
             files,
+            entropiesByPath,
             baselineRegistrySnapshot,
             guestAgentExecutablePath,
             expectedGuestAgentSha256,
@@ -316,6 +351,7 @@ internal sealed class VhdxOfflineDiffer
     private static OfflineDiffResult BuildForensicDiffResult(
         string activeVolumeRoot,
         List<TelemetryFileEvent> files,
+        Dictionary<string, double> entropiesByPath,
         OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot,
         string? guestAgentExecutablePath,
         string? expectedGuestAgentSha256,
@@ -368,7 +404,8 @@ internal sealed class VhdxOfflineDiffer
             ObservedGuestAgentSha256: observedSha256,
             RegistryChanges: registryChanges,
             GuestAgentServiceTampered: serviceTampered,
-            GuestAgentServiceTamperDetail: serviceTamperDetail);
+            GuestAgentServiceTamperDetail: serviceTamperDetail,
+            FileEntropiesByPath: entropiesByPath.Count > 0 ? entropiesByPath : null);
     }
 
     private static OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? CaptureRegistrySnapshotBestEffort(
@@ -423,7 +460,13 @@ internal sealed class VhdxOfflineDiffer
                 null);
         }
 
-        string? actualSha256 = TryComputeFileSha256Hex(fullPath, MaxHashFileBytes, cancellationToken, out _);
+        string? actualSha256 = TryComputeFileSha256AndEntropy(
+            fullPath,
+            MaxHashFileBytes,
+            computeEntropy: false,
+            cancellationToken,
+            out _,
+            out _);
         if (string.IsNullOrWhiteSpace(actualSha256))
         {
             return (
@@ -614,7 +657,7 @@ internal sealed class VhdxOfflineDiffer
         }
     }
 
-    private static List<TelemetryFileEvent> DiffFiles(
+    private static (List<TelemetryFileEvent> Files, Dictionary<string, double> EntropiesByPath) DiffFiles(
         string activeRootDir,
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
@@ -624,6 +667,7 @@ internal sealed class VhdxOfflineDiffer
         CancellationToken callerToken)
     {
         List<TelemetryFileEvent> results = [];
+        var entropiesByPath = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         long sequence = 0;
         long totalHashedBytes = 0;
         long totalCopiedInHashedBytes = 0;
@@ -643,6 +687,7 @@ internal sealed class VhdxOfflineDiffer
                     string guestPath = ToGuestPath(relativePath);
                     string? action = null;
                     string? precomputedSha256 = null;
+                    double? precomputedEntropy = null;
                     bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
 
                     // Filter unmodified host-copied input files from offline artifacts while still reporting
@@ -660,11 +705,13 @@ internal sealed class VhdxOfflineDiffer
                             else if (fileInfo.Length <= MaxCopiedInHashFileBytes
                                 && totalCopiedInHashedBytes <= MaxTotalCopiedInHashedBytes - fileInfo.Length)
                             {
-                                precomputedSha256 = TryComputeFileSha256Hex(
+                                precomputedSha256 = TryComputeFileSha256AndEntropy(
                                     fileInfo.FullName,
                                     MaxCopiedInHashFileBytes,
+                                    computeEntropy: true,
                                     scanToken,
-                                    out long copiedHashedBytes);
+                                    out long copiedHashedBytes,
+                                    out precomputedEntropy);
                                 totalCopiedInHashedBytes += copiedHashedBytes;
 
                                 if (precomputedSha256 is not null
@@ -722,18 +769,26 @@ internal sealed class VhdxOfflineDiffer
                     }
 
                     string? sha256 = precomputedSha256;
+                    double? entropy = precomputedEntropy;
                     if (sha256 is null
                         && !isSparse
                         && fileInfo.Length >= 0
                         && fileInfo.Length <= MaxHashFileBytes
                         && totalHashedBytes + fileInfo.Length <= MaxTotalHashedBytes)
                     {
-                        sha256 = TryComputeFileSha256Hex(
+                        sha256 = TryComputeFileSha256AndEntropy(
                             fileInfo.FullName,
                             MaxHashFileBytes,
+                            computeEntropy: true,
                             scanToken,
-                            out long hashedBytes);
+                            out long hashedBytes,
+                            out entropy);
                         totalHashedBytes += hashedBytes;
+                    }
+
+                    if (entropy.HasValue)
+                    {
+                        entropiesByPath[guestPath] = entropy.Value;
                     }
 
                     DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
@@ -759,7 +814,7 @@ internal sealed class VhdxOfflineDiffer
             // Bound offline diff runtime on pathological guest directory trees and return events collected so far.
         }
 
-        return results;
+        return (results, entropiesByPath);
     }
 
     private static bool EnumerateTargetFiles(
@@ -769,6 +824,63 @@ internal sealed class VhdxOfflineDiffer
         CancellationToken cancellationToken)
     {
         string normalizedRoot = Path.TrimEndingDirectorySeparator(volumeRoot);
+
+        // Targeted top-level check for critical Windows system binaries (accessibility backdoors,
+        // cmd.exe, amsi.dll, ntdll.dll) without recursing into System32/SysWOW64/WinSxS.
+        for (int d = 0; d < s_criticalSystemBinaryDirectories.Length; d++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string relativeDir = s_criticalSystemBinaryDirectories[d];
+            if (ContainsReparsePointInRelativePath(volumeRoot, relativeDir))
+            {
+                continue;
+            }
+
+            string dirPath = Path.Combine(volumeRoot, relativeDir);
+            if (!Directory.Exists(dirPath))
+            {
+                continue;
+            }
+
+            for (int f = 0; f < s_criticalSystemBinaryNames.Length; f++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string relativeFile = Path.Combine(relativeDir, s_criticalSystemBinaryNames[f]);
+                if (ShouldSkipRelativePath(relativeFile, additionalExcludedPrefixes))
+                {
+                    continue;
+                }
+
+                string fullFilePath = Path.Combine(volumeRoot, relativeFile);
+                try
+                {
+                    if (!File.Exists(fullFilePath))
+                    {
+                        continue;
+                    }
+
+                    var fileInfo = new FileInfo(fullFilePath);
+                    if ((fileInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        continue;
+                    }
+
+                    if (!onFile(relativeFile, fileInfo))
+                    {
+                        return true;
+                    }
+                }
+                catch (IOException)
+                {
+                    // Skip inaccessible or transient system files.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Skip protected system files.
+                }
+            }
+        }
+
         var rootQueues = new List<Queue<(string DirPath, int Depth)>>(s_scanFolders.Length);
 
         for (int i = 0; i < s_scanFolders.Length; i++)
@@ -914,13 +1026,38 @@ internal sealed class VhdxOfflineDiffer
         return @"C:\" + relativePath.Replace('/', '\\').TrimStart('\\');
     }
 
-    private static string? TryComputeFileSha256Hex(
+    internal static double ComputeShannonEntropy(ReadOnlySpan<long> byteCounts, long totalBytes)
+    {
+        if (totalBytes <= 0 || byteCounts.Length < 256)
+        {
+            return 0.0;
+        }
+
+        double entropy = 0.0;
+        double invTotal = 1.0 / totalBytes;
+        for (int b = 0; b < 256; b++)
+        {
+            long count = byteCounts[b];
+            if (count > 0)
+            {
+                double probability = count * invTotal;
+                entropy -= probability * Math.Log2(probability);
+            }
+        }
+
+        return Math.Clamp(entropy, 0.0, 8.0);
+    }
+
+    private static string? TryComputeFileSha256AndEntropy(
         string filePath,
         long maxBytes,
+        bool computeEntropy,
         CancellationToken cancellationToken,
-        out long bytesReadTotal)
+        out long bytesReadTotal,
+        out double? shannonEntropy)
     {
         bytesReadTotal = 0;
+        shannonEntropy = null;
         try
         {
             using var stream = new FileStream(
@@ -931,6 +1068,7 @@ internal sealed class VhdxOfflineDiffer
                 bufferSize: 65536,
                 FileOptions.SequentialScan);
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<long> byteCounts = stackalloc long[256];
             byte[] buffer = new byte[65536];
             while (true)
             {
@@ -948,6 +1086,18 @@ internal sealed class VhdxOfflineDiffer
                 }
 
                 hasher.AppendData(buffer, 0, read);
+                if (computeEntropy)
+                {
+                    for (int i = 0; i < read; i++)
+                    {
+                        byteCounts[buffer[i]]++;
+                    }
+                }
+            }
+
+            if (computeEntropy)
+            {
+                shannonEntropy = ComputeShannonEntropy(byteCounts, bytesReadTotal);
             }
 
             return Convert.ToHexStringLower(hasher.GetHashAndReset());

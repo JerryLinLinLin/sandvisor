@@ -1445,6 +1445,8 @@ public sealed class MainWindowAndShellUiTests : AvaloniaUiTestBase
 
             // Entering Inspector mounts InspectorView and loads telemetry; leaving unmounts it and clears transient data.
             viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             await viewModel.Inspector.RefreshTelemetryAsync(ct);
             PumpUi(window);
             Assert.Single(window.GetVisualDescendants().OfType<InspectorView>());

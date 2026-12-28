@@ -108,6 +108,7 @@ enum {
   kSvControlFlagNone = 0u,
   kSvControlFlagEnableUser32Hook = 0x0001u,
   kSvControlFlagEnableSyscallInstrumentation = 0x0002u,
+  kSvControlFlagEdgeWakeup = 0x0004u,
 };
 
 typedef enum SvHookProfileTier {
@@ -149,7 +150,8 @@ typedef struct SvControlPage {
   uint32_t snap_ctrl_reserved;
   uint64_t snap_slot_claimed_seq[kSvMemorySnapshotRingSlots];  // Offset 80: per-slot claimed seq
   uint64_t snap_slot_done_seq[kSvMemorySnapshotRingSlots];     // Offset 144: per-slot completed seq
-  uint8_t reserved[kSvControlPageSizeBytes - 208u];
+  uint32_t consumer_sleeping;  // Offset 208: 1 when HookRingConsumer is asleep (opt-in edge wakeup)
+  uint8_t reserved[kSvControlPageSizeBytes - 212u];
 } SvControlPage;
 
 // 64-byte (1 cache line) lock-free out-of-process memory snapshot request slot.
@@ -321,7 +323,9 @@ _Static_assert(offsetof(SvControlPage, snap_slot_claimed_seq) == 80u,
                "SvControlPage.snap_slot_claimed_seq offset mismatch");
 _Static_assert(offsetof(SvControlPage, snap_slot_done_seq) == 144u,
                "SvControlPage.snap_slot_done_seq offset mismatch");
-_Static_assert(offsetof(SvControlPage, reserved) == 208u, "SvControlPage.reserved offset mismatch");
+_Static_assert(offsetof(SvControlPage, consumer_sleeping) == 208u,
+               "SvControlPage.consumer_sleeping offset mismatch");
+_Static_assert(offsetof(SvControlPage, reserved) == 212u, "SvControlPage.reserved offset mismatch");
 
 _Static_assert(sizeof(SvMemorySnapshotRequest) == 64u,
                "SvMemorySnapshotRequest must be exactly 64 bytes");

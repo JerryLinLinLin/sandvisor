@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Sandvisor.Core/Sandvisor.Core.csproj" />
+    <Project Path="src/Sandvisor.Matcher/Sandvisor.Matcher.csproj" />
     <Project Path="src/Sandvisor.Service/Sandvisor.Service.csproj" />
     <Project Path="src/Sandvisor.GuestAgent/Sandvisor.GuestAgent.csproj" />
     <Project Path="src/Sandvisor.Cli/Sandvisor.Cli.csproj" />

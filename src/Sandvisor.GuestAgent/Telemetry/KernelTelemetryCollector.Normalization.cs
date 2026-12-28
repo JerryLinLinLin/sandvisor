@@ -307,9 +307,8 @@ public sealed partial class KernelTelemetryCollector
         cache.Set(key, path);
     }
 
-    private bool ShouldEmitFileAction(int pid, string action, string path, long fileTimeOrUtcTicks)
+    private bool ShouldEmitFileActionLocked(FileActionThrottleKey key, long fileTimeOrUtcTicks)
     {
-        var key = (pid, action, path);
         if (_recentFileWriteTicks.TryGetValue(key, out long lastTicks)
             && fileTimeOrUtcTicks - lastTicks < TimeSpan.TicksPerSecond * 2)
         {

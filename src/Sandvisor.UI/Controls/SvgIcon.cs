@@ -68,11 +68,15 @@ public enum IconKind
     Sparkles,
     RotateCcw,
     Cable,
+    Eye,
     EyeOff,
     LayoutGrid,
     Film,
     Palette,
     Cloud,
+    ArrowUp,
+    ChevronsLeft,
+    ChevronsRight,
     History,
 }
 
@@ -592,6 +596,13 @@ public sealed class SvgIcon : Control
                 [],
                 []),
 
+            IconKind.Eye => new(
+                [
+                    "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0",
+                ],
+                [new(12, 12, 3)],
+                []),
+
             IconKind.EyeOff => new(
                 [
                     "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49",
@@ -640,6 +651,30 @@ public sealed class SvgIcon : Control
             IconKind.Cloud => new(
                 [
                     "M17.5 19H9A7 7 0 1 1 15.71 10H17.5A4.5 4.5 0 1 1 17.5 19Z",
+                ],
+                [],
+                []),
+
+            IconKind.ArrowUp => new(
+                [
+                    "M5 12L12 5L19 12",
+                    "M12 19V5",
+                ],
+                [],
+                []),
+
+            IconKind.ChevronsLeft => new(
+                [
+                    "M11 17L6 12L11 7",
+                    "M18 17L13 12L18 7",
+                ],
+                [],
+                []),
+
+            IconKind.ChevronsRight => new(
+                [
+                    "M6 17L11 12L6 7",
+                    "M13 17L18 12L13 7",
                 ],
                 [],
                 []),

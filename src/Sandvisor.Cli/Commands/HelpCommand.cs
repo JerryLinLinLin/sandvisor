@@ -211,15 +211,18 @@ internal static class HelpCommand
                 return 0;
 
             case "telemetry":
-                stdout.WriteLine("Usage: sandvisor telemetry <list|summary|query|api|signals|events|scan|extract|dump-memory|rename|delete|export> ...");
-                stdout.WriteLine("Privilege: [Owner or Admin]");
+                stdout.WriteLine("Usage: sandvisor telemetry <list|summary|query|api|signals|analysis|report|rules|events|scan|extract|dump-memory|rename|delete|export> ...");
+                stdout.WriteLine("Privilege: [Owner or Admin] (rules mutations: [Admin / UAC])");
                 stdout.WriteLine();
                 stdout.WriteLine("Subcommands:");
                 stdout.WriteLine("  list [--archived | --running | --stopped]");
                 stdout.WriteLine("  summary <sandbox-id-or-name> [--include-graph] [--include-icons]");
-                stdout.WriteLine("  query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api> [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]");
+                stdout.WriteLine("  query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api|signals> [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]");
                 stdout.WriteLine("  api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N]");
-                stdout.WriteLine("  signals <sandbox-id-or-name> [--severity <sev>] [--pid N]");
+                stdout.WriteLine("  signals <sandbox-id-or-name> [--severity <sev>] [--pid N] [--page N] [--page-size N] [--search text]");
+                stdout.WriteLine("  analysis <sandbox-id-or-name> [--boot-seq N]");
+                stdout.WriteLine("  report <sandbox-id-or-name> [--generate] [--model <id-or-name>] [--boot-seq N]");
+                stdout.WriteLine("  rules [list | enable <pack-id> | disable <pack-id> | import <json-path> [--name <name>] | delete <pack-id>]");
                 stdout.WriteLine("  events <sandbox-id-or-name> [--after-seq N] [--include-icons]");
                 stdout.WriteLine("  scan <sandbox-id-or-name>");
                 stdout.WriteLine("  extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]");
@@ -370,7 +373,7 @@ internal static class HelpCommand
         stdout.WriteLine("  sandbox                Manage sandboxes (list, get, create, update, delete, start, stop, restart, save-state, compact, attach, share, exec, cp, gui, job)");
         stdout.WriteLine("  snapshot               Manage persistent sandbox snapshots (list, create, rollback, delete)");
         stdout.WriteLine("  network                Inspect host/VPN adapters and manage sandbox network & NAT ACLs");
-        stdout.WriteLine("  telemetry              Inspect ETW behavior telemetry, run disk scans, extract Artifacts, dump memory");
+        stdout.WriteLine("  telemetry              Inspect behavior telemetry, detection analysis, reports, rules, disk scans, Artifacts, and memory dumps");
         stdout.WriteLine("  template               Manage software templates (list, get, create, clone, maintain, seal, delete)");
         stdout.WriteLine("  image                  Manage Windows 11 base images (list, get, inspect-iso, build, delete)");
         stdout.WriteLine("  host                   Check prerequisites, GPUs, doctor report, remediation, and restart");

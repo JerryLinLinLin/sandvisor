@@ -79,6 +79,7 @@ public sealed partial class WfpIsolationManager : IDisposable
     public const byte WeightAllowEssentialServices = 15;
     public const byte WeightAllowWhitelist = 12;
     public const byte WeightBlockIsolation = 10;
+    public const byte WeightBlockSpoofFallback = 9;
 
     private const uint ErrorSuccess = 0;
     private const uint RpcCAuthnDefault = 0xFFFF_FFFF;
@@ -157,6 +158,7 @@ public sealed partial class WfpIsolationManager : IDisposable
     private readonly Guid _subLayerKey;
     private readonly Dictionary<Guid, List<ulong>> _endpointFilters = [];
     private readonly ConcurrentDictionary<ulong, TrackedWfpFilter> _filterToEndpoint = new();
+    private readonly ConcurrentDictionary<Guid, Ipv4Cidr> _endpointSubnets = new();
     private SafeWfpEngineHandle? _engineHandle;
     private nint _netEventSubscriptionHandle;
     private GCHandle _netEventCallbackContext;
@@ -189,6 +191,7 @@ public sealed partial class WfpIsolationManager : IDisposable
             int removed = DeleteAllSubLayerFiltersLocked(engine.DangerousGetHandle());
             _endpointFilters.Clear();
             _filterToEndpoint.Clear();
+            _endpointSubnets.Clear();
             return removed;
         }
     }
@@ -288,8 +291,9 @@ public sealed partial class WfpIsolationManager : IDisposable
                     }
                 }
 
-                var newFilterIds = new List<ulong>(32);
+                var newFilterIds = new List<ulong>(48);
                 var hostInboundFilterIds = new HashSet<ulong>();
+                var unscopedVSwitchBlockFilterIds = new HashSet<ulong>();
 
                 if (vSwitchId.HasValue && vSwitchId.Value != Guid.Empty)
                 {
@@ -304,7 +308,8 @@ public sealed partial class WfpIsolationManager : IDisposable
                         config,
                         whitelistEntries,
                         blockedForwardCidrs,
-                        newFilterIds);
+                        newFilterIds,
+                        unscopedVSwitchBlockFilterIds);
                 }
 
                 AddHostInboundDefenseLayerFilters(
@@ -349,6 +354,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                 }
 
                 _endpointFilters[endpointId] = newFilterIds;
+                _endpointSubnets[endpointId] = sandboxSubnet;
                 for (int i = 0; i < newFilterIds.Count; i++)
                 {
                     ulong filterId = newFilterIds[i];
@@ -356,7 +362,8 @@ public sealed partial class WfpIsolationManager : IDisposable
                     {
                         _filterToEndpoint[filterId] = new TrackedWfpFilter(
                             endpointId,
-                            hostInboundFilterIds.Contains(filterId));
+                            hostInboundFilterIds.Contains(filterId),
+                            unscopedVSwitchBlockFilterIds.Contains(filterId));
                     }
                 }
             }
@@ -383,7 +390,8 @@ public sealed partial class WfpIsolationManager : IDisposable
         NetworkProfileConfig config,
         List<ParsedWhitelistEntry> whitelistEntries,
         List<Ipv4Cidr> blockedForwardCidrs,
-        List<ulong> newFilterIds)
+        List<ulong> newFilterIds,
+        HashSet<ulong> unscopedVSwitchBlockFilterIds)
     {
         // IPv6 hard-drop at Ethernet (EtherType 0x86DD) + Transport V6 for synthetic guest frames.
         newFilterIds.Add(
@@ -552,20 +560,42 @@ public sealed partial class WfpIsolationManager : IDisposable
             }
         }
 
-        // Weight 10: Hard-block all guest-originated IPv4 traffic to private/reserved/link-local ranges and host IPs.
+        // Weight 10: Hard-block guest-originated IPv4 traffic from this sandbox's subnet to private/reserved/link-local
+        // ranges and host IPs. Pinning Weight 10 to sandboxSubnet prevents cross-sandbox WFP NetEvent misattribution
+        // when multiple HCN NAT networks (including Warm Standby VMs) share the same Hyper-V vSwitch GUID.
+        // Weight 9: Defense-in-depth unscoped fallback keeps spoofed-source guest frames hard-blocked in kernel.
         foreach (Ipv4Cidr blockedDestination in blockedForwardCidrs)
         {
+            string formattedTarget = NetworkProfilePolicyValidator.FormatIpv4Cidr(blockedDestination);
             newFilterIds.Add(
                 AddVSwitchTransportV4Filter(
                     rawHandle,
                     switchGuid,
                     name: "Sandvisor Block vSwitch Private And Host",
-                    description: $"Block pre-NAT traffic to {NetworkProfilePolicyValidator.FormatIpv4Cidr(blockedDestination)} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                    description: $"Block pre-NAT traffic from {sandboxSubnetCidr} to {formattedTarget} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
                     actionType: FwpActionBlock,
                     weight: WeightBlockIsolation,
                     destinationTarget: blockedDestination,
                     protocol: null,
-                    destinationPortRange: null));
+                    destinationPortRange: null,
+                    sourceSubnet: sandboxSubnet));
+
+            ulong spoofFallbackId = AddVSwitchTransportV4Filter(
+                rawHandle,
+                switchGuid,
+                name: "Sandvisor Block vSwitch Private And Host (Anti-Spoof)",
+                description: $"Block spoofed-source pre-NAT traffic to {formattedTarget} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                actionType: FwpActionBlock,
+                weight: WeightBlockSpoofFallback,
+                destinationTarget: blockedDestination,
+                protocol: null,
+                destinationPortRange: null,
+                sourceSubnet: null);
+            newFilterIds.Add(spoofFallbackId);
+            if (spoofFallbackId != 0)
+            {
+                unscopedVSwitchBlockFilterIds.Add(spoofFallbackId);
+            }
         }
     }
 
@@ -842,6 +872,7 @@ public sealed partial class WfpIsolationManager : IDisposable
             if (filterIds.Count == 0)
             {
                 _endpointFilters.Remove(endpointId);
+                _endpointSubnets.TryRemove(endpointId, out _);
                 return;
             }
 
@@ -868,6 +899,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                 }
 
                 _endpointFilters.Remove(endpointId);
+                _endpointSubnets.TryRemove(endpointId, out _);
             }
             finally
             {
@@ -1155,6 +1187,21 @@ public sealed partial class WfpIsolationManager : IDisposable
             }
 
             FwpmNetEventHeader3* header = &netEvent->Header;
+            Guid attributedEndpointId = trackedFilter.EndpointId;
+            if (trackedFilter.IsUnscopedVSwitchBlock
+                && !trackedFilter.IsHostInboundLayer
+                && TryGetNetEventIpv4Address(header, useLocalAddress: true, out uint sourceIpv4))
+            {
+                if (!TryResolveSharedVSwitchEndpoint(
+                        manager._endpointSubnets,
+                        trackedFilter.EndpointId,
+                        sourceIpv4,
+                        out attributedEndpointId))
+                {
+                    return;
+                }
+            }
+
             string blockedDestination;
             ushort blockedPort;
             if (trackedFilter.IsHostInboundLayer)
@@ -1193,12 +1240,70 @@ public sealed partial class WfpIsolationManager : IDisposable
                 BytesSent: 0,
                 Source: TelemetrySource.HostNetwork);
 
-            callback(trackedFilter.EndpointId, networkEvent);
+            callback(attributedEndpointId, networkEvent);
         }
         catch (Exception)
         {
             // Managed exceptions must never escape an UnmanagedCallersOnly WFP RPC callback.
         }
+    }
+
+    private static unsafe bool TryGetNetEventIpv4Address(
+        FwpmNetEventHeader3* header,
+        bool useLocalAddress,
+        out uint hostOrderIpv4)
+    {
+        hostOrderIpv4 = 0u;
+        uint requiredFlag = useLocalAddress
+            ? FwpmNetEventFlagLocalAddrSet
+            : FwpmNetEventFlagRemoteAddrSet;
+        if ((header->Flags & requiredFlag) == 0)
+        {
+            return false;
+        }
+
+        uint ipVersion = (header->Flags & FwpmNetEventFlagIpVersionSet) != 0
+            ? header->IpVersion
+            : FwpIpVersionV4;
+        if (ipVersion != FwpIpVersionV4)
+        {
+            return false;
+        }
+
+        FwpAddrUnion* address = useLocalAddress ? &header->LocalAddr : &header->RemoteAddr;
+        hostOrderIpv4 = address->AddrV4;
+        return true;
+    }
+
+    internal static bool TryResolveSharedVSwitchEndpoint(
+        IReadOnlyDictionary<Guid, Ipv4Cidr> managedEndpointSubnets,
+        Guid fallbackEndpointId,
+        uint sourceIpv4HostOrder,
+        out Guid attributedEndpointId)
+    {
+        // Unconfigured 0.0.0.0 source frames during guest NIC bring-up on a shared vSwitch
+        // cannot be uniquely attributed to a specific sandbox endpoint.
+        if (sourceIpv4HostOrder == 0u)
+        {
+            attributedEndpointId = Guid.Empty;
+            return false;
+        }
+
+        foreach (KeyValuePair<Guid, Ipv4Cidr> entry in managedEndpointSubnets)
+        {
+            Ipv4Cidr subnet = entry.Value;
+            if (subnet.PrefixLength > 0
+                && (sourceIpv4HostOrder & subnet.Mask) == subnet.Address)
+            {
+                attributedEndpointId = entry.Key;
+                return true;
+            }
+        }
+
+        // Source IP does not belong to any managed sandbox subnet (genuine spoofed-source attempt):
+        // preserve attribution on the matching endpoint so anti-spoof security signals still fire.
+        attributedEndpointId = fallbackEndpointId;
+        return true;
     }
 
     private static unsafe string FormatNetEventAddress(FwpmNetEventHeader3* header, bool useLocalAddress)
@@ -1291,6 +1396,7 @@ public sealed partial class WfpIsolationManager : IDisposable
 
             _endpointFilters.Clear();
             _filterToEndpoint.Clear();
+            _endpointSubnets.Clear();
         }
     }
 
@@ -2135,7 +2241,10 @@ public sealed partial class WfpIsolationManager : IDisposable
         }
     }
 
-    private readonly record struct TrackedWfpFilter(Guid EndpointId, bool IsHostInboundLayer);
+    private readonly record struct TrackedWfpFilter(
+        Guid EndpointId,
+        bool IsHostInboundLayer,
+        bool IsUnscopedVSwitchBlock);
 
     private sealed class SafeWfpEngineHandle : SafeHandleZeroOrMinusOneIsInvalid
     {

@@ -253,6 +253,92 @@ public sealed partial class DiagnosticRedactor
         }
     }
 
+    public static string SanitizeModelErrorMessage(string? message, int maxLength = 512)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return string.Empty;
+        }
+
+        string scrubbed = ScrubSecretsOnly(message);
+        int effectiveMax = Math.Max(16, maxLength);
+        var builder = new StringBuilder(Math.Min(scrubbed.Length, effectiveMax));
+        bool lastWasSpace = false;
+
+        for (int i = 0; i < scrubbed.Length; i++)
+        {
+            char c = scrubbed[i];
+            if (c is '\r' or '\n' or '\t')
+            {
+                if (!lastWasSpace && builder.Length > 0)
+                {
+                    builder.Append(' ');
+                    lastWasSpace = true;
+                }
+
+                continue;
+            }
+
+            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(c);
+            if (category is UnicodeCategory.Control or UnicodeCategory.Format)
+            {
+                continue;
+            }
+
+            if (c == ' ')
+            {
+                if (!lastWasSpace && builder.Length > 0)
+                {
+                    builder.Append(' ');
+                    lastWasSpace = true;
+                }
+
+                continue;
+            }
+
+            if (builder.Length >= effectiveMax - 3)
+            {
+                builder.Append("...");
+                return builder.ToString().TrimEnd();
+            }
+
+            builder.Append(c);
+            lastWasSpace = false;
+        }
+
+        return builder.ToString().Trim();
+    }
+
+    private static string ScrubSecretsOnly(string text)
+    {
+        string result = text;
+        result = SafeRegexReplace(
+            AuthorizationHeaderRegex(),
+            result,
+            static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}");
+        result = SafeRegexReplace(
+            ApiKeyHeaderRegex(),
+            result,
+            static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}");
+        result = SafeRegexReplace(
+            ApiKeyJsonFieldRegex(),
+            result,
+            static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}{m.Groups["end"].Value}");
+        result = SafeRegexReplace(
+            ApiKeyQueryParamRegex(),
+            result,
+            static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}");
+        result = SafeRegexReplace(
+            UrlCredentialsRegex(),
+            result,
+            static m => $"{m.Groups["scheme"].Value}{RedactedSecretPlaceholder}:{RedactedSecretPlaceholder}@");
+        result = SafeRegexReplace(
+            ApiKeyTokenPrefixRegex(),
+            result,
+            RedactedSecretPlaceholder);
+        return result;
+    }
+
     private string RedactChunk(string text)
     {
         string result = text;
@@ -264,14 +350,7 @@ public sealed partial class DiagnosticRedactor
             EscapedProtectedPasswordJsonRegex(),
             result,
             static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}{m.Groups["end"].Value}");
-        result = SafeRegexReplace(
-            AuthorizationHeaderRegex(),
-            result,
-            static m => $"{m.Groups["prefix"].Value}{RedactedSecretPlaceholder}");
-        result = SafeRegexReplace(
-            UrlCredentialsRegex(),
-            result,
-            static m => $"{m.Groups["scheme"].Value}{RedactedSecretPlaceholder}:{RedactedSecretPlaceholder}@");
+        result = ScrubSecretsOnly(result);
         result = SafeRegexReplace(UserProfileWithTrailingSeparatorRegex(), result, ReplaceUserProfileMatch);
         result = SafeRegexReplace(DoubleQuotedUserProfileAtBoundaryRegex(), result, ReplaceUserProfileMatch);
         result = SafeRegexReplace(SingleQuotedUserProfileAtBoundaryRegex(), result, ReplaceUserProfileMatch);
@@ -1090,7 +1169,19 @@ public sealed partial class DiagnosticRedactor
     [GeneratedRegex("(?i)(?<prefix>\\bAuthorization[ \\t]*:[ \\t]*(?:Bearer|Basic)[ \\t]+)[^\\s\"',;}\\]\\\\]+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex AuthorizationHeaderRegex();
 
-    [GeneratedRegex("(?i)\\b(?<scheme>(?:https?|ftp|rdp|socks5?)://)[^/\\s:@\"'\\\\]+:[^/\\s@\"'\\\\]+@", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
+    [GeneratedRegex("(?i)(?<prefix>\\b(?:x-goog-api-key|x-api-key)[ \\t]*[:=][ \\t]*\"?)[^\\s\"',;}\\]\\\\]+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
+    private static partial Regex ApiKeyHeaderRegex();
+
+    [GeneratedRegex("(?i)(?<prefix>\"(?:apiKey|api_key|x-api-key|x-goog-api-key)\"[ \\t]*:[ \\t]*\")(?:\\\\.|[^\"\\\\\\r\\n])*(?<end>\")", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
+    private static partial Regex ApiKeyJsonFieldRegex();
+
+    [GeneratedRegex("(?i)(?<prefix>[?&](?:api_)?key=)[^&\\s\"'#<>\\\\]+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
+    private static partial Regex ApiKeyQueryParamRegex();
+
+    [GeneratedRegex("\\b(?:sk-proj-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{12,}|AQ\\.[A-Za-z0-9_.-]{12,})", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
+    private static partial Regex ApiKeyTokenPrefixRegex();
+
+    [GeneratedRegex("(?i)\\b(?<scheme>(?:https?|ftp|rdp|socks(?:4a?|5h?)?)://)[^/\\s:@\"'\\\\]+:[^/\\s@\"'\\\\]+@", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex UrlCredentialsRegex();
 
     [GeneratedRegex("(?i)(?:(?<prefix>(?:[A-Za-z]:)?\\\\\\\\\\\\\\\\Users\\\\\\\\\\\\\\\\)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?\\\\\\\\Users\\\\\\\\)(?<user>(?:(?-i:\\\\u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>\\\\\\\\)|(?<prefix>(?:[A-Za-z]:)?/Users/)(?<user>(?:(?-i:\\\\\\\\?u)(?!(?:0022|002[Ff]|005[Cc]|000[AaDd]|003[CcEe]))[0-9A-Fa-f]{4}|[^\\\\/\"\\r\\n<>|:*?])+?)(?<suffix>/)|(?<prefix>(?:[A-Za-z]:)?(?:\\\\|/)Users(?:\\\\|/))(?<user>[^\\\\/\"\\r\\n<>|:*?]+?)(?<suffix>\\\\|/))", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]

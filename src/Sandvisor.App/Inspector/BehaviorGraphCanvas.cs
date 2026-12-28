@@ -3,7 +3,9 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Styling;
 using Avalonia.Threading;
+using Sandvisor.App.Localization;
 
 namespace Sandvisor.App.Controls;
 
@@ -14,6 +16,9 @@ public enum BehaviorGraphNodeKind
     Registry = 2,
     Network = 3,
     Api = 4,
+    Signal = 5,
+    Finding = 6,
+    TimelineEvent = 7,
 }
 
 public sealed class BehaviorGraphNode
@@ -81,13 +86,117 @@ public sealed class BehaviorGraphModel
 
 /// <summary>
 /// Native AOT-compatible interactive behavior graph canvas using Avalonia <see cref="DrawingContext"/>.
-/// Renders process, file, registry, and network entities with directional edges in Sandvisor's
-/// restrained palette, supports pointer drag-and-drop with real-time VT-Graph elliptical collision
-/// push-away physics, and runs gentle ambient sinusoidal floating motion only while animations are
-/// enabled and the control is visible.
+/// Runs the 16 ms physics timer strictly while dragging or settling collisions (0% CPU at rest),
+/// caches pens, pre-alpha'd brushes (zero PushOpacity SaveLayers), dual label FormattedTexts, and a
+/// static unit arrowhead geometry in <see cref="GraphRenderCache"/> invalidated on theme, DPI scaling,
+/// and UI culture changes.
 /// </summary>
 public sealed class BehaviorGraphCanvas : Control
 {
+    private sealed record CachedNodeText(
+        string Label,
+        string? SubLabel,
+        FormattedText NormalLabelText,
+        FormattedText SelectedLabelText,
+        FormattedText? SubLabelText);
+
+    private sealed class GraphRenderCache
+    {
+        public required ThemeVariant Theme { get; init; }
+
+        public required double Scaling { get; init; }
+
+        public required string CultureName { get; init; }
+
+        public required IBrush SubtleBg { get; init; }
+
+        public required IBrush MainBg { get; init; }
+
+        public required IBrush ActiveBg { get; init; }
+
+        public required IBrush AccentSoft { get; init; }
+
+        public required IBrush WarnNodeFill { get; init; }
+
+        public required IBrush DangerNodeFill { get; init; }
+
+        public required IBrush LabelPillBg { get; init; }
+
+        public required IBrush DotGridColorBrush { get; init; }
+
+        public required IBrush LineStrong { get; init; }
+
+        public required IBrush InkBrush { get; init; }
+
+        public required IBrush InkSecondary { get; init; }
+
+        public required IBrush InkMuted { get; init; }
+
+        public required IBrush AccentText { get; init; }
+
+        public required IBrush WarnBrush { get; init; }
+
+        public required IBrush DangerBrush { get; init; }
+
+        public required Pen DefaultEdgePen { get; init; }
+
+        public required Pen ActiveEdgePen { get; init; }
+
+        public required Pen WarnEdgePen { get; init; }
+
+        public required Pen DangerEdgePen { get; init; }
+
+        public required Pen DangerDashedEdgePen { get; init; }
+
+        public required Pen WarnDashedEdgePen { get; init; }
+
+        public required Pen HaloAccentPen { get; init; }
+
+        public required Pen HaloWarnPen { get; init; }
+
+        public required Pen HaloDangerPen { get; init; }
+
+        public required Pen HaloLineStrongPen { get; init; }
+
+        public required Pen NodeProcessPen { get; init; }
+
+        public required Pen NodeProcessSelectedPen { get; init; }
+
+        public required Pen NodeWarnPen { get; init; }
+
+        public required Pen NodeWarnSelectedPen { get; init; }
+
+        public required Pen NodeDangerPen { get; init; }
+
+        public required Pen NodeDangerSelectedPen { get; init; }
+
+        public required Pen NodeDefaultPen { get; init; }
+
+        public required Pen NodeAccentSelectedPen { get; init; }
+
+        public required Pen NodeAccentHoverPen { get; init; }
+
+        public required Pen GlyphAccentPen { get; init; }
+
+        public required Pen GlyphSecondaryPen { get; init; }
+
+        public required Pen GlyphWarnPen { get; init; }
+
+        public required Pen GlyphDangerPen { get; init; }
+
+        public required Pen BadgeBorderPen { get; init; }
+
+        public required Typeface LabelTypeface { get; init; }
+
+        public required Typeface SubTypeface { get; init; }
+
+        public required Typeface BadgeTypeface { get; init; }
+
+        public Dictionary<string, CachedNodeText> NodeTexts { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, FormattedText> BadgeTexts { get; } = new(StringComparer.Ordinal);
+    }
+
     public static readonly StyledProperty<BehaviorGraphModel?> GraphProperty =
         AvaloniaProperty.Register<BehaviorGraphCanvas, BehaviorGraphModel?>(nameof(Graph));
 
@@ -119,7 +228,7 @@ public sealed class BehaviorGraphCanvas : Control
     private const int MaxSettleTicksAfterRelease = 45;
 
     private static readonly TimeSpan s_physicsTickInterval = TimeSpan.FromMilliseconds(16);
-    private static readonly TimeSpan s_ambientTickInterval = TimeSpan.FromMilliseconds(33);
+    private static readonly DashStyle s_dashedEdgeStyle = new([4.0, 3.0], 0.0);
 
     private static readonly Geometry s_processBar = StreamGeometry.Parse("M4 9H20");
     private static readonly Geometry s_processLine = StreamGeometry.Parse("M8.5 14H15.5");
@@ -130,6 +239,7 @@ public sealed class BehaviorGraphCanvas : Control
     private static readonly Geometry s_regTooth2 = StreamGeometry.Parse("M18 5L20.5 7.5");
     private static readonly Geometry s_netEquator = StreamGeometry.Parse("M2.5 12H21.5");
     private static readonly Geometry s_netMeridian = StreamGeometry.Parse("M12 2.5A14.5 14.5 0 0 1 16 12A14.5 14.5 0 0 1 12 21.5A14.5 14.5 0 0 1 8 12A14.5 14.5 0 0 1 12 2.5Z");
+    private static readonly StreamGeometry s_unitArrowhead = BuildUnitArrowhead();
 
     private static readonly Cursor s_handCursor = new(StandardCursorType.Hand);
     private static readonly Cursor s_panCursor = new(StandardCursorType.SizeAll);
@@ -137,8 +247,12 @@ public sealed class BehaviorGraphCanvas : Control
 
     private readonly Dictionary<string, Point> _preservedPositions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, BehaviorGraphNode> _nodeLookup = new(StringComparer.Ordinal);
-    private DispatcherTimer? _floatTimer;
+
+    private GraphRenderCache? _renderCache;
+    private DispatcherTimer? _physicsTimer;
     private BehaviorGraphNode? _draggedNode;
+    private BehaviorGraphNode? _contextMenuNode;
+    private ContextMenu? _contextMenu;
     private Point _nodePressStartScreen;
     private bool _didDragNode;
     private Vector _dragOffsetWorld;
@@ -150,15 +264,13 @@ public sealed class BehaviorGraphCanvas : Control
     private Point _panStartScreen;
     private Vector _panStartOffset;
     private string? _hoveredNodeId;
-    private double _animTime;
     private bool _hasActivePhysics;
     private int _physicsSettleSteps;
     private Size _lastLayoutSize;
     private bool _hasInitialLayoutAtRealBounds;
     private bool _isAttached;
     private bool _needsLayout = true;
-    private Window? _hostWindow;
-    private bool _isHostWindowDeactivated;
+    private TopLevel? _topLevel;
     private DrawingGroup? _dotGridDrawing;
     private DrawingBrush? _dotGridBrush;
     private IBrush? _dotGridSourceBrush;
@@ -171,13 +283,19 @@ public sealed class BehaviorGraphCanvas : Control
 
     public event Action<double>? ZoomChanged;
 
+    public event Action<BehaviorGraphNode>? NodeLocateRequested;
+
+    public event Action<BehaviorGraphNode>? NodeCopyRequested;
+
+    public event Action? LayoutResetRequested;
+
     static BehaviorGraphCanvas()
     {
         GraphProperty.Changed.AddClassHandler<BehaviorGraphCanvas>((canvas, _) => canvas.OnGraphChanged());
         SelectedNodeIdProperty.Changed.AddClassHandler<BehaviorGraphCanvas>((canvas, _) => canvas.InvalidateVisual());
-        EnableAnimationsProperty.Changed.AddClassHandler<BehaviorGraphCanvas>((canvas, _) => canvas.UpdateAnimationTimerState());
+        EnableAnimationsProperty.Changed.AddClassHandler<BehaviorGraphCanvas>((canvas, _) => canvas.UpdatePhysicsTimerState());
         LayoutResetVersionProperty.Changed.AddClassHandler<BehaviorGraphCanvas>((canvas, _) => canvas.ResetLayout());
-        IsVisibleProperty.Changed.AddClassHandler<BehaviorGraphCanvas>((canvas, _) => canvas.UpdateAnimationTimerState());
+        IsVisibleProperty.Changed.AddClassHandler<BehaviorGraphCanvas>((canvas, _) => canvas.UpdatePhysicsTimerState());
     }
 
     public BehaviorGraphCanvas()
@@ -209,7 +327,7 @@ public sealed class BehaviorGraphCanvas : Control
         set => SetValue(LayoutResetVersionProperty, value);
     }
 
-    public bool IsAnimationTimerRunning => _floatTimer is { IsEnabled: true };
+    public bool IsAnimationTimerRunning => _physicsTimer is { IsEnabled: true };
 
     public bool HasActivePhysics => _hasActivePhysics;
 
@@ -265,7 +383,7 @@ public sealed class BehaviorGraphCanvas : Control
         _hasInitialLayoutAtRealBounds = false;
         _needsLayout = true;
         EnsureLayoutComputed();
-        UpdateAnimationTimerState();
+        UpdatePhysicsTimerState();
         InvalidateVisual();
     }
 
@@ -273,67 +391,31 @@ public sealed class BehaviorGraphCanvas : Control
     {
         base.OnAttachedToVisualTree(e);
         _isAttached = true;
-        ActualThemeVariantChanged += OnThemeVariantChanged;
-        AttachHostWindowLifecycle();
-        UpdateAnimationTimerState();
+        ActualThemeVariantChanged += OnRenderCacheInvalidated;
+        _topLevel = TopLevel.GetTopLevel(this);
+        if (_topLevel is not null)
+        {
+            _topLevel.ScalingChanged += OnRenderCacheInvalidated;
+        }
+
+        InvalidateRenderCache();
+        UpdatePhysicsTimerState();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        DetachHostWindowLifecycle();
-        ActualThemeVariantChanged -= OnThemeVariantChanged;
+        ActualThemeVariantChanged -= OnRenderCacheInvalidated;
+        if (_topLevel is not null)
+        {
+            _topLevel.ScalingChanged -= OnRenderCacheInvalidated;
+            _topLevel = null;
+        }
+
         _isAttached = false;
         _hasActivePhysics = false;
         _physicsSettleSteps = 0;
-        StopAnimationTimer();
+        StopPhysicsTimer();
         base.OnDetachedFromVisualTree(e);
-    }
-
-    private void AttachHostWindowLifecycle()
-    {
-        DetachHostWindowLifecycle();
-
-        if (TopLevel.GetTopLevel(this) is Window window)
-        {
-            _hostWindow = window;
-            _isHostWindowDeactivated = false;
-            window.Activated += OnHostWindowActivated;
-            window.Deactivated += OnHostWindowDeactivated;
-            window.PropertyChanged += OnHostWindowPropertyChanged;
-        }
-    }
-
-    private void DetachHostWindowLifecycle()
-    {
-        if (_hostWindow is not null)
-        {
-            _hostWindow.Activated -= OnHostWindowActivated;
-            _hostWindow.Deactivated -= OnHostWindowDeactivated;
-            _hostWindow.PropertyChanged -= OnHostWindowPropertyChanged;
-            _hostWindow = null;
-        }
-
-        _isHostWindowDeactivated = false;
-    }
-
-    private void OnHostWindowActivated(object? sender, EventArgs e)
-    {
-        _isHostWindowDeactivated = false;
-        UpdateAnimationTimerState();
-    }
-
-    private void OnHostWindowDeactivated(object? sender, EventArgs e)
-    {
-        _isHostWindowDeactivated = true;
-        UpdateAnimationTimerState();
-    }
-
-    private void OnHostWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
-    {
-        if (e.Property == Visual.IsVisibleProperty || e.Property == Window.WindowStateProperty)
-        {
-            UpdateAnimationTimerState();
-        }
     }
 
     protected override void OnSizeChanged(SizeChangedEventArgs e)
@@ -358,6 +440,24 @@ public sealed class BehaviorGraphCanvas : Control
         base.OnPointerPressed(e);
 
         PointerPointProperties props = e.GetCurrentPoint(this).Properties;
+        Point pos = e.GetPosition(this);
+
+        if (props.IsRightButtonPressed)
+        {
+            BehaviorGraphNode? rightHit = HitTestNode(pos);
+            _contextMenuNode = rightHit;
+            if (rightHit is not null)
+            {
+                SelectedNodeId = rightHit.Id;
+                NodeSelected?.Invoke(rightHit);
+                InvalidateVisual();
+            }
+
+            OpenContextMenu(rightHit);
+            e.Handled = true;
+            return;
+        }
+
         bool isLeft = props.IsLeftButtonPressed;
         bool isMiddle = props.IsMiddleButtonPressed;
         if (!isLeft && !isMiddle)
@@ -365,7 +465,6 @@ public sealed class BehaviorGraphCanvas : Control
             return;
         }
 
-        Point pos = e.GetPosition(this);
         BehaviorGraphNode? hit = isLeft ? HitTestNode(pos) : null;
 
         if (hit is not null)
@@ -423,7 +522,7 @@ public sealed class BehaviorGraphCanvas : Control
             _hasActivePhysics = true;
             _physicsSettleSteps = MaxSettleTicksAfterRelease;
             StepCollisionPhysics(savePreservedPositions: true);
-            UpdateAnimationTimerState();
+            UpdatePhysicsTimerState();
             InvalidateVisual();
             e.Handled = true;
             return;
@@ -478,7 +577,7 @@ public sealed class BehaviorGraphCanvas : Control
                 _physicsSettleSteps = MaxSettleTicksAfterRelease;
             }
 
-            UpdateAnimationTimerState();
+            UpdatePhysicsTimerState();
             InvalidateVisual();
             e.Handled = true;
             return;
@@ -537,7 +636,7 @@ public sealed class BehaviorGraphCanvas : Control
         _panInitiatedByLeftButton = false;
         _didPanMove = false;
         Cursor = s_arrowCursor;
-        UpdateAnimationTimerState();
+        UpdatePhysicsTimerState();
     }
 
     protected override void OnPointerExited(PointerEventArgs e)
@@ -549,6 +648,47 @@ public sealed class BehaviorGraphCanvas : Control
             Cursor = s_arrowCursor;
             InvalidateVisual();
         }
+    }
+
+    private void OpenContextMenu(BehaviorGraphNode? targetNode)
+    {
+        _contextMenu?.Close();
+
+        var items = new List<object>(3);
+        if (targetNode is not null)
+        {
+            var locateItem = new MenuItem { Header = Loc.Instance.InspectorGraphContextLocateInEvents };
+            locateItem.Click += (_, _) =>
+            {
+                if (_contextMenuNode is not null)
+                {
+                    NodeLocateRequested?.Invoke(_contextMenuNode);
+                }
+            };
+            items.Add(locateItem);
+
+            var copyItem = new MenuItem { Header = Loc.Instance.InspectorDetailCopy };
+            copyItem.Click += (_, _) =>
+            {
+                if (_contextMenuNode is not null)
+                {
+                    NodeCopyRequested?.Invoke(_contextMenuNode);
+                }
+            };
+            items.Add(copyItem);
+            items.Add(new Separator());
+        }
+
+        var resetItem = new MenuItem { Header = Loc.Instance.InspectorGraphResetLayout };
+        resetItem.Click += (_, _) =>
+        {
+            ResetLayout();
+            LayoutResetRequested?.Invoke();
+        };
+        items.Add(resetItem);
+
+        _contextMenu = new ContextMenu { ItemsSource = items };
+        _contextMenu.Open(this);
     }
 
     private void ApplyZoomAtPoint(Point screenAnchor, double targetZoom)
@@ -587,39 +727,17 @@ public sealed class BehaviorGraphCanvas : Control
             return;
         }
 
-        IBrush subtleBg = ResolveBrush("SubtleBgBrush", Color.Parse("#F6F7FA"));
-        IBrush mainBg = ResolveBrush("MainBgBrush", Color.Parse("#FFFFFF"));
-        IBrush activeBg = ResolveBrush("ActiveBgBrush", Color.Parse("#E8F2FC"));
-        IBrush accentSoft = ResolveBrush("AccentSoftBrush", Color.Parse("#EDF5FD"));
-        IBrush lineBrush = ResolveBrush("LineBrush", Color.Parse("#E5E8EE"));
-        IBrush lineStrong = ResolveBrush("LineStrongBrush", Color.Parse("#CFD5E0"));
-        IBrush inkBrush = ResolveBrush("InkBrush", Color.Parse("#111827"));
-        IBrush inkSecondary = ResolveBrush("InkSecondaryBrush", Color.Parse("#525E70"));
-        IBrush inkMuted = ResolveBrush("InkMutedBrush", Color.Parse("#8590A2"));
-        IBrush accentText = ResolveBrush("AccentTextBrush", Color.Parse("#0066CC"));
-        IBrush warnBrush = ResolveBrush("DotWarnBrush", Color.Parse("#D97706"));
-        IBrush dangerBrush = ResolveBrush("DangerBrush", Color.Parse("#DC2626"));
+        GraphRenderCache cache = EnsureRenderCache();
 
-        context.FillRectangle(subtleBg, new Rect(0, 0, width, height));
+        context.FillRectangle(cache.SubtleBg, new Rect(0, 0, width, height));
 
-        // Subtle infinite architectural dot grid locked to world coordinates.
-        DrawDotGrid(context, width, height, lineBrush);
+        // Subtle infinite architectural dot grid locked to world coordinates (pre-alpha'd color, zero Opacity SaveLayer).
+        DrawDotGrid(context, width, height, cache.DotGridColorBrush);
 
         BehaviorGraphModel? model = Graph;
         if (model is null || model.Nodes.Count == 0)
         {
             return;
-        }
-
-        bool windowVisible = _hostWindow is null
-            || (_hostWindow.IsVisible && _hostWindow.WindowState != WindowState.Minimized);
-        bool needsAmbientNow = EnableAnimations && windowVisible && !_isHostWindowDeactivated;
-        if (_isAttached
-            && IsEffectivelyVisible
-            && _floatTimer is null
-            && (needsAmbientNow || (_draggedNode is not null && _didDragNode) || _hasActivePhysics))
-        {
-            UpdateAnimationTimerState();
         }
 
         if (_needsLayout)
@@ -628,13 +746,6 @@ public sealed class BehaviorGraphCanvas : Control
         }
 
         string? selectedId = SelectedNodeId;
-        var defaultEdgePen = new Pen(lineStrong, 1.25, lineCap: PenLineCap.Round);
-        var activeEdgePen = new Pen(accentText, 1.5, lineCap: PenLineCap.Round);
-        var warnEdgePen = new Pen(warnBrush, 1.4, lineCap: PenLineCap.Round);
-        var dangerEdgePen = new Pen(dangerBrush, 1.4, lineCap: PenLineCap.Round);
-        var dashedDash = new DashStyle([4.0, 3.0], 0.0);
-        var dangerDashedEdgePen = new Pen(dangerBrush, 1.55, dashStyle: dashedDash, lineCap: PenLineCap.Round);
-        var warnDashedEdgePen = new Pen(warnBrush, 1.5, dashStyle: dashedDash, lineCap: PenLineCap.Round);
 
         Matrix cameraMatrix = Matrix.CreateScale(_zoomScale, _zoomScale)
             * Matrix.CreateTranslation(_panOffset.X, _panOffset.Y);
@@ -658,29 +769,29 @@ public sealed class BehaviorGraphCanvas : Control
             IBrush arrowBrush;
             if (edge.IsDanger)
             {
-                edgePen = edge.IsDashed ? dangerDashedEdgePen : dangerEdgePen;
-                arrowBrush = dangerBrush;
+                edgePen = edge.IsDashed ? cache.DangerDashedEdgePen : cache.DangerEdgePen;
+                arrowBrush = cache.DangerBrush;
             }
             else if (edge.IsWarning)
             {
-                edgePen = edge.IsDashed ? warnDashedEdgePen : warnEdgePen;
-                arrowBrush = warnBrush;
+                edgePen = edge.IsDashed ? cache.WarnDashedEdgePen : cache.WarnEdgePen;
+                arrowBrush = cache.WarnBrush;
             }
             else if (isSelectedEdge)
             {
-                edgePen = activeEdgePen;
-                arrowBrush = accentText;
+                edgePen = cache.ActiveEdgePen;
+                arrowBrush = cache.AccentText;
             }
             else
             {
-                edgePen = defaultEdgePen;
-                arrowBrush = lineStrong;
+                edgePen = cache.DefaultEdgePen;
+                arrowBrush = cache.LineStrong;
             }
 
             DrawDirectedEdge(context, src, dst, edgePen, arrowBrush);
         }
 
-        // 2. Draw node circles and vector glyphs.
+        // 2. Draw node circles, subtle severity tints, and vector glyphs.
         for (int i = 0; i < model.Nodes.Count; i++)
         {
             BehaviorGraphNode node = model.Nodes[i];
@@ -689,97 +800,83 @@ public sealed class BehaviorGraphCanvas : Control
             bool isHovered = string.Equals(node.Id, _hoveredNodeId, StringComparison.Ordinal);
             Point center = node.CurrentPosition;
 
-            IBrush strokeBrush;
-            IBrush glyphBrush;
-            if (node.Kind == BehaviorGraphNodeKind.Process)
+            Pen nodePen;
+            Pen glyphPen;
+            Pen haloPen;
+
+            if (node.IsDanger)
             {
-                if (node.IsDanger)
-                {
-                    strokeBrush = dangerBrush;
-                    glyphBrush = dangerBrush;
-                }
-                else if (node.IsWarning)
-                {
-                    strokeBrush = warnBrush;
-                    glyphBrush = warnBrush;
-                }
-                else
-                {
-                    strokeBrush = accentText;
-                    glyphBrush = accentText;
-                }
-            }
-            else if (node.IsDanger)
-            {
-                strokeBrush = dangerBrush;
-                glyphBrush = dangerBrush;
+                nodePen = isSelected ? cache.NodeDangerSelectedPen : cache.NodeDangerPen;
+                glyphPen = cache.GlyphDangerPen;
+                haloPen = cache.HaloDangerPen;
             }
             else if (node.IsWarning)
             {
-                strokeBrush = warnBrush;
-                glyphBrush = warnBrush;
+                nodePen = isSelected ? cache.NodeWarnSelectedPen : cache.NodeWarnPen;
+                glyphPen = cache.GlyphWarnPen;
+                haloPen = cache.HaloWarnPen;
+            }
+            else if (node.Kind == BehaviorGraphNodeKind.Process)
+            {
+                nodePen = isSelected ? cache.NodeProcessSelectedPen : cache.NodeProcessPen;
+                glyphPen = cache.GlyphAccentPen;
+                haloPen = cache.HaloAccentPen;
+            }
+            else if (isSelected)
+            {
+                nodePen = cache.NodeAccentSelectedPen;
+                glyphPen = cache.GlyphAccentPen;
+                haloPen = cache.HaloAccentPen;
+            }
+            else if (isHovered)
+            {
+                nodePen = cache.NodeAccentHoverPen;
+                glyphPen = cache.GlyphSecondaryPen;
+                haloPen = cache.HaloLineStrongPen;
             }
             else
             {
-                strokeBrush = isSelected || isHovered ? accentText : lineStrong;
-                glyphBrush = isSelected ? accentText : inkSecondary;
+                nodePen = cache.NodeDefaultPen;
+                glyphPen = cache.GlyphSecondaryPen;
+                haloPen = cache.HaloLineStrongPen;
             }
 
             IBrush fillBrush = isSelected
-                ? activeBg
+                ? cache.ActiveBg
                 : isHovered
-                    ? accentSoft
-                    : mainBg;
+                    ? cache.AccentSoft
+                    : node.IsDanger
+                        ? cache.DangerNodeFill
+                        : node.IsWarning
+                            ? cache.WarnNodeFill
+                            : cache.MainBg;
 
             if (isSelected)
             {
-                var haloPen = new Pen(strokeBrush, 1.5);
-                using (context.PushOpacity(0.32))
-                {
-                    context.DrawEllipse(null, haloPen, center, radius + 4.5, radius + 4.5);
-                }
+                context.DrawEllipse(null, haloPen, center, radius + 4.5, radius + 4.5);
             }
 
-            double strokeWidth = isSelected
-                ? 2.2
-                : node.Kind == BehaviorGraphNodeKind.Process
-                    ? 1.9
-                    : 1.5;
-
-            var nodePen = new Pen(strokeBrush, strokeWidth);
             context.DrawEllipse(fillBrush, nodePen, center, radius, radius);
+            DrawNodeGlyph(context, node.Kind, center, radius, glyphPen);
 
-            DrawNodeGlyph(context, node.Kind, center, radius, glyphBrush);
-
-            // Compact top-right numeric badge for processes with security signals (Scheme 1).
             if (node.SignalCount > 0)
             {
-                IBrush badgeBg = node.IsDanger ? dangerBrush : warnBrush;
+                IBrush badgeBg = node.IsDanger ? cache.DangerBrush : cache.WarnBrush;
                 var badgeCenter = new Point(center.X + (radius * 0.72), center.Y - (radius * 0.72));
                 const double BadgeRadius = 8.2;
-                var badgeBorderPen = new Pen(mainBg, 1.8);
-                context.DrawEllipse(badgeBg, badgeBorderPen, badgeCenter, BadgeRadius, BadgeRadius);
+                context.DrawEllipse(badgeBg, cache.BadgeBorderPen, badgeCenter, BadgeRadius, BadgeRadius);
 
                 string countLabel = node.SignalCount > 9
                     ? "9+"
                     : node.SignalCount.ToString(CultureInfo.InvariantCulture);
-                var countText = new FormattedText(
-                    countLabel,
-                    CultureInfo.CurrentCulture,
-                    FlowDirection.LeftToRight,
-                    ResolveAppTypeface(FontWeight.SemiBold),
-                    9.5,
-                    Brushes.White);
+                FormattedText countText = GetOrCreateBadgeText(cache, countLabel);
                 context.DrawText(
                     countText,
                     new Point(badgeCenter.X - (countText.Width / 2.0), badgeCenter.Y - (countText.Height / 2.0)));
             }
         }
 
-        Typeface labelTypeface = ResolveAppTypeface(FontWeight.Medium);
-        Typeface subTypeface = ResolveAppTypeface(FontWeight.Normal);
-
-        // 3. Draw crisp label pills and text on top so edges never slice through node names.
+        // 3. Draw crisp pre-alpha'd label pills and cached dual FormattedText on top.
         for (int i = 0; i < model.Nodes.Count; i++)
         {
             BehaviorGraphNode node = model.Nodes[i];
@@ -787,30 +884,17 @@ public sealed class BehaviorGraphCanvas : Control
             bool isSelected = string.Equals(node.Id, selectedId, StringComparison.Ordinal);
             Point center = node.CurrentPosition;
 
-            string truncated = TruncateLabel(node.Label, 22);
-            var labelText = new FormattedText(
-                truncated,
-                CultureInfo.CurrentCulture,
-                FlowDirection.LeftToRight,
-                labelTypeface,
-                11.5,
-                isSelected ? accentText : inkBrush);
+            CachedNodeText cachedText = GetOrCreateNodeText(cache, node);
+            FormattedText labelText = isSelected ? cachedText.SelectedLabelText : cachedText.NormalLabelText;
+            FormattedText? subText = cachedText.SubLabelText;
 
             double labelX = center.X - (labelText.Width / 2.0);
             double labelY = center.Y + radius + 5.0;
             double pillWidth = labelText.Width;
             double pillHeight = labelText.Height;
 
-            FormattedText? subText = null;
-            if (!string.IsNullOrWhiteSpace(node.SubLabel))
+            if (subText is not null)
             {
-                subText = new FormattedText(
-                    TruncateLabel(node.SubLabel, 20),
-                    CultureInfo.CurrentCulture,
-                    FlowDirection.LeftToRight,
-                    subTypeface,
-                    10.0,
-                    inkMuted);
                 pillWidth = Math.Max(pillWidth, subText.Width);
                 pillHeight += 1.0 + subText.Height;
             }
@@ -823,11 +907,7 @@ public sealed class BehaviorGraphCanvas : Control
                 pillWidth + (PillPadX * 2.0),
                 pillHeight + (PillPadY * 2.0));
 
-            using (context.PushOpacity(0.90))
-            {
-                context.DrawRectangle(subtleBg, null, new RoundedRect(pillRect, 5.0));
-            }
-
+            context.DrawRectangle(cache.LabelPillBg, null, new RoundedRect(pillRect, 5.0));
             context.DrawText(labelText, new Point(labelX, labelY));
 
             if (subText is not null)
@@ -858,6 +938,19 @@ public sealed class BehaviorGraphCanvas : Control
                     node.CurrentPosition = saved;
                     node.HasUserPosition = true;
                 }
+            }
+        }
+
+        if (_renderCache is not null)
+        {
+            // Prune cached labels for removed nodes to keep memory bounded across refreshes.
+            if (model is null || model.Nodes.Count == 0)
+            {
+                _renderCache.NodeTexts.Clear();
+            }
+            else if (_renderCache.NodeTexts.Count > model.Nodes.Count * 2)
+            {
+                _renderCache.NodeTexts.Clear();
             }
         }
 
@@ -898,45 +991,186 @@ public sealed class BehaviorGraphCanvas : Control
 
         _needsLayout = true;
         EnsureLayoutComputed();
-        UpdateAnimationTimerState();
+        UpdatePhysicsTimerState();
         InvalidateVisual();
     }
 
-    private void OnThemeVariantChanged(object? sender, EventArgs e)
+    private void OnRenderCacheInvalidated(object? sender, EventArgs e)
     {
+        InvalidateRenderCache();
+        InvalidateVisual();
+    }
+
+    private void InvalidateRenderCache()
+    {
+        _renderCache = null;
         _dotGridDrawing = null;
         _dotGridBrush = null;
         _dotGridSourceBrush = null;
-        InvalidateVisual();
     }
 
-    private void UpdateAnimationTimerState()
+    private GraphRenderCache EnsureRenderCache()
     {
-        bool windowVisible = _hostWindow is null
-            || (_hostWindow.IsVisible && _hostWindow.WindowState != WindowState.Minimized);
-        bool hasGraph = _isAttached && IsEffectivelyVisible && windowVisible && Graph is { Nodes.Count: > 0 };
-        bool needsPhysics = hasGraph && ((_draggedNode is not null && _didDragNode) || _hasActivePhysics);
-        bool needsAmbient = hasGraph && EnableAnimations && !_isHostWindowDeactivated;
-
-        if (needsPhysics || needsAmbient)
+        double scaling = _topLevel?.RenderScaling ?? 1.0;
+        string culture = CultureInfo.CurrentUICulture.Name;
+        if (_renderCache is not null
+            && _renderCache.Theme == ActualThemeVariant
+            && Math.Abs(_renderCache.Scaling - scaling) < 0.001
+            && string.Equals(_renderCache.CultureName, culture, StringComparison.Ordinal))
         {
-            TimeSpan desiredInterval = needsPhysics ? s_physicsTickInterval : s_ambientTickInterval;
-            if (_floatTimer is null)
+            return _renderCache;
+        }
+
+        Color subtleBgColor = ResolveColor("SubtleBgBrush", Color.Parse("#F6F7FA"));
+        Color mainBgColor = ResolveColor("MainBgBrush", Color.Parse("#FFFFFF"));
+        Color lineColor = ResolveColor("LineBrush", Color.Parse("#E5E8EE"));
+        Color lineStrongColor = ResolveColor("LineStrongBrush", Color.Parse("#CFD5E0"));
+        Color accentColor = ResolveColor("AccentTextBrush", Color.Parse("#0066CC"));
+        Color warnColor = ResolveColor("DotWarnBrush", Color.Parse("#D97706"));
+        Color dangerColor = ResolveColor("DangerBrush", Color.Parse("#DC2626"));
+
+        IBrush subtleBg = ResolveBrush("SubtleBgBrush", subtleBgColor);
+        IBrush mainBg = ResolveBrush("MainBgBrush", mainBgColor);
+        IBrush activeBg = ResolveBrush("ActiveBgBrush", Color.Parse("#E8F2FC"));
+        IBrush accentSoft = ResolveBrush("AccentSoftBrush", Color.Parse("#EDF5FD"));
+        IBrush lineStrong = ResolveBrush("LineStrongBrush", lineStrongColor);
+        IBrush inkBrush = ResolveBrush("InkBrush", Color.Parse("#111827"));
+        IBrush inkSecondary = ResolveBrush("InkSecondaryBrush", Color.Parse("#525E70"));
+        IBrush inkMuted = ResolveBrush("InkMutedBrush", Color.Parse("#8590A2"));
+        IBrush accentText = ResolveBrush("AccentTextBrush", accentColor);
+        IBrush warnBrush = ResolveBrush("DotWarnBrush", warnColor);
+        IBrush dangerBrush = ResolveBrush("DangerBrush", dangerColor);
+
+        FontFamily appFont = ResolveAppFontFamily();
+
+        _renderCache = new GraphRenderCache
+        {
+            Theme = ActualThemeVariant,
+            Scaling = scaling,
+            CultureName = culture,
+            SubtleBg = subtleBg,
+            MainBg = mainBg,
+            ActiveBg = activeBg,
+            AccentSoft = accentSoft,
+            WarnNodeFill = new SolidColorBrush(BlendOpaque(mainBgColor, warnColor, 0.08)),
+            DangerNodeFill = new SolidColorBrush(BlendOpaque(mainBgColor, dangerColor, 0.08)),
+            LabelPillBg = new SolidColorBrush(Color.FromArgb(230, subtleBgColor.R, subtleBgColor.G, subtleBgColor.B)),
+            DotGridColorBrush = new SolidColorBrush(Color.FromArgb(140, lineColor.R, lineColor.G, lineColor.B)),
+            LineStrong = lineStrong,
+            InkBrush = inkBrush,
+            InkSecondary = inkSecondary,
+            InkMuted = inkMuted,
+            AccentText = accentText,
+            WarnBrush = warnBrush,
+            DangerBrush = dangerBrush,
+            DefaultEdgePen = new Pen(lineStrong, 1.25, lineCap: PenLineCap.Round),
+            ActiveEdgePen = new Pen(accentText, 1.5, lineCap: PenLineCap.Round),
+            WarnEdgePen = new Pen(warnBrush, 1.4, lineCap: PenLineCap.Round),
+            DangerEdgePen = new Pen(dangerBrush, 1.4, lineCap: PenLineCap.Round),
+            DangerDashedEdgePen = new Pen(dangerBrush, 1.55, dashStyle: s_dashedEdgeStyle, lineCap: PenLineCap.Round),
+            WarnDashedEdgePen = new Pen(warnBrush, 1.5, dashStyle: s_dashedEdgeStyle, lineCap: PenLineCap.Round),
+            HaloAccentPen = new Pen(new SolidColorBrush(Color.FromArgb(82, accentColor.R, accentColor.G, accentColor.B)), 1.5),
+            HaloWarnPen = new Pen(new SolidColorBrush(Color.FromArgb(82, warnColor.R, warnColor.G, warnColor.B)), 1.5),
+            HaloDangerPen = new Pen(new SolidColorBrush(Color.FromArgb(82, dangerColor.R, dangerColor.G, dangerColor.B)), 1.5),
+            HaloLineStrongPen = new Pen(new SolidColorBrush(Color.FromArgb(82, lineStrongColor.R, lineStrongColor.G, lineStrongColor.B)), 1.5),
+            NodeProcessPen = new Pen(accentText, 1.9),
+            NodeProcessSelectedPen = new Pen(accentText, 2.2),
+            NodeWarnPen = new Pen(warnBrush, 1.75),
+            NodeWarnSelectedPen = new Pen(warnBrush, 2.2),
+            NodeDangerPen = new Pen(dangerBrush, 1.9),
+            NodeDangerSelectedPen = new Pen(dangerBrush, 2.2),
+            NodeDefaultPen = new Pen(lineStrong, 1.5),
+            NodeAccentSelectedPen = new Pen(accentText, 2.2),
+            NodeAccentHoverPen = new Pen(accentText, 1.5),
+            GlyphAccentPen = new Pen(accentText, 1.75, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round),
+            GlyphSecondaryPen = new Pen(inkSecondary, 1.75, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round),
+            GlyphWarnPen = new Pen(warnBrush, 1.75, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round),
+            GlyphDangerPen = new Pen(dangerBrush, 1.75, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round),
+            BadgeBorderPen = new Pen(mainBg, 1.8),
+            LabelTypeface = new Typeface(appFont, FontStyle.Normal, FontWeight.Medium),
+            SubTypeface = new Typeface(appFont, FontStyle.Normal, FontWeight.Normal),
+            BadgeTypeface = new Typeface(appFont, FontStyle.Normal, FontWeight.SemiBold),
+        };
+
+        return _renderCache;
+    }
+
+    private static CachedNodeText GetOrCreateNodeText(GraphRenderCache cache, BehaviorGraphNode node)
+    {
+        if (cache.NodeTexts.TryGetValue(node.Id, out CachedNodeText? existing)
+            && string.Equals(existing.Label, node.Label, StringComparison.Ordinal)
+            && string.Equals(existing.SubLabel, node.SubLabel, StringComparison.Ordinal))
+        {
+            return existing;
+        }
+
+        string truncated = TruncateLabel(node.Label, 22);
+        var normalLabel = new FormattedText(
+            truncated,
+            CultureInfo.CurrentCulture,
+            FlowDirection.LeftToRight,
+            cache.LabelTypeface,
+            11.5,
+            cache.InkBrush);
+        var selectedLabel = new FormattedText(
+            truncated,
+            CultureInfo.CurrentCulture,
+            FlowDirection.LeftToRight,
+            cache.LabelTypeface,
+            11.5,
+            cache.AccentText);
+
+        FormattedText? subText = null;
+        if (!string.IsNullOrWhiteSpace(node.SubLabel))
+        {
+            subText = new FormattedText(
+                TruncateLabel(node.SubLabel, 20),
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                cache.SubTypeface,
+                10.0,
+                cache.InkMuted);
+        }
+
+        var created = new CachedNodeText(node.Label, node.SubLabel, normalLabel, selectedLabel, subText);
+        cache.NodeTexts[node.Id] = created;
+        return created;
+    }
+
+    private static FormattedText GetOrCreateBadgeText(GraphRenderCache cache, string countLabel)
+    {
+        if (cache.BadgeTexts.TryGetValue(countLabel, out FormattedText? existing))
+        {
+            return existing;
+        }
+
+        var created = new FormattedText(
+            countLabel,
+            CultureInfo.CurrentCulture,
+            FlowDirection.LeftToRight,
+            cache.BadgeTypeface,
+            9.5,
+            Brushes.White);
+        cache.BadgeTexts[countLabel] = created;
+        return created;
+    }
+
+    private void UpdatePhysicsTimerState()
+    {
+        bool hasGraph = _isAttached && IsEffectivelyVisible && Graph is { Nodes.Count: > 0 };
+        bool needsPhysics = hasGraph && ((_draggedNode is not null && _didDragNode) || _hasActivePhysics);
+
+        if (needsPhysics)
+        {
+            if (_physicsTimer is null)
             {
-                _floatTimer = new DispatcherTimer
-                {
-                    Interval = desiredInterval,
-                };
-                _floatTimer.Tick += OnFloatTimerTick;
-            }
-            else if (_floatTimer.Interval != desiredInterval)
-            {
-                _floatTimer.Interval = desiredInterval;
+                _physicsTimer = new DispatcherTimer { Interval = s_physicsTickInterval };
+                _physicsTimer.Tick += OnPhysicsTimerTick;
             }
 
-            if (!_floatTimer.IsEnabled)
+            if (!_physicsTimer.IsEnabled)
             {
-                _floatTimer.Start();
+                _physicsTimer.Start();
             }
         }
         else
@@ -947,96 +1181,44 @@ public sealed class BehaviorGraphCanvas : Control
                 _physicsSettleSteps = 0;
             }
 
-            bool wasTimerRunning = _floatTimer is { IsEnabled: true };
-            StopAnimationTimer();
-            bool anyPositionReset = false;
-            BehaviorGraphModel? model = Graph;
-            if (model is not null)
-            {
-                for (int i = 0; i < model.Nodes.Count; i++)
-                {
-                    BehaviorGraphNode node = model.Nodes[i];
-                    if (node.CurrentPosition != node.BasePosition)
-                    {
-                        node.CurrentPosition = node.BasePosition;
-                        anyPositionReset = true;
-                    }
-                }
-            }
-
-            if (wasTimerRunning || anyPositionReset)
-            {
-                InvalidateVisual();
-            }
+            StopPhysicsTimer();
         }
     }
 
-    private void StopAnimationTimer()
+    private void StopPhysicsTimer()
     {
-        if (_floatTimer is not null)
+        if (_physicsTimer is not null)
         {
-            _floatTimer.Stop();
-            _floatTimer.Tick -= OnFloatTimerTick;
-            _floatTimer = null;
+            _physicsTimer.Stop();
+            _physicsTimer.Tick -= OnPhysicsTimerTick;
+            _physicsTimer = null;
         }
     }
 
-    private void OnFloatTimerTick(object? sender, EventArgs e)
+    private void OnPhysicsTimerTick(object? sender, EventArgs e)
     {
         BehaviorGraphModel? model = Graph;
         if (!_isAttached || !IsEffectivelyVisible || model is null || model.Nodes.Count == 0)
         {
             _hasActivePhysics = false;
             _physicsSettleSteps = 0;
-            StopAnimationTimer();
+            StopPhysicsTimer();
             return;
         }
 
-        bool physicsActive = (_draggedNode is not null && _didDragNode) || _hasActivePhysics;
-        if (physicsActive)
+        if ((_draggedNode is not null && _didDragNode) || _hasActivePhysics)
         {
             StepCollisionPhysics(savePreservedPositions: true);
-        }
-
-        if (EnableAnimations)
-        {
-            double dt = _floatTimer is not null ? _floatTimer.Interval.TotalSeconds : 0.033;
-            _animTime += dt;
-            for (int i = 0; i < model.Nodes.Count; i++)
-            {
-                BehaviorGraphNode node = model.Nodes[i];
-                if (ReferenceEquals(node, _draggedNode))
-                {
-                    continue;
-                }
-
-                node.CurrentPosition = ComputeAnimatedPosition(node);
-            }
+            InvalidateVisual();
         }
         else
         {
-            for (int i = 0; i < model.Nodes.Count; i++)
-            {
-                BehaviorGraphNode node = model.Nodes[i];
-                if (!ReferenceEquals(node, _draggedNode))
-                {
-                    node.CurrentPosition = node.BasePosition;
-                }
-            }
-
-            if (!_hasActivePhysics && _draggedNode is null)
-            {
-                StopAnimationTimer();
-            }
+            StopPhysicsTimer();
         }
-
-        InvalidateVisual();
     }
 
     /// <summary>
     /// Runs 4 lightweight substeps of VT-Graph elliptical collision separation with velocity damping.
-    /// The actively dragged node acts as infinite-mass cursor-pinned collider pushing overlapping
-    /// neighbors out smoothly, while pushed neighbors propagate 50/50 chain-reaction separation.
     /// </summary>
     private void StepCollisionPhysics(bool savePreservedPositions)
     {
@@ -1173,7 +1355,7 @@ public sealed class BehaviorGraphCanvas : Control
                 anyMoving = true;
             }
 
-            node.CurrentPosition = ComputeAnimatedPosition(node);
+            node.CurrentPosition = node.BasePosition;
         }
 
         if (!_didDragNode || _draggedNode is null)
@@ -1186,6 +1368,7 @@ public sealed class BehaviorGraphCanvas : Control
                     BehaviorGraphNode node = nodes[i];
                     node.VelX = 0;
                     node.VelY = 0;
+                    node.CurrentPosition = node.BasePosition;
                     if (node.HasUserPosition && savePreservedPositions)
                     {
                         _preservedPositions[node.Id] = node.BasePosition;
@@ -1194,21 +1377,9 @@ public sealed class BehaviorGraphCanvas : Control
 
                 _hasActivePhysics = false;
                 _physicsSettleSteps = 0;
-                UpdateAnimationTimerState();
+                UpdatePhysicsTimerState();
             }
         }
-    }
-
-    private Point ComputeAnimatedPosition(BehaviorGraphNode node)
-    {
-        if (!_isAttached || !EnableAnimations || !IsEffectivelyVisible || ReferenceEquals(node, _draggedNode))
-        {
-            return node.BasePosition;
-        }
-
-        double dx = Math.Sin((_animTime * node.FloatSpeedX) + node.FloatPhaseX) * 2.8;
-        double dy = Math.Cos((_animTime * node.FloatSpeedY) + node.FloatPhaseY) * 2.8;
-        return new Point(node.BasePosition.X + dx, node.BasePosition.Y + dy);
     }
 
     private void EnsureLayoutComputed()
@@ -1465,8 +1636,7 @@ public sealed class BehaviorGraphCanvas : Control
 
         for (int i = 0; i < model.Nodes.Count; i++)
         {
-            BehaviorGraphNode node = model.Nodes[i];
-            node.CurrentPosition = ComputeAnimatedPosition(node);
+            model.Nodes[i].CurrentPosition = model.Nodes[i].BasePosition;
         }
     }
 
@@ -1568,7 +1738,6 @@ public sealed class BehaviorGraphCanvas : Control
                 AlignmentY = AlignmentY.Top,
                 SourceRect = new RelativeRect(0, 0, screenPitch, screenPitch, RelativeUnit.Absolute),
                 DestinationRect = new RelativeRect(originX, originY, screenPitch, screenPitch, RelativeUnit.Absolute),
-                Opacity = 0.55,
             };
             _dotGridCachedOriginX = originX;
             _dotGridCachedOriginY = originY;
@@ -1605,22 +1774,10 @@ public sealed class BehaviorGraphCanvas : Control
 
         context.DrawLine(edgePen, start, end);
 
-        const double ArrowLen = 7.0;
-        const double ArrowHalfWidth = 3.2;
-        Point basePt = new(end.X - (ux * ArrowLen), end.Y - (uy * ArrowLen));
-        Point leftPt = new(basePt.X - (uy * ArrowHalfWidth), basePt.Y + (ux * ArrowHalfWidth));
-        Point rightPt = new(basePt.X + (uy * ArrowHalfWidth), basePt.Y - (ux * ArrowHalfWidth));
-
-        var arrowGeometry = new StreamGeometry();
-        using (StreamGeometryContext gctx = arrowGeometry.Open())
-        {
-            gctx.BeginFigure(end, isFilled: true);
-            gctx.LineTo(leftPt);
-            gctx.LineTo(rightPt);
-            gctx.EndFigure(isClosed: true);
-        }
-
-        context.DrawGeometry(arrowBrush, null, arrowGeometry);
+        // Reuse single static unit arrowhead via PushTransform (zero StreamGeometry allocation per frame).
+        var arrowTransform = new Matrix(ux, uy, -uy, ux, end.X, end.Y);
+        using DrawingContext.PushedState arrowState = context.PushTransform(arrowTransform);
+        context.DrawGeometry(arrowBrush, null, s_unitArrowhead);
     }
 
     private static void DrawNodeGlyph(
@@ -1628,43 +1785,62 @@ public sealed class BehaviorGraphCanvas : Control
         BehaviorGraphNodeKind kind,
         Point center,
         double nodeRadius,
-        IBrush glyphBrush)
+        Pen glyphPen)
     {
         double glyphSize = nodeRadius * 0.92;
         double scale = glyphSize / 24.0;
         double tx = center.X - (glyphSize / 2.0);
         double ty = center.Y - (glyphSize / 2.0);
 
-        var pen = new Pen(glyphBrush, 1.75, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
         Matrix transform = Matrix.CreateScale(scale, scale) * Matrix.CreateTranslation(tx, ty);
         using DrawingContext.PushedState state = context.PushTransform(transform);
 
         switch (kind)
         {
             case BehaviorGraphNodeKind.Process:
-                context.DrawRectangle(null, pen, new RoundedRect(new Rect(4, 4, 16, 16), 3));
-                context.DrawGeometry(null, pen, s_processBar);
-                context.DrawGeometry(null, pen, s_processLine);
+                context.DrawRectangle(null, glyphPen, new RoundedRect(new Rect(4, 4, 16, 16), 3));
+                context.DrawGeometry(null, glyphPen, s_processBar);
+                context.DrawGeometry(null, glyphPen, s_processLine);
                 break;
 
             case BehaviorGraphNodeKind.File:
-                context.DrawGeometry(null, pen, s_fileOuter);
-                context.DrawGeometry(null, pen, s_fileFold);
+                context.DrawGeometry(null, glyphPen, s_fileOuter);
+                context.DrawGeometry(null, glyphPen, s_fileFold);
                 break;
 
             case BehaviorGraphNodeKind.Registry:
-                context.DrawEllipse(null, pen, new Point(7.5, 15.5), 4.2, 4.2);
-                context.DrawGeometry(null, pen, s_regShaft);
-                context.DrawGeometry(null, pen, s_regTooth1);
-                context.DrawGeometry(null, pen, s_regTooth2);
+                context.DrawEllipse(null, glyphPen, new Point(7.5, 15.5), 4.2, 4.2);
+                context.DrawGeometry(null, glyphPen, s_regShaft);
+                context.DrawGeometry(null, glyphPen, s_regTooth1);
+                context.DrawGeometry(null, glyphPen, s_regTooth2);
                 break;
 
             case BehaviorGraphNodeKind.Network:
-                context.DrawEllipse(null, pen, new Point(12, 12), 9.5, 9.5);
-                context.DrawGeometry(null, pen, s_netEquator);
-                context.DrawGeometry(null, pen, s_netMeridian);
+                context.DrawEllipse(null, glyphPen, new Point(12, 12), 9.5, 9.5);
+                context.DrawGeometry(null, glyphPen, s_netEquator);
+                context.DrawGeometry(null, glyphPen, s_netMeridian);
                 break;
         }
+    }
+
+    private static StreamGeometry BuildUnitArrowhead()
+    {
+        var geom = new StreamGeometry();
+        using StreamGeometryContext gc = geom.Open();
+        gc.BeginFigure(new Point(0.0, 0.0), isFilled: true);
+        gc.LineTo(new Point(-7.0, 3.2));
+        gc.LineTo(new Point(-7.0, -3.2));
+        gc.EndFigure(isClosed: true);
+        return geom;
+    }
+
+    private static Color BlendOpaque(Color baseColor, Color tintColor, double tintAlpha)
+    {
+        double inv = 1.0 - tintAlpha;
+        byte r = (byte)Math.Clamp(Math.Round((baseColor.R * inv) + (tintColor.R * tintAlpha)), 0, 255);
+        byte g = (byte)Math.Clamp(Math.Round((baseColor.G * inv) + (tintColor.G * tintAlpha)), 0, 255);
+        byte b = (byte)Math.Clamp(Math.Round((baseColor.B * inv) + (tintColor.B * tintAlpha)), 0, 255);
+        return Color.FromArgb(255, r, g, b);
     }
 
     private IBrush ResolveBrush(string resourceKey, Color fallback)
@@ -1677,14 +1853,19 @@ public sealed class BehaviorGraphCanvas : Control
         return new SolidColorBrush(fallback);
     }
 
-    private Typeface ResolveAppTypeface(FontWeight weight)
+    private Color ResolveColor(string resourceKey, Color fallback)
+    {
+        return ResolveBrush(resourceKey, fallback) is ISolidColorBrush sb ? sb.Color : fallback;
+    }
+
+    private FontFamily ResolveAppFontFamily()
     {
         if (this.TryFindResource("AppFontFamily", ActualThemeVariant, out object? resource) && resource is FontFamily family)
         {
-            return new Typeface(family, FontStyle.Normal, weight);
+            return family;
         }
 
-        return new Typeface(FontFamily.Default, FontStyle.Normal, weight);
+        return FontFamily.Default;
     }
 
     private static string TruncateLabel(string value, int maxChars)

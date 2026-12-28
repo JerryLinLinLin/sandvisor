@@ -560,11 +560,16 @@ public sealed partial class InspectorViewModel
                         opt.BlockedNetworkCount = 0;
                         opt.StorageSizeBytes = 0;
                         opt.LastEventUtc = null;
+                        opt.SafetyScore = null;
+                        opt.Verdict = null;
+                        opt.DetectionAlertCount = 0;
+                        opt.IsForensicHoldActive = false;
                     }
                 }
 
                 if (selectedWasDeleted)
                 {
+                    _lastSummaryEtag = null;
                     SelectedSandbox = Sandboxes.Count > 0 ? Sandboxes[0] : null;
                     ResetDetailOverlaysAndSelection();
                     ClearTelemetryViews();
@@ -575,6 +580,7 @@ public sealed partial class InspectorViewModel
                 }
                 else if (selectedWasCleared)
                 {
+                    _lastSummaryEtag = null;
                     ResetDetailOverlaysAndSelection();
                     ClearTelemetryViews();
                 }

@@ -1,0 +1,1581 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "id": "Behmon.A.settingshandler.delegate",
+      "title": "A process wrote the current user's delegate for opening Settings links",
+      "description": "Check the program that wrote DelegateExecute and inspect the default command beside it. The registration applies to the current user.",
+      "group": "Behmon.A.settingshandler",
+      "groupTitle": "Settings protocol registration",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKCU\\Software\\Classes\\ms-settings\\shell\\open\\command",
+        "value|equals": "DelegateExecute"
+      }
+    },
+    {
+      "id": "Behmon.A.accounthive.write",
+      "title": "Write request targeting the SAM hive file",
+      "description": "Confirm that Windows account management or an approved recovery operation explains the request. Inspect the requesting process and the affected Windows installation.",
+      "group": "Behmon.A.accounthive",
+      "groupTitle": "Local account database writes",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\System32\\config\\SAM"
+      }
+    },
+    {
+      "id": "Behmon.A.moduleinjection.launch",
+      "title": "MavInject started with the running process switch",
+      "description": "Identify the target process and the library named on the command line. Check whether an approved application virtualization task requested the load.",
+      "group": "Behmon.A.moduleinjection",
+      "groupTitle": "Requests to load a module into a running process",
+      "severity": "suspicious",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "mavinject.exe",
+        "commandLine|commandSwitch": "INJECTRUNNING"
+      }
+    },
+    {
+      "id": "Behmon.A.attachments.policy",
+      "title": "A process set the policy for preserving attachment origins",
+      "description": "Inspect the new SaveZoneInformation value and the policy source. This setting controls whether Windows preserves the origin zone of saved attachments.",
+      "group": "Behmon.A.attachments",
+      "groupTitle": "Attachment origin policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments",
+          "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments"
+        ],
+        "value|equals": "SaveZoneInformation"
+      }
+    },
+    {
+      "id": "Behmon.A.attachments.redirected",
+      "title": "A process set the policy for preserving attachment origins in the 32-bit registry view",
+      "description": "Inspect the new SaveZoneInformation value and the policy source. This setting controls whether Windows preserves the origin zone of saved attachments.",
+      "group": "Behmon.A.attachments",
+      "groupTitle": "Attachment origin policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments",
+          "HKCU\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments"
+        ],
+        "value|equals": "SaveZoneInformation"
+      }
+    },
+    {
+      "id": "Behmon.A.softwarepolicy.create",
+      "title": "Windows recorded a new software restriction policy key",
+      "description": "Check the affected security level, file path or hash rule against the intended application restrictions.",
+      "group": "Behmon.A.softwarepolicy",
+      "groupTitle": "Software restriction policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.createKey",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\",
+          "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\",
+          "HKCU\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.softwarepolicy.subkey",
+      "title": "A process set a value below the software restriction policy root",
+      "description": "Check the affected security level, file path or hash rule against the intended application restrictions.",
+      "group": "Behmon.A.softwarepolicy",
+      "groupTitle": "Software restriction policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\",
+          "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\",
+          "HKCU\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.softwarepolicy.root",
+      "title": "A process set a value on the software restriction policy root",
+      "description": "Review the value name, its contents and the process that wrote it. The change concerns the root of this registry branch.",
+      "group": "Behmon.A.softwarepolicy",
+      "groupTitle": "Software restriction policy",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers",
+          "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers",
+          "HKCU\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Safer\\CodeIdentifiers"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.browserhelper.create",
+      "title": "Windows recorded a new browser helper registration key",
+      "description": "Resolve the class identifier to its registered library and confirm the installation source.",
+      "group": "Behmon.A.browserhelper",
+      "groupTitle": "Browser helper registrations",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.createKey",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "HKCU\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.browserhelper.subkey",
+      "title": "A process set a value below the browser helper registration root",
+      "description": "Resolve the class identifier to its registered library and confirm the installation source.",
+      "group": "Behmon.A.browserhelper",
+      "groupTitle": "Browser helper registrations",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\",
+          "HKCU\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.browserhelper.root",
+      "title": "A process set a value on the browser helper registration root",
+      "description": "Review the value name, its contents and the process that wrote it. The change concerns the root of this registry branch.",
+      "group": "Behmon.A.browserhelper",
+      "groupTitle": "Browser helper registrations",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
+          "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
+          "HKCU\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.commandurl.mention",
+      "title": "A command line contains a web address",
+      "description": "Inspect the URL in context and check for corresponding network activity before attributing a connection to this process.",
+      "group": "Behmon.A.commandurl",
+      "groupTitle": "Web addresses in process arguments",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "http://",
+          "https://"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.reversedurl.mention",
+      "title": "A command line contains a reversed web scheme",
+      "description": "Check whether the caller transforms the text into an address. A literal example or a search string can produce the same observation.",
+      "group": "Behmon.A.reversedurl",
+      "groupTitle": "Reversed web address text",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "commandLine|contains": [
+          "//:ptth",
+          "//:sptth"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.identity.query",
+      "title": "Whoami started to inspect the current identity",
+      "description": "Check whether the parent application needed the active account, groups or token privileges. Review nearby inventory commands from the same parent.",
+      "group": "Behmon.A.identity",
+      "groupTitle": "Current sign-in details",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "whoami.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.accounts.command",
+      "title": "Net started with an account or group command",
+      "description": "Read the arguments to distinguish a listing from an account or membership change. Check for a domain target.",
+      "group": "Behmon.A.accounts",
+      "groupTitle": "Account and group management",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "net.exe",
+          "net1.exe"
+        ],
+        "commandLine|commandTerm": [
+          "user",
+          "group",
+          "localgroup",
+          "accounts"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.networkdiscovery.utility",
+      "title": "A network inspection utility started",
+      "description": "Check the arguments for the requested connection table, address cache, network path or routing information.",
+      "group": "Behmon.A.networkdiscovery",
+      "groupTitle": "Network configuration and resource checks",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "netstat.exe",
+          "arp.exe",
+          "tracert.exe",
+          "route.exe",
+          "nbtstat.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.networkdiscovery.wireless",
+      "title": "Netsh received a wireless network query",
+      "description": "Review the requested profile, interface or network. Check the calling process if the query asks for saved profile details.",
+      "group": "Behmon.A.networkdiscovery",
+      "groupTitle": "Network configuration and resource checks",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "netsh.exe",
+        "commandLine|contains": " wlan show "
+      }
+    },
+    {
+      "id": "Behmon.A.networkdiscovery.shares",
+      "title": "Net started with a shared resource command",
+      "description": "Inspect the arguments for the local share name or remote server. Verify whether this account normally lists or connects to shared resources.",
+      "group": "Behmon.A.networkdiscovery",
+      "groupTitle": "Network configuration and resource checks",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "net.exe",
+          "net1.exe"
+        ],
+        "commandLine|commandTerm": [
+          "view",
+          "use",
+          "share"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.systeminfo.shell",
+      "title": "A shell command names a system inventory tool",
+      "description": "Check the script or command file for the reason it requests host configuration details and where it sends the output.",
+      "group": "Behmon.A.systeminfo",
+      "groupTitle": "System inventory from a shell",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "cmd.exe",
+          "powershell.exe",
+          "pwsh.exe"
+        ],
+        "commandLine|commandTerm": [
+          "systeminfo",
+          "systeminfo.exe",
+          "Get-ComputerInfo"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.ipconfig.shell",
+      "title": "A shell command names Ipconfig",
+      "description": "Inspect the switches to distinguish a configuration query from a DNS cache or lease operation.",
+      "group": "Behmon.A.ipconfig",
+      "groupTitle": "Adapter settings from a shell",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "cmd.exe",
+          "powershell.exe",
+          "pwsh.exe"
+        ],
+        "commandLine|commandTerm": [
+          "ipconfig",
+          "ipconfig.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.sessions.query",
+      "title": "A session query utility started",
+      "description": "Check the arguments for a remote server or a specific account. Compare the request with expected support activity.",
+      "group": "Behmon.A.sessions",
+      "groupTitle": "User session inspection",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "quser.exe",
+          "qwinsta.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.vault.list",
+      "title": "Cmdkey started with a request to list credentials",
+      "description": "Check which stored targets the caller requested. This command can list credential entries without displaying their passwords.",
+      "group": "Behmon.A.vault",
+      "groupTitle": "Saved credential inventory",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "cmdkey.exe",
+        "commandLine|commandSwitch": "list"
+      }
+    },
+    {
+      "id": "Behmon.A.credentialstore.read",
+      "title": "Read request in a user credential directory",
+      "description": "Identify the reader and the profile that owns the file. A read alone does not establish that stored secrets were available in clear text.",
+      "group": "Behmon.A.credentialstore",
+      "groupTitle": "Windows credential file access",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.read",
+      "where": {
+        "path|contains": [
+          "\\AppData\\Local\\Microsoft\\Credentials\\",
+          "\\AppData\\Roaming\\Microsoft\\Credentials\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.credentialstore.write",
+      "title": "Write request in a user credential directory",
+      "description": "Identify the application requesting a write and check for a corresponding sign-in or credential update in this profile.",
+      "group": "Behmon.A.credentialstore",
+      "groupTitle": "Windows credential file access",
+      "severity": "info",
+      "enabled": true,
+      "event": "file.write",
+      "where": {
+        "path|contains": [
+          "\\AppData\\Local\\Microsoft\\Credentials\\",
+          "\\AppData\\Roaming\\Microsoft\\Credentials\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.backup.disk",
+      "title": "A process wrote a backup setting for disk in the 32-bit registry view",
+      "description": "Check the writer and compare this entry with the machine policy in the native registry view. The redirected write alone does not establish a change to backup policy.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "NoBackupToDisk"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.network",
+      "title": "A process wrote a backup setting for network shares in the 32-bit registry view",
+      "description": "Check the writer and compare this entry with the machine policy in the native registry view. The redirected write alone does not establish a change to backup policy.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "NoBackupToNetwork"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.optical",
+      "title": "A process wrote a backup setting for optical media in the 32-bit registry view",
+      "description": "Check the writer and compare this entry with the machine policy in the native registry view. The redirected write alone does not establish a change to backup policy.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "NoBackupToOptical"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.launcher",
+      "title": "A process wrote the debugger setting for the Windows backup launcher",
+      "description": "Verify the debugger command and the software that registered it for the backup launcher.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\sdclt.exe",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\sdclt.exe"
+        ],
+        "value|equals": "Debugger"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.restore-ui",
+      "title": "A process wrote the Previous Versions policy for restoring backups",
+      "description": "Check the user and machine policies to determine whether users can restore backed-up files through Previous Versions.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\PreviousVersions",
+          "HKCU\\SOFTWARE\\Policies\\Microsoft\\PreviousVersions"
+        ],
+        "value|equals": "DisableBackupRestore"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.backup-ui",
+      "title": "A process wrote the Windows Backup setting under Settings Sync",
+      "description": "Review the EnableWindowsBackup value and check the effective settings sync policy for this machine.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\SettingSync",
+        "value|equals": "EnableWindowsBackup"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.system-ui",
+      "title": "A process wrote the policy for limiting backups to the system",
+      "description": "Inspect OnlySystemBackup and verify that the backup configuration still covers the required volumes.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "OnlySystemBackup"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.disk-policy",
+      "title": "A process wrote the policy for backups to disk",
+      "description": "Check the new value and effective machine policy to determine whether backup jobs can still use disk.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "NoBackupToDisk"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.network-policy",
+      "title": "A process wrote the policy for backups to network shares",
+      "description": "Check the new value and effective machine policy to determine whether backup jobs can still use network shares.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "NoBackupToNetwork"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.optical-policy",
+      "title": "A process wrote the policy for backups to optical media",
+      "description": "Check the new value and effective machine policy to determine whether backup jobs can still use optical media.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "NoBackupToOptical"
+      }
+    },
+    {
+      "id": "Behmon.A.backup.run-now",
+      "title": "A process wrote the policy for starting backups on demand",
+      "description": "Review NoRunNowBackup and verify whether operators can start a backup immediately when required.",
+      "group": "Behmon.A.backup",
+      "groupTitle": "Windows backup controls",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Backup\\Server",
+        "value|equals": "NoRunNowBackup"
+      }
+    },
+    {
+      "id": "Behmon.A.recovery.setup",
+      "title": "A process set a System Restore policy",
+      "description": "Review the new policy and confirm that the host still has its expected recovery options.",
+      "group": "Behmon.A.recovery",
+      "groupTitle": "System recovery configuration",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\SystemRestore",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Policies\\Microsoft\\Windows NT\\SystemRestore"
+        ],
+        "value|equals": [
+          "DisableConfig",
+          "DisableSR"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.archivelibrary.launch",
+      "title": "A library loader named a DLL under an archive path",
+      "description": "Inspect the library path and its origin. The command names an archive-like directory and a DLL, which can also occur after extraction.",
+      "group": "Behmon.A.archivelibrary",
+      "groupTitle": "Library paths inside archive folders",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "rundll32.exe",
+          "regsvr32.exe"
+        ],
+        "commandLine|contains": [
+          ".zip\\",
+          ".cab\\",
+          ".7z\\",
+          ".rar\\",
+          ".zip/",
+          ".cab/",
+          ".7z/",
+          ".rar/"
+        ],
+        "commandLine|glob": [
+          "*.dll",
+          "*.dll\"*",
+          "*.dll *",
+          "*.dll,*"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.archivescript.launch",
+      "title": "A script host named a script under an archive path",
+      "description": "Locate the script and check how the archive reached the user. A directory named after an archive can persist after extraction.",
+      "group": "Behmon.A.archivescript",
+      "groupTitle": "Script paths inside archive folders",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "wscript.exe",
+          "cscript.exe"
+        ],
+        "commandLine|contains": [
+          ".zip\\",
+          ".cab\\",
+          ".7z\\",
+          ".rar\\",
+          ".zip/",
+          ".cab/",
+          ".7z/",
+          ".rar/"
+        ],
+        "commandLine|glob": [
+          "*.js",
+          "*.js\"*",
+          "*.js *",
+          "*.vbs",
+          "*.vbs\"*",
+          "*.vbs *"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.devicecredentials.mention",
+      "title": "Netsh arguments request clear text for a wireless profile",
+      "description": "Check the profile name and whether the operator needed to display or export its key. Review any file created by the command.",
+      "group": "Behmon.A.devicecredentials",
+      "groupTitle": "Wireless credential requests",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "netsh.exe",
+        "commandLine|contains": " wlan ",
+        "commandLine|glob": "* key=clear*"
+      }
+    },
+    {
+      "id": "Behmon.A.console.command",
+      "title": "The management console started with a snap-in file",
+      "description": "Identify the console document and verify that the user intended to open this management tool.",
+      "group": "Behmon.A.console",
+      "groupTitle": "Console management tasks",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "mmc.exe",
+        "commandLine|glob": [
+          "*.msc",
+          "*.msc\"*",
+          "*.msc *"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.compatibility.launch",
+      "title": "The compatibility database installer started",
+      "description": "Inspect the database path and check whether an application deployment or removal explains this launch.",
+      "group": "Behmon.A.compatibility",
+      "groupTitle": "Application compatibility databases",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "sdbinst.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.securitycenter.shell",
+      "title": "A process set a Security Center alert preference",
+      "description": "Check the affected alert category, the new value and the management policy that applies to this computer.",
+      "group": "Behmon.A.securitycenter",
+      "groupTitle": "Security Center notifications",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Microsoft\\Security Center"
+        ],
+        "value|equals": [
+          "AntiVirusDisableNotify",
+          "FirewallDisableNotify",
+          "UpdatesDisableNotify"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.securitycenter.redirected",
+      "title": "A process set a Security Center alert preference in the 32-bit registry view",
+      "description": "Check the affected alert category, the new value and the management policy that applies to this computer.",
+      "group": "Behmon.A.securitycenter",
+      "groupTitle": "Security Center notifications",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Security Center"
+        ],
+        "value|equals": [
+          "AntiVirusDisableNotify",
+          "FirewallDisableNotify",
+          "UpdatesDisableNotify"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.consent.admin",
+      "title": "A process set the elevation prompt for administrators",
+      "description": "Compare ConsentPromptBehaviorAdmin with the host baseline. Check the effective policy and the identity responsible for the write.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "User Account Control prompts",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value|equals": "ConsentPromptBehaviorAdmin"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.admin-redirected",
+      "title": "A process set the elevation prompt for administrators in the 32-bit registry view",
+      "description": "Compare ConsentPromptBehaviorAdmin with the host baseline. Check the effective policy and the identity responsible for the write.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "User Account Control prompts",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value|equals": "ConsentPromptBehaviorAdmin"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.user",
+      "title": "A process set the elevation prompt for standard users",
+      "description": "Compare ConsentPromptBehaviorUser with the host baseline. Check the effective policy and the identity responsible for the write.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "User Account Control prompts",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value|equals": "ConsentPromptBehaviorUser"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.user-redirected",
+      "title": "A process set the elevation prompt for standard users in the 32-bit registry view",
+      "description": "Compare ConsentPromptBehaviorUser with the host baseline. Check the effective policy and the identity responsible for the write.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "User Account Control prompts",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value|equals": "ConsentPromptBehaviorUser"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.desktop",
+      "title": "A process set the secure desktop setting for elevation prompts",
+      "description": "Compare PromptOnSecureDesktop with the host baseline. Check the effective policy and the identity responsible for the write.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "User Account Control prompts",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value|equals": "PromptOnSecureDesktop"
+      }
+    },
+    {
+      "id": "Behmon.A.consent.desktop-redirected",
+      "title": "A process set the secure desktop setting for elevation prompts in the 32-bit registry view",
+      "description": "Compare PromptOnSecureDesktop with the host baseline. Check the effective policy and the identity responsible for the write.",
+      "group": "Behmon.A.consent",
+      "groupTitle": "User Account Control prompts",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+        ],
+        "value|equals": "PromptOnSecureDesktop"
+      }
+    },
+    {
+      "id": "Behmon.A.safemode.write",
+      "title": "A process wrote a Safe Mode entry",
+      "description": "Check which service or driver this entry names and whether the selected Safe Mode configuration should load it.",
+      "group": "Behmon.A.safemode",
+      "groupTitle": "Safe Mode service and driver settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.safemode.create",
+      "title": "Windows recorded a request to create a Safe Mode entry",
+      "description": "Check the new key against the service or driver installation record for this host.",
+      "group": "Behmon.A.safemode",
+      "groupTitle": "Safe Mode service and driver settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.createKey",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.imagedebugger.write",
+      "title": "A process wrote the debugger setting for an executable",
+      "description": "Inspect the program named by the key and the debugger command that Windows may run when it starts.",
+      "group": "Behmon.A.imagedebugger",
+      "groupTitle": "Per-program debugger configuration",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+        ],
+        "value|equals": "Debugger"
+      }
+    },
+    {
+      "id": "Behmon.A.exitmonitor.write",
+      "title": "A process set a command for silent process exits",
+      "description": "Identify the monitored program and verify the command in MonitorProcess with the team responsible for diagnostics.",
+      "group": "Behmon.A.exitmonitor",
+      "groupTitle": "Process exit monitoring",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SilentProcessExit\\",
+          "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\SilentProcessExit\\"
+        ],
+        "value|equals": "MonitorProcess"
+      }
+    },
+    {
+      "id": "Behmon.A.remotedesktop.session",
+      "title": "A process set the session limit per Remote Desktop user",
+      "description": "Review the new value to determine whether users can open more than one session on this host.",
+      "group": "Behmon.A.remotedesktop",
+      "groupTitle": "Remote Desktop and assistance settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
+        "value|equals": "fSingleSessionPerUser"
+      }
+    },
+    {
+      "id": "Behmon.A.remotedesktop.connections",
+      "title": "A process set the Remote Desktop connection policy",
+      "description": "Inspect the value and effective policy to determine whether the machine accepts Remote Desktop connections.",
+      "group": "Behmon.A.remotedesktop",
+      "groupTitle": "Remote Desktop and assistance settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows NT\\Terminal Services"
+        ],
+        "value|equals": "fDenyTSConnections"
+      }
+    },
+    {
+      "id": "Behmon.A.remotedesktop.assistance",
+      "title": "A process set the Remote Assistance invitation control",
+      "description": "Review the new value and confirm that the host follows the support team's invitation policy.",
+      "group": "Behmon.A.remotedesktop",
+      "groupTitle": "Remote Desktop and assistance settings",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Remote Assistance",
+          "HKLM\\Software\\Policies\\Microsoft\\Windows NT\\Terminal Services"
+        ],
+        "value|equals": "fAllowToGetHelp"
+      }
+    },
+    {
+      "id": "Behmon.A.shellhistory.mention",
+      "title": "A shell command refers to saved PowerShell history",
+      "description": "Review how the command uses the history file, which may contain sensitive arguments from earlier commands.",
+      "group": "Behmon.A.shellhistory",
+      "groupTitle": "Shell history references",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "cmd.exe",
+          "powershell.exe",
+          "pwsh.exe"
+        ],
+        "commandLine|contains": [
+          "\\ConsoleHost_history.txt",
+          " HistorySavePath",
+          ".HistorySavePath"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.safemoderemoval.key",
+      "title": "Windows recorded a request to delete a Safe Mode entry",
+      "description": "Check which service or driver the key identifies and whether the removal corresponds to an uninstall.",
+      "group": "Behmon.A.safemoderemoval",
+      "groupTitle": "Safe Mode registration removal",
+      "severity": "info",
+      "enabled": true,
+      "event": "registry.deleteKey",
+      "where": {
+        "key|startsWith": [
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Minimal\\",
+          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\Network\\"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.processlist.shell",
+      "title": "A shell command mentions a process listing tool",
+      "description": "Review any filters and output redirection. Check whether the script uses the result to locate a specific process.",
+      "group": "Behmon.A.processlist",
+      "groupTitle": "Process inventory",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "cmd.exe",
+          "powershell.exe",
+          "pwsh.exe"
+        ],
+        "commandLine|commandTerm": [
+          "tasklist",
+          "tasklist.exe",
+          "Get-Process"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.processlist.utility",
+      "title": "Tasklist started to inspect running processes",
+      "description": "Inspect the filters and target computer. Review the parent process for related inventory commands.",
+      "group": "Behmon.A.processlist",
+      "groupTitle": "Process inventory",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "tasklist.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.management.system",
+      "title": "WMIC arguments name a hardware or operating system class",
+      "description": "Review the fields requested and the computer named by the command.",
+      "group": "Behmon.A.management",
+      "groupTitle": "Management queries",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "wmic.exe",
+        "commandLine|commandTerm": [
+          "computersystem",
+          "os",
+          "bios",
+          "cpu"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.management.software",
+      "title": "WMIC arguments name a software class",
+      "description": "Check whether the request concerns installed products or system updates and identify the initiating application.",
+      "group": "Behmon.A.management",
+      "groupTitle": "Management queries",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "wmic.exe",
+        "commandLine|commandTerm": [
+          "product",
+          "qfe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.certificates.arguments",
+      "title": "Certutil received a certificate store command",
+      "description": "Identify the store, requested operation and certificate. Verify any import or removal against the expected trust configuration.",
+      "group": "Behmon.A.certificates",
+      "groupTitle": "Certificate store operations",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "certutil.exe",
+        "commandLine|commandSwitch": [
+          "store",
+          "addstore",
+          "delstore",
+          "verifystore"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.webadmin.launch",
+      "title": "The IIS command line manager started",
+      "description": "Review the requested site, application pool or configuration section and the administrative account.",
+      "group": "Behmon.A.webadmin",
+      "groupTitle": "Web server administration",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "appcmd.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.fileencryption.utility",
+      "title": "The Cipher utility started",
+      "description": "Inspect the arguments to distinguish encryption, decryption, status checks and free space cleanup.",
+      "group": "Behmon.A.fileencryption",
+      "groupTitle": "Encrypted File System operations",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "cipher.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.directoryexport.launch",
+      "title": "A directory interchange utility started",
+      "description": "Check the file path and import switch to establish the direction of the transfer and the affected directory objects.",
+      "group": "Behmon.A.directoryexport",
+      "groupTitle": "Directory data transfer",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "csvde.exe",
+          "ldifde.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.directoryquery.launch",
+      "title": "Dsquery started to search the directory",
+      "description": "Review the search base, filters and requested object class against the operator's task.",
+      "group": "Behmon.A.directoryquery",
+      "groupTitle": "Directory object searches",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "dsquery.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.databasetool.launch",
+      "title": "The Windows database maintenance utility started",
+      "description": "Identify the database file and operation. Check for a corresponding repair, integrity check or backup job.",
+      "group": "Behmon.A.databasetool",
+      "groupTitle": "Extensible Storage Engine maintenance",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "esentutl.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.userlookup.launch",
+      "title": "Dsget started with a user object request",
+      "description": "Review the user or directory object requested and the account running the query.",
+      "group": "Behmon.A.userlookup",
+      "groupTitle": "Account directory lookup",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "dsget.exe",
+        "commandLine|commandTerm": "user"
+      }
+    },
+    {
+      "id": "Behmon.A.domaindiagnostics.launch",
+      "title": "A domain diagnostic utility started",
+      "description": "Review the domain name, requested tests and target server for an expected troubleshooting session.",
+      "group": "Behmon.A.domaindiagnostics",
+      "groupTitle": "Domain diagnostics",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "nltest.exe",
+          "dcdiag.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.directorydatabase.launch",
+      "title": "The directory database administration tool started",
+      "description": "Check the selected maintenance operation and any output path against the directory administrator's plan.",
+      "group": "Behmon.A.directorydatabase",
+      "groupTitle": "Directory database maintenance",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "ntdsutil.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.wmihost.launch",
+      "title": "A WMI provider host started",
+      "description": "Check the hosting account and nearby management requests. Windows starts provider hosts during normal operation.",
+      "group": "Behmon.A.wmihost",
+      "groupTitle": "WMI provider activity",
+      "severity": "info",
+      "enabled": true,
+      "event": "process.start",
+      "where": {
+        "process|equals": "WmiPrvSE.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.remoteclient.launch",
+      "title": "The Remote Desktop client started",
+      "description": "Review the destination and connection file if present. Verify a session separately from this launch.",
+      "group": "Behmon.A.remoteclient",
+      "groupTitle": "Remote Desktop clients",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": "mstsc.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.webroot.write",
+      "title": "A process wrote a file under the default IIS web root",
+      "description": "Compare the writer and file path with the site's deployment records and check the active site bindings.",
+      "group": "Behmon.A.webroot",
+      "groupTitle": "Default web content directory",
+      "severity": "info",
+      "enabled": false,
+      "event": "file.write",
+      "where": {
+        "path|contains": "\\inetpub\\wwwroot\\"
+      }
+    },
+    {
+      "id": "Behmon.A.webapplication.write",
+      "title": "A process wrote a web application file under Inetpub",
+      "description": "Review the script, server configuration or handler against the site's expected release.",
+      "group": "Behmon.A.webapplication",
+      "groupTitle": "Web application code and configuration",
+      "severity": "info",
+      "enabled": false,
+      "event": "file.write",
+      "where": {
+        "path|contains": "\\inetpub\\",
+        "path|endsWith": [
+          ".asp",
+          ".aspx",
+          ".ashx",
+          ".asmx",
+          ".cshtml",
+          "\\web.config",
+          "\\global.asax"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.interpreter.launch",
+      "title": "A Windows script interpreter started",
+      "description": "Review the script path or command text and identify the app that requested this interpreter.",
+      "group": "Behmon.A.interpreter",
+      "groupTitle": "Script interpreters",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "wscript.exe",
+          "cscript.exe",
+          "powershell.exe",
+          "pwsh.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.compiler.launch",
+      "title": "A managed code compiler started",
+      "description": "Check the input files, output path and whether the parent application normally builds code.",
+      "group": "Behmon.A.compiler",
+      "groupTitle": "Local compilation",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "csc.exe",
+          "vbc.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.deployment.launch",
+      "title": "The Windows image servicing tool started",
+      "description": "Review the selected image and the requested component, feature or package operation.",
+      "group": "Behmon.A.deployment",
+      "groupTitle": "Windows image servicing",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": "dism.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.httpclient.launch",
+      "title": "Curl started from a command line",
+      "description": "Review the requested protocol, destination and any file arguments. Check network events to confirm a transfer.",
+      "group": "Behmon.A.httpclient",
+      "groupTitle": "Command line transfers",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": "curl.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.consolemode.command",
+      "title": "The Mode utility received a console command",
+      "description": "Inspect the requested display or keyboard settings and the parent script.",
+      "group": "Behmon.A.consolemode",
+      "groupTitle": "Console and device settings",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": "mode.com",
+        "commandLine|contains": [
+          " con:",
+          " con ",
+          " console "
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.filecopy.launch",
+      "title": "A Windows file copy utility started",
+      "description": "Review the source, destination and any mirroring options against the expected transfer.",
+      "group": "Behmon.A.filecopy",
+      "groupTitle": "File replication",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": [
+          "robocopy.exe",
+          "xcopy.exe"
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.environment.launch",
+      "title": "Setx started to save an environment variable",
+      "description": "Identify the variable and its scope. Check whether this change affects program lookup or future user sessions.",
+      "group": "Behmon.A.environment",
+      "groupTitle": "Environment variable updates",
+      "severity": "info",
+      "enabled": false,
+      "event": "process.start",
+      "where": {
+        "process|equals": "setx.exe"
+      }
+    },
+    {
+      "id": "Behmon.A.credentialcache.preview",
+      "title": "A process set WDigest credential retention to one",
+      "description": "Check the authentication policy and whether this computer still requires legacy WDigest behavior.",
+      "group": "Behmon.A.credentialcache",
+      "groupTitle": "WDigest credential retention",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders\\WDigest",
+        "value|equals": "UseLogonCredential",
+        "data|equals": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.A.systemrestore.preview",
+      "title": "A process set the System Restore disable flag to one",
+      "description": "Check effective policy and verify that the host has the expected recovery coverage.",
+      "group": "Behmon.A.systemrestore",
+      "groupTitle": "System Restore availability",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKLM\\Software\\Policies\\Microsoft\\Windows NT\\SystemRestore",
+        "value|equals": "DisableSR",
+        "data|equals": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.A.elevation.preview",
+      "title": "A process set the elevated installer flag to one",
+      "description": "Check both the computer and user policy values before determining the privileges available to installer packages.",
+      "group": "Behmon.A.elevation",
+      "groupTitle": "Elevated installer policy",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\Installer",
+          "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows\\Installer"
+        ],
+        "value|equals": "AlwaysInstallElevated",
+        "data|equals": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.A.scriptlogging.preview",
+      "title": "A process set the script block logging flag to one",
+      "description": "Confirm the policy source and check that the intended PowerShell events reach the log collector.",
+      "group": "Behmon.A.scriptlogging",
+      "groupTitle": "PowerShell script block logging",
+      "severity": "info",
+      "enabled": false,
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging",
+          "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging"
+        ],
+        "value|equals": "EnableScriptBlockLogging",
+        "data|equals": "0x00000001 (1)"
+      }
+    },
+    {
+      "id": "Behmon.A.discovery.inventory",
+      "title": "One command shell launched both Whoami and Tasklist",
+      "description": "Review the parent command and the surrounding activity. The same shell launched identity and process checks within 30 seconds.",
+      "group": "Behmon.A.discovery",
+      "groupTitle": "Related inventory commands",
+      "severity": "info",
+      "enabled": true,
+      "withinSeconds": 30,
+      "graph": {
+        "nodes": [
+          {
+            "where": {
+              "process|equals": "cmd.exe"
+            }
+          },
+          {
+            "where": {
+              "process|equals": "whoami.exe"
+            }
+          },
+          {
+            "where": {
+              "process|equals": "tasklist.exe"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "parent": 0,
+            "child": 1,
+            "relation": "child"
+          },
+          {
+            "parent": 0,
+            "child": 2,
+            "relation": "child"
+          }
+        ]
+      }
+    },
+    {
+      "id": "Behmon.A.archivechild.temp",
+      "title": "A shell started by a script host wrote a temporary script",
+      "description": "Check the archive path on the script host's command line and inspect the nonempty command or PowerShell file the child shell wrote in the user's temporary directory.",
+      "group": "Behmon.A.archivechild",
+      "groupTitle": "Script writes by a child shell",
+      "severity": "suspicious",
+      "enabled": true,
+      "withinSeconds": 45,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "process|equals": [
+              "wscript.exe",
+              "cscript.exe"
+            ],
+            "commandLine|contains": [
+              ".zip\\",
+              ".cab\\",
+              ".7z\\",
+              ".rar\\",
+              ".zip/",
+              ".cab/",
+              ".7z/",
+              ".rar/"
+            ],
+            "commandLine|glob": [
+              "*.js",
+              "*.js\"*",
+              "*.js *",
+              "*.vbs",
+              "*.vbs\"*",
+              "*.vbs *"
+            ]
+          }
+        },
+        {
+          "event": "process.start",
+          "where": {
+            "process|equals": [
+              "cmd.exe",
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          "relation": "child"
+        },
+        {
+          "event": "file.write",
+          "relation": "sameProcess",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+            "path|endsWith": [
+              ".cmd",
+              ".ps1",
+              ".bat"
+            ],
+            "sizeBytes|gt": "0"
+          },
+          "except": {
+            "path|glob": "*\\__PSScriptPolicyTest_*.ps1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.A.staging.url",
+      "title": "PowerShell started with a URL and wrote a temporary program or script",
+      "description": "Compare the written file with network activity from this process. The sequence links the writer to the command line and does not establish the source of the bytes.",
+      "group": "Behmon.A.staging",
+      "groupTitle": "Temporary files after a URL argument",
+      "severity": "info",
+      "enabled": true,
+      "withinSeconds": 60,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "process|equals": [
+              "powershell.exe",
+              "pwsh.exe"
+            ],
+            "commandLine|contains": [
+              "http://",
+              "https://"
+            ]
+          }
+        },
+        {
+          "event": "file.write",
+          "relation": "sameProcess",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+            "path|endsWith": [
+              ".ps1",
+              ".exe",
+              ".dll",
+              ".cmd",
+              ".bat",
+              ".js",
+              ".vbs"
+            ],
+            "sizeBytes|gt": "0"
+          },
+          "except": {
+            "path|glob": "*\\__PSScriptPolicyTest_*.ps1"
+          }
+        }
+      ]
+    }
+  ]
+}

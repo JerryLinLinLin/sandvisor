@@ -17,9 +17,12 @@
 #include "sv_seh.h"
 
 enum {
-  kSvCallerCacheSize = 32u,
+  kSvCallerCacheSize = 128u,
   kSvCallerCacheNameCap = 64u,
 };
+
+_Static_assert((kSvCallerCacheSize & (kSvCallerCacheSize - 1u)) == 0u,
+               "kSvCallerCacheSize must be a power of 2");
 
 typedef struct SvCallerCacheEntry {
   volatile uint32_t seq;  // Seqlock generation: even = stable, odd = writer active

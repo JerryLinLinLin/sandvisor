@@ -275,8 +275,10 @@
         { "name": "FSCTL_SET_SPARSE", "value": "0x000900C4" },
         { "name": "FSCTL_SET_ZERO_DATA", "value": "0x000900C8" },
         { "name": "FSCTL_SET_ENCRYPTION", "value": "0x000900D7" },
-        { "name": "FSCTL_DELETE_USN_JOURNAL", "value": "0x000900EB" },
-        { "name": "FSCTL_QUERY_USN_JOURNAL", "value": "0x000900F4" }
+        { "name": "FSCTL_READ_USN_JOURNAL", "value": "0x000900BB" },
+        { "name": "FSCTL_READ_FILE_USN_DATA", "value": "0x000900EB" },
+        { "name": "FSCTL_QUERY_USN_JOURNAL", "value": "0x000900F4" },
+        { "name": "FSCTL_DELETE_USN_JOURNAL", "value": "0x000900F8" }
       ]
     },
     "OBJECT_INFO_CLASS": {

@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using System.Globalization;
 using Sandvisor.App.Services;
 using Sandvisor.App.ViewModels;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
@@ -20,7 +21,40 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     private SandvisorStateDocument _state;
     private readonly List<RunningSandboxInfo> _running = [];
     private readonly Dictionary<string, SandboxTelemetrySnapshot> _telemetryBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DetectionAnalysisResponse> _analysisBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DetectionReportResponse> _reportBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SandboxTimelineResponse> _timelineBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string?> _forensicHoldReasonBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private CreateTemplateRequest? _pendingAsyncTemplateRequest;
+
+    public List<RulePackInfo> RulePacks { get; set; } =
+    [
+        new("community", "Community Rules", AstaRuleLayer.Generic, IsBuiltIn: true, IsEnabled: true, RuleCount: 162, GraphRuleCount: 6, Description: "Community baseline signatures", Version: "1.0.0", PreviewJson: "{\"id\":\"community\"}"),
+        new("system", "System Rules", AstaRuleLayer.Generic, IsBuiltIn: true, IsEnabled: true, RuleCount: 120, GraphRuleCount: 4, Description: "System behavior heuristics", Version: "1.0.0", PreviewJson: "{\"id\":\"system\"}"),
+        new("monitoring", "Monitoring Rules", AstaRuleLayer.Generic, IsBuiltIn: true, IsEnabled: true, RuleCount: 38, GraphRuleCount: 2, Description: "Monitoring & tamper patterns", Version: "1.0.0", PreviewJson: "{\"id\":\"monitoring\"}"),
+        new("hooks", "Deep API Hook Rules", AstaRuleLayer.ApiHook, IsBuiltIn: true, IsEnabled: true, RuleCount: 41, GraphRuleCount: 3, Description: "In-process API hook signatures", Version: "1.0.0", PreviewJson: "{\"id\":\"hooks\"}"),
+        new("specific", "Specific Threat Rules", AstaRuleLayer.Specific, IsBuiltIn: true, IsEnabled: true, RuleCount: 28, GraphRuleCount: 5, Description: "High-precision family rules", Version: "1.0.0", PreviewJson: "{\"id\":\"specific\"}"),
+    ];
+
+    public List<ModelProfileSummaryDto> ModelProfiles { get; set; } =
+    [
+        new(
+            ProfileId: "builtin-offline",
+            DisplayName: "Built-in Offline Baseline",
+            Role: ModelRoleKind.LiveDecision,
+            Protocol: ModelProtocolKind.BuiltinOffline,
+            BaseUrl: "builtin://offline",
+            ModelId: "builtin-offline",
+            HasApiKey: false,
+            MaskedApiKey: null,
+            AllowPrivateLanGateway: false,
+            TimeoutSeconds: 0,
+            MaxTokens: 0,
+            IsBuiltIn: true),
+    ];
+
+    public UserAiPreferencesDto UserAiPreferences { get; set; } =
+        new(null, null, StrictRedaction: true, ModelProxyUrl: null);
 
     public event Action<bool>? ConnectionStateChanged;
 
@@ -36,6 +70,33 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     public void SetTelemetry(string sandboxId, SandboxTelemetrySnapshot snapshot)
     {
         _telemetryBySandboxId[sandboxId] = snapshot;
+    }
+
+    public void SetDetectionAnalysis(string sandboxId, DetectionAnalysisResponse analysis)
+    {
+        _analysisBySandboxId[sandboxId] = analysis;
+    }
+
+    public void SetDetectionReport(string sandboxId, DetectionReportResponse report)
+    {
+        _reportBySandboxId[sandboxId] = report;
+    }
+
+    public void SetTimeline(string sandboxId, SandboxTimelineResponse timeline)
+    {
+        _timelineBySandboxId[sandboxId] = timeline;
+    }
+
+    public void SetForensicHold(string sandboxId, string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            _forensicHoldReasonBySandboxId.Remove(sandboxId);
+        }
+        else
+        {
+            _forensicHoldReasonBySandboxId[sandboxId] = reason;
+        }
     }
 
     private bool _isServiceConnected = true;
@@ -224,6 +285,52 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             IpcCommands.GetTelemetryOverview => HandleGetTelemetryOverview(request),
 
             IpcCommands.QuerySandboxTelemetryPage => HandleQuerySandboxTelemetryPage(request),
+
+            IpcCommands.GetProcessIcons => HandleGetProcessIcons(request),
+
+            IpcCommands.QuerySandboxTimeline => HandleQuerySandboxTimeline(request),
+
+            IpcCommands.GetDetectionAnalysis => HandleGetDetectionAnalysis(request),
+
+            IpcCommands.GetDetectionReport => HandleGetDetectionReport(request),
+
+            IpcCommands.GenerateReport => HandleGenerateReport(request),
+
+            IpcCommands.ListRulePacks => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                RulePacks: new ListRulePacksResponse([.. RulePacks], MaxCustomPacks: 4, MaxTotalCustomGraphRules: 64)),
+
+            IpcCommands.ToggleRulePack => HandleToggleRulePack(request),
+
+            IpcCommands.ImportCustomRulePack => HandleImportCustomRulePack(request),
+
+            IpcCommands.DeleteCustomRulePack => HandleDeleteCustomRulePack(request),
+
+            IpcCommands.ListModelProfiles => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                ModelProfiles: new ListModelProfilesResponse([.. ModelProfiles])),
+
+            IpcCommands.SaveModelProfile => HandleSaveModelProfile(request),
+
+            IpcCommands.DeleteModelProfile => HandleDeleteModelProfile(request),
+
+            IpcCommands.TestModelConnection => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                ModelConnectionTest: new TestModelConnectionResponse(
+                    Success: true,
+                    LatencyMs: 24,
+                    DiagnosticMessage: "OK",
+                    HttpStatusCode: 200)),
+
+            IpcCommands.GetUserAiPreferences => new IpcResponse(
+                request.RequestId,
+                Success: true,
+                UserAiPreferences: UserAiPreferences),
+
+            IpcCommands.SaveUserAiPreferences => HandleSaveUserAiPreferences(request),
 
             IpcCommands.RunOfflineDiskScan => HandleRunOfflineDiskScan(request),
 
@@ -958,6 +1065,10 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             }
         }
 
+        _forensicHoldReasonBySandboxId.TryGetValue(snap.SandboxId, out string? forensicHoldReason);
+        _analysisBySandboxId.TryGetValue(snap.SandboxId, out DetectionAnalysisResponse? analysis);
+        _reportBySandboxId.TryGetValue(snap.SandboxId, out DetectionReportResponse? report);
+
         return new TelemetrySummaryResponse(
             SandboxId: snap.SandboxId,
             SandboxName: snap.SandboxName,
@@ -987,6 +1098,15 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             SecuritySignalCount: snap.SecuritySignals?.Count ?? 0,
             SecuritySignals: snap.SecuritySignals,
             LatestHealthMetrics: snap.HealthMetrics,
+            IsForensicHoldActive: !string.IsNullOrWhiteSpace(forensicHoldReason),
+            ForensicHoldReason: forensicHoldReason,
+            AnalysisRevision: analysis?.AnalysisRevision ?? 0,
+            ReportRevision: report?.ReportRevision ?? 0,
+            SafetyScore: analysis is { HasData: true } ? analysis.CurrentSafetyScore : null,
+            Verdict: analysis is { HasData: true } ? analysis.Verdict.ToString() : null,
+            DetectionAlertCount: analysis?.Findings.Count(static f => f.Severity > TelemetrySignalSeverity.Info) ?? 0,
+            HasCoverageGap: analysis?.HasCoverageGap ?? false,
+            CoverageGapReason: analysis?.CoverageGapReason,
             IsArchived: snap.IsArchived,
             LifecycleMode: snap.SandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)
                 ? LifecycleMode.Ephemeral
@@ -1005,10 +1125,451 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
         NetworkStatus = 4,
     }
 
+    private IpcResponse HandleGetProcessIcons(IpcRequest request)
+    {
+        GetProcessIconsRequest? req = request.ProcessIcons;
+        string sandboxId = req?.SandboxId ?? request.SandboxId ?? string.Empty;
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(sandboxId);
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (snap.ProcessIconsBase64 is { Count: > 0 } icons && req?.ImagePaths is { Count: > 0 } requested)
+        {
+            for (int i = 0; i < requested.Count; i++)
+            {
+                if (icons.TryGetValue(requested[i], out string? b64))
+                {
+                    result[requested[i]] = b64;
+                }
+            }
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            ProcessIcons: new GetProcessIconsResponse(sandboxId, result));
+    }
+
+    private IpcResponse HandleQuerySandboxTimeline(IpcRequest request)
+    {
+        SandboxTimelineRequest req = request.SandboxTimeline
+            ?? new SandboxTimelineRequest(request.SandboxId ?? string.Empty);
+        if (_timelineBySandboxId.TryGetValue(req.SandboxId, out SandboxTimelineResponse? configured))
+        {
+            List<TimelineEventDto> filtered = [.. configured.Events];
+            if (req.MinSeverity.HasValue)
+            {
+                filtered = filtered.Where(e => e.Severity >= req.MinSeverity.Value).ToList();
+            }
+
+            if (!string.IsNullOrWhiteSpace(req.SearchText))
+            {
+                string q = req.SearchText.Trim();
+                filtered = filtered.Where(e =>
+                    e.Target.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || e.Action.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || (e.Detail?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)
+                    || (e.ProcessName?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)).ToList();
+            }
+
+            if (req.ProcessId.HasValue)
+            {
+                filtered = filtered.Where(e => e.ProcessId == req.ProcessId.Value).ToList();
+            }
+
+            return new IpcResponse(
+                request.RequestId,
+                Success: true,
+                SandboxTimeline: configured with
+                {
+                    TotalCount = filtered.Count,
+                    Events = filtered,
+                });
+        }
+
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(req.SandboxId);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var events = new List<TimelineEventDto>();
+        foreach (TelemetryFileEvent f in snap.Files)
+        {
+            events.Add(new TimelineEventDto(
+                f.Sequence, f.TimestampUtc, "File", f.Action, f.Path, null, f.ProcessId, f.ProcessStartKey, f.ProcessName,
+                f.CanExtract ? TelemetrySignalSeverity.Low : TelemetrySignalSeverity.Info, TelemetryTrustLevel.GuestReported, f.Source));
+        }
+
+        foreach (TelemetryRegistryEvent r in snap.Registry)
+        {
+            events.Add(new TimelineEventDto(
+                r.Sequence, r.TimestampUtc, "Registry", r.Action, r.KeyPath, r.ValueData, r.ProcessId, r.ProcessStartKey, r.ProcessName,
+                r.IsPersistence ? TelemetrySignalSeverity.Medium : TelemetrySignalSeverity.Info, TelemetryTrustLevel.GuestReported, r.Source));
+        }
+
+        foreach (TelemetryNetworkEvent n in snap.Network)
+        {
+            events.Add(new TimelineEventDto(
+                n.Sequence, n.TimestampUtc, "Network", n.Protocol, InspectorViewModel.FormatNetworkDestination(n), null,
+                n.ProcessId, n.ProcessStartKey, n.ProcessName,
+                n.IsBlocked ? TelemetrySignalSeverity.Medium : TelemetrySignalSeverity.Info, TelemetryTrustLevel.GuestReported, n.Source));
+        }
+
+        foreach (TelemetryApiEvent a in snap.ApiEvents ?? [])
+        {
+            events.Add(new TimelineEventDto(
+                a.Sequence, a.TimestampUtc, "Api", a.ApiName, a.ArgumentsSummary ?? a.ApiName, a.Detail, a.ProcessId, a.ProcessStartKey, a.ProcessName,
+                InspectorSignalTaxonomy.IsFlaggedApiEvent(a) ? TelemetrySignalSeverity.Medium : TelemetrySignalSeverity.Info, TelemetryTrustLevel.GuestReported, a.Source));
+        }
+
+        foreach (TelemetrySecuritySignal s in snap.SecuritySignals ?? [])
+        {
+            events.Add(new TimelineEventDto(
+                s.Sequence, s.TimestampUtc, "Signal", s.SignalCode, s.Summary, s.Detail, s.ProcessId, s.ProcessStartKey, s.ProcessName,
+                s.Severity, s.TrustLevel, s.Source));
+        }
+
+        events.Sort(static (a, b) => a.Sequence.CompareTo(b.Sequence));
+        if (req.MinSeverity.HasValue)
+        {
+            events = events.Where(e => e.Severity >= req.MinSeverity.Value).ToList();
+        }
+
+        if (!string.IsNullOrWhiteSpace(req.SearchText))
+        {
+            string q = req.SearchText.Trim();
+            events = events.Where(e =>
+                e.Target.Contains(q, StringComparison.OrdinalIgnoreCase)
+                || e.Action.Contains(q, StringComparison.OrdinalIgnoreCase)
+                || (e.Detail?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (e.ProcessName?.Contains(q, StringComparison.OrdinalIgnoreCase) ?? false)).ToList();
+        }
+
+        if (req.ProcessId.HasValue)
+        {
+            events = events.Where(e => e.ProcessId == req.ProcessId.Value).ToList();
+        }
+
+        DateTimeOffset startUtc = snap.Processes.Count > 0 ? snap.Processes.Min(static p => p.StartedAtUtc) : now.AddSeconds(-30);
+        DateTimeOffset endUtc = events.Count > 0 ? events.Max(static e => e.TimestampUtc) : now;
+        if (endUtc <= startUtc)
+        {
+            endUtc = startUtc.AddSeconds(10);
+        }
+
+        List<TimelineProcessSpanDto> spans = snap.Processes
+            .Select(p => new TimelineProcessSpanDto(
+                InstanceKey: InspectorViewModel.GetProcessItemKey(p),
+                ProcessId: p.ProcessId,
+                ParentProcessId: p.ParentProcessId,
+                ProcessStartKey: p.ProcessStartKey,
+                ImageName: p.ImageName,
+                ImagePath: p.ImagePath,
+                StartedAtUtc: p.StartedAtUtc,
+                ExitedAtUtc: p.ExitedAtUtc,
+                IsAlive: p.IsAlive,
+                IsTrackedRoot: p.IsTrackedRoot,
+                Depth: p.IsTrackedRoot ? 0 : 1,
+                SignalCount: (snap.SecuritySignals ?? []).Count(s => s.ProcessId == p.ProcessId)))
+            .ToList();
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            SandboxTimeline: new SandboxTimelineResponse(
+                SandboxId: req.SandboxId,
+                Page: 1,
+                PageSize: Math.Max(1, req.PageSize),
+                TotalCount: events.Count,
+                TotalPages: 1,
+                LastSequence: snap.LastSequence,
+                SessionStartUtc: startUtc,
+                SessionEndUtc: endUtc,
+                ProcessSpans: spans,
+                DensityBuckets:
+                [
+                    new TimelineDensityBucketDto(
+                        BucketIndex: 0,
+                        StartUtc: startUtc,
+                        EndUtc: endUtc,
+                        TotalCount: events.Count,
+                        FileCount: snap.Files.Count,
+                        RegistryCount: snap.Registry.Count,
+                        NetworkCount: snap.Network.Count,
+                        ApiCount: snap.ApiEvents?.Count ?? 0,
+                        SignalCount: snap.SecuritySignals?.Count ?? 0,
+                        MaxSeverity: events.Count > 0 ? events.Max(static e => e.Severity) : TelemetrySignalSeverity.Info),
+                ],
+                Events: events));
+    }
+
+    private IpcResponse HandleGetDetectionAnalysis(IpcRequest request)
+    {
+        string sandboxId = request.DetectionAnalysis?.SandboxId ?? request.SandboxId ?? string.Empty;
+        if (_analysisBySandboxId.TryGetValue(sandboxId, out DetectionAnalysisResponse? configured))
+        {
+            return new IpcResponse(request.RequestId, Success: true, DetectionAnalysis: configured);
+        }
+
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(sandboxId);
+        bool hasRaw = snap.Processes.Count > 0 || snap.Files.Count > 0 || snap.Registry.Count > 0 || snap.Network.Count > 0;
+        bool legacyUnscored = hasRaw && !snap.IsRunning;
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            DetectionAnalysis: new DetectionAnalysisResponse(
+                SandboxId: sandboxId,
+                BootSeq: 1,
+                AnalysisRevision: 0,
+                HasData: false,
+                IsLegacyUnscored: legacyUnscored,
+                CurrentSafetyScore: null,
+                LowestSafetyScore: null,
+                LowestSafetyScoreElapsedSec: 0,
+                Verdict: DetectionVerdict.Unknown,
+                HardCeiling: 100,
+                HasCoverageGap: false,
+                CoverageGapReason: null,
+                ActiveElapsedSec: 0,
+                BenignRadarAxes: [],
+                MaliciousRadarAxes: [],
+                AttckHits: [],
+                Slices: [],
+                Findings: [],
+                ActiveDecisionModelName: "Built-in Offline Baseline",
+                IsUsingOfflineBaseline: true));
+    }
+
+    private IpcResponse HandleGetDetectionReport(IpcRequest request)
+    {
+        string sandboxId = request.DetectionReport?.SandboxId ?? request.SandboxId ?? string.Empty;
+        if (_reportBySandboxId.TryGetValue(sandboxId, out DetectionReportResponse? configured))
+        {
+            return new IpcResponse(request.RequestId, Success: true, DetectionReport: configured);
+        }
+
+        SandboxTelemetrySnapshot snap = ResolveSnapshot(sandboxId);
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            DetectionReport: new DetectionReportResponse(
+                SandboxId: sandboxId,
+                ReportRevision: 0,
+                HasReport: false,
+                CanGenerateInterim: snap.IsRunning,
+                CooldownRemainingSeconds: 0,
+                IsGenerationInProgress: false,
+                LatestReport: null));
+    }
+
+    private IpcResponse HandleGenerateReport(IpcRequest request)
+    {
+        string sandboxId = request.DetectionReport?.SandboxId ?? request.SandboxId ?? string.Empty;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DetectionAnalysisResponse? analysis = _analysisBySandboxId.GetValueOrDefault(sandboxId);
+        int score = analysis?.CurrentSafetyScore ?? 88;
+        int lowest = analysis?.LowestSafetyScore ?? score;
+        DetectionVerdict verdict = analysis?.Verdict ?? DetectionVerdict.Safe;
+        var kpi = new DetectionReportKpiDto(
+            FinalSafetyScore: score,
+            LowestSafetyScore: lowest,
+            LowestSafetyScoreElapsedSec: analysis?.LowestSafetyScoreElapsedSec ?? 12.0,
+            ActiveElapsedSec: analysis?.ActiveElapsedSec ?? 30.0,
+            ProcessCount: ResolveSnapshot(sandboxId).Processes.Count,
+            ArtifactCount: BuildTestArtifacts(ResolveSnapshot(sandboxId)).Count,
+            FindingCount: analysis?.Findings.Count ?? 0,
+            HighCriticalFindingCount: analysis?.Findings.Count(static f => f.Severity >= TelemetrySignalSeverity.High) ?? 0,
+            AttckTechniqueCount: analysis?.AttckHits.Count ?? 0,
+            BlockedNetworkCount: ResolveSnapshot(sandboxId).Network.Count(static n => n.IsBlocked),
+            PersistenceCount: ResolveSnapshot(sandboxId).Registry.Count(static r => r.IsPersistence),
+            HasOfflineScan: ResolveSnapshot(sandboxId).HasOfflineScan,
+            IsForensicHold: _forensicHoldReasonBySandboxId.ContainsKey(sandboxId));
+
+        string? requestedModelId = request.Name;
+        ModelProfileSummaryDto? modelProfile = string.IsNullOrWhiteSpace(requestedModelId)
+            ? null
+            : ModelProfiles.FirstOrDefault(p => string.Equals(p.ProfileId, requestedModelId, StringComparison.OrdinalIgnoreCase));
+
+        var reportDto = new DetectionReportDto(
+            ReportId: 1,
+            BootSeq: 1,
+            GeneratedUtc: now,
+            ReportKind: ResolveSnapshot(sandboxId).IsRunning ? DetectionReportKind.InterimSnapshot : DetectionReportKind.Final,
+            IsInterim: ResolveSnapshot(sandboxId).IsRunning,
+            IsStaleAfterOfflineScan: false,
+            ModelProfileId: modelProfile?.ProfileId,
+            ModelDisplayName: modelProfile?.DisplayName ?? "Built-in Deterministic Summary",
+            IsDeterministicFallback: modelProfile is null,
+            FallbackReason: null,
+            FinalSafetyScore: score,
+            LowestSafetyScore: lowest,
+            Verdict: verdict,
+            Kpi: kpi,
+            ExecutiveSummary: "Generated summary for sandbox execution.",
+            Sections: [new DetectionReportSectionDto("Behavioral Overview", "Observed sandbox behavior summarized cleanly.")],
+            SummaryParagraphs: ["Generated summary for sandbox execution."],
+            CitedFindingIds: analysis?.Findings.Select(static f => f.FindingId).ToList() ?? [],
+            RecommendedActions: ["Review flagged findings and artifacts before trusting the sample."]);
+
+        var response = new DetectionReportResponse(
+            SandboxId: sandboxId,
+            ReportRevision: (_reportBySandboxId.GetValueOrDefault(sandboxId)?.ReportRevision ?? 0) + 1,
+            HasReport: true,
+            CanGenerateInterim: true,
+            CooldownRemainingSeconds: 0,
+            IsGenerationInProgress: false,
+            LatestReport: reportDto);
+        _reportBySandboxId[sandboxId] = response;
+        return new IpcResponse(request.RequestId, Success: true, DetectionReport: response);
+    }
+
+    private IpcResponse HandleToggleRulePack(IpcRequest request)
+    {
+        ToggleRulePackRequest? req = request.ToggleRulePack;
+        if (req is null)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Missing toggle request.");
+        }
+
+        int idx = RulePacks.FindIndex(p => string.Equals(p.PackId, req.PackId, StringComparison.OrdinalIgnoreCase));
+        if (idx < 0)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Rule pack not found.", ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        RulePacks[idx] = RulePacks[idx] with { IsEnabled = req.Enabled };
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            RulePack: RulePacks[idx],
+            RulePacks: new ListRulePacksResponse([.. RulePacks], MaxCustomPacks: 4, MaxTotalCustomGraphRules: 64));
+    }
+
+    private IpcResponse HandleImportCustomRulePack(IpcRequest request)
+    {
+        ImportCustomRulePackRequest? req = request.ImportCustomRulePack;
+        if (req is null)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Missing import request.");
+        }
+
+        string id = $"custom-{RulePacks.Count(static p => !p.IsBuiltIn) + 1}";
+        var added = new RulePackInfo(
+            PackId: id,
+            Name: req.DisplayName ?? Path.GetFileNameWithoutExtension(req.SourceFilePath),
+            Layer: AstaRuleLayer.Custom,
+            IsBuiltIn: false,
+            IsEnabled: true,
+            RuleCount: 2,
+            GraphRuleCount: 0,
+            Description: "Imported custom rule pack",
+            ImportedUtc: DateTimeOffset.UtcNow,
+            PreviewJson: "{\"rules\":[]}");
+        RulePacks.Add(added);
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            RulePack: added,
+            RulePacks: new ListRulePacksResponse([.. RulePacks], MaxCustomPacks: 4, MaxTotalCustomGraphRules: 64));
+    }
+
+    private IpcResponse HandleDeleteCustomRulePack(IpcRequest request)
+    {
+        DeleteCustomRulePackRequest? req = request.DeleteCustomRulePack;
+        if (req is null)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Missing delete request.");
+        }
+
+        RulePacks.RemoveAll(p => !p.IsBuiltIn && string.Equals(p.PackId, req.PackId, StringComparison.OrdinalIgnoreCase));
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            RulePacks: new ListRulePacksResponse([.. RulePacks], MaxCustomPacks: 4, MaxTotalCustomGraphRules: 64));
+    }
+
+    private IpcResponse HandleSaveModelProfile(IpcRequest request)
+    {
+        SaveModelProfileRequest? req = request.SaveModelProfile;
+        if (req is null)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Missing profile request.");
+        }
+
+        string id = string.IsNullOrWhiteSpace(req.ProfileId)
+            ? $"model-{Guid.NewGuid().ToString("N")[..8]}"
+            : req.ProfileId.Trim();
+        int idx = ModelProfiles.FindIndex(p => string.Equals(p.ProfileId, id, StringComparison.OrdinalIgnoreCase));
+        bool hadKey = idx >= 0 && ModelProfiles[idx].HasApiKey;
+        bool hasKey = !req.ClearApiKey && (!string.IsNullOrWhiteSpace(req.ApiKey) || hadKey);
+        string? masked = req.ClearApiKey
+            ? null
+            : !string.IsNullOrWhiteSpace(req.ApiKey)
+                ? ModelProfileRecord.MaskApiKey(req.ApiKey)
+                : (idx >= 0 ? ModelProfiles[idx].MaskedApiKey : null);
+
+        var summary = new ModelProfileSummaryDto(
+            ProfileId: id,
+            DisplayName: req.DisplayName.Trim(),
+            Role: req.Role,
+            Protocol: req.Protocol,
+            BaseUrl: req.BaseUrl.Trim(),
+            ModelId: req.ModelId.Trim(),
+            HasApiKey: hasKey,
+            MaskedApiKey: masked,
+            AllowPrivateLanGateway: req.AllowPrivateLanGateway,
+            TimeoutSeconds: req.TimeoutSeconds,
+            MaxTokens: req.MaxTokens,
+            IsBuiltIn: false,
+            UpdatedUtc: DateTimeOffset.UtcNow);
+        if (idx >= 0)
+        {
+            ModelProfiles[idx] = summary;
+        }
+        else
+        {
+            ModelProfiles.Add(summary);
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            ModelProfile: summary,
+            ModelProfiles: new ListModelProfilesResponse([.. ModelProfiles]));
+    }
+
+    private IpcResponse HandleDeleteModelProfile(IpcRequest request)
+    {
+        DeleteModelProfileRequest? req = request.DeleteModelProfile;
+        if (req is not null)
+        {
+            ModelProfiles.RemoveAll(p => !p.IsBuiltIn && string.Equals(p.ProfileId, req.ProfileId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            ModelProfiles: new ListModelProfilesResponse([.. ModelProfiles]));
+    }
+
+    private IpcResponse HandleSaveUserAiPreferences(IpcRequest request)
+    {
+        SaveUserAiPreferencesRequest? req = request.SaveUserAiPreferences;
+        if (req is not null)
+        {
+            UserAiPreferences = new UserAiPreferencesDto(
+                req.ActiveDecisionModelProfileId,
+                req.ActiveAnalysisModelProfileId,
+                req.StrictRedaction,
+                req.ModelProxyUrl);
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            UserAiPreferences: UserAiPreferences);
+    }
+
     private static TelemetryPageResponse ExecutePageQuery(SandboxTelemetrySnapshot snap, TelemetryPageQueryRequest query)
     {
-        int maxPageSize = query.Tab == TelemetryPageTab.ProcessTree ? 500 : 200;
-        int pageSize = Math.Clamp(query.PageSize <= 0 ? 50 : query.PageSize, 1, maxPageSize);
+        const int MaxPageSize = 500;
+        int pageSize = Math.Clamp(query.PageSize <= 0 ? 50 : query.PageSize, 1, MaxPageSize);
         string search = query.SearchText?.Trim() ?? string.Empty;
         string filter = string.IsNullOrWhiteSpace(query.FilterKey) ? "All" : query.FilterKey.Trim();
         string? sortCol = string.IsNullOrWhiteSpace(query.SortColumn) ? null : query.SortColumn.Trim();
@@ -1493,6 +2054,71 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
                     ProcessImagePathsByPid: imagePathsByPid,
                     ProcessIconsBase64: query.IncludeIcons ? snap.ProcessIconsBase64 : null,
                     ApiEvents: rows.GetRange(skip, take));
+            }
+
+            case TelemetryPageTab.SecuritySignals:
+            {
+                IReadOnlyList<TelemetrySecuritySignal> allSignals = snap.SecuritySignals ?? [];
+                List<TelemetrySecuritySignal> rows = [];
+                for (int i = 0; i < allSignals.Count; i++)
+                {
+                    TelemetrySecuritySignal sig = allSignals[i];
+                    string procDisplay = InspectorViewModel.FormatSourceProcess(sig.ProcessName, sig.ProcessId, sig.Source);
+                    bool matchesQuery = string.IsNullOrEmpty(search)
+                        || sig.SignalCode.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || sig.Category.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || sig.Summary.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (sig.Detail?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || procDisplay.Contains(search, StringComparison.OrdinalIgnoreCase);
+                    if (matchesQuery)
+                    {
+                        rows.Add(sig);
+                    }
+                }
+
+                int dir = desc ? -1 : 1;
+                rows.Sort((a, b) =>
+                {
+                    int cmp = (sortCol ?? "TIMESTAMP").ToUpperInvariant() switch
+                    {
+                        "SEVERITY" => a.Severity.CompareTo(b.Severity),
+                        "SIGNALCODE" => StringComparer.OrdinalIgnoreCase.Compare(a.SignalCode, b.SignalCode),
+                        "CATEGORY" => StringComparer.OrdinalIgnoreCase.Compare(a.Category, b.Category),
+                        "SUMMARY" => StringComparer.OrdinalIgnoreCase.Compare(a.Summary, b.Summary),
+                        "PROCESS" => StringComparer.OrdinalIgnoreCase.Compare(
+                            InspectorViewModel.FormatSourceProcess(a.ProcessName, a.ProcessId, a.Source),
+                            InspectorViewModel.FormatSourceProcess(b.ProcessName, b.ProcessId, b.Source)),
+                        "TRUSTLEVEL" => a.TrustLevel.CompareTo(b.TrustLevel),
+                        _ => a.TimestampUtc.CompareTo(b.TimestampUtc),
+                    };
+                    return (cmp == 0 ? a.Sequence.CompareTo(b.Sequence) : cmp) * dir;
+                });
+
+                int? locateIdx = null;
+                if (!string.IsNullOrWhiteSpace(query.LocateItemKey)
+                    && query.LocateItemKey.StartsWith("sig:", StringComparison.Ordinal)
+                    && long.TryParse(query.LocateItemKey.AsSpan(4), NumberStyles.Integer, CultureInfo.InvariantCulture, out long targetSeq))
+                {
+                    int found = rows.FindIndex(r => r.Sequence == targetSeq);
+                    if (found >= 0)
+                    {
+                        locateIdx = found;
+                    }
+                }
+
+                (int page, int totalPages, int skip, int take, int? rowOnPage) = ComputeSlice(rows.Count, query.Page, pageSize, locateIdx);
+                return new TelemetryPageResponse(
+                    snap.SandboxId,
+                    TelemetryPageTab.SecuritySignals,
+                    page,
+                    pageSize,
+                    rows.Count,
+                    totalPages,
+                    snap.LastSequence,
+                    rowOnPage,
+                    ProcessImagePathsByPid: imagePathsByPid,
+                    ProcessIconsBase64: query.IncludeIcons ? snap.ProcessIconsBase64 : null,
+                    SecuritySignals: rows.GetRange(skip, take));
             }
         }
     }

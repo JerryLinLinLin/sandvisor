@@ -1,0 +1,1473 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="EventsRoot"
+             x:Class="Sandvisor.App.Views.InspectorEventsView"
+             x:DataType="vm:InspectorViewModel">
+
+  <UserControl.Resources>
+    <DataTemplate x:Key="EventsActiveFilterChipTemplate" x:DataType="vm:InspectorActiveFilterChip">
+      <StackPanel Orientation="Horizontal"
+                  Spacing="6"
+                  Margin="0,0,6,4"
+                  VerticalAlignment="Center">
+        <Button Classes="FilterLogicPill"
+                IsVisible="{Binding ShowLogicSeparator}"
+                Command="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ToggleActiveTabFilterLogicCommand}"
+                Content="{Binding LogicLabel}"
+                ToolTip.Tip="{Binding InspectorFilterLogicToggleTooltip, Source={x:Static loc:Loc.Instance}}" />
+        <Border Classes="ActiveFilterChip">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <TextBlock Text="{Binding DisplayText}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource AccentTextBrush}"
+                       VerticalAlignment="Center" />
+            <Button Classes="FilterChipRemoveBtn"
+                    Command="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RemoveFilterChipCommand}"
+                    CommandParameter="{Binding}"
+                    ToolTip.Tip="{Binding InspectorFilterRemoveChipTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="11" />
+            </Button>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </DataTemplate>
+  </UserControl.Resources>
+
+  <Grid RowDefinitions="Auto,Auto,Auto,*" Margin="24,14,24,0">
+    <!-- ROW 0: 6-SEGMENT SUB-TAB SWITCHER + QUIET LIVE-TAIL JUMP CHIP -->
+    <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,10">
+      <Border Grid.Column="0" Classes="SegTrack" VerticalAlignment="Center">
+        <StackPanel Orientation="Horizontal" Spacing="2">
+          <Button x:Name="EventsSubProcessesButton"
+                  Classes="SegBtn"
+                  Classes.Active="{Binding IsEventsSubProcesses}"
+                  Command="{Binding SelectEventsSubProcessesCommand}"
+                  Content="{Binding InspectorEventsSubProcess, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="EventsSubFilesButton"
+                  Classes="SegBtn"
+                  Classes.Active="{Binding IsEventsSubFiles}"
+                  Command="{Binding SelectEventsSubFilesCommand}"
+                  Content="{Binding InspectorEventsSubFiles, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="EventsSubRegistryButton"
+                  Classes="SegBtn"
+                  Classes.Active="{Binding IsEventsSubRegistry}"
+                  Command="{Binding SelectEventsSubRegistryCommand}"
+                  Content="{Binding InspectorEventsSubRegistry, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="EventsSubNetworkButton"
+                  Classes="SegBtn"
+                  Classes.Active="{Binding IsEventsSubNetwork}"
+                  Command="{Binding SelectEventsSubNetworkCommand}"
+                  Content="{Binding InspectorEventsSubNetwork, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="EventsSubApiButton"
+                  Classes="SegBtn"
+                  Classes.Active="{Binding IsEventsSubApi}"
+                  Command="{Binding SelectEventsSubApiCommand}"
+                  Content="{Binding InspectorEventsSubApi, Source={x:Static loc:Loc.Instance}}" />
+          <Button x:Name="EventsSubSignalsButton"
+                  Classes="SegBtn"
+                  Classes.Active="{Binding IsEventsSubSignals}"
+                  Command="{Binding SelectEventsSubSignalsCommand}"
+                  Content="{Binding InspectorEventsSubSignals, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+      </Border>
+
+      <Button x:Name="EventsLiveTailChip"
+              Grid.Column="2"
+              Classes="LiveTailChip"
+              VerticalAlignment="Center"
+              IsVisible="{Binding ShowLiveTailJumpChip}"
+              Command="{Binding JumpToLatestEventsCommand}"
+              ToolTip.Tip="{Binding InspectorLiveTailJumpTooltip, Source={x:Static loc:Loc.Instance}}">
+        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+          <controls:SvgIcon Kind="ArrowUp" IconSize="12" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding LiveTailNewCountText}" VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+    </Grid>
+
+    <!-- ROW 1: PER-SUB-TAB SEARCH, FILTER & CONTEXTUAL CONTROLS -->
+    <Panel Grid.Row="1" Margin="0,0,0,10">
+      <!-- Processes Toolbar -->
+      <Grid IsVisible="{Binding IsTabProcessTree}" ColumnDefinitions="*,Auto">
+        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <TextBox Classes="Field"
+                   Width="250"
+                   PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                   Text="{Binding ProcessSearchText}" />
+          <Button x:Name="ProcessSignalsOnlyButton"
+                  Classes="FilterChip"
+                  Classes.Active="{Binding IsProcessSignalsOnly}"
+                  Command="{Binding ToggleProcessSignalsOnlyCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+              <Ellipse Classes="StatusDot Danger" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorProcessFilterWithSignals, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="ProcessFilterButton"
+                  Classes="BtnSecondary"
+                  Command="{Binding OpenGlobalFilterDialogCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorFilterButton, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <Border Classes="FilterCountBadge"
+                      IsVisible="{Binding HasActiveTabFilters}">
+                <TextBlock Text="{Binding ActiveTabFilterCountText}" />
+              </Border>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+          <Button x:Name="ExpandAllProcessesButton"
+                  Classes="IconBtn Bordered"
+                  Width="28"
+                  Height="28"
+                  IsEnabled="{Binding CanExpandAllProcesses}"
+                  Command="{Binding ExpandAllProcessesCommand}"
+                  ToolTip.Tip="{Binding InspectorTreeExpandAllTooltip, Source={x:Static loc:Loc.Instance}}"
+                  ToolTip.ShowOnDisabled="True">
+            <controls:SvgIcon Kind="ChevronsUpDown" IconSize="14" />
+          </Button>
+          <Button x:Name="CollapseAllProcessesButton"
+                  Classes="IconBtn Bordered"
+                  Width="28"
+                  Height="28"
+                  IsEnabled="{Binding CanCollapseAllProcesses}"
+                  Command="{Binding CollapseAllProcessesCommand}"
+                  ToolTip.Tip="{Binding InspectorTreeCollapseAllTooltip, Source={x:Static loc:Loc.Instance}}"
+                  ToolTip.ShowOnDisabled="True">
+            <controls:SvgIcon Kind="ChevronsDownUp" IconSize="14" />
+          </Button>
+        </StackPanel>
+      </Grid>
+
+      <!-- Files Toolbar -->
+      <StackPanel IsVisible="{Binding IsTabFiles}" Orientation="Horizontal" Spacing="8">
+        <TextBox Classes="Field"
+                 Width="250"
+                 PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding FileSearchText}" />
+        <Button x:Name="FileFilterButton"
+                Classes="BtnSecondary"
+                Command="{Binding OpenGlobalFilterDialogCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorFilterButton, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <Border Classes="FilterCountBadge"
+                    IsVisible="{Binding HasActiveTabFilters}">
+              <TextBlock Text="{Binding ActiveTabFilterCountText}" />
+            </Border>
+          </StackPanel>
+        </Button>
+      </StackPanel>
+
+      <!-- Registry Toolbar -->
+      <StackPanel IsVisible="{Binding IsTabRegistry}" Orientation="Horizontal" Spacing="8">
+        <TextBox Classes="Field"
+                 Width="250"
+                 PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding RegistrySearchText}" />
+        <Button x:Name="RegistryFilterButton"
+                Classes="BtnSecondary"
+                Command="{Binding OpenGlobalFilterDialogCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorFilterButton, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <Border Classes="FilterCountBadge"
+                    IsVisible="{Binding HasActiveTabFilters}">
+              <TextBlock Text="{Binding ActiveTabFilterCountText}" />
+            </Border>
+          </StackPanel>
+        </Button>
+      </StackPanel>
+
+      <!-- Network Toolbar -->
+      <StackPanel IsVisible="{Binding IsTabNetwork}" Orientation="Horizontal" Spacing="8">
+        <TextBox Classes="Field"
+                 Width="250"
+                 PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding NetworkSearchText}" />
+        <Button x:Name="NetworkFilterButton"
+                Classes="BtnSecondary"
+                Command="{Binding OpenGlobalFilterDialogCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorFilterButton, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <Border Classes="FilterCountBadge"
+                    IsVisible="{Binding HasActiveTabFilters}">
+              <TextBlock Text="{Binding ActiveTabFilterCountText}" />
+            </Border>
+          </StackPanel>
+        </Button>
+      </StackPanel>
+
+      <!-- API Toolbar + 8 Category Chips -->
+      <StackPanel IsVisible="{Binding IsTabApi}" Spacing="8">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <TextBox Classes="Field"
+                   Width="250"
+                   PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                   Text="{Binding ApiSearchText}" />
+          <Button x:Name="ApiFlaggedFilterButton"
+                  Classes="FilterChip"
+                  Classes.Active="{Binding IsApiFlaggedOnly}"
+                  Command="{Binding ToggleApiFlaggedOnlyCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+              <Ellipse Classes="StatusDot Danger" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorApiFlaggedFilter, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="ApiFilterButton"
+                  Classes="BtnSecondary"
+                  Command="{Binding OpenGlobalFilterDialogCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding InspectorFilterButton, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+              <Border Classes="FilterCountBadge"
+                      IsVisible="{Binding HasActiveTabFilters}">
+                <TextBlock Text="{Binding ActiveTabFilterCountText}" />
+              </Border>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+
+        <ItemsControl x:Name="ApiCategoryChipsBar"
+                      ItemsSource="{Binding ApiCategoryChips}"
+                      Margin="0,0,0,-4">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:InspectorApiCategoryChip">
+              <Button Classes="FilterChip"
+                      Classes.Active="{Binding IsActive}"
+                      Margin="0,0,6,4"
+                      Command="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SelectApiCategoryChipCommand}"
+                      CommandParameter="{Binding}"
+                      Content="{Binding Label}" />
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+
+      <!-- Signals Toolbar -->
+      <StackPanel IsVisible="{Binding IsTabSignals}" Orientation="Horizontal" Spacing="8">
+        <TextBox Classes="Field"
+                 Width="250"
+                 PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                 Text="{Binding SignalSearchText}" />
+        <Button x:Name="SignalFilterButton"
+                Classes="BtnSecondary"
+                Command="{Binding OpenGlobalFilterDialogCommand}">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding InspectorFilterButton, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <Border Classes="FilterCountBadge"
+                    IsVisible="{Binding HasActiveTabFilters}">
+              <TextBlock Text="{Binding ActiveTabFilterCountText}" />
+            </Border>
+          </StackPanel>
+        </Button>
+      </StackPanel>
+    </Panel>
+
+    <!-- ROW 2: ACTIVE FILTER CHIPS BAR -->
+    <Border Grid.Row="2"
+            IsVisible="{Binding HasActiveTabFilters}"
+            Margin="0,0,0,6">
+      <Grid ColumnDefinitions="*,Auto">
+        <ItemsControl Grid.Column="0"
+                      ItemsSource="{Binding ActiveTabFilterChips}"
+                      ItemTemplate="{StaticResource EventsActiveFilterChipTemplate}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+        </ItemsControl>
+        <StackPanel Grid.Column="1"
+                    Orientation="Horizontal"
+                    Spacing="4"
+                    Margin="8,0,0,4"
+                    VerticalAlignment="Top">
+          <Button Classes="IconBtn Bordered"
+                  Width="24"
+                  Height="24"
+                  Command="{Binding OpenGlobalFilterDialogCommand}"
+                  ToolTip.Tip="{Binding InspectorFilterAddConditionTooltip, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Plus" IconSize="12.5" />
+          </Button>
+          <Button Classes="IconBtn Bordered"
+                  Width="24"
+                  Height="24"
+                  Command="{Binding ClearActiveTabFiltersCommand}"
+                  ToolTip.Tip="{Binding InspectorFilterClearTooltip, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Trash" IconSize="12.5" />
+          </Button>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- ROW 3: 6 VIRTUALIZED 500-ROW TABLES -->
+    <Panel Grid.Row="3">
+      <!-- 1. PROCESS TREE TABLE -->
+      <Grid x:Name="ProcessTableHost" IsVisible="{Binding IsTabProcessTree}" RowDefinitions="Auto,*">
+        <ScrollViewer x:Name="ProcessHeaderScroller"
+                      Grid.Row="0"
+                      HorizontalScrollBarVisibility="Hidden"
+                      VerticalScrollBarVisibility="Disabled">
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,1"
+                  Padding="10,2,24,2"
+                  MinWidth="{Binding #ProcessTableHost.Bounds.Width}">
+            <StackPanel Orientation="Horizontal">
+              <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col0}"
+                                                 Title="{Binding ProcHeaderPid}"
+                                                 IsSortActive="{Binding IsProcSortPid}"
+                                                 SortCommand="{Binding SortProcessesByCommand}"
+                                                 SortCommandParameter="Pid"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsProcColPidFiltered}"
+                                                 FilterTag="Process:Pid"
+                                                 ResizeTag="Process:0" />
+              <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col1}"
+                                                 Title="{Binding ProcHeaderName}"
+                                                 IsSortActive="{Binding IsProcSortName}"
+                                                 SortCommand="{Binding SortProcessesByCommand}"
+                                                 SortCommandParameter="ImageName"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsProcColNameFiltered}"
+                                                 FilterTag="Process:ImageName"
+                                                 ResizeTag="Process:1" />
+              <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col2}"
+                                                 Title="{Binding ProcHeaderParent}"
+                                                 IsSortActive="{Binding IsProcSortParent}"
+                                                 SortCommand="{Binding SortProcessesByCommand}"
+                                                 SortCommandParameter="ParentPid"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsProcColParentFiltered}"
+                                                 FilterTag="Process:Ppid"
+                                                 ResizeTag="Process:2" />
+              <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col3}"
+                                                 Title="{Binding ProcHeaderStatus}"
+                                                 IsSortActive="{Binding IsProcSortStatus}"
+                                                 SortCommand="{Binding SortProcessesByCommand}"
+                                                 SortCommandParameter="Status"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsProcColStatusFiltered}"
+                                                 FilterTag="Process:Status"
+                                                 ResizeTag="Process:3" />
+              <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col4}"
+                                                 Title="{Binding ProcHeaderStarted}"
+                                                 IsSortActive="{Binding IsProcSortStarted}"
+                                                 SortCommand="{Binding SortProcessesByCommand}"
+                                                 SortCommandParameter="StartedAt"
+                                                 ResizeTag="Process:4" />
+            </StackPanel>
+          </Border>
+        </ScrollViewer>
+
+        <Panel Grid.Row="1">
+          <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     Padding="8,24"
+                     IsVisible="{Binding HasNoPagedProcesses}" />
+          <ListBox x:Name="ProcessItemsList"
+                   Classes="VirtualizedFlatList InspectorTableList"
+                   ItemsSource="{Binding PagedProcesses}"
+                   SelectedItem="{Binding SelectedProcessRow, Mode=TwoWay}"
+                   IsVisible="{Binding HasPagedProcesses}"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto">
+            <ListBox.ItemsPanel>
+              <ItemsPanelTemplate>
+                <VirtualizingStackPanel CacheLength="1.0" />
+              </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorProcessRow">
+                <Border Classes="InspectorRow"
+                        Classes.Selected="{Binding IsSelected}"
+                        Height="38"
+                        Padding="0"
+                        MinWidth="{Binding #ProcessTableHost.Bounds.Width}">
+                  <Panel>
+                    <Border Classes="RowSeverityBar Danger" IsVisible="{Binding HasCriticalSignal}" />
+                    <Border Classes="RowSeverityBar Warn" IsVisible="{Binding HasWarnSignal}" />
+                    <StackPanel Orientation="Horizontal" Margin="10,0">
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col0}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Classes="MonoMeta"
+                                   Text="{Binding PidText}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col1}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto"
+                              ClipToBounds="True"
+                              VerticalAlignment="Stretch">
+                          <appControls:ProcessTreeGuideControl Grid.Column="0"
+                                                               Depth="{Binding Depth}"
+                                                               IsLastSibling="{Binding IsLastSibling}"
+                                                               AncestorContinuesMask="{Binding AncestorContinuesMask}"
+                                                               IndentStep="18"
+                                                               LineBrush="{DynamicResource LineStrongBrush}"
+                                                               VerticalAlignment="Stretch" />
+
+                          <Panel Grid.Column="1"
+                                 Width="18"
+                                 Height="18"
+                                 Margin="0,0,4,0"
+                                 VerticalAlignment="Center"
+                                 IsVisible="{Binding ShowTreeToggleSlot}">
+                            <Button Classes="TreeToggleBtn"
+                                    IsVisible="{Binding HasChildren}"
+                                    Command="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ToggleProcessNodeExpandCommand}"
+                                    CommandParameter="{Binding}"
+                                    ToolTip.Tip="{Binding TreeToggleTooltip}">
+                              <Panel>
+                                <controls:SvgIcon Kind="ChevronRight" IconSize="12" IsVisible="{Binding IsCollapsed}" />
+                                <controls:SvgIcon Kind="ChevronDown" IconSize="12" IsVisible="{Binding IsExpanded}" />
+                              </Panel>
+                            </Button>
+                          </Panel>
+
+                          <Ellipse Grid.Column="2"
+                                   Classes="StatusDot"
+                                   Classes.On="{Binding IsAlive}"
+                                   Classes.Off="{Binding IsExited}"
+                                   Margin="0,0,7,0"
+                                   VerticalAlignment="Center" />
+
+                          <Panel Grid.Column="3"
+                                 Width="16"
+                                 Height="16"
+                                 Margin="0,0,7,0"
+                                 VerticalAlignment="Center">
+                            <Image Source="{Binding IconBitmap}"
+                                   Width="16"
+                                   Height="16"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                                   IsVisible="{Binding HasIcon}" />
+                            <controls:SvgIcon Kind="Box"
+                                              IconSize="14"
+                                              Foreground="{DynamicResource InkMutedBrush}"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              IsVisible="{Binding HasNoIcon}" />
+                          </Panel>
+
+                          <TextBlock Grid.Column="4"
+                                     Text="{Binding ImageName}"
+                                     MinWidth="96"
+                                     FontSize="13"
+                                     FontWeight="Medium"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center" />
+
+                          <Border Grid.Column="5"
+                                  Classes="TreeCountBadge"
+                                  Margin="6,0,0,0"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding HasCollapsedDescendants}"
+                                  ToolTip.Tip="{Binding CollapsedDescendantsTooltip}">
+                            <TextBlock Text="{Binding CollapsedCountBadgeText}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="10.5"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource InkSecondaryBrush}" />
+                          </Border>
+
+                          <Border Grid.Column="6"
+                                  Classes="ProvenanceBadge"
+                                  Classes.Danger="{Binding IsProvenanceDanger}"
+                                  Classes.Warn="{Binding IsProvenanceWarn}"
+                                  Classes.Info="{Binding IsProvenanceInfo}"
+                                  Margin="6,0,0,0"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding HasProvenance}"
+                                  ToolTip.Tip="{Binding ProvenanceTooltip}">
+                            <TextBlock Text="{Binding ProvenanceLabel}"
+                                       FontSize="10.5"
+                                       FontWeight="Medium" />
+                          </Border>
+
+                          <Border Grid.Column="7"
+                                  Classes="ProvenanceBadge"
+                                  Classes.Danger="{Binding SignalBadge1.IsDanger, FallbackValue=False}"
+                                  Classes.Warn="{Binding SignalBadge1.IsWarn, FallbackValue=False}"
+                                  Margin="5,0,0,0"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding HasSignalBadge1}"
+                                  ToolTip.Tip="{Binding SignalBadge1.Tooltip, FallbackValue=''}">
+                            <TextBlock Text="{Binding SignalBadge1.Label, FallbackValue=''}"
+                                       FontSize="10.5"
+                                       FontWeight="Medium" />
+                          </Border>
+
+                          <Border Grid.Column="8"
+                                  Classes="ProvenanceBadge"
+                                  Classes.Danger="{Binding SignalBadge2.IsDanger, FallbackValue=False}"
+                                  Classes.Warn="{Binding SignalBadge2.IsWarn, FallbackValue=False}"
+                                  Margin="4,0,0,0"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding HasSignalBadge2}"
+                                  ToolTip.Tip="{Binding SignalBadge2.Tooltip, FallbackValue=''}">
+                            <TextBlock Text="{Binding SignalBadge2.Label, FallbackValue=''}"
+                                       FontSize="10.5"
+                                       FontWeight="Medium" />
+                          </Border>
+
+                          <Border Grid.Column="9"
+                                  Classes="TreeCountBadge"
+                                  Margin="4,0,0,0"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding HasOverflowSignals}"
+                                  ToolTip.Tip="{Binding OverflowSignalTooltip}">
+                            <TextBlock Text="{Binding OverflowSignalCountText}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="10.5"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource InkSecondaryBrush}" />
+                          </Border>
+                        </Grid>
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col2}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Classes="MonoMeta"
+                                   Text="{Binding ParentPidText}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col3}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Text="{Binding StatusText}"
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col4}"
+                              Padding="0,0,6,0"
+                              ClipToBounds="True">
+                        <TextBlock Classes="MonoMeta"
+                                   Text="{Binding StartedAtText}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                    </StackPanel>
+                  </Panel>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Panel>
+      </Grid>
+
+      <!-- 2. FILES TABLE -->
+      <Grid x:Name="FileTableHost" IsVisible="{Binding IsTabFiles}" RowDefinitions="Auto,*">
+        <ScrollViewer x:Name="FileHeaderScroller"
+                      Grid.Row="0"
+                      HorizontalScrollBarVisibility="Hidden"
+                      VerticalScrollBarVisibility="Disabled">
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,1"
+                  Padding="10,2,24,2"
+                  MinWidth="{Binding #FileTableHost.Bounds.Width}">
+            <StackPanel Orientation="Horizontal">
+              <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col0}"
+                                                 Title="{Binding FileHeaderSeq}"
+                                                 IsSortActive="{Binding IsFileSortSeq}"
+                                                 SortCommand="{Binding SortFilesByCommand}"
+                                                 SortCommandParameter="Sequence"
+                                                 ResizeTag="File:0" />
+              <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col1}"
+                                                 Title="{Binding FileHeaderTime}"
+                                                 IsSortActive="{Binding IsFileSortTime}"
+                                                 SortCommand="{Binding SortFilesByCommand}"
+                                                 SortCommandParameter="Timestamp"
+                                                 ResizeTag="File:1" />
+              <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col2}"
+                                                 Title="{Binding FileHeaderAction}"
+                                                 IsSortActive="{Binding IsFileSortAction}"
+                                                 SortCommand="{Binding SortFilesByCommand}"
+                                                 SortCommandParameter="Action"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsFileColActionFiltered}"
+                                                 FilterTag="File:Action"
+                                                 ResizeTag="File:2" />
+              <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col3}"
+                                                 Title="{Binding FileHeaderPath}"
+                                                 IsSortActive="{Binding IsFileSortPath}"
+                                                 SortCommand="{Binding SortFilesByCommand}"
+                                                 SortCommandParameter="Path"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsFileColPathFiltered}"
+                                                 FilterTag="File:Path"
+                                                 ResizeTag="File:3" />
+              <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col4}"
+                                                 Title="{Binding FileHeaderProcess}"
+                                                 IsSortActive="{Binding IsFileSortProcess}"
+                                                 SortCommand="{Binding SortFilesByCommand}"
+                                                 SortCommandParameter="Process"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsFileColProcessFiltered}"
+                                                 FilterTag="File:Process"
+                                                 ResizeTag="File:4" />
+              <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col5}"
+                                                 Title="{Binding FileHeaderSize}"
+                                                 IsSortActive="{Binding IsFileSortSize}"
+                                                 SortCommand="{Binding SortFilesByCommand}"
+                                                 SortCommandParameter="Size"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsFileColSizeFiltered}"
+                                                 FilterTag="File:Size"
+                                                 ResizeTag="File:5" />
+            </StackPanel>
+          </Border>
+        </ScrollViewer>
+
+        <Panel Grid.Row="1">
+          <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     Padding="8,24"
+                     IsVisible="{Binding HasNoPagedFiles}" />
+          <ListBox x:Name="FileItemsList"
+                   Classes="VirtualizedFlatList InspectorTableList"
+                   ItemsSource="{Binding PagedFiles}"
+                   SelectedItem="{Binding SelectedFileRow, Mode=TwoWay}"
+                   IsVisible="{Binding HasPagedFiles}"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto">
+            <ListBox.ItemsPanel>
+              <ItemsPanelTemplate>
+                <VirtualizingStackPanel CacheLength="1.0" />
+              </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorFileRow">
+                <Border Classes="InspectorRow"
+                        Classes.Selected="{Binding IsSelected}"
+                        Height="38"
+                        Padding="10,0"
+                        MinWidth="{Binding #FileTableHost.Bounds.Width}">
+                  <StackPanel Orientation="Horizontal">
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col0}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding SequenceText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col1}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding TimeText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col2}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <Panel VerticalAlignment="Center">
+                        <TextBlock Text="{Binding ActionDisplay}"
+                                   FontSize="12.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource DangerBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding IsDeleted}" />
+                        <TextBlock Text="{Binding ActionDisplay}"
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding !IsDeleted}" />
+                      </Panel>
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col3}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Text="{Binding Path}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 Foreground="{DynamicResource InkBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col4}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Text="{Binding ProcessDisplay}"
+                                 FontSize="12.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col5}"
+                            Padding="0,0,6,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding SizeText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Panel>
+      </Grid>
+
+      <!-- 3. REGISTRY TABLE -->
+      <Grid x:Name="RegistryTableHost" IsVisible="{Binding IsTabRegistry}" RowDefinitions="Auto,*">
+        <ScrollViewer x:Name="RegistryHeaderScroller"
+                      Grid.Row="0"
+                      HorizontalScrollBarVisibility="Hidden"
+                      VerticalScrollBarVisibility="Disabled">
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,1"
+                  Padding="10,2,24,2"
+                  MinWidth="{Binding #RegistryTableHost.Bounds.Width}">
+            <StackPanel Orientation="Horizontal">
+              <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col0}"
+                                                 Title="{Binding RegHeaderSeq}"
+                                                 IsSortActive="{Binding IsRegSortSeq}"
+                                                 SortCommand="{Binding SortRegistryByCommand}"
+                                                 SortCommandParameter="Sequence"
+                                                 ResizeTag="Registry:0" />
+              <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col1}"
+                                                 Title="{Binding RegHeaderTime}"
+                                                 IsSortActive="{Binding IsRegSortTime}"
+                                                 SortCommand="{Binding SortRegistryByCommand}"
+                                                 SortCommandParameter="Timestamp"
+                                                 ResizeTag="Registry:1" />
+              <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col2}"
+                                                 Title="{Binding RegHeaderAction}"
+                                                 IsSortActive="{Binding IsRegSortAction}"
+                                                 SortCommand="{Binding SortRegistryByCommand}"
+                                                 SortCommandParameter="Action"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsRegColActionFiltered}"
+                                                 FilterTag="Registry:Action"
+                                                 ResizeTag="Registry:2" />
+              <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col3}"
+                                                 Title="{Binding RegHeaderKey}"
+                                                 IsSortActive="{Binding IsRegSortKey}"
+                                                 SortCommand="{Binding SortRegistryByCommand}"
+                                                 SortCommandParameter="KeyPath"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsRegColKeyFiltered}"
+                                                 FilterTag="Registry:KeyPath"
+                                                 ResizeTag="Registry:3" />
+              <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col4}"
+                                                 Title="{Binding RegHeaderProcess}"
+                                                 IsSortActive="{Binding IsRegSortProcess}"
+                                                 SortCommand="{Binding SortRegistryByCommand}"
+                                                 SortCommandParameter="Process"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsRegColProcessFiltered}"
+                                                 FilterTag="Registry:Process"
+                                                 ResizeTag="Registry:4" />
+            </StackPanel>
+          </Border>
+        </ScrollViewer>
+
+        <Panel Grid.Row="1">
+          <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     Padding="8,24"
+                     IsVisible="{Binding HasNoPagedRegistry}" />
+          <ListBox x:Name="RegistryItemsList"
+                   Classes="VirtualizedFlatList InspectorTableList"
+                   ItemsSource="{Binding PagedRegistry}"
+                   SelectedItem="{Binding SelectedRegistryRow, Mode=TwoWay}"
+                   IsVisible="{Binding HasPagedRegistry}"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto">
+            <ListBox.ItemsPanel>
+              <ItemsPanelTemplate>
+                <VirtualizingStackPanel CacheLength="1.0" />
+              </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorRegistryRow">
+                <Border Classes="InspectorRow"
+                        Classes.Selected="{Binding IsSelected}"
+                        Height="38"
+                        Padding="10,0"
+                        MinWidth="{Binding #RegistryTableHost.Bounds.Width}">
+                  <StackPanel Orientation="Horizontal">
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col0}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding SequenceText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col1}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding TimeText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col2}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Text="{Binding ActionDisplay}"
+                                 FontSize="12.5"
+                                 Foreground="{DynamicResource InkBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col3}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                        <Ellipse Grid.Column="0"
+                                 Classes="StatusDot Warn"
+                                 Margin="0,0,7,0"
+                                 IsVisible="{Binding IsPersistence}"
+                                 VerticalAlignment="Center"
+                                 ToolTip.Tip="{Binding InspectorFilterPersistence, Source={x:Static loc:Loc.Instance}}" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding DisplayKeyPath}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Grid>
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col4}"
+                            Padding="0,0,6,0"
+                            ClipToBounds="True">
+                      <TextBlock Text="{Binding ProcessDisplay}"
+                                 FontSize="12.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Panel>
+      </Grid>
+
+      <!-- 4. NETWORK TABLE -->
+      <Grid x:Name="NetworkTableHost" IsVisible="{Binding IsTabNetwork}" RowDefinitions="Auto,*">
+        <ScrollViewer x:Name="NetworkHeaderScroller"
+                      Grid.Row="0"
+                      HorizontalScrollBarVisibility="Hidden"
+                      VerticalScrollBarVisibility="Disabled">
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,1"
+                  Padding="10,2,24,2"
+                  MinWidth="{Binding #NetworkTableHost.Bounds.Width}">
+            <StackPanel Orientation="Horizontal">
+              <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col0}"
+                                                 Title="{Binding NetHeaderSeq}"
+                                                 IsSortActive="{Binding IsNetSortSeq}"
+                                                 SortCommand="{Binding SortNetworkByCommand}"
+                                                 SortCommandParameter="Sequence"
+                                                 ResizeTag="Network:0" />
+              <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col1}"
+                                                 Title="{Binding NetHeaderTime}"
+                                                 IsSortActive="{Binding IsNetSortTime}"
+                                                 SortCommand="{Binding SortNetworkByCommand}"
+                                                 SortCommandParameter="Timestamp"
+                                                 ResizeTag="Network:1" />
+              <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col2}"
+                                                 Title="{Binding NetHeaderProtocol}"
+                                                 IsSortActive="{Binding IsNetSortProtocol}"
+                                                 SortCommand="{Binding SortNetworkByCommand}"
+                                                 SortCommandParameter="Protocol"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsNetColProtocolFiltered}"
+                                                 FilterTag="Network:Protocol"
+                                                 ResizeTag="Network:2" />
+              <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col3}"
+                                                 Title="{Binding NetHeaderDestination}"
+                                                 IsSortActive="{Binding IsNetSortDestination}"
+                                                 SortCommand="{Binding SortNetworkByCommand}"
+                                                 SortCommandParameter="Destination"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsNetColDestFiltered}"
+                                                 FilterTag="Network:Destination"
+                                                 ResizeTag="Network:3" />
+              <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col4}"
+                                                 Title="{Binding NetHeaderProcess}"
+                                                 IsSortActive="{Binding IsNetSortProcess}"
+                                                 SortCommand="{Binding SortNetworkByCommand}"
+                                                 SortCommandParameter="Process"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsNetColProcessFiltered}"
+                                                 FilterTag="Network:Process"
+                                                 ResizeTag="Network:4" />
+              <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col5}"
+                                                 Title="{Binding NetHeaderStatus}"
+                                                 IsSortActive="{Binding IsNetSortStatus}"
+                                                 SortCommand="{Binding SortNetworkByCommand}"
+                                                 SortCommandParameter="Status"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsNetColStatusFiltered}"
+                                                 FilterTag="Network:Status"
+                                                 ResizeTag="Network:5" />
+            </StackPanel>
+          </Border>
+        </ScrollViewer>
+
+        <Panel Grid.Row="1">
+          <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     Padding="8,24"
+                     IsVisible="{Binding HasNoPagedNetwork}" />
+          <ListBox x:Name="NetworkItemsList"
+                   Classes="VirtualizedFlatList InspectorTableList"
+                   ItemsSource="{Binding PagedNetwork}"
+                   SelectedItem="{Binding SelectedNetworkRow, Mode=TwoWay}"
+                   IsVisible="{Binding HasPagedNetwork}"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto">
+            <ListBox.ItemsPanel>
+              <ItemsPanelTemplate>
+                <VirtualizingStackPanel CacheLength="1.0" />
+              </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorNetworkRow">
+                <Border Classes="InspectorRow"
+                        Classes.Selected="{Binding IsSelected}"
+                        Height="38"
+                        Padding="10,0"
+                        MinWidth="{Binding #NetworkTableHost.Bounds.Width}">
+                  <StackPanel Orientation="Horizontal">
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col0}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding SequenceText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col1}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding TimeText}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col2}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Classes="MonoMeta"
+                                 Text="{Binding Protocol}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col3}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Text="{Binding DestinationDisplay}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 Foreground="{DynamicResource InkBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col4}"
+                            Padding="0,0,10,0"
+                            ClipToBounds="True">
+                      <TextBlock Text="{Binding ProcessDisplay}"
+                                 FontSize="12.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Border>
+                    <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col5}"
+                            Padding="0,0,6,0"
+                            ClipToBounds="True">
+                      <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                        <Ellipse Grid.Column="0"
+                                 Classes="StatusDot Danger"
+                                 Margin="0,0,6,0"
+                                 IsVisible="{Binding IsBlocked}"
+                                 VerticalAlignment="Center" />
+                        <Panel Grid.Column="1" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding StatusText}"
+                                     FontSize="12.5"
+                                     FontWeight="Medium"
+                                     Foreground="{DynamicResource DangerBrush}"
+                                     TextTrimming="CharacterEllipsis"
+                                     IsVisible="{Binding IsBlocked}" />
+                          <TextBlock Text="{Binding StatusText}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     TextTrimming="CharacterEllipsis"
+                                     IsVisible="{Binding IsAllowed}" />
+                        </Panel>
+                      </Grid>
+                    </Border>
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Panel>
+      </Grid>
+
+      <!-- 5. API TABLE -->
+      <Grid x:Name="ApiTableHost" IsVisible="{Binding IsTabApi}" RowDefinitions="Auto,*">
+        <ScrollViewer x:Name="ApiHeaderScroller"
+                      Grid.Row="0"
+                      HorizontalScrollBarVisibility="Hidden"
+                      VerticalScrollBarVisibility="Disabled">
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,1"
+                  Padding="10,2,24,2"
+                  MinWidth="{Binding #ApiTableHost.Bounds.Width}">
+            <StackPanel Orientation="Horizontal">
+              <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col0}"
+                                                 Title="{Binding ApiHeaderTime}"
+                                                 IsSortActive="{Binding IsApiSortTime}"
+                                                 SortCommand="{Binding SortApiByCommand}"
+                                                 SortCommandParameter="Timestamp"
+                                                 ResizeTag="Api:0" />
+              <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col1}"
+                                                 Title="{Binding ApiHeaderProcess}"
+                                                 IsSortActive="{Binding IsApiSortProcess}"
+                                                 SortCommand="{Binding SortApiByCommand}"
+                                                 SortCommandParameter="Process"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsApiColProcessFiltered}"
+                                                 FilterTag="Api:Process"
+                                                 ResizeTag="Api:1" />
+              <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col2}"
+                                                 Title="{Binding ApiHeaderCategory}"
+                                                 IsSortActive="{Binding IsApiSortCategory}"
+                                                 SortCommand="{Binding SortApiByCommand}"
+                                                 SortCommandParameter="Category"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsApiColCategoryFiltered}"
+                                                 FilterTag="Api:Category"
+                                                 ResizeTag="Api:2" />
+              <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col3}"
+                                                 Title="{Binding ApiHeaderName}"
+                                                 IsSortActive="{Binding IsApiSortName}"
+                                                 SortCommand="{Binding SortApiByCommand}"
+                                                 SortCommandParameter="ApiName"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsApiColApiFiltered}"
+                                                 FilterTag="Api:Api"
+                                                 ResizeTag="Api:3" />
+              <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col4}"
+                                                 Title="{Binding ApiHeaderArguments}"
+                                                 IsSortActive="{Binding IsApiSortArguments}"
+                                                 SortCommand="{Binding SortApiByCommand}"
+                                                 SortCommandParameter="Arguments"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsApiColArgumentsFiltered}"
+                                                 FilterTag="Api:Arguments"
+                                                 ResizeTag="Api:4" />
+              <appControls:InspectorColumnHeader Width="{Binding ApiColumns.Col5}"
+                                                 Title="{Binding ApiHeaderResult}"
+                                                 IsSortActive="{Binding IsApiSortResult}"
+                                                 SortCommand="{Binding SortApiByCommand}"
+                                                 SortCommandParameter="Result"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsApiColResultFiltered}"
+                                                 FilterTag="Api:Result"
+                                                 ResizeTag="Api:5" />
+            </StackPanel>
+          </Border>
+        </ScrollViewer>
+
+        <Panel Grid.Row="1">
+          <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     Padding="8,24"
+                     IsVisible="{Binding HasNoPagedApiEvents}" />
+          <ListBox x:Name="ApiItemsList"
+                   Classes="VirtualizedFlatList InspectorTableList"
+                   ItemsSource="{Binding PagedApiEvents}"
+                   SelectedItem="{Binding SelectedApiRow, Mode=TwoWay}"
+                   IsVisible="{Binding HasPagedApiEvents}"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto">
+            <ListBox.ItemsPanel>
+              <ItemsPanelTemplate>
+                <VirtualizingStackPanel CacheLength="1.0" />
+              </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorApiRow">
+                <Border Classes="InspectorRow"
+                        Classes.Selected="{Binding IsSelected}"
+                        Height="38"
+                        Padding="0"
+                        MinWidth="{Binding #ApiTableHost.Bounds.Width}">
+                  <Panel>
+                    <Border Classes="RowSeverityBar Danger" IsVisible="{Binding IsCriticalRow}" />
+                    <Border Classes="RowSeverityBar Warn" IsVisible="{Binding IsWarnRow}" />
+                    <StackPanel Orientation="Horizontal" Margin="10,0">
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col0}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Classes="MonoMeta"
+                                   Text="{Binding TimestampDisplay}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col1}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                          <Panel Grid.Column="0" Width="16" Height="16" Margin="0,0,7,0" VerticalAlignment="Center">
+                            <Image Source="{Binding IconBitmap}"
+                                   Width="16"
+                                   Height="16"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                                   IsVisible="{Binding HasIcon}" />
+                            <controls:SvgIcon Kind="Box"
+                                              IconSize="14"
+                                              Foreground="{DynamicResource InkMutedBrush}"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              IsVisible="{Binding HasNoIcon}" />
+                          </Panel>
+                          <TextBlock Grid.Column="1"
+                                     Text="{Binding ProcessDisplay}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center" />
+                        </Grid>
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col2}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Text="{Binding CategoryDisplay}"
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col3}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Text="{Binding ApiName}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col4}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Text="{Binding ArgumentsSummary}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col5}"
+                              Padding="0,0,6,0"
+                              ClipToBounds="True">
+                        <Grid ColumnDefinitions="Auto,*"
+                              ClipToBounds="True"
+                              VerticalAlignment="Center"
+                              ToolTip.Tip="{Binding ResultTooltip}">
+                          <Panel Grid.Column="0"
+                                 Margin="0,0,6,0"
+                                 VerticalAlignment="Center"
+                                 IsVisible="{Binding ShowResultDot}">
+                            <Ellipse Classes="StatusDot Danger" IsVisible="{Binding IsDangerResultDot}" />
+                            <Ellipse Classes="StatusDot Warn" IsVisible="{Binding IsWarnResultDot}" />
+                          </Panel>
+                          <Panel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding ReturnStatusDisplay}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource DotWarnBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       IsVisible="{Binding IsWarnResult}" />
+                            <TextBlock Classes="MonoMeta"
+                                       Text="{Binding ReturnStatusDisplay}"
+                                       TextTrimming="CharacterEllipsis"
+                                       IsVisible="{Binding IsNormalResult}" />
+                          </Panel>
+                        </Grid>
+                      </Border>
+                    </StackPanel>
+                  </Panel>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Panel>
+      </Grid>
+
+      <!-- 6. SIGNALS TABLE -->
+      <Grid x:Name="SignalTableHost" IsVisible="{Binding IsTabSignals}" RowDefinitions="Auto,*">
+        <ScrollViewer x:Name="SignalHeaderScroller"
+                      Grid.Row="0"
+                      HorizontalScrollBarVisibility="Hidden"
+                      VerticalScrollBarVisibility="Disabled">
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,1"
+                  Padding="10,2,24,2"
+                  MinWidth="{Binding #SignalTableHost.Bounds.Width}">
+            <StackPanel Orientation="Horizontal">
+              <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col0}"
+                                                 Title="{Binding SigHeaderTime}"
+                                                 IsSortActive="{Binding IsSigSortTime}"
+                                                 SortCommand="{Binding SortSignalsByCommand}"
+                                                 SortCommandParameter="Timestamp"
+                                                 ResizeTag="Signal:0" />
+              <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col1}"
+                                                 Title="{Binding SigHeaderSeverity}"
+                                                 IsSortActive="{Binding IsSigSortSeverity}"
+                                                 SortCommand="{Binding SortSignalsByCommand}"
+                                                 SortCommandParameter="Severity"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsSigColSeverityFiltered}"
+                                                 FilterTag="Signal:Severity"
+                                                 ResizeTag="Signal:1" />
+              <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col2}"
+                                                 Title="{Binding SigHeaderCode}"
+                                                 IsSortActive="{Binding IsSigSortCode}"
+                                                 SortCommand="{Binding SortSignalsByCommand}"
+                                                 SortCommandParameter="SignalCode"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsSigColCodeFiltered}"
+                                                 FilterTag="Signal:SignalCode"
+                                                 ResizeTag="Signal:2" />
+              <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col3}"
+                                                 Title="{Binding SigHeaderCategory}"
+                                                 IsSortActive="{Binding IsSigSortCategory}"
+                                                 SortCommand="{Binding SortSignalsByCommand}"
+                                                 SortCommandParameter="Category"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsSigColCategoryFiltered}"
+                                                 FilterTag="Signal:Category"
+                                                 ResizeTag="Signal:3" />
+              <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col4}"
+                                                 Title="{Binding SigHeaderSummary}"
+                                                 IsSortActive="{Binding IsSigSortSummary}"
+                                                 SortCommand="{Binding SortSignalsByCommand}"
+                                                 SortCommandParameter="Summary"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsSigColSummaryFiltered}"
+                                                 FilterTag="Signal:Summary"
+                                                 ResizeTag="Signal:4" />
+              <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col5}"
+                                                 Title="{Binding SigHeaderProcess}"
+                                                 IsSortActive="{Binding IsSigSortProcess}"
+                                                 SortCommand="{Binding SortSignalsByCommand}"
+                                                 SortCommandParameter="Process"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsSigColProcessFiltered}"
+                                                 FilterTag="Signal:Process"
+                                                 ResizeTag="Signal:5" />
+              <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col6}"
+                                                 Title="{Binding SigHeaderTrust}"
+                                                 IsSortActive="{Binding IsSigSortTrust}"
+                                                 SortCommand="{Binding SortSignalsByCommand}"
+                                                 SortCommandParameter="TrustLevel"
+                                                 ShowFilterButton="True"
+                                                 IsFilterActive="{Binding IsSigColTrustFiltered}"
+                                                 FilterTag="Signal:TrustLevel"
+                                                 ResizeTag="Signal:6" />
+            </StackPanel>
+          </Border>
+        </ScrollViewer>
+
+        <Panel Grid.Row="1">
+          <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     Padding="8,24"
+                     IsVisible="{Binding HasNoPagedSignals}" />
+          <ListBox x:Name="SignalItemsList"
+                   Classes="VirtualizedFlatList InspectorTableList"
+                   ItemsSource="{Binding PagedSignals}"
+                   SelectedItem="{Binding SelectedSignalRow, Mode=TwoWay}"
+                   IsVisible="{Binding HasPagedSignals}"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto">
+            <ListBox.ItemsPanel>
+              <ItemsPanelTemplate>
+                <VirtualizingStackPanel CacheLength="1.0" />
+              </ItemsPanelTemplate>
+            </ListBox.ItemsPanel>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:InspectorSignalRow">
+                <Border Classes="InspectorRow"
+                        Classes.Selected="{Binding IsSelected}"
+                        Height="38"
+                        Padding="0"
+                        MinWidth="{Binding #SignalTableHost.Bounds.Width}">
+                  <Panel>
+                    <Border Classes="RowSeverityBar Danger" IsVisible="{Binding IsDangerRow}" />
+                    <Border Classes="RowSeverityBar Warn" IsVisible="{Binding IsWarnRow}" />
+                    <StackPanel Orientation="Horizontal" Margin="10,0">
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col0}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Classes="MonoMeta"
+                                   Text="{Binding TimestampDisplay}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col1}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center" ClipToBounds="True">
+                          <Ellipse Grid.Column="0"
+                                   Classes="StatusDot"
+                                   Classes.Danger="{Binding IsDangerRow}"
+                                   Classes.Warn="{Binding IsWarnRow}"
+                                   Classes.Off="{Binding IsNeutralRow}"
+                                   Margin="0,0,6,0"
+                                   VerticalAlignment="Center" />
+                          <Panel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding SeverityDisplay}"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource DangerBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       IsVisible="{Binding IsDangerRow}" />
+                            <TextBlock Text="{Binding SeverityDisplay}"
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource DotWarnBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       IsVisible="{Binding IsWarnRow}" />
+                            <TextBlock Text="{Binding SeverityDisplay}"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource InkSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       IsVisible="{Binding IsNeutralRow}" />
+                          </Panel>
+                        </Grid>
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col2}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Text="{Binding SignalDisplay}"
+                                   FontSize="12.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   ToolTip.Tip="{Binding SignalCode}"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col3}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Text="{Binding CategoryDisplay}"
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col4}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <TextBlock Text="{Binding Summary}"
+                                   FontSize="12.5"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col5}"
+                              Padding="0,0,10,0"
+                              ClipToBounds="True">
+                        <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                          <Panel Grid.Column="0" Width="16" Height="16" Margin="0,0,7,0" VerticalAlignment="Center">
+                            <Image Source="{Binding IconBitmap}"
+                                   Width="16"
+                                   Height="16"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                                   IsVisible="{Binding HasIcon}" />
+                            <controls:SvgIcon Kind="Box"
+                                              IconSize="14"
+                                              Foreground="{DynamicResource InkMutedBrush}"
+                                              HorizontalAlignment="Center"
+                                              VerticalAlignment="Center"
+                                              IsVisible="{Binding HasNoIcon}" />
+                          </Panel>
+                          <TextBlock Grid.Column="1"
+                                     Text="{Binding ProcessDisplay}"
+                                     FontSize="12.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     TextTrimming="CharacterEllipsis"
+                                     VerticalAlignment="Center" />
+                        </Grid>
+                      </Border>
+                      <Border Width="{Binding #EventsRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col6}"
+                              Padding="0,0,6,0"
+                              ClipToBounds="True">
+                        <Border Classes="SourceTag"
+                                Classes.Accent="{Binding IsHostVerified}"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Center">
+                          <TextBlock Text="{Binding TrustDisplay}" />
+                        </Border>
+                      </Border>
+                    </StackPanel>
+                  </Panel>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Panel>
+      </Grid>
+    </Panel>
+  </Grid>
+</UserControl>
