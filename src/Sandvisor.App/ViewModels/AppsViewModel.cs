@@ -451,6 +451,16 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         TemplateFilterOptions.Add(new AppTemplateFilterOption(null, Loc.Instance.AppsFilterAllTemplates));
         SelectedTemplateFilter = TemplateFilterOptions[0];
 
+        TemplateBlockingDialog = new TemplateBlockingDialogViewModel(
+            backend,
+            refreshStateAsync,
+            () => (_lastState, _lastRunning),
+            ui.ShowToast,
+            () => _blockingCurrentUserSidProvider is not null
+                ? _blockingCurrentUserSidProvider()
+                : TemplateBlockingDialogViewModel.CurrentUserSid);
+        TemplateBlockingDialog.PropertyChanged += OnTemplateBlockingDialogPropertyChanged;
+
         InitializeWizardState();
 
         _catalog.IconsUpdated += OnCatalogIconsUpdated;
@@ -473,6 +483,10 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     public ObservableCollection<ColorSwatchItem> SettingsBorderSwatches { get; } = [];
 
     public IReadOnlyList<ClipboardOptionItem> SettingsClipboardOptions { get; }
+
+    public TemplateBlockingDialogViewModel TemplateBlockingDialog { get; }
+
+    public bool IsTemplateBlockingDialogOpen => TemplateBlockingDialog.IsOpen;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsFilterAllActive))]
@@ -798,6 +812,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SettingsGpuDisabledTooltip));
 
         ReconcileAppsFromState(state, _lastRunning);
+
+        if (TemplateBlockingDialog.IsOpen)
+        {
+            TemplateBlockingDialog.SyncLiveState(state, _lastRunning);
+        }
+
         RefreshWizardTemplatesFromState(state);
 
         if (IsAddAppWizardOpen && WizardStep == 1 && (prevRunningJob is not null || nextRunningJob is not null))
@@ -2906,9 +2926,27 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         _disposed = true;
+        TemplateBlockingDialog.PropertyChanged -= OnTemplateBlockingDialogPropertyChanged;
         _catalog.IconsUpdated -= OnCatalogIconsUpdated;
         _catalog.CatalogUpdated -= OnCatalogUpdated;
         SandvisorLocalizer.LanguageChanged -= OnLanguageChanged;
         DisposeWizard();
+    }
+
+    private void OnTemplateBlockingDialogPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(TemplateBlockingDialogViewModel.IsOpen))
+        {
+            OnPropertyChanged(nameof(IsTemplateBlockingDialogOpen));
+            if (!TemplateBlockingDialog.IsOpen
+                && IsAddAppWizardOpen
+                && WizardStep == 1
+                && WizardTemplateOptions.Count == 0
+                && !WizardCreateNewTemplate)
+            {
+                WizardCreateNewTemplate = true;
+                RefreshWizardInstalledFlagsInPlace();
+            }
+        }
     }
 }

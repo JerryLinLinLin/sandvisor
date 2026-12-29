@@ -1650,6 +1650,35 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorMenuViewProcessNetwork => GetApp("Inspector.MenuViewProcessNetwork");
     public string InspectorMenuViewProcessApi => GetApp("Inspector.MenuViewProcessApi");
     public string InspectorMenuExtractArtifact => GetApp("Inspector.MenuExtractArtifact");
+    public string TemplateBlockingWhyTip => GetApp("TemplateBlocking.WhyTip");
+    public string TemplateBlockingCloneTitle => GetApp("TemplateBlocking.CloneTitle");
+    public string TemplateBlockingCloneSub => GetApp("TemplateBlocking.CloneSub");
+    public string TemplateBlockingCleanTitleEphemeral => GetApp("TemplateBlocking.CleanTitleEphemeral");
+    public string TemplateBlockingCleanTitlePersistent => GetApp("TemplateBlocking.CleanTitlePersistent");
+    public string TemplateBlockingCleanTitleMixed => GetApp("TemplateBlocking.CleanTitleMixed");
+    public string TemplateBlockingCleanTitleProtected => GetApp("TemplateBlocking.CleanTitleProtected");
+    public string TemplateBlockingCleanSubProtected => GetApp("TemplateBlocking.CleanSubProtected");
+    public string TemplateBlockingCleanProtectedTooltip => GetApp("TemplateBlocking.CleanProtectedTooltip");
+    public string TemplateBlockingCloneNameLabel => GetApp("TemplateBlocking.CloneNameLabel");
+    public string TemplateBlockingCloneDeferredTip => GetApp("TemplateBlocking.CloneDeferredTip");
+    public string TemplateBlockingDangerAckShort => GetApp("TemplateBlocking.DangerAckShort");
+    public string TemplateBlockingActionCloneAndNext => GetApp("TemplateBlocking.ActionCloneAndNext");
+    public string TemplateBlockingActionCloseAndNext => GetApp("TemplateBlocking.ActionCloseAndNext");
+    public string TemplateBlockingActionDestroyAndNext => GetApp("TemplateBlocking.ActionDestroyAndNext");
+    public string TemplateBlockingActionContinue => GetApp("TemplateBlocking.ActionContinue");
+    public string TemplateBlockingActionClosing => GetApp("TemplateBlocking.ActionClosing");
+    public string TemplateBlockingActionDestroying => GetApp("TemplateBlocking.ActionDestroying");
+    public string TemplateBlockingKindEphemeralTip => GetApp("TemplateBlocking.KindEphemeralTip");
+    public string TemplateBlockingKindPersistentTip => GetApp("TemplateBlocking.KindPersistentTip");
+    public string TemplateBlockingStateRunning => GetApp("TemplateBlocking.StateRunning");
+    public string TemplateBlockingStateCleaning => GetApp("TemplateBlocking.StateCleaning");
+    public string TemplateBlockingStateStarting => GetApp("TemplateBlocking.StateStarting");
+    public string TemplateBlockingStateHibernated => GetApp("TemplateBlocking.StateHibernated");
+    public string TemplateBlockingStateStopped => GetApp("TemplateBlocking.StateStopped");
+    public string TemplateBlockingStateForensic => GetApp("TemplateBlocking.StateForensic");
+    public string TemplateBlockingStateOtherUser => GetApp("TemplateBlocking.StateOtherUser");
+    public string TemplateBlockingReasonForensicHold => GetApp("TemplateBlocking.ReasonForensicHold");
+    public string TemplateBlockingReasonOtherUser => GetApp("TemplateBlocking.ReasonOtherUser");
 
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
