@@ -10,7 +10,7 @@
           Classes="ModalCard"
           Focusable="True"
           HorizontalAlignment="Stretch"
-          MaxWidth="544"
+          MaxWidth="476"
           VerticalAlignment="Center"
           CornerRadius="12"
           Background="{DynamicResource MainBgBrush}"
@@ -20,45 +20,36 @@
           ClipToBounds="True">
     <Grid RowDefinitions="Auto,*,Auto">
 
-      <!-- HEADER -->
+      <!-- SINGLE-LINE HEADER WITH HOVER INFOTIP -->
       <Border Grid.Row="0"
-              Padding="20,14,16,14"
+              Padding="20,13,14,13"
               CornerRadius="11,11,0,0"
               Background="{DynamicResource SubtleBgBrush}"
               BorderBrush="{DynamicResource LineBrush}"
               BorderThickness="0,0,0,1">
-        <Grid ColumnDefinitions="*,Auto">
-          <StackPanel Grid.Column="0"
-                      Spacing="3"
-                      Margin="0,0,12,0"
-                      VerticalAlignment="Center">
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" VerticalAlignment="Center">
+          <Grid Grid.Column="0"
+                ColumnDefinitions="*,Auto"
+                ColumnSpacing="6"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Center">
             <TextBlock x:Name="BlockingDialogTitleText"
+                       Grid.Column="0"
                        Text="{Binding HeaderTitle}"
                        FontSize="14.5"
                        FontWeight="SemiBold"
-                       TextTrimming="CharacterEllipsis" />
-            <Grid ColumnDefinitions="*,Auto"
-                  ColumnSpacing="6"
-                  HorizontalAlignment="Left"
-                  VerticalAlignment="Center">
-              <TextBlock x:Name="BlockingDialogSubtitleText"
-                         Grid.Column="0"
-                         Text="{Binding HeaderSubtitle}"
-                         FontSize="12"
-                         Foreground="{DynamicResource InkSecondaryBrush}"
-                         TextWrapping="Wrap"
-                         VerticalAlignment="Center" />
-              <controls:InfoTip x:Name="BlockingWhyInfoTip"
-                                Grid.Column="1"
-                                IsVisible="{Binding HasRemainingBlockers}"
-                                Tip="{Binding TemplateBlockingWhyTip, Source={x:Static loc:Loc.Instance}}" />
-            </Grid>
-          </StackPanel>
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+            <controls:InfoTip x:Name="BlockingWhyInfoTip"
+                              Grid.Column="1"
+                              IsVisible="{Binding HasRemainingBlockers}"
+                              Tip="{Binding TemplateBlockingWhyTip, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
 
           <Button x:Name="BlockingCloseButton"
                   Grid.Column="1"
                   Classes="IconBtn"
-                  VerticalAlignment="Top"
+                  VerticalAlignment="Center"
                   IsEnabled="{Binding CanClose}"
                   Command="{Binding CancelCommand}"
                   ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
@@ -69,7 +60,7 @@
 
       <!-- BODY -->
       <ScrollViewer Grid.Row="1"
-                    MaxHeight="480"
+                    MaxHeight="440"
                     HorizontalScrollBarVisibility="Disabled"
                     VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="20,16,20,16" Spacing="13">
@@ -81,11 +72,11 @@
                   Background="{DynamicResource SubtleBgBrush}"
                   BorderBrush="{DynamicResource LineBrush}"
                   BorderThickness="1"
-                  Padding="14,12">
-            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10" VerticalAlignment="Center">
+                  Padding="14,11">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9" VerticalAlignment="Center">
               <controls:SvgIcon Grid.Column="0"
                                 Kind="Check"
-                                IconSize="16"
+                                IconSize="15"
                                 StrokeThickness="2.2"
                                 Foreground="{DynamicResource DotOnBrush}"
                                 VerticalAlignment="Center" />
@@ -98,224 +89,187 @@
             </Grid>
           </Border>
 
-          <!-- COMPACT DEPENDENT SANDBOX SUMMARY STRIP (EXPANDABLE DETAILS) -->
-          <Border x:Name="BlockingSandboxSummaryStrip"
+          <!-- SINGLE-LAYER COMPACT DEPENDENT SANDBOX LIST (ICON-METRIC RHYTHM, ZERO DUPLICATION) -->
+          <Border x:Name="BlockingSandboxListCard"
                   IsVisible="{Binding HasRemainingBlockers}"
                   CornerRadius="8"
                   Background="{DynamicResource SubtleBgBrush}"
                   BorderBrush="{DynamicResource LineBrush}"
                   BorderThickness="1"
-                  Padding="11,8">
-            <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                <ItemsControl Grid.Column="0"
-                              ItemsSource="{Binding BlockingSandboxes}"
-                              VerticalAlignment="Center">
-                  <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                      <WrapPanel Orientation="Horizontal" />
-                    </ItemsPanelTemplate>
-                  </ItemsControl.ItemsPanel>
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:TemplateBlockingSandboxItem">
-                      <Border CornerRadius="6"
-                              Background="{DynamicResource MainBgBrush}"
-                              BorderBrush="{DynamicResource LineBrush}"
-                              BorderThickness="1"
-                              Padding="7,3"
-                              Margin="0,2,6,2">
-                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                          <Ellipse Width="6"
-                                   Height="6"
+                  ClipToBounds="True">
+            <ScrollViewer MaxHeight="136"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
+              <ItemsControl x:Name="BlockingSandboxList"
+                            ItemsSource="{Binding BlockingSandboxes}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <StackPanel Spacing="0" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:TemplateBlockingSandboxItem">
+                    <StackPanel Spacing="0">
+                      <Border Height="1"
+                              IsVisible="{Binding ShowTopDivider}"
+                              Background="{DynamicResource LineBrush}" />
+                      <Grid MinHeight="32"
+                            Margin="12,0"
+                            ColumnDefinitions="Auto,Auto,*,Auto"
+                            ColumnSpacing="8"
+                            VerticalAlignment="Center">
+                        <!-- Status Dot or Lock -->
+                        <Panel Grid.Column="0"
+                               Width="12"
+                               Height="12"
+                               Background="Transparent"
+                               ToolTip.Tip="{Binding StatusTooltip}"
+                               VerticalAlignment="Center">
+                          <Ellipse Width="6.5"
+                                   Height="6.5"
                                    IsVisible="{Binding IsDotGreen}"
                                    Fill="{DynamicResource DotOnBrush}"
+                                   HorizontalAlignment="Center"
                                    VerticalAlignment="Center" />
-                          <Ellipse Width="6"
-                                   Height="6"
+                          <Ellipse Width="6.5"
+                                   Height="6.5"
                                    IsVisible="{Binding IsDotBlue}"
                                    Fill="{DynamicResource AccentTextBrush}"
+                                   HorizontalAlignment="Center"
                                    VerticalAlignment="Center" />
-                          <Ellipse Width="6"
-                                   Height="6"
+                          <Ellipse Width="6.5"
+                                   Height="6.5"
                                    IsVisible="{Binding IsDotWarn}"
                                    Fill="{DynamicResource DotWarnBrush}"
+                                   HorizontalAlignment="Center"
                                    VerticalAlignment="Center" />
-                          <Ellipse Width="6"
-                                   Height="6"
+                          <Ellipse Width="6.5"
+                                   Height="6.5"
                                    IsVisible="{Binding IsDotOff}"
                                    Fill="{DynamicResource DotOffBrush}"
+                                   HorizontalAlignment="Center"
                                    VerticalAlignment="Center" />
                           <controls:SvgIcon Kind="Lock"
-                                            IconSize="11"
+                                            IconSize="11.5"
                                             IsVisible="{Binding IsLockStatus}"
                                             Foreground="{DynamicResource DotWarnBrush}"
+                                            HorizontalAlignment="Center"
                                             VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding Name}"
-                                     FontSize="12"
-                                     FontWeight="Medium"
-                                     Foreground="{DynamicResource InkBrush}"
-                                     MaxWidth="150"
-                                     TextTrimming="CharacterEllipsis"
-                                     VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding CompactKindText}"
-                                     FontSize="11"
+                        </Panel>
+
+                        <!-- Lifecycle Icon (Box = Persistent, Hourglass = Temporary) -->
+                        <Border Grid.Column="1"
+                                Background="Transparent"
+                                ToolTip.Tip="{Binding KindTooltip}"
+                                VerticalAlignment="Center">
+                          <controls:SvgIcon Kind="{Binding KindIconKind}"
+                                            IconSize="13"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            VerticalAlignment="Center" />
+                        </Border>
+
+                        <!-- Sandbox Name -->
+                        <TextBlock Grid.Column="2"
+                                   Text="{Binding Name}"
+                                   FontSize="12.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+
+                        <!-- Right Compact Icon Metrics & Concise State -->
+                        <StackPanel Grid.Column="3"
+                                    Orientation="Horizontal"
+                                    Spacing="9"
+                                    VerticalAlignment="Center">
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasBoundApp}"
+                                  ToolTip.Tip="{Binding BoundAppTooltip}"
+                                  VerticalAlignment="Center">
+                            <controls:SvgIcon Kind="LayoutGrid"
+                                              IconSize="12.5"
+                                              Foreground="{DynamicResource InkMutedBrush}"
+                                              VerticalAlignment="Center" />
+                          </Border>
+
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasSnapshots}"
+                                  ToolTip.Tip="{Binding SnapshotsTooltip}"
+                                  VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
+                              <controls:SvgIcon Kind="Layers"
+                                                IconSize="12.5"
+                                                Foreground="{DynamicResource InkMutedBrush}"
+                                                VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding SnapshotCountText}"
+                                         FontFamily="{StaticResource MonoFontFamily}"
+                                         FontSize="11.5"
+                                         Foreground="{DynamicResource InkMutedBrush}"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Border>
+
+                          <TextBlock Text="{Binding DiskSizeText}"
+                                     IsVisible="{Binding HasDiskSize}"
+                                     FontFamily="{StaticResource MonoFontFamily}"
+                                     FontSize="11.5"
                                      Foreground="{DynamicResource InkMutedBrush}"
                                      VerticalAlignment="Center" />
-                        </StackPanel>
-                      </Border>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
 
-                <Button x:Name="BlockingToggleDetailsButton"
-                        Grid.Column="1"
-                        Classes="BtnQuiet Compact"
-                        Height="24"
-                        Padding="7,0"
-                        FontSize="11.5"
-                        VerticalAlignment="Center"
-                        Command="{Binding ToggleDetailsCommand}">
-                  <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding DetailsToggleLabel}" VerticalAlignment="Center" />
-                    <controls:SvgIcon Kind="{Binding DetailsToggleIconKind}" IconSize="12" VerticalAlignment="Center" />
-                  </StackPanel>
-                </Button>
-              </Grid>
-
-              <!-- EXPANDED SANDBOX DETAILS LIST -->
-              <Border x:Name="BlockingExpandedDetailsList"
-                      IsVisible="{Binding IsDetailsExpanded}"
-                      BorderBrush="{DynamicResource LineBrush}"
-                      BorderThickness="0,1,0,0"
-                      Padding="0,6,0,0">
-                <ScrollViewer MaxHeight="148"
-                              HorizontalScrollBarVisibility="Disabled"
-                              VerticalScrollBarVisibility="Auto">
-                  <ItemsControl ItemsSource="{Binding BlockingSandboxes}">
-                    <ItemsControl.ItemsPanel>
-                      <ItemsPanelTemplate>
-                        <StackPanel Spacing="6" />
-                      </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate x:DataType="vm:TemplateBlockingSandboxItem">
-                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" VerticalAlignment="Center">
-                          <Panel Grid.Column="0" Width="12" Height="12" VerticalAlignment="Center">
-                            <Ellipse Width="6.5"
-                                     Height="6.5"
-                                     IsVisible="{Binding IsDotGreen}"
-                                     Fill="{DynamicResource DotOnBrush}"
-                                     HorizontalAlignment="Center"
-                                     VerticalAlignment="Center" />
-                            <Ellipse Width="6.5"
-                                     Height="6.5"
-                                     IsVisible="{Binding IsDotBlue}"
-                                     Fill="{DynamicResource AccentTextBrush}"
-                                     HorizontalAlignment="Center"
-                                     VerticalAlignment="Center" />
-                            <Ellipse Width="6.5"
-                                     Height="6.5"
-                                     IsVisible="{Binding IsDotWarn}"
-                                     Fill="{DynamicResource DotWarnBrush}"
-                                     HorizontalAlignment="Center"
-                                     VerticalAlignment="Center" />
-                            <Ellipse Width="6.5"
-                                     Height="6.5"
-                                     IsVisible="{Binding IsDotOff}"
-                                     Fill="{DynamicResource DotOffBrush}"
-                                     HorizontalAlignment="Center"
-                                     VerticalAlignment="Center" />
-                            <controls:SvgIcon Kind="Lock"
-                                              IconSize="11.5"
-                                              IsVisible="{Binding IsLockStatus}"
-                                              Foreground="{DynamicResource DotWarnBrush}"
-                                              HorizontalAlignment="Center"
-                                              VerticalAlignment="Center" />
-                          </Panel>
-
-                          <StackPanel Grid.Column="1" Spacing="1" VerticalAlignment="Center">
-                            <TextBlock Text="{Binding Name}"
-                                       FontSize="12"
-                                       FontWeight="Medium"
-                                       Foreground="{DynamicResource InkBrush}"
-                                       TextTrimming="CharacterEllipsis" />
-                            <TextBlock Text="{Binding DetailText}"
-                                       IsVisible="{Binding HasDetailText}"
-                                       FontSize="11"
-                                       Foreground="{DynamicResource InkMutedBrush}"
-                                       TextTrimming="CharacterEllipsis" />
-                          </StackPanel>
-
-                          <Panel Grid.Column="2" VerticalAlignment="Center">
-                            <Border IsVisible="{Binding IsNeutralBadge}"
-                                    CornerRadius="5"
-                                    Background="{DynamicResource MainBgBrush}"
-                                    BorderBrush="{DynamicResource LineBrush}"
-                                    BorderThickness="1"
-                                    Padding="7,2">
-                              <TextBlock Text="{Binding StatusBadgeText}"
-                                         FontSize="11"
-                                         Foreground="{DynamicResource InkSecondaryBrush}" />
-                            </Border>
-                            <Border IsVisible="{Binding IsWarnBadge}"
-                                    CornerRadius="5"
-                                    Background="{DynamicResource WarnSoftBrush}"
-                                    Padding="7,2">
-                              <TextBlock Text="{Binding StatusBadgeText}"
-                                         FontSize="11"
+                          <Border Background="Transparent"
+                                  ToolTip.Tip="{Binding StatusTooltip}"
+                                  VerticalAlignment="Center">
+                            <Panel VerticalAlignment="Center">
+                              <TextBlock Text="{Binding StatusShortText}"
+                                         IsVisible="{Binding IsNormalStatusText}"
+                                         FontSize="11.5"
+                                         Foreground="{DynamicResource InkSecondaryBrush}"
+                                         VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding StatusShortText}"
+                                         IsVisible="{Binding IsWarnStatusText}"
+                                         FontSize="11.5"
                                          FontWeight="Medium"
-                                         Foreground="{DynamicResource DotWarnBrush}" />
-                            </Border>
-                          </Panel>
-                        </Grid>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
-                </ScrollViewer>
-              </Border>
-            </StackPanel>
+                                         Foreground="{DynamicResource DotWarnBrush}"
+                                         VerticalAlignment="Center" />
+                            </Panel>
+                          </Border>
+                        </StackPanel>
+                      </Grid>
+                    </StackPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </ScrollViewer>
           </Border>
 
-          <!-- EQUAL 50/50 TWIN CHOICE CARDS -->
+          <!-- EQUAL 50/50 TWIN CHOICE CARDS (APP LAUNCH MODE DIALOG RHYTHM) -->
           <Grid x:Name="BlockingChoiceCardsGrid"
                 IsVisible="{Binding HasRemainingBlockers}"
                 ColumnDefinitions="*,10,*">
 
-            <!-- LEFT CARD: CLONE AS NEW TEMPLATE -->
+            <!-- LEFT CARD: CLONE TEMPLATE -->
             <Button x:Name="BlockingCloneChoiceTile"
                     Grid.Column="0"
                     Classes="AppChoiceTile"
                     Classes.Active="{Binding IsCloneSelected}"
                     IsEnabled="{Binding !IsBusy}"
                     Command="{Binding SelectCloneChoiceCommand}">
-              <StackPanel Spacing="7">
-                <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+              <StackPanel Spacing="5">
+                <Grid ColumnDefinitions="Auto,7,*">
                   <controls:SvgIcon Grid.Column="0"
                                     Kind="Copy"
-                                    IconSize="17"
+                                    IconSize="15"
                                     VerticalAlignment="Center" />
-                  <Border Grid.Column="2"
-                          IsVisible="{Binding IsCloneRecommended}"
-                          CornerRadius="4"
-                          Background="{DynamicResource AccentSoftBrush}"
-                          Padding="6,1.5"
-                          VerticalAlignment="Center">
-                    <TextBlock Text="{Binding TemplateBlockingRecommendedBadge, Source={x:Static loc:Loc.Instance}}"
-                               FontSize="10.5"
-                               FontWeight="Medium"
-                               Foreground="{DynamicResource AccentTextBrush}" />
-                  </Border>
+                  <TextBlock Grid.Column="2"
+                             Text="{Binding TemplateBlockingCloneTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
                 </Grid>
-
-                <TextBlock Text="{Binding TemplateBlockingCloneTitle, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="13"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource InkBrush}"
-                           TextWrapping="Wrap" />
-
-                <TextBlock Text="{Binding CloneCardDescription}"
+                <TextBlock Text="{Binding TemplateBlockingCloneSub, Source={x:Static loc:Loc.Instance}}"
                            FontSize="11.5"
-                           LineHeight="17.5"
                            Foreground="{DynamicResource InkSecondaryBrush}"
                            TextWrapping="Wrap" />
               </StackPanel>
@@ -331,118 +285,53 @@
                     ToolTip.ShowOnDisabled="True"
                     ToolTip.Tip="{Binding CleanDisabledTooltip}"
                     Command="{Binding SelectCleanChoiceCommand}">
-              <StackPanel Spacing="7">
-                <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+              <StackPanel Spacing="5">
+                <Grid ColumnDefinitions="Auto,7,*">
                   <controls:SvgIcon Grid.Column="0"
                                     Kind="{Binding CleanCardIconKind}"
-                                    IconSize="17"
+                                    IconSize="15"
                                     VerticalAlignment="Center" />
-                  <Border Grid.Column="2"
-                          IsVisible="{Binding IsCleanRecommended}"
-                          CornerRadius="4"
-                          Background="{DynamicResource AccentSoftBrush}"
-                          Padding="6,1.5"
-                          VerticalAlignment="Center">
-                    <TextBlock Text="{Binding TemplateBlockingRecommendedBadge, Source={x:Static loc:Loc.Instance}}"
-                               FontSize="10.5"
-                               FontWeight="Medium"
-                               Foreground="{DynamicResource AccentTextBrush}" />
-                  </Border>
-                  <Border Grid.Column="2"
-                          IsVisible="{Binding ShowCleanIrreversibleBadge}"
-                          CornerRadius="4"
-                          Background="{DynamicResource DangerSoftBrush}"
-                          Padding="6,1.5"
-                          VerticalAlignment="Center">
-                    <TextBlock Text="{Binding TemplateBlockingIrreversibleBadge, Source={x:Static loc:Loc.Instance}}"
-                               FontSize="10.5"
-                               FontWeight="Medium"
-                               Foreground="{DynamicResource DangerBrush}" />
-                  </Border>
+                  <TextBlock Grid.Column="2"
+                             Text="{Binding CleanCardTitle}"
+                             FontSize="13"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
                 </Grid>
-
-                <TextBlock Text="{Binding CleanCardTitle}"
-                           FontSize="13"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource InkBrush}"
-                           TextWrapping="Wrap" />
-
-                <TextBlock Text="{Binding CleanCardDescription}"
+                <TextBlock Text="{Binding CleanCardSubtitle}"
                            FontSize="11.5"
-                           LineHeight="17.5"
                            Foreground="{DynamicResource InkSecondaryBrush}"
                            TextWrapping="Wrap" />
               </StackPanel>
             </Button>
           </Grid>
 
-          <!-- PROGRESSIVE PANEL 1: EDITABLE CLONE TEMPLATE NAME -->
-          <Border x:Name="BlockingCloneNamePanel"
-                  Classes="PersistentRevealPanel"
-                  IsVisible="{Binding ShowCloneNamePanel}"
-                  CornerRadius="8"
-                  Background="{DynamicResource SubtleBgBrush}"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="1"
-                  Padding="14,11">
-            <StackPanel Spacing="7">
-              <Grid ColumnDefinitions="*,Auto">
-                <TextBlock Grid.Column="0"
-                           Text="{Binding TemplateBlockingCloneNameLabel, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12"
-                           FontWeight="Medium"
-                           Foreground="{DynamicResource InkSecondaryBrush}"
-                           VerticalAlignment="Center" />
-                <TextBlock Grid.Column="1"
-                           Text="{Binding TemplateBlockingCloneDeferredHint, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="11"
-                           Foreground="{DynamicResource InkMutedBrush}"
-                           VerticalAlignment="Center" />
-              </Grid>
-              <TextBox x:Name="BlockingCloneNameBox"
-                       Classes="Field"
-                       MaxLength="120"
-                       IsEnabled="{Binding !IsBusy}"
-                       Text="{Binding CloneTemplateName, Mode=TwoWay}"
-                       PlaceholderText="{Binding AppsWizardTemplateNamePlaceholder, Source={x:Static loc:Loc.Instance}}" />
-            </StackPanel>
-          </Border>
+          <!-- INLINE BARE CLONE NAME ROW (ZERO OUTER BOX) -->
+          <Grid x:Name="BlockingCloneNamePanel"
+                Classes="PersistentRevealPanel"
+                IsVisible="{Binding ShowCloneNamePanel}"
+                ColumnDefinitions="Auto,10,*,6,Auto"
+                VerticalAlignment="Center">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding TemplateBlockingCloneNameLabel, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource InkSecondaryBrush}"
+                       VerticalAlignment="Center" />
+            <TextBox x:Name="BlockingCloneNameBox"
+                     Grid.Column="2"
+                     Classes="Field"
+                     MaxLength="120"
+                     IsEnabled="{Binding !IsBusy}"
+                     Text="{Binding CloneTemplateName, Mode=TwoWay}"
+                     PlaceholderText="{Binding AppsWizardTemplateNamePlaceholder, Source={x:Static loc:Loc.Instance}}" />
+            <controls:InfoTip x:Name="BlockingCloneDeferredInfoTip"
+                              Grid.Column="4"
+                              Tip="{Binding TemplateBlockingCloneDeferredTip, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
 
-          <!-- PROGRESSIVE PANEL 2: IRREVERSIBLE PERSISTENT SANDBOX DESTROY ACKNOWLEDGMENT -->
-          <Border x:Name="BlockingDangerAckPanel"
-                  Classes="PersistentRevealPanel"
-                  IsVisible="{Binding ShowDangerAckPanel}"
-                  CornerRadius="8"
-                  Background="{DynamicResource DangerSoftBrush}"
-                  BorderBrush="{DynamicResource ToastErrorBorderBrush}"
-                  BorderThickness="1"
-                  Padding="14,11">
-            <StackPanel Spacing="8">
-              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="7" VerticalAlignment="Center">
-                <controls:SvgIcon Grid.Column="0"
-                                  Kind="AlertTriangle"
-                                  IconSize="14"
-                                  Foreground="{DynamicResource DangerBrush}"
-                                  VerticalAlignment="Center" />
-                <TextBlock Grid.Column="1"
-                           Text="{Binding TemplateBlockingDangerWarningTitle, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource DangerBrush}"
-                           TextWrapping="Wrap"
-                           VerticalAlignment="Center" />
-              </Grid>
-              <CheckBox x:Name="BlockingDangerAckCheckBox"
-                        IsEnabled="{Binding !IsBusy}"
-                        IsChecked="{Binding DangerAcknowledged, Mode=TwoWay}"
-                        FontSize="12">
-                <TextBlock Text="{Binding DangerAckCheckboxLabel}"
-                           TextWrapping="Wrap" />
-              </CheckBox>
-            </StackPanel>
-          </Border>
-
-          <!-- INLINE ERROR CALLOUT (IF CLEANUP FAILED) -->
+          <!-- INLINE ERROR CALLOUT (ONLY IF CLEANUP FAILED) -->
           <Border x:Name="BlockingErrorCallout"
                   IsVisible="{Binding HasError}"
                   CornerRadius="8"
@@ -468,64 +357,81 @@
         </StackPanel>
       </ScrollViewer>
 
-      <!-- FOOTER -->
+      <!-- FOOTER WITH INTEGRATED DANGER ACKNOWLEDGMENT -->
       <Border Grid.Row="2"
               Padding="20,12"
               CornerRadius="0,0,11,11"
               Background="{DynamicResource SubtleBgBrush}"
               BorderBrush="{DynamicResource LineBrush}"
               BorderThickness="0,1,0,0">
-        <StackPanel Orientation="Horizontal"
-                    HorizontalAlignment="Right"
-                    Spacing="8">
-          <Button x:Name="BlockingCancelButton"
-                  Classes="BtnQuiet"
-                  IsEnabled="{Binding CanClose}"
-                  Command="{Binding CancelCommand}"
-                  Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" VerticalAlignment="Center">
+          <CheckBox x:Name="BlockingDangerAckCheckBox"
+                    Grid.Column="0"
+                    IsVisible="{Binding ShowDangerAckPanel}"
+                    IsEnabled="{Binding !IsBusy}"
+                    IsChecked="{Binding DangerAcknowledged, Mode=TwoWay}"
+                    VerticalAlignment="Center">
+            <TextBlock Text="{Binding TemplateBlockingDangerAckShort, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource DangerBrush}"
+                       TextWrapping="Wrap" />
+          </CheckBox>
 
-          <Button x:Name="BlockingConfirmPrimaryButton"
-                  Classes="BtnPrimary"
-                  IsVisible="{Binding ShowPrimaryNormalButton}"
-                  IsEnabled="{Binding CanConfirm}"
-                  Command="{Binding ConfirmCommand}">
-            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-              <Panel Width="13" Height="13" IsVisible="{Binding IsBusy}" VerticalAlignment="Center">
-                <Ellipse Width="13" Height="13" Stroke="#55FFFFFF" StrokeThickness="1.7" />
-                <Arc Classes="OnboardingSpinner"
-                     Width="13"
-                     Height="13"
-                     StartAngle="0"
-                     SweepAngle="105"
-                     Stroke="#FFFFFF"
-                     StrokeThickness="1.7"
-                     StrokeLineCap="Round" />
-              </Panel>
-              <TextBlock Text="{Binding PrimaryActionLabel}" VerticalAlignment="Center" />
-            </StackPanel>
-          </Button>
+          <StackPanel Grid.Column="1"
+                      Orientation="Horizontal"
+                      HorizontalAlignment="Right"
+                      Spacing="8"
+                      VerticalAlignment="Center">
+            <Button x:Name="BlockingCancelButton"
+                    Classes="BtnQuiet"
+                    IsEnabled="{Binding CanClose}"
+                    Command="{Binding CancelCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
 
-          <Button x:Name="BlockingConfirmDangerButton"
-                  Classes="BtnDanger"
-                  IsVisible="{Binding ShowPrimaryDangerButton}"
-                  IsEnabled="{Binding CanConfirm}"
-                  Command="{Binding ConfirmCommand}">
-            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-              <Panel Width="13" Height="13" IsVisible="{Binding IsBusy}" VerticalAlignment="Center">
-                <Ellipse Width="13" Height="13" Stroke="#55FFFFFF" StrokeThickness="1.7" />
-                <Arc Classes="OnboardingSpinner"
-                     Width="13"
-                     Height="13"
-                     StartAngle="0"
-                     SweepAngle="105"
-                     Stroke="#FFFFFF"
-                     StrokeThickness="1.7"
-                     StrokeLineCap="Round" />
-              </Panel>
-              <TextBlock Text="{Binding PrimaryActionLabel}" VerticalAlignment="Center" />
-            </StackPanel>
-          </Button>
-        </StackPanel>
+            <Button x:Name="BlockingConfirmPrimaryButton"
+                    Classes="BtnPrimary"
+                    IsVisible="{Binding ShowPrimaryNormalButton}"
+                    IsEnabled="{Binding CanConfirm}"
+                    Command="{Binding ConfirmCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                <Panel Width="13" Height="13" IsVisible="{Binding IsBusy}" VerticalAlignment="Center">
+                  <Ellipse Width="13" Height="13" Stroke="#55FFFFFF" StrokeThickness="1.7" />
+                  <Arc Classes="OnboardingSpinner"
+                       Width="13"
+                       Height="13"
+                       StartAngle="0"
+                       SweepAngle="105"
+                       Stroke="#FFFFFF"
+                       StrokeThickness="1.7"
+                       StrokeLineCap="Round" />
+                </Panel>
+                <TextBlock Text="{Binding PrimaryActionLabel}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="BlockingConfirmDangerButton"
+                    Classes="BtnDanger"
+                    IsVisible="{Binding ShowPrimaryDangerButton}"
+                    IsEnabled="{Binding CanConfirm}"
+                    Command="{Binding ConfirmCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
+                <Panel Width="13" Height="13" IsVisible="{Binding IsBusy}" VerticalAlignment="Center">
+                  <Ellipse Width="13" Height="13" Stroke="#55FFFFFF" StrokeThickness="1.7" />
+                  <Arc Classes="OnboardingSpinner"
+                       Width="13"
+                       Height="13"
+                       StartAngle="0"
+                       SweepAngle="105"
+                       Stroke="#FFFFFF"
+                       StrokeThickness="1.7"
+                       StrokeLineCap="Round" />
+                </Panel>
+                <TextBlock Text="{Binding PrimaryActionLabel}" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+          </StackPanel>
+        </Grid>
       </Border>
     </Grid>
   </Border>

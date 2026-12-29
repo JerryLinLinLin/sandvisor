@@ -924,7 +924,7 @@
             PointerPressed="OnTemplateBlockingBackdropPointerPressed">
       <ContentControl x:Name="TemplateBlockingHost"
                       HorizontalAlignment="Stretch"
-                      MaxWidth="544"
+                      MaxWidth="476"
                       VerticalAlignment="Center" />
     </Border>
 

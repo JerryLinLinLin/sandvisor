@@ -1439,10 +1439,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "blocking_step1_clean_zh_light.png");
 
-            // 2. Scenario A (Ephemeral Only): Clean card is recommended & selected by default -> Close & Next stops both ephemeral sandboxes and advances to Step 2!
-            // Also pick a 2nd uninstalled app temporarily to verify multi-app CloneCardDescription refreshes cleanly on live locale switch!
-            AddAppStoreCardViewModel secondUninstalledCard = viewModel.Apps.WizardStoreCards.Where(c => !c.IsAlreadyInstalled).Skip(1).First();
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(secondUninstalledCard);
+            // 2. Scenario A (Ephemeral Only): Clean card is selected by default -> Close & Next stops both ephemeral sandboxes and advances to Step 2!
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
             Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
@@ -1450,18 +1447,25 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.NotNull(dialogView);
 
             TemplateBlockingDialogViewModel dlg = viewModel.Apps.TemplateBlockingDialog;
-            Assert.Contains("等 2 款应用", dlg.CloneCardDescription, StringComparison.Ordinal);
+            Assert.Equal(TemplateBlockingKind.EphemeralOnly, dlg.BlockingKind);
+            Assert.True(dlg.IsCleanSelected);
+            Assert.False(dlg.ShowDangerAckPanel);
+            Assert.False(dlg.ShowCloneNamePanel);
+            Assert.True(dlg.CanConfirm);
+            Assert.Equal(2, dlg.BlockingSandboxes.Count);
+            Assert.False(dlg.BlockingSandboxes[0].ShowTopDivider);
+            Assert.True(dlg.BlockingSandboxes[1].ShowTopDivider);
 
-            // Live language switch refreshes dialog titles, multi-app action subject, & status labels immediately!
+            // Live language switch refreshes dialog titles, card captions, & status labels immediately!
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             PumpUi(window);
             Assert.Contains("Can't modify", dlg.HeaderTitle, StringComparison.Ordinal);
-            Assert.Contains("2 apps total", dlg.CloneCardDescription, StringComparison.Ordinal);
             Assert.Equal("Close & Next", dlg.PrimaryActionLabel);
+            Assert.Equal("Running", dlg.BlockingSandboxes[0].StatusShortText);
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
             PumpUi(window);
-            Assert.Equal("关闭并下一步", dlg.PrimaryActionLabel);
-            Assert.Contains("等 2 款应用", dlg.CloneCardDescription, StringComparison.Ordinal);
+            Assert.Equal("关闭并继续", dlg.PrimaryActionLabel);
+            Assert.Equal("运行中", dlg.BlockingSandboxes[0].StatusShortText);
 
             // Pressing Escape dismisses ONLY TemplateBlockingDialog and keeps AddAppWizardModalView open on Step 1!
             window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
@@ -1470,18 +1474,10 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Apps.IsAddAppWizardOpen);
             Assert.Equal(1, viewModel.Apps.WizardStep);
 
-            // Deselect 2nd card and reopen Scenario A for single-app clean screenshots & confirmation!
-            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(secondUninstalledCard);
+            // Reopen Scenario A for clean Light/Dark screenshots & confirmation!
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
             Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
-            Assert.Equal(TemplateBlockingKind.EphemeralOnly, dlg.BlockingKind);
-            Assert.True(dlg.IsCleanSelected);
-            Assert.True(dlg.IsCleanRecommended);
-            Assert.False(dlg.ShowDangerAckPanel);
-            Assert.False(dlg.ShowCloneNamePanel);
-            Assert.True(dlg.CanConfirm);
-            Assert.Equal(2, dlg.BlockingSandboxes.Count);
 
             CaptureIfRequested(window, screenshotDir, "blocking_ephemeral_zh_light.png");
             if (Application.Current is not null)
@@ -1529,7 +1525,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             await viewModel.RefreshStateAsync();
             PumpUi(window);
             Assert.True(dlg.HasNoRemainingBlockers);
-            Assert.Equal("继续下一步", dlg.PrimaryActionLabel);
+            Assert.Equal("继续", dlg.PrimaryActionLabel);
 
             // Confirming from Step 2 race-recheck MUST complete ConfirmCommand immediately (never trapping ConfirmCommand while Step 3 runs).
             await dlg.ConfirmCommand.ExecuteAsync(null);
@@ -1556,16 +1552,16 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
             Assert.Equal(TemplateBlockingKind.PersistentOnly, dlg.BlockingKind);
             Assert.True(dlg.IsCloneSelected);
-            Assert.True(dlg.IsCloneRecommended);
             Assert.True(dlg.ShowCloneNamePanel);
-            Assert.True(dlg.ShowCleanIrreversibleBadge);
             Assert.False(dlg.ShowDangerAckPanel);
 
-            // Expand details to inspect disk size, bound app, and snapshot count.
-            dlg.ToggleDetailsCommand.Execute(null);
-            PumpUi(window);
-            Assert.True(dlg.IsDetailsExpanded);
-            Assert.Contains(dlg.BlockingSandboxes, s => s.Name == "工作 Chrome" && s.DetailText.Contains("Visual Studio Code", StringComparison.Ordinal));
+            // Verify single-layer compact icon metrics: bound app tooltip, snapshot count, disk size, and hibernated state.
+            TemplateBlockingSandboxItem workChromeRow = dlg.BlockingSandboxes.Single(s => s.Name == "工作 Chrome");
+            Assert.True(workChromeRow.HasBoundApp);
+            Assert.Contains("Visual Studio Code", workChromeRow.BoundAppTooltip, StringComparison.Ordinal);
+            Assert.True(workChromeRow.HasSnapshots);
+            Assert.Equal("2", workChromeRow.SnapshotCountText);
+            Assert.True(workChromeRow.HasDiskSize);
             Assert.Contains(dlg.BlockingSandboxes, s => s.Name == "财务环境" && s.Status == TemplateBlockingSandboxStatus.SavedState);
             CaptureIfRequested(window, screenshotDir, "blocking_persistent_clone_zh_light.png");
 
@@ -1708,9 +1704,30 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.False(dlg.CanSelectClean);
             Assert.True(dlg.IsCloneSelected);
             Assert.False(string.IsNullOrWhiteSpace(dlg.CleanDisabledTooltip));
-            dlg.ToggleDetailsCommand.Execute(null);
-            PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "blocking_protected_zh_light.png");
+
+            // 6b. Regression: releasing forensic hold live while the dialog stays open must notify IsDotGreen so the status dot reappears!
+            TemplateBlockingSandboxItem forensicItem = dlg.BlockingSandboxes.Single(s => s.SandboxId == "eph-forensic-01");
+            Assert.True(forensicItem.IsLockStatus);
+            Assert.False(forensicItem.IsDotGreen);
+            bool dotGreenNotified = false;
+            forensicItem.PropertyChanged += (_, args) =>
+            {
+                if (string.Equals(args.PropertyName, nameof(TemplateBlockingSandboxItem.IsDotGreen), StringComparison.Ordinal))
+                {
+                    dotGreenNotified = true;
+                }
+            };
+
+            int forensicIndex = running.FindIndex(r => r.SandboxId == "eph-forensic-01");
+            running[forensicIndex] = running[forensicIndex] with { IsForensicHoldActive = false };
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.True(forensicItem.CanClear);
+            Assert.False(forensicItem.IsLockStatus);
+            Assert.True(forensicItem.IsDotGreen);
+            Assert.True(dotGreenNotified);
 
             // 7. Regression: deleting all templates while blocking dialog is open closes dialog AND switches Step 1 cleanly to New Template tab!
             currentState = currentState with { Templates = [] };

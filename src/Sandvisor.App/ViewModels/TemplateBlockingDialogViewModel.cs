@@ -67,39 +67,47 @@ public sealed partial class TemplateBlockingSandboxItem : ObservableObject
     public bool IsPersistent { get; }
 
     [ObservableProperty]
+    public partial bool ShowTopDivider { get; set; }
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsDotGreen))]
     [NotifyPropertyChangedFor(nameof(IsDotBlue))]
     [NotifyPropertyChangedFor(nameof(IsDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsDotOff))]
     [NotifyPropertyChangedFor(nameof(IsLockStatus))]
     [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
-    [NotifyPropertyChangedFor(nameof(StatusBadgeText))]
-    [NotifyPropertyChangedFor(nameof(IsWarnBadge))]
-    [NotifyPropertyChangedFor(nameof(IsNeutralBadge))]
-    [NotifyPropertyChangedFor(nameof(DetailText))]
-    [NotifyPropertyChangedFor(nameof(HasDetailText))]
+    [NotifyPropertyChangedFor(nameof(StatusShortText))]
+    [NotifyPropertyChangedFor(nameof(IsWarnStatusText))]
+    [NotifyPropertyChangedFor(nameof(IsNormalStatusText))]
+    [NotifyPropertyChangedFor(nameof(StatusTooltip))]
     public partial TemplateBlockingSandboxStatus Status { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsDotGreen))]
+    [NotifyPropertyChangedFor(nameof(IsDotBlue))]
+    [NotifyPropertyChangedFor(nameof(IsDotWarn))]
+    [NotifyPropertyChangedFor(nameof(IsDotOff))]
     [NotifyPropertyChangedFor(nameof(IsLockStatus))]
     [NotifyPropertyChangedFor(nameof(ShowStatusDot))]
-    [NotifyPropertyChangedFor(nameof(DetailText))]
-    [NotifyPropertyChangedFor(nameof(HasDetailText))]
+    [NotifyPropertyChangedFor(nameof(IsWarnStatusText))]
+    [NotifyPropertyChangedFor(nameof(IsNormalStatusText))]
+    [NotifyPropertyChangedFor(nameof(StatusTooltip))]
     public partial bool CanClear { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DetailText))]
-    [NotifyPropertyChangedFor(nameof(HasDetailText))]
+    [NotifyPropertyChangedFor(nameof(DiskSizeText))]
+    [NotifyPropertyChangedFor(nameof(HasDiskSize))]
     public partial long? DiskSizeBytes { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DetailText))]
-    [NotifyPropertyChangedFor(nameof(HasDetailText))]
+    [NotifyPropertyChangedFor(nameof(HasSnapshots))]
+    [NotifyPropertyChangedFor(nameof(SnapshotCountText))]
+    [NotifyPropertyChangedFor(nameof(SnapshotsTooltip))]
     public partial int SnapshotCount { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DetailText))]
-    [NotifyPropertyChangedFor(nameof(HasDetailText))]
+    [NotifyPropertyChangedFor(nameof(HasBoundApp))]
+    [NotifyPropertyChangedFor(nameof(BoundAppTooltip))]
     public partial string? BoundAppName { get; set; }
 
     public bool IsLockStatus => !CanClear || Status is TemplateBlockingSandboxStatus.ForensicHold or TemplateBlockingSandboxStatus.OtherUser;
@@ -114,69 +122,61 @@ public sealed partial class TemplateBlockingSandboxItem : ObservableObject
 
     public bool IsDotOff => ShowStatusDot && Status == TemplateBlockingSandboxStatus.Stopped;
 
-    public bool IsWarnBadge => IsPersistent || Status is TemplateBlockingSandboxStatus.ForensicHold or TemplateBlockingSandboxStatus.OtherUser;
+    public bool IsWarnStatusText => !CanClear || Status is TemplateBlockingSandboxStatus.ForensicHold or TemplateBlockingSandboxStatus.OtherUser;
 
-    public bool IsNeutralBadge => !IsWarnBadge;
+    public bool IsNormalStatusText => !IsWarnStatusText;
 
-    public string CompactKindText => IsPersistent
-        ? Loc.Instance.TemplateBlockingKindPersistentShort
-        : Loc.Instance.TemplateBlockingKindEphemeralShort;
+    public IconKind KindIconKind => IsPersistent ? IconKind.Box : IconKind.Hourglass;
 
-    public string StatusBadgeText => (IsPersistent, Status) switch
+    public string KindTooltip => IsPersistent
+        ? Loc.Instance.TemplateBlockingKindPersistentTip
+        : Loc.Instance.TemplateBlockingKindEphemeralTip;
+
+    public string StatusShortText => Status switch
     {
-        (false, TemplateBlockingSandboxStatus.Running) => Loc.Instance.TemplateBlockingStatusEphemeralRunning,
-        (false, TemplateBlockingSandboxStatus.Draining) => Loc.Instance.TemplateBlockingStatusEphemeralCleaning,
-        (false, TemplateBlockingSandboxStatus.Starting) => Loc.Instance.TemplateBlockingStatusEphemeralStarting,
-        (false, TemplateBlockingSandboxStatus.ForensicHold) => Loc.Instance.TemplateBlockingStatusEphemeralForensic,
-        (true, TemplateBlockingSandboxStatus.Running) => Loc.Instance.TemplateBlockingStatusPersistentRunning,
-        (true, TemplateBlockingSandboxStatus.SavedState) => Loc.Instance.TemplateBlockingStatusPersistentSaved,
-        (true, TemplateBlockingSandboxStatus.ForensicHold) => Loc.Instance.TemplateBlockingStatusPersistentForensic,
-        (true, TemplateBlockingSandboxStatus.OtherUser) => Loc.Instance.TemplateBlockingStatusPersistentOtherUser,
-        _ => Loc.Instance.TemplateBlockingStatusPersistentStopped,
+        TemplateBlockingSandboxStatus.Running => Loc.Instance.TemplateBlockingStateRunning,
+        TemplateBlockingSandboxStatus.Draining => Loc.Instance.TemplateBlockingStateCleaning,
+        TemplateBlockingSandboxStatus.Starting => Loc.Instance.TemplateBlockingStateStarting,
+        TemplateBlockingSandboxStatus.SavedState => Loc.Instance.TemplateBlockingStateHibernated,
+        TemplateBlockingSandboxStatus.ForensicHold => Loc.Instance.TemplateBlockingStateForensic,
+        TemplateBlockingSandboxStatus.OtherUser => Loc.Instance.TemplateBlockingStateOtherUser,
+        _ => Loc.Instance.TemplateBlockingStateStopped,
     };
 
-    public string DetailText
+    public string StatusTooltip => Status switch
     {
-        get
-        {
-            if (Status == TemplateBlockingSandboxStatus.ForensicHold)
-            {
-                return Loc.Instance.TemplateBlockingReasonForensicHold;
-            }
+        TemplateBlockingSandboxStatus.ForensicHold => Loc.Instance.TemplateBlockingReasonForensicHold,
+        TemplateBlockingSandboxStatus.OtherUser => Loc.Instance.TemplateBlockingReasonOtherUser,
+        _ => StatusShortText,
+    };
 
-            if (Status == TemplateBlockingSandboxStatus.OtherUser)
-            {
-                return Loc.Instance.TemplateBlockingReasonOtherUser;
-            }
+    public bool HasDiskSize => DiskSizeBytes is > 0;
 
-            List<string> parts = [];
-            if (DiskSizeBytes is > 0)
-            {
-                parts.Add(HostPrerequisiteEvaluator.FormatBytes((ulong)DiskSizeBytes.Value));
-            }
+    public string DiskSizeText => DiskSizeBytes is > 0
+        ? HostPrerequisiteEvaluator.FormatBytes((ulong)DiskSizeBytes.Value)
+        : string.Empty;
 
-            if (!string.IsNullOrWhiteSpace(BoundAppName))
-            {
-                parts.Add(Loc.FormatApp("TemplateBlocking.MetaBoundAppFormat", BoundAppName));
-            }
+    public bool HasSnapshots => SnapshotCount > 0;
 
-            if (SnapshotCount > 0)
-            {
-                parts.Add(Loc.FormatApp("TemplateBlocking.MetaSnapshotsFormat", SnapshotCount));
-            }
+    public string SnapshotCountText => SnapshotCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
-            return parts.Count > 0 ? string.Join(Loc.Instance.TemplateBlockingMetaSeparator, parts) : string.Empty;
-        }
-    }
+    public string SnapshotsTooltip => HasSnapshots
+        ? Loc.FormatApp("TemplateBlocking.MetaSnapshotsFormat", SnapshotCount)
+        : string.Empty;
 
-    public bool HasDetailText => !string.IsNullOrWhiteSpace(DetailText);
+    public bool HasBoundApp => !string.IsNullOrWhiteSpace(BoundAppName);
+
+    public string BoundAppTooltip => HasBoundApp
+        ? Loc.FormatApp("TemplateBlocking.MetaBoundAppFormat", BoundAppName!)
+        : string.Empty;
 
     public void RefreshLocalizedText()
     {
-        OnPropertyChanged(nameof(CompactKindText));
-        OnPropertyChanged(nameof(StatusBadgeText));
-        OnPropertyChanged(nameof(DetailText));
-        OnPropertyChanged(nameof(HasDetailText));
+        OnPropertyChanged(nameof(KindTooltip));
+        OnPropertyChanged(nameof(StatusShortText));
+        OnPropertyChanged(nameof(StatusTooltip));
+        OnPropertyChanged(nameof(SnapshotsTooltip));
+        OnPropertyChanged(nameof(BoundAppTooltip));
     }
 }
 
@@ -198,7 +198,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
 
     private Func<TemplateBlockingResolution, Task>? _onResolvedAsync;
     private string _templateId = string.Empty;
-    private Func<string>? _actionSubjectProvider;
 
     public TemplateBlockingDialogViewModel(
         ISandvisorBackendClient backend,
@@ -228,8 +227,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HeaderTitle))]
-    [NotifyPropertyChangedFor(nameof(CloneCardDescription))]
-    [NotifyPropertyChangedFor(nameof(CleanCardDescription))]
     [NotifyPropertyChangedFor(nameof(ReleasedNoticeText))]
     public partial string TemplateName { get; set; } = string.Empty;
 
@@ -237,21 +234,16 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasRemainingBlockers))]
     [NotifyPropertyChangedFor(nameof(HasNoRemainingBlockers))]
     [NotifyPropertyChangedFor(nameof(HeaderTitle))]
-    [NotifyPropertyChangedFor(nameof(HeaderSubtitle))]
     [NotifyPropertyChangedFor(nameof(CanSelectClean))]
     [NotifyPropertyChangedFor(nameof(CleanDisabledTooltip))]
     [NotifyPropertyChangedFor(nameof(IsCloneSelected))]
     [NotifyPropertyChangedFor(nameof(IsCleanSelected))]
     [NotifyPropertyChangedFor(nameof(IsCleanDangerSelected))]
-    [NotifyPropertyChangedFor(nameof(IsCloneRecommended))]
-    [NotifyPropertyChangedFor(nameof(IsCleanRecommended))]
-    [NotifyPropertyChangedFor(nameof(ShowCleanIrreversibleBadge))]
     [NotifyPropertyChangedFor(nameof(CleanCardIconKind))]
     [NotifyPropertyChangedFor(nameof(CleanCardTitle))]
-    [NotifyPropertyChangedFor(nameof(CleanCardDescription))]
+    [NotifyPropertyChangedFor(nameof(CleanCardSubtitle))]
     [NotifyPropertyChangedFor(nameof(ShowCloneNamePanel))]
     [NotifyPropertyChangedFor(nameof(ShowDangerAckPanel))]
-    [NotifyPropertyChangedFor(nameof(DangerAckCheckboxLabel))]
     [NotifyPropertyChangedFor(nameof(ShowPrimaryNormalButton))]
     [NotifyPropertyChangedFor(nameof(ShowPrimaryDangerButton))]
     [NotifyPropertyChangedFor(nameof(PrimaryActionLabel))]
@@ -277,11 +269,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanConfirm))]
     public partial bool DangerAcknowledged { get; set; }
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DetailsToggleLabel))]
-    [NotifyPropertyChangedFor(nameof(DetailsToggleIconKind))]
-    public partial bool IsDetailsExpanded { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanClose))]
@@ -319,12 +306,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
 
     public bool HasPersistentBlockers => CountClearablePersistent() > 0;
 
-    public bool IsCloneRecommended => HasRemainingBlockers && BlockingKind != TemplateBlockingKind.EphemeralOnly;
-
-    public bool IsCleanRecommended => BlockingKind == TemplateBlockingKind.EphemeralOnly;
-
-    public bool ShowCleanIrreversibleBadge => BlockingKind is TemplateBlockingKind.PersistentOnly or TemplateBlockingKind.Mixed;
-
     public IconKind CleanCardIconKind => BlockingKind switch
     {
         TemplateBlockingKind.EphemeralOnly => IconKind.Power,
@@ -336,30 +317,7 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         ? Loc.FormatApp("TemplateBlocking.TitleReleasedFormat", TemplateName)
         : Loc.FormatApp("TemplateBlocking.TitleFormat", TemplateName);
 
-    public string HeaderSubtitle => HasNoRemainingBlockers
-        ? Loc.Instance.TemplateBlockingSubtitleReleased
-        : Loc.FormatApp("TemplateBlocking.SubtitleFormat", BlockingSandboxes.Count);
-
     public string ReleasedNoticeText => Loc.FormatApp("TemplateBlocking.ReleasedNoticeFormat", TemplateName);
-
-    public string DetailsToggleLabel => IsDetailsExpanded
-        ? Loc.Instance.TemplateBlockingHideDetails
-        : Loc.Instance.TemplateBlockingShowDetails;
-
-    public IconKind DetailsToggleIconKind => IsDetailsExpanded
-        ? IconKind.ChevronDown
-        : IconKind.ChevronRight;
-
-    public string CloneCardDescription
-    {
-        get
-        {
-            string subject = _actionSubjectProvider?.Invoke()?.Trim() ?? string.Empty;
-            return string.IsNullOrWhiteSpace(subject)
-                ? Loc.FormatApp("TemplateBlocking.CloneDescGenericFormat", TemplateName)
-                : Loc.FormatApp("TemplateBlocking.CloneDescFormat", TemplateName, subject);
-        }
-    }
 
     public string CleanCardTitle => BlockingKind switch
     {
@@ -369,28 +327,24 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         _ => Loc.Instance.TemplateBlockingCleanTitlePersistent,
     };
 
-    public string CleanCardDescription
+    public string CleanCardSubtitle
     {
         get
         {
             int ephemeralCount = CountClearableEphemeral();
             int persistentCount = CountClearablePersistent();
-            int protectedCount = CountProtected();
             return BlockingKind switch
             {
                 TemplateBlockingKind.EphemeralOnly => Loc.FormatApp(
-                    "TemplateBlocking.CleanDescEphemeralFormat",
-                    ephemeralCount,
-                    TemplateName),
-                TemplateBlockingKind.Protected => Loc.FormatApp(
-                    "TemplateBlocking.CleanDescProtectedFormat",
-                    protectedCount),
+                    "TemplateBlocking.CleanSubEphemeralFormat",
+                    ephemeralCount),
+                TemplateBlockingKind.Protected => Loc.Instance.TemplateBlockingCleanSubProtected,
                 TemplateBlockingKind.Mixed => Loc.FormatApp(
-                    "TemplateBlocking.CleanDescMixedFormat",
+                    "TemplateBlocking.CleanSubMixedFormat",
                     ephemeralCount,
                     persistentCount),
                 _ => Loc.FormatApp(
-                    "TemplateBlocking.CleanDescPersistentFormat",
+                    "TemplateBlocking.CleanSubPersistentFormat",
                     persistentCount),
             };
         }
@@ -399,10 +353,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
     public bool ShowCloneNamePanel => IsCloneSelected;
 
     public bool ShowDangerAckPanel => IsCleanDangerSelected;
-
-    public string DangerAckCheckboxLabel => Loc.FormatApp(
-        "TemplateBlocking.DangerAckFormat",
-        CountClearablePersistent());
 
     public bool ShowPrimaryDangerButton => IsCleanDangerSelected;
 
@@ -467,7 +417,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         string templateId,
         string templateName,
         string defaultCloneName,
-        Func<string>? actionSubjectProvider,
         IReadOnlyList<TemplateBlockingSandboxItem> blockingSandboxes,
         Func<TemplateBlockingResolution, Task> onResolvedAsync)
     {
@@ -477,19 +426,19 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         ArgumentNullException.ThrowIfNull(onResolvedAsync);
 
         _templateId = templateId;
-        _actionSubjectProvider = actionSubjectProvider;
         _onResolvedAsync = onResolvedAsync;
         TemplateName = templateName;
         CloneTemplateName = NormalizeDefaultCloneName(defaultCloneName, templateName);
         DangerAcknowledged = false;
-        IsDetailsExpanded = false;
         IsBusy = false;
         ErrorMessage = null;
 
         BlockingSandboxes.Clear();
         for (int i = 0; i < blockingSandboxes.Count; i++)
         {
-            BlockingSandboxes.Add(blockingSandboxes[i]);
+            TemplateBlockingSandboxItem item = blockingSandboxes[i];
+            item.ShowTopDivider = i > 0;
+            BlockingSandboxes.Add(item);
         }
 
         TemplateBlockingKind kind = ClassifyKind(BlockingSandboxes);
@@ -508,10 +457,8 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         IsBusy = false;
         ErrorMessage = null;
         DangerAcknowledged = false;
-        IsDetailsExpanded = false;
         _onResolvedAsync = null;
         _templateId = string.Empty;
-        _actionSubjectProvider = null;
         BlockingSandboxes.Clear();
         BlockingKind = TemplateBlockingKind.None;
     }
@@ -547,12 +494,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         }
 
         NotifyComputedCountsChanged();
-    }
-
-    [RelayCommand]
-    private void ToggleDetails()
-    {
-        IsDetailsExpanded = !IsDetailsExpanded;
     }
 
     [RelayCommand]
@@ -759,12 +700,12 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         List<TemplateBlockingSandboxItem> items = [];
         var persistedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Running ephemeral sandboxes referencing this template (sorted first so active ephemeral work is obvious).
         for (int i = 0; i < state.Sandboxes.Count; i++)
         {
             persistedIds.Add(state.Sandboxes[i].Id);
         }
 
+        // 1. Running ephemeral sandboxes referencing this template.
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             RunningSandboxInfo running = runningSandboxes[i];
@@ -887,6 +828,24 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         };
     }
 
+    internal static SoftwareTemplateRecord? FindActiveCompatibleTemplate(
+        SandvisorStateDocument state,
+        string templateId)
+    {
+        for (int i = 0; i < state.Templates.Count; i++)
+        {
+            SoftwareTemplateRecord candidate = state.Templates[i];
+            if (string.Equals(candidate.Id, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                return GuestEnvironmentCompatibility.IsTemplateOutdated(state, candidate)
+                    ? null
+                    : candidate;
+            }
+        }
+
+        return null;
+    }
+
     private void RefreshAfterCleanupAttempt(string targetTemplateId)
     {
         if (!IsOpen || !string.Equals(_templateId, targetTemplateId, StringComparison.OrdinalIgnoreCase))
@@ -975,24 +934,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         NotifyComputedCountsChanged();
     }
 
-    internal static SoftwareTemplateRecord? FindActiveCompatibleTemplate(
-        SandvisorStateDocument state,
-        string templateId)
-    {
-        for (int i = 0; i < state.Templates.Count; i++)
-        {
-            SoftwareTemplateRecord candidate = state.Templates[i];
-            if (string.Equals(candidate.Id, templateId, StringComparison.OrdinalIgnoreCase))
-            {
-                return GuestEnvironmentCompatibility.IsTemplateOutdated(state, candidate)
-                    ? null
-                    : candidate;
-            }
-        }
-
-        return null;
-    }
-
     private void ReconcileBlockingSandboxesInPlace(IReadOnlyList<TemplateBlockingSandboxItem> desired)
     {
         var existingById = new Dictionary<string, TemplateBlockingSandboxItem>(StringComparer.OrdinalIgnoreCase);
@@ -1037,6 +978,11 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
                 BlockingSandboxes.Insert(Math.Min(i, BlockingSandboxes.Count), src);
             }
         }
+
+        for (int i = 0; i < BlockingSandboxes.Count; i++)
+        {
+            BlockingSandboxes[i].ShowTopDivider = i > 0;
+        }
     }
 
     private void NotifyComputedCountsChanged()
@@ -1044,24 +990,16 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         OnPropertyChanged(nameof(HasRemainingBlockers));
         OnPropertyChanged(nameof(HasNoRemainingBlockers));
         OnPropertyChanged(nameof(HeaderTitle));
-        OnPropertyChanged(nameof(HeaderSubtitle));
         OnPropertyChanged(nameof(ReleasedNoticeText));
-        OnPropertyChanged(nameof(DetailsToggleLabel));
-        OnPropertyChanged(nameof(DetailsToggleIconKind));
-        OnPropertyChanged(nameof(CloneCardDescription));
         OnPropertyChanged(nameof(CleanCardTitle));
-        OnPropertyChanged(nameof(CleanCardDescription));
+        OnPropertyChanged(nameof(CleanCardSubtitle));
         OnPropertyChanged(nameof(CleanDisabledTooltip));
         OnPropertyChanged(nameof(HasPersistentBlockers));
         OnPropertyChanged(nameof(IsCloneSelected));
         OnPropertyChanged(nameof(IsCleanSelected));
         OnPropertyChanged(nameof(IsCleanDangerSelected));
-        OnPropertyChanged(nameof(IsCloneRecommended));
-        OnPropertyChanged(nameof(IsCleanRecommended));
-        OnPropertyChanged(nameof(ShowCleanIrreversibleBadge));
         OnPropertyChanged(nameof(ShowCloneNamePanel));
         OnPropertyChanged(nameof(ShowDangerAckPanel));
-        OnPropertyChanged(nameof(DangerAckCheckboxLabel));
         OnPropertyChanged(nameof(ShowPrimaryNormalButton));
         OnPropertyChanged(nameof(ShowPrimaryDangerButton));
         OnPropertyChanged(nameof(PrimaryActionLabel));
@@ -1088,20 +1026,6 @@ public sealed partial class TemplateBlockingDialogViewModel : ObservableObject
         for (int i = 0; i < BlockingSandboxes.Count; i++)
         {
             if (BlockingSandboxes[i].CanClear && BlockingSandboxes[i].IsPersistent)
-            {
-                count++;
-            }
-        }
-
-        return count;
-    }
-
-    private int CountProtected()
-    {
-        int count = 0;
-        for (int i = 0; i < BlockingSandboxes.Count; i++)
-        {
-            if (!BlockingSandboxes[i].CanClear)
             {
                 count++;
             }

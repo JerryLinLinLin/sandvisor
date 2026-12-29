@@ -933,7 +933,6 @@ public sealed partial class AppsViewModel
                     templateId: sourceTemplateId!,
                     templateName: sourceTemplateName,
                     defaultCloneName: defaultCloneName,
-                    actionSubjectProvider: () => BuildWizardActionSubject(picked),
                     blockingSandboxes: blockers,
                     onResolvedAsync: resolution =>
                     {
@@ -1008,18 +1007,6 @@ public sealed partial class AppsViewModel
         return candidate.Length > ResourceNameValidator.MaxLength
             ? candidate[..ResourceNameValidator.MaxLength].TrimEnd()
             : candidate;
-    }
-
-    private static string BuildWizardActionSubject(List<SoftwareCatalogEntry> picked)
-    {
-        if (picked.Count == 0)
-        {
-            return string.Empty;
-        }
-
-        return picked.Count == 1
-            ? picked[0].DisplayName
-            : Loc.FormatApp("TemplateBlocking.MultiAppSubjectFormat", picked[0].DisplayName, picked.Count);
     }
 
     [RelayCommand]
@@ -1336,7 +1323,6 @@ public sealed partial class AppsViewModel
                     templateId: sourceTemplateId,
                     templateName: sourceTemplateName,
                     defaultCloneName: defaultCloneName,
-                    actionSubjectProvider: () => BuildWizardActionSubject(picked),
                     blockingSandboxes: liveBlockers,
                     onResolvedAsync: resolution =>
                     {
