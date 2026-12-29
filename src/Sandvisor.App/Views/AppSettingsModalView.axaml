@@ -193,7 +193,7 @@
             </Grid>
 
             <!-- Bound Persistent Sandbox -->
-            <Grid ColumnDefinitions="*,220" IsVisible="{Binding ShowSettingsBoundSandboxRow}">
+            <Grid Classes="PersistentRevealPanel" ColumnDefinitions="*,220" IsVisible="{Binding ShowSettingsBoundSandboxRow}">
               <TextBlock Grid.Column="0"
                          Text="{Binding AppsSettingsBoundSandbox, Source={x:Static loc:Loc.Instance}}"
                          FontSize="12.5"
@@ -396,7 +396,8 @@
             </Grid>
 
             <!-- Badged Shortcut Icon Preview -->
-            <Border IsVisible="{Binding ShowSettingsShortcutPreview}"
+            <Border Classes="PersistentRevealPanel"
+                    IsVisible="{Binding ShowSettingsShortcutPreview}"
                     CornerRadius="8"
                     Background="{DynamicResource SubtleBgBrush}"
                     BorderBrush="{DynamicResource LineBrush}"

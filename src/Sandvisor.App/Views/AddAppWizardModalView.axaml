@@ -118,8 +118,8 @@
       <!-- MAIN BODY -->
       <Panel Grid.Row="1">
 
-        <!-- STEP 1: SELECT TEMPLATE + EMBEDDED SOFTWARE STORE -->
-        <Grid RowDefinitions="Auto,Auto,*" IsVisible="{Binding IsWizardStep1}">
+        <!-- STEP 1: SELECT TEMPLATE + EMBEDDED VIRTUALIZED SOFTWARE STORE -->
+        <Grid Classes="WizardStepPanel" RowDefinitions="Auto,Auto,Auto,*" IsVisible="{Binding IsWizardStep1}">
           <!-- Template Target Selector Strip -->
           <Border Grid.Row="0"
                   Padding="20,12"
@@ -154,7 +154,7 @@
               <!-- Existing Template Picker -->
               <ComboBox x:Name="WizardExistingTemplateCombo"
                         Grid.Column="4"
-                        Classes="SelectField"
+                        Classes="SelectField WizardTemplateField"
                         HorizontalAlignment="Stretch"
                         IsVisible="{Binding IsWizardTemplateExisting}"
                         ItemsSource="{Binding WizardTemplateOptions}"
@@ -168,6 +168,7 @@
 
               <!-- Inline New Template Fields -->
               <Grid Grid.Column="4"
+                    Classes="WizardTemplateField"
                     ColumnDefinitions="*,10,*"
                     IsVisible="{Binding IsWizardTemplateNew}">
                 <TextBox x:Name="WizardNewTemplateNameBox"
@@ -194,6 +195,7 @@
           <!-- Conditional Read-Only Parent Clone Notice -->
           <Border x:Name="WizardCloneNoticeBanner"
                   Grid.Row="1"
+                  Classes="WizardCloneNotice"
                   IsVisible="{Binding ShowWizardReadOnlyCloneHint}"
                   Background="{DynamicResource WarnSoftBrush}"
                   BorderBrush="{DynamicResource LineBrush}"
@@ -212,8 +214,30 @@
             </StackPanel>
           </Border>
 
-          <!-- Embedded Software Store Split (Category Rail + Searchable Catalog Cards) -->
-          <Grid Grid.Row="2" ColumnDefinitions="154,1,*">
+          <!-- Conditional Append-To-Active-Queue Notice -->
+          <Border x:Name="WizardAppendNoticeBanner"
+                  Grid.Row="2"
+                  Classes="WizardCloneNotice"
+                  IsVisible="{Binding ShowWizardAppendToActiveHint}"
+                  Background="{DynamicResource AccentSoftBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,0,0,1"
+                  Padding="20,8">
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Info"
+                                IconSize="14"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                VerticalAlignment="Center" />
+              <TextBlock Text="{Binding AppsWizardAppendToActiveHint, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkBrush}"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Border>
+
+          <!-- Embedded Software Store Split (Category Rail + True Virtualized 2-Column Catalog List) -->
+          <Grid Grid.Row="3" ColumnDefinitions="154,1,*">
             <!-- Categories Rail -->
             <ScrollViewer Grid.Column="0"
                           HorizontalScrollBarVisibility="Disabled"
@@ -242,7 +266,7 @@
 
             <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
 
-            <!-- Search + 2-Column App Store Cards -->
+            <!-- Search + Virtualized 2-Column App Store Cards -->
             <Grid Grid.Column="2" RowDefinitions="Auto,*">
               <Border Grid.Row="0" Padding="14,12,16,8">
                 <Panel Height="29">
@@ -260,111 +284,123 @@
                 </Panel>
               </Border>
 
-              <ScrollViewer Grid.Row="1"
-                            HorizontalScrollBarVisibility="Disabled"
-                            VerticalScrollBarVisibility="Auto">
-                <ItemsControl x:Name="WizardStoreCardsControl"
-                              Margin="14,4,16,14"
-                              ItemsSource="{Binding WizardStoreCards}">
-                  <ItemsControl.ItemsPanel>
-                    <ItemsPanelTemplate>
-                      <UniformGrid Columns="2" />
-                    </ItemsPanelTemplate>
-                  </ItemsControl.ItemsPanel>
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:AddAppStoreCardViewModel">
-                      <Button Classes="WizardStoreCard"
-                              Classes.Selected="{Binding IsSelected}"
-                              Margin="0,0,8,8"
-                              Command="{Binding #AddAppWizardRoot.((vm:AppsViewModel)DataContext).ToggleWizardStoreCardCommand}"
-                              CommandParameter="{Binding}">
-                        <Grid ColumnDefinitions="Auto,10,*,Auto">
-                          <Border Grid.Column="0"
-                                  Width="32"
-                                  Height="32"
-                                  CornerRadius="7"
-                                  Background="{DynamicResource SubtleBgBrush}"
-                                  VerticalAlignment="Center">
-                            <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
-                              <Border Width="28"
-                                      Height="28"
-                                      CornerRadius="6"
-                                      Padding="3"
-                                      Background="{DynamicResource AppIconLightPlateBgBrush}"
-                                      IsVisible="{Binding ShowLightIconPlate}">
-                                <Image Source="{Binding IconBitmap}"
-                                       Width="22"
-                                       Height="22"
-                                       Stretch="Uniform"
-                                       RenderOptions.BitmapInterpolationMode="HighQuality" />
-                              </Border>
+              <ListBox x:Name="WizardStoreCardsControl"
+                       Grid.Row="1"
+                       Classes="WizardVirtualList"
+                       ItemsSource="{Binding WizardStoreRows}"
+                       ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                       ScrollViewer.VerticalScrollBarVisibility="Auto">
+                <ListBox.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <VirtualizingStackPanel />
+                  </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.DataTemplates>
+                  <DataTemplate DataType="vm:AddAppStoreCardViewModel">
+                    <Button Classes="WizardStoreCard"
+                            Classes.Selected="{Binding IsSelected}"
+                            Command="{Binding #AddAppWizardRoot.((vm:AppsViewModel)DataContext).ToggleWizardStoreCardCommand}"
+                            CommandParameter="{Binding}">
+                      <Grid ColumnDefinitions="Auto,10,*,Auto">
+                        <Border Grid.Column="0"
+                                Width="32"
+                                Height="32"
+                                CornerRadius="7"
+                                Background="{DynamicResource SubtleBgBrush}"
+                                VerticalAlignment="Center">
+                          <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <Border Width="28"
+                                    Height="28"
+                                    CornerRadius="6"
+                                    Padding="3"
+                                    Background="{DynamicResource AppIconLightPlateBgBrush}"
+                                    IsVisible="{Binding ShowLightIconPlate}">
                               <Image Source="{Binding IconBitmap}"
                                      Width="22"
                                      Height="22"
                                      Stretch="Uniform"
-                                     RenderOptions.BitmapInterpolationMode="HighQuality"
-                                     IsVisible="{Binding ShowBareIcon}" />
-                              <controls:SvgIcon Kind="Package"
-                                                IconSize="15"
-                                                Foreground="{DynamicResource InkMutedBrush}"
-                                                IsVisible="{Binding HasNoIcon}" />
-                            </Panel>
-                          </Border>
+                                     RenderOptions.BitmapInterpolationMode="HighQuality" />
+                            </Border>
+                            <Image Source="{Binding IconBitmap}"
+                                   Width="22"
+                                   Height="22"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality"
+                                   IsVisible="{Binding ShowBareIcon}" />
+                            <controls:SvgIcon Kind="Package"
+                                              IconSize="15"
+                                              Foreground="{DynamicResource InkMutedBrush}"
+                                              IsVisible="{Binding HasNoIcon}" />
+                          </Panel>
+                        </Border>
 
-                          <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
-                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-                              <TextBlock Grid.Column="0"
-                                         Text="{Binding DisplayName}"
-                                         FontSize="12.5"
-                                         FontWeight="Medium"
-                                         TextTrimming="CharacterEllipsis"
-                                         VerticalAlignment="Center" />
-                              <Border Grid.Column="1"
-                                      IsVisible="{Binding IsAlreadyInstalled}"
-                                      CornerRadius="4"
-                                      Padding="5,1"
-                                      Background="{DynamicResource SubtleBgBrush}"
-                                      BorderBrush="{DynamicResource LineBrush}"
-                                      BorderThickness="1"
-                                      VerticalAlignment="Center">
-                                <TextBlock Text="{Binding AppsWizardInstalledTag, Source={x:Static loc:Loc.Instance}}"
-                                           FontSize="10"
-                                           Foreground="{DynamicResource InkMutedBrush}" />
-                              </Border>
-                            </Grid>
-                            <TextBlock Text="{Binding Summary}"
-                                       FontSize="11"
-                                       Foreground="{DynamicResource InkMutedBrush}"
-                                       TextTrimming="CharacterEllipsis" />
-                          </StackPanel>
+                        <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
+                          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                            <TextBlock Grid.Column="0"
+                                       Text="{Binding DisplayName}"
+                                       FontSize="12.5"
+                                       FontWeight="Medium"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                            <Border Grid.Column="1"
+                                    IsVisible="{Binding ShowStatusTag}"
+                                    CornerRadius="4"
+                                    Padding="5,1"
+                                    Background="{DynamicResource SubtleBgBrush}"
+                                    BorderBrush="{DynamicResource LineBrush}"
+                                    BorderThickness="1"
+                                    VerticalAlignment="Center">
+                              <TextBlock Text="{Binding StatusTagText}"
+                                         FontSize="10"
+                                         Foreground="{DynamicResource InkMutedBrush}" />
+                            </Border>
+                          </Grid>
+                          <TextBlock Text="{Binding Summary}"
+                                     FontSize="11"
+                                     Foreground="{DynamicResource InkMutedBrush}"
+                                     TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
 
-                          <Border Grid.Column="3"
-                                  Width="18"
-                                  Height="18"
-                                  CornerRadius="9"
-                                  Background="{DynamicResource AccentBrush}"
-                                  IsVisible="{Binding IsSelected}"
-                                  VerticalAlignment="Center"
-                                  Margin="6,0,0,0">
-                            <controls:SvgIcon Kind="Check"
-                                              IconSize="11"
-                                              StrokeThickness="2.2"
-                                              Foreground="#FFFFFF"
-                                              HorizontalAlignment="Center"
-                                              VerticalAlignment="Center" />
-                          </Border>
-                        </Grid>
-                      </Button>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
-              </ScrollViewer>
+                        <Border Grid.Column="3"
+                                Classes="WizardCardCheckBadge"
+                                Width="18"
+                                Height="18"
+                                CornerRadius="9"
+                                Background="{DynamicResource AccentBrush}"
+                                IsVisible="{Binding IsSelected}"
+                                VerticalAlignment="Center"
+                                Margin="6,0,0,0">
+                          <controls:SvgIcon Kind="Check"
+                                            IconSize="11"
+                                            StrokeThickness="2.2"
+                                            Foreground="#FFFFFF"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center" />
+                        </Border>
+                      </Grid>
+                    </Button>
+                  </DataTemplate>
+
+                  <DataTemplate DataType="vm:WizardStorePairRow">
+                    <Grid ColumnDefinitions="*,8,*" Margin="0,0,0,8">
+                      <ContentControl Grid.Column="0"
+                                      Content="{Binding Left}"
+                                      HorizontalContentAlignment="Stretch" />
+                      <ContentControl Grid.Column="2"
+                                      IsVisible="{Binding HasRight}"
+                                      Content="{Binding Right}"
+                                      HorizontalContentAlignment="Stretch" />
+                    </Grid>
+                  </DataTemplate>
+                </ListBox.DataTemplates>
+              </ListBox>
             </Grid>
           </Grid>
         </Grid>
 
         <!-- STEP 2: LAUNCH SETUP & SHORTCUT PREVIEW -->
-        <ScrollViewer IsVisible="{Binding IsWizardStep2}"
+        <ScrollViewer Classes="WizardStepPanel"
+                      IsVisible="{Binding IsWizardStep2}"
                       HorizontalScrollBarVisibility="Disabled"
                       VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="28,22,28,22" Spacing="16" MaxWidth="560" HorizontalAlignment="Center">
@@ -553,7 +589,8 @@
         </ScrollViewer>
 
         <!-- STEP 3: PROGRESSIVE INSTALL CHECKLIST -->
-        <StackPanel IsVisible="{Binding IsWizardStep3}"
+        <StackPanel Classes="WizardStepPanel"
+                    IsVisible="{Binding IsWizardStep3}"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
                     MaxWidth="420"

@@ -159,7 +159,7 @@
   "Network.NoPortMappings": "No port forwarding rules",
   "Network.ApplyPolicy": "Apply network",
   "Network.PolicyAppliedStatus": "Updated network settings for {0}",
-  "Library.TabTemplates": "Software Templates",
+  "Library.TabTemplates": "Templates",
   "Library.TabBaseImages": "Base Images",
   "Library.TemplatesHeaderDesc": "Reusable environments with pre-installed apps, shared across new sandboxes",
   "Library.BaseImagesHeaderDesc": "Clean read-only Windows 11 system images built from official ISOs",
@@ -1678,5 +1678,17 @@
   "Apps.WizardTemplateNoExistingHint": "No sealed templates available yet.",
   "Apps.WizardProgressFailedTitle": "Setup failed",
   "Apps.WizardErrTemplateTimeout": "Timed out waiting for template creation.",
-  "Apps.WizardErrInstallTimeout": "Timed out waiting for software installation."
+  "Apps.WizardErrInstallTimeout": "Timed out waiting for software installation.",
+  "Apps.InstallingStatusPreparing": "Preparing…",
+  "Apps.InstallingStatusQueued": "Queued…",
+  "Apps.InstallingStatusDownloading": "Downloading…",
+  "Apps.InstallingStatusDownloadingPctFormat": "Downloading {0}%",
+  "Apps.InstallingStatusInstalling": "Installing…",
+  "Apps.InstallingStatusFinishing": "Finishing up…",
+  "Apps.InstallingTileTooltipFormat": "Installing into \"{0}\". Click to view progress.",
+  "Apps.MenuViewInstallProgress": "View install progress",
+  "Apps.MenuCancelInstall": "Cancel installation",
+  "Apps.WizardTemplateInstallingTag": "Installing",
+  "Apps.WizardAppendToActiveHint": "Will be queued into this template's active installation.",
+  "Apps.WizardQueuedTag": "Installing"
 }

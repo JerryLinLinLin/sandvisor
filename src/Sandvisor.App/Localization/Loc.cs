@@ -1580,6 +1580,16 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AppsWizardProgressFailedTitle => GetApp("Apps.WizardProgressFailedTitle");
     public string AppsWizardErrTemplateTimeout => GetApp("Apps.WizardErrTemplateTimeout");
     public string AppsWizardErrInstallTimeout => GetApp("Apps.WizardErrInstallTimeout");
+    public string AppsInstallingStatusPreparing => GetApp("Apps.InstallingStatusPreparing");
+    public string AppsInstallingStatusQueued => GetApp("Apps.InstallingStatusQueued");
+    public string AppsInstallingStatusDownloading => GetApp("Apps.InstallingStatusDownloading");
+    public string AppsInstallingStatusInstalling => GetApp("Apps.InstallingStatusInstalling");
+    public string AppsInstallingStatusFinishing => GetApp("Apps.InstallingStatusFinishing");
+    public string AppsMenuViewInstallProgress => GetApp("Apps.MenuViewInstallProgress");
+    public string AppsMenuCancelInstall => GetApp("Apps.MenuCancelInstall");
+    public string AppsWizardTemplateInstallingTag => GetApp("Apps.WizardTemplateInstallingTag");
+    public string AppsWizardAppendToActiveHint => GetApp("Apps.WizardAppendToActiveHint");
+    public string AppsWizardQueuedTag => GetApp("Apps.WizardQueuedTag");
 
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 

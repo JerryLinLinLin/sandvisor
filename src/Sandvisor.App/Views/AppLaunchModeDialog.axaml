@@ -135,6 +135,7 @@
 
         <!-- PROGRESSIVE PERSISTENT SANDBOX PICKER -->
         <Border x:Name="FirstLaunchPersistentPanel"
+                Classes="PersistentRevealPanel"
                 IsVisible="{Binding ShowFirstLaunchPersistentOptions}"
                 CornerRadius="8"
                 Background="{DynamicResource SubtleBgBrush}"

@@ -123,13 +123,27 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "apps_grid_dark_1920x1080.png", minWidth: 1600, minHeight: 900);
 
-            // Verify reactive NeedsLightBackdrop notification toggles ShowLightIconPlate cleanly.
+            // Verify reactive NeedsLightBackdrop and ShowMicroCueStrip notifications work in-place on existing tiles!
             chromeTile.NeedsLightBackdrop = true;
             Assert.True(chromeTile.ShowLightIconPlate);
             Assert.False(chromeTile.ShowBareIconBitmap);
             chromeTile.NeedsLightBackdrop = false;
             Assert.False(chromeTile.ShowLightIconPlate);
             Assert.True(chromeTile.ShowBareIconBitmap);
+
+            AppLauncherTileViewModel nppTileCheck = viewModel.Apps.AllApps.Single(a => a.DisplayName == "Notepad++");
+            bool microCueNotified = false;
+            nppTileCheck.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(AppLauncherTileViewModel.ShowMicroCueStrip))
+                {
+                    microCueNotified = true;
+                }
+            };
+            nppTileCheck.HasDesktopShortcut = true;
+            Assert.True(microCueNotified);
+            Assert.True(nppTileCheck.ShowMicroCueStrip);
+            nppTileCheck.HasDesktopShortcut = false;
 
             // Verify compact 820x560 viewport does NOT overflow/clip "+ Add app" in en-US or ja-JP!
             window.Width = 820;
@@ -380,7 +394,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
 
             // Select an uninstalled app from the embedded store on a template with dependent persistent sandboxes -> triggers clone hint!
             AddAppStoreCardViewModel? cardToPick = viewModel.Apps.WizardStoreCards.FirstOrDefault(c => !c.IsAlreadyInstalled)
-                ?? viewModel.Apps.WizardStoreCards.FirstOrDefault();
+                ?? (viewModel.Apps.WizardStoreCards.Count > 0 ? viewModel.Apps.WizardStoreCards[0] : null);
             Assert.NotNull(cardToPick);
             viewModel.Apps.ToggleWizardStoreCardCommand.Execute(cardToPick);
             PumpUi(window);
@@ -422,6 +436,456 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             AppShortcutManifestStore.RemoveAllTrackedAppShortcuts(shortcutsRoot, programsDir, desktopDir);
             Assert.False(File.Exists(status.DesktopShortcutPath));
             Assert.True(File.Exists(hostChromeLnk));
+        }
+        finally
+        {
+            window.Close();
+            TestFsHelpers.CleanupDirectory(_tempRoot);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AppsLauncherEmptyStateInstallingTilesAppendEligibilityAndVirtualizedToggleWorkCleanly()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        if (Application.Current is not null)
+        {
+            Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+        }
+
+        // 1. Verify concise "模板" / "範本" / "テンプレート" / "Templates" main title parity (subtitles untouched).
+        Assert.Equal("模板", Loc.Instance.NavTemplates);
+        Assert.Equal("模板", Loc.Instance.LibraryTabTemplates);
+        Assert.Contains("可复用的预装软件环境", Loc.Instance.LibraryTemplatesHeaderDesc, StringComparison.Ordinal);
+
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.TraditionalChineseLanguageCode);
+        Assert.Equal("範本", Loc.Instance.NavTemplates);
+        Assert.Equal("範本", Loc.Instance.LibraryTabTemplates);
+
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+        Assert.Equal("テンプレート", Loc.Instance.NavTemplates);
+        Assert.Equal("テンプレート", Loc.Instance.LibraryTabTemplates);
+
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        Assert.Equal("Templates", Loc.Instance.NavTemplates);
+        Assert.Equal("Templates", Loc.Instance.LibraryTabTemplates);
+
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+
+        // 2. Empty Apps page: verify truly centered empty state with ZERO duplicate center CTA button!
+        AppShortcutService shortcutService = CreateIsolatedShortcutService();
+        SandvisorStateDocument emptyBase = CreateSeedState("zh-CN");
+        SoftwareTemplateRecord cleanTpl = emptyBase.Templates[0] with
+        {
+            Name = "纯净系统",
+            InstalledSoftware = [],
+            SoftwareInventory = [],
+        };
+        SoftwareTemplateRecord devTpl = emptyBase.Templates[1] with
+        {
+            Name = "开发环境",
+            InstalledSoftware = [],
+            SoftwareInventory = [],
+        };
+        SandvisorStateDocument emptyState = emptyBase with
+        {
+            Templates = [cleanTpl, devTpl],
+            Apps = [],
+        };
+
+        var backend = new RecordingBackendClient(emptyState, []);
+        TemplateSoftwareJobState? activeJob = null;
+        ModifyTemplateSoftwareJobRequest? capturedAppend = null;
+        backend.CustomHandler = (req, _) =>
+        {
+            if (req.Command == IpcCommands.GetStatus && activeJob is not null)
+            {
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: backend.CurrentState,
+                    RunningSandboxes: [.. backend.RunningSandboxes],
+                    StandbyStatus: new WarmStandbyStatus(true, true, cleanTpl.Id, cleanTpl.Name, "standby-test", 128),
+                    HostGpus: backend.HostGpus,
+                    TemplateSoftwareJob: activeJob,
+                    IsHostEnvironmentReady: true,
+                    IsHostOsSupported: true));
+            }
+
+            if (req.Command == IpcCommands.ModifyTemplateSoftwareJob && req.ModifyTemplateSoftwareJob is { Action: TemplateSoftwareJobActions.Append } mod)
+            {
+                capturedAppend = mod;
+                List<TemplateSoftwareJobItemState> nextItems = [.. activeJob?.Items ?? []];
+                if (mod.Operations is not null)
+                {
+                    foreach (TemplateSoftwareOperationRequest op in mod.Operations)
+                    {
+                        nextItems.Add(new TemplateSoftwareJobItemState(
+                            op.WingetId,
+                            op.DisplayName,
+                            op.Kind,
+                            TemplateSoftwareJobItemStatus.Queued,
+                            0,
+                            IconKey: op.IconKey));
+                    }
+                }
+
+                activeJob = activeJob! with { Items = nextItems };
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    TemplateSoftwareJob: activeJob));
+            }
+
+            if (req.Command == IpcCommands.GetTemplateSoftwareJobProgress && activeJob is not null)
+            {
+                // Complete immediately on first progress poll in test after append verification.
+                TemplateSoftwareJobState completed = activeJob with
+                {
+                    Phase = TemplateSoftwareJobPhase.Completed,
+                    IsRunning = false,
+                    IsCompleted = true,
+                };
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    TemplateSoftwareJob: completed));
+            }
+
+            return Task.FromResult<IpcResponse?>(null);
+        };
+
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: shortcutService);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Apps.ShowEmptyState);
+            Assert.False(viewModel.Apps.ShowAppsGrid);
+            AppsView appsView = FindSingleDescendant<AppsView>(window);
+            StackPanel? emptyPanel = appsView.FindControl<StackPanel>("AppsEmptyState");
+            Assert.NotNull(emptyPanel);
+            Assert.True(emptyPanel!.IsVisible);
+            Assert.Empty(Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(emptyPanel).OfType<Button>());
+            CaptureIfRequested(window, screenshotDir, "apps_empty_state_zh_light.png");
+
+            // 3. Active background install -> installing tiles appear on AppsView AND TemplatesView reflects busy state!
+            activeJob = new TemplateSoftwareJobState(
+                OperationId: "swjob-live-01",
+                TemplateId: cleanTpl.Id,
+                TemplateName: cleanTpl.Name,
+                Phase: TemplateSoftwareJobPhase.RunningQueue,
+                IsRunning: true,
+                IsCompleted: false,
+                AutoSeal: true,
+                OpenRdpAfter: false,
+                PendingReboot: false,
+                WinGetReady: true,
+                Items:
+                [
+                    new TemplateSoftwareJobItemState(
+                        "Google.Chrome",
+                        "Google Chrome",
+                        TemplateSoftwareOperationKind.Install,
+                        TemplateSoftwareJobItemStatus.Downloading,
+                        PercentComplete: 45,
+                        IconKey: "google.chrome"),
+                    new TemplateSoftwareJobItemState(
+                        "Microsoft.VisualStudioCode",
+                        "Visual Studio Code",
+                        TemplateSoftwareOperationKind.Install,
+                        TemplateSoftwareJobItemStatus.Queued,
+                        PercentComplete: 0,
+                        IconKey: "vscode"),
+                ],
+                LogTail: null,
+                StartedAtUtc: DateTimeOffset.UtcNow,
+                CompletedAtUtc: null,
+                ErrorMessage: null);
+
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Apps.ShowEmptyState);
+            Assert.True(viewModel.Apps.ShowAppsGrid);
+            Assert.Equal(2, viewModel.Apps.VisibleApps.Count);
+            Assert.All(viewModel.Apps.VisibleApps, t =>
+            {
+                Assert.True(t.IsInstalling);
+                Assert.False(t.IsNotInstalling);
+                Assert.False(t.ShowRunningBadge);
+                Assert.False(t.HasRememberedChoice);
+                Assert.Equal(0.45, t.IconOpacity);
+            });
+            Assert.Equal("正在下载 45%", viewModel.Apps.VisibleApps[0].InstallStatusText);
+            Assert.Equal("排队中…", viewModel.Apps.VisibleApps[1].InstallStatusText);
+            Assert.True(viewModel.Library.HasActiveSoftwareJob);
+
+            AssignTestIcons(viewModel.Apps.AllApps);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "apps_installing_tile_zh_light.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Dark;
+            }
+
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "apps_installing_tile_zh_dark.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+            }
+
+            PumpUi(window);
+
+            // Live language switch refreshes installing tile captions immediately.
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Equal("Downloading 45%", viewModel.Apps.VisibleApps[0].InstallStatusText);
+            Assert.Equal("Queued…", viewModel.Apps.VisibleApps[1].InstallStatusText);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+
+            // 4. Clicking "+ 添加应用" during an active install ALWAYS opens fresh Step 1 with pre-seal template appendable!
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Apps.IsAddAppWizardOpen);
+            Assert.Equal(1, viewModel.Apps.WizardStep);
+            AddAppWizardModalView wizardView = FindSingleDescendant<AddAppWizardModalView>(window);
+            ListBox? virtualList = wizardView.FindControl<ListBox>("WizardStoreCardsControl");
+            Assert.NotNull(virtualList);
+            Assert.NotEmpty(viewModel.Apps.WizardStoreRows);
+
+            WizardTemplateOption? appendableOption = viewModel.Apps.WizardTemplateOptions.FirstOrDefault(
+                t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase));
+            Assert.NotNull(appendableOption);
+            Assert.True(appendableOption!.IsInstallingAppendable);
+            Assert.Contains("安装中", appendableOption.DisplayLabel, StringComparison.Ordinal);
+
+            // Virtualized in-place toggle check: switching Existing <-> New template must NOT rebuild WizardStoreRows or cards!
+            WizardStorePairRow firstRowRef = viewModel.Apps.WizardStoreRows[0];
+            AddAppStoreCardViewModel firstCardRef = viewModel.Apps.WizardStoreCards[0];
+            viewModel.Apps.SelectWizardTemplateNewCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(ReferenceEquals(firstRowRef, viewModel.Apps.WizardStoreRows[0]));
+            Assert.True(ReferenceEquals(firstCardRef, viewModel.Apps.WizardStoreCards[0]));
+
+            viewModel.Apps.SelectWizardTemplateExistingCommand.Execute(null);
+            viewModel.Apps.WizardSelectedTemplate = appendableOption;
+            PumpUi(window);
+            Assert.True(ReferenceEquals(firstRowRef, viewModel.Apps.WizardStoreRows[0]));
+            Assert.True(ReferenceEquals(firstCardRef, viewModel.Apps.WizardStoreCards[0]));
+
+            // Chrome is tagged Queued in active job; pick another app to trigger the Append-to-active notice!
+            AddAppStoreCardViewModel? chromeCard = viewModel.Apps.WizardStoreCards.FirstOrDefault(
+                c => string.Equals(c.WingetId, "Google.Chrome", StringComparison.OrdinalIgnoreCase));
+            if (chromeCard is not null)
+            {
+                Assert.True(chromeCard.IsQueuedInActiveJob);
+                Assert.True(chromeCard.ShowStatusTag);
+            }
+
+            AddAppStoreCardViewModel extraCard = viewModel.Apps.WizardStoreCards.First(
+                c => !c.IsAlreadyInstalled && !c.IsQueuedInActiveJob);
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(extraCard);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.ShowWizardAppendToActiveHint);
+            CaptureIfRequested(window, screenshotDir, "apps_add_wizard_append_zh_light.png");
+
+            // Confirm Step 2 -> sends ModifyTemplateSoftwareJob("append")!
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+            await viewModel.Apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.NotNull(capturedAppend);
+            Assert.Equal(cleanTpl.Id, capturedAppend!.TemplateId);
+            Assert.Equal(TemplateSoftwareJobActions.Append, capturedAppend.Action);
+            Assert.Contains(capturedAppend.Operations!, op => string.Equals(op.WingetId, extraCard.WingetId, StringComparison.OrdinalIgnoreCase));
+
+            // 5. Once template enters RebootingGuest / ScanningInventory / FinalizingTemplate — OR has AutoSeal == false —
+            //    EXCLUDE it from appendable dropdown!
+            foreach (TemplateSoftwareJobPhase lockedPhase in new[]
+            {
+                TemplateSoftwareJobPhase.RebootingGuest,
+                TemplateSoftwareJobPhase.ScanningInventory,
+                TemplateSoftwareJobPhase.FinalizingTemplate,
+            })
+            {
+                TemplateSoftwareJobState lockedJob = activeJob! with
+                {
+                    Phase = lockedPhase,
+                    IsRunning = true,
+                    IsCompleted = false,
+                };
+                viewModel.Apps.SyncTemplateSoftwareJob(lockedJob);
+                Assert.DoesNotContain(
+                    viewModel.Apps.WizardTemplateOptions,
+                    t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase));
+            }
+
+            // Non-auto-sealing Templates Store job (e.g. "Install & open desktop") must be completely excluded from dropdown!
+            TemplateSoftwareJobState unsealedStoreJob = activeJob! with
+            {
+                Phase = TemplateSoftwareJobPhase.RunningQueue,
+                IsRunning = true,
+                IsCompleted = false,
+                AutoSeal = false,
+                OpenRdpAfter = true,
+            };
+            viewModel.Apps.SyncTemplateSoftwareJob(unsealedStoreJob);
+            Assert.DoesNotContain(
+                viewModel.Apps.WizardTemplateOptions,
+                t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase));
+
+            // 6. Step 2 pinned-target safety: if the pinned appendable template enters Finalizing while user is on Step 2,
+            //    clicking Install must NOT silently install into another template — it bounces back to Step 1 cleanly.
+            TemplateSoftwareJobState appendableAgain = activeJob! with
+            {
+                Phase = TemplateSoftwareJobPhase.RunningQueue,
+                IsRunning = true,
+                IsCompleted = false,
+                AutoSeal = true,
+            };
+            viewModel.Apps.SyncTemplateSoftwareJob(appendableAgain);
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            WizardTemplateOption pinnedAppendable = viewModel.Apps.WizardTemplateOptions.First(
+                t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase) && t.IsInstallingAppendable);
+            viewModel.Apps.WizardSelectedTemplate = pinnedAppendable;
+            AddAppStoreCardViewModel pickedForRace = viewModel.Apps.WizardStoreCards.First(
+                c => !c.IsAlreadyInstalled && !c.IsQueuedInActiveJob);
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(pickedForRace);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(2, viewModel.Apps.WizardStep);
+
+            // Mid-Step-2 transition into FinalizingTemplate:
+            viewModel.Apps.SyncTemplateSoftwareJob(appendableAgain with { Phase = TemplateSoftwareJobPhase.FinalizingTemplate });
+            int sentBeforeRace = backend.SentRequests.Count;
+            await viewModel.Apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Apps.WizardStep);
+            Assert.Equal(sentBeforeRace, backend.SentRequests.Count);
+            Assert.True(viewModel.HasActiveDialog);
+            viewModel.ActiveDialog?.ExecuteCancelCommand.Execute(null);
+
+            // 7. Re-entrant StartWizardInstallCommand check: while a wizard-started install is actively polling in background,
+            //    reopening "+ Add app" -> Step 2 must keep WizardInstallButton enabled and allow appending!
+            TaskCompletionSource<IpcResponse> pollGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            ModifyTemplateSoftwareJobRequest? concurrentAppend = null;
+            backend.CustomHandler = (req, ct) =>
+            {
+                if (req.Command == IpcCommands.GetStatus && activeJob is not null)
+                {
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(
+                        req.RequestId,
+                        Success: true,
+                        State: backend.CurrentState,
+                        RunningSandboxes: [.. backend.RunningSandboxes],
+                        StandbyStatus: new WarmStandbyStatus(true, true, cleanTpl.Id, cleanTpl.Name, "standby-test", 128),
+                        HostGpus: backend.HostGpus,
+                        TemplateSoftwareJob: activeJob,
+                        IsHostEnvironmentReady: true,
+                        IsHostOsSupported: true));
+                }
+
+                if (req.Command == IpcCommands.StartTemplateSoftwareJob && req.StartTemplateSoftwareJob is { } startReq)
+                {
+                    activeJob = new TemplateSoftwareJobState(
+                        OperationId: "swjob-concurrent-01",
+                        TemplateId: startReq.TemplateId,
+                        TemplateName: backend.CurrentState.Templates.FirstOrDefault(
+                            t => string.Equals(t.Id, startReq.TemplateId, StringComparison.OrdinalIgnoreCase))?.Name ?? cleanTpl.Name,
+                        Phase: TemplateSoftwareJobPhase.RunningQueue,
+                        IsRunning: true,
+                        IsCompleted: false,
+                        AutoSeal: true,
+                        OpenRdpAfter: false,
+                        PendingReboot: false,
+                        WinGetReady: true,
+                        Items: startReq.Operations.Select(o => new TemplateSoftwareJobItemState(
+                            o.WingetId, o.DisplayName, o.Kind, TemplateSoftwareJobItemStatus.Installing, 20, IconKey: o.IconKey)).ToList(),
+                        LogTail: null,
+                        StartedAtUtc: DateTimeOffset.UtcNow,
+                        CompletedAtUtc: null,
+                        ErrorMessage: null);
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, TemplateSoftwareJob: activeJob));
+                }
+
+                if (req.Command == IpcCommands.GetTemplateSoftwareJobProgress)
+                {
+                    return pollGate.Task.WaitAsync(ct).ContinueWith<IpcResponse?>(t => t.Result, ct, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+
+                if (req.Command == IpcCommands.ModifyTemplateSoftwareJob && req.ModifyTemplateSoftwareJob is { Action: TemplateSoftwareJobActions.Append } modReq)
+                {
+                    concurrentAppend = modReq;
+                    return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, TemplateSoftwareJob: activeJob));
+                }
+
+                return Task.FromResult<IpcResponse?>(null);
+            };
+
+            activeJob = null;
+            viewModel.Apps.SyncTemplateSoftwareJob(null);
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            WizardTemplateOption cleanOpt = viewModel.Apps.WizardTemplateOptions.First(
+                t => string.Equals(t.TemplateId, cleanTpl.Id, StringComparison.OrdinalIgnoreCase));
+            viewModel.Apps.WizardSelectedTemplate = cleanOpt;
+            AddAppStoreCardViewModel firstCard = viewModel.Apps.WizardStoreCards[0];
+            AddAppStoreCardViewModel secondCard = viewModel.Apps.WizardStoreCards[1];
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(firstCard);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+
+            // Start 1st install from Wizard (stays awaiting pollGate) and move to background!
+            Task firstInstallTask = viewModel.Apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.IsWizardInstallInFlight);
+            Assert.NotNull(activeJob);
+            viewModel.Apps.RunWizardInBackgroundCommand.Execute(null);
+            PumpUi(window);
+
+            // Reopen "+ Add app" while 1st install is STILL running -> Step 1 -> select 2nd app -> Step 2 -> WizardInstallButton MUST be enabled!
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Apps.WizardStep);
+            WizardTemplateOption activeAppendOpt = viewModel.Apps.WizardTemplateOptions.First(
+                t => string.Equals(t.TemplateId, activeJob!.TemplateId, StringComparison.OrdinalIgnoreCase) && t.IsInstallingAppendable);
+            viewModel.Apps.WizardSelectedTemplate = activeAppendOpt;
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(secondCard);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+
+            AddAppWizardModalView concurrentWizardView = FindSingleDescendant<AddAppWizardModalView>(window);
+            Button? installBtn = concurrentWizardView.FindControl<Button>("WizardInstallButton");
+            Assert.NotNull(installBtn);
+            Assert.True(viewModel.Apps.StartWizardInstallCommand.CanExecute(null));
+            Assert.True(installBtn!.IsEffectivelyEnabled);
+
+            await viewModel.Apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.NotNull(concurrentAppend);
+            Assert.Equal(3, viewModel.Apps.WizardStep);
+
+            // Release pollGate so firstInstallTask completes cleanly before teardown.
+            pollGate.TrySetResult(new IpcResponse(
+                "done",
+                Success: true,
+                TemplateSoftwareJob: activeJob! with { Phase = TemplateSoftwareJobPhase.Completed, IsRunning = false, IsCompleted = true }));
+            await firstInstallTask;
+            PumpUi(window);
         }
         finally
         {

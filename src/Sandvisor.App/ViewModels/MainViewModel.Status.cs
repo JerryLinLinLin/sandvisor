@@ -499,7 +499,7 @@ public sealed partial class MainViewModel
             }
             else if (target == NavigationSection.Apps && Apps.IsBackgroundAppInstallActive)
             {
-                Apps.IsAddAppWizardOpen = true;
+                Apps.OpenActiveInstallProgress();
             }
 
             return;

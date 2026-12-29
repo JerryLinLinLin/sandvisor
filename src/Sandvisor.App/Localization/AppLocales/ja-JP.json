@@ -159,7 +159,7 @@
   "Network.NoPortMappings": "ポートフォワーディングのルールはありません",
   "Network.ApplyPolicy": "ネットワークを適用",
   "Network.PolicyAppliedStatus": "{0} のネットワーク設定を更新しました",
-  "Library.TabTemplates": "ソフトウェアテンプレート",
+  "Library.TabTemplates": "テンプレート",
   "Library.TabBaseImages": "ベースイメージ",
   "Library.TemplatesHeaderDesc": "新しいサンドボックス間で共有できる、アプリ構成済みの再利用可能な環境です",
   "Library.BaseImagesHeaderDesc": "公式 ISO から構築されたクリーンな読み取り専用の Windows 11 システムイメージです",
@@ -1678,5 +1678,17 @@
   "Apps.WizardTemplateNoExistingHint": "利用可能なロック済みテンプレートがありません。",
   "Apps.WizardProgressFailedTitle": "セットアップに失敗しました",
   "Apps.WizardErrTemplateTimeout": "テンプレートの作成がタイムアウトしました。",
-  "Apps.WizardErrInstallTimeout": "ソフトウェアのインストールがタイムアウトしました。"
+  "Apps.WizardErrInstallTimeout": "ソフトウェアのインストールがタイムアウトしました。",
+  "Apps.InstallingStatusPreparing": "準備中…",
+  "Apps.InstallingStatusQueued": "待機中…",
+  "Apps.InstallingStatusDownloading": "ダウンロード中…",
+  "Apps.InstallingStatusDownloadingPctFormat": "ダウンロード中 {0}%",
+  "Apps.InstallingStatusInstalling": "インストール中…",
+  "Apps.InstallingStatusFinishing": "仕上げ中…",
+  "Apps.InstallingTileTooltipFormat": "「{0}」にインストール中です。クリックして進捗を表示します。",
+  "Apps.MenuViewInstallProgress": "インストール進捗を表示",
+  "Apps.MenuCancelInstall": "インストールをキャンセル",
+  "Apps.WizardTemplateInstallingTag": "インストール中",
+  "Apps.WizardAppendToActiveHint": "このテンプレートで実行中のインストールキューに追加されます。",
+  "Apps.WizardQueuedTag": "インストール中"
 }

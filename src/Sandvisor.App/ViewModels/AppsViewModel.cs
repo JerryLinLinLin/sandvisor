@@ -136,6 +136,7 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasEphemeralCue))]
     [NotifyPropertyChangedFor(nameof(HasPersistentCue))]
     [NotifyPropertyChangedFor(nameof(HasAnyMicroCue))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroCueStrip))]
     [NotifyPropertyChangedFor(nameof(ShowTemplateSubtitleFallback))]
     [NotifyPropertyChangedFor(nameof(HasRememberedChoice))]
     [NotifyPropertyChangedFor(nameof(PersistentCueTooltip))]
@@ -158,6 +159,7 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasOfflineCue))]
     [NotifyPropertyChangedFor(nameof(HasVpnCue))]
     [NotifyPropertyChangedFor(nameof(HasAnyMicroCue))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroCueStrip))]
     [NotifyPropertyChangedFor(nameof(ShowTemplateSubtitleFallback))]
     [NotifyPropertyChangedFor(nameof(TileTooltip))]
     public partial NetworkProfileConfig? Network { get; set; }
@@ -165,6 +167,7 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasMonitoringCue))]
     [NotifyPropertyChangedFor(nameof(HasAnyMicroCue))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroCueStrip))]
     [NotifyPropertyChangedFor(nameof(ShowTemplateSubtitleFallback))]
     public partial bool EnableBehaviorMonitoring { get; set; }
 
@@ -180,6 +183,7 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasShortcutCue))]
     [NotifyPropertyChangedFor(nameof(HasAnyMicroCue))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroCueStrip))]
     [NotifyPropertyChangedFor(nameof(ShowTemplateSubtitleFallback))]
     [NotifyPropertyChangedFor(nameof(DesktopShortcutMenuLabel))]
     public partial bool HasDesktopShortcut { get; set; }
@@ -189,6 +193,7 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasRunningInstances))]
+    [NotifyPropertyChangedFor(nameof(ShowRunningBadge))]
     [NotifyPropertyChangedFor(nameof(RunningBadgeText))]
     [NotifyPropertyChangedFor(nameof(RunningBadgeTooltip))]
     [NotifyPropertyChangedFor(nameof(StopAllMenuLabel))]
@@ -201,9 +206,27 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IconOpacity))]
     public partial bool IsLaunching { get; set; }
 
-    public double IconOpacity => IsLaunching ? 0.45 : 1.0;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotInstalling))]
+    [NotifyPropertyChangedFor(nameof(IconOpacity))]
+    [NotifyPropertyChangedFor(nameof(ShowRunningBadge))]
+    [NotifyPropertyChangedFor(nameof(ShowMicroCueStrip))]
+    [NotifyPropertyChangedFor(nameof(ShowTemplateSubtitleFallback))]
+    [NotifyPropertyChangedFor(nameof(HasRememberedChoice))]
+    [NotifyPropertyChangedFor(nameof(TileTooltip))]
+    public partial bool IsInstalling { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TileTooltip))]
+    public partial string InstallStatusText { get; set; } = string.Empty;
+
+    public bool IsNotInstalling => !IsInstalling;
+
+    public double IconOpacity => IsLaunching || IsInstalling ? 0.45 : 1.0;
 
     public bool HasRunningInstances => RunningCount > 0;
+
+    public bool ShowRunningBadge => !IsInstalling && HasRunningInstances;
 
     public string RunningBadgeText => RunningCount > 99 ? "99+" : RunningCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
@@ -223,9 +246,11 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     public bool HasAnyMicroCue => HasEphemeralCue || HasPersistentCue || HasOfflineCue || HasVpnCue || HasMonitoringCue || HasShortcutCue;
 
-    public bool ShowTemplateSubtitleFallback => !HasAnyMicroCue;
+    public bool ShowMicroCueStrip => !IsInstalling && HasAnyMicroCue;
 
-    public bool HasRememberedChoice => LaunchMode != AppLaunchModePreference.Ask || ReclickMode != AppReclickPreference.Ask;
+    public bool ShowTemplateSubtitleFallback => !IsInstalling && !HasAnyMicroCue;
+
+    public bool HasRememberedChoice => !IsInstalling && (LaunchMode != AppLaunchModePreference.Ask || ReclickMode != AppReclickPreference.Ask);
 
     public string PersistentCueTooltip => Loc.FormatApp(
         "Apps.TipLifecyclePersistentFormat",
@@ -237,9 +262,11 @@ public sealed partial class AppLauncherTileViewModel : ObservableObject
 
     public string StopAllMenuLabel => Loc.FormatApp("Apps.MenuStopAllFormat", RunningCount);
 
-    public string TileTooltip => HasRunningInstances
-        ? $"{DisplayName} ({TemplateName}, {RunningBadgeTooltip})"
-        : $"{DisplayName} ({TemplateName})";
+    public string TileTooltip => IsInstalling
+        ? Loc.FormatApp("Apps.InstallingTileTooltipFormat", TemplateName)
+        : HasRunningInstances
+            ? $"{DisplayName} ({TemplateName}, {RunningBadgeTooltip})"
+            : $"{DisplayName} ({TemplateName})";
 
     public void RefreshLocalizedText()
     {
@@ -313,10 +340,13 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     private readonly Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> _attachRailAsync;
     private readonly Func<NetworkProfileConfig, Action<NetworkProfileConfig>, Task> _openCustomNetworkAsync;
     private readonly ShellUiCallbacks _ui;
+    private readonly Action<string>? _openTemplateSoftwareModal;
 
     private SandvisorStateDocument? _lastState;
     private IReadOnlyList<RunningSandboxInfo> _lastRunning = [];
     private IReadOnlyList<HostGpuDeviceInfo> _lastHostGpus = [];
+    private TemplateSoftwareJobState? _activeTemplateSoftwareJob;
+    private bool _installingIconsFetchQueued;
     private bool _disposed;
 
     public AppsViewModel(
@@ -327,7 +357,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         Func<Task> refreshStateAsync,
         Func<RunningSandboxInfo, DeviceRedirectionSettings, CancellationToken, Task<bool>> attachRailAsync,
         Func<NetworkProfileConfig, Action<NetworkProfileConfig>, Task> openCustomNetworkAsync,
-        ShellUiCallbacks ui)
+        ShellUiCallbacks ui,
+        Action<string>? openTemplateSoftwareModal = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(railController);
@@ -346,6 +377,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         _attachRailAsync = attachRailAsync;
         _openCustomNetworkAsync = openCustomNetworkAsync;
         _ui = ui;
+        _openTemplateSoftwareModal = openTemplateSoftwareModal;
 
         SettingsClipboardOptions =
         [
@@ -650,7 +682,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         SandvisorStateDocument state,
         IReadOnlyList<RunningSandboxInfo> running,
         IReadOnlyList<HostGpuDeviceInfo> hostGpus,
-        bool isHostEnvironmentReady)
+        bool isHostEnvironmentReady,
+        TemplateSoftwareJobState? activeTemplateSoftwareJob = null)
     {
         ArgumentNullException.ThrowIfNull(state);
 
@@ -658,6 +691,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         _lastRunning = running ?? [];
         _lastHostGpus = hostGpus ?? [];
         IsHostEnvironmentReady = isHostEnvironmentReady;
+
+        TemplateSoftwareJobState? prevRunningJob = _activeTemplateSoftwareJob;
+        TemplateSoftwareJobState? nextRunningJob = activeTemplateSoftwareJob is { IsRunning: true } j ? j : null;
+        _activeTemplateSoftwareJob = nextRunningJob;
+
         OnPropertyChanged(nameof(CanAddApps));
         OnPropertyChanged(nameof(AddAppsDisabledTooltip));
         OnPropertyChanged(nameof(CanToggleSettingsGpu));
@@ -665,6 +703,97 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
         ReconcileAppsFromState(state, _lastRunning);
         RefreshWizardTemplatesFromState(state);
+
+        if (IsAddAppWizardOpen && WizardStep == 1 && (prevRunningJob is not null || nextRunningJob is not null))
+        {
+            RefreshWizardInstalledFlagsInPlace();
+        }
+    }
+
+    public void SyncTemplateSoftwareJob(TemplateSoftwareJobState? job)
+    {
+        TemplateSoftwareJobState? next = job is { IsRunning: true } j ? j : null;
+        if (_activeTemplateSoftwareJob is null && next is null)
+        {
+            return;
+        }
+
+        _activeTemplateSoftwareJob = next;
+        if (_lastState is not null)
+        {
+            ReconcileAppsFromState(_lastState, _lastRunning);
+            RefreshWizardTemplatesFromState(_lastState);
+            if (IsAddAppWizardOpen && WizardStep == 1)
+            {
+                RefreshWizardInstalledFlagsInPlace();
+            }
+        }
+    }
+
+    public void OpenActiveInstallProgress(string? templateId = null)
+    {
+        if (IsWizardInstallInFlight
+            && (string.IsNullOrWhiteSpace(templateId)
+                || string.IsNullOrWhiteSpace(_wizardActiveSoftwareJobTemplateId)
+                || string.Equals(_wizardActiveSoftwareJobTemplateId, templateId, StringComparison.OrdinalIgnoreCase)))
+        {
+            WizardStep = 3;
+            IsAddAppWizardOpen = true;
+            return;
+        }
+
+        string? jobTemplateId = !string.IsNullOrWhiteSpace(templateId)
+            ? templateId
+            : _activeTemplateSoftwareJob?.TemplateId;
+        if (!string.IsNullOrWhiteSpace(jobTemplateId))
+        {
+            _openTemplateSoftwareModal?.Invoke(jobTemplateId);
+        }
+    }
+
+    [RelayCommand]
+    private void ViewInstallProgressForTile(AppLauncherTileViewModel? tile)
+    {
+        OpenActiveInstallProgress(tile?.TemplateId);
+    }
+
+    [RelayCommand]
+    private async Task CancelInstallForTileAsync(AppLauncherTileViewModel? tile)
+    {
+        if (tile is null || !tile.IsInstalling)
+        {
+            return;
+        }
+
+        if (IsWizardInstallInFlight
+            && (string.IsNullOrWhiteSpace(tile.TemplateId)
+                || string.IsNullOrWhiteSpace(_wizardActiveSoftwareJobTemplateId)
+                || string.Equals(tile.TemplateId, _wizardActiveSoftwareJobTemplateId, StringComparison.OrdinalIgnoreCase)))
+        {
+            await CancelAddAppWizardAsync();
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(tile.TemplateId))
+        {
+            try
+            {
+                _ = await _backend.SendAsync(new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.ModifyTemplateSoftwareJob,
+                    ModifyTemplateSoftwareJob: new ModifyTemplateSoftwareJobRequest(tile.TemplateId, TemplateSoftwareJobActions.CancelAll)));
+                if (string.Equals(_activeTemplateSoftwareJob?.TemplateId, tile.TemplateId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _activeTemplateSoftwareJob = null;
+                }
+
+                await _refreshStateAsync();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _ui.ShowErrorDialog(ex.Message);
+            }
+        }
     }
 
     public async Task HandleExternalAppLaunchAsync(string appId)
@@ -731,6 +860,12 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     {
         if (tile is null || tile.IsLaunching)
         {
+            return;
+        }
+
+        if (tile.IsInstalling)
+        {
+            OpenActiveInstallProgress(tile.TemplateId);
             return;
         }
 
@@ -843,7 +978,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task ToggleDesktopShortcutFromMenuAsync(AppLauncherTileViewModel? tile)
     {
-        if (tile is null)
+        if (tile is null || tile.IsInstalling)
         {
             return;
         }
@@ -870,7 +1005,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task DuplicateProfileAsync(AppLauncherTileViewModel? tile)
     {
-        if (tile is null)
+        if (tile is null || tile.IsInstalling)
         {
             return;
         }
@@ -916,7 +1051,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task ResetRememberedChoiceAsync(AppLauncherTileViewModel? tile)
     {
-        if (tile is null)
+        if (tile is null || tile.IsInstalling)
         {
             return;
         }
@@ -932,7 +1067,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task HideAppAsync(AppLauncherTileViewModel? tile)
     {
-        if (tile is null)
+        if (tile is null || tile.IsInstalling)
         {
             return;
         }
@@ -1157,7 +1292,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenAppSettings(AppLauncherTileViewModel? tile)
     {
-        if (tile is null)
+        if (tile is null || tile.IsInstalling)
         {
             return;
         }
@@ -1656,8 +1791,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         }
 
         // Build desired merged list of tiles.
-        var desired = new List<(string Id, string DisplayName, string TemplateId, string TemplateName, string AppKey, string? WingetId, string? IconKey, bool NeedsLightBackdrop, GuestAppLaunchTarget? LaunchTarget, bool IsPersisted, AppLaunchModePreference LaunchMode, string? BoundSbId, string? BoundSbName, AppReclickPreference ReclickMode, NetworkProfileConfig? Network, bool Monitoring, GpuSettings? Gpu, ClipboardMode? Clipboard, string? BorderHex)>();
+        var desired = new List<(string Id, string DisplayName, string TemplateId, string TemplateName, string AppKey, string? WingetId, string? IconKey, bool NeedsLightBackdrop, GuestAppLaunchTarget? LaunchTarget, bool IsPersisted, AppLaunchModePreference LaunchMode, string? BoundSbId, string? BoundSbName, AppReclickPreference ReclickMode, NetworkProfileConfig? Network, bool Monitoring, GpuSettings? Gpu, ClipboardMode? Clipboard, string? BorderHex, bool IsInstalling, string InstallStatusText)>();
         var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var emittedCompositeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // 1. Emit visible persisted entries first (preserves duplicated profiles & renamed entries).
         if (state.Apps is { Count: > 0 })
@@ -1682,6 +1818,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
                 if (emittedIds.Add(saved.Id))
                 {
+                    emittedCompositeKeys.Add(BuildTemplateAppCompositeKey(saved.TemplateId, saved.AppKey));
                     desired.Add((
                         saved.Id,
                         saved.DisplayName,
@@ -1701,7 +1838,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                         saved.EnableBehaviorMonitoring,
                         saved.Gpu,
                         saved.Clipboard,
-                        saved.BorderAccentHex));
+                        saved.BorderAccentHex,
+                        false,
+                        string.Empty));
                 }
             }
         }
@@ -1737,6 +1876,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                     continue;
                 }
 
+                emittedCompositeKeys.Add(composite);
                 desired.Add((
                     autoId,
                     entry.DisplayName,
@@ -1756,9 +1896,14 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                     false, // Apps Launcher default: Behavior Monitoring OFF
                     null,
                     null,
-                    null));
+                    null,
+                    false,
+                    string.Empty));
             }
         }
+
+        // 3. Emit live installing app tiles (from Apps Add App Wizard AND Templates Software Store jobs).
+        AppendInstallingTiles(desired, emittedIds, emittedCompositeKeys);
 
         // Reconcile AllApps in-place (zero UI flicker on 4s polling).
         var existingById = new Dictionary<string, AppLauncherTileViewModel>(AllApps.Count, StringComparer.OrdinalIgnoreCase);
@@ -1781,10 +1926,17 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         for (int i = 0; i < desired.Count; i++)
         {
             var d = desired[i];
-            templateIdsWithApps.Add(d.TemplateId);
+            if (!string.IsNullOrWhiteSpace(d.TemplateId))
+            {
+                templateIdsWithApps.Add(d.TemplateId);
+            }
 
-            AppShortcutStatus shortcutStatus = _shortcutService.GetShortcutStatus(d.Id);
-            List<AppRunningInstanceOption> runningForTile = CollectRunningInstancesForApp(running, d.Id, d.BoundSbId);
+            AppShortcutStatus shortcutStatus = d.IsInstalling
+                ? new AppShortcutStatus(false, false, null, null, null)
+                : _shortcutService.GetShortcutStatus(d.Id);
+            List<AppRunningInstanceOption> runningForTile = d.IsInstalling
+                ? []
+                : CollectRunningInstancesForApp(running, d.Id, d.BoundSbId);
             if (runningForTile.Count > 0)
             {
                 runningAppTiles++;
@@ -1812,6 +1964,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 tile.HasStartMenuShortcut = shortcutStatus.HasStartMenuShortcut;
                 tile.RunningInstances = runningForTile;
                 tile.RunningCount = runningForTile.Count;
+                tile.IsInstalling = d.IsInstalling;
+                tile.InstallStatusText = d.InstallStatusText;
             }
             else
             {
@@ -1840,6 +1994,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 {
                     RunningInstances = runningForTile,
                     RunningCount = runningForTile.Count,
+                    IsInstalling = d.IsInstalling,
+                    InstallStatusText = d.InstallStatusText,
                 };
                 AllApps.Add(tile);
             }
@@ -1961,6 +2117,31 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     private void RefreshTileIconBitmap(AppLauncherTileViewModel tile)
     {
+        if (tile.IsInstalling)
+        {
+            Bitmap? loaded = _catalog.TryGetLoadedStoreIcon(tile.IconKey);
+            if (loaded is not null)
+            {
+                tile.IconBitmap = loaded;
+            }
+            else if (!_installingIconsFetchQueued && !string.IsNullOrWhiteSpace(tile.IconKey))
+            {
+                _installingIconsFetchQueued = true;
+                if (Application.Current is null)
+                {
+                    _catalog.EnsureAllStoreIconsDownloaded(CuratedSoftwareCatalogDefaults.CategoryIds.All);
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(
+                        () => _catalog.EnsureAllStoreIconsDownloaded(CuratedSoftwareCatalogDefaults.CategoryIds.All),
+                        DispatcherPriority.Background);
+                }
+            }
+
+            return;
+        }
+
         var probeEntry = new TemplateSoftwareEntry(
             DisplayName: tile.DisplayName,
             WingetId: tile.WingetId,
@@ -2064,6 +2245,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
             for (int i = 0; i < SettingsClipboardOptions.Count; i++)
             {
                 SettingsClipboardOptions[i].RefreshLocalizedText();
+            }
+
+            if (_lastState is not null)
+            {
+                ReconcileAppsFromState(_lastState, _lastRunning);
             }
 
             RefreshWizardLocalizedText();

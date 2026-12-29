@@ -184,7 +184,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             () => RefreshStateAsync(),
             AttachRailForLaunchedSandboxAsync,
             OpenCustomNetworkDialogAsync,
-            uiCallbacks);
+            uiCallbacks,
+            templateId => OpenTemplateSoftwareModal(templateId, preferInventoryTab: false));
         Apps.PropertyChanged += OnAppsViewModelActivityChanged;
         TemplateSoftwareModal = new TemplateSoftwareModalViewModel(
             _backend,
@@ -1424,7 +1425,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _lastHostGpus = response.HostGpus ?? [];
             HasHostGpus = _lastHostGpus.Count > 0;
             Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
-            Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady);
+            Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady, response.TemplateSoftwareJob);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount);
             Settings.UpdateFromState(state, IsServiceConnected, _lastHostGpus);
