@@ -813,6 +813,12 @@ public sealed partial class App : Application, IDisposable
                 return true;
             }
 
+            if (string.Equals(args[i], Sandvisor.Core.Shell.AppShortcutManifestStore.LaunchAppFlag, StringComparison.OrdinalIgnoreCase))
+            {
+                targetSection = NavigationSection.Apps;
+                return true;
+            }
+
             if (string.Equals(args[i], "--choose", StringComparison.OrdinalIgnoreCase))
             {
                 targetSection = NavigationSection.Home;

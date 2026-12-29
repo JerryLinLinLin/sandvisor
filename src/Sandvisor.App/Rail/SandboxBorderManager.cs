@@ -50,6 +50,7 @@ public sealed partial class SandboxBorderManager : IDisposable
     private const uint SwpNoActivate = 0x0010;
     private const uint SwpShowWindow = 0x0040;
     private const int SwHide = 0;
+    private const int SwRestore = 9;
     private const uint GwHwndPrev = 3;
     private const int GwlExStyle = -20;
     private const uint DwmwaExtendedFrameBounds = 9;
@@ -960,6 +961,77 @@ public sealed partial class SandboxBorderManager : IDisposable
         return count;
     }
 
+    public bool TryFocusAnyTrackedWindow(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return false;
+        }
+
+        nint visibleAppCandidate = nint.Zero;
+        nint iconicCandidate = nint.Zero;
+        nint fallbackVisibleCandidate = nint.Zero;
+
+        foreach (TrackedWindowState state in _ownedWindows.Values)
+        {
+            if (!string.Equals(state.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            nint hwnd = state.TargetHwnd;
+            if (hwnd == nint.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || s_shellIconWindows.ContainsKey(hwnd))
+            {
+                continue;
+            }
+
+            if (DwmGetWindowAttributeInt(hwnd, DwmwaCloaked, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                continue;
+            }
+
+            if (state.CountsAsAppWindow && !IsIconic(hwnd))
+            {
+                visibleAppCandidate = hwnd;
+                break;
+            }
+
+            if (IsIconic(hwnd))
+            {
+                if (iconicCandidate == nint.Zero)
+                {
+                    iconicCandidate = hwnd;
+                }
+
+                continue;
+            }
+
+            if (fallbackVisibleCandidate == nint.Zero)
+            {
+                fallbackVisibleCandidate = hwnd;
+            }
+        }
+
+        nint candidate = visibleAppCandidate != nint.Zero
+            ? visibleAppCandidate
+            : iconicCandidate != nint.Zero
+                ? iconicCandidate
+                : fallbackVisibleCandidate;
+
+        if (candidate == nint.Zero)
+        {
+            return false;
+        }
+
+        if (IsIconic(candidate))
+        {
+            _ = ShowWindow(candidate, SwRestore);
+        }
+
+        bool focused = SetForegroundWindow(candidate);
+        return focused || GetForegroundWindow() == candidate;
+    }
+
     private void NotifyVisibleWindowCountChanged(string sandboxId)
     {
         VisibleWindowCountChanged?.Invoke(sandboxId, GetVisibleWindowCount(sandboxId));
@@ -1574,6 +1646,11 @@ public sealed partial class SandboxBorderManager : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool IsIconic(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(nint hWnd);
 
     [LibraryImport("user32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

@@ -11,11 +11,11 @@ Most people open a desktop sandbox with a clear goal. They want to run an untrus
 
 Sandvisor opens directly into a side-by-side Quick Launch screen built around user intent. A recessed drop zone sits on the left. Compact option rows sit on the right for launch target, file handling, post-close cleanup, network isolation, and software template. Quick per-launch switches below control clipboard direction, behavior monitoring, and opt-in GPU acceleration.
 
-Users can drop a file or folder and launch in seconds. They can also open Launch Options to choose copy, read-only mapping, or read-write sharing per item. Deeper tools live in the collapsible Mica[^mica] left navigation rail. That rail groups Sandboxes, Templates with the built-in Software Store, Base Images, Behavior Inspector, Activity Log, and searchable Settings. Closing the window exits the graphical UI process into a quiet Win32 tray host while open sandbox windows keep running.
+Users can drop a file or folder and launch in seconds. They can also open Launch Options to choose copy, read-only mapping, or read-write sharing per item. Deeper tools live in the collapsible Mica[^mica] left navigation rail across three groups: Workspace (Home, Apps, Sandboxes), Environment (Templates with the built-in Software Store, Base Images), and Records (Behavior Inspector, Activity Log), plus searchable Settings. Closing the window exits the graphical UI process into a quiet Win32 tray host while open sandbox windows keep running.
 
 ## 2. Complete feature catalog
 
-Table 1 organizes all 59 user-facing capabilities across ten functional areas.
+Table 1 organizes all 60 user-facing capabilities across ten functional areas.
 
 Table 1: Sandvisor feature catalog
 
@@ -80,6 +80,7 @@ Table 1: Sandvisor feature catalog
 | F-57 | Automation and AI integration | Multi-sandbox GUI inspection and background automation (`gui`) | Captures UI Automation[^uia] trees and numbered Set-of-Marks annotated screenshots, launches apps, waits for conditions, and drives mouse/keyboard concurrently across sandboxes while keeping seamless sandbox windows in the background so host foreground focus stays untouched (with optional `--background` silent launch and per-user preference) |
 | F-58 | Automation and AI integration | Explicit guest UAC automation (`gui uac`) | Inspects and explicitly approves or denies in-sandbox Windows UAC prompts through a one-shot, tightly scoped elevated worker verifying genuine system UAC dialogs and target window handles |
 | F-59 | Automation and AI integration | Multi-channel official distribution | Publishes signed releases automatically across GitHub Releases, GitHub Pages feeds, Cloudflare R2 direct mirror, WinGet, and Microsoft Store, skipping Store resubmission automatically when a prior review is pending |
+| F-60 | Quick launch and file delivery | Apps Launcher, host badged shortcuts, and `sandvisor app` CLI | Lists desktop apps installed in sealed templates with real icons and live running-instance count badges, launches lightweight sessions (behavior monitoring off by default) in temporary or persistent sandboxes with remembered launch and re-click choices, adds new apps through a three-step Software Store wizard, creates collision-safe Windows Desktop and Start Menu shortcuts carrying the app's icon with a Sandvisor corner badge, and exposes `sandvisor app list` and `sandvisor app run` |
 
 ## 3. End-to-end user stories
 

@@ -1388,15 +1388,16 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
-            // 1. Sidebar nav order MUST be: Home, Sandboxes, Templates, Base Images, Inspector, Activity.
+            // 1. Sidebar nav order MUST be: Home, Apps, Sandboxes, Templates, Base Images, Inspector, Activity.
             List<Button> navButtons = window.GetVisualDescendants()
                 .OfType<Button>()
                 .Where(b => b.Classes.Contains("NavBtn"))
                 .ToList();
-            Assert.True(navButtons.Count >= 6);
+            Assert.True(navButtons.Count >= 7);
             string[] expectedNavOrder =
             [
                 Loc.Instance.NavHome,
+                Loc.Instance.NavApps,
                 Loc.Instance.NavSandboxes,
                 Loc.Instance.NavTemplates,
                 Loc.Instance.NavBaseImages,

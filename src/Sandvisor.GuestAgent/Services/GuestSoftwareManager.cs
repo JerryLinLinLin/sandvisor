@@ -21,7 +21,7 @@ internal sealed partial class GuestSoftwareManager
     private const string WinGetSettingsJson = "{\"$schema\":\"https://aka.ms/winget-settings.schema.json\",\"network\":{\"downloader\":\"wininet\"},\"telemetry\":{\"disable\":true}}";
     private const int MaxInventoryEntries = 256;
     private const int MaxIconExtractCount = 64;
-    private const int SoftwareIconSize = 48;
+    private const int SoftwareIconSize = 96;
     private const int MaxDiagnosticTailChars = 4096;
 
     private static readonly string[] s_ignoredPublisherTokens =
@@ -31,7 +31,10 @@ internal sealed partial class GuestSoftwareManager
 
     private static readonly string[] s_ignoredNamePrefixes =
     [
+        "Microsoft Edge Update",
         "Microsoft Edge WebView2",
+        "Google Update",
+        "Mozilla Maintenance Service",
         "Microsoft Update Health Tools",
         "Update for Windows",
         "WinFsp",
@@ -451,6 +454,16 @@ internal sealed partial class GuestSoftwareManager
             profileRoot,
             request.ExcludedGuestPrefixes);
 
+        IReadOnlyList<DiscoveredStartApp> startApps = await GuestAppLaunchResolver
+            .DiscoverStartAppsAsync(
+                _commandExecutor,
+                effectiveUsername,
+                request.GuestPassword,
+                profileRoot,
+                request.ExcludedGuestPrefixes,
+                cancellationToken)
+            .ConfigureAwait(false);
+
         return BuildInventoryScanResult(
             rawRecords,
             wingetByName,
@@ -458,7 +471,82 @@ internal sealed partial class GuestSoftwareManager
             profileRoot,
             request.ExcludedGuestPrefixes,
             request.MaxIcons,
+            startApps,
             cancellationToken);
+    }
+
+    public async Task<ResolveGuestAppLaunchResult> ResolveAppLaunchTargetAsync(
+        ResolveGuestAppLaunchRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        string effectiveUsername = string.IsNullOrWhiteSpace(request.GuestUsername)
+            ? SandvisorConstants.DefaultGuestUsername
+            : request.GuestUsername.Trim();
+
+        string profileRoot = _commandExecutor.ResolveUserProfileForSoftware(
+            effectiveUsername,
+            request.GuestPassword);
+
+        ResolveGuestAppLaunchResult result = await GuestAppLaunchResolver
+            .ResolveSingleAppAsync(
+                _commandExecutor,
+                request with { GuestUsername = effectiveUsername },
+                profileRoot,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (result.Found)
+        {
+            return result;
+        }
+
+        // Fallback: scan uninstall hives for a matching DisplayIcon / InstallLocation executable.
+        List<RawUninstallRecord> rawRecords = ScanUninstallRegistryHives(
+            effectiveUsername,
+            profileRoot,
+            request.ExcludedGuestPrefixes);
+
+        string normWanted = GuestAppLaunchResolver.NormalizeAppToken(request.DisplayName);
+        string? wingetSeg = null;
+        if (!string.IsNullOrWhiteSpace(request.WingetId))
+        {
+            int dot = request.WingetId.LastIndexOf('.');
+            wingetSeg = GuestAppLaunchResolver.NormalizeAppToken(dot >= 0 ? request.WingetId[(dot + 1)..] : request.WingetId);
+        }
+
+        for (int i = 0; i < rawRecords.Count; i++)
+        {
+            RawUninstallRecord rec = rawRecords[i];
+            string normRec = GuestAppLaunchResolver.NormalizeAppToken(rec.DisplayName);
+            bool nameMatches = (!string.IsNullOrEmpty(normWanted)
+                    && (string.Equals(normRec, normWanted, StringComparison.Ordinal)
+                        || normRec.Contains(normWanted, StringComparison.Ordinal)
+                        || normWanted.Contains(normRec, StringComparison.Ordinal)))
+                || (!string.IsNullOrEmpty(wingetSeg) && wingetSeg.Length >= 3
+                    && normRec.Contains(wingetSeg, StringComparison.Ordinal));
+
+            if (!nameMatches)
+            {
+                continue;
+            }
+
+            if (TryResolveIconSource(rec.DisplayIcon, rec.InstallLocation, profileRoot, out string? exePath, out _)
+                && !string.IsNullOrWhiteSpace(exePath)
+                && exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                && !GuestAppLaunchResolver.IsIgnoredExecutablePath(exePath)
+                && File.Exists(exePath))
+            {
+                return new ResolveGuestAppLaunchResult(
+                    Found: true,
+                    LaunchTarget: new GuestAppLaunchTarget(
+                        Kind: GuestAppLaunchKind.Executable,
+                        Target: exePath));
+            }
+        }
+
+        return result;
     }
 
     internal static GuestInstalledSoftwareScanResult BuildInventoryScanResult(
@@ -468,6 +556,7 @@ internal sealed partial class GuestSoftwareManager
         string profileRoot,
         IReadOnlyList<string>? excludedGuestPrefixes,
         int requestedMaxIcons,
+        IReadOnlyList<DiscoveredStartApp>? discoveredStartApps = null,
         CancellationToken cancellationToken = default)
     {
         int maxIcons = Math.Clamp(requestedMaxIcons, 0, MaxIconExtractCount);
@@ -523,6 +612,16 @@ internal sealed partial class GuestSoftwareManager
                     ? WingetIdValidator.SanitizeIconKey(matchedWingetId)
                     : WingetIdValidator.SanitizeIconKey($"manual-{rec.DisplayName}");
 
+            DiscoveredStartApp? matchedStartApp = discoveredStartApps is { Count: > 0 }
+                ? GuestAppLaunchResolver.MatchDiscoveredApp(
+                    rec.DisplayName,
+                    matchedWingetId,
+                    rec.InstallLocation,
+                    rec.DisplayIcon,
+                    profileRoot,
+                    discoveredStartApps)
+                : null;
+
             bool needsLightBackdrop = false;
             bool skipIcon = isBuiltIn || (isStoreManaged && skipIconIds.Contains(matchedWingetId!));
             if (!skipIcon
@@ -530,8 +629,15 @@ internal sealed partial class GuestSoftwareManager
                 && !string.IsNullOrEmpty(iconKey)
                 && seenIconKeys.Add(iconKey))
             {
-                if (TryResolveIconSource(rec.DisplayIcon, rec.InstallLocation, profileRoot, out string? iconPath, out int iconIdx)
-                    && !string.IsNullOrWhiteSpace(iconPath))
+                bool hasIconSource = TryResolveIconSource(rec.DisplayIcon, rec.InstallLocation, profileRoot, out string? iconPath, out int iconIdx);
+                if (!hasIconSource && matchedStartApp is not null && !string.IsNullOrWhiteSpace(matchedStartApp.IconSourcePath) && File.Exists(matchedStartApp.IconSourcePath))
+                {
+                    iconPath = matchedStartApp.IconSourcePath;
+                    iconIdx = matchedStartApp.IconIndex;
+                    hasIconSource = true;
+                }
+
+                if (hasIconSource && !string.IsNullOrWhiteSpace(iconPath))
                 {
                     string? pngBase64 = ProcessIconExtractor.TryExtractSoftwareIconPngBase64(
                         iconPath,
@@ -553,6 +659,17 @@ internal sealed partial class GuestSoftwareManager
                 }
             }
 
+            GuestAppLaunchTarget? resolvedLaunchTarget = matchedStartApp?.LaunchTarget;
+            if (resolvedLaunchTarget is null
+                && !isBuiltIn
+                && TryResolveIconSource(rec.DisplayIcon, rec.InstallLocation, profileRoot, out string? fallbackExe, out _)
+                && !string.IsNullOrWhiteSpace(fallbackExe)
+                && fallbackExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                && !GuestAppLaunchResolver.IsIgnoredExecutablePath(fallbackExe))
+            {
+                resolvedLaunchTarget = new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, fallbackExe);
+            }
+
             entries.Add(new TemplateSoftwareEntry(
                 DisplayName: TruncateString(rec.DisplayName, 128),
                 WingetId: matchedWingetId,
@@ -563,7 +680,9 @@ internal sealed partial class GuestSoftwareManager
                 IconKey: iconKey,
                 NeedsLightBackdrop: needsLightBackdrop,
                 EstimatedSizeBytes: rec.EstimatedSizeKb > 0 ? rec.EstimatedSizeKb * 1024L : null,
-                InstalledAtUtc: DateTimeOffset.UtcNow));
+                InstalledAtUtc: DateTimeOffset.UtcNow,
+                LaunchTarget: isBuiltIn ? null : resolvedLaunchTarget,
+                IsLaunchableGuiApp: !isBuiltIn && matchedStartApp is not null));
         }
 
         // Also include any WinGet-recognized packages not matched by display name (e.g., MSIX/portable WinGet apps),
@@ -599,6 +718,16 @@ internal sealed partial class GuestSoftwareManager
                 builtIns.Add(kvp.Key);
             }
 
+            DiscoveredStartApp? matchedWingetStartApp = !isBuiltIn && discoveredStartApps is { Count: > 0 }
+                ? GuestAppLaunchResolver.MatchDiscoveredApp(
+                    kvp.Key,
+                    kvp.Value.WingetId,
+                    installLocation: null,
+                    displayIconPath: null,
+                    profileRoot,
+                    discoveredStartApps)
+                : null;
+
             seenNames.Add(kvp.Key);
             entries.Add(new TemplateSoftwareEntry(
                 DisplayName: TruncateString(kvp.Key, 128),
@@ -610,7 +739,9 @@ internal sealed partial class GuestSoftwareManager
                 IconKey: isBuiltIn ? null : WingetIdValidator.SanitizeIconKey(kvp.Value.WingetId),
                 NeedsLightBackdrop: false,
                 EstimatedSizeBytes: null,
-                InstalledAtUtc: DateTimeOffset.UtcNow));
+                InstalledAtUtc: DateTimeOffset.UtcNow,
+                LaunchTarget: matchedWingetStartApp?.LaunchTarget,
+                IsLaunchableGuiApp: matchedWingetStartApp is not null));
         }
 
         entries.Sort(static (a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase));

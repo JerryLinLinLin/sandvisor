@@ -416,6 +416,15 @@ internal sealed partial class TrayDaemonHost
 
                 return new TrayBridgeResponse(request.RequestId, Success: true);
 
+            case TrayBridgeCommands.FocusSandboxWindows:
+            {
+                bool focused = !string.IsNullOrWhiteSpace(request.SandboxId)
+                    && await _railController
+                        .FocusSandboxWindowsAsync(request.SandboxId, cancellationToken)
+                        .ConfigureAwait(false);
+                return new TrayBridgeResponse(request.RequestId, Success: focused);
+            }
+
             case TrayBridgeCommands.ReconcileRunningSandboxes:
             {
                 bool includeMaint = request.IncludeMaintenanceInReconcile ?? false;

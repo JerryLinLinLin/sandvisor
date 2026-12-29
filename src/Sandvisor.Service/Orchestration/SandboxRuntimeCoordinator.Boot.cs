@@ -283,6 +283,47 @@ internal sealed partial class SandboxRuntimeCoordinator
             return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, launchRequest.TemplateId.Trim());
         }
 
+        if (!string.IsNullOrWhiteSpace(launchRequest.AppId)
+            && !ResourceIdValidator.IsValidId(launchRequest.AppId.Trim()))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, launchRequest.AppId.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(launchRequest.CustomSandboxName)
+            && !ResourceNameValidator.TryNormalize(launchRequest.CustomSandboxName, out _))
+        {
+            return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(launchRequest.AppDisplayName)
+            && !ResourceNameValidator.TryNormalize(launchRequest.AppDisplayName, out _))
+        {
+            return ServiceRequestHelpers.InvalidResourceNameResponse(requestId);
+        }
+
+        if (!string.IsNullOrWhiteSpace(launchRequest.AppWingetId)
+            && !Sandvisor.Core.Software.WingetIdValidator.TryNormalize(launchRequest.AppWingetId, out _))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: "Invalid AppWingetId format.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        if (launchRequest.GuestAppLaunch is not null
+            && !GuestAppLaunchTargetValidator.TrySanitizeLaunchDescriptor(
+                launchRequest.GuestAppLaunch,
+                out _,
+                out string? guestLaunchError))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: guestLaunchError ?? "Invalid GuestAppLaunch descriptor.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
         if (launchRequest.CustomNetworkProfile is not null
             && !NetworkProfilePolicyValidator.TryValidateNetworkProfile(launchRequest.CustomNetworkProfile, out string? launchNetworkError))
         {
@@ -1203,6 +1244,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                             trackedCopyOp,
                             caller,
                             launchRequest.StartInBackground,
+                            launchRequest.AppId,
+                            launchRequest.GuestAppLaunch,
+                            launchRequest.AppWingetId,
+                            launchRequest.AppDisplayName,
                             cancellationToken).ConfigureAwait(false);
 
                         return new IpcResponse(
@@ -1300,6 +1345,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 trackedCopyOp,
                                 caller,
                                 launchRequest.StartInBackground,
+                                launchRequest.AppId,
+                                launchRequest.GuestAppLaunch,
+                                launchRequest.AppWingetId,
+                                launchRequest.AppDisplayName,
                                 cancellationToken).ConfigureAwait(false);
 
                             return new IpcResponse(
@@ -1412,6 +1461,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                         }
                         : persisted;
 
+                    if (launchRequest.BehaviorMonitoringOverride.HasValue)
+                    {
+                        effectiveProfile = effectiveProfile with
+                        {
+                            EnableBehaviorMonitoring = launchRequest.BehaviorMonitoringOverride.Value,
+                        };
+                    }
+
                     if (launchRequest.ApiHookingOverride.HasValue)
                     {
                         bool effectiveMonitoring = effectiveProfile.EnableBehaviorMonitoring
@@ -1419,6 +1476,22 @@ internal sealed partial class SandboxRuntimeCoordinator
                         effectiveProfile = effectiveProfile with
                         {
                             EnableApiHooking = effectiveMonitoring && launchRequest.ApiHookingOverride.Value,
+                        };
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(launchRequest.BorderAccentHexOverride))
+                    {
+                        effectiveProfile = effectiveProfile with
+                        {
+                            BorderAccentHex = SandvisorStateNormalizer.NormalizeBorderAccentHex(launchRequest.BorderAccentHexOverride),
+                        };
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(launchRequest.AppId))
+                    {
+                        effectiveProfile = effectiveProfile with
+                        {
+                            LaunchedAppId = launchRequest.AppId.Trim(),
                         };
                     }
 
@@ -1506,6 +1579,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                         disableWindowsSecurity: existingCallerSettings.DefaultDisableWindowsSecurity,
                         keepWindowsInBackground: existingCallerSettings.KeepSandboxWindowsInBackground,
                         startInBackground: launchRequest.StartInBackground,
+                        guestAppLaunch: launchRequest.GuestAppLaunch,
+                        appId: launchRequest.AppId,
+                        appWingetId: launchRequest.AppWingetId,
+                        appDisplayName: launchRequest.AppDisplayName,
                         cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -1720,6 +1797,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                             effectiveApiHooking,
                             effectiveGpuSettings,
                             caller.Sid,
+                            launchRequest.CustomSandboxName ?? launchRequest.AppDisplayName,
+                            launchRequest.BorderAccentHexOverride,
+                            launchRequest.AppId,
                             cancellationToken).ConfigureAwait(false);
 
                         effectiveProfile = launchRequest.CustomNetworkProfile is not null
@@ -1819,10 +1899,18 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                         (string? ephemeralLaunchTargetPath, bool? ephemeralLaunchTargetIsDirectory) =
                             SandboxDeliveryPlanner.ResolvePrimaryLaunchTarget(resolvedTargets, normalizedTargetPaths, null, null);
+                        string ephemeralDisplayName = !string.IsNullOrWhiteSpace(launchRequest.CustomSandboxName)
+                            ? launchRequest.CustomSandboxName.Trim()
+                            : !string.IsNullOrWhiteSpace(launchRequest.AppDisplayName)
+                                ? launchRequest.AppDisplayName.Trim()
+                                : SandboxDeliveryPlanner.DeriveDisplayName(normalizedTargetPaths, template.Name);
+                        string ephemeralBorderAccent = !string.IsNullOrWhiteSpace(launchRequest.BorderAccentHexOverride)
+                            ? SandvisorStateNormalizer.NormalizeBorderAccentHex(launchRequest.BorderAccentHexOverride)
+                            : callerSettings.DefaultBorderAccentHex;
                         DateTimeOffset now = DateTimeOffset.UtcNow;
                         effectiveProfile = new SandboxProfile(
                             Id: ephemeralSandboxId,
-                            Name: SandboxDeliveryPlanner.DeriveDisplayName(normalizedTargetPaths, template.Name),
+                            Name: ephemeralDisplayName,
                             TemplateId: template.Id,
                             LifecycleMode: LifecycleMode.Ephemeral,
                             ActiveVhdxPath: ephemeralVhdxPath,
@@ -1837,7 +1925,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
                             SharedFolders: [],
                             Snapshots: [],
-                            BorderAccentHex: callerSettings.DefaultBorderAccentHex,
+                            BorderAccentHex: ephemeralBorderAccent,
                             PinnedOnHome: false,
                             CreatedAtUtc: now,
                             LastUsedAtUtc: now,
@@ -1845,7 +1933,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                             OwnerSid: caller.Sid,
                             LaunchTargetPath: ephemeralLaunchTargetPath,
                             LaunchTargetIsDirectory: ephemeralLaunchTargetIsDirectory,
-                            EnableApiHooking: effectiveApiHooking);
+                            EnableApiHooking: effectiveApiHooking,
+                            LaunchedAppId: string.IsNullOrWhiteSpace(launchRequest.AppId) ? null : launchRequest.AppId.Trim());
                     }
 
                     if (!pendingReservation.HasReservation)
@@ -1999,6 +2088,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 disableWindowsSecurity: defaultDisableWindowsSecurity,
                 keepWindowsInBackground: defaultKeepWindowsInBackground,
                 startInBackground: launchRequest.StartInBackground,
+                guestAppLaunch: launchRequest.GuestAppLaunch,
+                appId: launchRequest.AppId,
+                appWingetId: launchRequest.AppWingetId,
+                appDisplayName: launchRequest.AppDisplayName,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -2033,6 +2126,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool disableWindowsSecurity = false,
         bool keepWindowsInBackground = false,
         bool startInBackground = false,
+        GuestLaunchDescriptor? guestAppLaunch = null,
+        string? appId = null,
+        string? appWingetId = null,
+        string? appDisplayName = null,
         CancellationToken cancellationToken = default)
     {
         string lifecycleKey = ActivityLogStore.GetLifecycleKey(effectiveProfile.LifecycleMode);
@@ -2089,6 +2186,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 disableWindowsSecurity: disableWindowsSecurity,
                 keepWindowsInBackground: keepWindowsInBackground,
                 startInBackground: startInBackground,
+                guestAppLaunch: guestAppLaunch,
+                appId: appId,
+                appWingetId: appWingetId,
+                appDisplayName: appDisplayName,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             string runningLifecycleKey = ActivityLogStore.GetLifecycleKey(launchedSession.LifecycleMode);
@@ -2171,6 +2272,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool disableWindowsSecurity = false,
         bool keepWindowsInBackground = false,
         bool startInBackground = false,
+        GuestLaunchDescriptor? guestAppLaunch = null,
+        string? appId = null,
+        string? appWingetId = null,
+        string? appDisplayName = null,
         CancellationToken cancellationToken = default)
     {
         bool fromStandby = standbyVm is not null;
@@ -2252,19 +2357,23 @@ internal sealed partial class SandboxRuntimeCoordinator
             List<PlannedSingleCopyFile> plannedCopies = [];
             List<PlannedDirectoryCopy> plannedDirectoryCopies = [];
             List<PlannedVirtualFileMount> plannedVirtualMounts = [];
-            GuestLaunchDescriptor launchDescriptor = SandboxDeliveryPlanner.PlanDeliveryAndLaunch(
-                profile: profile,
-                targetPaths: targetPaths,
-                arguments: arguments,
-                guestDropFolder: guestDropFolder,
-                fromStandby: fromStandby,
-                restoringSavedState: restoringSavedState,
-                plannedMounts: plannedMounts,
-                plannedCopies: plannedCopies,
-                plannedDirectoryCopies: plannedDirectoryCopies,
-                plannedVirtualMounts: plannedVirtualMounts,
-                resolvedTargets: resolvedTargets,
-                caller: caller);
+            GuestLaunchDescriptor launchDescriptor = guestAppLaunch is not null
+                && (!string.IsNullOrWhiteSpace(guestAppLaunch.ExecutablePath)
+                    || !string.IsNullOrWhiteSpace(guestAppLaunch.FilePath))
+                ? guestAppLaunch
+                : SandboxDeliveryPlanner.PlanDeliveryAndLaunch(
+                    profile: profile,
+                    targetPaths: targetPaths,
+                    arguments: arguments,
+                    guestDropFolder: guestDropFolder,
+                    fromStandby: fromStandby,
+                    restoringSavedState: restoringSavedState,
+                    plannedMounts: plannedMounts,
+                    plannedCopies: plannedCopies,
+                    plannedDirectoryCopies: plannedDirectoryCopies,
+                    plannedVirtualMounts: plannedVirtualMounts,
+                    resolvedTargets: resolvedTargets,
+                    caller: caller);
 
             // Defensively clear any stale .vmrs file when skipping saved-state restore (e.g., GPU or network changed),
             // running AFTER PlanDeliveryAndLaunch so rejected directory drops never discard a valid saved state.
@@ -3128,6 +3237,32 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
             }
 
+            if (!isTemplateMaintenance
+                && guestAppLaunch is null
+                && targetPaths.Count == 0
+                && (!string.IsNullOrWhiteSpace(appWingetId) || !string.IsNullOrWhiteSpace(appDisplayName)))
+            {
+                // Only cache discovered launch targets into host state.json from a brand-new clean
+                // ephemeral boot of a sealed template (never from persistent or reused sandboxes).
+                bool allowCacheToState = profile.LifecycleMode == LifecycleMode.Ephemeral && template.IsSealedReadOnly;
+                GuestLaunchDescriptor? lazilyResolved = await TryResolveGuestAppLaunchDescriptorAsync(
+                    vmGuid,
+                    template,
+                    baseImage,
+                    resolvedGuestUsername,
+                    GuestEnvironmentLayout.ResolveProtectedPasswordBase64(template, baseImage),
+                    appId,
+                    appWingetId,
+                    appDisplayName,
+                    caller.Sid,
+                    allowCacheToState,
+                    cancellationToken).ConfigureAwait(false);
+                if (lazilyResolved is not null)
+                {
+                    launchDescriptor = lazilyResolved;
+                }
+            }
+
             string? callerProfileForCopy = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];
 
@@ -3300,7 +3435,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 initialAlwaysKeepInBackground: keepWindowsInBackground,
                 initialFocusGateLeaseExpiryTickCount64: startInBackground
                     ? unchecked(Environment.TickCount64 + (FocusGateSharedSection.DefaultLeaseSeconds * 1000L))
-                    : 0L);
+                    : 0L,
+                launchedAppId: !string.IsNullOrWhiteSpace(appId) ? appId : effectiveProfile.LaunchedAppId);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
             session.TrackInteractiveShellChildren = trackInteractiveShellChildren;
@@ -3528,8 +3664,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? arguments,
         TrackedCopyOperation? trackedCopyOp,
         CallerIdentityInfo caller,
-        bool startInBackground,
-        CancellationToken cancellationToken)
+        bool startInBackground = false,
+        string? appId = null,
+        GuestLaunchDescriptor? guestAppLaunch = null,
+        string? appWingetId = null,
+        string? appDisplayName = null,
+        CancellationToken cancellationToken = default)
     {
         HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, session, IsEffectiveAdmin(caller));
 
@@ -3953,6 +4093,29 @@ internal sealed partial class SandboxRuntimeCoordinator
                     launchDescriptor = SandboxDeliveryPlanner.CreateFolderExplorerLaunchDescriptor(guestDropFolder);
                 }
             }
+            else if (guestAppLaunch is not null
+                && (!string.IsNullOrWhiteSpace(guestAppLaunch.ExecutablePath)
+                    || !string.IsNullOrWhiteSpace(guestAppLaunch.FilePath)))
+            {
+                launchDescriptor = guestAppLaunch;
+            }
+            else if (!string.IsNullOrWhiteSpace(appWingetId) || !string.IsNullOrWhiteSpace(appDisplayName))
+            {
+                // Never persist guest-resolved LaunchTarget back into host state.json from an already-running sandbox.
+                GuestLaunchDescriptor? lazilyResolved = await TryResolveGuestAppLaunchDescriptorAsync(
+                    session.RuntimeVmId,
+                    session.Template,
+                    session.BaseImage,
+                    session.GuestUsername,
+                    session.ProtectedPasswordBase64,
+                    appId,
+                    appWingetId,
+                    appDisplayName,
+                    caller.Sid,
+                    allowCacheToState: false,
+                    cancellationToken).ConfigureAwait(false);
+                launchDescriptor = lazilyResolved ?? SandboxDeliveryPlanner.CreateDefaultExplorerLaunchDescriptor();
+            }
             else
             {
                 launchDescriptor = SandboxDeliveryPlanner.CreateDefaultExplorerLaunchDescriptor();
@@ -3989,6 +4152,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             session.LastLaunchCommand = launchDescriptor;
+            session.RecordActiveAppId(appId);
 
             (string? reusedLaunchPath, bool? reusedLaunchIsDirectory) = SandboxDeliveryPlanner.ResolvePrimaryLaunchTarget(
                 resolvedTargets,
@@ -4157,7 +4321,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool effectiveApiHooking,
         GpuSettings effectiveGpuSettings,
         string ownerSid,
-        CancellationToken cancellationToken)
+        string? customDisplayName = null,
+        string? borderAccentHexOverride = null,
+        string? launchedAppId = null,
+        CancellationToken cancellationToken = default)
     {
         string activeVhdxPath = Path.Combine(_configStore.SandboxesDirectory, sandboxId, "active.vhdx");
         _vhdxManager.CreateDifferencingVhdx(activeVhdxPath, template.VhdxPath);
@@ -4168,10 +4335,16 @@ internal sealed partial class SandboxRuntimeCoordinator
             null,
             null);
         SandvisorGlobalSettings ownerSettings = state.GetEffectiveSettingsForUser(ownerSid);
+        string resolvedName = !string.IsNullOrWhiteSpace(customDisplayName)
+            ? customDisplayName.Trim()
+            : SandboxDeliveryPlanner.DeriveDisplayName(targetPaths, template.Name);
+        string resolvedAccent = !string.IsNullOrWhiteSpace(borderAccentHexOverride)
+            ? SandvisorStateNormalizer.NormalizeBorderAccentHex(borderAccentHexOverride)
+            : ownerSettings.DefaultBorderAccentHex;
         DateTimeOffset now = DateTimeOffset.UtcNow;
         var profile = new SandboxProfile(
             Id: sandboxId,
-            Name: SandboxDeliveryPlanner.DeriveDisplayName(targetPaths, template.Name),
+            Name: resolvedName,
             TemplateId: template.Id,
             LifecycleMode: LifecycleMode.Persistent,
             ActiveVhdxPath: activeVhdxPath,
@@ -4186,7 +4359,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             Redirection: new DeviceRedirectionSettings(Clipboard: effectiveClipboard),
             SharedFolders: [],
             Snapshots: [],
-            BorderAccentHex: ownerSettings.DefaultBorderAccentHex,
+            BorderAccentHex: resolvedAccent,
             PinnedOnHome: false,
             CreatedAtUtc: now,
             LastUsedAtUtc: now,
@@ -4194,9 +4367,112 @@ internal sealed partial class SandboxRuntimeCoordinator
             OwnerSid: ownerSid,
             LaunchTargetPath: launchTargetPath,
             LaunchTargetIsDirectory: launchTargetIsDirectory,
-            EnableApiHooking: effectiveApiHooking);
+            EnableApiHooking: effectiveApiHooking,
+            LaunchedAppId: string.IsNullOrWhiteSpace(launchedAppId) ? null : launchedAppId.Trim());
 
         return await _configStore.UpsertSandboxAsync(profile, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<GuestLaunchDescriptor?> TryResolveGuestAppLaunchDescriptorAsync(
+        Guid runtimeVmId,
+        SoftwareTemplateRecord? template,
+        BaseImageRecord? baseImage,
+        string guestUsername,
+        string? protectedPasswordBase64,
+        string? appId,
+        string? appWingetId,
+        string? appDisplayName,
+        string callerSid,
+        bool allowCacheToState,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            string? plainPassword = string.IsNullOrWhiteSpace(protectedPasswordBase64)
+                ? null
+                : BaseImageBuilder.UnprotectPassword(protectedPasswordBase64);
+            IReadOnlyList<string>? excludedPrefixes = template is not null && baseImage is not null
+                ? GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(template, baseImage)
+                : null;
+
+            ResolveGuestAppLaunchResult? resolved = await _guestControlClient
+                .ResolveAppLaunchTargetAsync(
+                    runtimeVmId,
+                    new ResolveGuestAppLaunchRequest(
+                        GuestUsername: guestUsername,
+                        GuestPassword: plainPassword,
+                        WingetId: appWingetId,
+                        DisplayName: appDisplayName,
+                        ExcludedGuestPrefixes: excludedPrefixes),
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (resolved is not { Found: true, LaunchTarget: { } rawTarget }
+                || !GuestAppLaunchTargetValidator.TrySanitize(rawTarget, out GuestAppLaunchTarget? launchTarget, out _)
+                || launchTarget is null)
+            {
+                return null;
+            }
+
+            // Cache the validated launch target onto any saved app entry ONLY from a clean ephemeral boot.
+            if (allowCacheToState && !string.IsNullOrWhiteSpace(appId) && !string.IsNullOrWhiteSpace(callerSid))
+            {
+                await TryCacheResolvedAppLaunchTargetBestEffortAsync(appId.Trim(), callerSid, launchTarget, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            return launchTarget.Kind == GuestAppLaunchKind.Executable
+                ? new GuestLaunchDescriptor(
+                    ExecutablePath: launchTarget.Target,
+                    WorkingDirectory: launchTarget.WorkingDirectory,
+                    Arguments: launchTarget.Arguments)
+                : new GuestLaunchDescriptor(
+                    FilePath: launchTarget.Target,
+                    WorkingDirectory: launchTarget.WorkingDirectory,
+                    Arguments: launchTarget.Arguments);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private async Task TryCacheResolvedAppLaunchTargetBestEffortAsync(
+        string appId,
+        string ownerSid,
+        GuestAppLaunchTarget launchTarget,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _configStore.MutateAppStateAsync(
+                state =>
+                {
+                    if (state.Apps is not { Count: > 0 })
+                    {
+                        return (null, false);
+                    }
+
+                    List<SandboxAppEntry> apps = [.. state.Apps];
+                    for (int i = 0; i < apps.Count; i++)
+                    {
+                        SandboxAppEntry entry = apps[i];
+                        if (string.Equals(entry.Id, appId, StringComparison.OrdinalIgnoreCase)
+                            && HostEnvironmentService.IsOwnedByCaller(entry.OwnerSid, ownerSid)
+                            && entry.LaunchTarget is null)
+                        {
+                            apps[i] = entry with { LaunchTarget = launchTarget, UpdatedAtUtc = DateTimeOffset.UtcNow };
+                            return (state with { Apps = apps }, true);
+                        }
+                    }
+
+                    return (null, false);
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+        }
     }
 
     private static NetworkProfileConfig ResolveEffectiveLaunchNetworkConfig(

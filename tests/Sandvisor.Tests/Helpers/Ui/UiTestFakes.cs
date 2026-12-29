@@ -400,6 +400,10 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
 
             IpcCommands.RenameSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => HandleRenameSandbox(request),
 
+            IpcCommands.UpsertSandboxApp when request.AppEntry is not null => HandleUpsertSandboxApp(request),
+
+            IpcCommands.DeleteSandboxApp when !string.IsNullOrWhiteSpace(request.AppId) => HandleDeleteSandboxApp(request),
+
             IpcCommands.LaunchSandbox when request.Launch is not null => HandleLaunchSandbox(request),
 
             IpcCommands.RestartSandbox when !string.IsNullOrWhiteSpace(request.SandboxId) => new IpcResponse(
@@ -727,30 +731,113 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             LiveAppliedChanges: liveChanges);
     }
 
+    private IpcResponse HandleUpsertSandboxApp(IpcRequest request)
+    {
+        SandboxAppEntry raw = request.AppEntry!;
+        string id = string.IsNullOrWhiteSpace(raw.Id)
+            ? $"app-{Guid.NewGuid().ToString("N")[..12]}"
+            : raw.Id.Trim();
+        SandboxAppEntry entry = raw with { Id = id };
+        List<SandboxAppEntry> apps = [.. _state.Apps ?? []];
+        int idx = apps.FindIndex(a => string.Equals(a.Id, entry.Id, StringComparison.OrdinalIgnoreCase));
+        if (idx >= 0)
+        {
+            apps[idx] = entry;
+        }
+        else
+        {
+            apps.Add(entry);
+        }
+
+        _state = _state with { Apps = apps };
+        return new IpcResponse(request.RequestId, Success: true, State: _state, AppEntry: entry);
+    }
+
+    private IpcResponse HandleDeleteSandboxApp(IpcRequest request)
+    {
+        string appId = request.AppId!;
+        List<SandboxAppEntry> apps = [.. _state.Apps ?? []];
+        apps.RemoveAll(a => string.Equals(a.Id, appId, StringComparison.OrdinalIgnoreCase));
+        _state = _state with { Apps = apps };
+        return new IpcResponse(request.RequestId, Success: true, State: _state);
+    }
+
     private IpcResponse HandleLaunchSandbox(IpcRequest request)
     {
         LaunchSandboxRequest launch = request.Launch!;
-        string sandboxId = launch.SandboxId ?? $"eph-{Guid.NewGuid().ToString("N")[..8]}";
-        string targetFile = launch.TargetPath ?? @"C:\Windows\explorer.exe";
+        bool isExistingSandbox = !string.IsNullOrWhiteSpace(launch.SandboxId);
+        string sandboxId = isExistingSandbox
+            ? launch.SandboxId!
+            : (launch.LifecycleMode == LifecycleMode.Persistent
+                ? $"sb-{Guid.NewGuid().ToString("N")[..8]}"
+                : $"eph-{Guid.NewGuid().ToString("N")[..8]}");
+        string targetFile = launch.TargetPath ?? launch.GuestAppLaunch?.ExecutablePath ?? launch.GuestAppLaunch?.FilePath ?? @"C:\Windows\explorer.exe";
+        string resolvedName = !string.IsNullOrWhiteSpace(launch.CustomSandboxName)
+            ? launch.CustomSandboxName!
+            : !string.IsNullOrWhiteSpace(launch.AppDisplayName)
+                ? launch.AppDisplayName!
+                : _state.Sandboxes.FirstOrDefault(s => string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase))?.Name
+                    ?? Path.GetFileName(targetFile);
+
+        if (!isExistingSandbox && launch.LifecycleMode == LifecycleMode.Persistent)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            var newProfile = new SandboxProfile(
+                Id: sandboxId,
+                Name: resolvedName,
+                TemplateId: launch.TemplateId ?? (_state.Templates.Count > 0 ? _state.Templates[0].Id : "tpl-default"),
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: Path.Combine(_state.Settings.DataRootPath, "sandboxes", sandboxId, "diff.vhdx"),
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(launch.GpuModeOverride ?? GpuMode.Disabled, launch.GpuDeviceInterfacePathOverride),
+                Network: launch.CustomNetworkProfile ?? new NetworkProfileConfig(launch.NetworkOverride ?? _state.Settings.DefaultNetworkMode),
+                Redirection: new DeviceRedirectionSettings(Clipboard: launch.ClipboardOverride ?? _state.Settings.DefaultClipboardMode),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: launch.BorderAccentHexOverride ?? "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: now,
+                LastUsedAtUtc: now,
+                EnableBehaviorMonitoring: launch.BehaviorMonitoringOverride,
+                LaunchedAppId: launch.AppId);
+            _state = _state with { Sandboxes = [.. _state.Sandboxes, newProfile] };
+        }
+
+        RunningSandboxInfo? existingRunning = _running.FirstOrDefault(
+            r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+        List<string>? activeAppIds = existingRunning?.ActiveAppIds is { Count: > 0 } prevApps ? [.. prevApps] : null;
+        if (!string.IsNullOrWhiteSpace(launch.AppId))
+        {
+            activeAppIds ??= [];
+            if (!activeAppIds.Contains(launch.AppId, StringComparer.OrdinalIgnoreCase))
+            {
+                activeAppIds.Add(launch.AppId);
+            }
+        }
+
         var launched = new RunningSandboxInfo(
             SandboxId: sandboxId,
-            ComputeSystemId: Guid.NewGuid().ToString("D"),
-            Name: Path.GetFileName(targetFile),
+            ComputeSystemId: existingRunning?.ComputeSystemId ?? Guid.NewGuid().ToString("D"),
+            Name: resolvedName,
             LifecycleMode: launch.LifecycleMode,
             State: SandboxInstanceState.Running,
             ActiveWindowCount: 1,
             ActiveProcessCount: 1,
             LocalRdpTunnelPort: 54320,
-            BorderAccentHex: "#0066CC",
+            BorderAccentHex: launch.BorderAccentHexOverride ?? existingRunning?.BorderAccentHex ?? "#0066CC",
             GuestUsername: SandvisorConstants.DefaultGuestUsername,
             ProtectedPasswordBase64: null,
-            StartedAtUtc: DateTimeOffset.UtcNow,
-            LaunchCommand: new GuestLaunchDescriptor(
+            StartedAtUtc: existingRunning?.StartedAtUtc ?? DateTimeOffset.UtcNow,
+            LaunchCommand: launch.GuestAppLaunch ?? new GuestLaunchDescriptor(
                 ExecutablePath: targetFile,
                 WorkingDirectory: Path.GetDirectoryName(targetFile)),
             NetworkMode: launch.CustomNetworkProfile?.Mode ?? launch.NetworkOverride ?? NetworkIsolationMode.InternetOnly,
-            TemplateId: launch.TemplateId,
-            CanSaveState: launch.LifecycleMode == LifecycleMode.Persistent);
+            TemplateId: launch.TemplateId ?? existingRunning?.TemplateId,
+            CanSaveState: launch.LifecycleMode == LifecycleMode.Persistent,
+            IsTelemetryEnabled: launch.BehaviorMonitoringOverride ?? true,
+            LaunchedAppId: existingRunning?.LaunchedAppId ?? launch.AppId,
+            ActiveAppIds: activeAppIds);
 
         _running.RemoveAll(r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
         _running.Add(launched);
@@ -758,6 +845,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
         return new IpcResponse(
             request.RequestId,
             Success: true,
+            State: _state,
             LaunchedSandbox: launched,
             WarningMessage: LaunchWarningMessage);
     }
@@ -3616,6 +3704,16 @@ internal sealed class RecordingRailSessionController : IRailSessionController
     public List<RailLaunchCall> LaunchCalls { get; } = [];
 
     public List<(string SandboxId, string AccentHex, string? Label)> BorderColorUpdates { get; } = [];
+
+    public List<string> FocusCalls { get; } = [];
+
+    public bool FocusResult { get; set; } = true;
+
+    public Task<bool> FocusSandboxWindowsAsync(string sandboxId, CancellationToken cancellationToken = default)
+    {
+        FocusCalls.Add(sandboxId);
+        return Task.FromResult(FocusResult);
+    }
 
     public Task ConnectAndLaunchAsync(
         RunningSandboxInfo sandbox,

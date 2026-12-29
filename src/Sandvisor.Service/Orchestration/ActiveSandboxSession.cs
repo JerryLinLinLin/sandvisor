@@ -197,6 +197,9 @@ internal sealed class ActiveSandboxSession
     private GuestLaunchDescriptor? _lastLaunchCommand;
     private string? _launchTargetPath;
     private bool? _launchTargetIsDirectory;
+    private string? _launchedAppId;
+    private readonly List<string> _activeAppIds = [];
+    private readonly HashSet<string> _activeAppIdSet = new(StringComparer.OrdinalIgnoreCase);
     private FocusGateSharedSection? _focusGateSection;
     private long _lastFocusGateLeaseExpiryTickCount64;
     private int _lastAlwaysKeepInBackground;
@@ -254,7 +257,8 @@ internal sealed class ActiveSandboxSession
         IReadOnlyList<string>? guestInstalledLanguages = null,
         string? guestDefaultKeyboardLayout = null,
         bool initialAlwaysKeepInBackground = false,
-        long initialFocusGateLeaseExpiryTickCount64 = 0)
+        long initialFocusGateLeaseExpiryTickCount64 = 0,
+        string? launchedAppId = null)
     {
         SandboxId = sandboxId;
         ComputeSystemId = computeSystemId;
@@ -301,6 +305,15 @@ internal sealed class ActiveSandboxSession
         _lastLaunchCommand = initialLaunchCommand;
         _launchTargetPath = string.IsNullOrWhiteSpace(launchTargetPath) ? null : launchTargetPath.Trim();
         _launchTargetIsDirectory = _launchTargetPath is not null ? launchTargetIsDirectory : null;
+        if (!string.IsNullOrWhiteSpace(launchedAppId))
+        {
+            string trimmedAppId = launchedAppId.Trim();
+            _launchedAppId = trimmedAppId;
+            if (_activeAppIdSet.Add(trimmedAppId))
+            {
+                _activeAppIds.Add(trimmedAppId);
+            }
+        }
         GuestAgentExecutablePath = guestAgentExecutablePath;
         GuestRailTrackerPipeName = guestRailTrackerPipeName;
         BaseImage = baseImage;
@@ -1950,6 +1963,43 @@ internal sealed class ActiveSandboxSession
         }
     }
 
+    public string? LaunchedAppId
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _launchedAppId;
+            }
+        }
+    }
+
+    public IReadOnlyList<string> GetActiveAppIdsSnapshot()
+    {
+        lock (_stateLock)
+        {
+            return _activeAppIds.Count > 0 ? [.. _activeAppIds] : [];
+        }
+    }
+
+    public void RecordActiveAppId(string? appId)
+    {
+        if (string.IsNullOrWhiteSpace(appId))
+        {
+            return;
+        }
+
+        string trimmed = appId.Trim();
+        lock (_stateLock)
+        {
+            _launchedAppId ??= trimmed;
+            if (_activeAppIdSet.Add(trimmed))
+            {
+                _activeAppIds.Add(trimmed);
+            }
+        }
+    }
+
     public string? FocusGateSectionName => Volatile.Read(ref _focusGateSection)?.SectionName;
 
     public void RefreshFocusGateLease(TimeSpan duration)
@@ -2102,7 +2152,9 @@ internal sealed class ActiveSandboxSession
                 IsOsShutdownPending: IsOsShutdownGraceActive,
                 GuestInstalledLanguages: GuestInstalledLanguages,
                 GuestDefaultKeyboardLayout: GuestDefaultKeyboardLayout,
-                FocusGateSectionName: FocusGateSectionName);
+                FocusGateSectionName: FocusGateSectionName,
+                LaunchedAppId: _launchedAppId,
+                ActiveAppIds: _activeAppIds.Count > 0 ? [.. _activeAppIds] : null);
         }
     }
 }

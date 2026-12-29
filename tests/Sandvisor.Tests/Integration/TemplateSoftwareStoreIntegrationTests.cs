@@ -201,26 +201,26 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
         Assert.Null(await client.EnsureIconCachedAsync(bombEntry, ct));
         Assert.False(File.Exists(Path.Combine(client.IconsCacheDirectory, "bomb.png")));
 
-        // TemplateSoftwareIconStore must reject oversized (>64px) PNG headers on BOTH save and disk load.
+        // TemplateSoftwareIconStore must reject oversized (>128px) PNG headers on BOTH save and disk load.
         string iconStoreRoot = Path.Combine(_tempRoot, "icon-store-test");
         var iconStore = new TemplateSoftwareIconStore(iconStoreRoot);
-        byte[] forged128Png = (byte[])s_validPngBytes.Clone();
-        BinaryPrimitives.WriteInt32BigEndian(forged128Png.AsSpan(16, 4), 128);
-        BinaryPrimitives.WriteInt32BigEndian(forged128Png.AsSpan(20, 4), 128);
+        byte[] forged256Png = (byte[])s_validPngBytes.Clone();
+        BinaryPrimitives.WriteInt32BigEndian(forged256Png.AsSpan(16, 4), 256);
+        BinaryPrimitives.WriteInt32BigEndian(forged256Png.AsSpan(20, 4), 256);
         iconStore.SaveExtractedIcons(
             "tpl-png-check",
             [
                 new TemplateSoftwareIconEntry("ok-icon", Convert.ToBase64String(s_validPngBytes), NeedsLightBackdrop: false),
-                new TemplateSoftwareIconEntry("too-big", Convert.ToBase64String(forged128Png), NeedsLightBackdrop: false),
+                new TemplateSoftwareIconEntry("too-big", Convert.ToBase64String(forged256Png), NeedsLightBackdrop: false),
             ]);
         IReadOnlyList<TemplateSoftwareIconEntry> loadedAfterSave = iconStore.LoadIcons("tpl-png-check").Icons;
         Assert.Single(loadedAfterSave);
         Assert.Equal("ok-icon", loadedAfterSave[0].IconKey);
 
-        // Tamper the on-disk PNG file directly with a forged 128x128 PNG header and verify LoadIcons rejects it.
+        // Tamper the on-disk PNG file directly with a forged 256x256 PNG header and verify LoadIcons rejects it.
         string tplIconDir = Path.Combine(iconStoreRoot, TemplateSoftwareIconStore.IconsRootFolderName, "tpl-png-check");
-        await File.WriteAllBytesAsync(Path.Combine(tplIconDir, "ok-icon.png"), forged128Png, ct);
-        await File.WriteAllBytesAsync(Path.Combine(tplIconDir, "tampered-disk.png"), forged128Png, ct);
+        await File.WriteAllBytesAsync(Path.Combine(tplIconDir, "ok-icon.png"), forged256Png, ct);
+        await File.WriteAllBytesAsync(Path.Combine(tplIconDir, "tampered-disk.png"), forged256Png, ct);
         Assert.Empty(iconStore.LoadIcons("tpl-png-check").Icons);
 
         // Non-HTTPS external host must be rejected when testing override is disabled.

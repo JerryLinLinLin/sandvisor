@@ -1063,7 +1063,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                 guestInstalledLanguages: identity.GuestInstalledLanguages ?? oldSession.GuestInstalledLanguages,
                 guestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout ?? oldSession.GuestDefaultKeyboardLayout,
                 initialAlwaysKeepInBackground: effectiveAlwaysKeepInBackground,
-                initialFocusGateLeaseExpiryTickCount64: postRebootFocusGateLeaseExpiry);
+                initialFocusGateLeaseExpiryTickCount64: postRebootFocusGateLeaseExpiry,
+                launchedAppId: oldSession.LaunchedAppId);
+
+            IReadOnlyList<string> preservedAppIds = oldSession.GetActiveAppIdsSnapshot();
+            for (int i = 0; i < preservedAppIds.Count; i++)
+            {
+                newSession.RecordActiveAppId(preservedAppIds[i]);
+            }
 
             newSession.LastKnownAgentInstanceId = initialAgentInstanceId;
             newSession.TrackInteractiveShellChildren = oldSession.TrackInteractiveShellChildren;

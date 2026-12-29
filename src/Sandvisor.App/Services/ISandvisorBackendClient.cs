@@ -80,6 +80,32 @@ public interface ISandvisorBackendClient
             cancellationToken);
     }
 
+    Task<IpcResponse> UpsertSandboxAppAsync(
+        SandboxAppEntry appEntry,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(appEntry);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.UpsertSandboxApp,
+                AppEntry: appEntry),
+            cancellationToken);
+    }
+
+    Task<IpcResponse> DeleteSandboxAppAsync(
+        string appId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(appId);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.DeleteSandboxApp,
+                AppId: appId),
+            cancellationToken);
+    }
+
     Task<IpcResponse> GetProcessIconsAsync(
         GetProcessIconsRequest request,
         CancellationToken cancellationToken = default)

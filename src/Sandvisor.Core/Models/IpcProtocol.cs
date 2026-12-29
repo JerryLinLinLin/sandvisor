@@ -140,6 +140,8 @@ public static class IpcCommandNames
     public const string GetTemplateSoftwareIcons = "GetTemplateSoftwareIcons";
     public const string RefreshTemplateSoftwareInventory = "RefreshTemplateSoftwareInventory";
     public const string GuiCommand = "GuiCommand";
+    public const string UpsertSandboxApp = "UpsertSandboxApp";
+    public const string DeleteSandboxApp = "DeleteSandboxApp";
 }
 
 public static class IpcErrorCodes
@@ -208,6 +210,7 @@ public static class GuestControlCommands
     public const string PrepareForSaveState = "PrepareForSaveState";
     public const string TelemetryStream = "TelemetryStream";
     public const string DeployHookBinaries = "DeployHookBinaries";
+    public const string ResolveAppLaunchTarget = "ResolveAppLaunchTarget";
 }
 
 public static class ExecStreamFrameTypes
@@ -313,7 +316,9 @@ public sealed record IpcRequest(
     ExportBehaviorReportRequest? ExportBehaviorReport = null,
     UnifiedBehaviorPageRequest? UnifiedBehaviorPageQuery = null,
     UnifiedBehaviorEvidenceRequest? UnifiedBehaviorEvidenceQuery = null,
-    bool? StartInBackground = null);
+    bool? StartInBackground = null,
+    SandboxAppEntry? AppEntry = null,
+    string? AppId = null);
 
 public sealed record RecordClientActivityRequest(
     ActivityCategory Category,
@@ -469,7 +474,13 @@ public sealed record LaunchSandboxRequest(
     string? OperationId = null,
     string? GpuDeviceInterfacePathOverride = null,
     bool? ApiHookingOverride = null,
-    bool StartInBackground = false);
+    bool StartInBackground = false,
+    string? AppId = null,
+    GuestLaunchDescriptor? GuestAppLaunch = null,
+    string? AppWingetId = null,
+    string? AppDisplayName = null,
+    string? CustomSandboxName = null,
+    string? BorderAccentHexOverride = null);
 
 public sealed record BuildBaseImageRequest(
     string IsoPath,
@@ -554,7 +565,8 @@ public sealed record IpcResponse(
     DeleteTelemetryResult? DeleteTelemetryResult = null,
     string? ExportedReportPath = null,
     UnifiedBehaviorPageResponse? UnifiedBehaviorPage = null,
-    UnifiedBehaviorEvidenceResponse? UnifiedBehaviorEvidence = null);
+    UnifiedBehaviorEvidenceResponse? UnifiedBehaviorEvidence = null,
+    SandboxAppEntry? AppEntry = null);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -632,7 +644,8 @@ public sealed record GuestControlRequest(
     IReadOnlyList<string>? WatchScheduledTaskNames = null,
     IReadOnlyList<string>? WatchPersistentPaths = null,
     bool? ResetTelemetry = null,
-    bool? DisableWindowsSecurity = null);
+    bool? DisableWindowsSecurity = null,
+    ResolveGuestAppLaunchRequest? ResolveAppLaunch = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -678,7 +691,8 @@ public sealed record GuestControlResponse(
     bool? TamperProtectionActive = null,
     bool? OsShutdownPending = null,
     IReadOnlyList<string>? GuestInstalledLanguages = null,
-    string? GuestDefaultKeyboardLayout = null);
+    string? GuestDefaultKeyboardLayout = null,
+    ResolveGuestAppLaunchResult? ResolvedAppLaunch = null);
 
 public sealed record GuestSessionPrimeBootstrap(
     int WorkerProcessId,
@@ -884,4 +898,12 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(GuestSessionPrimeBootstrap))]
 [JsonSerializable(typeof(GuestSessionPrimeRequest))]
 [JsonSerializable(typeof(GuestSessionPrimeResult))]
+[JsonSerializable(typeof(GuestAppLaunchKind))]
+[JsonSerializable(typeof(GuestAppLaunchTarget))]
+[JsonSerializable(typeof(AppLaunchModePreference))]
+[JsonSerializable(typeof(AppReclickPreference))]
+[JsonSerializable(typeof(SandboxAppEntry))]
+[JsonSerializable(typeof(IReadOnlyList<SandboxAppEntry>))]
+[JsonSerializable(typeof(ResolveGuestAppLaunchRequest))]
+[JsonSerializable(typeof(ResolveGuestAppLaunchResult))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

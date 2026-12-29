@@ -113,4 +113,7 @@ namespace Sandvisor.Cli.Infrastructure;
 [JsonSerializable(typeof(GuiUacPromptInfo))]
 [JsonSerializable(typeof(GuiRect))]
 [JsonSerializable(typeof(GuiPoint))]
+[JsonSerializable(typeof(CliAppDto))]
+[JsonSerializable(typeof(IReadOnlyList<CliAppDto>))]
+[JsonSerializable(typeof(CliAppListDto))]
 internal sealed partial class CliJsonContext : JsonSerializerContext;

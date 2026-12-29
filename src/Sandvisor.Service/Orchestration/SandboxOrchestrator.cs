@@ -648,6 +648,10 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _storageCoordinator.HandleRenameSandboxAsync(requestId, request.SandboxId, request.Name, caller, cancellationToken).ConfigureAwait(false),
                 "DELETESANDBOX" =>
                     await _storageCoordinator.HandleDeleteSandboxAsync(requestId, request.SandboxId, caller, cancellationToken, keepTelemetry: request.KeepTelemetry == true).ConfigureAwait(false),
+                "UPSERTSANDBOXAPP" =>
+                    await _storageCoordinator.HandleUpsertSandboxAppAsync(requestId, request.AppEntry, caller, cancellationToken).ConfigureAwait(false),
+                "DELETESANDBOXAPP" =>
+                    await _storageCoordinator.HandleDeleteSandboxAppAsync(requestId, request.AppId, caller, cancellationToken).ConfigureAwait(false),
                 "LAUNCHSANDBOX" =>
                     await _runtimeCoordinator.HandleLaunchSandboxAsync(requestId, request.Launch, caller, cancellationToken).ConfigureAwait(false),
                 "STOPSANDBOX" =>
@@ -1884,6 +1888,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             }
         }
 
+        IReadOnlyList<SandboxAppEntry>? callerApps = FilterAppsListForCaller(state.Apps, caller);
+
         return state with
         {
             Settings = effectiveSettings,
@@ -1891,7 +1897,36 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             Templates = sanitizedTemplates,
             Sandboxes = sizedSandboxes,
             UserSettings = null,
+            Apps = callerApps,
         };
+    }
+
+    private static List<SandboxAppEntry> FilterAppsListForCaller(
+        IReadOnlyList<SandboxAppEntry>? apps,
+        CallerIdentityInfo caller)
+    {
+        if (apps is null || apps.Count == 0)
+        {
+            return [];
+        }
+
+        string callerSid = caller.Sid?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(callerSid))
+        {
+            return [];
+        }
+
+        var visible = new List<SandboxAppEntry>(apps.Count);
+        for (int i = 0; i < apps.Count; i++)
+        {
+            SandboxAppEntry app = apps[i];
+            if (HostEnvironmentService.IsOwnedByCaller(app.OwnerSid, callerSid))
+            {
+                visible.Add(app);
+            }
+        }
+
+        return visible;
     }
 
     private static string? TruncateIngressIdentifier(string? raw)

@@ -1,0 +1,506 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:conv="clr-namespace:Sandvisor.App.Converters"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="AppSettingsRoot"
+             x:Class="Sandvisor.App.Views.AppSettingsModalView"
+             x:DataType="vm:AppsViewModel">
+
+  <UserControl.Resources>
+    <conv:HexColorToBrushConverter x:Key="HexToBrush" />
+  </UserControl.Resources>
+
+  <Border x:Name="AppSettingsModalCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="560"
+          VerticalAlignment="Center"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="Auto,*,Auto">
+      <!-- HEADER -->
+      <Border Grid.Row="0"
+              Padding="20,14,16,14"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Border Grid.Column="0"
+                  Width="36"
+                  Height="36"
+                  CornerRadius="8"
+                  Background="{DynamicResource MainBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  VerticalAlignment="Center">
+            <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <Border Width="28"
+                      Height="28"
+                      CornerRadius="6"
+                      Padding="2"
+                      Background="{DynamicResource AppIconLightPlateBgBrush}"
+                      IsVisible="{Binding SettingsTargetApp.ShowLightIconPlate, FallbackValue=False}">
+                <Image Source="{Binding SettingsTargetApp.IconBitmap}"
+                       Width="24"
+                       Height="24"
+                       Stretch="Uniform"
+                       RenderOptions.BitmapInterpolationMode="HighQuality" />
+              </Border>
+              <Image Source="{Binding SettingsTargetApp.IconBitmap}"
+                     Width="24"
+                     Height="24"
+                     Stretch="Uniform"
+                     RenderOptions.BitmapInterpolationMode="HighQuality"
+                     IsVisible="{Binding SettingsTargetApp.ShowBareIconBitmap, FallbackValue=False}" />
+              <controls:SvgIcon Kind="LayoutGrid"
+                                IconSize="16"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                IsVisible="{Binding SettingsTargetApp.HasNoIconBitmap, FallbackValue=True}" />
+            </Panel>
+          </Border>
+
+          <StackPanel Grid.Column="1"
+                      Spacing="2"
+                      Margin="11,0,10,0"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding SettingsTargetApp.DisplayName}"
+                       FontSize="14.5"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" />
+            <TextBlock Text="{Binding SettingsTargetApp.TemplateName}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+
+          <Button Grid.Column="2"
+                  Classes="IconBtn"
+                  VerticalAlignment="Center"
+                  Command="{Binding CloseAppSettingsModalCommand}"
+                  ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- SCROLLABLE BODY -->
+      <ScrollViewer Grid.Row="1"
+                    MaxHeight="480"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20,16,20,18" Spacing="16">
+
+          <!-- RUNNING INSTANCES (Visible Only When >= 1 Running) -->
+          <Border IsVisible="{Binding HasSettingsRunningInstances}"
+                  CornerRadius="8"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  Padding="12,10">
+            <StackPanel Spacing="8">
+              <TextBlock Text="{Binding SettingsRunningHeader}"
+                         FontSize="11.5"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <ItemsControl ItemsSource="{Binding SettingsRunningInstances}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:AppRunningInstanceOption">
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="0,2">
+                      <Ellipse Grid.Column="0"
+                               Width="7"
+                               Height="7"
+                               Fill="{DynamicResource DotOnBrush}"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0" />
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding SandboxName}"
+                                 FontSize="12.5"
+                                 VerticalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis" />
+                      <Button Grid.Column="2"
+                              Classes="IconBtn"
+                              Margin="4,0,2,0"
+                              Command="{Binding #AppSettingsRoot.((vm:AppsViewModel)DataContext).FocusInstanceFromSettingsCommand}"
+                              CommandParameter="{Binding}"
+                              ToolTip.Tip="{Binding AppsSettingsFocusTooltip, Source={x:Static loc:Loc.Instance}}">
+                        <controls:SvgIcon Kind="Monitor" IconSize="14" />
+                      </Button>
+                      <Button Grid.Column="3"
+                              Classes="IconBtn Danger"
+                              Command="{Binding #AppSettingsRoot.((vm:AppsViewModel)DataContext).StopInstanceFromSettingsCommand}"
+                              CommandParameter="{Binding}"
+                              ToolTip.Tip="{Binding AppsSettingsStopTooltip, Source={x:Static loc:Loc.Instance}}">
+                        <controls:SvgIcon Kind="Stop" IconSize="13.5" />
+                      </Button>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </Border>
+
+          <!-- SECTION 1: LAUNCH -->
+          <StackPanel Spacing="10">
+            <TextBlock Text="{Binding AppsSettingsSectionLaunch, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource InkBrush}" />
+
+            <!-- Display Name -->
+            <Grid ColumnDefinitions="*,220">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding WizardSummaryNameLabel, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <TextBox x:Name="AppSettingsNameTextBox"
+                       Grid.Column="1"
+                       Classes="Field"
+                       Text="{Binding SettingsDisplayName, Mode=TwoWay}" />
+            </Grid>
+
+            <!-- Run Mode -->
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsRunMode, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <Border Grid.Column="1" Classes="SegTrack">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsModeAsk}"
+                          Command="{Binding SetSettingsModeAskCommand}"
+                          Content="{Binding AppsSettingsRunModeAsk, Source={x:Static loc:Loc.Instance}}" />
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsModeTemp}"
+                          Command="{Binding SetSettingsModeTempCommand}"
+                          Content="{Binding AppsSettingsRunModeTemp, Source={x:Static loc:Loc.Instance}}" />
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsModePersist}"
+                          Command="{Binding SetSettingsModePersistCommand}"
+                          Content="{Binding AppsSettingsRunModePersist, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <!-- Bound Persistent Sandbox -->
+            <Grid Classes="PersistentRevealPanel" ColumnDefinitions="*,220" IsVisible="{Binding ShowSettingsBoundSandboxRow}">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsBoundSandbox, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <ComboBox Grid.Column="1"
+                        Classes="SelectField"
+                        HorizontalAlignment="Stretch"
+                        IsVisible="{Binding ShowSettingsBoundSandboxPicker}"
+                        ItemsSource="{Binding CompatibleSandboxes}"
+                        SelectedItem="{Binding SettingsBoundSandbox}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:CompatiblePersistentSandboxOption">
+                    <TextBlock Text="{Binding DisplayLabel}" TextTrimming="CharacterEllipsis" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <TextBlock Grid.Column="1"
+                         IsVisible="{Binding ShowSettingsBoundSandboxAutoCreateHint}"
+                         Text="{Binding AppsSettingsBoundSandboxAutoCreate, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         TextWrapping="Wrap"
+                         HorizontalAlignment="Right"
+                         TextAlignment="Right"
+                         VerticalAlignment="Center" />
+            </Grid>
+
+            <!-- When Already Running -->
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsReclick, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <Border Grid.Column="1" Classes="SegTrack">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsReclickAsk}"
+                          Command="{Binding SetSettingsReclickAskCommand}"
+                          Content="{Binding AppsSettingsReclickAsk, Source={x:Static loc:Loc.Instance}}" />
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsReclickFocus}"
+                          Command="{Binding SetSettingsReclickFocusCommand}"
+                          Content="{Binding AppsSettingsReclickFocus, Source={x:Static loc:Loc.Instance}}" />
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsReclickNew}"
+                          Command="{Binding SetSettingsReclickNewCommand}"
+                          Content="{Binding SettingsReclickNewLabel}" />
+                </StackPanel>
+              </Border>
+            </Grid>
+          </StackPanel>
+
+          <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+          <!-- SECTION 2: ISOLATION -->
+          <StackPanel Spacing="10">
+            <TextBlock Text="{Binding AppsSettingsSectionIsolation, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource InkBrush}" />
+
+            <!-- Network -->
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsNetwork, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <Border Grid.Column="1" Classes="SegTrack">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsNetOffline}"
+                          Command="{Binding SetSettingsNetworkOfflineCommand}"
+                          Content="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}" />
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsNetInternet}"
+                          Command="{Binding SetSettingsNetworkInternetCommand}"
+                          Content="{Binding HomePrefInternetOnly, Source={x:Static loc:Loc.Instance}}" />
+                  <Button Classes="SegBtn"
+                          Classes.Active="{Binding IsSettingsNetCustom}"
+                          Command="{Binding OpenSettingsCustomNetworkCommand}"
+                          Content="{Binding HomePrefCustomNet, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <!-- Behavior Monitoring -->
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <TextBlock Text="{Binding AppsSettingsMonitoring, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+                <controls:InfoTip Tip="{Binding AppsSettingsMonitoringTip, Source={x:Static loc:Loc.Instance}}" />
+              </StackPanel>
+              <ToggleButton x:Name="AppSettingsMonitoringToggle"
+                            Grid.Column="1"
+                            Classes="FlatToggle"
+                            IsChecked="{Binding SettingsBehaviorMonitoring, Mode=TwoWay}" />
+            </Grid>
+
+            <!-- GPU -->
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsGpu, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <ToggleButton Grid.Column="1"
+                            Classes="FlatToggle"
+                            IsEnabled="{Binding CanToggleSettingsGpu}"
+                            ToolTip.ShowOnDisabled="True"
+                            ToolTip.Tip="{Binding SettingsGpuDisabledTooltip}"
+                            IsChecked="{Binding SettingsGpuEnabled, Mode=TwoWay}" />
+            </Grid>
+
+            <!-- Clipboard -->
+            <Grid ColumnDefinitions="*,190">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsClipboard, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <ComboBox Grid.Column="1"
+                        Classes="SelectField"
+                        HorizontalAlignment="Stretch"
+                        ItemsSource="{Binding SettingsClipboardOptions}"
+                        SelectedItem="{Binding SettingsSelectedClipboard}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:ClipboardOptionItem">
+                    <TextBlock Text="{Binding Label}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+            </Grid>
+
+            <!-- Border Color -->
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsBorderColor, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <ItemsControl Grid.Column="1" ItemsSource="{Binding SettingsBorderSwatches}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <StackPanel Orientation="Horizontal" Spacing="8" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:ColorSwatchItem">
+                    <Button Classes="SwatchBtn"
+                            Classes.Selected="{Binding IsSelected}"
+                            Command="{Binding #AppSettingsRoot.((vm:AppsViewModel)DataContext).SelectSettingsBorderColorCommand}"
+                            CommandParameter="{Binding}">
+                      <Border Width="18"
+                              Height="18"
+                              CornerRadius="9"
+                              Background="{Binding Hex, Converter={StaticResource HexToBrush}}" />
+                    </Button>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </Grid>
+          </StackPanel>
+
+          <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+          <!-- SECTION 3: SHORTCUTS -->
+          <StackPanel Spacing="10">
+            <TextBlock Text="{Binding AppsSettingsSectionShortcuts, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource InkBrush}" />
+
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsDesktopShortcut, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <ToggleButton x:Name="AppSettingsDesktopShortcutToggle"
+                            Grid.Column="1"
+                            Classes="FlatToggle"
+                            IsChecked="{Binding SettingsDesktopShortcut, Mode=TwoWay}" />
+            </Grid>
+
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsSettingsStartMenuShortcut, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <ToggleButton x:Name="AppSettingsStartMenuShortcutToggle"
+                            Grid.Column="1"
+                            Classes="FlatToggle"
+                            IsChecked="{Binding SettingsStartMenuShortcut, Mode=TwoWay}" />
+            </Grid>
+
+            <!-- Badged Shortcut Icon Preview -->
+            <Border Classes="PersistentRevealPanel"
+                    IsVisible="{Binding ShowSettingsShortcutPreview}"
+                    CornerRadius="8"
+                    Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    Padding="12,10">
+              <Grid ColumnDefinitions="Auto,12,*">
+                <Panel Grid.Column="0" Width="40" Height="40" VerticalAlignment="Center">
+                  <Border Width="36"
+                          Height="36"
+                          CornerRadius="8"
+                          Padding="3"
+                          Background="{DynamicResource AppIconLightPlateBgBrush}"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Top"
+                          IsVisible="{Binding SettingsTargetApp.ShowLightIconPlate, FallbackValue=False}">
+                    <Image Source="{Binding SettingsTargetApp.IconBitmap}"
+                           Width="30"
+                           Height="30"
+                           Stretch="Uniform"
+                           RenderOptions.BitmapInterpolationMode="HighQuality" />
+                  </Border>
+                  <Image Source="{Binding SettingsTargetApp.IconBitmap}"
+                         Width="36"
+                         Height="36"
+                         Stretch="Uniform"
+                         RenderOptions.BitmapInterpolationMode="HighQuality"
+                         HorizontalAlignment="Left"
+                         VerticalAlignment="Top"
+                         IsVisible="{Binding SettingsTargetApp.ShowBareIconBitmap, FallbackValue=False}" />
+                  <Border Width="36"
+                          Height="36"
+                          CornerRadius="8"
+                          Background="{DynamicResource MainBgBrush}"
+                          BorderBrush="{DynamicResource LineBrush}"
+                          BorderThickness="1"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Top"
+                          IsVisible="{Binding SettingsTargetApp.HasNoIconBitmap, FallbackValue=True}">
+                    <controls:SvgIcon Kind="LayoutGrid"
+                                      IconSize="18"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="18"
+                          Height="18"
+                          CornerRadius="5"
+                          Background="#FFFFFF"
+                          BorderBrush="{DynamicResource LineStrongBrush}"
+                          BorderThickness="0.75"
+                          Padding="1.5"
+                          HorizontalAlignment="Right"
+                          VerticalAlignment="Bottom">
+                    <controls:BrandLogo Width="14" Height="14" />
+                  </Border>
+                </Panel>
+
+                <StackPanel Grid.Column="2" Spacing="2" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding SettingsShortcutPreviewName}"
+                             FontSize="12.5"
+                             FontWeight="Medium"
+                             TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding AppsSettingsShortcutPreviewSub, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+              </Grid>
+            </Border>
+          </StackPanel>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- FOOTER -->
+      <Border Grid.Row="2"
+              Padding="20,12"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Grid ColumnDefinitions="*,Auto">
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <Button Classes="BtnQuietLink"
+                    Command="{Binding DuplicateProfileCommand}"
+                    CommandParameter="{Binding SettingsTargetApp}"
+                    Content="{Binding AppsSettingsDuplicateButton, Source={x:Static loc:Loc.Instance}}" />
+            <Button Classes="BtnQuietLink"
+                    Command="{Binding HideAppCommand}"
+                    CommandParameter="{Binding SettingsTargetApp}"
+                    Content="{Binding AppsMenuHide, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+            <Button Classes="BtnQuiet"
+                    Command="{Binding CloseAppSettingsModalCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="AppSettingsSaveButton"
+                    Classes="BtnPrimary"
+                    Command="{Binding SaveAppSettingsCommand}"
+                    Content="{Binding SettingsSave, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

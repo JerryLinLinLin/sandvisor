@@ -900,6 +900,29 @@ public sealed partial class GuestControlServer
             InstalledSoftwareScan: result);
     }
 
+    private async Task<GuestControlResponse> HandleResolveAppLaunchTargetAsync(
+        GuestControlRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.ResolveAppLaunch is null)
+        {
+            return new GuestControlResponse(
+                request.RequestId,
+                Success: false,
+                ErrorMessage: "ResolveAppLaunch payload is required.",
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        ResolveGuestAppLaunchResult result = await _softwareManager
+            .ResolveAppLaunchTargetAsync(request.ResolveAppLaunch, cancellationToken)
+            .ConfigureAwait(false);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId,
+            Success: true,
+            ResolvedAppLaunch: result);
+    }
+
     private GuestControlResponse HandleGetTelemetry(GuestControlRequest request)
     {
         int[]? activeJobPids = _processLifecycle.GetActiveJobProcessIdsSnapshot();

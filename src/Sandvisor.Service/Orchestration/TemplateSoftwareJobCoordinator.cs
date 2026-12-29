@@ -1404,6 +1404,13 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
             }
 
             long? sizeBytes = raw.EstimatedSizeBytes is > 0 ? raw.EstimatedSizeBytes : null;
+            GuestAppLaunchTarget? sanitizedLaunchTarget = null;
+            if (raw.LaunchTarget is not null
+                && GuestAppLaunchTargetValidator.TrySanitize(raw.LaunchTarget, out GuestAppLaunchTarget? validTarget, out _))
+            {
+                sanitizedLaunchTarget = validTarget;
+            }
+
             sanitized.Add(new TemplateSoftwareEntry(
                 DisplayName: displayName,
                 WingetId: normalizedWingetId,
@@ -1414,7 +1421,9 @@ internal sealed class TemplateSoftwareJobCoordinator : IAsyncDisposable
                 IconKey: sanitizedIconKey,
                 NeedsLightBackdrop: raw.NeedsLightBackdrop,
                 EstimatedSizeBytes: sizeBytes,
-                InstalledAtUtc: raw.InstalledAtUtc));
+                InstalledAtUtc: raw.InstalledAtUtc,
+                LaunchTarget: sanitizedLaunchTarget,
+                IsLaunchableGuiApp: raw.IsLaunchableGuiApp));
         }
 
         return sanitized;

@@ -482,12 +482,14 @@ public static class SandvisorStateNormalizer
         IReadOnlyList<SoftwareTemplateRecord> normalizedTemplates = NormalizeTemplates(loaded.Templates);
         IReadOnlyList<SandboxProfile> normalizedSandboxes = NormalizeSandboxes(loaded.Sandboxes, normalizedSettings);
         Dictionary<string, UserSettingsOverride>? normalizedUserSettings = NormalizeUserSettings(loaded.UserSettings);
+        IReadOnlyList<SandboxAppEntry>? normalizedApps = NormalizeApps(loaded.Apps);
 
         if (ReferenceEquals(normalizedSettings, loaded.Settings)
             && ReferenceEquals(normalizedBaseImages, loaded.BaseImages)
             && ReferenceEquals(normalizedTemplates, loaded.Templates)
             && ReferenceEquals(normalizedSandboxes, loaded.Sandboxes)
-            && ReferenceEquals(normalizedUserSettings, loaded.UserSettings))
+            && ReferenceEquals(normalizedUserSettings, loaded.UserSettings)
+            && ReferenceEquals(normalizedApps, loaded.Apps))
         {
             return loaded;
         }
@@ -499,6 +501,7 @@ public static class SandvisorStateNormalizer
             Templates = normalizedTemplates,
             Sandboxes = normalizedSandboxes,
             UserSettings = normalizedUserSettings,
+            Apps = normalizedApps,
         };
     }
 
@@ -1275,6 +1278,117 @@ public static class SandvisorStateNormalizer
         }
 
         return normalized;
+    }
+
+    private static IReadOnlyList<SandboxAppEntry> NormalizeApps(IReadOnlyList<SandboxAppEntry>? apps)
+    {
+        if (apps is null)
+        {
+            return [];
+        }
+
+        if (apps.Count == 0)
+        {
+            return apps;
+        }
+
+        var cleaned = new List<SandboxAppEntry>(apps.Count);
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool changed = false;
+
+        for (int i = 0; i < apps.Count; i++)
+        {
+            SandboxAppEntry? entry = apps[i];
+            if (entry is null
+                || !ResourceIdValidator.IsValidId(entry.Id)
+                || !ResourceIdValidator.IsValidId(entry.TemplateId)
+                || string.IsNullOrWhiteSpace(entry.OwnerSid)
+                || !ResourceNameValidator.TryNormalize(entry.DisplayName, out string normalizedName))
+            {
+                changed = true;
+                continue;
+            }
+
+            string trimmedId = entry.Id.Trim();
+            if (!seenIds.Add(trimmedId))
+            {
+                changed = true;
+                continue;
+            }
+
+            string trimmedOwnerSid = entry.OwnerSid.Trim();
+            string trimmedTemplateId = entry.TemplateId.Trim();
+            string rawAppKey = string.IsNullOrWhiteSpace(entry.AppKey) ? trimmedId : entry.AppKey.Trim();
+            string boundedAppKey = rawAppKey.Length <= GuestAppLaunchTargetValidator.MaxAppKeyLength
+                ? rawAppKey
+                : rawAppKey[..GuestAppLaunchTargetValidator.MaxAppKeyLength];
+            string? normalizedWingetId = Sandvisor.Core.Software.WingetIdValidator.TryNormalize(entry.WingetId, out string validWinget)
+                ? validWinget
+                : null;
+            string? normalizedIconKey = !string.IsNullOrWhiteSpace(entry.IconKey)
+                ? Sandvisor.Core.Software.WingetIdValidator.SanitizeIconKey(entry.IconKey)
+                : null;
+            if (string.IsNullOrEmpty(normalizedIconKey))
+            {
+                normalizedIconKey = null;
+            }
+
+            GuestAppLaunchTarget? sanitizedTarget = null;
+            if (entry.LaunchTarget is not null
+                && GuestAppLaunchTargetValidator.TrySanitize(entry.LaunchTarget, out GuestAppLaunchTarget? validTarget, out _))
+            {
+                sanitizedTarget = validTarget;
+            }
+
+            AppLaunchModePreference launchMode = Enum.IsDefined(entry.LaunchMode)
+                ? entry.LaunchMode
+                : AppLaunchModePreference.Ask;
+            AppReclickPreference reclickMode = Enum.IsDefined(entry.ReclickMode)
+                ? entry.ReclickMode
+                : AppReclickPreference.Ask;
+            ClipboardMode? clipboard = entry.Clipboard.HasValue && Enum.IsDefined(entry.Clipboard.Value)
+                ? entry.Clipboard.Value
+                : null;
+            string? boundSandboxId = launchMode == AppLaunchModePreference.Persistent
+                && ResourceIdValidator.IsValidId(entry.BoundPersistentSandboxId)
+                ? entry.BoundPersistentSandboxId!.Trim()
+                : null;
+            NetworkProfileConfig? normalizedNet = entry.Network is null
+                ? null
+                : NetworkProfilePolicyValidator.SanitizeNetworkProfileForLoad(entry.Network);
+            GpuSettings? normalizedGpu = entry.Gpu is null ? null : NormalizeGpuSettings(entry.Gpu);
+            string? normalizedAccent = string.IsNullOrWhiteSpace(entry.BorderAccentHex)
+                ? null
+                : NormalizeBorderAccentHex(entry.BorderAccentHex);
+
+            var normalizedEntry = entry with
+            {
+                Id = trimmedId,
+                OwnerSid = trimmedOwnerSid,
+                DisplayName = normalizedName,
+                TemplateId = trimmedTemplateId,
+                AppKey = boundedAppKey,
+                WingetId = normalizedWingetId,
+                IconKey = normalizedIconKey,
+                LaunchTarget = sanitizedTarget,
+                LaunchMode = launchMode,
+                BoundPersistentSandboxId = boundSandboxId,
+                ReclickMode = reclickMode,
+                Network = normalizedNet,
+                Gpu = normalizedGpu,
+                Clipboard = clipboard,
+                BorderAccentHex = normalizedAccent,
+            };
+
+            if (!Equals(normalizedEntry, entry))
+            {
+                changed = true;
+            }
+
+            cleaned.Add(normalizedEntry);
+        }
+
+        return changed ? cleaned : apps;
     }
 
     private static bool ContainsNullElement<T>(IReadOnlyList<T> items)

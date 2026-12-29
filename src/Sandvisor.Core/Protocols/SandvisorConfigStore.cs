@@ -508,11 +508,16 @@ public sealed class SandvisorConfigStore : IDisposable
                         state.UserSettings,
                         templateId);
 
+                IReadOnlyList<SandboxAppEntry>? updatedApps = ClearDeletedTemplateFromApps(
+                    state.Apps,
+                    templateId);
+
                 SandvisorStateDocument updated = state with
                 {
                     Settings = settings,
                     Templates = templates,
                     UserSettings = updatedUserSettings,
+                    Apps = updatedApps,
                 };
                 return (updated, true);
             },
@@ -620,15 +625,121 @@ public sealed class SandvisorConfigStore : IDisposable
                         state.UserSettings,
                         sandboxId);
 
+                IReadOnlyList<SandboxAppEntry>? updatedApps = ClearDeletedSandboxFromApps(
+                    state.Apps,
+                    sandboxId);
+
                 SandvisorStateDocument updated = state with
                 {
                     Settings = settings,
                     Sandboxes = sandboxes,
                     UserSettings = updatedUserSettings,
+                    Apps = updatedApps,
                 };
                 return (updated, true);
             },
             cancellationToken);
+    }
+
+    public Task<SandboxAppEntry> UpsertAppAsync(
+        SandboxAppEntry appEntry,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(appEntry);
+        ArgumentException.ThrowIfNullOrWhiteSpace(appEntry.Id, nameof(appEntry));
+
+        return MutateStateAsync(
+            state =>
+            {
+                List<SandboxAppEntry> apps = state.Apps is { Count: > 0 } ? [.. state.Apps] : [];
+                int index = FindIndexById(apps, appEntry.Id, static item => item.Id);
+                if (index >= 0)
+                {
+                    apps[index] = appEntry;
+                }
+                else
+                {
+                    apps.Add(appEntry);
+                }
+
+                return (state with { Apps = apps }, appEntry);
+            },
+            cancellationToken);
+    }
+
+    public Task<TResult> MutateAppStateAsync<TResult>(
+        Func<SandvisorStateDocument, (SandvisorStateDocument? UpdatedState, TResult Result)> mutator,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+        return MutateStateAsync(mutator, cancellationToken);
+    }
+
+    private static IReadOnlyList<SandboxAppEntry>? ClearDeletedTemplateFromApps(
+        IReadOnlyList<SandboxAppEntry>? apps,
+        string deletedTemplateId)
+    {
+        if (apps is not { Count: > 0 })
+        {
+            return apps;
+        }
+
+        List<SandboxAppEntry>? filtered = null;
+        for (int i = 0; i < apps.Count; i++)
+        {
+            if (string.Equals(apps[i].TemplateId, deletedTemplateId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (filtered is null)
+                {
+                    filtered = new List<SandboxAppEntry>(apps.Count - 1);
+                    for (int j = 0; j < i; j++)
+                    {
+                        filtered.Add(apps[j]);
+                    }
+                }
+            }
+            else
+            {
+                filtered?.Add(apps[i]);
+            }
+        }
+
+        if (filtered is null)
+        {
+            return apps;
+        }
+
+        return filtered;
+    }
+
+    private static IReadOnlyList<SandboxAppEntry>? ClearDeletedSandboxFromApps(
+        IReadOnlyList<SandboxAppEntry>? apps,
+        string deletedSandboxId)
+    {
+        if (apps is not { Count: > 0 })
+        {
+            return apps;
+        }
+
+        List<SandboxAppEntry>? updated = null;
+        for (int i = 0; i < apps.Count; i++)
+        {
+            SandboxAppEntry entry = apps[i];
+            if (string.Equals(entry.BoundPersistentSandboxId, deletedSandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                updated ??= [.. apps];
+                updated[i] = entry with
+                {
+                    BoundPersistentSandboxId = null,
+                    LaunchMode = entry.LaunchMode == AppLaunchModePreference.Persistent
+                        ? AppLaunchModePreference.Ask
+                        : entry.LaunchMode,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow,
+                };
+            }
+        }
+
+        return updated ?? apps;
     }
 
     public Task<int> BackfillMissingSandboxOwnersAsync(

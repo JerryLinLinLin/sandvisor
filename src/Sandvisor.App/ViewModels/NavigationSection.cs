@@ -9,6 +9,7 @@ public enum NavigationSection
     Templates = 4,
     Activity = 5,
     Settings = 6,
+    Apps = 7,
 }
 
 public enum SandboxDetailTab

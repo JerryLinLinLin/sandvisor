@@ -63,6 +63,14 @@ public sealed partial class MainViewModel
             return true;
         }
 
+        if (Apps.IsBackgroundAppInstallActive)
+        {
+            title = Loc.Instance.AppsWizardProgressTitle;
+            subtitle = Apps.BackgroundAppInstallLabel;
+            target = NavigationSection.Apps;
+            return true;
+        }
+
         if (Library.TryGetActiveStatus(out title, out subtitle, out target))
         {
             return true;
@@ -489,6 +497,10 @@ public sealed partial class MainViewModel
             {
                 OpenTemplateSoftwareModal(Library.ActiveSoftwareJobTemplateId, preferInventoryTab: false);
             }
+            else if (target == NavigationSection.Apps && Apps.IsBackgroundAppInstallActive)
+            {
+                Apps.OpenActiveInstallProgress();
+            }
 
             return;
         }
@@ -542,6 +554,7 @@ public sealed partial class MainViewModel
                 || Library.IsBuilding
                 || Library.IsTemplateBuilding
                 || Library.HasActiveSoftwareJob
+                || Apps.IsBackgroundAppInstallActive
                 || Onboarding.IsBuilding
                 || Onboarding.IsCreatingTemplate)
             {
@@ -557,6 +570,15 @@ public sealed partial class MainViewModel
             }
 
             return false;
+        }
+    }
+
+    private void OnAppsViewModelActivityChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AppsViewModel.IsBackgroundAppInstallActive)
+            or nameof(AppsViewModel.BackgroundAppInstallLabel))
+        {
+            OnChildActivityStatusChanged();
         }
     }
 

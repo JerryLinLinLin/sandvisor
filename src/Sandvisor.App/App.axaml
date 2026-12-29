@@ -7,5 +7,6 @@
     <StyleInclude Source="avares://Sandvisor.UI/Themes/SandvisorTheme.axaml" />
     <StyleInclude Source="avares://Sandvisor.App/Styles/OnboardingStyles.axaml" />
     <StyleInclude Source="avares://Sandvisor.App/Styles/InspectorStyles.axaml" />
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
   </Application.Styles>
 </Application>

@@ -294,6 +294,39 @@ public sealed class OutOfProcessRailController : IRailSessionController
         }
     }
 
+    public async Task<bool> FocusSandboxWindowsAsync(string sandboxId, CancellationToken cancellationToken = default)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return false;
+        }
+
+        if (!_workers.TryGetValue(sandboxId, out WorkerSession? session) || !session.IsAlive)
+        {
+            return false;
+        }
+
+        if (session.ProcessId > 0)
+        {
+            _ = ForegroundWindowHelper.TryAllowSetForegroundWindow(session.ProcessId);
+        }
+
+        try
+        {
+            var command = new RailWorkerCommand(
+                CommandId: Guid.NewGuid().ToString("N"),
+                Kind: RailWorkerCommandKinds.FocusWindows);
+            RailWorkerEvent result = await session
+                .SendCommandAndWaitAsync(command, cancellationToken)
+                .ConfigureAwait(false);
+            return result.Success;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TimeoutException)
+        {
+            return false;
+        }
+    }
+
     public bool HasActiveSessions
     {
         get

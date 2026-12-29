@@ -1,0 +1,421 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI">
+
+  <!-- Strictly view-scoped styles for Apps Launcher (Option B: Spatially Stable Borderless C1 Grid) -->
+
+  <!-- Sidebar Quiet Section Group Header (Collapses to hairline when rail is collapsed) -->
+  <Style Selector="TextBlock.NavGroupHeader">
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    <Setter Property="Margin" Value="10,12,8,4" />
+  </Style>
+  <Style Selector="TextBlock.NavGroupHeader.First">
+    <Setter Property="Margin" Value="10,2,8,4" />
+  </Style>
+
+  <!-- Borderless C1 App Launcher Tile (mirrors InspectorStyles OverviewSpecimen) -->
+  <Style Selector="Button.AppLauncherTile">
+    <Setter Property="Width" Value="148" />
+    <Setter Property="Padding" Value="9,13,9,10" />
+    <Setter Property="Margin" Value="0,0,10,10" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ClearBgBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="VerticalContentAlignment" Value="Top" />
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="RenderTransform" Value="scale(1)" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Button.AppLauncherTile">
+    <Setter Property="Transitions">
+      <Transitions>
+        <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.10" Easing="CubicEaseOut" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Button.AppLauncherTile:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Button.AppLauncherTile:pressed">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="RenderTransform" Value="scale(0.975)" />
+  </Style>
+  <Style Selector="Button.AppLauncherTile:focus-visible">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+
+  <!-- Hover-revealed gear button on top-right of each tile -->
+  <Style Selector="Border.AppTileWrapper Button.AppTileGearBtn">
+    <Setter Property="Opacity" Value="0" />
+    <Setter Property="Width" Value="24" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ClearBgBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Border.AppTileWrapper Button.AppTileGearBtn">
+    <Setter Property="Transitions">
+      <Transitions>
+        <DoubleTransition Property="Opacity" Duration="0:0:0.14" Easing="CubicEaseOut" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Border.AppTileWrapper:pointerover Button.AppTileGearBtn">
+    <Setter Property="Opacity" Value="1" />
+  </Style>
+  <Style Selector="Border.AppTileWrapper Button.AppTileGearBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Border.AppTileWrapper Button.AppTileGearBtn:focus-visible">
+    <Setter Property="Opacity" Value="1" />
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <!-- Installing Tile Frosted Spinner Badge & Calm Pulsing Status Caption -->
+  <Style Selector="Border.AppInstallingRingBadge">
+    <Setter Property="Width" Value="30" />
+    <Setter Property="Height" Value="30" />
+    <Setter Property="CornerRadius" Value="15" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BoxShadow" Value="0 3 10 -2 #280F172A" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+  </Style>
+  <Style Selector="TextBlock.AppInstallingStatus">
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) TextBlock.AppInstallingStatus.ActiveAnim">
+    <Style.Animations>
+      <Animation Duration="0:0:1.8" IterationCount="INFINITE" Easing="SineEaseInOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="1.0" />
+        </KeyFrame>
+        <KeyFrame Cue="50%">
+          <Setter Property="Opacity" Value="0.56" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <!-- Crisp Green Top-Right Running Instance Count Badge -->
+  <Style Selector="Border.AppRunningCountBadge">
+    <Setter Property="MinWidth" Value="20" />
+    <Setter Property="Height" Value="20" />
+    <Setter Property="Padding" Value="5,0" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource DotOnBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="HorizontalAlignment" Value="Right" />
+    <Setter Property="VerticalAlignment" Value="Top" />
+    <Setter Property="Margin" Value="0,-2,-4,0" />
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Border.AppRunningCountBadge[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.16" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="0.72" />
+          <Setter Property="ScaleTransform.ScaleY" Value="0.72" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="1.0" />
+          <Setter Property="ScaleTransform.ScaleY" Value="1.0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+  <Style Selector="Border.AppRunningCountBadge TextBlock">
+    <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
+    <Setter Property="FontSize" Value="10.5" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="#FFFFFF" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+
+  <!-- App Tile Title & Micro-Cue Strip -->
+  <Style Selector="TextBlock.AppTileName">
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="TextAlignment" Value="Center" />
+    <Setter Property="TextWrapping" Value="Wrap" />
+    <Setter Property="MaxLines" Value="2" />
+    <Setter Property="MinHeight" Value="18" />
+    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    <Setter Property="LineHeight" Value="17" />
+  </Style>
+
+  <!-- FocusTile Cards shared across App Launch Prompt & Running Re-Click Dialog -->
+  <Style Selector="Button.AppChoiceTile">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+    <Setter Property="VerticalContentAlignment" Value="Top" />
+    <Setter Property="Padding" Value="13,12" />
+    <Setter Property="CornerRadius" Value="9" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="RenderTransform" Value="scale(1)" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Button.AppChoiceTile">
+    <Setter Property="Transitions">
+      <Transitions>
+        <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.09" Easing="CubicEaseOut" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Button.AppChoiceTile:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.AppChoiceTile:pressed">
+    <Setter Property="RenderTransform" Value="scale(0.985)" />
+  </Style>
+  <Style Selector="Button.AppChoiceTile.Active">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.AppChoiceTile:focus-visible">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+  </Style>
+
+  <!-- Virtualized Flat ListBox for Add App Wizard 2-Column Store Feed -->
+  <Style Selector="ListBox.WizardVirtualList">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="14,4,16,14" />
+  </Style>
+  <Style Selector="ListBox.WizardVirtualList ListBoxItem">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Margin" Value="0" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Focusable" Value="False" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+  </Style>
+  <Style Selector="ListBox.WizardVirtualList ListBoxItem:pointerover /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+  <Style Selector="ListBox.WizardVirtualList ListBoxItem:selected /template/ ContentPresenter">
+    <Setter Property="Background" Value="Transparent" />
+  </Style>
+
+  <!-- Add App Wizard Store Selectable Card -->
+  <Style Selector="Button.WizardStoreCard">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Padding" Value="11,9" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="RenderTransform" Value="scale(1)" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Button.WizardStoreCard">
+    <Setter Property="Transitions">
+      <Transitions>
+        <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.09" Easing="CubicEaseOut" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Button.WizardStoreCard:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+  </Style>
+  <Style Selector="Button.WizardStoreCard:pressed">
+    <Setter Property="RenderTransform" Value="scale(0.985)" />
+  </Style>
+  <Style Selector="Button.WizardStoreCard.Selected">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="Button.WizardStoreCard:focus-visible">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+  </Style>
+
+  <!-- Add App Wizard Step Label & Circle Transitions -->
+  <Style Selector="TextBlock.WizardStepLabel">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="TextBlock.WizardStepLabel.Active">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <Style Selector="Border.WizardStepDot">
+    <Setter Property="Width" Value="20" />
+    <Setter Property="Height" Value="20" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource StepPendingBgBrush}" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Border.WizardStepDot">
+    <Setter Property="Transitions">
+      <Transitions>
+        <BrushTransition Property="Background" Duration="0:0:0.16" />
+      </Transitions>
+    </Setter>
+  </Style>
+  <Style Selector="Border.WizardStepDot TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepPendingFgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Active">
+    <Setter Property="Background" Value="{DynamicResource StepActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepActiveFgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Done">
+    <Setter Property="Background" Value="{DynamicResource StepDoneBgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Done TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepDoneFgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Done controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource StepDoneFgBrush}" />
+  </Style>
+
+  <!-- Wizard Step Entrance & Inline Disclosure Motion (Disabled Under Window.NoAnimations) -->
+  <Style Selector="Window:not(.NoAnimations) :is(Control).WizardStepPanel[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.16" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="TranslateTransform.Y" Value="7" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="TranslateTransform.Y" Value="0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <Style Selector="Window:not(.NoAnimations) :is(Control).WizardTemplateField[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.14" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="TranslateTransform.Y" Value="-3" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="TranslateTransform.Y" Value="0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <Style Selector="Window:not(.NoAnimations) Border.WizardCloneNotice[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.15" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="TranslateTransform.Y" Value="-4" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="TranslateTransform.Y" Value="0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <Style Selector="Window:not(.NoAnimations) :is(Control).PersistentRevealPanel[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.15" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="TranslateTransform.Y" Value="-4" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="TranslateTransform.Y" Value="0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <Style Selector="Window:not(.NoAnimations) :is(Control).AppsStageReveal[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.14" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="TranslateTransform.Y" Value="4" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="TranslateTransform.Y" Value="0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <Style Selector="Border.WizardCardCheckBadge">
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Border.WizardCardCheckBadge[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.13" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="0.72" />
+          <Setter Property="ScaleTransform.ScaleY" Value="0.72" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="1.0" />
+          <Setter Property="ScaleTransform.ScaleY" Value="1.0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <!-- Icon Light Backdrop Plate in Dark Mode (only when NeedsLightBackdrop is true) -->
+  <Style Selector="Border.AppLightPlate">
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Padding" Value="4" />
+    <Setter Property="Background" Value="{DynamicResource AppIconLightPlateBgBrush}" />
+  </Style>
+</Styles>

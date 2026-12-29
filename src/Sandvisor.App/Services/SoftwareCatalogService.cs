@@ -19,8 +19,8 @@ namespace Sandvisor.App.Services;
 public sealed class SoftwareCatalogService : IDisposable
 {
     private const int MaxCachedBitmaps = 512;
-    private const int MaxLearnedIconBytes = 16 * 1024;
-    private const int MaxLearnedIconDimension = 64;
+    private const int MaxLearnedIconBytes = 32 * 1024;
+    private const int MaxLearnedIconDimension = 128;
     private const long MaxLearnedIndexBytes = 512 * 1024;
     private const string LearnedIndexFileName = "index.json";
     private static readonly TimeSpan s_learnedIconTtl = TimeSpan.FromDays(60);

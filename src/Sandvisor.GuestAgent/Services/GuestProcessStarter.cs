@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Sandvisor.Core.Interop;
+using Sandvisor.Core.Shell;
 
 namespace Sandvisor.GuestAgent.Services;
 
@@ -859,6 +860,16 @@ internal static class GuestProcessStarter
         bool allowInteractiveUacPrompt,
         Action<int, nint, nint>? onProcessCreatedSuspendedWithHandles = null)
     {
+        if (filePath.StartsWith(@"shell:AppsFolder\", StringComparison.OrdinalIgnoreCase))
+        {
+            return ShellOpenAndAssignToTracker(
+                tracker,
+                filePath,
+                arguments,
+                workingDirectory,
+                requireElevation: false);
+        }
+
         if (Directory.Exists(filePath))
         {
             string trimmedDir = Path.TrimEndingDirectorySeparator(filePath);
@@ -886,6 +897,39 @@ internal static class GuestProcessStarter
         }
 
         string extension = Path.GetExtension(filePath);
+        if (extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+            && File.Exists(filePath)
+            && ShellShortcutWriter.TryReadShortcut(filePath, out ShellShortcutInfo? shortcutInfo)
+            && shortcutInfo is not null
+            && !string.IsNullOrWhiteSpace(shortcutInfo.TargetPath))
+        {
+            string expandedTarget = Environment.ExpandEnvironmentVariables(shortcutInfo.TargetPath);
+            if (expandedTarget.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(expandedTarget))
+            {
+                string? mergedArgs = string.IsNullOrWhiteSpace(shortcutInfo.Arguments)
+                    ? arguments
+                    : string.IsNullOrWhiteSpace(arguments)
+                        ? shortcutInfo.Arguments
+                        : $"{shortcutInfo.Arguments} {arguments}";
+                string? effectiveWorkDir = !string.IsNullOrWhiteSpace(workingDirectory)
+                    ? workingDirectory
+                    : !string.IsNullOrWhiteSpace(shortcutInfo.WorkingDirectory)
+                        ? Environment.ExpandEnvironmentVariables(shortcutInfo.WorkingDirectory)
+                        : Path.GetDirectoryName(expandedTarget);
+                return LaunchExecutableWithElevationFallback(
+                    tracker,
+                    expandedTarget,
+                    mergedArgs,
+                    effectiveWorkDir,
+                    onProcessCreatedSuspended,
+                    createNoWindow,
+                    spoofExplorerParent,
+                    allowInteractiveUacPrompt,
+                    onProcessCreatedSuspendedWithHandles);
+            }
+        }
+
         if (extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".com", StringComparison.OrdinalIgnoreCase))
         {

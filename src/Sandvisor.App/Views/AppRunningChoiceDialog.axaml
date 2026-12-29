@@ -1,0 +1,233 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.AppRunningChoiceDialog"
+             x:DataType="vm:AppsViewModel">
+
+  <Border x:Name="AppRunningChoiceCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="444"
+          VerticalAlignment="Center"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="Auto,Auto,Auto">
+      <!-- HERO HEADER WITH LIVE COUNT BADGE -->
+      <Border Grid.Row="0"
+              Padding="20,14,16,14"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Panel Grid.Column="0" Width="40" Height="40" VerticalAlignment="Center">
+            <Border Width="36"
+                    Height="36"
+                    CornerRadius="8"
+                    Background="{DynamicResource MainBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Bottom">
+              <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+                <Border Width="28"
+                        Height="28"
+                        CornerRadius="6"
+                        Padding="2"
+                        Background="{DynamicResource AppIconLightPlateBgBrush}"
+                        IsVisible="{Binding RunningChoiceTargetApp.ShowLightIconPlate, FallbackValue=False}">
+                  <Image Source="{Binding RunningChoiceTargetApp.IconBitmap}"
+                         Width="24"
+                         Height="24"
+                         Stretch="Uniform"
+                         RenderOptions.BitmapInterpolationMode="HighQuality" />
+                </Border>
+                <Image Source="{Binding RunningChoiceTargetApp.IconBitmap}"
+                       Width="24"
+                       Height="24"
+                       Stretch="Uniform"
+                       RenderOptions.BitmapInterpolationMode="HighQuality"
+                       IsVisible="{Binding RunningChoiceTargetApp.ShowBareIconBitmap, FallbackValue=False}" />
+                <controls:SvgIcon Kind="LayoutGrid"
+                                  IconSize="16"
+                                  Foreground="{DynamicResource AccentTextBrush}"
+                                  IsVisible="{Binding RunningChoiceTargetApp.HasNoIconBitmap, FallbackValue=True}" />
+              </Panel>
+            </Border>
+            <Border Classes="AppRunningCountBadge"
+                    BorderBrush="{DynamicResource SubtleBgBrush}"
+                    Margin="0,-2,-2,0">
+              <TextBlock Text="{Binding RunningChoiceTargetApp.RunningBadgeText}" />
+            </Border>
+          </Panel>
+
+          <StackPanel Grid.Column="1"
+                      Spacing="2"
+                      Margin="10,0,10,0"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding RunningChoiceTitle}"
+                       FontSize="14.5"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" />
+            <TextBlock Text="{Binding RunningChoiceSubtitle}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+
+          <Button Grid.Column="2"
+                  Classes="IconBtn"
+                  VerticalAlignment="Center"
+                  Command="{Binding CancelRunningChoiceModalCommand}"
+                  ToolTip.Tip="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- BODY: EPHEMERAL vs PERSISTENT BOUND CHOICES -->
+      <StackPanel Grid.Row="1" Margin="20,18,20,16" Spacing="12">
+        <!-- EPHEMERAL RUNNING CHOICES -->
+        <Grid ColumnDefinitions="*,10,*" IsVisible="{Binding !RunningChoiceIsPersistentBound}">
+          <Button x:Name="RunningChoiceOpenNewTile"
+                  Grid.Column="0"
+                  Classes="AppChoiceTile"
+                  Classes.Active="{Binding IsRunningChoiceNew}"
+                  Command="{Binding SelectRunningChoiceNewCommand}">
+            <StackPanel Spacing="5">
+              <Grid ColumnDefinitions="Auto,7,*">
+                <controls:SvgIcon Grid.Column="0" Kind="Plus" IconSize="15" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding AppsRunningOpenNewTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           TextWrapping="Wrap"
+                           VerticalAlignment="Center" />
+              </Grid>
+              <TextBlock Text="{Binding RunningChoiceOpenNewDesc}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Button>
+
+          <Button x:Name="RunningChoiceFocusTile"
+                  Grid.Column="2"
+                  Classes="AppChoiceTile"
+                  Classes.Active="{Binding IsRunningChoiceFocus}"
+                  Command="{Binding SelectRunningChoiceFocusCommand}">
+            <StackPanel Spacing="5">
+              <Grid ColumnDefinitions="Auto,7,*">
+                <controls:SvgIcon Grid.Column="0" Kind="Monitor" IconSize="15" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding AppsRunningSwitchTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           TextWrapping="Wrap"
+                           VerticalAlignment="Center" />
+              </Grid>
+              <TextBlock Text="{Binding RunningChoiceSwitchDesc}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Button>
+        </Grid>
+
+        <!-- PERSISTENT BOUND RUNNING CHOICES -->
+        <StackPanel Spacing="10" IsVisible="{Binding RunningChoiceIsPersistentBound}">
+          <Grid ColumnDefinitions="*,10,*">
+            <Button x:Name="RunningChoicePersistFocusTile"
+                    Grid.Column="0"
+                    Classes="AppChoiceTile"
+                    Classes.Active="{Binding IsRunningChoiceFocus}"
+                    Command="{Binding SelectRunningChoiceFocusCommand}">
+              <StackPanel Spacing="5">
+                <Grid ColumnDefinitions="Auto,7,*">
+                  <controls:SvgIcon Grid.Column="0" Kind="Monitor" IconSize="15" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="2"
+                             Text="{Binding AppsRunningSwitchTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             FontWeight="SemiBold"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
+                </Grid>
+                <TextBlock Text="{Binding RunningChoiceSwitchDesc}"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="RunningChoiceSameSandboxTile"
+                    Grid.Column="2"
+                    Classes="AppChoiceTile"
+                    Classes.Active="{Binding IsRunningChoiceSameWindow}"
+                    Command="{Binding SelectRunningChoiceSameWindowCommand}">
+              <StackPanel Spacing="5">
+                <Grid ColumnDefinitions="Auto,7,*">
+                  <controls:SvgIcon Grid.Column="0" Kind="Plus" IconSize="15" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="2"
+                             Text="{Binding AppsRunningSameSandboxTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="13"
+                             FontWeight="SemiBold"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
+                </Grid>
+                <TextBlock Text="{Binding AppsRunningSameSandboxDesc, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="11.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Button>
+          </Grid>
+
+          <Grid ColumnDefinitions="*,Auto" Margin="2,0">
+            <TextBlock Grid.Column="0"
+                       Text="{Binding AppsRunningSeparateTempHint, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+            <Button Grid.Column="1"
+                    Classes="BtnQuietLink"
+                    Command="{Binding LaunchSeparateTempFromRunningChoiceCommand}"
+                    Content="{Binding AppsRunningSeparateTempAction, Source={x:Static loc:Loc.Instance}}" />
+          </Grid>
+        </StackPanel>
+      </StackPanel>
+
+      <!-- FOOTER WITH REMEMBER CHOICE -->
+      <Border Grid.Row="2"
+              Padding="20,12"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Grid ColumnDefinitions="*,Auto">
+          <CheckBox x:Name="RunningChoiceRememberCheckBox"
+                    Grid.Column="0"
+                    IsChecked="{Binding RunningChoiceRemember, Mode=TwoWay}"
+                    Content="{Binding AppsRememberChoice, Source={x:Static loc:Loc.Instance}}"
+                    FontSize="12.5"
+                    VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+            <Button Classes="BtnQuiet"
+                    Command="{Binding CancelRunningChoiceModalCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="RunningChoiceConfirmButton"
+                    Classes="BtnPrimary"
+                    Command="{Binding ConfirmRunningChoiceCommand}"
+                    Content="{Binding AppsConfirmAction, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

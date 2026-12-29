@@ -78,4 +78,6 @@ public static class IpcCommands
     public const string ModifyTemplateSoftwareJob = IpcCommandNames.ModifyTemplateSoftwareJob;
     public const string GetTemplateSoftwareIcons = IpcCommandNames.GetTemplateSoftwareIcons;
     public const string RefreshTemplateSoftwareInventory = IpcCommandNames.RefreshTemplateSoftwareInventory;
+    public const string UpsertSandboxApp = IpcCommandNames.UpsertSandboxApp;
+    public const string DeleteSandboxApp = IpcCommandNames.DeleteSandboxApp;
 }

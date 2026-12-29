@@ -446,6 +446,10 @@ public static class RailWorkerHost
                     {
                         HandleUpdateBorderCommand(command);
                     }
+                    else if (string.Equals(command.Kind, RailWorkerCommandKinds.FocusWindows, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _ = HandleFocusWindowsCommandAsync(command);
+                    }
                     else if (string.Equals(command.Kind, RailWorkerCommandKinds.SetLogLevel, StringComparison.OrdinalIgnoreCase))
                     {
                         HandleSetLogLevelCommand(command);
@@ -644,6 +648,27 @@ public static class RailWorkerHost
                 _options.SandboxId,
                 command.BorderAccentHex,
                 command.SandboxLabel);
+        }
+
+        private async Task HandleFocusWindowsCommandAsync(RailWorkerCommand command)
+        {
+            bool focused = false;
+            try
+            {
+                focused = await _railManager
+                    .FocusSandboxWindowsAsync(_options.SandboxId, _sessionCts.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _logger.Debug("WorkerFocus", $"FocusWindows failed for sandbox='{_options.SandboxId}': {ex.Message}");
+            }
+
+            await TrySendEventAsync(new RailWorkerEvent(
+                RailWorkerEventKinds.CommandResult,
+                _options.SandboxId,
+                CommandId: command.CommandId,
+                Success: focused)).ConfigureAwait(false);
         }
 
         private void HandleSetLogLevelCommand(RailWorkerCommand command)

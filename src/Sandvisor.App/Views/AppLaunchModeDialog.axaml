@@ -1,0 +1,246 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.AppLaunchModeDialog"
+             x:DataType="vm:AppsViewModel">
+
+  <Border x:Name="AppLaunchModeCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="472"
+          VerticalAlignment="Center"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="Auto,Auto,Auto">
+      <!-- HERO HEADER -->
+      <Border Grid.Row="0"
+              Padding="20,14,16,14"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Border Grid.Column="0"
+                  Width="36"
+                  Height="36"
+                  CornerRadius="8"
+                  Background="{DynamicResource MainBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  VerticalAlignment="Center">
+            <Panel HorizontalAlignment="Center" VerticalAlignment="Center">
+              <Border Width="28"
+                      Height="28"
+                      CornerRadius="6"
+                      Padding="2"
+                      Background="{DynamicResource AppIconLightPlateBgBrush}"
+                      IsVisible="{Binding FirstLaunchTargetApp.ShowLightIconPlate, FallbackValue=False}">
+                <Image Source="{Binding FirstLaunchTargetApp.IconBitmap}"
+                       Width="24"
+                       Height="24"
+                       Stretch="Uniform"
+                       RenderOptions.BitmapInterpolationMode="HighQuality" />
+              </Border>
+              <Image Source="{Binding FirstLaunchTargetApp.IconBitmap}"
+                     Width="24"
+                     Height="24"
+                     Stretch="Uniform"
+                     RenderOptions.BitmapInterpolationMode="HighQuality"
+                     IsVisible="{Binding FirstLaunchTargetApp.ShowBareIconBitmap, FallbackValue=False}" />
+              <controls:SvgIcon Kind="LayoutGrid"
+                                IconSize="16"
+                                Foreground="{DynamicResource AccentTextBrush}"
+                                IsVisible="{Binding FirstLaunchTargetApp.HasNoIconBitmap, FallbackValue=True}" />
+            </Panel>
+          </Border>
+
+          <StackPanel Grid.Column="1"
+                      Spacing="2"
+                      Margin="11,0,10,0"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding FirstLaunchTargetApp.DisplayName}"
+                       FontSize="14.5"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" />
+            <TextBlock Text="{Binding FirstLaunchSubtitle}"
+                       FontSize="11.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       TextTrimming="CharacterEllipsis" />
+          </StackPanel>
+
+          <Button Grid.Column="2"
+                  Classes="IconBtn"
+                  VerticalAlignment="Center"
+                  Command="{Binding CancelFirstLaunchModalCommand}"
+                  ToolTip.Tip="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- BODY -->
+      <StackPanel Grid.Row="1" Margin="20,18,20,16" Spacing="14">
+        <Grid ColumnDefinitions="*,10,*">
+          <Button x:Name="FirstLaunchTempTile"
+                  Grid.Column="0"
+                  Classes="AppChoiceTile"
+                  Classes.Active="{Binding IsFirstLaunchEphemeral}"
+                  Command="{Binding SelectFirstLaunchEphemeralCommand}">
+            <StackPanel Spacing="5">
+              <Grid ColumnDefinitions="Auto,7,*">
+                <controls:SvgIcon Grid.Column="0" Kind="Hourglass" IconSize="15" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding AppsLaunchPromptTempTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           TextWrapping="Wrap"
+                           VerticalAlignment="Center" />
+              </Grid>
+              <TextBlock Text="{Binding AppsLaunchPromptTempDesc, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Button>
+
+          <Button x:Name="FirstLaunchPersistTile"
+                  Grid.Column="2"
+                  Classes="AppChoiceTile"
+                  Classes.Active="{Binding IsFirstLaunchPersistent}"
+                  Command="{Binding SelectFirstLaunchPersistentCommand}">
+            <StackPanel Spacing="5">
+              <Grid ColumnDefinitions="Auto,7,*">
+                <controls:SvgIcon Grid.Column="0" Kind="Box" IconSize="15" VerticalAlignment="Center" />
+                <TextBlock Grid.Column="2"
+                           Text="{Binding AppsLaunchPromptPersistTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           TextWrapping="Wrap"
+                           VerticalAlignment="Center" />
+              </Grid>
+              <TextBlock Text="{Binding AppsLaunchPromptPersistDesc, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+          </Button>
+        </Grid>
+
+        <!-- PROGRESSIVE PERSISTENT SANDBOX PICKER -->
+        <Border x:Name="FirstLaunchPersistentPanel"
+                Classes="PersistentRevealPanel"
+                IsVisible="{Binding ShowFirstLaunchPersistentOptions}"
+                CornerRadius="8"
+                Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="1"
+                Padding="14,12">
+          <StackPanel Spacing="10">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsLaunchPromptPersistLocation, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <Border Grid.Column="1" Classes="SegTrack">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                  <Button x:Name="FirstLaunchNewSandboxBtn"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding IsFirstLaunchNewPersistent}"
+                          Command="{Binding SelectFirstLaunchNewPersistentCommand}"
+                          Content="{Binding AppsLaunchPromptPersistNew, Source={x:Static loc:Loc.Instance}}" />
+                  <Button x:Name="FirstLaunchExistingSandboxBtn"
+                          Classes="SegBtn"
+                          Classes.Active="{Binding IsFirstLaunchExistingPersistent}"
+                          IsEnabled="{Binding HasCompatibleSandboxesForFirstLaunch}"
+                          ToolTip.ShowOnDisabled="True"
+                          ToolTip.Tip="{Binding FirstLaunchExistingSandboxTooltip}"
+                          Command="{Binding SelectFirstLaunchExistingPersistentCommand}"
+                          Content="{Binding AppsLaunchPromptPersistExisting, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <Grid ColumnDefinitions="Auto,10,*"
+                  IsVisible="{Binding IsFirstLaunchNewPersistent}">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsLaunchPromptSandboxName, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <TextBox x:Name="FirstLaunchSandboxNameBox"
+                       Grid.Column="2"
+                       Classes="Field"
+                       Text="{Binding FirstLaunchNewSandboxName, Mode=TwoWay}" />
+            </Grid>
+
+            <StackPanel Spacing="4" IsVisible="{Binding IsFirstLaunchExistingPersistent}">
+              <ComboBox x:Name="FirstLaunchExistingCombo"
+                        Classes="SelectField"
+                        HorizontalAlignment="Stretch"
+                        ItemsSource="{Binding CompatibleSandboxes}"
+                        SelectedItem="{Binding FirstLaunchSelectedSandbox}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:CompatiblePersistentSandboxOption">
+                    <TextBlock Text="{Binding DisplayLabel}" />
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
+              <TextBlock Text="{Binding FirstLaunchCompatibleHint}"
+                         FontSize="11"
+                         Foreground="{DynamicResource InkMutedBrush}" />
+            </StackPanel>
+          </StackPanel>
+        </Border>
+
+        <!-- QUIET POLICY SUMMARY -->
+        <Grid ColumnDefinitions="*,Auto" Margin="2,0">
+          <TextBlock Grid.Column="0"
+                     Text="{Binding FirstLaunchPolicySummary}"
+                     FontSize="11.5"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     VerticalAlignment="Center"
+                     TextTrimming="CharacterEllipsis" />
+          <Button Grid.Column="1"
+                  Classes="BtnQuietLink"
+                  Command="{Binding OpenSettingsFromFirstLaunchCommand}"
+                  Content="{Binding AppsLaunchPromptEditSettings, Source={x:Static loc:Loc.Instance}}" />
+        </Grid>
+      </StackPanel>
+
+      <!-- FOOTER WITH REMEMBER CHOICE -->
+      <Border Grid.Row="2"
+              Padding="20,12"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Grid ColumnDefinitions="*,Auto">
+          <CheckBox x:Name="FirstLaunchRememberCheckBox"
+                    Grid.Column="0"
+                    IsChecked="{Binding FirstLaunchRememberChoice, Mode=TwoWay}"
+                    Content="{Binding AppsRememberChoice, Source={x:Static loc:Loc.Instance}}"
+                    FontSize="12.5"
+                    VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+            <Button Classes="BtnQuiet"
+                    Command="{Binding CancelFirstLaunchModalCommand}"
+                    Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+            <Button x:Name="FirstLaunchConfirmButton"
+                    Classes="BtnPrimary"
+                    Command="{Binding ConfirmFirstLaunchCommand}"
+                    Content="{Binding AppsLaunchAction, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+  </Border>
+</UserControl>

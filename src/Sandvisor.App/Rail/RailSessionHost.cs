@@ -304,6 +304,21 @@ public sealed partial class RailSessionManager : IDisposable
         return _borderManager.GetVisibleWindowCount(sandboxId);
     }
 
+    public Task<bool> FocusSandboxWindowsAsync(string sandboxId, CancellationToken cancellationToken = default)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return Task.FromResult(false);
+        }
+
+        if (_staDispatcher.CheckAccess())
+        {
+            return Task.FromResult(_borderManager.TryFocusAnyTrackedWindow(sandboxId));
+        }
+
+        return _staDispatcher.InvokeAsync(() => _borderManager.TryFocusAnyTrackedWindow(sandboxId));
+    }
+
     public void Dispose()
     {
         if (_disposed)

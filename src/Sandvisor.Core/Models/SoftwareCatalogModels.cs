@@ -64,7 +64,9 @@ public sealed record TemplateSoftwareEntry(
     string? IconKey = null,
     bool NeedsLightBackdrop = false,
     long? EstimatedSizeBytes = null,
-    DateTimeOffset? InstalledAtUtc = null);
+    DateTimeOffset? InstalledAtUtc = null,
+    GuestAppLaunchTarget? LaunchTarget = null,
+    bool? IsLaunchableGuiApp = null);
 
 public sealed record TemplateSoftwareOperationRequest(
     string WingetId,
@@ -319,4 +321,6 @@ public sealed record LearnedCommunityIconRecord(
 [JsonSerializable(typeof(TemplateSoftwareIconsResponse))]
 [JsonSerializable(typeof(LearnedCommunityIconRecord))]
 [JsonSerializable(typeof(IReadOnlyList<LearnedCommunityIconRecord>))]
+[JsonSerializable(typeof(GuestAppLaunchKind))]
+[JsonSerializable(typeof(GuestAppLaunchTarget))]
 public sealed partial class SandvisorCatalogJsonContext : JsonSerializerContext;
