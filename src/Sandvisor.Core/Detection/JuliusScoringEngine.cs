@@ -245,7 +245,13 @@ public static class JuliusScoringEngine
                 astaMaliciousRadar,
                 strongMaliciousAxes);
 
-            double wBase = GetBaseWeight(finding.Layer, finding.Severity, effectiveTrust);
+            double wBase = finding.Severity == TelemetrySignalSeverity.Info
+                ? 0.0
+                : (finding.BaseWeight is { } explicitWeight && double.IsFinite(explicitWeight) && explicitWeight >= 0.0
+                    ? (finding.Layer == AstaRuleLayer.Custom
+                        ? Math.Min(explicitWeight, CustomRuleWeightCap)
+                        : explicitWeight)
+                    : GetBaseWeight(finding.Layer, finding.Severity, effectiveTrust));
             if (wBase <= 0.0)
             {
                 continue;
@@ -324,8 +330,7 @@ public static class JuliusScoringEngine
             int previousCeiling = hardCeiling;
             if (finding.Layer != AstaRuleLayer.Custom)
             {
-                if (finding.IsIrreversibleCeiling30
-                    || (effectiveTrust == TelemetryTrustLevel.HostVerified && finding.Severity == TelemetrySignalSeverity.Critical))
+                if (finding.IsIrreversibleCeiling30)
                 {
                     hardCeiling = Math.Min(hardCeiling, HardCeilingKillChain);
                 }
@@ -711,63 +716,108 @@ public static class JuliusScoringEngine
             input.CumulativeBenignFeatureCount);
         sb.AppendLine();
 
-        IReadOnlyList<JuliusFindingInput> allFindings = sessionFindings is { Count: > 0 }
+        IReadOnlyList<JuliusFindingInput> rawFindings = sessionFindings is { Count: > 0 }
             ? sessionFindings
             : input.Findings ?? [];
 
-        if (allFindings.Count > 0)
+        if (rawFindings.Count > 0)
         {
-            sb.AppendLine("RULES:");
-            for (int i = 0; i < allFindings.Count; i++)
+            var prioritized = new List<JuliusFindingInput>(rawFindings.Count);
+            for (int i = 0; i < rawFindings.Count; i++)
             {
-                JuliusFindingInput f = allFindings[i];
-                string safeRuleToken = f.Layer == AstaRuleLayer.Custom
-                    ? "custom.rule"
-                    : SanitizeHostAuthoredToken(f.RuleId, maxLength: 64);
-                TelemetryTrustLevel effectiveTrust = f.Layer == AstaRuleLayer.Custom
-                    ? TelemetryTrustLevel.GuestReported
-                    : f.TrustLevel;
-
-                var line = new StringBuilder(128);
-                line.AppendFormat(
-                    CultureInfo.InvariantCulture,
-                    "- id={0} layer={1} sev={2} trust={3} count={4} strong={5} xproc={6}",
-                    safeRuleToken,
-                    f.Layer,
-                    f.Severity,
-                    effectiveTrust,
-                    Math.Max(1, f.Occurrences),
-                    f.IsStrong ? 1 : 0,
-                    f.IsCrossProcess ? 1 : 0);
-
-                if (f.AttckIds is { Count: > 0 })
+                JuliusFindingInput f = rawFindings[i];
+                bool isZeroWeightZeroRadarInfo = f.Severity == TelemetrySignalSeverity.Info
+                    && (f.BaseWeight is null or <= 0.0)
+                    && (f.BenignAxes is null or { Count: 0 })
+                    && (f.BenignContributions is null or { Count: 0 })
+                    && (f.MaliciousAxes is null or { Count: 0 })
+                    && (f.MaliciousContributions is null or { Count: 0 });
+                if (!isZeroWeightZeroRadarInfo)
                 {
-                    line.Append(" attck=");
-                    int appended = 0;
-                    for (int a = 0; a < f.AttckIds.Count && appended < 4; a++)
-                    {
-                        string token = SanitizeHostAuthoredToken(f.AttckIds[a], maxLength: 16);
-                        if (token.Length > 0)
-                        {
-                            if (appended > 0)
-                            {
-                                line.Append(',');
-                            }
+                    prioritized.Add(f);
+                }
+            }
 
-                            line.Append(token);
-                            appended++;
+            prioritized.Sort(static (a, b) =>
+            {
+                int cmp = b.Severity.CompareTo(a.Severity);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                TelemetryTrustLevel trustA = a.Layer == AstaRuleLayer.Custom ? TelemetryTrustLevel.GuestReported : a.TrustLevel;
+                TelemetryTrustLevel trustB = b.Layer == AstaRuleLayer.Custom ? TelemetryTrustLevel.GuestReported : b.TrustLevel;
+                cmp = trustA.CompareTo(trustB);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                cmp = b.IsStrong.CompareTo(a.IsStrong);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                cmp = Math.Max(1, b.Occurrences).CompareTo(Math.Max(1, a.Occurrences));
+                return cmp != 0 ? cmp : string.CompareOrdinal(a.RuleId, b.RuleId);
+            });
+
+            if (prioritized.Count > 0)
+            {
+                sb.AppendLine("RULES:");
+                for (int i = 0; i < prioritized.Count; i++)
+                {
+                    JuliusFindingInput f = prioritized[i];
+                    string safeRuleToken = f.Layer == AstaRuleLayer.Custom
+                        ? "custom.rule"
+                        : SanitizeHostAuthoredToken(f.RuleId, maxLength: 64);
+                    TelemetryTrustLevel effectiveTrust = f.Layer == AstaRuleLayer.Custom
+                        ? TelemetryTrustLevel.GuestReported
+                        : f.TrustLevel;
+
+                    var line = new StringBuilder(128);
+                    line.AppendFormat(
+                        CultureInfo.InvariantCulture,
+                        "- id={0} layer={1} sev={2} trust={3} count={4} strong={5} xproc={6}",
+                        safeRuleToken,
+                        f.Layer,
+                        f.Severity,
+                        effectiveTrust,
+                        Math.Max(1, f.Occurrences),
+                        f.IsStrong ? 1 : 0,
+                        f.IsCrossProcess ? 1 : 0);
+
+                    if (f.AttckIds is { Count: > 0 })
+                    {
+                        line.Append(" attck=");
+                        int appended = 0;
+                        for (int a = 0; a < f.AttckIds.Count && appended < 4; a++)
+                        {
+                            string token = SanitizeHostAuthoredToken(f.AttckIds[a], maxLength: 16);
+                            if (token.Length > 0)
+                            {
+                                if (appended > 0)
+                                {
+                                    line.Append(',');
+                                }
+
+                                line.Append(token);
+                                appended++;
+                            }
                         }
                     }
-                }
 
-                line.Append('\n');
-                if (Encoding.UTF8.GetByteCount(sb.ToString()) + Encoding.UTF8.GetByteCount(line.ToString()) > MaxDecisionPromptUtf8Bytes - 32)
-                {
-                    sb.AppendLine("...truncated");
-                    break;
-                }
+                    line.Append('\n');
+                    if (Encoding.UTF8.GetByteCount(sb.ToString()) + Encoding.UTF8.GetByteCount(line.ToString()) > MaxDecisionPromptUtf8Bytes - 32)
+                    {
+                        sb.AppendLine("...truncated");
+                        break;
+                    }
 
-                sb.Append(line);
+                    sb.Append(line);
+                }
             }
         }
 
@@ -884,7 +934,26 @@ public static class JuliusScoringEngine
             ? finding.RuleId.Trim()
             : finding.GroupKey;
 
-        if (finding.BenignAxes is { Count: > 0 })
+        if (finding.BenignContributions is { Count: > 0 })
+        {
+            double defaultBoost = finding.Severity == TelemetrySignalSeverity.Info ? 28.0 : 14.0;
+            for (int i = 0; i < finding.BenignContributions.Count; i++)
+            {
+                JuliusAxisContribution contribution = finding.BenignContributions[i];
+                if (!astaBenignRadar.TryGetValue(contribution.Axis, out double current))
+                {
+                    continue;
+                }
+
+                double boost = contribution.Points > 0 ? contribution.Points : defaultBoost;
+                double delta = RecordDeduplicatedRadarBoost(observedRadarBoosts, "B", ruleToken, contribution.Axis, boost);
+                if (delta > 0.0)
+                {
+                    astaBenignRadar[contribution.Axis] = Math.Min(100.0, current + delta);
+                }
+            }
+        }
+        else if (finding.BenignAxes is { Count: > 0 })
         {
             double boost = finding.Severity == TelemetrySignalSeverity.Info ? 28.0 : 14.0;
             for (int i = 0; i < finding.BenignAxes.Count; i++)
@@ -903,26 +972,52 @@ public static class JuliusScoringEngine
             }
         }
 
-        if (finding.MaliciousAxes is { Count: > 0 } && finding.Severity != TelemetrySignalSeverity.Info)
+        if (finding.Severity != TelemetrySignalSeverity.Info)
         {
-            double boost = GetMaliciousAxisBoost(finding.Layer, finding.Severity, effectiveTrust);
-            for (int i = 0; i < finding.MaliciousAxes.Count; i++)
+            if (finding.MaliciousContributions is { Count: > 0 })
             {
-                string axis = finding.MaliciousAxes[i];
-                if (!astaMaliciousRadar.TryGetValue(axis, out double current))
+                double defaultBoost = GetMaliciousAxisBoost(finding.Layer, finding.Severity, effectiveTrust);
+                for (int i = 0; i < finding.MaliciousContributions.Count; i++)
                 {
-                    continue;
-                }
+                    JuliusAxisContribution contribution = finding.MaliciousContributions[i];
+                    if (!astaMaliciousRadar.TryGetValue(contribution.Axis, out double current))
+                    {
+                        continue;
+                    }
 
-                double delta = RecordDeduplicatedRadarBoost(observedRadarBoosts, "M", ruleToken, axis, boost);
-                double next = Math.Min(100.0, current + delta);
-                if (finding.IsStrong && finding.Layer != AstaRuleLayer.Custom)
+                    double boost = contribution.Points > 0 ? contribution.Points : defaultBoost;
+                    double delta = RecordDeduplicatedRadarBoost(observedRadarBoosts, "M", ruleToken, contribution.Axis, boost);
+                    double next = Math.Min(100.0, current + delta);
+                    if (contribution.IsStrong && finding.Layer != AstaRuleLayer.Custom)
+                    {
+                        strongMaliciousAxes.Add(contribution.Axis);
+                        next = Math.Max(next, StrongMaliciousAxisFloor);
+                    }
+
+                    astaMaliciousRadar[contribution.Axis] = next;
+                }
+            }
+            else if (finding.MaliciousAxes is { Count: > 0 })
+            {
+                double boost = GetMaliciousAxisBoost(finding.Layer, finding.Severity, effectiveTrust);
+                for (int i = 0; i < finding.MaliciousAxes.Count; i++)
                 {
-                    strongMaliciousAxes.Add(axis);
-                    next = Math.Max(next, StrongMaliciousAxisFloor);
-                }
+                    string axis = finding.MaliciousAxes[i];
+                    if (!astaMaliciousRadar.TryGetValue(axis, out double current))
+                    {
+                        continue;
+                    }
 
-                astaMaliciousRadar[axis] = next;
+                    double delta = RecordDeduplicatedRadarBoost(observedRadarBoosts, "M", ruleToken, axis, boost);
+                    double next = Math.Min(100.0, current + delta);
+                    if (finding.IsStrong && finding.Layer != AstaRuleLayer.Custom)
+                    {
+                        strongMaliciousAxes.Add(axis);
+                        next = Math.Max(next, StrongMaliciousAxisFloor);
+                    }
+
+                    astaMaliciousRadar[axis] = next;
+                }
             }
         }
     }

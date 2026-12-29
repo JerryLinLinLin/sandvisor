@@ -395,6 +395,11 @@ public sealed record ModelCredentialVaultDocument(
 
 // ---------- Julius Scoring & Dual Radar Domain Models ----------
 
+public sealed record JuliusAxisContribution(
+    string Axis,
+    int Points,
+    bool IsStrong = false);
+
 public sealed record JuliusFindingInput(
     string RuleId,
     string GroupKey,
@@ -410,7 +415,10 @@ public sealed record JuliusFindingInput(
     IReadOnlyList<string>? AttckIds = null,
     IReadOnlyList<string>? BenignAxes = null,
     IReadOnlyList<string>? MaliciousAxes = null,
-    string? Title = null);
+    string? Title = null,
+    double? BaseWeight = null,
+    IReadOnlyList<JuliusAxisContribution>? BenignContributions = null,
+    IReadOnlyList<JuliusAxisContribution>? MaliciousContributions = null);
 
 public sealed record JuliusSliceInput(
     int SliceIndex,

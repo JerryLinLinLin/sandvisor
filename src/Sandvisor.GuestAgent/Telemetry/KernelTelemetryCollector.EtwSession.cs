@@ -1842,7 +1842,8 @@ public sealed partial class KernelTelemetryCollector
                     }
                 }
 
-                if (!string.IsNullOrWhiteSpace(resolvedPath) && !ShouldFilterNoisyFilePath(resolvedPath))
+                bool isDelete = !isRename;
+                if (!string.IsNullOrWhiteSpace(resolvedPath) && !ShouldFilterNoisyFilePath(resolvedPath, isDelete))
                 {
                     string action = isRename ? "Renamed" : "Deleted";
                     RecordFileEvent(

@@ -128,6 +128,21 @@ internal sealed partial class OpenExpression
                 : null;
         }
 
+        if (field == "extensionChanged" && item.Event == "file.rename")
+        {
+            const int MaxRenameFieldChars = 32_768;
+            PathFields oldParts = PathFields.File(item.Fields.GetValueOrDefault("oldPath"), MaxRenameFieldChars);
+            PathFields newParts = PathFields.File(item.Fields.GetValueOrDefault("path"), MaxRenameFieldChars);
+            if (oldParts.Extension is null || newParts.Extension is null)
+            {
+                return null;
+            }
+
+            return string.Equals(oldParts.Extension, newParts.Extension, StringComparison.OrdinalIgnoreCase)
+                ? "false"
+                : "true";
+        }
+
         if (AllowsInput(item.Event, field))
         {
             return null;
@@ -168,9 +183,19 @@ internal sealed partial class OpenExpression
         }
 
         string? value = ReadField(item, term.Field);
+        if (value is null)
+        {
+            return null;
+        }
+
+        if (term.Operator == "notEmpty")
+        {
+            return !string.IsNullOrWhiteSpace(value);
+        }
+
         // Source fields can be absent or blank. For derived parts an empty
         // string instead means the observed file has no such suffix or stream.
-        if (value is null || (value.Length == 0 && AllowsInput(item.Event, term.Field)))
+        if (value.Length == 0 && AllowsInput(item.Event, term.Field))
         {
             return null;
         }
@@ -260,6 +285,7 @@ internal sealed partial class OpenExpression
     {
         "regex" or "glob" => PatternCost * count,
         "windowsPath" => 8 * count,
+        "notEmpty" => 1,
         _ => count,
     };
 

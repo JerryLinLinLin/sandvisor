@@ -100,12 +100,15 @@ public sealed partial class KernelTelemetryCollector
     }
 
     public string NormalizeDevicePath(string rawPath) =>
-        _pathNormalizer.NormalizeDevicePath(rawPath, ShouldFilterNoisyFilePath);
+        _pathNormalizer.NormalizeDevicePath(rawPath, static path => ShouldFilterNoisyFilePath(path, isDelete: true));
 
     public static string NormalizeDevicePath(
         string rawPath,
         IReadOnlyDictionary<string, string>? deviceMapOverride = null) =>
-        DevicePathNormalizer.NormalizeSystemDevicePath(rawPath, ShouldFilterNoisyFilePath, deviceMapOverride);
+        DevicePathNormalizer.NormalizeSystemDevicePath(
+            rawPath,
+            static path => ShouldFilterNoisyFilePath(path, isDelete: true),
+            deviceMapOverride);
 
     public static string NormalizeRegistryPath(string rawPath)
     {
@@ -117,7 +120,7 @@ public sealed partial class KernelTelemetryCollector
         string trimmed = rawPath.Trim();
         if (trimmed.StartsWith(@"\REGISTRY\MACHINE\", StringComparison.OrdinalIgnoreCase))
         {
-            return string.Concat(@"HKLM\", trimmed[18..]);
+            return CanonicalizeControlSetPath(string.Concat(@"HKLM\", trimmed[18..]));
         }
 
         if (string.Equals(trimmed, @"\REGISTRY\MACHINE", StringComparison.OrdinalIgnoreCase))
@@ -133,19 +136,21 @@ public sealed partial class KernelTelemetryCollector
             string userSegment = slashIndex >= 0 ? remainder[..slashIndex] : remainder;
             string subKey = slashIndex >= 0 ? remainder[(slashIndex + 1)..] : string.Empty;
 
-            if (string.Equals(userSegment, ".DEFAULT", StringComparison.OrdinalIgnoreCase))
+            if (userSegment.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
             {
-                return string.IsNullOrEmpty(subKey) ? @"HKU\.DEFAULT" : string.Concat(@"HKU\.DEFAULT\", subKey);
+                if (userSegment.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                {
+                    return string.IsNullOrEmpty(subKey)
+                        ? @"HKCU\Software\Classes"
+                        : string.Concat(@"HKCU\Software\Classes\", subKey);
+                }
+
+                return string.IsNullOrEmpty(subKey) ? "HKCU" : string.Concat(@"HKCU\", subKey);
             }
 
-            if (userSegment.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
-            {
-                return string.IsNullOrEmpty(subKey)
-                    ? @"HKCU\Software\Classes"
-                    : string.Concat(@"HKCU\Software\Classes\", subKey);
-            }
-
-            return string.IsNullOrEmpty(subKey) ? "HKCU" : string.Concat(@"HKCU\", subKey);
+            return string.IsNullOrEmpty(subKey)
+                ? string.Concat(@"HKU\", userSegment)
+                : string.Concat(@"HKU\", userSegment, @"\", subKey);
         }
 
         if (string.Equals(trimmed, @"\REGISTRY\USER", StringComparison.OrdinalIgnoreCase))
@@ -153,7 +158,23 @@ public sealed partial class KernelTelemetryCollector
             return "HKU";
         }
 
-        return trimmed;
+        return CanonicalizeControlSetPath(trimmed);
+    }
+
+    private static string CanonicalizeControlSetPath(string path)
+    {
+        const string Prefix = @"HKLM\SYSTEM\ControlSet";
+        if (path.Length >= Prefix.Length + 3
+            && path.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase)
+            && char.IsAsciiDigit(path[Prefix.Length])
+            && char.IsAsciiDigit(path[Prefix.Length + 1])
+            && char.IsAsciiDigit(path[Prefix.Length + 2])
+            && (path.Length == Prefix.Length + 3 || path[Prefix.Length + 3] == '\\'))
+        {
+            return string.Concat(@"HKLM\SYSTEM\CurrentControlSet", path[(Prefix.Length + 3)..]);
+        }
+
+        return path;
     }
 
     public static bool IsPersistenceRegistryPath(string normalizedPath)
@@ -180,7 +201,7 @@ public sealed partial class KernelTelemetryCollector
         return false;
     }
 
-    public static bool ShouldFilterNoisyFilePath(string path)
+    public static bool ShouldFilterNoisyFilePath(string path, bool isDelete = false)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -194,6 +215,13 @@ public sealed partial class KernelTelemetryCollector
             {
                 return true;
             }
+        }
+
+        if (isDelete
+            && trimmed.Contains(@"\Windows\System32\winevt\Logs\", StringComparison.OrdinalIgnoreCase)
+            && trimmed.EndsWith(".evtx", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
         }
 
         for (int i = 0; i < s_noisyFilePathSubstrings.Length; i++)

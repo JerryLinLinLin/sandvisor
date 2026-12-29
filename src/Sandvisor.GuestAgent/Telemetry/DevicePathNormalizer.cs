@@ -197,6 +197,11 @@ internal sealed class DevicePathNormalizer
             return explicitNormalized;
         }
 
+        if (TryNormalizeMupPath(trimmed, out string uncPath))
+        {
+            return uncPath;
+        }
+
         return NormalizeWithSystemCache(trimmed, isNoisyFilePath);
     }
 
@@ -219,6 +224,11 @@ internal sealed class DevicePathNormalizer
         if (deviceMapOverride is not null)
         {
             return ApplyOverrideMap(trimmed, deviceMapOverride);
+        }
+
+        if (TryNormalizeMupPath(trimmed, out string uncPath))
+        {
+            return uncPath;
         }
 
         return NormalizeWithSystemCache(trimmed, isNoisyFilePath);
@@ -259,8 +269,34 @@ internal sealed class DevicePathNormalizer
         }
 
         sortedOverride.Sort(static (a, b) => b.Key.Length.CompareTo(a.Key.Length));
-        _ = TryApplyDevicePrefixReplacement(trimmed, sortedOverride, out string overrideResult);
-        return overrideResult;
+        if (TryApplyDevicePrefixReplacement(trimmed, sortedOverride, out string overrideResult))
+        {
+            return overrideResult;
+        }
+
+        return TryNormalizeMupPath(trimmed, out string uncPath) ? uncPath : trimmed;
+    }
+
+    private static bool TryNormalizeMupPath(string trimmed, out string uncPath)
+    {
+        const string MupPrefix = @"\Device\Mup\";
+        if (trimmed.StartsWith(MupPrefix, StringComparison.OrdinalIgnoreCase)
+            && trimmed.Length > MupPrefix.Length)
+        {
+            ReadOnlySpan<char> remainder = trimmed.AsSpan(MupPrefix.Length);
+            if (remainder[0] != ';')
+            {
+                int slash = remainder.IndexOf('\\');
+                if (slash > 0 && slash < remainder.Length - 1)
+                {
+                    uncPath = string.Concat(@"\\", remainder);
+                    return true;
+                }
+            }
+        }
+
+        uncPath = trimmed;
+        return false;
     }
 
     private static string NormalizeWithSystemCache(string trimmed, Func<string, bool> isNoisyFilePath)

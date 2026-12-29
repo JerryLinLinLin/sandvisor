@@ -39,6 +39,18 @@
       ".part",
       ".partial"
     ],
+    "benignRenameSuffixes": [
+      ".bak",
+      ".crdownload",
+      ".download",
+      ".new",
+      ".old",
+      ".opdownload",
+      ".part",
+      ".partial",
+      ".temp",
+      ".tmp"
+    ],
     "officeProcesses": [
       "et.exe",
       "excel.exe",
@@ -137,8 +149,8 @@
       "id": "Behmon.C.sysmonsettings.key-removed",
       "title": "Request to delete the Sysmon Operational channel key",
       "description": "A process requested deletion of the registry key for the Sysmon Operational event channel. Check whether a software removal or repair explains the request.",
-      "group": "Behmon.C.sysmonsettings",
-      "groupTitle": "Sysmon channel settings",
+      "group": "Behmon.C.sysmonsettings.tamper",
+      "groupTitle": "Sysmon channel impairment",
       "severity": "suspicious",
       "enabled": true,
       "event": "registry.deleteKey",
@@ -239,8 +251,8 @@
       "id": "Behmon.C.etwsettings.key-removed",
       "title": "Request to delete the Kernel EventTracing Admin channel key",
       "description": "A process requested deletion of the registry key for the Kernel EventTracing Admin event channel. Check whether a software removal or repair explains the request.",
-      "group": "Behmon.C.etwsettings",
-      "groupTitle": "Kernel tracing channel settings",
+      "group": "Behmon.C.etwsettings.tamper",
+      "groupTitle": "Kernel tracing channel impairment",
       "severity": "suspicious",
       "enabled": true,
       "event": "registry.deleteKey",
@@ -354,8 +366,8 @@
       "id": "Behmon.C.sysmonsettings.disable",
       "title": "Sysmon Operational Enabled value preview shows zero",
       "description": "The registry write request for the Sysmon Operational channel shows zero in the Enabled value preview. Verify the current channel state and whether the request was authorized.",
-      "group": "Behmon.C.sysmonsettings",
-      "groupTitle": "Sysmon channel settings",
+      "group": "Behmon.C.sysmonsettings.tamper",
+      "groupTitle": "Sysmon channel impairment",
       "severity": "suspicious",
       "enabled": true,
       "event": "registry.set",
@@ -369,8 +381,8 @@
       "id": "Behmon.C.etwsettings.disable",
       "title": "Kernel EventTracing Admin Enabled value preview shows zero",
       "description": "The registry write request for the Kernel EventTracing Admin channel shows zero in the Enabled value preview. Verify the current channel state and whether the request was authorized.",
-      "group": "Behmon.C.etwsettings",
-      "groupTitle": "Kernel tracing channel settings",
+      "group": "Behmon.C.etwsettings.tamper",
+      "groupTitle": "Kernel tracing channel impairment",
       "severity": "suspicious",
       "enabled": true,
       "event": "registry.set",
@@ -420,8 +432,8 @@
     },
     {
       "id": "Sandvisor.Ransomware.rename.slow_userdocs",
-      "title": "Slow-rate rename burst across twenty distinct user documents in sixty seconds",
-      "description": "A process renamed at least twenty distinct user documents under Desktop, Documents, Downloads, OneDrive, or Pictures within one minute.",
+      "title": "Slow-rate extension-changing rename burst across twenty distinct user documents",
+      "description": "A process renamed at least twenty distinct user documents to different extensions under user profile directories within sixty seconds.",
       "group": "Sandvisor.Ransomware.rename",
       "groupTitle": "Mass user document rename activity",
       "severity": "suspicious",
@@ -438,13 +450,18 @@
             "field": "oldExtension",
             "op": "equals",
             "list": "ransomDocs"
+          },
+          {
+            "field": "extensionChanged",
+            "op": "equals",
+            "value": "true"
           }
         ]
       },
       "except": {
         "field": "path",
         "op": "endsWith",
-        "list": "browserTempSuffixes"
+        "list": "benignRenameSuffixes"
       },
       "count": 20,
       "withinSeconds": 60,
@@ -488,49 +505,22 @@
     },
     {
       "id": "Sandvisor.Ransomware.overwrite.slow_userdocs",
-      "title": "In-place overwrite burst across twenty distinct user documents in sixty seconds",
-      "description": "A process wrote nonzero data to at least twenty distinct user documents under user profile directories within sixty seconds without requiring file renames.",
+      "title": "In-place overwrite burst across twenty distinct pre-existing user documents",
+      "description": "A process overwrote at least twenty distinct pre-existing user documents under user profile directories within sixty seconds, excluding newly created files.",
       "group": "Sandvisor.Ransomware.overwrite",
       "groupTitle": "Mass user document overwrite or deletion",
       "severity": "suspicious",
       "enabled": true,
-      "event": "file.write",
-      "where": {
-        "all": [
-          {
-            "field": "path",
-            "op": "windowsPath",
-            "list": "userDocFolders"
-          },
-          {
-            "field": "extension",
-            "op": "equals",
-            "list": "ransomDocs"
-          },
-          {
-            "field": "sizeBytes",
-            "op": "gt",
-            "value": "0"
-          }
-        ]
-      },
-      "except": {
-        "any": [
-          {
-            "field": "fileName",
-            "op": "startsWith",
-            "value": "~$"
-          },
-          {
-            "field": "path",
-            "op": "endsWith",
-            "list": "browserTempSuffixes"
-          }
-        ]
-      },
-      "count": 20,
-      "withinSeconds": 60,
-      "distinctBy": "path"
+      "fileRate": {
+        "activity": "write",
+        "extensions": "ransomDocs",
+        "tier": 0,
+        "count": 20,
+        "withinMilliseconds": 60000,
+        "excludeCreatedInSession": true,
+        "pathPrefixes": "userDocFolders",
+        "benignSuffixes": "browserTempSuffixes"
+      }
     },
     {
       "id": "Sandvisor.Ransomware.delete.userdocs_burst",
@@ -566,8 +556,8 @@
     },
     {
       "id": "Sandvisor.Ransomware.rate.write_burst",
-      "title": "High-rate document write burst (25 writes in 15 seconds)",
-      "description": "Sliding-window file rate monitor observed twenty-five qualifying document writes by a single process within fifteen seconds.",
+      "title": "High-rate pre-existing document write burst (25 writes in 15 seconds)",
+      "description": "Sliding-window file rate monitor observed twenty-five qualifying pre-existing user document overwrites by a single process within fifteen seconds.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
       "severity": "suspicious",
@@ -577,13 +567,16 @@
         "extensions": "ransomDocs",
         "tier": 0,
         "count": 25,
-        "withinMilliseconds": 15000
+        "withinMilliseconds": 15000,
+        "excludeCreatedInSession": true,
+        "pathPrefixes": "userDocFolders",
+        "benignSuffixes": "browserTempSuffixes"
       }
     },
     {
       "id": "Sandvisor.Ransomware.rate.write_slow",
-      "title": "Sustained document write rate (40 writes in 60 seconds)",
-      "description": "Sliding-window file rate monitor observed forty qualifying document writes by a single process within sixty seconds.",
+      "title": "Sustained pre-existing document write rate (40 writes in 60 seconds)",
+      "description": "Sliding-window file rate monitor observed forty qualifying pre-existing user document overwrites by a single process within sixty seconds.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
       "severity": "suspicious",
@@ -593,13 +586,16 @@
         "extensions": "ransomDocs",
         "tier": 1,
         "count": 40,
-        "withinMilliseconds": 60000
+        "withinMilliseconds": 60000,
+        "excludeCreatedInSession": true,
+        "pathPrefixes": "userDocFolders",
+        "benignSuffixes": "browserTempSuffixes"
       }
     },
     {
       "id": "Sandvisor.Ransomware.rate.suffix_fast",
-      "title": "Rapid extension-appended document renames (8 in 10 seconds)",
-      "description": "Sliding-window file rate monitor observed eight document renames appending a new suffix within ten seconds.",
+      "title": "Rapid extension-appended user document renames (8 in 10 seconds)",
+      "description": "Sliding-window file rate monitor observed eight user document renames appending a new non-benign suffix within ten seconds.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
       "severity": "suspicious",
@@ -609,13 +605,15 @@
         "extensions": "ransomDocs",
         "tier": 0,
         "count": 8,
-        "withinMilliseconds": 10000
+        "withinMilliseconds": 10000,
+        "pathPrefixes": "userDocFolders",
+        "benignSuffixes": "benignRenameSuffixes"
       }
     },
     {
       "id": "Sandvisor.Ransomware.rate.suffix_slow",
-      "title": "Sustained extension-appended document renames (20 in 60 seconds)",
-      "description": "Sliding-window file rate monitor observed twenty document renames appending a new suffix within sixty seconds.",
+      "title": "Sustained extension-appended user document renames (20 in 60 seconds)",
+      "description": "Sliding-window file rate monitor observed twenty user document renames appending a new non-benign suffix within sixty seconds.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
       "severity": "suspicious",
@@ -625,7 +623,9 @@
         "extensions": "ransomDocs",
         "tier": 1,
         "count": 20,
-        "withinMilliseconds": 60000
+        "withinMilliseconds": 60000,
+        "pathPrefixes": "userDocFolders",
+        "benignSuffixes": "benignRenameSuffixes"
       }
     },
     {
@@ -825,8 +825,8 @@
     },
     {
       "id": "Sandvisor.Miner.network.stratum_port",
-      "title": "Outbound connection to common Stratum mining pool port",
-      "description": "A process initiated a network connection to a well-known cryptocurrency mining Stratum port (3333, 4444, 5555, 7777, 14433, or 14444).",
+      "title": "Outbound connection to external Stratum mining pool port",
+      "description": "A process initiated a network connection to an external well-known cryptocurrency mining Stratum port (3333, 4444, 5555, 7777, 14433, or 14444).",
       "group": "Sandvisor.Miner.network",
       "groupTitle": "Cryptocurrency mining network activity",
       "severity": "suspicious",
@@ -836,6 +836,20 @@
         "field": "port",
         "op": "equals",
         "list": "stratumPorts"
+      },
+      "except": {
+        "any": [
+          {
+            "field": "isPrivateIp",
+            "op": "equals",
+            "value": "true"
+          },
+          {
+            "field": "endpoint",
+            "op": "startsWith",
+            "value": "127."
+          }
+        ]
       }
     },
     {
@@ -885,8 +899,8 @@
       "id": "Sandvisor.Miner.cpu.sustained_high",
       "title": "Sustained high CPU utilization observed across periodic samples",
       "description": "Periodic process CPU telemetry reported at least 75 percent CPU utilization across three samples within thirty seconds.",
-      "group": "Sandvisor.Miner.cpu",
-      "groupTitle": "Sustained high CPU consumption",
+      "group": "Sandvisor.Miner.cpu_info",
+      "groupTitle": "Elevated CPU consumption",
       "severity": "info",
       "enabled": true,
       "event": "process.cpu",
@@ -901,7 +915,7 @@
       "title": "Prolonged extreme CPU utilization across six periodic samples",
       "description": "Periodic process CPU telemetry reported at least 85 percent CPU utilization across six samples within forty-five seconds.",
       "group": "Sandvisor.Miner.cpu",
-      "groupTitle": "Sustained high CPU consumption",
+      "groupTitle": "Sustained extreme CPU consumption",
       "severity": "suspicious",
       "enabled": true,
       "event": "process.cpu",
@@ -928,26 +942,9 @@
             "list": "wormPorts"
           },
           {
-            "any": [
-              {
-                "field": "isPrivateIp",
-                "op": "equals",
-                "value": "true"
-              },
-              {
-                "field": "endpoint",
-                "op": "startsWith",
-                "value": [
-                  "10.",
-                  "192.168."
-                ]
-              },
-              {
-                "field": "endpoint",
-                "op": "regex",
-                "value": "^172\\.(?:1[6-9]|2[0-9]|3[0-1])\\."
-              }
-            ]
+            "field": "isPrivateIp",
+            "op": "equals",
+            "value": "true"
           }
         ]
       },

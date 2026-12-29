@@ -58,6 +58,8 @@ public sealed class OpenRuleSession
 
         internal long LastTicks { get; set; }
 
+        internal long LeadTicks { get; set; }
+
         internal Queue<long>? Times { get; set; }
 
         internal List<DistinctEntry>? Values { get; set; }
@@ -533,7 +535,10 @@ public sealed class OpenRuleSession
             }
         }
 
-        if (currentRules.Count == 0 && leadRules.Count == 0 && !(start is not null && runProcessTracking && _graphs is not null))
+        if (currentRules.Count == 0
+            && leadRules.Count == 0
+            && !(start is not null && runProcessTracking && _graphs is not null)
+            && !(plan.UsesRates && runProcessTracking))
         {
             return null;
         }
@@ -549,7 +554,7 @@ public sealed class OpenRuleSession
         }
 
         List<OpenHit>? hits = null;
-        IReadOnlyList<Matching.RateTrigger>? rateHits = plan.UsesRates && currentRules.Any(static r => r.FileRate is not null)
+        IReadOnlyList<Matching.RateTrigger>? rateHits = plan.UsesRates && runProcessTracking
             ? _rates?.Observe(item)
             : null;
 
@@ -565,8 +570,7 @@ public sealed class OpenRuleSession
             {
                 { ActivityGraph: { } activity } => !enrichment
                     && (proof = _activities!.Observe(rule.Index, activity, rule.WithinSeconds, item)) is not null,
-                { FileRate: not null } => rateHits is { Count: > 0 } && (rateHits[0].Id == rule.Index
-                    || (rateHits.Count > 1 && rateHits[1].Id == rule.Index)),
+                { FileRate: not null } => HasRateHit(rateHits, rule.Index),
                 { Graph: { } graph } => _graphs!.Observe(rule.Index, graph, rule.WithinSeconds, item, out witnesses, lineageOnly),
                 { Sequence: { } steps } => !enrichment && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item),
                 _ => Accept(rule, item, start, enrichment, lead: false)
@@ -742,11 +746,30 @@ public sealed class OpenRuleSession
         return true;
     }
 
+    private static bool HasRateHit(IReadOnlyList<Matching.RateTrigger>? rateHits, int ruleIndex)
+    {
+        if (rateHits is null or { Count: 0 })
+        {
+            return false;
+        }
+
+        for (int i = 0; i < rateHits.Count; i++)
+        {
+            if (rateHits[i].Id == ruleIndex)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool ValidApiField(string name, string field, string value) => field switch
     {
         "outcome" or "trust" when name == ApiSignal => value == "unknown",
         "outcome" => value is "success" or "failure" or "unknown",
         "trust" => value is "system" or "app" or "other" or "unknown",
+        "isRemote" or "isPrivateIp" => value is "true" or "false",
         "path" or "endpoint" => value.Length is > 0 and <= 512 && !value.Contains('\0'),
         "port" => value.Length is > 0 and <= 5 && value.All(char.IsAsciiDigit),
         _ => value.Length is > 0 and <= 96 && value[0] is not ('.' or '-')
@@ -796,7 +819,7 @@ public sealed class OpenRuleSession
         }
 
         string? value = null;
-        if (rule.DistinctBy is { } field)
+        if (!lead && rule.DistinctBy is { } field)
         {
             value = OpenExpression.ReadField(item, field);
             if (string.IsNullOrEmpty(value))
@@ -854,7 +877,15 @@ public sealed class OpenRuleSession
             _recent.AddLast(node);
             if (!lead && rule.After is not null)
             {
-                return true;
+                if (node.Value.LeadTicks < earliest)
+                {
+                    return false;
+                }
+
+                if (rule.Count == 0)
+                {
+                    return true;
+                }
             }
         }
         else
@@ -886,6 +917,7 @@ public sealed class OpenRuleSession
         node.Value.LastTicks = now;
         if (lead)
         {
+            node.Value.LeadTicks = now;
             return false;
         }
 

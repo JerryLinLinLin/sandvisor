@@ -5,9 +5,26 @@ using static Sandvisor.Matcher.OpenRules.OpenRuleJson;
 
 namespace Sandvisor.Matcher.OpenRules;
 
-/// <summary>Each tier has its own finding ID. Tiers share one sliding-ring counter per activity and actor.</summary>
-internal sealed record OpenFileRate(string Activity, string Extensions, int Tier, int Count, int WithinMilliseconds)
+/// <summary>
+/// Sliding-ring file mutation rate band. Tiers within the same <c>(groupKey, activity)</c>
+/// share one sliding-ring counter per actor and must agree on filter criteria.
+/// </summary>
+internal sealed record OpenFileRate(
+    string Activity,
+    string Extensions,
+    int Tier,
+    int Count,
+    int WithinMilliseconds,
+    bool ExcludeCreatedInSession = false,
+    string? PathPrefixesList = null,
+    string? BenignSuffixesList = null,
+    string[]? InlinePathPrefixes = null,
+    string[]? InlineBenignSuffixes = null)
 {
+    private const int MaxInlineFilterItems = 16;
+    private const int MaxInlinePrefixChars = 256;
+    private const int MaxInlineSuffixChars = 64;
+
     private static readonly string[] s_activities = ["create", "write", "rename", "innerExtension", "suffixAppended"];
 
     internal string Event => Activity switch
@@ -17,18 +34,47 @@ internal sealed record OpenFileRate(string Activity, string Extensions, int Tier
         _ => "file.rename",
     };
 
+    internal int ActivityClass => Array.IndexOf(s_activities, Activity);
+
     internal RateBand ToBand(int index) =>
-        new(index, Array.IndexOf(s_activities, Activity), Tier, Count, WithinMilliseconds * TimeSpan.TicksPerMillisecond);
+        new(index, ActivityClass, Tier, Count, WithinMilliseconds * TimeSpan.TicksPerMillisecond);
 
     internal static OpenFileRate Parse(JsonElement item)
     {
-        ObjectFields(item, "activity", "extensions", "tier", "count", "withinMilliseconds");
+        ObjectFields(
+            item,
+            "activity",
+            "extensions",
+            "tier",
+            "count",
+            "withinMilliseconds",
+            "excludeCreatedInSession",
+            "pathPrefixes",
+            "benignSuffixes");
+
+        bool excludeCreatedInSession = item.TryGetProperty("excludeCreatedInSession", out JsonElement excludeEl)
+            && excludeEl.GetBoolean();
+
+        (string? pathPrefixesList, string[]? inlinePathPrefixes) = ReadOptionalFilterList(
+            item,
+            "pathPrefixes",
+            MaxInlinePrefixChars);
+        (string? benignSuffixesList, string[]? inlineBenignSuffixes) = ReadOptionalFilterList(
+            item,
+            "benignSuffixes",
+            MaxInlineSuffixChars);
+
         var rate = new OpenFileRate(
             Text(Required(item, "activity"), 16),
             Text(Required(item, "extensions"), 64),
             Integer(item, "tier"),
             Integer(item, "count"),
-            Integer(item, "withinMilliseconds"));
+            Integer(item, "withinMilliseconds"),
+            excludeCreatedInSession,
+            pathPrefixesList,
+            benignSuffixesList,
+            inlinePathPrefixes,
+            inlineBenignSuffixes);
         Require(
             s_activities.Contains(rate.Activity)
             && rate.Tier is >= 0 and <= 255
@@ -46,20 +92,83 @@ internal sealed record OpenFileRate(string Activity, string Extensions, int Tier
         writer.WriteNumber("tier", Tier);
         writer.WriteNumber("count", Count);
         writer.WriteNumber("withinMilliseconds", WithinMilliseconds);
+        if (ExcludeCreatedInSession)
+        {
+            writer.WriteBoolean("excludeCreatedInSession", true);
+        }
+
+        WriteOptionalFilterList(writer, "pathPrefixes", PathPrefixesList, InlinePathPrefixes);
+        WriteOptionalFilterList(writer, "benignSuffixes", BenignSuffixesList, InlineBenignSuffixes);
         writer.WriteEndObject();
+    }
+
+    private static (string? ListName, string[]? InlineValues) ReadOptionalFilterList(
+        JsonElement item,
+        string propertyName,
+        int maxElementChars)
+    {
+        if (!item.TryGetProperty(propertyName, out JsonElement element))
+        {
+            return (null, null);
+        }
+
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            return (Text(element, 64), null);
+        }
+
+        Require(
+            element.ValueKind == JsonValueKind.Array
+            && element.GetArrayLength() is > 0 and <= MaxInlineFilterItems,
+            $"Invalid {propertyName} list.");
+
+        var values = new string[element.GetArrayLength()];
+        int index = 0;
+        foreach (JsonElement entry in element.EnumerateArray())
+        {
+            values[index++] = Text(entry, maxElementChars);
+        }
+
+        Array.Sort(values, StringComparer.Ordinal);
+        return (null, values);
+    }
+
+    private static void WriteOptionalFilterList(
+        Utf8JsonWriter writer,
+        string propertyName,
+        string? listName,
+        string[]? inlineValues)
+    {
+        if (listName is not null)
+        {
+            writer.WriteString(propertyName, listName);
+            return;
+        }
+
+        if (inlineValues is { Length: > 0 })
+        {
+            writer.WriteStartArray(propertyName);
+            for (int i = 0; i < inlineValues.Length; i++)
+            {
+                writer.WriteStringValue(inlineValues[i]);
+            }
+
+            writer.WriteEndArray();
+        }
     }
 }
 
-internal sealed class OpenFileRatePlan(RateBand[] bands, HashSet<string> extensions)
+internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks)
 {
-    internal OpenFileRateSession Start() => new(new FileRateState(bands, extensions.Contains, 2_000));
+    internal OpenFileRateSession Start() => new(new FileRateState(tracks, maxActors: 2_000));
 
     internal static OpenFileRatePlan? Compile(Document document)
     {
-        string? name = null;
-        var tiers = new HashSet<(string, int)>();
-        var definitions = new List<RateBand>();
-        var enabled = new List<RateBand>();
+        var tiers = new HashSet<(string GroupKey, string Activity, int Tier)>(new TrackTierComparer());
+        var trackMembers = new Dictionary<(string GroupKey, string Activity), List<(OpenRuleSet.Rule Rule, OpenFileRate Rate)>>(
+            new TrackKeyComparer());
+        var validatedExtLists = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+
         foreach (OpenRuleSet.Rule rule in document.Rules)
         {
             if (rule.FileRate is not { } rate)
@@ -67,53 +176,259 @@ internal sealed class OpenFileRatePlan(RateBand[] bands, HashSet<string> extensi
                 continue;
             }
 
-            name ??= rate.Extensions;
+            string groupKey = rule.Group ?? rule.Id;
             Require(
-                name == rate.Extensions && tiers.Add((rate.Activity, rate.Tier)) && tiers.Count <= FileRateState.MaxBands,
-                "File rate rules need a shared extension list and unique tiers per activity.");
-            RateBand band = rate.ToBand(rule.Index);
-            definitions.Add(band);
-            if (rule.Enabled)
+                tiers.Add((groupKey, rate.Activity, rate.Tier)) && tiers.Count <= FileRateState.MaxBands,
+                "File rate rules require unique tiers per (group, activity) within the maximum band limit.");
+
+            if (!validatedExtLists.ContainsKey(rate.Extensions))
             {
-                enabled.Add(band);
+                if (!document.Lists.TryGetValue(rate.Extensions, out string[]? values))
+                {
+                    throw new InvalidDataException("Unknown file rate extension list.");
+                }
+
+                var extensions = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string value in values)
+                {
+                    Require(
+                        value.Length <= 128
+                        && value.All(static c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' or '-')
+                        && extensions.Add(value),
+                        "Expected unique lowercase bare file extensions.");
+                }
+
+                validatedExtLists.Add(rate.Extensions, extensions);
             }
+
+            if (rate.PathPrefixesList is not null && !document.Lists.ContainsKey(rate.PathPrefixesList))
+            {
+                throw new InvalidDataException("Unknown file rate pathPrefixes list.");
+            }
+
+            if (rate.BenignSuffixesList is not null && !document.Lists.ContainsKey(rate.BenignSuffixesList))
+            {
+                throw new InvalidDataException("Unknown file rate benignSuffixes list.");
+            }
+
+            (string GroupKey, string Activity) trackKey = (groupKey, rate.Activity);
+            if (!trackMembers.TryGetValue(trackKey, out List<(OpenRuleSet.Rule Rule, OpenFileRate Rate)>? list))
+            {
+                list = [];
+                trackMembers.Add(trackKey, list);
+            }
+
+            list.Add((rule, rate));
         }
 
-        if (name is null)
+        if (trackMembers.Count == 0)
         {
             return null;
         }
 
-        if (!document.Lists.TryGetValue(name, out string[]? values))
+        var compiledTracks = new List<FileRateTrackSpec>(trackMembers.Count);
+        foreach (List<(OpenRuleSet.Rule Rule, OpenFileRate Rate)> members in trackMembers.Values)
         {
-            throw new InvalidDataException("Unknown file rate extension list.");
-        }
+            OpenFileRate exemplar = members[0].Rate;
+            var allBands = new List<RateBand>(members.Count);
+            var enabledBands = new List<RateBand>(members.Count);
 
-        // A lower-priority tier must not finish the counter before a faster
-        // one can be evaluated. Every later tier must offer a longer window.
-        foreach (IGrouping<int, RateBand> activity in definitions.GroupBy(static b => b.ActivityClass))
-        {
+            for (int i = 0; i < members.Count; i++)
+            {
+                (OpenRuleSet.Rule rule, OpenFileRate rate) = members[i];
+                Require(
+                    SameTrackConfig(exemplar, rate),
+                    "Tiers in the same file rate group and activity must share identical filter settings.");
+                RateBand band = rate.ToBand(rule.Index);
+                allBands.Add(band);
+                if (rule.Enabled)
+                {
+                    enabledBands.Add(band);
+                }
+            }
+
+            // A lower-priority tier must not finish the counter before a faster one can be evaluated.
             RateBand? prior = null;
-            foreach (RateBand band in activity.OrderBy(static b => b.Tier))
+            foreach (RateBand band in allBands.OrderBy(static b => b.Tier))
             {
                 Require(
                     prior is null || (prior.MinimumCount <= band.MinimumCount && prior.LimitTicks < band.LimitTicks),
                     "Higher tier numbers require nondecreasing counts and strictly increasing time limits.");
                 prior = band;
             }
+
+            if (enabledBands.Count == 0)
+            {
+                continue;
+            }
+
+            HashSet<string> extensions = validatedExtLists[exemplar.Extensions];
+            Func<string, bool>? pathPrefixMatcher = BuildPathPrefixMatcher(
+                exemplar.PathPrefixesList is not null
+                    ? document.Lists[exemplar.PathPrefixesList]
+                    : exemplar.InlinePathPrefixes);
+            Func<string, bool>? benignSuffixMatcher = BuildBenignSuffixMatcher(
+                exemplar.BenignSuffixesList is not null
+                    ? document.Lists[exemplar.BenignSuffixesList]
+                    : exemplar.InlineBenignSuffixes);
+
+            compiledTracks.Add(new FileRateTrackSpec(
+                ActivityClass: exemplar.ActivityClass,
+                Bands: [.. enabledBands],
+                IncludesExtension: extensions.Contains,
+                ExcludeCreatedInSession: exemplar.ExcludeCreatedInSession,
+                MatchesPathPrefix: pathPrefixMatcher,
+                HasBenignSuffix: benignSuffixMatcher));
         }
 
-        var extensions = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string value in values)
+        return compiledTracks.Count == 0 ? null : new OpenFileRatePlan([.. compiledTracks]);
+    }
+
+    private static bool SameTrackConfig(OpenFileRate left, OpenFileRate right) =>
+        string.Equals(left.Extensions, right.Extensions, StringComparison.Ordinal)
+        && left.ExcludeCreatedInSession == right.ExcludeCreatedInSession
+        && string.Equals(left.PathPrefixesList, right.PathPrefixesList, StringComparison.Ordinal)
+        && string.Equals(left.BenignSuffixesList, right.BenignSuffixesList, StringComparison.Ordinal)
+        && SequenceEqualOrdinal(left.InlinePathPrefixes, right.InlinePathPrefixes)
+        && SequenceEqualOrdinal(left.InlineBenignSuffixes, right.InlineBenignSuffixes);
+
+    private static bool SequenceEqualOrdinal(string[]? left, string[]? right)
+    {
+        if (left is null && right is null)
         {
-            Require(
-                value.Length <= 128
-                && value.All(static c => c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' or '-')
-                && extensions.Add(value),
-                "Expected unique lowercase bare file extensions.");
+            return true;
         }
 
-        return enabled.Count == 0 ? null : new OpenFileRatePlan([.. enabled], extensions);
+        if (left is null || right is null || left.Length != right.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Length; i++)
+        {
+            if (!string.Equals(left[i], right[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static Func<string, bool>? BuildPathPrefixMatcher(string[]? rawPatterns)
+    {
+        if (rawPatterns is null or { Length: 0 })
+        {
+            return null;
+        }
+
+        List<WindowsPathPattern>? wildcardPatterns = null;
+        List<string>? literalPrefixes = null;
+
+        for (int i = 0; i < rawPatterns.Length; i++)
+        {
+            string entry = rawPatterns[i];
+            if (entry.Contains('*') || entry.Contains('?'))
+            {
+                wildcardPatterns ??= [];
+                wildcardPatterns.Add(new WindowsPathPattern(entry, caseSensitive: false));
+            }
+            else
+            {
+                literalPrefixes ??= [];
+                literalPrefixes.Add(entry);
+            }
+        }
+
+        WindowsPathPattern[]? compiledWildcards = wildcardPatterns?.ToArray();
+        string[]? compiledLiterals = literalPrefixes?.ToArray();
+
+        return path =>
+        {
+            if (compiledWildcards is not null
+                && GuestDrivePath.Normalize(path) is { } normalizedGuestPath)
+            {
+                for (int i = 0; i < compiledWildcards.Length; i++)
+                {
+                    if (compiledWildcards[i].Match(normalizedGuestPath))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (compiledLiterals is not null)
+            {
+                for (int i = 0; i < compiledLiterals.Length; i++)
+                {
+                    string prefix = compiledLiterals[i];
+                    if (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    if (prefix.StartsWith('\\')
+                        && !prefix.StartsWith(@"\\", StringComparison.Ordinal)
+                        && path.Length > 2
+                        && char.IsAsciiLetter(path[0])
+                        && path[1] == ':'
+                        && path.AsSpan(2).StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        };
+    }
+
+    private static Func<string, bool>? BuildBenignSuffixMatcher(string[]? suffixes)
+    {
+        if (suffixes is null or { Length: 0 })
+        {
+            return null;
+        }
+
+        string[] copy = (string[])suffixes.Clone();
+        return path =>
+        {
+            for (int i = 0; i < copy.Length; i++)
+            {
+                if (path.EndsWith(copy[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+    }
+
+    private sealed class TrackKeyComparer : IEqualityComparer<(string GroupKey, string Activity)>
+    {
+        public bool Equals((string GroupKey, string Activity) x, (string GroupKey, string Activity) y) =>
+            string.Equals(x.GroupKey, y.GroupKey, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.Activity, y.Activity, StringComparison.Ordinal);
+
+        public int GetHashCode((string GroupKey, string Activity) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.GroupKey),
+                StringComparer.Ordinal.GetHashCode(obj.Activity));
+    }
+
+    private sealed class TrackTierComparer : IEqualityComparer<(string GroupKey, string Activity, int Tier)>
+    {
+        public bool Equals((string GroupKey, string Activity, int Tier) x, (string GroupKey, string Activity, int Tier) y) =>
+            x.Tier == y.Tier
+            && string.Equals(x.GroupKey, y.GroupKey, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.Activity, y.Activity, StringComparison.Ordinal);
+
+        public int GetHashCode((string GroupKey, string Activity, int Tier) obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.GroupKey),
+                StringComparer.Ordinal.GetHashCode(obj.Activity),
+                obj.Tier);
     }
 }
 

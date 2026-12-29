@@ -16,6 +16,7 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent.Services;
 using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Detection;
 using Sandvisor.Service.Orchestration;
@@ -855,11 +856,11 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. All 5 embedded rule packs load & validate cleanly with zero cross-pack collisions (390 total rules, 376 default-enabled).
+        // 1. All 5 embedded rule packs load & validate cleanly with zero cross-pack collisions (353 total rules, 343 default-enabled).
         BuiltInRulePackRegistry.ValidateAll();
         Assert.Equal(5, BuiltInRulePackRegistry.AllDescriptors.Count);
-        Assert.Equal(390, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
-        Assert.Equal(376, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.Count));
+        Assert.Equal(353, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
+        Assert.Equal(343, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.Count));
 
         // 2. Sliding-ring FileRateState resists sleep-past-origin and recovers post-gap!
         const string FileRateRuleJson = """
@@ -1003,8 +1004,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.DoesNotContain(normalSpawnRes.Matches, static m => m.RuleId == "Specific.Injection.HollowingChain");
         Assert.DoesNotContain(normalSpawnCoincidences, static c => c.RuleId == "HookCoincidence.RemoteInjectionPair");
 
-        // Real-time hook NtCreateFile(Chrome Login Data) + CryptUnprotectData + send() must fire ChromeCredReadThenDpapi,
-        // ChromeCredDpapiExfil, and HookCoincidence.SecretReadAndSend even before ETW Bulk file.read arrives!
+        // Real-time hook NtCreateFile(Chrome Login Data) + CryptUnprotectData + send() must fire ChromeCredReadThenDpapi
+        // and ChromeCredDpapiExfil even before ETW Bulk file.read arrives, without emitting the removed SecretReadAndSend coincidence.
         var stealerEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
         var stealerAdapter = new DetectionEventAdapter(bootSeq: 1);
         var stealerEvents = new List<OpenEvent>();
@@ -1027,7 +1028,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         AstaBatchEvaluationResult stealerRes = stealerEval.EvaluateBatch(stealerEvents);
         Assert.Contains(stealerRes.Matches, static m => m.RuleId == "Specific.Stealer.ChromeCredReadThenDpapi");
         Assert.Contains(stealerRes.Matches, static m => m.RuleId == "Specific.Stealer.ChromeCredDpapiExfil");
-        Assert.Contains(stealerCoincidences, static c => c.RuleId == "HookCoincidence.SecretReadAndSend");
+        Assert.DoesNotContain(stealerCoincidences, static c => c.RuleId == "HookCoincidence.SecretReadAndSend");
         Assert.Equal("Impact", RuleCatalogMetadata.ResolveAttackTactic("T1486"));
         Assert.Equal("Credential Access", RuleCatalogMetadata.ResolveAttackTactic("T1555.003"));
 
@@ -2734,6 +2735,698 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         adapter.AdaptOfflineDiff(offlineDiff, offlineScanTs, diskEvents);
         OpenEvent diskFileEv = Assert.Single(diskEvents, static e => e.Event == "disk.file");
         Assert.Equal(offlineScanTs, diskFileEv.TimestampUtc);
+    }
+
+    // =========================================================================
+    // 13. Phase 1B: 5-Pack & Catalog Structural Invariants
+    // =========================================================================
+
+    [Fact]
+    public void Phase1bCatalogAndFivePackStructuralInvariants()
+    {
+        BuiltInRulePackRegistry.ValidateAll();
+
+        int totalBuiltInRules = BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount);
+        Assert.Equal(totalBuiltInRules + 1, RuleCatalogMetadata.TotalCatalogRuleCount);
+        Assert.True(RuleCatalogMetadata.TryGet("HookCoincidence.RemoteInjectionPair", out RuleCatalogEntry? coincidenceEntry));
+        Assert.NotNull(coincidenceEntry);
+        Assert.Equal(RuleCatalogMetadata.SinglePointHardCeiling, coincidenceEntry.HardCeilingCap);
+
+        // Deleted hook/community orphans must be absent from catalog.
+        string[] deletedOrphans =
+        [
+            "Hook.FileDelete",
+            "Hook.FileOpen",
+            "Hook.Wow64HeavensGateStub",
+            "Hook.Miner.GpuDllLoad",
+            "Hook.Loader.ClrHostInitialize",
+            "Hook.AntiRdpProbe",
+            "Hook.AntiDebugQuery",
+            "Hook.AntiVmAdapterProbe",
+            "Hook.AntiVmFirmware",
+            "Hook.EvasiveLongSleep",
+            "Hook.GoTlsCaptured",
+            "Hook.RansomwareRestartManager",
+            "Behmon.A.backup.launcher",
+            "Behmon.A.consent.admin",
+            "Behmon.A.consent.user",
+            "Behmon.A.consent.desktop",
+            "Behmon.A.imagedebugger.write",
+            "Behmon.A.remotedesktop.connections",
+            "Behmon.A.scriptlogging.preview",
+        ];
+        foreach (string orphan in deletedOrphans)
+        {
+            Assert.False(RuleCatalogMetadata.TryGet(orphan, out _), $"Deleted rule '{orphan}' must not remain in RuleCatalogMetadata.");
+        }
+
+        // ATT&CK tactic resolver covers T1554 and T1622.
+        Assert.Equal("Persistence", RuleCatalogMetadata.ResolveAttackTactic("T1554"));
+        Assert.Equal("Defense Evasion", RuleCatalogMetadata.ResolveAttackTactic("T1622"));
+
+        foreach (OpenRuleSet pack in BuiltInRulePackRegistry.AllRuleSets)
+        {
+            var groupSeverity = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var groupCeiling = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (OpenRule rule in pack.Rules)
+            {
+                Assert.True(
+                    RuleCatalogMetadata.TryGet(rule.Id, out RuleCatalogEntry? entry) && entry is not null,
+                    $"Built-in rule '{rule.Id}' is missing from RuleCatalogMetadata.");
+
+                bool expectedSuspicious = rule.Severity is "suspicious" or "malicious";
+                Assert.Equal(expectedSuspicious, entry.IsSuspicious);
+
+                // Every Info rule has zero malicious radar axes, zero ATT&CK IDs, zero base weight, and no hard ceiling.
+                if (!expectedSuspicious)
+                {
+                    Assert.Empty(entry.AttackIds);
+                    Assert.Equal(0.0, entry.BaseWeight);
+                    Assert.Equal(RuleCatalogMetadata.NoHardCeiling, entry.HardCeilingCap);
+                    Assert.All(entry.Contributions, static c => Assert.True(RuleCatalogMetadata.IsBenignAxis(c.Axis)));
+                }
+
+                // Strictly <= 1 benign FeatureId per rule (zero benign-discount inflation).
+                int distinctBenignFeatures = entry.Contributions
+                    .Where(static c => RuleCatalogMetadata.IsBenignAxis(c.Axis))
+                    .Select(static c => c.FeatureId)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Count();
+                Assert.True(
+                    distinctBenignFeatures <= 1,
+                    $"Rule '{rule.Id}' has {distinctBenignFeatures} benign FeatureIds (max 1 allowed).");
+
+                // All 31 Behmon.B.* suspicious rules must have IsStrong == false.
+                if (rule.Id.StartsWith("Behmon.B.", StringComparison.OrdinalIgnoreCase))
+                {
+                    Assert.False(entry.IsStrong, $"Generic System rule '{rule.Id}' must have IsStrong == false.");
+                }
+
+                // Every ATT&CK ID resolves to a known tactic and zero obsolete T1685 references remain.
+                foreach (string attackId in entry.AttackIds)
+                {
+                    Assert.False(attackId.StartsWith("T1685", StringComparison.OrdinalIgnoreCase), $"Obsolete T1685 on '{rule.Id}'.");
+                    Assert.False(
+                        string.IsNullOrWhiteSpace(RuleCatalogMetadata.ResolveAttackTactic(attackId)),
+                        $"Unmapped ATT&CK ID '{attackId}' on '{rule.Id}'.");
+                }
+
+                // Zero mixed-severity and zero mixed-ceiling groups across all 5 packs.
+                if (!string.IsNullOrWhiteSpace(rule.Group))
+                {
+                    if (groupSeverity.TryGetValue(rule.Group, out string? prevSev))
+                    {
+                        Assert.Equal(prevSev, rule.Severity);
+                    }
+                    else
+                    {
+                        groupSeverity[rule.Group] = rule.Severity;
+                    }
+
+                    if (groupCeiling.TryGetValue(rule.Group, out int prevCap))
+                    {
+                        Assert.Equal(prevCap, entry.HardCeilingCap);
+                    }
+                    else
+                    {
+                        groupCeiling[rule.Group] = entry.HardCeilingCap;
+                    }
+                }
+            }
+        }
+
+        // Recon, LOLBin, Run-key, trust.root, and staging.url rules must carry zero benign features.
+        string[] noBenignDiscountRules =
+        [
+            "Behmon.A.identity.query",
+            "Behmon.A.ipconfig.shell",
+            "Behmon.A.networkdiscovery.utility",
+            "Behmon.A.discovery.inventory",
+            "Behmon.A.staging.url",
+            "Behmon.A.httpclient.launch",
+            "Behmon.B.autostart.run",
+            "Behmon.B.trust.root",
+        ];
+        foreach (string ruleId in noBenignDiscountRules)
+        {
+            Assert.True(RuleCatalogMetadata.TryGet(ruleId, out RuleCatalogEntry? entry) && entry is not null);
+            Assert.DoesNotContain(entry.Contributions, static c => RuleCatalogMetadata.IsBenignAxis(c.Axis));
+        }
+    }
+
+    // =========================================================================
+    // 14. Phase 1B: Zero-FP Workload Replays (Edge PDF, NSIS Installer, Go App)
+    // =========================================================================
+
+    [Fact]
+    public void Phase1bZeroFalsePositiveReplaysEdgePdfNsisInstallerAndGoApp()
+    {
+        DateTimeOffset t0 = new(2026, 12, 14, 9, 0, 0, TimeSpan.Zero);
+
+        // 1. Edge PDF + WebView2 + Elevation Service zero-FP replay (canonical Program Files paths).
+        var edgeEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var edgeAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var edgeEvents = new List<OpenEvent>();
+        var edgeCoincidences = new List<HookCoincidenceSignal>();
+
+        var edgeApis = new List<TelemetryApiEvent>();
+        long seq = 1;
+        // Edge + WebView2 + elevation_service open Login Data / Local State via hooks and run 6 DPAPI + 40 TLS EVP_EncryptUpdate calls.
+        edgeApis.Add(new TelemetryApiEvent(seq++, t0.AddMilliseconds(10), 0x0201u, "File", "NtCreateFile", "ntdll.dll", @"path=\??\C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Default\Login Data", "0x0", "msedge.exe", 5001, 5002, 50010ul, 1u));
+        edgeApis.Add(new TelemetryApiEvent(seq++, t0.AddMilliseconds(20), 0x0202u, "File", "NtOpenFile", "ntdll.dll", @"\??\C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Local State", "0x0", "msedgewebview2.exe", 5003, 5004, 50030ul, 1u));
+        edgeApis.Add(new TelemetryApiEvent(seq++, t0.AddMilliseconds(30), 0x0202u, "File", "NtOpenFile", "ntdll.dll", @"\??\C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Local State", "0x0", "elevation_service.exe", 5005, 5006, 50050ul, 1u));
+        for (int i = 0; i < 6; i++)
+        {
+            edgeApis.Add(new TelemetryApiEvent(seq++, t0.AddMilliseconds(50 + i * 5), 0x0502u, "CryptoTls", "CryptUnprotectData", "crypt32.dll", "blob", "0x1", "msedge.exe", 5001, 5002, 50010ul, 1u));
+        }
+
+        for (int i = 0; i < 40; i++)
+        {
+            edgeApis.Add(new TelemetryApiEvent(seq++, t0.AddMilliseconds(100 + i * 2), 0x0501u, "CryptoTls", "EVP_EncryptUpdate", "boringssl.dll", "tls", "0x1", "msedge.exe", 5001, 5002, 50010ul, 1u));
+        }
+
+        edgeApis.Add(new TelemetryApiEvent(seq++, t0.AddSeconds(1), 0x0604u, "Network", "WSASend", "ws2_32.dll", "HTTPS GET", "0x0", "msedge.exe", 5001, 5002, 50010ul, 1u));
+
+        edgeAdapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: seq + 10,
+                Processes:
+                [
+                    new TelemetryProcessRecord(5001, 1000, "msedge.exe", @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "msedge.exe report.pdf", t0, IsAlive: true, ProcessStartKey: 50010ul),
+                    new TelemetryProcessRecord(5003, 5001, "msedgewebview2.exe", @"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\130.0\msedgewebview2.exe", "msedgewebview2.exe", t0.AddMilliseconds(5), IsAlive: true, ProcessStartKey: 50030ul),
+                    new TelemetryProcessRecord(5005, 5001, "elevation_service.exe", @"C:\Program Files (x86)\Microsoft\Edge\Application\130.0\elevation_service.exe", "elevation_service.exe", t0.AddMilliseconds(8), IsAlive: true, ProcessStartKey: 50050ul),
+                ],
+                Files:
+                [
+                    new TelemetryFileEvent(seq++, t0.AddMilliseconds(15), "Read", @"C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Default\Login Data", "msedge.exe", 5001, 8192, null, false, ProcessStartKey: 50010ul),
+                    new TelemetryFileEvent(seq++, t0.AddMilliseconds(25), "Read", @"C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Local State", "msedgewebview2.exe", 5003, 4096, null, false, ProcessStartKey: 50030ul),
+                    new TelemetryFileEvent(seq++, t0.AddMilliseconds(35), "Read", @"C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Local State", "elevation_service.exe", 5005, 4096, null, false, ProcessStartKey: 50050ul),
+                    new TelemetryFileEvent(seq++, t0.AddSeconds(2), "Renamed", @"C:\Users\admin\Downloads\report.pdf", "msedge.exe", 5001, 65536, null, false, OldPath: @"C:\Users\admin\Downloads\report.pdf.crdownload", ProcessStartKey: 50010ul),
+                ],
+                Registry: [],
+                Network: [],
+                ApiEvents: edgeApis),
+            edgeEvents,
+            edgeCoincidences);
+
+        AstaBatchEvaluationResult edgeRes = edgeEval.EvaluateBatch(edgeEvents);
+        Assert.False(edgeRes.AnyPartial);
+        Assert.DoesNotContain(edgeRes.Matches, static m => m.Severity is "suspicious" or "malicious");
+        Assert.Empty(edgeCoincidences);
+
+        // Contrast: spoofed C:\Temp\msedge.exe MUST be caught as stealer!
+        var spoofEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var spoofAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var spoofEvents = new List<OpenEvent>();
+        spoofAdapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 10,
+                Processes: [new TelemetryProcessRecord(5100, 1000, "msedge.exe", @"C:\Temp\msedge.exe", "msedge.exe", t0, IsAlive: true, ProcessStartKey: 51000ul)],
+                Files: [new TelemetryFileEvent(1, t0.AddMilliseconds(10), "Read", @"C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Default\Login Data", "msedge.exe", 5100, 4096, null, false, ProcessStartKey: 51000ul)],
+                Registry: [],
+                Network: [],
+                ApiEvents: [new TelemetryApiEvent(2, t0.AddMilliseconds(50), 0x0502u, "CryptoTls", "CryptUnprotectData", "crypt32.dll", "blob", "0x1", "msedge.exe", 5100, 5101, 51000ul, 1u)]),
+            spoofEvents,
+            []);
+        AstaBatchEvaluationResult spoofRes = spoofEval.EvaluateBatch(spoofEvents);
+        Assert.Contains(spoofRes.Matches, static m => m.RuleId == "Specific.Stealer.EdgeCredReadThenDpapi");
+
+        // 2. Unsigned NSIS installer zero-FP replay: creates + writes 40 docs in user Documents,
+        //    writes empty AppInit_DLLs="" and VerifierDlls="", hits 10 WFP retries to same local IP,
+        //    and drops Microsoft-signed vcruntime140.dll into System32.
+        var nsisEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var nsisAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var nsisEvents = new List<OpenEvent>();
+        var nsisFiles = new List<TelemetryFileEvent>();
+        long nsisSeq = 1;
+        for (int i = 1; i <= 40; i++)
+        {
+            string docPath = $@"C:\Users\admin\Documents\SampleApp\icon_{i:00}.png";
+            nsisFiles.Add(new TelemetryFileEvent(nsisSeq++, t0.AddMilliseconds(i * 10), "Created", docPath, "nsis_setup.exe", 5200, 2048, null, false, ProcessStartKey: 52000ul));
+            nsisFiles.Add(new TelemetryFileEvent(nsisSeq++, t0.AddMilliseconds(i * 10 + 2), "Modified", docPath, "nsis_setup.exe", 5200, 2048, null, false, ProcessStartKey: 52000ul));
+        }
+
+        nsisAdapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: nsisSeq + 10,
+                Processes: [new TelemetryProcessRecord(5200, 1000, "nsis_setup.exe", @"C:\Users\admin\Downloads\nsis_setup.exe", "nsis_setup.exe /S", t0, IsAlive: true, ProcessStartKey: 52000ul)],
+                Files: nsisFiles,
+                Registry:
+                [
+                    new TelemetryRegistryEvent(nsisSeq++, t0.AddSeconds(2), "SetValue", @"HKLM\Software\Microsoft\Windows NT\CurrentVersion\Windows", "AppInit_DLLs", "", "nsis_setup.exe", 5200, ProcessStartKey: 52000ul),
+                    new TelemetryRegistryEvent(nsisSeq++, t0.AddSeconds(2).AddMilliseconds(5), "SetValue", @"HKLM\Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sample.exe", "VerifierDlls", "", "nsis_setup.exe", 5200, ProcessStartKey: 52000ul),
+                ],
+                Network: [],
+                ApiEvents: []),
+            nsisEvents,
+            []);
+
+        // 10 blocked WFP retries to a single RFC1918 IP emit WfpBlockedBurst ONLY (not WfpIsolationBreachAttempt).
+        var blockedRetries = Enumerable.Range(0, 10)
+            .Select(i => new TelemetryNetworkEvent(0, t0.AddSeconds(3).AddMilliseconds(i * 20), "TCP", "10.0.0.1", null, 443, null, 0, IsBlocked: true, BytesSent: 128, Source: TelemetrySource.HostNetwork))
+            .ToList();
+        nsisAdapter.AdaptHostEvents(blockedRetries, hostSecuritySignals: null, nsisEvents);
+
+        // Offline diff: Microsoft-signed runtime Created in System32 must NOT fire DiskDiffSystemBinaryTamper.
+        var msRuntimeDiff = new OfflineDiffResult(
+            Files: [new TelemetryFileEvent(1, t0.AddSeconds(5), "Created", @"C:\Windows\System32\vcruntime140.dll", null, 0, 96_000, "abc", true, TelemetrySource.DiskDiff)],
+            OfflineFileSignaturesByPath: new Dictionary<string, OfflineDiskSignatureSnapshot>(StringComparer.OrdinalIgnoreCase)
+            {
+                [@"C:\Windows\System32\vcruntime140.dll"] = new("Valid", true, "Microsoft Corporation"),
+            });
+        nsisAdapter.AdaptOfflineDiff(msRuntimeDiff, t0.AddSeconds(6), nsisEvents);
+
+        AstaBatchEvaluationResult nsisRes = nsisEval.EvaluateBatch(nsisEvents);
+        Assert.False(nsisRes.AnyPartial);
+        Assert.DoesNotContain(nsisRes.Matches, static m => m.Severity is "suspicious" or "malicious");
+
+        // Positive contrasts:
+        // (a) Sticky Keys Modified sethc.exe (even Microsoft-signed!) MUST fire DiskDiffSystemBinaryTamper.
+        // (b) Unsigned Created evil.dll in System32 MUST fire DiskDiffSystemBinaryTamper.
+        // (c) 5 distinct RFC1918 blocked IPs MUST fire WfpIsolationBreachAttempt.
+        var tamperEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var tamperAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var tamperEvents = new List<OpenEvent>();
+        tamperAdapter.AdaptOfflineDiff(
+            new OfflineDiffResult(
+                Files:
+                [
+                    new TelemetryFileEvent(1, t0, "Modified", @"C:\Windows\System32\sethc.exe", null, 0, 280_000, "def", true, TelemetrySource.DiskDiff),
+                    new TelemetryFileEvent(2, t0, "Created", @"C:\Windows\System32\evil.dll", null, 0, 48_000, "fed", true, TelemetrySource.DiskDiff),
+                ],
+                OfflineFileSignaturesByPath: new Dictionary<string, OfflineDiskSignatureSnapshot>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [@"C:\Windows\System32\sethc.exe"] = new("Valid", true, "Microsoft Windows"),
+                    [@"C:\Windows\System32\evil.dll"] = new("Unsigned", false, null),
+                }),
+            t0.AddSeconds(1),
+            tamperEvents);
+        var distinctLanBlocked = Enumerable.Range(1, 5)
+            .Select(i => new TelemetryNetworkEvent(0, t0.AddSeconds(2).AddMilliseconds(i * 10), "TCP", $"10.0.0.{i}", null, 445, null, 0, IsBlocked: true, BytesSent: 64, Source: TelemetrySource.HostNetwork))
+            .ToList();
+        tamperAdapter.AdaptHostEvents(distinctLanBlocked, hostSecuritySignals: null, tamperEvents);
+        AstaBatchEvaluationResult tamperRes = tamperEval.EvaluateBatch(tamperEvents);
+        Assert.Equal(2, tamperRes.Matches.Count(static m => m.RuleId == "Specific.HostVerified.DiskDiffSystemBinaryTamper"));
+        Assert.Contains(tamperRes.Matches, static m => m.RuleId == "Specific.HostVerified.WfpIsolationBypassAttempt");
+
+        // 3. Go app (Magpie-like) zero-FP replay vs malicious Go shell execution.
+        var goEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var goAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var goEvents = new List<OpenEvent>();
+        goAdapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 10,
+                Processes:
+                [
+                    new TelemetryProcessRecord(5300, 1000, "magpie.exe", @"C:\Program Files\Magpie\magpie.exe", "magpie.exe", t0, IsAlive: true, ProcessStartKey: 53000ul),
+                    new TelemetryProcessRecord(5301, 1000, "implant.exe", @"C:\Temp\implant.exe", "implant.exe", t0, IsAlive: true, ProcessStartKey: 53010ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: [],
+                ApiEvents:
+                [
+                    // Benign Go app launches its own helper binary + TLS traffic -> ZERO FP!
+                    new TelemetryApiEvent(1, t0.AddMilliseconds(10), 0x0D04u, "GoRuntime", "GoExecCmdStart", "magpie.exe", @"path=C:\Program Files\Magpie\updater.exe, args=--check", "0x0", "magpie.exe", 5300, 5301, 53000ul, 1u),
+                    new TelemetryApiEvent(2, t0.AddMilliseconds(50), 0x0D01u, "GoRuntime", "GoTlsConnWrite", "magpie.exe", "len=128", "0x0", "magpie.exe", 5300, 5301, 53000ul, 1u),
+                    // Malicious Go implant launches powershell.exe + TLS traffic -> MUST FIRE!
+                    new TelemetryApiEvent(3, t0.AddMilliseconds(100), 0x0D04u, "GoRuntime", "GoExecCmdStart", "implant.exe", @"path=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe, args=-enc AA==", "0x0", "implant.exe", 5301, 5302, 53010ul, 1u),
+                    new TelemetryApiEvent(4, t0.AddMilliseconds(150), 0x0D01u, "GoRuntime", "GoTlsConnWrite", "implant.exe", "len=512", "0x0", "implant.exe", 5301, 5302, 53010ul, 1u),
+                ]),
+            goEvents,
+            []);
+        AstaBatchEvaluationResult goRes = goEval.EvaluateBatch(goEvents);
+        OpenMatch goHit = Assert.Single(goRes.Matches, static m => m.RuleId == "Specific.Backdoor.GoExecThenTlsC2");
+        Assert.Equal(5301, goHit.ProcessId);
+    }
+
+    // =========================================================================
+    // 15. Phase 1B: Vault Exfil, Hollowing, Same-Batch Signal Ordering, Workflows
+    // =========================================================================
+
+    [Fact]
+    public void Phase1bNewDetectionsVaultExfilHollowingSameBatchOrderingAndWorkflows()
+    {
+        DateTimeOffset t0 = new(2026, 12, 14, 10, 0, 0, TimeSpan.Zero);
+
+        // 1. Specific.Stealer.VaultOrCredManagerExfil (positive stealer vs negative Git Credential Manager).
+        var vaultEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var vaultAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var vaultEvents = new List<OpenEvent>();
+        vaultAdapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 10,
+                Processes:
+                [
+                    new TelemetryProcessRecord(6001, 1000, "vaultsteal.exe", @"C:\Temp\vaultsteal.exe", "vaultsteal.exe", t0, IsAlive: true, ProcessStartKey: 60010ul),
+                    new TelemetryProcessRecord(6002, 1000, "git-credential-manager.exe", @"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe", "git-credential-manager.exe get", t0, IsAlive: true, ProcessStartKey: 60020ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network:
+                [
+                    new TelemetryNetworkEvent(2, t0.AddSeconds(2), "TCP", "198.51.100.77", "drop.invalid", 443, "vaultsteal.exe", 6001, false, 512, ProcessStartKey: 60010ul),
+                    new TelemetryNetworkEvent(4, t0.AddSeconds(3), "TCP", "198.51.100.88", "github.com", 443, "git-credential-manager.exe", 6002, false, 512, ProcessStartKey: 60020ul),
+                ],
+                ApiEvents:
+                [
+                    new TelemetryApiEvent(1, t0.AddSeconds(1), 0x0509u, "CryptoTls", "VaultEnumerateItems", "vaultcli.dll", "vault=web", "0x0", "vaultsteal.exe", 6001, 6005, 60010ul, 1u),
+                    new TelemetryApiEvent(3, t0.AddSeconds(1), 0x0508u, "CryptoTls", "CredEnumerateW", "advapi32.dll", "filter=git:*", "0x0", "git-credential-manager.exe", 6002, 6006, 60020ul, 1u),
+                ]),
+            vaultEvents,
+            []);
+        AstaBatchEvaluationResult vaultRes = vaultEval.EvaluateBatch(vaultEvents);
+        OpenMatch vaultHit = Assert.Single(vaultRes.Matches, static m => m.RuleId == "Specific.Stealer.VaultOrCredManagerExfil");
+        Assert.Equal(6001, vaultHit.ProcessId);
+
+        // 2. HollowingChain via RemotePeInjection signal + negative self-targeted test + same-batch api.signal -> api.call/registry.set ordering!
+        var chainEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var chainAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var chainEvents = new List<OpenEvent>();
+        var chainCoincidences = new List<HookCoincidenceSignal>();
+
+        chainAdapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 40,
+                Processes:
+                [
+                    new TelemetryProcessRecord(6101, 1000, "hollower.exe", @"C:\Temp\hollower.exe", "hollower.exe", t0, IsAlive: true, ProcessStartKey: 61010ul),
+                    new TelemetryProcessRecord(6102, 1000, "selfmod.exe", @"C:\Temp\selfmod.exe", "selfmod.exe", t0, IsAlive: true, ProcessStartKey: 61020ul),
+                    new TelemetryProcessRecord(6103, 1000, "evader.exe", @"C:\Temp\evader.exe", "evader.exe", t0, IsAlive: true, ProcessStartKey: 61030ul),
+                    new TelemetryProcessRecord(6104, 1000, "ransom.exe", @"C:\Temp\ransom.exe", "ransom.exe", t0, IsAlive: true, ProcessStartKey: 61040ul),
+                    new TelemetryProcessRecord(6105, 1000, "winword.exe", @"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE", "winword.exe invoice.docm", t0, IsAlive: true, ProcessStartKey: 61050ul),
+                    new TelemetryProcessRecord(6106, 6105, "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe -nop", t0.AddMilliseconds(200), IsAlive: true, ProcessStartKey: 61060ul, ParentProcessStartKey: 61050ul),
+                ],
+                Files:
+                [
+                    // CryptoApiThenDocRename: 5 distinct user docs renamed with extension change after BCryptEncrypt.
+                    new TelemetryFileEvent(20, t0.AddSeconds(2).AddMilliseconds(10), "Renamed", @"C:\Users\admin\Documents\a.docx.locked", "ransom.exe", 6104, 4096, null, false, OldPath: @"C:\Users\admin\Documents\a.docx", ProcessStartKey: 61040ul),
+                    new TelemetryFileEvent(21, t0.AddSeconds(2).AddMilliseconds(20), "Renamed", @"C:\Users\admin\Documents\b.docx.locked", "ransom.exe", 6104, 4096, null, false, OldPath: @"C:\Users\admin\Documents\b.docx", ProcessStartKey: 61040ul),
+                    new TelemetryFileEvent(22, t0.AddSeconds(2).AddMilliseconds(30), "Renamed", @"C:\Users\admin\Documents\c.pdf.locked", "ransom.exe", 6104, 4096, null, false, OldPath: @"C:\Users\admin\Documents\c.pdf", ProcessStartKey: 61040ul),
+                    new TelemetryFileEvent(23, t0.AddSeconds(2).AddMilliseconds(40), "Renamed", @"C:\Users\admin\Documents\d.xlsx.locked", "ransom.exe", 6104, 4096, null, false, OldPath: @"C:\Users\admin\Documents\d.xlsx", ProcessStartKey: 61040ul),
+                    new TelemetryFileEvent(24, t0.AddSeconds(2).AddMilliseconds(50), "Renamed", @"C:\Users\admin\Documents\e.txt.locked", "ransom.exe", 6104, 4096, null, false, OldPath: @"C:\Users\admin\Documents\e.txt", ProcessStartKey: 61040ul),
+                    // Office -> PowerShell -> Temp script drop workflow.
+                    new TelemetryFileEvent(25, t0.AddSeconds(3), "Modified", @"C:\Users\admin\AppData\Local\Temp\stage.ps1", "powershell.exe", 6106, 1024, null, false, ProcessStartKey: 61060ul),
+                ],
+                Registry:
+                [
+                    // Follows same-batch EtwEventWritePatched signal at t0 + 500ms.
+                    new TelemetryRegistryEvent(15, t0.AddMilliseconds(700), "SetValue", @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "Updater", @"C:\Temp\evader.exe", "evader.exe", 6103, ProcessStartKey: 61030ul),
+                ],
+                Network: [],
+                ApiEvents:
+                [
+                    // HollowingChain via RemotePeInjection signal + NtAlertResumeThread (remote thread=pid=9001).
+                    new TelemetryApiEvent(1, t0.AddMilliseconds(10), 0x0101u, "Process", "NtCreateUserProcess", "ntdll.dll", "svchost.exe", "0x0", "hollower.exe", 6101, 6111, 61010ul, 1u),
+                    new TelemetryApiEvent(2, t0.AddMilliseconds(120), 0x0107u, "Process", "NtAlertResumeThread", "ntdll.dll", "thread=pid=9001 (0x60)", "0x0", "hollower.exe", 6101, 6111, 61010ul, 1u),
+                    // HookCoincidence.RemoteInjectionPair: executable NtMapViewOfSection + NtQueueApcThread on same remote PID 9002;
+                    // non-executable PAGE_READWRITE NtMapViewOfSection on 6102 must NOT trigger coincidence.
+                    new TelemetryApiEvent(3, t0.AddMilliseconds(150), 0x0403u, "Memory", "NtMapViewOfSection", "ntdll.dll", "target=pid=9002 (0x4C), protect=PAGE_EXECUTE_READWRITE", "0x0", "hollower.exe", 6101, 6111, 61010ul, 1u),
+                    new TelemetryApiEvent(4, t0.AddMilliseconds(200), 0x0405u, "Process", "NtQueueApcThread", "ntdll.dll", "thread=pid=9002 (0x50)", "0x0", "hollower.exe", 6101, 6111, 61010ul, 1u),
+                    // Self-targeted hollowing-looking calls + non-exec section map on 6102 -> MUST NOT fire!
+                    new TelemetryApiEvent(5, t0.AddMilliseconds(10), 0x0101u, "Process", "NtCreateUserProcess", "ntdll.dll", "selfmod.exe", "0x0", "selfmod.exe", 6102, 6112, 61020ul, 1u),
+                    new TelemetryApiEvent(6, t0.AddMilliseconds(20), 0x0401u, "Memory", "NtUnmapViewOfSection", "ntdll.dll", "target=pid=6102 (0xFFFFFFFFFFFFFFFF)", "0x0", "selfmod.exe", 6102, 6112, 61020ul, 1u),
+                    new TelemetryApiEvent(7, t0.AddMilliseconds(30), 0x0106u, "Process", "NtResumeThread", "ntdll.dll", "thread=pid=6102 (0xFFFFFFFFFFFFFFFE)", "0x0", "selfmod.exe", 6102, 6112, 61020ul, 1u),
+                    new TelemetryApiEvent(8, t0.AddMilliseconds(40), 0x0403u, "Memory", "NtMapViewOfSection", "ntdll.dll", "target=pid=9009 (0x4C), protect=PAGE_READWRITE", "0x0", "selfmod.exe", 6102, 6112, 61020ul, 1u),
+                    new TelemetryApiEvent(9, t0.AddMilliseconds(50), 0x0405u, "Process", "NtQueueApcThread", "ntdll.dll", "thread=pid=9009 (0x50)", "0x0", "selfmod.exe", 6102, 6112, 61020ul, 1u),
+                    // Same-batch api.signal -> api.call follow-ups on 6103.
+                    new TelemetryApiEvent(12, t0.AddMilliseconds(600), 0x0701u, "Script", "JsRunScript", "jscript9.dll", "script", "0x0", "evader.exe", 6103, 6113, 61030ul, 1u),
+                    new TelemetryApiEvent(16, t0.AddMilliseconds(800), 0x0604u, "Network", "WSASend", "ws2_32.dll", "keys", "0x0", "evader.exe", 6103, 6113, 61030ul, 1u),
+                    // Lead crypto call for CryptoApiThenDocRename on 6104.
+                    new TelemetryApiEvent(19, t0.AddSeconds(1), 0x0501u, "CryptoTls", "BCryptEncrypt", "bcrypt.dll", "len=4096", "0x0", "ransom.exe", 6104, 6114, 61040ul, 1u),
+                ],
+                SecuritySignals:
+                [
+                    // Timestamps precede their same-batch follow-up operations!
+                    new TelemetrySecuritySignal(1, t0.AddMilliseconds(60), "RemotePeInjection", "Memory", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, 80, "Remote PE", null, "hollower.exe", 6101, 61010ul, TelemetrySource.UserApiHook),
+                    new TelemetrySecuritySignal(2, t0.AddMilliseconds(500), "AmsiTampered", "Integrity", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, 85, "AMSI patched", null, "evader.exe", 6103, 61030ul, TelemetrySource.UserApiHook),
+                    new TelemetrySecuritySignal(3, t0.AddMilliseconds(510), "EtwEventWritePatched", "Integrity", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, 85, "ETW patched", null, "evader.exe", 6103, 61030ul, TelemetrySource.UserApiHook),
+                    new TelemetrySecuritySignal(4, t0.AddMilliseconds(520), "KeyloggerOrHook", "Input", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, 75, "Keylogger", null, "evader.exe", 6103, 61030ul, TelemetrySource.UserApiHook),
+                ]),
+            chainEvents,
+            chainCoincidences);
+
+        AstaBatchEvaluationResult chainRes = chainEval.EvaluateBatch(chainEvents);
+
+        OpenMatch hollowHit = Assert.Single(chainRes.Matches, static m => m.RuleId == "Specific.Injection.HollowingChain");
+        Assert.Equal(6101, hollowHit.ProcessId);
+        Assert.Contains(chainRes.Matches, static m => m.RuleId == "Specific.Injection.AmsiPatchThenScriptExec" && m.ProcessId == 6103);
+        Assert.Contains(chainRes.Matches, static m => m.RuleId == "Specific.Backdoor.EtwPatchThenPersistence" && m.ProcessId == 6103);
+        Assert.Contains(chainRes.Matches, static m => m.RuleId == "Specific.Backdoor.KeyloggerAndClipboardExfil" && m.ProcessId == 6103);
+        Assert.Contains(chainRes.Matches, static m => m.RuleId == "Specific.Ransomware.CryptoApiThenDocRename" && m.ProcessId == 6104);
+        Assert.Contains(chainRes.Matches, static m => m.RuleId == "Specific.Workflow.OfficeOrReaderScriptTempDrop" && m.ProcessId == 6106);
+
+        HookCoincidenceSignal pairHit = Assert.Single(chainCoincidences, static c => c.RuleId == "HookCoincidence.RemoteInjectionPair");
+        Assert.Equal(6101, pairHit.ProcessId);
+    }
+
+    // =========================================================================
+    // 16. Phase 1B: Matcher Bounds, Disk Header Lost, Normalization & Pipeline
+    // =========================================================================
+
+    [Fact]
+    public void Phase1bMatcherBoundsDiskHeaderLostNormalizationAndPipelineScoring()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        DateTimeOffset t0 = new(2026, 12, 14, 11, 0, 0, TimeSpan.Zero);
+
+        // 1. Bounded excludeCreatedInSession (> 4,096 created docs still caps memory cleanly,
+        //    and 20 pre-existing doc overwrites STILL fire Sandvisor.Ransomware.overwrite.slow_userdocs!).
+        var rateEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var rateEvents = new List<OpenEvent>(4_240);
+        long rSeq = 1;
+        for (int i = 0; i < 4_120; i++)
+        {
+            rateEvents.Add(new OpenEvent(
+                Event: "file.create",
+                Sequence: rSeq++,
+                TimestampUtc: t0.AddMilliseconds(i),
+                ProcessId: 7100,
+                ProcessStartKey: 71000ul,
+                Fields: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["path"] = $@"C:\Users\admin\Documents\bulk_{i}.docx",
+                    ["process"] = "installer.exe",
+                }));
+        }
+
+        // Write 25 of those newly-created files -> MUST NOT fire overwrite_slow_userdocs!
+        for (int i = 0; i < 25; i++)
+        {
+            rateEvents.Add(new OpenEvent(
+                Event: "file.write",
+                Sequence: rSeq++,
+                TimestampUtc: t0.AddSeconds(10).AddMilliseconds(i * 10),
+                ProcessId: 7100,
+                ProcessStartKey: 71000ul,
+                Fields: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["path"] = $@"C:\Users\admin\Documents\bulk_{i}.docx",
+                    ["process"] = "installer.exe",
+                    ["sizeBytes"] = "4096",
+                }));
+        }
+
+        AstaBatchEvaluationResult createWriteRes = rateEval.EvaluateBatch(rateEvents);
+        Assert.DoesNotContain(createWriteRes.Matches, static m => m.RuleId == "Sandvisor.Ransomware.overwrite.slow_userdocs");
+
+        // Now overwrite 20 PRE-EXISTING user docs (never created in this session) -> MUST FIRE!
+        var overwriteEvents = new List<OpenEvent>(20);
+        for (int i = 0; i < 20; i++)
+        {
+            overwriteEvents.Add(new OpenEvent(
+                Event: "file.write",
+                Sequence: rSeq++,
+                TimestampUtc: t0.AddSeconds(15).AddMilliseconds(i * 10),
+                ProcessId: 7101,
+                ProcessStartKey: 71010ul,
+                Fields: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["path"] = $@"C:\Users\admin\Documents\preexisting_{i}.docx",
+                    ["process"] = "wiper.exe",
+                    ["sizeBytes"] = "8192",
+                }));
+        }
+
+        AstaBatchEvaluationResult overwriteRes = rateEval.EvaluateBatch(overwriteEvents);
+        Assert.Contains(overwriteRes.Matches, static m => m.RuleId == "Sandvisor.Ransomware.overwrite.slow_userdocs");
+
+        // 2. VhdxOfflineDiffer documentHeaderLost (Modified with destroyed magic + entropy >= 7.5)
+        //    vs benign valid-header PNG/ZIP files.
+        string tplDir = Path.Combine(_tempRoot, "hdr-tpl");
+        string actDir = Path.Combine(_tempRoot, "hdr-act");
+        string tplDocs = Path.Combine(tplDir, "Users", "admin", "Documents");
+        string actDocs = Path.Combine(actDir, "Users", "admin", "Documents");
+        Directory.CreateDirectory(tplDocs);
+        Directory.CreateDirectory(actDocs);
+
+        string[] targetNames = ["a.pdf", "b.docx", "c.png", "d.jpg", "e.rtf"];
+        byte[][] validHeaders =
+        [
+            "%PDF-1.7\n"u8.ToArray(),
+            [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00],
+            [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+            [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46],
+            "{\\rtf1\\ansi"u8.ToArray(),
+        ];
+
+        byte[] randomCipher = new byte[12 * 1024];
+        using (var rng = RandomNumberGenerator.Create())
+        {
+            for (int i = 0; i < targetNames.Length; i++)
+            {
+                byte[] orig = new byte[8 * 1024];
+                validHeaders[i].CopyTo(orig, 0);
+                File.WriteAllBytes(Path.Combine(tplDocs, targetNames[i]), orig);
+
+                // Ensure the first byte does not accidentally match the original magic header.
+                rng.GetBytes(randomCipher);
+                randomCipher[0] = 0xAA;
+                randomCipher[1] = 0x55;
+                File.WriteAllBytes(Path.Combine(actDocs, targetNames[i]), randomCipher);
+            }
+
+            // Also drop 12 benign newly-created PNG/ZIP files with valid headers + high entropy.
+            for (int i = 0; i < 12; i++)
+            {
+                byte[] benignMedia = new byte[12 * 1024];
+                rng.GetBytes(benignMedia);
+                byte[] hdr = (i % 2 == 0) ? validHeaders[2] : validHeaders[1];
+                hdr.CopyTo(benignMedia, 0);
+                string ext = (i % 2 == 0) ? "png" : "zip";
+                File.WriteAllBytes(Path.Combine(actDocs, $"asset_{i:00}.{ext}"), benignMedia);
+            }
+        }
+
+        OfflineDiffResult hdrDiff = VhdxOfflineDiffer.DiffDirectories(tplDir, actDir, DateTimeOffset.UtcNow.AddMinutes(-5), cancellationToken: ct);
+        Assert.NotNull(hdrDiff.DocumentHeaderLostPaths);
+        Assert.Equal(5, hdrDiff.DocumentHeaderLostPaths.Count);
+
+        var hdrEval = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var hdrAdapter = new DetectionEventAdapter(bootSeq: 1);
+        var hdrEvents = new List<OpenEvent>();
+        hdrAdapter.AdaptOfflineDiff(hdrDiff, t0.AddMinutes(1), hdrEvents);
+        AstaBatchEvaluationResult hdrRes = hdrEval.EvaluateBatch(hdrEvents);
+        Assert.Contains(hdrRes.Matches, static m => m.RuleId == "Specific.Ransomware.DiskDiffDocumentHeaderLostBurst");
+        Assert.DoesNotContain(hdrRes.Matches, static m => m.RuleId == "Specific.Ransomware.DiskDiffHighEntropyBurst");
+
+        // 3. Normalization & path fixes across GuestAgent + Service.
+        Assert.Equal(
+            @"HKLM\SYSTEM\CurrentControlSet\Services\EventLog",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\EventLog"));
+        Assert.Equal(
+            @"HKU\S-1-5-18\Software\Test",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\USER\S-1-5-18\Software\Test"));
+        Assert.Equal(
+            @"HKU\S-1-5-19\Software\Test",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\USER\S-1-5-19\Software\Test"));
+        Assert.Equal(
+            @"HKU\S-1-5-20\Software\Test",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\USER\S-1-5-20\Software\Test"));
+        Assert.Equal(
+            @"HKCU\Software\Test",
+            KernelTelemetryCollector.NormalizeRegistryPath(@"\REGISTRY\USER\S-1-5-21-100-200-1001\Software\Test"));
+
+        const string SysmonEvtx = @"C:\Windows\System32\winevt\Logs\Microsoft-Windows-Sysmon%4Operational.evtx";
+        Assert.True(KernelTelemetryCollector.ShouldFilterNoisyFilePath(SysmonEvtx, isDelete: false));
+        Assert.False(KernelTelemetryCollector.ShouldFilterNoisyFilePath(SysmonEvtx, isDelete: true));
+
+        var deviceNormalizer = new DevicePathNormalizer();
+        Assert.Equal(
+            @"\\fileserver\share\payload.exe",
+            deviceNormalizer.NormalizeDevicePath(@"\Device\Mup\fileserver\share\payload.exe", static _ => false));
+
+        const string SysmonChannelRaw = @"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Microsoft-Windows-Sysmon/Operational";
+        const string SysmonChannelExpected = @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Microsoft-Windows-Sysmon/Operational";
+        Assert.Equal(SysmonChannelExpected, TelemetryCorrelationEngine.NormalizeRegistryKeyPath(SysmonChannelRaw));
+        Assert.Equal(
+            @"HKLM\SYSTEM\CurrentControlSet\Control\Lsa",
+            TelemetryCorrelationEngine.NormalizeRegistryKeyPath(@"\REGISTRY\MACHINE\SYSTEM\ControlSet002\Control\Lsa"));
+
+        // Dynamic Plan 9 drive letter injection + forward-slash preservation in DetectionEventAdapter.
+        var plan9Adapter = new DetectionEventAdapter(bootSeq: 1);
+        plan9Adapter.RegisterPlan9SharePrefix("Z:");
+        var plan9Events = new List<OpenEvent>();
+        plan9Adapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 5,
+                Processes: [new TelemetryProcessRecord(7200, 1000, "copy.exe", @"C:\Temp\copy.exe", "copy.exe", t0, IsAlive: true, ProcessStartKey: 72000ul)],
+                Files: [new TelemetryFileEvent(1, t0.AddMilliseconds(10), "Created", @"Z:\dropped.exe", "copy.exe", 7200, 1024, null, false, ProcessStartKey: 72000ul)],
+                Registry: [new TelemetryRegistryEvent(2, t0.AddMilliseconds(20), "SetValue", SysmonChannelRaw, "Enabled", "0x00000000 (0)", "copy.exe", 7200, ProcessStartKey: 72000ul)],
+                Network: [],
+                ApiEvents: []),
+            plan9Events,
+            []);
+        OpenEvent zFileEv = Assert.Single(plan9Events, static e => e.Event == "file.create");
+        Assert.Equal("true", zFileEv.Fields["isPlan9Share"]);
+        OpenEvent sysmonRegEv = Assert.Single(plan9Events, static e => e.Event == "registry.set");
+        Assert.Equal(SysmonChannelExpected, sysmonRegEv.Fields["key"]);
+
+        // 4. JuliusScoringEngine: no hardcoded HostVerified && Critical -> Ceiling 30,
+        //    and prompt skips zero-weight Info items + sorts by Severity DESC.
+        var hostCritNoCeiling = new JuliusFindingInput(
+            RuleId: "Test.HostNonCeiling",
+            GroupKey: "g-host",
+            ExecutionTreeGroup: DetectionEventAdapter.HostAuditGroup,
+            Layer: CoreAstaRuleLayer.Specific,
+            Severity: TelemetrySignalSeverity.Critical,
+            TrustLevel: TelemetryTrustLevel.HostVerified,
+            Occurrences: 1,
+            IsStrong: false,
+            IsIrreversibleCeiling30: false,
+            IsIrreversibleCeiling45: false,
+            BaseWeight: 10.0);
+        JuliusDecisionResult hostDec = JuliusScoringEngine.EvaluateSlice(
+            new JuliusStateSnapshot(BootSeq: 1),
+            new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, [hostCritNoCeiling], 0, 0, 0, 0, 0, 0, 0, 0, false));
+        Assert.Equal(100, hostDec.State.HardCeiling);
+        Assert.True(hostDec.Slice.SafetyScore > 30);
+
+        var infoZeroWeight = new JuliusFindingInput(
+            RuleId: "Test.InfoZero",
+            GroupKey: "g-info",
+            ExecutionTreeGroup: "tree:1",
+            Layer: CoreAstaRuleLayer.Generic,
+            Severity: TelemetrySignalSeverity.Info,
+            TrustLevel: TelemetryTrustLevel.GuestReported,
+            Occurrences: 50,
+            BaseWeight: 0.0);
+        string prompt = JuliusScoringEngine.BuildZeroGuestStringDecisionInput(
+            hostDec.State,
+            new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, [infoZeroWeight, hostCritNoCeiling], 0, 0, 0, 0, 0, 0, 0, 0, false),
+            [infoZeroWeight, hostCritNoCeiling]);
+        Assert.DoesNotContain("id=Test.InfoZero", prompt, StringComparison.Ordinal);
+        Assert.Contains("id=Test.HostNonCeiling", prompt, StringComparison.Ordinal);
+
+        // 5. SQLite AggregateAttckHits skips Info-severity findings & MergeFinding preserves higher severity title/ruleId.
+        string dbPath = Path.Combine(_tempRoot, "phase1b_db_check.sqlite");
+        try
+        {
+            using var db = new SandboxTelemetryDatabase("phase1b-sbx", "Phase 1B Check", dbPath);
+            db.UpsertDetectionFindings(
+            [
+                new DetectionFindingDto("f:1:0:g1:tree:1", 1, CoreAstaRuleLayer.Generic, "Info.Rule", "g1", "tree:1", TelemetrySignalSeverity.Info, TelemetryTrustLevel.GuestReported, "Info Title", "Info detail", ["T1082"], 1, t0, t0, "cmd.exe", 100, false),
+                new DetectionFindingDto("f:1:2:g2:tree:1", 1, CoreAstaRuleLayer.Specific, "Specific.High", "g2", "tree:1", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, "High Title", "High detail", ["T1055"], 1, t0, t0, "evil.exe", 200, true),
+            ]);
+            // Re-upserting same findingId with LOWER severity must NOT overwrite higher-severity RuleId/Title/Detail!
+            db.UpsertDetectionFindings(
+            [
+                new DetectionFindingDto("f:1:2:g2:tree:1", 1, CoreAstaRuleLayer.Specific, "Specific.Lower", "g2", "tree:1", TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, "Lower Title", "Lower detail", ["T1055"], 2, t0, t0.AddSeconds(1), "evil.exe", 200, false),
+            ]);
+
+            DetectionAnalysisResponse analysis = db.GetDetectionAnalysis(new DetectionAnalysisRequest("phase1b-sbx"));
+            Assert.DoesNotContain(analysis.AttckHits, static h => h.TechniqueId == "T1082");
+            Assert.Contains(analysis.AttckHits, static h => h.TechniqueId == "T1055");
+            DetectionFindingDto persisted = Assert.Single(analysis.Findings, static f => f.FindingId == "f:1:2:g2:tree:1");
+            Assert.Equal("Specific.High", persisted.RuleId);
+            Assert.Equal("High Title", persisted.Title);
+            Assert.Equal(TelemetrySignalSeverity.High, persisted.Severity);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+        }
     }
 
     public void Dispose()

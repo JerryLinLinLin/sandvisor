@@ -4,6 +4,11 @@ using Sandvisor.Core.Storage;
 
 namespace Sandvisor.Service.Orchestration;
 
+internal sealed record OfflineDiskSignatureSnapshot(
+    string SignatureStatus,
+    bool SignatureValid,
+    string? Signer);
+
 internal sealed record OfflineDiffResult(
     IReadOnlyList<TelemetryFileEvent> Files,
     bool GuestAgentBinaryTampered = false,
@@ -12,7 +17,9 @@ internal sealed record OfflineDiffResult(
     IReadOnlyList<OfflineRegistryDiffEntry>? RegistryChanges = null,
     bool GuestAgentServiceTampered = false,
     string? GuestAgentServiceTamperDetail = null,
-    IReadOnlyDictionary<string, double>? FileEntropiesByPath = null)
+    IReadOnlyDictionary<string, double>? FileEntropiesByPath = null,
+    IReadOnlySet<string>? DocumentHeaderLostPaths = null,
+    IReadOnlyDictionary<string, OfflineDiskSignatureSnapshot>? OfflineFileSignaturesByPath = null)
 {
     public bool TryGetFileEntropy(string? guestPath, out double entropy)
     {
@@ -24,6 +31,26 @@ internal sealed record OfflineDiffResult(
         }
 
         entropy = 0.0;
+        return false;
+    }
+
+    public bool IsDocumentHeaderLost(string? guestPath)
+    {
+        return !string.IsNullOrWhiteSpace(guestPath)
+            && DocumentHeaderLostPaths is not null
+            && DocumentHeaderLostPaths.Contains(guestPath.Trim());
+    }
+
+    public bool TryGetOfflineFileSignature(string? guestPath, out OfflineDiskSignatureSnapshot? signature)
+    {
+        if (!string.IsNullOrWhiteSpace(guestPath)
+            && OfflineFileSignaturesByPath is not null
+            && OfflineFileSignaturesByPath.TryGetValue(guestPath.Trim(), out signature))
+        {
+            return true;
+        }
+
+        signature = null;
         return false;
     }
 }
@@ -47,6 +74,7 @@ internal sealed class VhdxOfflineDiffer
     private const int MaxSubdirsPerDirectory = 2_048;
     private const int MaxDirectoryDepth = 32;
     private const double ModifiedTimestampToleranceSeconds = 2.0;
+    private const double DocumentHeaderLostEntropyThreshold = 7.5;
 
     private static readonly TimeSpan s_baselineScanTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan s_activeDiffScanTimeout = TimeSpan.FromSeconds(30);
@@ -176,6 +204,7 @@ internal sealed class VhdxOfflineDiffer
         string? expectedGuestAgentSha256 = null,
         string? guestAgentServiceName = null,
         bool includeRegistryDiff = false,
+        Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
@@ -249,12 +278,17 @@ internal sealed class VhdxOfflineDiffer
         return await Task.Run(
             () =>
             {
-                (List<TelemetryFileEvent> diffFiles, Dictionary<string, double> entropiesByPath) = DiffFiles(
+                (
+                    List<TelemetryFileEvent> diffFiles,
+                    Dictionary<string, double> entropiesByPath,
+                    HashSet<string> documentHeaderLostPaths,
+                    Dictionary<string, OfflineDiskSignatureSnapshot> signaturesByPath) = DiffFiles(
                     activeMount.VolumeRootPath,
                     baselineFiles,
                     createdAfterUtc,
                     additionalExcludedPrefixes,
                     copiedInBaselineFiles,
+                    offlineSignatureInspector,
                     activeDiffTimeoutCts.Token,
                     cancellationToken);
 
@@ -262,6 +296,8 @@ internal sealed class VhdxOfflineDiffer
                     activeMount.VolumeRootPath,
                     diffFiles,
                     entropiesByPath,
+                    documentHeaderLostPaths,
+                    signaturesByPath,
                     baselineRegistrySnapshot,
                     guestAgentExecutablePath,
                     expectedGuestAgentSha256,
@@ -289,6 +325,7 @@ internal sealed class VhdxOfflineDiffer
             expectedGuestAgentSha256: null,
             guestAgentServiceName: null,
             includeRegistryDiff: false,
+            offlineSignatureInspector: null,
             cancellationToken: cancellationToken);
     }
 
@@ -302,6 +339,7 @@ internal sealed class VhdxOfflineDiffer
         string? expectedGuestAgentSha256 = null,
         string? guestAgentServiceName = null,
         bool includeRegistryDiff = false,
+        Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
@@ -326,12 +364,17 @@ internal sealed class VhdxOfflineDiffer
         using var activeDiffTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         activeDiffTimeoutCts.CancelAfter(s_activeDiffScanTimeout);
 
-        (List<TelemetryFileEvent> files, Dictionary<string, double> entropiesByPath) = DiffFiles(
+        (
+            List<TelemetryFileEvent> files,
+            Dictionary<string, double> entropiesByPath,
+            HashSet<string> documentHeaderLostPaths,
+            Dictionary<string, OfflineDiskSignatureSnapshot> signaturesByPath) = DiffFiles(
             activeRootDir,
             baselineFiles,
             createdAfterUtc,
             additionalExcludedPrefixes,
             copiedInBaselineFiles,
+            offlineSignatureInspector,
             activeDiffTimeoutCts.Token,
             cancellationToken);
 
@@ -339,6 +382,8 @@ internal sealed class VhdxOfflineDiffer
             activeRootDir,
             files,
             entropiesByPath,
+            documentHeaderLostPaths,
+            signaturesByPath,
             baselineRegistrySnapshot,
             guestAgentExecutablePath,
             expectedGuestAgentSha256,
@@ -352,6 +397,8 @@ internal sealed class VhdxOfflineDiffer
         string activeVolumeRoot,
         List<TelemetryFileEvent> files,
         Dictionary<string, double> entropiesByPath,
+        HashSet<string> documentHeaderLostPaths,
+        Dictionary<string, OfflineDiskSignatureSnapshot> signaturesByPath,
         OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot,
         string? guestAgentExecutablePath,
         string? expectedGuestAgentSha256,
@@ -405,7 +452,9 @@ internal sealed class VhdxOfflineDiffer
             RegistryChanges: registryChanges,
             GuestAgentServiceTampered: serviceTampered,
             GuestAgentServiceTamperDetail: serviceTamperDetail,
-            FileEntropiesByPath: entropiesByPath.Count > 0 ? entropiesByPath : null);
+            FileEntropiesByPath: entropiesByPath.Count > 0 ? entropiesByPath : null,
+            DocumentHeaderLostPaths: documentHeaderLostPaths.Count > 0 ? documentHeaderLostPaths : null,
+            OfflineFileSignaturesByPath: signaturesByPath.Count > 0 ? signaturesByPath : null);
     }
 
     private static OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? CaptureRegistrySnapshotBestEffort(
@@ -464,7 +513,9 @@ internal sealed class VhdxOfflineDiffer
             fullPath,
             MaxHashFileBytes,
             computeEntropy: false,
+            extensionForMagicCheck: null,
             cancellationToken,
+            out _,
             out _,
             out _);
         if (string.IsNullOrWhiteSpace(actualSha256))
@@ -657,17 +708,24 @@ internal sealed class VhdxOfflineDiffer
         }
     }
 
-    private static (List<TelemetryFileEvent> Files, Dictionary<string, double> EntropiesByPath) DiffFiles(
+    private static (
+        List<TelemetryFileEvent> Files,
+        Dictionary<string, double> EntropiesByPath,
+        HashSet<string> DocumentHeaderLostPaths,
+        Dictionary<string, OfflineDiskSignatureSnapshot> SignaturesByPath) DiffFiles(
         string activeRootDir,
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
         IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles,
+        Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector,
         CancellationToken scanToken,
         CancellationToken callerToken)
     {
         List<TelemetryFileEvent> results = [];
         var entropiesByPath = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var documentHeaderLostPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var signaturesByPath = new Dictionary<string, OfflineDiskSignatureSnapshot>(StringComparer.OrdinalIgnoreCase);
         long sequence = 0;
         long totalHashedBytes = 0;
         long totalCopiedInHashedBytes = 0;
@@ -685,9 +743,11 @@ internal sealed class VhdxOfflineDiffer
                     }
 
                     string guestPath = ToGuestPath(relativePath);
+                    string extension = fileInfo.Extension;
                     string? action = null;
                     string? precomputedSha256 = null;
                     double? precomputedEntropy = null;
+                    bool precomputedHeaderLost = false;
                     bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
 
                     // Filter unmodified host-copied input files from offline artifacts while still reporting
@@ -709,9 +769,11 @@ internal sealed class VhdxOfflineDiffer
                                     fileInfo.FullName,
                                     MaxCopiedInHashFileBytes,
                                     computeEntropy: true,
+                                    extensionForMagicCheck: extension,
                                     scanToken,
                                     out long copiedHashedBytes,
-                                    out precomputedEntropy);
+                                    out precomputedEntropy,
+                                    out precomputedHeaderLost);
                                 totalCopiedInHashedBytes += copiedHashedBytes;
 
                                 if (precomputedSha256 is not null
@@ -770,6 +832,7 @@ internal sealed class VhdxOfflineDiffer
 
                     string? sha256 = precomputedSha256;
                     double? entropy = precomputedEntropy;
+                    bool headerLost = precomputedHeaderLost;
                     if (sha256 is null
                         && !isSparse
                         && fileInfo.Length >= 0
@@ -780,15 +843,41 @@ internal sealed class VhdxOfflineDiffer
                             fileInfo.FullName,
                             MaxHashFileBytes,
                             computeEntropy: true,
+                            extensionForMagicCheck: string.Equals(action, "Modified", StringComparison.OrdinalIgnoreCase)
+                                ? extension
+                                : null,
                             scanToken,
                             out long hashedBytes,
-                            out entropy);
+                            out entropy,
+                            out headerLost);
                         totalHashedBytes += hashedBytes;
                     }
 
                     if (entropy.HasValue)
                     {
                         entropiesByPath[guestPath] = entropy.Value;
+                        if (string.Equals(action, "Modified", StringComparison.OrdinalIgnoreCase)
+                            && headerLost
+                            && entropy.Value >= DocumentHeaderLostEntropyThreshold)
+                        {
+                            documentHeaderLostPaths.Add(guestPath);
+                        }
+                    }
+
+                    if (offlineSignatureInspector is not null && IsSignablePeExtension(extension))
+                    {
+                        try
+                        {
+                            OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(fileInfo.FullName);
+                            if (sig is not null)
+                            {
+                                signaturesByPath[guestPath] = sig;
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+                        {
+                            // Keep offline diff resilient when signature verification cannot inspect a locked or malformed file.
+                        }
                     }
 
                     DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
@@ -814,7 +903,7 @@ internal sealed class VhdxOfflineDiffer
             // Bound offline diff runtime on pathological guest directory trees and return events collected so far.
         }
 
-        return (results, entropiesByPath);
+        return (results, entropiesByPath, documentHeaderLostPaths, signaturesByPath);
     }
 
     private static bool EnumerateTargetFiles(
@@ -1048,16 +1137,107 @@ internal sealed class VhdxOfflineDiffer
         return Math.Clamp(entropy, 0.0, 8.0);
     }
 
+    private static bool IsSignablePeExtension(string? extension) =>
+        !string.IsNullOrEmpty(extension)
+        && (extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".dll", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".sys", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".ocx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".cpl", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".scr", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsDocumentMagicDestroyed(string? extension, ReadOnlySpan<byte> header)
+    {
+        if (string.IsNullOrEmpty(extension) || header.Length < 4)
+        {
+            return false;
+        }
+
+        if (extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+        {
+            return header.Length < 5
+                || header[0] != (byte)'%'
+                || header[1] != (byte)'P'
+                || header[2] != (byte)'D'
+                || header[3] != (byte)'F'
+                || header[4] != (byte)'-';
+        }
+
+        if (extension.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".zip", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".odt", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".ods", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".odp", StringComparison.OrdinalIgnoreCase))
+        {
+            bool isZipMagic = header[0] == 0x50 && header[1] == 0x4B
+                && ((header[2] == 0x03 && header[3] == 0x04)
+                    || (header[2] == 0x05 && header[3] == 0x06)
+                    || (header[2] == 0x07 && header[3] == 0x08));
+            return !isZipMagic;
+        }
+
+        if (extension.Equals(".png", StringComparison.OrdinalIgnoreCase))
+        {
+            return header.Length < 8
+                || header[0] != 0x89
+                || header[1] != 0x50
+                || header[2] != 0x4E
+                || header[3] != 0x47
+                || header[4] != 0x0D
+                || header[5] != 0x0A
+                || header[6] != 0x1A
+                || header[7] != 0x0A;
+        }
+
+        if (extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+        {
+            return header[0] != 0xFF || header[1] != 0xD8 || header[2] != 0xFF;
+        }
+
+        if (extension.Equals(".rtf", StringComparison.OrdinalIgnoreCase))
+        {
+            return header.Length < 5
+                || header[0] != (byte)'{'
+                || header[1] != (byte)'\\'
+                || header[2] != (byte)'r'
+                || header[3] != (byte)'t'
+                || header[4] != (byte)'f';
+        }
+
+        if (extension.Equals(".doc", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".ppt", StringComparison.OrdinalIgnoreCase))
+        {
+            bool isOle = header[0] == 0xD0 && header[1] == 0xCF && header[2] == 0x11 && header[3] == 0xE0;
+            bool isRtf = header.Length >= 5
+                && header[0] == (byte)'{'
+                && header[1] == (byte)'\\'
+                && header[2] == (byte)'r'
+                && header[3] == (byte)'t'
+                && header[4] == (byte)'f';
+            bool isZip = header[0] == 0x50 && header[1] == 0x4B && header[2] == 0x03 && header[3] == 0x04;
+            return !isOle && !isRtf && !isZip;
+        }
+
+        return false;
+    }
+
     private static string? TryComputeFileSha256AndEntropy(
         string filePath,
         long maxBytes,
         bool computeEntropy,
+        string? extensionForMagicCheck,
         CancellationToken cancellationToken,
         out long bytesReadTotal,
-        out double? shannonEntropy)
+        out double? shannonEntropy,
+        out bool documentHeaderLost)
     {
         bytesReadTotal = 0;
         shannonEntropy = null;
+        documentHeaderLost = false;
         try
         {
             using var stream = new FileStream(
@@ -1069,6 +1249,8 @@ internal sealed class VhdxOfflineDiffer
                 FileOptions.SequentialScan);
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             Span<long> byteCounts = stackalloc long[256];
+            Span<byte> headerBytes = stackalloc byte[8];
+            int headerLength = 0;
             byte[] buffer = new byte[65536];
             while (true)
             {
@@ -1077,6 +1259,13 @@ internal sealed class VhdxOfflineDiffer
                 if (read <= 0)
                 {
                     break;
+                }
+
+                if (headerLength < headerBytes.Length)
+                {
+                    int toCopy = Math.Min(headerBytes.Length - headerLength, read);
+                    buffer.AsSpan(0, toCopy).CopyTo(headerBytes[headerLength..]);
+                    headerLength += toCopy;
                 }
 
                 bytesReadTotal += read;
@@ -1098,6 +1287,11 @@ internal sealed class VhdxOfflineDiffer
             if (computeEntropy)
             {
                 shannonEntropy = ComputeShannonEntropy(byteCounts, bytesReadTotal);
+            }
+
+            if (!string.IsNullOrEmpty(extensionForMagicCheck) && headerLength > 0)
+            {
+                documentHeaderLost = IsDocumentMagicDestroyed(extensionForMagicCheck, headerBytes[..headerLength]);
             }
 
             return Convert.ToHexStringLower(hasher.GetHashAndReset());

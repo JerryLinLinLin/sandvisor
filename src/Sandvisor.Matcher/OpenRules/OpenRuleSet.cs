@@ -251,11 +251,22 @@ public sealed class OpenRuleSet
                 _apiCorrelations.Add(rule.Index);
             }
 
-            if (rule.FileRate is not null)
+            if (rule.FileRate is { } fileRate)
             {
                 EventPlan ratePlan = Plan(rule.Event);
                 ratePlan.Add(rule, ratePlan.UsesRates ? 1 : 8);
                 ratePlan.UsesRates = true;
+                if (fileRate.ExcludeCreatedInSession)
+                {
+                    EventPlan createPlan = Plan("file.create");
+                    if (!createPlan.UsesRates)
+                    {
+                        createPlan.UsesRates = true;
+                        createPlan.Cost += 1;
+                        createPlan.SuspiciousCost += 1;
+                    }
+                }
+
                 ConditionalInputCount++;
                 continue;
             }
@@ -624,6 +635,7 @@ public sealed class OpenRuleSet
             && field is "fileName" or "stem" or "directory" or "extension" or "nameLength" or "stream")
         || (name is "file.rename" or DiskFile
             && field is "oldFileName" or "oldStem" or "oldDirectory" or "oldExtension" or "oldNameLength" or "oldStream")
+        || (name == "file.rename" && field == "extensionChanged")
         || (name is "process.start" or "script.observe" && field == "commandLength")
         || (name == "process.start" && field == "arguments");
 
@@ -631,13 +643,15 @@ public sealed class OpenRuleSet
     internal static bool AllowsInput(string name, string field) => name switch
     {
         ApiCall => field is "api" or "category" or "operation" or "outcome" or "trust"
-            or "module" or "tag" or "port" or "endpoint" or "path" or "ioctl" or "flags",
+            or "module" or "tag" or "port" or "endpoint" or "path" or "ioctl" or "flags"
+            or "isRemote" or "isPrivateIp",
         ApiSignal => field is "api" or "category" or "operation" or "outcome" or "trust" or "source",
         HostSignal => field is "signal" or "category" or "severity" or "source" or "summary"
             or "protocol" or "endpoint" or "port" or "domain" or "path" or "key" or "process" or "reason" or "blocked",
         DiskFile => field is "path" or "oldPath" or "action" or "sizeBytes" or "sha256" or "entropy"
             or "fileKind" or "managed" or "originalFileName" or "fileDescription" or "productName"
-            or "isExtractable" or "source" or "process",
+            or "isExtractable" or "source" or "process"
+            or "documentHeaderLost" or "signatureStatus" or "signatureValid" or "signer",
         DiskRegistry => field is "key" or "value" or "data" or "action" or "registryType"
             or "registryNumber" or "dataBytes" or "isPersistence" or "source" or "process",
         ProcessCpu => field is "process" or "imagePath" or "cpuPercent" or "sustainedSeconds"
@@ -651,7 +665,10 @@ public sealed class OpenRuleSet
         "module.load" => field is "path" or "signer" or "signatureStatus" or "originalFileName" or "imageSha256"
             or "signatureType" or "signatureValid" or "removableVolume",
         "script.observe" => field is "path" or "interpreter" or "content" or "commandLine",
-        "file.read" or "file.write" or "file.create" or "file.delete" or "file.rename" =>
+        "file.read" =>
+            field is "sizeBytes" or "sha256" or "fileKind" or "managed" or "originalFileName" or "fileDescription"
+                or "productName" or "productVersion" or "fileVersion" or "isPlan9Share" or "isOwningBrowser",
+        "file.write" or "file.create" or "file.delete" or "file.rename" =>
             field is "sizeBytes" or "sha256" or "fileKind" or "managed" or "originalFileName" or "fileDescription"
                 or "productName" or "productVersion" or "fileVersion" or "isPlan9Share",
         "network.observe" => field is "blocked" or "bytesSent" or "isPrivateIp" or "direction" or "source",
