@@ -301,6 +301,7 @@
                           Classes.Unmonitored="{Binding IsUnmonitored}"
                           Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
                           CommandParameter="{Binding}"
+                          ContextRequested="OnSpecimenContextRequested"
                           ToolTip.Tip="{Binding SpecimenTooltip}">
                     <StackPanel Spacing="0" HorizontalAlignment="Stretch">
                       <Panel Classes="SpecimenIconHost"
@@ -389,7 +390,7 @@
                           Classes.Unmonitored="{Binding IsUnmonitored}"
                           Classes.EditSelected="{Binding IsSelectedForEdit}"
                           Click="OnStoppedSpecimenClick"
-                          ContextRequested="OnStoppedSpecimenContextRequested"
+                          ContextRequested="OnSpecimenContextRequested"
                           ToolTip.Tip="{Binding SpecimenTooltip}">
                     <Panel HorizontalAlignment="Stretch">
                       <Border Classes="OverviewEditCheckBox"

@@ -1751,5 +1751,20 @@
   "Update.NotesSectionPerformance": "Performance",
   "Update.NotesSectionFixed": "Fixed",
   "Update.NotesSectionSecurity": "Security",
-  "Update.NotesSectionGeneral": "What's new"
+  "Update.NotesSectionGeneral": "What's new",
+  "Sandboxes.MenuOpenInInspector": "Open in Inspector",
+  "Library.MenuManageSoftware": "Manage software…",
+  "Activity.MenuCopyEntry": "Copy entry",
+  "Inspector.MenuCopyPath": "Copy path",
+  "Inspector.MenuCopyCommandLine": "Copy command line",
+  "Inspector.MenuCopyKeyPath": "Copy registry path",
+  "Inspector.MenuCopyDestination": "Copy destination",
+  "Inspector.MenuCopyApiCall": "Copy API call",
+  "Inspector.MenuCopySummary": "Copy summary",
+  "Inspector.MenuCopySha256": "Copy SHA-256",
+  "Inspector.MenuFilterByProcess": "Filter by this process",
+  "Inspector.MenuViewProcessFiles": "View process file events",
+  "Inspector.MenuViewProcessNetwork": "View process network events",
+  "Inspector.MenuViewProcessApi": "View process API calls",
+  "Inspector.MenuExtractArtifact": "Extract artifact"
 }

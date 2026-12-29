@@ -1,0 +1,326 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:conv="clr-namespace:Avalonia.Controls.Converters;assembly=Avalonia.Controls"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls">
+
+  <Styles.Resources>
+    <conv:PlatformKeyGestureConverter x:Key="MenuKeyGestureConverter" />
+  </Styles.Resources>
+
+  <!-- Unified Proposal B (Apple Pro Blue Accent Pill) ContextMenu Surface -->
+  <Style Selector="ContextMenu">
+    <Setter Property="WindowManagerAddShadowHint" Value="False" />
+    <Setter Property="ClipToBounds" Value="False" />
+    <Setter Property="Background" Value="{DynamicResource MenuBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource MenuBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="11" />
+    <Setter Property="Padding" Value="5" />
+    <Setter Property="Margin" Value="20,12,20,28" />
+    <Setter Property="MinWidth" Value="168" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Name="PART_MenuChrome"
+                Background="{TemplateBinding Background}"
+                BorderBrush="{TemplateBinding BorderBrush}"
+                BorderThickness="{TemplateBinding BorderThickness}"
+                CornerRadius="{TemplateBinding CornerRadius}"
+                Padding="{TemplateBinding Padding}"
+                BoxShadow="{DynamicResource MenuShadow}">
+          <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <ItemsPresenter Name="PART_ItemsPresenter"
+                            ItemsPanel="{TemplateBinding ItemsPanel}"
+                            Grid.IsSharedSizeScope="True"
+                            KeyboardNavigation.TabNavigation="Continue" />
+          </ScrollViewer>
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+
+  <!-- Unified Proposal B Surface for MenuFlyoutPresenter (TextBox, SelectableTextBlock, ScrollBar & MenuFlyout) -->
+  <Style Selector="MenuFlyoutPresenter">
+    <Setter Property="ClipToBounds" Value="False" />
+    <Setter Property="Background" Value="{DynamicResource MenuBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource MenuBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="11" />
+    <Setter Property="Padding" Value="5" />
+    <Setter Property="Margin" Value="20,12,20,28" />
+    <Setter Property="MinWidth" Value="156" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Name="PART_MenuChrome"
+                Background="{TemplateBinding Background}"
+                BorderBrush="{TemplateBinding BorderBrush}"
+                BorderThickness="{TemplateBinding BorderThickness}"
+                CornerRadius="{TemplateBinding CornerRadius}"
+                Padding="{TemplateBinding Padding}"
+                BoxShadow="{DynamicResource MenuShadow}">
+          <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <ItemsPresenter Name="PART_ItemsPresenter"
+                            ItemsPanel="{TemplateBinding ItemsPanel}"
+                            Grid.IsSharedSizeScope="True"
+                            KeyboardNavigation.TabNavigation="Continue" />
+          </ScrollViewer>
+        </Border>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+
+  <!-- Unified Proposal B MenuItem (Concentric 6px Pill Inside 11px Chrome) -->
+  <Style Selector="ContextMenu MenuItem, MenuFlyoutPresenter MenuItem">
+    <Setter Property="MinHeight" Value="29" />
+    <Setter Property="Padding" Value="9,4" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="FocusAdorner" Value="{x:Null}" />
+    <Setter Property="Cursor" Value="Hand" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Panel>
+          <Border Name="PART_LayoutRoot"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  CornerRadius="{TemplateBinding CornerRadius}"
+                  Padding="{TemplateBinding Padding}"
+                  MinHeight="{TemplateBinding MinHeight}">
+            <Grid VerticalAlignment="Center">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" SharedSizeGroup="MenuItemIcon" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" SharedSizeGroup="MenuItemIGT" />
+                <ColumnDefinition Width="Auto" SharedSizeGroup="MenuItemArrow" />
+              </Grid.ColumnDefinitions>
+
+              <!-- Col 0: Optional Icon or Check/Radio Toggle Indicator (Zero Indent When Menu Has No Icons) -->
+              <Panel Grid.Column="0" VerticalAlignment="Center">
+                <ContentPresenter Name="PART_IconPresenter"
+                                  Width="14"
+                                  Height="14"
+                                  Margin="0,0,8,0"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  HorizontalContentAlignment="Center"
+                                  VerticalContentAlignment="Center"
+                                  Content="{TemplateBinding Icon}"
+                                  IsVisible="False" />
+
+                <Panel Name="PART_ToggleSlot"
+                       Width="14"
+                       Height="14"
+                       Margin="0,0,8,0"
+                       VerticalAlignment="Center"
+                       IsVisible="False">
+                  <controls:SvgIcon Name="PART_ToggleCheck"
+                                    Kind="Check"
+                                    IconSize="13"
+                                    StrokeThickness="2.1"
+                                    Foreground="{DynamicResource InkSecondaryBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    IsVisible="False" />
+                  <Ellipse Name="PART_RadioDot"
+                           Width="6"
+                           Height="6"
+                           Fill="{DynamicResource InkSecondaryBrush}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           IsVisible="False" />
+                </Panel>
+              </Panel>
+
+              <!-- Col 1: Header Label -->
+              <ContentPresenter Name="PART_HeaderPresenter"
+                                Grid.Column="1"
+                                Content="{TemplateBinding Header}"
+                                ContentTemplate="{TemplateBinding HeaderTemplate}"
+                                RecognizesAccessKey="True"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Center" />
+
+              <!-- Col 2: Optional Input Gesture (e.g., Ctrl+C) -->
+              <TextBlock Name="PART_InputGestureText"
+                         Grid.Column="2"
+                         Text="{TemplateBinding InputGesture, Converter={StaticResource MenuKeyGestureConverter}}"
+                         FontSize="11.5"
+                         Foreground="{DynamicResource InkMutedBrush}"
+                         Margin="18,0,0,0"
+                         VerticalAlignment="Center"
+                         IsVisible="{TemplateBinding InputGesture, Converter={x:Static ObjectConverters.IsNotNull}}" />
+
+              <!-- Col 3: Optional Submenu Chevron (Hidden via :empty) -->
+              <controls:SvgIcon Name="PART_RightArrow"
+                                Grid.Column="3"
+                                Kind="ChevronRight"
+                                IconSize="12"
+                                StrokeThickness="1.75"
+                                Margin="10,0,-2,0"
+                                Foreground="{DynamicResource InkMutedBrush}"
+                                VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+
+          <Popup Name="PART_Popup"
+                 WindowManagerAddShadowHint="False"
+                 Placement="RightEdgeAlignedTop"
+                 IsLightDismissEnabled="False"
+                 IsOpen="{TemplateBinding IsSubMenuOpen, Mode=TwoWay}">
+            <Border Margin="20,12,20,28"
+                    MinWidth="168"
+                    Background="{DynamicResource MenuBgBrush}"
+                    BorderBrush="{DynamicResource MenuBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="11"
+                    Padding="5"
+                    BoxShadow="{DynamicResource MenuShadow}">
+              <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                            VerticalScrollBarVisibility="Auto">
+                <ItemsPresenter Name="PART_ItemsPresenter"
+                                ItemsPanel="{TemplateBinding ItemsPanel}"
+                                Grid.IsSharedSizeScope="True" />
+              </ScrollViewer>
+            </Border>
+          </Popup>
+        </Panel>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+
+  <!-- Uniform Lucide Outline Icon Sizing & Quiet Neutral Ink -->
+  <Style Selector="ContextMenu MenuItem > controls|SvgIcon, MenuFlyoutPresenter MenuItem > controls|SvgIcon">
+    <Setter Property="IconSize" Value="14" />
+    <Setter Property="StrokeThickness" Value="1.65" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+
+  <!-- Show Icon Slot Strictly When Icon Is Present (and Not Toggle/Radio) -->
+  <Style Selector="ContextMenu MenuItem:icon:not(:toggle):not(:radio) /template/ ContentPresenter#PART_IconPresenter, MenuFlyoutPresenter MenuItem:icon:not(:toggle):not(:radio) /template/ ContentPresenter#PART_IconPresenter">
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+
+  <!-- CheckBox & Radio Toggle States -->
+  <Style Selector="ContextMenu MenuItem:toggle /template/ Panel#PART_ToggleSlot, MenuFlyoutPresenter MenuItem:toggle /template/ Panel#PART_ToggleSlot, ContextMenu MenuItem:radio /template/ Panel#PART_ToggleSlot, MenuFlyoutPresenter MenuItem:radio /template/ Panel#PART_ToggleSlot">
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:toggle:checked /template/ controls|SvgIcon#PART_ToggleCheck, MenuFlyoutPresenter MenuItem:toggle:checked /template/ controls|SvgIcon#PART_ToggleCheck">
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:radio:checked /template/ Ellipse#PART_RadioDot, MenuFlyoutPresenter MenuItem:radio:checked /template/ Ellipse#PART_RadioDot">
+    <Setter Property="IsVisible" Value="True" />
+  </Style>
+
+  <!-- Hide Submenu Chevron When MenuItem Has No Child Items -->
+  <Style Selector="ContextMenu MenuItem:empty /template/ controls|SvgIcon#PART_RightArrow, MenuFlyoutPresenter MenuItem:empty /template/ controls|SvgIcon#PART_RightArrow">
+    <Setter Property="IsVisible" Value="False" />
+  </Style>
+
+  <!-- Apple Pro Blue Active Pill (Strictly :selected:not(:disabled) — Zero Double Pill On Keyboard Nav) -->
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled) /template/ Border#PART_LayoutRoot, MenuFlyoutPresenter MenuItem:selected:not(:disabled) /template/ Border#PART_LayoutRoot">
+    <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled), MenuFlyoutPresenter MenuItem:selected:not(:disabled)">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled) > TextBlock, MenuFlyoutPresenter MenuItem:selected:not(:disabled) > TextBlock, ContextMenu MenuItem:selected:not(:disabled) /template/ ContentPresenter#PART_HeaderPresenter TextBlock, MenuFlyoutPresenter MenuItem:selected:not(:disabled) /template/ ContentPresenter#PART_HeaderPresenter TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled) > controls|SvgIcon, MenuFlyoutPresenter MenuItem:selected:not(:disabled) > controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled) /template/ controls|SvgIcon#PART_ToggleCheck, MenuFlyoutPresenter MenuItem:selected:not(:disabled) /template/ controls|SvgIcon#PART_ToggleCheck">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled) /template/ Ellipse#PART_RadioDot, MenuFlyoutPresenter MenuItem:selected:not(:disabled) /template/ Ellipse#PART_RadioDot">
+    <Setter Property="Fill" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled) /template/ controls|SvgIcon#PART_RightArrow, MenuFlyoutPresenter MenuItem:selected:not(:disabled) /template/ controls|SvgIcon#PART_RightArrow">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem:selected:not(:disabled) /template/ TextBlock#PART_InputGestureText, MenuFlyoutPresenter MenuItem:selected:not(:disabled) /template/ TextBlock#PART_InputGestureText">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+    <Setter Property="Opacity" Value="0.85" />
+  </Style>
+
+  <!-- Global Danger MenuItem Styling (WCAG AA Contrast in Both Light & Dark) -->
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem, MenuFlyoutPresenter MenuItem.DangerMenuItem">
+    <Setter Property="Foreground" Value="{DynamicResource MenuDangerFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem > TextBlock, MenuFlyoutPresenter MenuItem.DangerMenuItem > TextBlock, ContextMenu MenuItem.DangerMenuItem /template/ ContentPresenter#PART_HeaderPresenter TextBlock, MenuFlyoutPresenter MenuItem.DangerMenuItem /template/ ContentPresenter#PART_HeaderPresenter TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource MenuDangerFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem > controls|SvgIcon, MenuFlyoutPresenter MenuItem.DangerMenuItem > controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource MenuDangerFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem /template/ controls|SvgIcon#PART_RightArrow, MenuFlyoutPresenter MenuItem.DangerMenuItem /template/ controls|SvgIcon#PART_RightArrow">
+    <Setter Property="Foreground" Value="{DynamicResource MenuDangerFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem:selected:not(:disabled) /template/ Border#PART_LayoutRoot, MenuFlyoutPresenter MenuItem.DangerMenuItem:selected:not(:disabled) /template/ Border#PART_LayoutRoot">
+    <Setter Property="Background" Value="{DynamicResource MenuDangerHoverBgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem:selected:not(:disabled), MenuFlyoutPresenter MenuItem.DangerMenuItem:selected:not(:disabled)">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem:selected:not(:disabled) > TextBlock, MenuFlyoutPresenter MenuItem.DangerMenuItem:selected:not(:disabled) > TextBlock, ContextMenu MenuItem.DangerMenuItem:selected:not(:disabled) /template/ ContentPresenter#PART_HeaderPresenter TextBlock, MenuFlyoutPresenter MenuItem.DangerMenuItem:selected:not(:disabled) /template/ ContentPresenter#PART_HeaderPresenter TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem:selected:not(:disabled) > controls|SvgIcon, MenuFlyoutPresenter MenuItem.DangerMenuItem:selected:not(:disabled) > controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem:selected:not(:disabled) /template/ controls|SvgIcon#PART_RightArrow, MenuFlyoutPresenter MenuItem.DangerMenuItem:selected:not(:disabled) /template/ controls|SvgIcon#PART_RightArrow">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+  </Style>
+  <Style Selector="ContextMenu MenuItem.DangerMenuItem:selected:not(:disabled) /template/ TextBlock#PART_InputGestureText, MenuFlyoutPresenter MenuItem.DangerMenuItem:selected:not(:disabled) /template/ TextBlock#PART_InputGestureText">
+    <Setter Property="Foreground" Value="{DynamicResource AccentFgBrush}" />
+    <Setter Property="Opacity" Value="0.85" />
+  </Style>
+
+  <!-- Disabled MenuItem State -->
+  <Style Selector="ContextMenu MenuItem:disabled, MenuFlyoutPresenter MenuItem:disabled">
+    <Setter Property="Opacity" Value="0.42" />
+    <Setter Property="Cursor" Value="Arrow" />
+  </Style>
+
+  <!-- Inset Hairline Separators (Both <Separator /> and Header="-" MenuItem:separator) -->
+  <Style Selector="ContextMenu Separator, MenuFlyoutPresenter Separator">
+    <Setter Property="Height" Value="1" />
+    <Setter Property="Margin" Value="9,4" />
+    <Setter Property="Background" Value="{DynamicResource MenuSeparatorBrush}" />
+    <Setter Property="Focusable" Value="False" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Height="{TemplateBinding Height}"
+                Background="{TemplateBinding Background}" />
+      </ControlTemplate>
+    </Setter>
+  </Style>
+
+  <Style Selector="ContextMenu MenuItem:separator, MenuFlyoutPresenter MenuItem:separator">
+    <Setter Property="MinHeight" Value="9" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Focusable" Value="False" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Border Height="1"
+                Margin="9,4"
+                Background="{DynamicResource MenuSeparatorBrush}" />
+      </ControlTemplate>
+    </Setter>
+  </Style>
+</Styles>

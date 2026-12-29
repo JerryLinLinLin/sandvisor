@@ -5,6 +5,8 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Sandvisor.App.Localization;
 using Sandvisor.App.ViewModels;
 using Sandvisor.UI.Controls;
@@ -16,11 +18,13 @@ public sealed partial class SandboxesView : UserControl
     private const double NarrowHeaderActionsCollapseThreshold = 420.0;
 
     private readonly EntranceTransitionRunner _tabTransitionRunner = new();
+    private readonly ContextMenuSession _contextMenuSession;
     private SandboxesViewModel? _wiredViewModel;
 
     public SandboxesView()
     {
         InitializeComponent();
+        _contextMenuSession = new ContextMenuSession(this);
         DataContextChanged += OnDataContextChanged;
         SelectedSandboxHeaderTitle.PropertyChanged += OnHeaderTitlePropertyChanged;
         SelectedSandboxHeaderGrid.SizeChanged += OnHeaderGridSizeChanged;
@@ -101,6 +105,153 @@ public sealed partial class SandboxesView : UserControl
         double headerWidth = SelectedSandboxHeaderGrid.Bounds.Width;
         bool collapseActions = isEditing && headerWidth is > 0.0 and < NarrowHeaderActionsCollapseThreshold;
         SelectedSandboxHeaderActions.IsVisible = !collapseActions;
+    }
+
+    private void OnSandboxItemContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not Button { DataContext: SandboxListItemViewModel item } button
+            || DataContext is not SandboxesViewModel vm)
+        {
+            return;
+        }
+
+        string? pendingRenameSandboxId = null;
+        var items = new List<object>(11)
+        {
+            ContextMenuFactory.CreateItem(
+                item.IsRunning ? Loc.Instance.SandboxesLaunchFocusTooltip : Loc.Instance.SandboxesLaunch,
+                IconKind.Play,
+                () => _ = vm.LaunchSandboxItemAsync(item),
+                isEnabled: vm.CanLaunch(item)),
+        };
+
+        if (item.IsRunning)
+        {
+            items.Add(ContextMenuFactory.CreateItem(
+                item.IsAgentUnresponsive ? Loc.Instance.AgentForceStopTooltip : Loc.Instance.SandboxesStop,
+                IconKind.Stop,
+                () => _ = vm.StopSandboxItemAsync(item),
+                isDanger: item.IsAgentUnresponsive,
+                isEnabled: vm.CanStop(item)));
+        }
+
+        if (item.IsPersistentProfile && item.IsRunning)
+        {
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.SandboxesHibernateTooltip,
+                IconKind.Moon,
+                () => _ = vm.HibernateSandboxItemAsync(item),
+                isEnabled: vm.CanHibernate(item)));
+        }
+
+        ContextMenuFactory.AddSeparatorIfNeeded(items);
+
+        if (item.IsPersistentProfile)
+        {
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.SandboxesCreateSnapshotTooltip,
+                IconKind.Clock,
+                () => _ = vm.CreateSnapshotForSandboxItemAsync(item, useSelectedDraftName: false),
+                isEnabled: vm.CanSnapshot(item)));
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.SandboxesCompactTooltip,
+                IconKind.Archive,
+                () => _ = vm.CompactSandboxItemAsync(item),
+                isEnabled: vm.CanCompact(item)));
+        }
+
+        items.Add(ContextMenuFactory.CreateItem(
+            Loc.Instance.SandboxesMenuOpenInInspector,
+            IconKind.Activity,
+            () => vm.OpenSandboxItemInInspector(item)));
+
+        items.Add(ContextMenuFactory.CreateItem(
+            Loc.Instance.InspectorMenuRename,
+            IconKind.Edit,
+            () =>
+            {
+                if (!vm.CanRename(item))
+                {
+                    return;
+                }
+
+                vm.SelectSandboxCommand.Execute(item);
+                pendingRenameSandboxId = item.Id;
+            },
+            isEnabled: vm.CanRename(item)));
+
+        if (item.IsPersistentProfile || item.IsOutdated)
+        {
+            ContextMenuFactory.AddSeparatorIfNeeded(items);
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.SandboxesDelete,
+                IconKind.Trash,
+                () => vm.RequestDeleteSandboxItem(item),
+                isDanger: true,
+                isEnabled: vm.CanDelete(item)));
+        }
+
+        _contextMenuSession.Show(
+            button,
+            e,
+            items,
+            onClosed: () =>
+            {
+                if (string.IsNullOrEmpty(pendingRenameSandboxId))
+                {
+                    return;
+                }
+
+                string targetId = pendingRenameSandboxId;
+                pendingRenameSandboxId = null;
+                Dispatcher.UIThread.Post(
+                    () =>
+                    {
+                        if (string.Equals(SelectedSandboxHeaderTitle.EntityKey as string, targetId, StringComparison.OrdinalIgnoreCase)
+                            && SelectedSandboxHeaderTitle.IsAttachedToVisualTree()
+                            && SelectedSandboxHeaderTitle.IsEffectivelyVisible
+                            && SelectedSandboxHeaderTitle.IsEditable
+                            && !SelectedSandboxHeaderTitle.IsEditing)
+                        {
+                            SandboxDetailScrollViewer.Offset = new Vector(SandboxDetailScrollViewer.Offset.X, 0);
+                            SelectedSandboxHeaderTitle.BringIntoView();
+                            SelectedSandboxHeaderTitle.BeginEdit();
+                        }
+                    },
+                    DispatcherPriority.Input);
+            });
+    }
+
+    private void OnSnapshotRowContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        if (ContextMenuFactory.IsInsideTextBox(e.Source))
+        {
+            return;
+        }
+
+        if (sender is not Border { DataContext: SnapshotItemViewModel snapshot } rowBorder
+            || DataContext is not SandboxesViewModel vm)
+        {
+            return;
+        }
+
+        var items = new List<object>(3)
+        {
+            ContextMenuFactory.CreateItem(
+                Loc.Instance.SandboxesRestoreSnapshotTooltip,
+                IconKind.Restore,
+                () => vm.RequestRestoreSnapshotCommand.Execute(snapshot),
+                isEnabled: vm.CanSnapshotSelected),
+        };
+        ContextMenuFactory.AddSeparatorIfNeeded(items);
+        items.Add(ContextMenuFactory.CreateItem(
+            Loc.Instance.SandboxesDeleteSnapshotTooltip,
+            IconKind.Trash,
+            () => vm.RequestDeleteSnapshotCommand.Execute(snapshot),
+            isDanger: true,
+            isEnabled: vm.CanSnapshotSelected));
+
+        _contextMenuSession.Show(rowBorder, e, items);
     }
 
     private void OnSandboxTitleRenameRequested(object? sender, InlineRenameRequestedEventArgs e)

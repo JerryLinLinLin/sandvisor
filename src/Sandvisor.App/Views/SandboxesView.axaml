@@ -77,7 +77,8 @@
                         HorizontalScrollBarVisibility="Disabled"
                         VerticalScrollBarVisibility="Auto">
             <Panel>
-              <ItemsControl ItemsSource="{Binding Sandboxes}"
+              <ItemsControl x:Name="SandboxListExpandedItemsControl"
+                            ItemsSource="{Binding Sandboxes}"
                             IsVisible="{Binding IsSandboxListExpanded}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:SandboxListItemViewModel">
@@ -86,6 +87,7 @@
                             Classes.Dimmed="{Binding IsDimmed}"
                             Command="{Binding $parent[UserControl].((vm:SandboxesViewModel)DataContext).SelectSandboxCommand}"
                             CommandParameter="{Binding}"
+                            ContextRequested="OnSandboxItemContextRequested"
                             ToolTip.Tip="{Binding ListItemTooltip}">
                       <StackPanel Spacing="3">
                         <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
@@ -193,7 +195,8 @@
                 </ItemsControl.ItemTemplate>
               </ItemsControl>
 
-              <ItemsControl ItemsSource="{Binding Sandboxes}"
+              <ItemsControl x:Name="SandboxListCollapsedItemsControl"
+                            ItemsSource="{Binding Sandboxes}"
                             IsVisible="{Binding IsSandboxListCollapsed}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:SandboxListItemViewModel">
@@ -202,6 +205,7 @@
                             Classes.Dimmed="{Binding IsDimmed}"
                             Command="{Binding $parent[UserControl].((vm:SandboxesViewModel)DataContext).SelectSandboxCommand}"
                             CommandParameter="{Binding}"
+                            ContextRequested="OnSandboxItemContextRequested"
                             ToolTip.Tip="{Binding ListItemTooltip}">
                       <Panel Width="15"
                              Height="15"
@@ -271,7 +275,8 @@
     </Panel>
 
     <!-- RIGHT DETAIL WORKSPACE (Independent Scroll Across Full Remaining Width & Height) -->
-    <ScrollViewer Grid.Column="1"
+    <ScrollViewer x:Name="SandboxDetailScrollViewer"
+                  Grid.Column="1"
                   HorizontalScrollBarVisibility="Disabled"
                   VerticalScrollBarVisibility="Auto">
       <Border Padding="28,24,32,32">
@@ -1848,10 +1853,12 @@
                      IsVisible="{Binding ShowEmptySnapshotsHint}" />
 
           <Border Classes="FlatListHeader" IsVisible="{Binding HasSnapshots}">
-            <ItemsControl ItemsSource="{Binding EditSnapshots}">
+            <ItemsControl x:Name="SnapshotsItemsControl" ItemsSource="{Binding EditSnapshots}">
               <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="vm:SnapshotItemViewModel">
-                  <Border Classes="PropRow">
+                  <Border Classes="PropRow"
+                          Background="Transparent"
+                          ContextRequested="OnSnapshotRowContextRequested">
                     <Grid ColumnDefinitions="*,Auto">
                       <StackPanel Grid.Column="0"
                                   Spacing="2"

@@ -7,6 +7,8 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Sandvisor.App.Localization;
+using Sandvisor.App.Views;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Controls;
 
@@ -295,8 +297,7 @@ public sealed class BehaviorGraphCanvas : Control
     private bool _isWindowDeactivated;
     private bool _isWindowMinimized;
     private BehaviorGraphNode? _draggedNode;
-    private BehaviorGraphNode? _contextMenuNode;
-    private ContextMenu? _contextMenu;
+    private readonly ContextMenuSession _contextMenuSession;
     private Point _nodePressStartScreen;
     private bool _didDragNode;
     private Vector _dragOffsetWorld;
@@ -353,6 +354,7 @@ public sealed class BehaviorGraphCanvas : Control
     public BehaviorGraphCanvas()
     {
         ClipToBounds = true;
+        _contextMenuSession = new ContextMenuSession(this);
     }
 
     public BehaviorGraphModel? Graph
@@ -511,13 +513,7 @@ public sealed class BehaviorGraphCanvas : Control
             _topLevel = null;
         }
 
-        if (_contextMenu is not null)
-        {
-            _contextMenu.Close();
-            _contextMenu = null;
-        }
-
-        _contextMenuNode = null;
+        _contextMenuSession.Close();
         _draggedNode = null;
         _didDragNode = false;
         _isPanning = false;
@@ -566,7 +562,6 @@ public sealed class BehaviorGraphCanvas : Control
         if (props.IsRightButtonPressed)
         {
             BehaviorGraphNode? rightHit = HitTestNode(pos);
-            _contextMenuNode = rightHit;
             if (rightHit is not null)
             {
                 SelectedNodeId = rightHit.Id;
@@ -775,43 +770,32 @@ public sealed class BehaviorGraphCanvas : Control
 
     private void OpenContextMenu(BehaviorGraphNode? targetNode)
     {
-        _contextMenu?.Close();
-
-        var items = new List<object>(3);
+        var items = new List<object>(4);
         if (targetNode is not null)
         {
-            var locateItem = new MenuItem { Header = Loc.Instance.InspectorGraphContextLocateInEvents };
-            locateItem.Click += (_, _) =>
-            {
-                if (_contextMenuNode is not null)
-                {
-                    NodeLocateRequested?.Invoke(_contextMenuNode);
-                }
-            };
-            items.Add(locateItem);
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.InspectorGraphContextLocateInEvents,
+                IconKind.Search,
+                () => NodeLocateRequested?.Invoke(targetNode)));
 
-            var copyItem = new MenuItem { Header = Loc.Instance.InspectorDetailCopy };
-            copyItem.Click += (_, _) =>
-            {
-                if (_contextMenuNode is not null)
-                {
-                    NodeCopyRequested?.Invoke(_contextMenuNode);
-                }
-            };
-            items.Add(copyItem);
-            items.Add(new Separator());
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.InspectorDetailCopy,
+                IconKind.Copy,
+                () => NodeCopyRequested?.Invoke(targetNode)));
+
+            ContextMenuFactory.AddSeparatorIfNeeded(items);
         }
 
-        var resetItem = new MenuItem { Header = Loc.Instance.InspectorGraphResetLayout };
-        resetItem.Click += (_, _) =>
-        {
-            ResetLayout();
-            LayoutResetRequested?.Invoke();
-        };
-        items.Add(resetItem);
+        items.Add(ContextMenuFactory.CreateItem(
+            Loc.Instance.InspectorGraphResetLayout,
+            IconKind.RotateCcw,
+            () =>
+            {
+                ResetLayout();
+                LayoutResetRequested?.Invoke();
+            }));
 
-        _contextMenu = new ContextMenu { ItemsSource = items };
-        _contextMenu.Open(this);
+        _contextMenuSession.ShowAtPointer(this, items);
     }
 
     private void ApplyZoomAtPoint(Point screenAnchor, double targetZoom)
@@ -1061,6 +1045,7 @@ public sealed class BehaviorGraphCanvas : Control
 
     private void OnGraphChanged()
     {
+        _contextMenuSession.Close();
         BehaviorGraphNode? previousDragged = _draggedNode;
         string? previousDraggedId = previousDragged?.Id;
         string? previousHoveredId = _hoveredNodeId;

@@ -6,7 +6,9 @@ using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Sandvisor.App.Localization;
 using Sandvisor.App.ViewModels;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Views;
 
@@ -15,6 +17,7 @@ public sealed partial class ActivityView : UserControl
     private const double LazyLoadThresholdPixels = 160.0;
     private const int MaxConsecutiveShortViewportAutoFills = 3;
 
+    private readonly ContextMenuSession _contextMenuSession;
     private ActivityViewModel? _wiredViewModel;
     private ScrollViewer? _scrollViewer;
     private bool _isCompensatingHeadPrepend;
@@ -25,6 +28,7 @@ public sealed partial class ActivityView : UserControl
     public ActivityView()
     {
         InitializeComponent();
+        _contextMenuSession = new ContextMenuSession(this);
         DataContextChanged += OnDataContextChanged;
         AttachedToVisualTree += OnAttachedToVisualTree;
         DetachedFromVisualTree += OnDetachedFromVisualTree;
@@ -227,6 +231,46 @@ public sealed partial class ActivityView : UserControl
         {
             await topLevel.Clipboard.SetTextAsync(text);
         }
+    }
+
+    private void OnActivityListContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        if (DataContext is not ActivityViewModel vm || e.Source is not Visual sourceVisual)
+        {
+            return;
+        }
+
+        Border? rowBorder = sourceVisual
+            .GetSelfAndVisualAncestors()
+            .OfType<Border>()
+            .FirstOrDefault(static border => border.Classes.Contains("ActivityRow"));
+        if (rowBorder is null && !e.TryGetPosition(ActivityListBox, out _))
+        {
+            rowBorder = sourceVisual
+                .FindAncestorOfType<ListBoxItem>(includeSelf: true)?
+                .GetVisualDescendants()
+                .OfType<Border>()
+                .FirstOrDefault(static border => border.Classes.Contains("ActivityRow"));
+        }
+
+        if (rowBorder is not { DataContext: ActivityTimelineItemViewModel entry })
+        {
+            return;
+        }
+
+        var items = new List<object>(2)
+        {
+            ContextMenuFactory.CreateItem(
+                Loc.Instance.StatusPopoverViewDetails,
+                IconKind.Info,
+                () => vm.SelectEntryCommand.Execute(entry)),
+            ContextMenuFactory.CreateItem(
+                Loc.Instance.ActivityMenuCopyEntry,
+                IconKind.Copy,
+                () => _ = vm.CopyEntryAsync(entry)),
+        };
+
+        _contextMenuSession.Show(rowBorder, e, items);
     }
 
     private void OnActivityRowPointerPressed(object? sender, PointerPressedEventArgs e)

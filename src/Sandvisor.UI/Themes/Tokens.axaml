@@ -68,6 +68,12 @@
           <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#66D97706" />
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
           <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
+          <SolidColorBrush x:Key="MenuBgBrush" Color="#FCFDFF" />
+          <SolidColorBrush x:Key="MenuBorderBrush" Color="#1C0F172A" />
+          <SolidColorBrush x:Key="MenuSeparatorBrush" Color="#E5E8EE" />
+          <SolidColorBrush x:Key="MenuDangerFgBrush" Color="#DC2626" />
+          <SolidColorBrush x:Key="MenuDangerHoverBgBrush" Color="#DC2626" />
+          <BoxShadows x:Key="MenuShadow">0 8 20 -4 #2E0F172A, 0 2 6 0 #170F172A</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
           <BoxShadows x:Key="InlineTitleFocusRingShadow">0 0 0 2.5 #290066CC</BoxShadows>
           <BoxShadows x:Key="InlineTitleErrorRingShadow">0 0 0 2.5 #26DC2626</BoxShadows>
@@ -144,6 +150,12 @@
           <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#66D97706" />
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#61DC2626" />
           <BoxShadows x:Key="ToastShadow">0 10 28 -4 #2E0F172A, 0 2 8 0 #180F172A</BoxShadows>
+          <SolidColorBrush x:Key="MenuBgBrush" Color="#FCFDFF" />
+          <SolidColorBrush x:Key="MenuBorderBrush" Color="#1C0F172A" />
+          <SolidColorBrush x:Key="MenuSeparatorBrush" Color="#E5E8EE" />
+          <SolidColorBrush x:Key="MenuDangerFgBrush" Color="#DC2626" />
+          <SolidColorBrush x:Key="MenuDangerHoverBgBrush" Color="#DC2626" />
+          <BoxShadows x:Key="MenuShadow">0 8 20 -4 #2E0F172A, 0 2 6 0 #170F172A</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-8 0 24 -8 #1C0F172A</BoxShadows>
           <BoxShadows x:Key="InlineTitleFocusRingShadow">0 0 0 2.5 #290066CC</BoxShadows>
           <BoxShadows x:Key="InlineTitleErrorRingShadow">0 0 0 2.5 #26DC2626</BoxShadows>
@@ -221,6 +233,12 @@
           <SolidColorBrush x:Key="ToastWarningBorderBrush" Color="#85F59E0B" />
           <SolidColorBrush x:Key="ToastErrorBorderBrush" Color="#85EF4444" />
           <BoxShadows x:Key="ToastShadow">0 14 34 -4 #CC000000, 0 4 12 0 #8F000000</BoxShadows>
+          <SolidColorBrush x:Key="MenuBgBrush" Color="#23262E" />
+          <SolidColorBrush x:Key="MenuBorderBrush" Color="#26FFFFFF" />
+          <SolidColorBrush x:Key="MenuSeparatorBrush" Color="#32353E" />
+          <SolidColorBrush x:Key="MenuDangerFgBrush" Color="#F87171" />
+          <SolidColorBrush x:Key="MenuDangerHoverBgBrush" Color="#DC2626" />
+          <BoxShadows x:Key="MenuShadow">0 10 24 -4 #AD000000, 0 3 8 0 #70000000, inset 0 1 0 0 #14FFFFFF</BoxShadows>
           <BoxShadows x:Key="DrawerShadow">-10 0 28 -8 #7A000000</BoxShadows>
           <BoxShadows x:Key="InlineTitleFocusRingShadow">0 0 0 2.5 #384B9EFF</BoxShadows>
           <BoxShadows x:Key="InlineTitleErrorRingShadow">0 0 0 2.5 #38EF4444</BoxShadows>

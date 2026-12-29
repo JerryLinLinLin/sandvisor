@@ -521,8 +521,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public string SelectedBusyStatusText => SelectedSandboxItem?.BusyStatusText ?? string.Empty;
 
-    public bool CanLaunchSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanLaunch(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsBusy: false,
             IsOutdated: false,
@@ -530,20 +530,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             IsAgentUnresponsive: false,
         };
 
-    public bool CanStopSelected => SelectedSandboxItem is { IsRunning: true, IsBusy: false, IsOutdated: false };
+    public bool CanStop(SandboxListItemViewModel? item) => item is { IsRunning: true, IsBusy: false, IsOutdated: false };
 
-    public bool CanCompactSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanCompact(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsRunning: false,
             IsPersistentProfile: true,
             LifecycleMode: LifecycleMode.Persistent,
             IsBusy: false,
             IsOutdated: false,
-        } && !string.IsNullOrWhiteSpace(SelectedSandboxItem.Profile.ActiveVhdxPath);
+        } && !string.IsNullOrWhiteSpace(item.Profile.ActiveVhdxPath);
 
-    public bool CanHibernateSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanHibernate(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsRunning: true,
             IsPersistentProfile: true,
@@ -555,8 +555,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             IsAgentUnresponsive: false,
         };
 
-    public bool CanSnapshotSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanSnapshot(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsRunning: false,
             IsPersistentProfile: true,
@@ -565,10 +565,24 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             IsOutdated: false,
         };
 
-    public bool CanDeleteSelected => SelectedSandboxItem is { IsBusy: false } item
+    public bool CanDelete(SandboxListItemViewModel? item) => item is { IsBusy: false }
         && (item.IsPersistentProfile || item.IsOutdated);
 
-    public bool CanRenameSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false, IsRestarting: false };
+    public bool CanRename(SandboxListItemViewModel? item) => item is { IsBusy: false, IsOutdated: false, IsRestarting: false };
+
+    public bool CanLaunchSelected => CanLaunch(SelectedSandboxItem);
+
+    public bool CanStopSelected => CanStop(SelectedSandboxItem);
+
+    public bool CanCompactSelected => CanCompact(SelectedSandboxItem);
+
+    public bool CanHibernateSelected => CanHibernate(SelectedSandboxItem);
+
+    public bool CanSnapshotSelected => CanSnapshot(SelectedSandboxItem);
+
+    public bool CanDeleteSelected => CanDelete(SelectedSandboxItem);
+
+    public bool CanRenameSelected => CanRename(SelectedSandboxItem);
 
     public string LaunchTooltip => !IsHostEnvironmentReady
         ? Loc.Instance.HomeEnvBlockedTooltip
@@ -1508,9 +1522,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenSelectedInInspector()
     {
-        if (SelectedSandboxItem is not null)
+        OpenSandboxItemInInspector(SelectedSandboxItem);
+    }
+
+    public void OpenSandboxItemInInspector(SandboxListItemViewModel? item)
+    {
+        if (item is not null)
         {
-            _openInInspector(SelectedSandboxItem.Id);
+            _openInInspector(item.Id);
         }
     }
 
@@ -1944,18 +1963,19 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task LaunchSelectedAsync()
+    private Task LaunchSelectedAsync()
     {
-        if (SelectedSandboxItem is null
-            || SelectedSandboxItem.IsBusy
-            || SelectedSandboxItem.IsOutdated
-            || SelectedSandboxItem.IsRestarting
-            || SelectedSandboxItem.IsAgentUnresponsive)
+        return LaunchSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task LaunchSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanLaunch(item))
         {
             return;
         }
 
-        SandboxProfile profile = SelectedSandboxItem.Profile;
+        SandboxProfile profile = item.Profile;
         SetSandboxBusy(profile.Id, SandboxBusyAction.Starting);
         try
         {
@@ -1967,7 +1987,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 TemplateId: string.IsNullOrWhiteSpace(profile.TemplateId) ? null : profile.TemplateId,
                 NetworkOverride: null);
 
-            AppDiagnostics.Debug("Sandboxes", $"Launching selected sandbox '{profile.Id}' ({profile.Name}).");
+            AppDiagnostics.Debug("Sandboxes", $"Launching sandbox '{profile.Id}' ({profile.Name}).");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchReq));
 
@@ -2002,15 +2022,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task StopSelectedAsync()
+    private Task StopSelectedAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsBusy || SelectedSandboxItem.IsOutdated)
+        return StopSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task StopSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanStop(item))
         {
             return;
         }
 
-        string id = SelectedSandboxItem.Id;
-        string name = SelectedSandboxItem.Name;
+        string id = item.Id;
+        string name = item.Name;
 
         SetSandboxBusy(id, SandboxBusyAction.Stopping);
         try
@@ -2027,7 +2052,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            ClearPendingRestartNotice();
+            if (string.Equals(SelectedSandboxItem?.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                ClearPendingRestartNotice();
+            }
+
             ShowToast(Loc.Instance.SandboxesStop, Loc.FormatApp("Sandboxes.StoppedStatus", name));
             await _refreshStateAsync();
         }
@@ -2038,15 +2067,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task HibernateSelectedAsync()
+    private Task HibernateSelectedAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsOutdated || !CanHibernateSelected)
+        return HibernateSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task HibernateSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanHibernate(item))
         {
             return;
         }
 
-        string id = SelectedSandboxItem.Id;
-        string name = SelectedSandboxItem.Name;
+        string id = item.Id;
+        string name = item.Name;
 
         SetSandboxBusy(id, SandboxBusyAction.SavingState);
         try
@@ -2063,7 +2097,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            ClearPendingRestartNotice();
+            if (string.Equals(SelectedSandboxItem?.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                ClearPendingRestartNotice();
+            }
+
             ShowToast(name, Loc.FormatApp("Sandboxes.HibernatedStatus", name));
             await _refreshStateAsync();
         }
@@ -2074,17 +2112,25 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task CreateSnapshotAsync()
+    private Task CreateSnapshotAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsOutdated || !CanSnapshotSelected)
+        return CreateSnapshotForSandboxItemAsync(SelectedSandboxItem, useSelectedDraftName: true);
+    }
+
+    public async Task CreateSnapshotForSandboxItemAsync(
+        SandboxListItemViewModel? item,
+        bool useSelectedDraftName = false)
+    {
+        if (item is null || !CanSnapshot(item))
         {
             return;
         }
 
-        string sandboxId = SelectedSandboxItem.Id;
-        string snapshotName = string.IsNullOrWhiteSpace(NewSnapshotName)
+        string sandboxId = item.Id;
+        string? draftName = useSelectedDraftName ? NewSnapshotName : null;
+        string snapshotName = string.IsNullOrWhiteSpace(draftName)
             ? Loc.FormatApp("Sandboxes.DefaultSnapshotNameFormat", DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.CurrentCulture))
-            : NewSnapshotName.Trim();
+            : draftName.Trim();
 
         SetSandboxBusy(sandboxId, SandboxBusyAction.CreatingSnapshot);
         try
@@ -2103,8 +2149,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            NewSnapshotName = string.Empty;
-            OnPropertyChanged(nameof(SnapshotNamePlaceholder));
+            if (useSelectedDraftName && string.Equals(SelectedSandboxItem?.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                NewSnapshotName = string.Empty;
+                OnPropertyChanged(nameof(SnapshotNamePlaceholder));
+            }
+
             ShowToast(Loc.Instance.SandboxesSnapshot, Loc.FormatApp("Sandboxes.SnapshotCreatedStatus", snapshotName));
             await _refreshStateAsync();
         }
@@ -2159,14 +2209,19 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task CompactSelectedAsync()
+    private Task CompactSelectedAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsOutdated || !CanCompactSelected)
+        return CompactSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task CompactSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanCompact(item))
         {
             return;
         }
 
-        string sandboxId = SelectedSandboxItem.Id;
+        string sandboxId = item.Id;
         SetSandboxBusy(sandboxId, SandboxBusyAction.Compacting);
         try
         {
@@ -2196,12 +2251,17 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void RequestDeleteSelected()
     {
-        if (SelectedSandboxItem is null || !CanDeleteSelected)
+        RequestDeleteSandboxItem(SelectedSandboxItem);
+    }
+
+    public void RequestDeleteSandboxItem(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanDelete(item))
         {
             return;
         }
 
-        RequestDeleteSandboxById(SelectedSandboxItem.Id, SelectedSandboxItem.Name);
+        RequestDeleteSandboxById(item.Id, item.Name);
     }
 
     public void RequestDeleteSandboxById(string id, string name)

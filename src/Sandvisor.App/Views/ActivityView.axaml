@@ -163,6 +163,7 @@
                    Background="Transparent"
                    BorderThickness="0"
                    Padding="0"
+                   ContextRequested="OnActivityListContextRequested"
                    ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                    ScrollViewer.VerticalScrollBarVisibility="Auto">
             <ListBox.ItemsPanel>

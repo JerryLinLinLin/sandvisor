@@ -828,12 +828,16 @@ public sealed partial class ActivityViewModel : ObservableObject, IDisposable
 
     public string FormatSelectedDetailForClipboard()
     {
-        if (SelectedEntry is null)
+        return FormatEntryForClipboard(SelectedEntry);
+    }
+
+    public string FormatEntryForClipboard(ActivityTimelineItemViewModel? item)
+    {
+        if (item is null)
         {
             return string.Empty;
         }
 
-        ActivityTimelineItemViewModel item = SelectedEntry;
         var sb = new StringBuilder(256);
         sb.AppendLine(item.Title);
         sb.Append(Loc.Instance.ActivityDetailTimeLabel).Append(": ").AppendLine(item.FullTimestampText);
@@ -887,14 +891,19 @@ public sealed partial class ActivityViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task CopySelectedDetailAsync()
+    private Task CopySelectedDetailAsync()
     {
-        if (SelectedEntry is null)
+        return CopyEntryAsync(SelectedEntry);
+    }
+
+    public async Task CopyEntryAsync(ActivityTimelineItemViewModel? entry)
+    {
+        if (entry is null)
         {
             return;
         }
 
-        string text = FormatSelectedDetailForClipboard();
+        string text = FormatEntryForClipboard(entry);
         if (string.IsNullOrWhiteSpace(text))
         {
             return;

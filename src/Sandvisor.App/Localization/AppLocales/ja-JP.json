@@ -1751,5 +1751,20 @@
   "Update.NotesSectionPerformance": "パフォーマンス",
   "Update.NotesSectionFixed": "修正",
   "Update.NotesSectionSecurity": "セキュリティ",
-  "Update.NotesSectionGeneral": "変更内容"
+  "Update.NotesSectionGeneral": "変更内容",
+  "Sandboxes.MenuOpenInInspector": "インスペクターで開く",
+  "Library.MenuManageSoftware": "ソフトウェアを管理…",
+  "Activity.MenuCopyEntry": "この項目をコピー",
+  "Inspector.MenuCopyPath": "パスをコピー",
+  "Inspector.MenuCopyCommandLine": "コマンドラインをコピー",
+  "Inspector.MenuCopyKeyPath": "レジストリパスをコピー",
+  "Inspector.MenuCopyDestination": "宛先をコピー",
+  "Inspector.MenuCopyApiCall": "API 呼び出しをコピー",
+  "Inspector.MenuCopySummary": "概要をコピー",
+  "Inspector.MenuCopySha256": "SHA-256 をコピー",
+  "Inspector.MenuFilterByProcess": "このプロセスで絞り込む",
+  "Inspector.MenuViewProcessFiles": "プロセスのファイルイベントを表示",
+  "Inspector.MenuViewProcessNetwork": "プロセスのネットワークイベントを表示",
+  "Inspector.MenuViewProcessApi": "プロセスの API 呼び出しを表示",
+  "Inspector.MenuExtractArtifact": "アーティファクトを抽出"
 }

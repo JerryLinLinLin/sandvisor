@@ -265,53 +265,97 @@
                         <MenuItem Header="{Binding AppsMenuViewInstallProgress, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ViewInstallProgressForTileCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Activity" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <MenuItem Classes="DangerMenuItem"
                                   Header="{Binding AppsMenuCancelInstall, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).CancelInstallForTileCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Close" />
+                          </MenuItem.Icon>
+                        </MenuItem>
 
                         <!-- Ready App Tile Context Actions -->
                         <MenuItem Header="{Binding AppsMenuOpen, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsNotInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ClickAppCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Play" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <MenuItem Header="{Binding AppsMenuSwitchWindow, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding ShowRunningBadge}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).SwitchToRunningWindowCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Monitor" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <MenuItem Header="{Binding AppsMenuOpenNewTemp, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsNotInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).LaunchNewTemporaryInstanceCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Plus" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <MenuItem Classes="DangerMenuItem"
                                   Header="{Binding StopAllMenuLabel}"
                                   IsVisible="{Binding ShowRunningBadge}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).StopAllInstancesForAppCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Stop" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <Separator IsVisible="{Binding IsNotInstalling}" />
                         <MenuItem Header="{Binding AppsMenuSettings, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsNotInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).OpenAppSettingsCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Sliders" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <MenuItem Header="{Binding DesktopShortcutMenuLabel}"
                                   IsVisible="{Binding IsNotInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ToggleDesktopShortcutFromMenuCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="ExternalLink" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <MenuItem Header="{Binding AppsMenuDuplicate, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsNotInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).DuplicateProfileCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="Copy" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <MenuItem Header="{Binding AppsMenuResetChoice, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding HasRememberedChoice}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ResetRememberedChoiceCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="RotateCcw" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                         <Separator IsVisible="{Binding IsNotInstalling}" />
                         <MenuItem Header="{Binding AppsMenuHide, Source={x:Static loc:Loc.Instance}}"
                                   IsVisible="{Binding IsNotInstalling}"
                                   Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).HideAppCommand}"
-                                  CommandParameter="{Binding}" />
+                                  CommandParameter="{Binding}">
+                          <MenuItem.Icon>
+                            <controls:SvgIcon Kind="EyeOff" />
+                          </MenuItem.Icon>
+                        </MenuItem>
                       </ContextMenu>
                     </Button.ContextMenu>
 

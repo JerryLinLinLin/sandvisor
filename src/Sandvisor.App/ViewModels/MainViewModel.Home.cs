@@ -317,9 +317,25 @@ public sealed partial class MainViewModel
     }
 
     [RelayCommand]
+    private void OpenHomeSandboxInInspector(HomeSandboxRowViewModel? row)
+    {
+        if (row is null)
+        {
+            return;
+        }
+
+        OpenSandboxInInspector(row.SandboxId);
+    }
+
+    [RelayCommand]
     private async Task LaunchSandboxRowAsync(HomeSandboxRowViewModel? row)
     {
-        if (row is null || row.IsBusy || row.IsOutdated || row.IsHostEnvironmentBlocked || IsHostEnvironmentDegraded)
+        if (row is null
+            || row.IsBusy
+            || row.IsOutdated
+            || row.IsRestarting
+            || row.IsHostEnvironmentBlocked
+            || IsHostEnvironmentDegraded)
         {
             return;
         }
@@ -378,7 +394,7 @@ public sealed partial class MainViewModel
     [RelayCommand]
     private async Task StopSandboxRowAsync(HomeSandboxRowViewModel? row)
     {
-        if (row is null || row.IsBusy)
+        if (row is null || row.IsBusy || !row.IsRunning || row.IsOutdated)
         {
             return;
         }
@@ -414,7 +430,7 @@ public sealed partial class MainViewModel
     [RelayCommand]
     private void RequestDeleteHomeSandbox(HomeSandboxRowViewModel? row)
     {
-        if (row is null || row.IsBusy)
+        if (row is null || row.IsBusy || !row.CanShowDeleteOnHome)
         {
             return;
         }
@@ -897,7 +913,7 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(SelectedExistingSandboxSummary));
 
         // Reconcile flat HomeSandboxes list IN PLACE (running first, then pinned/persistent).
-        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, bool IsRestarting, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated, GuestAgentHealth AgentHealth, bool HasRwShare)> desiredHome = [];
+        List<(string Id, string Name, LifecycleMode Lifecycle, NetworkIsolationMode NetMode, bool IsRunning, bool IsRestarting, int Windows, long? DiskBytes, string BorderHex, bool IsOutdated, GuestAgentHealth AgentHealth, bool HasRwShare, bool IsSavedProfile)> desiredHome = [];
         HashSet<string> includedIds = new(StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < runningSandboxes.Count; i++)
@@ -934,7 +950,8 @@ public sealed partial class MainViewModel
                 running.BorderAccentHex,
                 isOutdated,
                 running.AgentHealth,
-                SandboxesViewModel.HasActiveReadWriteShare(running)));
+                SandboxesViewModel.HasActiveReadWriteShare(running),
+                profile is not null));
         }
 
         for (int i = 0; i < state.Sandboxes.Count; i++)
@@ -964,7 +981,8 @@ public sealed partial class MainViewModel
                 profile.BorderAccentHex,
                 isOutdated,
                 GuestAgentHealth.Healthy,
-                false));
+                false,
+                true));
         }
 
         for (int i = HomeSandboxes.Count - 1; i >= 0; i--)
@@ -993,7 +1011,8 @@ public sealed partial class MainViewModel
                     entry.IsOutdated,
                     entry.AgentHealth,
                     entry.HasRwShare,
-                    entry.IsRestarting);
+                    entry.IsRestarting,
+                    entry.IsSavedProfile);
                 HomeSandboxes[existingIdx].BusyAction = busyAction;
                 HomeSandboxes[existingIdx].IsHostEnvironmentBlocked = !IsHostEnvironmentReady;
                 if (existingIdx != i)
@@ -1015,7 +1034,8 @@ public sealed partial class MainViewModel
                     entry.IsOutdated,
                     entry.AgentHealth,
                     entry.HasRwShare,
-                    entry.IsRestarting)
+                    entry.IsRestarting,
+                    entry.IsSavedProfile)
                 {
                     BusyAction = busyAction,
                     IsHostEnvironmentBlocked = !IsHostEnvironmentReady,

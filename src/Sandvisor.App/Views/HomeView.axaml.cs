@@ -6,16 +6,19 @@ using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Sandvisor.App.Localization;
 using Sandvisor.App.ViewModels;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Views;
 
 public sealed partial class HomeView : UserControl
 {
+    private readonly ContextMenuSession _contextMenuSession;
     private MainViewModel? _subscribedViewModel;
 
     public HomeView()
     {
         InitializeComponent();
+        _contextMenuSession = new ContextMenuSession(this);
 
         HeroDropZone.AddHandler(DragDrop.DragEnterEvent, OnHeroDragOver);
         HeroDropZone.AddHandler(DragDrop.DragOverEvent, OnHeroDragOver);
@@ -105,13 +108,18 @@ public sealed partial class HomeView : UserControl
     private async void OnOpenFileInSandboxClick(object? sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        if (sender is Button { Tag: HomeSandboxRowViewModel row }
-            && DataContext is MainViewModel vm
+        if (sender is Button { Tag: HomeSandboxRowViewModel row })
+        {
+            await OpenFileInSandboxAsync(row);
+        }
+    }
+
+    private async Task OpenFileInSandboxAsync(HomeSandboxRowViewModel row)
+    {
+        if (DataContext is MainViewModel vm
             && vm.IsHostEnvironmentReady
-            && !row.IsBusy
-            && !row.IsOutdated
-            && !row.IsAgentUnresponsive
-            && !row.IsHostEnvironmentBlocked)
+            && row.CanOpenFile
+            && !vm.IsHomeLaunching)
         {
             await BrowseFileCoreAsync(installersOnly: false, targetSandboxId: row.SandboxId);
         }
@@ -346,6 +354,65 @@ public sealed partial class HomeView : UserControl
             (TopLevel.GetTopLevel(this) as Window)?.Activate();
             await vm.HandleDroppedPathsAsync(droppedPaths, rowVm.SandboxId, requireConfirmationDialog: isFromText);
         }
+    }
+
+    private void OnSandboxRowContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not Border { DataContext: HomeSandboxRowViewModel row } rowBorder
+            || DataContext is not MainViewModel vm)
+        {
+            return;
+        }
+
+        var items = new List<object>(8)
+        {
+            ContextMenuFactory.CreateItem(
+                Loc.Instance.HomeOpenFileInSandboxTooltip,
+                IconKind.FilePlus,
+                () => _ = OpenFileInSandboxAsync(row),
+                isEnabled: row.CanOpenFile && !vm.IsHomeLaunching),
+        };
+
+        if (row.ShowPlayButton)
+        {
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.SandboxesLaunch,
+                IconKind.Play,
+                () => vm.LaunchSandboxRowCommand.Execute(row),
+                isEnabled: row.CanLaunch));
+        }
+
+        if (row.ShowStopButton)
+        {
+            items.Add(ContextMenuFactory.CreateItem(
+                row.IsAgentUnresponsive ? Loc.Instance.AgentForceStopTooltip : Loc.Instance.SandboxesStop,
+                IconKind.Stop,
+                () => vm.StopSandboxRowCommand.Execute(row),
+                isDanger: row.IsAgentUnresponsive));
+        }
+
+        ContextMenuFactory.AddSeparatorIfNeeded(items);
+        items.Add(ContextMenuFactory.CreateItem(
+            Loc.Instance.StatusPopoverViewDetails,
+            IconKind.ExternalLink,
+            () => vm.OpenSandboxRowInDetailCommand.Execute(row)));
+        items.Add(ContextMenuFactory.CreateItem(
+            Loc.Instance.SandboxesMenuOpenInInspector,
+            IconKind.Activity,
+            () => vm.OpenHomeSandboxInInspectorCommand.Execute(row)));
+
+        if (row.CanShowDeleteOnHome)
+        {
+            ContextMenuFactory.AddSeparatorIfNeeded(items);
+            items.Add(ContextMenuFactory.CreateItem(
+                Loc.Instance.SandboxesDelete,
+                IconKind.Trash,
+                () => vm.RequestDeleteHomeSandboxCommand.Execute(row),
+                isDanger: true,
+                isEnabled: row.IsNotBusy));
+        }
+
+        _contextMenuSession.Show(rowBorder, e, items);
     }
 
     private void OnSandboxRowPointerPressed(object? sender, PointerPressedEventArgs e)

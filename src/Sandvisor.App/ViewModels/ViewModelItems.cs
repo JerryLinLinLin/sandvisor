@@ -319,7 +319,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         bool isOutdated = false,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
         bool hasActiveReadWriteShare = false,
-        bool isRestarting = false)
+        bool isRestarting = false,
+        bool isSavedProfile = false)
     {
         SandboxId = sandboxId;
         Name = name;
@@ -333,6 +334,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         AgentHealth = agentHealth;
         HasActiveReadWriteShare = hasActiveReadWriteShare;
         IsRestarting = isRestarting;
+        IsSavedProfile = isSavedProfile;
     }
 
     public string SandboxId { get; }
@@ -415,10 +417,17 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanLaunch))]
     [NotifyPropertyChangedFor(nameof(ShowStopButton))]
     [NotifyPropertyChangedFor(nameof(ShowPlayButton))]
+    [NotifyPropertyChangedFor(nameof(CanShowDeleteOnHome))]
     [NotifyPropertyChangedFor(nameof(OpenFileTooltip))]
     [NotifyPropertyChangedFor(nameof(PlayTooltip))]
     [NotifyPropertyChangedFor(nameof(StopTooltip))]
     public partial bool IsOutdated { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanShowDeleteOnHome))]
+    public partial bool IsSavedProfile { get; set; }
+
+    public bool CanShowDeleteOnHome => IsSavedProfile || IsOutdated;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowReadWriteShareIcon))]
@@ -540,7 +549,8 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         bool isOutdated = false,
         GuestAgentHealth agentHealth = GuestAgentHealth.Healthy,
         bool hasActiveReadWriteShare = false,
-        bool isRestarting = false)
+        bool isRestarting = false,
+        bool isSavedProfile = false)
     {
         Name = name;
         LifecycleMode = lifecycleMode;
@@ -553,6 +563,7 @@ public sealed partial class HomeSandboxRowViewModel : ObservableObject
         AgentHealth = agentHealth;
         HasActiveReadWriteShare = hasActiveReadWriteShare;
         IsRestarting = isRestarting;
+        IsSavedProfile = isSavedProfile;
     }
 
     public IconKind NetworkIcon => NetworkMode switch

@@ -561,6 +561,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(CanExtractSelectedArtifact))]
     [NotifyPropertyChangedFor(nameof(CanExtractSelectedEditItems))]
     [NotifyCanExecuteChangedFor(nameof(ExtractSingleArtifactRowCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ExtractSingleOverviewArtifactsCommand))]
     public partial bool IsExtracting { get; set; }
 
     public bool CanExtractAllArtifacts => SelectedSandbox is not null
@@ -2759,6 +2760,26 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
     }
 
+    public void ScopeEventsToProcess(
+        TelemetryPageTab targetTab,
+        int pid,
+        ulong processStartKey,
+        string? processName)
+    {
+        if (pid <= 0)
+        {
+            return;
+        }
+
+        NavigateToEventsWithProcessScope(
+            targetTab,
+            pid,
+            processStartKey,
+            processName,
+            apiCategoryKey: InspectorSignalTaxonomy.CategoryAll,
+            searchText: null);
+    }
+
     private void NavigateToEventsWithProcessScope(
         TelemetryPageTab targetTab,
         int pid,
@@ -3444,14 +3465,18 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task CopySelectedDetailAsync()
+    private Task CopySelectedDetailAsync()
     {
         if (SelectedDetail is null)
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        string text = SelectedDetail.FormatForClipboard();
+        return CopyTextWithToastAsync(SelectedDetail.FormatForClipboard(), SelectedDetail.HeaderTitle);
+    }
+
+    public async Task CopyTextWithToastAsync(string? text, string? toastTitle = null)
+    {
         if (string.IsNullOrWhiteSpace(text))
         {
             return;
@@ -3462,7 +3487,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             await CopyTextToClipboardAsync(text);
         }
 
-        _showToast(SelectedDetail.HeaderTitle, Loc.Instance.InspectorDetailCopiedToast, false);
+        _showToast(toastTitle ?? Loc.Instance.NavInspector, Loc.Instance.InspectorDetailCopiedToast, false);
     }
 
     // ---------- Top-Bar & Drawer Forensic Action Commands ----------
