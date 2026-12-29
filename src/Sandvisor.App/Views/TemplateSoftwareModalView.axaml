@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
@@ -516,15 +517,15 @@
 
             <!-- Bounded Panel Hosting True Virtualized ListBox + Empty State + Floating Staging Dock -->
             <Panel Grid.Row="1">
-              <ListBox x:Name="CuratedAppsList"
-                       Classes="VirtualizedFlatList"
-                       ItemsSource="{Binding StoreFeedRows}"
-                       Padding="14,12,14,12"
-                       ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                       ScrollViewer.VerticalScrollBarVisibility="Auto">
+              <appControls:RecyclingListBox x:Name="CuratedAppsList"
+                                            Classes="VirtualizedFlatList"
+                                            ItemsSource="{Binding StoreFeedRows}"
+                                            Padding="14,12,14,12"
+                                            ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                            ScrollViewer.VerticalScrollBarVisibility="Auto">
                 <ListBox.ItemsPanel>
                   <ItemsPanelTemplate>
-                    <VirtualizingStackPanel />
+                    <VirtualizingStackPanel CacheLength="0.25" />
                   </ItemsPanelTemplate>
                 </ListBox.ItemsPanel>
                 <ListBox.DataTemplates>
@@ -825,7 +826,7 @@
                     <Border Height="64" Background="Transparent" />
                   </DataTemplate>
                 </ListBox.DataTemplates>
-              </ListBox>
+              </appControls:RecyclingListBox>
 
               <!-- Empty Search State -->
               <StackPanel IsVisible="{Binding ShowStoreEmptyState}"
@@ -1067,12 +1068,15 @@
                 </Border>
               </StackPanel>
 
-              <ItemsControl x:Name="InventoryAppsList"
-                            ItemsSource="{Binding FilteredInventoryApps}"
-                            IsVisible="{Binding ShowInventoryAppsList}">
-                <ItemsControl.ItemTemplate>
+              <appControls:ViewportVirtualizedItemsControl x:Name="InventoryAppsList"
+                                                           ItemsSource="{Binding FilteredInventoryApps}"
+                                                           ItemHeight="52"
+                                                           BufferItemCount="4"
+                                                           IsVisible="{Binding ShowInventoryAppsList}">
+                <appControls:ViewportVirtualizedItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:InventoryAppItemViewModel">
                     <Border Classes="FlatRow Compact Clickable"
+                            Height="52"
                             PointerPressed="OnInventoryItemRowPointerPressed">
                       <Grid ColumnDefinitions="Auto,10,*,12,Auto,12,Auto" VerticalAlignment="Center">
                         <controls:AppIcon Grid.Column="0"
@@ -1151,8 +1155,8 @@
                       </Grid>
                     </Border>
                   </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
+                </appControls:ViewportVirtualizedItemsControl.ItemTemplate>
+              </appControls:ViewportVirtualizedItemsControl>
 
               <!-- Empty Inventory State -->
               <StackPanel IsVisible="{Binding ShowInventoryEmptyState}"
@@ -1200,11 +1204,14 @@
                   </StackPanel>
                 </Button>
 
-                <ItemsControl ItemsSource="{Binding BuiltInInventoryApps}"
-                              IsVisible="{Binding IsBuiltInSectionExpanded}">
-                  <ItemsControl.ItemTemplate>
+                <appControls:ViewportVirtualizedItemsControl ItemsSource="{Binding BuiltInInventoryApps}"
+                                                             ItemHeight="42"
+                                                             BufferItemCount="4"
+                                                             IsVisible="{Binding IsBuiltInSectionExpanded}">
+                  <appControls:ViewportVirtualizedItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:InventoryAppItemViewModel">
                       <Border Classes="FlatRow Compact Clickable"
+                              Height="42"
                               Opacity="0.78"
                               PointerPressed="OnInventoryItemRowPointerPressed">
                         <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
@@ -1230,8 +1237,8 @@
                         </Grid>
                       </Border>
                     </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                  </appControls:ViewportVirtualizedItemsControl.ItemTemplate>
+                </appControls:ViewportVirtualizedItemsControl>
               </StackPanel>
             </StackPanel>
           </ScrollViewer>

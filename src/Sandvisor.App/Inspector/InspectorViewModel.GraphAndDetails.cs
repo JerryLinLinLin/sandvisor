@@ -1248,52 +1248,276 @@ public sealed partial class InspectorViewModel
         }
     }
 
+    private IInspectorSelectableRow? _activeHighlightedRow;
+
+    private void SetActiveHighlightedRow(IInspectorSelectableRow? row)
+    {
+        if (ReferenceEquals(_activeHighlightedRow, row))
+        {
+            if (row is not null && !row.IsSelected)
+            {
+                row.IsSelected = true;
+            }
+
+            return;
+        }
+
+        if (_activeHighlightedRow is not null)
+        {
+            _activeHighlightedRow.IsSelected = false;
+        }
+
+        _activeHighlightedRow = row;
+        if (row is not null)
+        {
+            row.IsSelected = true;
+        }
+    }
+
+    private void SyncActiveHighlightedRowAfterReplace<TRow>(TRow? selected)
+        where TRow : class, IInspectorSelectableRow
+    {
+        if (selected is not null)
+        {
+            SetActiveHighlightedRow(selected);
+        }
+        else if (_activeHighlightedRow is TRow)
+        {
+            SetActiveHighlightedRow(null);
+        }
+    }
+
     private void UpdateRowSelectionFlags()
     {
         string? key = SelectedDetail?.ItemKey ?? _highlightedRowKey;
-        for (int i = 0; i < PagedProcesses.Count; i++)
+        if (string.IsNullOrEmpty(key))
         {
-            PagedProcesses[i].IsSelected = string.Equals(PagedProcesses[i].NodeKey, key, StringComparison.Ordinal);
+            SetActiveHighlightedRow(null);
+            return;
         }
 
-        for (int i = 0; i < PagedArtifacts.Count; i++)
+        SetActiveHighlightedRow(FindRowByKey(key));
+    }
+
+    private IInspectorSelectableRow? FindRowByKey(string key)
+    {
+        if (key.StartsWith("proc:", StringComparison.Ordinal))
         {
-            PagedArtifacts[i].IsSelected = string.Equals(PagedArtifacts[i].ItemKey, key, StringComparison.Ordinal);
+            if (SelectedProcessRow is { } sel && string.Equals(sel.NodeKey, key, StringComparison.Ordinal))
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < PagedProcesses.Count; i++)
+            {
+                if (string.Equals(PagedProcesses[i].NodeKey, key, StringComparison.Ordinal))
+                {
+                    return PagedProcesses[i];
+                }
+            }
+
+            return null;
         }
 
-        for (int i = 0; i < PagedFiles.Count; i++)
+        if (key.StartsWith("artifact:", StringComparison.Ordinal))
         {
-            PagedFiles[i].IsSelected = string.Equals(PagedFiles[i].ItemKey, key, StringComparison.Ordinal)
-                || string.Equals($"file:{PagedFiles[i].Sequence}", key, StringComparison.Ordinal);
+            if (SelectedArtifactRow is { } sel && string.Equals(sel.ItemKey, key, StringComparison.Ordinal))
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < PagedArtifacts.Count; i++)
+            {
+                if (string.Equals(PagedArtifacts[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedArtifacts[i];
+                }
+            }
+
+            return null;
         }
 
-        for (int i = 0; i < PagedRegistry.Count; i++)
+        if (TryParsePrefixedSequence(key, "file:") is long fileSeq)
         {
-            PagedRegistry[i].IsSelected = string.Equals(PagedRegistry[i].ItemKey, key, StringComparison.Ordinal)
-                || string.Equals($"reg:{PagedRegistry[i].Sequence}", key, StringComparison.Ordinal);
+            if (SelectedFileRow is { } sel && (sel.Sequence == fileSeq || string.Equals(sel.ItemKey, key, StringComparison.Ordinal)))
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < PagedFiles.Count; i++)
+            {
+                if (PagedFiles[i].Sequence == fileSeq || string.Equals(PagedFiles[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedFiles[i];
+                }
+            }
+
+            return null;
         }
 
-        for (int i = 0; i < PagedNetwork.Count; i++)
+        if (TryParsePrefixedSequence(key, "reg:") is long regSeq)
         {
-            PagedNetwork[i].IsSelected = string.Equals(PagedNetwork[i].ItemKey, key, StringComparison.Ordinal)
-                || string.Equals($"net:{PagedNetwork[i].Sequence}", key, StringComparison.Ordinal);
+            if (SelectedRegistryRow is { } sel && (sel.Sequence == regSeq || string.Equals(sel.ItemKey, key, StringComparison.Ordinal)))
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < PagedRegistry.Count; i++)
+            {
+                if (PagedRegistry[i].Sequence == regSeq || string.Equals(PagedRegistry[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedRegistry[i];
+                }
+            }
+
+            return null;
         }
 
-        for (int i = 0; i < PagedApiEvents.Count; i++)
+        if (TryParsePrefixedSequence(key, "net:") is long netSeq)
         {
-            PagedApiEvents[i].IsSelected = string.Equals(PagedApiEvents[i].ItemKey, key, StringComparison.Ordinal)
-                || string.Equals($"api:{PagedApiEvents[i].Sequence}", key, StringComparison.Ordinal);
+            if (SelectedNetworkRow is { } sel && (sel.Sequence == netSeq || string.Equals(sel.ItemKey, key, StringComparison.Ordinal)))
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < PagedNetwork.Count; i++)
+            {
+                if (PagedNetwork[i].Sequence == netSeq || string.Equals(PagedNetwork[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedNetwork[i];
+                }
+            }
+
+            return null;
         }
 
-        for (int i = 0; i < PagedSignals.Count; i++)
+        if (TryParsePrefixedSequence(key, "api:") is long apiSeq)
         {
-            PagedSignals[i].IsSelected = string.Equals($"sig:{PagedSignals[i].Sequence}", key, StringComparison.Ordinal);
+            if (SelectedApiRow is { } sel && (sel.Sequence == apiSeq || string.Equals(sel.ItemKey, key, StringComparison.Ordinal)))
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < PagedApiEvents.Count; i++)
+            {
+                if (PagedApiEvents[i].Sequence == apiSeq || string.Equals(PagedApiEvents[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedApiEvents[i];
+                }
+            }
+
+            return null;
         }
 
-        for (int i = 0; i < TimelineEvents.Count; i++)
+        if (TryParsePrefixedSequence(key, "sig:") is long sigSeq)
         {
-            TimelineEvents[i].IsSelected = string.Equals($"tl:{TimelineEvents[i].Sequence}", key, StringComparison.Ordinal);
+            if (SelectedSignalRow is { } sel && sel.Sequence == sigSeq)
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < PagedSignals.Count; i++)
+            {
+                if (PagedSignals[i].Sequence == sigSeq)
+                {
+                    return PagedSignals[i];
+                }
+            }
+
+            return null;
         }
+
+        if (TryParsePrefixedSequence(key, "tl:") is long tlSeq)
+        {
+            if (SelectedTimelineEventRow is { } sel && sel.Sequence == tlSeq)
+            {
+                return sel;
+            }
+
+            for (int i = 0; i < TimelineEvents.Count; i++)
+            {
+                if (TimelineEvents[i].Sequence == tlSeq)
+                {
+                    return TimelineEvents[i];
+                }
+            }
+
+            return null;
+        }
+
+        if (key.StartsWith("unified:", StringComparison.Ordinal))
+        {
+            if (SelectedFileRow is { } fSel && string.Equals(fSel.ItemKey, key, StringComparison.Ordinal))
+            {
+                return fSel;
+            }
+
+            if (SelectedRegistryRow is { } rSel && string.Equals(rSel.ItemKey, key, StringComparison.Ordinal))
+            {
+                return rSel;
+            }
+
+            if (SelectedNetworkRow is { } nSel && string.Equals(nSel.ItemKey, key, StringComparison.Ordinal))
+            {
+                return nSel;
+            }
+
+            if (SelectedApiRow is { } aSel && string.Equals(aSel.ItemKey, key, StringComparison.Ordinal))
+            {
+                return aSel;
+            }
+
+            for (int i = 0; i < PagedFiles.Count; i++)
+            {
+                if (string.Equals(PagedFiles[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedFiles[i];
+                }
+            }
+
+            for (int i = 0; i < PagedRegistry.Count; i++)
+            {
+                if (string.Equals(PagedRegistry[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedRegistry[i];
+                }
+            }
+
+            for (int i = 0; i < PagedNetwork.Count; i++)
+            {
+                if (string.Equals(PagedNetwork[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedNetwork[i];
+                }
+            }
+
+            for (int i = 0; i < PagedApiEvents.Count; i++)
+            {
+                if (string.Equals(PagedApiEvents[i].ItemKey, key, StringComparison.Ordinal))
+                {
+                    return PagedApiEvents[i];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static long? TryParsePrefixedSequence(string? key, string prefix)
+    {
+        if (string.IsNullOrEmpty(key)
+            || !key.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return long.TryParse(
+            key.AsSpan(prefix.Length),
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out long parsed)
+            ? parsed
+            : null;
     }
 
     internal IReadOnlyList<TelemetrySecuritySignal> GetSignalsForProcess(TelemetryProcessRecord proc)

@@ -33,9 +33,9 @@ public sealed partial class InspectorViewModel
     [ObservableProperty]
     public partial DateTimeOffset? TimelineSessionStartUtc { get; set; }
 
-    public ObservableCollection<InspectorTimelineProcessRow> TimelineProcessSpans { get; } = [];
+    public BulkObservableCollection<InspectorTimelineProcessRow> TimelineProcessSpans { get; } = [];
 
-    public ObservableCollection<InspectorTimelineEventRow> TimelineEvents { get; } = [];
+    public BulkObservableCollection<InspectorTimelineEventRow> TimelineEvents { get; } = [];
 
     [ObservableProperty]
     public partial bool IsLoadingTimeline { get; set; }
@@ -503,11 +503,7 @@ public sealed partial class InspectorViewModel
         _syncingListSelection = true;
         try
         {
-            for (int i = 0; i < TimelineEvents.Count; i++)
-            {
-                TimelineEvents[i].IsSelected = i == bestIdx;
-            }
-
+            SetActiveHighlightedRow(TimelineEvents[bestIdx]);
             SelectedTimelineEventRow = TimelineEvents[bestIdx];
         }
         finally
@@ -776,12 +772,12 @@ public sealed partial class InspectorViewModel
         TimelineOverviewDensityBuckets = nextBuckets;
 
         bool isRunningSandbox = SelectedSandbox?.IsRunning == true;
-        TimelineProcessSpans.Clear();
-        if (timeline.ProcessSpans is not null && timeline.SessionStartUtc is DateTimeOffset sessStart)
+        if (timeline.ProcessSpans is { Count: > 0 } spans && timeline.SessionStartUtc is DateTimeOffset sessStart)
         {
-            for (int i = 0; i < timeline.ProcessSpans.Count; i++)
+            var spanRows = new List<InspectorTimelineProcessRow>(spans.Count);
+            for (int i = 0; i < spans.Count; i++)
             {
-                TimelineProcessSpanDto span = timeline.ProcessSpans[i];
+                TimelineProcessSpanDto span = spans[i];
                 double startSec = Math.Max(0.0, (span.StartedAtUtc - sessStart).TotalSeconds);
 
                 // Stopped/archived sandboxes MUST clamp unexited spans strictly to SessionEndUtc, never UtcNow.
@@ -791,7 +787,7 @@ public sealed partial class InspectorViewModel
                 double endSec = Math.Clamp((endUtc - sessStart).TotalSeconds, startSec, totalDur);
                 bool isSel = string.Equals(span.InstanceKey, _timelineSelectedProcessInstanceKey, StringComparison.Ordinal);
 
-                TimelineProcessSpans.Add(new InspectorTimelineProcessRow(
+                spanRows.Add(new InspectorTimelineProcessRow(
                     span,
                     startSec,
                     endSec,
@@ -800,37 +796,54 @@ public sealed partial class InspectorViewModel
                     TimelineViewToSeconds,
                     isSel));
             }
+
+            TimelineProcessSpans.ReplaceAll(spanRows);
+        }
+        else
+        {
+            TimelineProcessSpans.Clear();
         }
 
         _syncingListSelection = true;
         try
         {
-            TimelineEvents.Clear();
             _timelineFirstSeq = null;
             _timelineLastSeq = null;
             string? activeKey = SelectedDetail?.ItemKey ?? _highlightedRowKey;
+            long? targetTimelineSeq = TryParsePrefixedSequence(activeKey, "tl:");
             InspectorTimelineEventRow? matchedSelected = null;
 
             if (timeline.Events is { Count: > 0 } events)
             {
+                var eventRows = new List<InspectorTimelineEventRow>(events.Count);
                 _timelineFirstSeq = events[0].Sequence;
                 _timelineLastSeq = events[^1].Sequence;
                 for (int i = 0; i < events.Count; i++)
                 {
+                    bool isSelected = matchedSelected is null
+                        && targetTimelineSeq.HasValue
+                        && events[i].Sequence == targetTimelineSeq.Value;
                     var row = new InspectorTimelineEventRow(events[i])
                     {
-                        IsSelected = string.Equals($"tl:{events[i].Sequence}", activeKey, StringComparison.Ordinal),
+                        IsSelected = isSelected,
                     };
-                    if (row.IsSelected)
+                    if (isSelected)
                     {
                         matchedSelected = row;
                     }
 
-                    TimelineEvents.Add(row);
+                    eventRows.Add(row);
                 }
+
+                TimelineEvents.ReplaceAll(eventRows);
+            }
+            else
+            {
+                TimelineEvents.Clear();
             }
 
             SelectedTimelineEventRow = matchedSelected;
+            SyncActiveHighlightedRowAfterReplace(matchedSelected);
         }
         finally
         {
@@ -923,6 +936,7 @@ public sealed partial class InspectorViewModel
             TimelineProcessSpans.Clear();
             TimelineEvents.Clear();
             SelectedTimelineEventRow = null;
+            SyncActiveHighlightedRowAfterReplace<InspectorTimelineEventRow>(null);
             OnPropertyChanged(nameof(IsTimelineScoped));
             OnPropertyChanged(nameof(HasTimelineProcessSpans));
             OnPropertyChanged(nameof(HasTimelineEvents));

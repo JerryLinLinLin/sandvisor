@@ -5,8 +5,30 @@
   <Application.Styles>
     <SimpleTheme />
     <StyleInclude Source="avares://Sandvisor.UI/Themes/SandvisorTheme.axaml" />
-    <StyleInclude Source="avares://Sandvisor.App/Styles/OnboardingStyles.axaml" />
-    <StyleInclude Source="avares://Sandvisor.App/Styles/InspectorStyles.axaml" />
-    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+
+    <!-- Shared compact inline search field used by InspectorOverviewView, AppsView, and AddAppWizardModalView -->
+    <Style Selector="TextBox.OverviewSearchField">
+      <Setter Property="Height" Value="29" />
+      <Setter Property="MinHeight" Value="29" />
+      <Setter Property="Padding" Value="28,0,10,0" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+      <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="SelectionBrush" Value="{DynamicResource ActiveBgBrush}" />
+      <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
+      <Setter Property="FontSize" Value="12.5" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="TextBox.OverviewSearchField:pointerover /template/ Border#border">
+      <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    </Style>
+    <Style Selector="TextBox.OverviewSearchField:focus /template/ Border#border">
+      <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
   </Application.Styles>
 </Application>

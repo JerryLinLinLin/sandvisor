@@ -7,6 +7,10 @@
              x:Class="Sandvisor.App.Views.AppsView"
              x:DataType="vm:AppsViewModel">
 
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+  </UserControl.Styles>
+
   <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
     <Grid RowDefinitions="Auto,Auto,*" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
 

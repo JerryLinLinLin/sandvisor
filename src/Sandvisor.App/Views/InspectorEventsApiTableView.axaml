@@ -165,16 +165,17 @@
                  Foreground="{DynamicResource InkMutedBrush}"
                  Padding="8,24"
                  IsVisible="{Binding ShowNoPagedApiEvents}" />
-      <ListBox x:Name="ApiItemsList"
-               Classes="VirtualizedFlatList InspectorTableList"
-               ItemsSource="{Binding PagedApiEvents}"
-               SelectedItem="{Binding SelectedApiRow, Mode=TwoWay}"
-               IsVisible="{Binding ShowPagedApiEventsList}"
-               ScrollViewer.HorizontalScrollBarVisibility="Auto"
-               ScrollViewer.VerticalScrollBarVisibility="Auto">
+      <appControls:RecyclingListBox x:Name="ApiItemsList"
+                                    Classes="VirtualizedFlatList InspectorTableList"
+                                    appControls:InspectorTableColumns.Layout="{Binding ApiColumns}"
+                                    ItemsSource="{Binding PagedApiEvents}"
+                                    SelectedItem="{Binding SelectedApiRow, Mode=TwoWay}"
+                                    IsVisible="{Binding ShowPagedApiEventsList}"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto">
         <ListBox.ItemsPanel>
           <ItemsPanelTemplate>
-            <VirtualizingStackPanel CacheLength="1.0" />
+            <appControls:UniformVirtualizingStackPanel ItemHeight="38" BufferItemCount="4" />
           </ItemsPanelTemplate>
         </ListBox.ItemsPanel>
         <ListBox.ItemTemplate>
@@ -182,111 +183,81 @@
             <Border Classes="InspectorRow"
                     Classes.Selected="{Binding IsSelected}"
                     Height="38"
-                    Padding="0"
-                    MinWidth="{Binding #ApiTableHost.Bounds.Width}">
+                    Padding="0">
               <Panel>
-                <Border Classes="RowSeverityBar Danger" IsVisible="{Binding IsCriticalRow}" />
-                <Border Classes="RowSeverityBar Warn" IsVisible="{Binding IsWarnRow}" />
-                <StackPanel Orientation="Horizontal" Margin="10,0">
-                  <Border Width="{Binding #ApiTableRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col0}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Classes="MonoMeta"
-                               Text="{Binding TimestampDisplay}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ApiTableRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col1}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
-                      <Panel Grid.Column="0" Width="16" Height="16" Margin="0,0,7,0" VerticalAlignment="Center">
-                        <Image Source="{Binding IconBitmap}"
-                               Width="16"
-                               Height="16"
-                               Stretch="Uniform"
-                               RenderOptions.BitmapInterpolationMode="HighQuality"
-                               IsVisible="{Binding HasIcon}" />
-                        <controls:SvgIcon Kind="Box"
-                                          IconSize="14"
-                                          Foreground="{DynamicResource InkMutedBrush}"
-                                          HorizontalAlignment="Center"
-                                          VerticalAlignment="Center"
-                                          IsVisible="{Binding HasNoIcon}" />
-                      </Panel>
-                      <TextBlock Grid.Column="1"
-                                 Text="{Binding ProcessDisplay}"
-                                 FontSize="12.5"
-                                 Foreground="{DynamicResource InkSecondaryBrush}"
-                                 TextTrimming="CharacterEllipsis"
-                                 VerticalAlignment="Center" />
-                    </Grid>
-                  </Border>
-                  <Border Width="{Binding #ApiTableRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col2}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding CategoryDisplay}"
+                <Border Classes="RowSeverityBar"
+                        Classes.Danger="{Binding IsCriticalRow}"
+                        Classes.Warn="{Binding IsWarnRow}"
+                        IsVisible="{Binding HasSeverityBar}" />
+                <appControls:InspectorTableRowPanel>
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding TimestampDisplay}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                    <Panel Grid.Column="0" Width="16" Height="16" Margin="0,0,7,0" VerticalAlignment="Center">
+                      <Image Source="{Binding IconBitmap}"
+                             Width="16"
+                             Height="16"
+                             Stretch="Uniform"
+                             RenderOptions.BitmapInterpolationMode="HighQuality"
+                             IsVisible="{Binding HasIcon}" />
+                      <controls:SvgIcon Kind="Box"
+                                        IconSize="14"
+                                        Foreground="{DynamicResource InkMutedBrush}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        IsVisible="{Binding HasNoIcon}" />
+                    </Panel>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding ProcessDisplay}"
                                FontSize="12.5"
-                               Foreground="{DynamicResource InkBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ApiTableRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col3}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding ApiName}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="12"
-                               FontWeight="Medium"
-                               Foreground="{DynamicResource InkBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ApiTableRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col4}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding ArgumentsSummary}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="12"
                                Foreground="{DynamicResource InkSecondaryBrush}"
                                TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ApiTableRoot.((vm:InspectorViewModel)DataContext).ApiColumns.Col5}"
-                          Padding="0,0,6,0"
-                          ClipToBounds="True">
-                    <Grid ColumnDefinitions="Auto,*"
-                          ClipToBounds="True"
-                          VerticalAlignment="Center"
-                          ToolTip.Tip="{Binding ResultTooltip}">
-                      <Panel Grid.Column="0"
+                  </Grid>
+                  <TextBlock Text="{Binding CategoryDisplay}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding ApiName}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding ArgumentsSummary}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <Grid ColumnDefinitions="Auto,*"
+                        ClipToBounds="True"
+                        VerticalAlignment="Center"
+                        ToolTip.Tip="{Binding ResultTooltip}">
+                    <Ellipse Grid.Column="0"
+                             Classes="StatusDot"
+                             Classes.Danger="{Binding IsDangerResultDot}"
+                             Classes.Warn="{Binding IsWarnResultDot}"
                              Margin="0,0,6,0"
                              VerticalAlignment="Center"
-                             IsVisible="{Binding ShowResultDot}">
-                        <Ellipse Classes="StatusDot Danger" IsVisible="{Binding IsDangerResultDot}" />
-                        <Ellipse Classes="StatusDot Warn" IsVisible="{Binding IsWarnResultDot}" />
-                      </Panel>
-                      <Panel Grid.Column="1" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding ReturnStatusDisplay}"
-                                   FontFamily="{StaticResource MonoFontFamily}"
-                                   FontSize="12"
-                                   FontWeight="Medium"
-                                   Foreground="{DynamicResource DotWarnBrush}"
-                                   TextTrimming="CharacterEllipsis"
-                                   IsVisible="{Binding IsWarnResult}" />
-                        <TextBlock Classes="MonoMeta"
-                                   Text="{Binding ReturnStatusDisplay}"
-                                   TextTrimming="CharacterEllipsis"
-                                   IsVisible="{Binding IsNormalResult}" />
-                      </Panel>
-                    </Grid>
-                  </Border>
-                </StackPanel>
+                             IsVisible="{Binding ShowResultDot}" />
+                    <TextBlock Grid.Column="1"
+                               Classes="MonoMeta CellApiResult"
+                               Classes.Warn="{Binding IsWarnResult}"
+                               Text="{Binding ReturnStatusDisplay}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </appControls:InspectorTableRowPanel>
               </Panel>
             </Border>
           </DataTemplate>
         </ListBox.ItemTemplate>
-      </ListBox>
+      </appControls:RecyclingListBox>
     </Panel>
   </Grid>
 </UserControl>

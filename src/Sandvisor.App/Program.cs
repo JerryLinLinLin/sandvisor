@@ -171,7 +171,7 @@ public static partial class Program
             .UsePlatformDetect()
             .With(new SkiaOptions
             {
-                MaxGpuResourceSizeBytes = 16 * 1024 * 1024,
+                MaxGpuResourceSizeBytes = 64 * 1024 * 1024,
             })
             .WithInterFont()
             .LogToTrace();

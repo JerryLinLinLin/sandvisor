@@ -33,45 +33,12 @@
     <Setter Property="RenderTransformOrigin" Value="50%,50%" />
     <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
   </Style>
-  <Style Selector="Window:not(.NoAnimations) Ellipse.StatusPulseRing.ActiveAnim">
-    <Style.Animations>
-      <Animation Duration="0:0:1.6" IterationCount="INFINITE">
-        <KeyFrame Cue="0%">
-          <Setter Property="Opacity" Value="0.52" />
-          <Setter Property="ScaleTransform.ScaleX" Value="0.48" />
-          <Setter Property="ScaleTransform.ScaleY" Value="0.48" />
-        </KeyFrame>
-        <KeyFrame Cue="80%">
-          <Setter Property="Opacity" Value="0.0" />
-          <Setter Property="ScaleTransform.ScaleX" Value="1.15" />
-          <Setter Property="ScaleTransform.ScaleY" Value="1.15" />
-        </KeyFrame>
-        <KeyFrame Cue="100%">
-          <Setter Property="Opacity" Value="0.0" />
-          <Setter Property="ScaleTransform.ScaleX" Value="1.15" />
-          <Setter Property="ScaleTransform.ScaleY" Value="1.15" />
-        </KeyFrame>
-      </Animation>
-    </Style.Animations>
-  </Style>
 
   <!-- Spinning Lucide Refresh Icon for In-Guest OS Reboot (GPU-Composited, Static Under Window.NoAnimations) -->
   <Style Selector="controls|SvgIcon.RestartSpinIcon">
     <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
     <Setter Property="RenderTransformOrigin" Value="50%,50%" />
     <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
-  </Style>
-  <Style Selector="Window:not(.NoAnimations) controls|SvgIcon.RestartSpinIcon.ActiveAnim">
-    <Style.Animations>
-      <Animation Duration="0:0:1.1" IterationCount="INFINITE">
-        <KeyFrame Cue="0%">
-          <Setter Property="RotateTransform.Angle" Value="0" />
-        </KeyFrame>
-        <KeyFrame Cue="100%">
-          <Setter Property="RotateTransform.Angle" Value="360" />
-        </KeyFrame>
-      </Animation>
-    </Style.Animations>
   </Style>
 
   <!-- Flat Choice Cards (Network Modes & New Sandbox Wizard) -->
@@ -296,7 +263,7 @@
                      HorizontalAlignment="Center"
                      VerticalAlignment="Center" />
             <Arc Name="PART_OrbitArc"
-                 Classes="OnboardingSpinner"
+                 Classes="StatusOrbitArc"
                  Width="26"
                  Height="26"
                  StartAngle="-90"
@@ -333,6 +300,9 @@
   </Style>
   <Style Selector="controls|StatusIcon:active /template/ Panel#PART_Orbit">
     <Setter Property="IsVisible" Value="True" />
+  </Style>
+  <Style Selector="controls|StatusIcon:active /template/ Arc#PART_OrbitArc">
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
   </Style>
   <Style Selector="controls|StatusIcon:active /template/ controls|SvgIcon#PART_Icon">
     <Setter Property="IconSize" Value="13" />
@@ -406,7 +376,7 @@
   <Style Selector="Border.SkeletonBlock.Pulse">
     <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
   </Style>
-  <Style Selector=":is(Control).SkeletonGroup">
+  <Style Selector="StackPanel.SkeletonGroup, Grid.SkeletonGroup, ScrollViewer.SkeletonGroup, Panel.SkeletonGroup">
     <Setter Property="IsHitTestVisible" Value="False" />
     <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
   </Style>

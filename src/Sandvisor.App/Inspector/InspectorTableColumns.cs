@@ -17,6 +17,8 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
     private readonly InspectorColumnSpec[] _specs;
     private double _lastViewportWidth = 860.0;
 
+    public event EventHandler? LayoutChanged;
+
     public InspectorTableColumnWidths(params InspectorColumnSpec[] specs)
     {
         if (specs.Length is 0 or > 8)
@@ -31,6 +33,8 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
     public int ColumnCount => _specs.Length;
 
     public bool HasUserResized { get; private set; }
+
+    public double ViewportWidth => _lastViewportWidth;
 
     [ObservableProperty]
     public partial double Col0 { get; set; }
@@ -89,13 +93,20 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
             return;
         }
 
-        _lastViewportWidth = viewportWidth;
+        double roundedViewport = Math.Round(viewportWidth, 1);
+        bool viewportChanged = Math.Abs(_lastViewportWidth - roundedViewport) >= 0.5;
+        _lastViewportWidth = roundedViewport;
         if (HasUserResized)
         {
+            if (viewportChanged)
+            {
+                LayoutChanged?.Invoke(this, EventArgs.Empty);
+            }
+
             return;
         }
 
-        double available = Math.Max(200.0, viewportWidth - HorizontalPaddingPx);
+        double available = Math.Max(200.0, roundedViewport - HorizontalPaddingPx);
         double fixedSum = 0;
         double flexWeightSum = 0;
 
@@ -112,6 +123,7 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
         }
 
         double remainingForFlex = Math.Max(0, available - fixedSum);
+        bool anyColumnChanged = false;
         for (int i = 0; i < _specs.Length; i++)
         {
             InspectorColumnSpec spec = _specs[i];
@@ -119,10 +131,19 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
                 ? Math.Max(spec.MinWidth, remainingForFlex * (spec.FlexWeight / flexWeightSum))
                 : Math.Max(spec.MinWidth, spec.BaseWidth);
 
-            SetColumnWidth(i, Math.Round(computed, 1));
+            double rounded = Math.Round(computed, 1);
+            if (Math.Abs(GetWidth(i) - rounded) >= 0.05)
+            {
+                SetColumnWidth(i, rounded);
+                anyColumnChanged = true;
+            }
         }
 
         UpdateTotalWidth();
+        if (anyColumnChanged || viewportChanged)
+        {
+            LayoutChanged?.Invoke(this, EventArgs.Empty);
+        }
     }
 
     public void ResizeColumn(int columnIndex, double delta)
@@ -135,8 +156,14 @@ public sealed partial class InspectorTableColumnWidths : ObservableObject
         HasUserResized = true;
         double current = GetWidth(columnIndex);
         double clamped = Math.Clamp(Math.Round(current + delta, 1), _specs[columnIndex].MinWidth, MaxColumnWidthPx);
+        if (Math.Abs(current - clamped) < 0.05)
+        {
+            return;
+        }
+
         SetColumnWidth(columnIndex, clamped);
         UpdateTotalWidth();
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void ResetToAutoFit()

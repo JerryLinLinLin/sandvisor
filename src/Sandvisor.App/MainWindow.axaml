@@ -35,6 +35,17 @@
   </Window.WindowDecorationsTheme>
 
   <Window.Styles>
+    <!-- Sidebar Quiet Section Group Header (Collapses to hairline when rail is collapsed) -->
+    <Style Selector="TextBlock.NavGroupHeader">
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontWeight" Value="Medium" />
+      <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+      <Setter Property="Margin" Value="10,12,8,4" />
+    </Style>
+    <Style Selector="TextBlock.NavGroupHeader.First">
+      <Setter Property="Margin" Value="10,2,8,4" />
+    </Style>
+
     <!-- Strictly view-scoped dedicated Top-Bar Update Trigger styles (Proposal A) -->
     <Style Selector="Button.TopBarUpdatePill">
       <Setter Property="Height" Value="28" />

@@ -175,16 +175,17 @@
                  Foreground="{DynamicResource InkMutedBrush}"
                  Padding="8,24"
                  IsVisible="{Binding ShowNoPagedNetwork}" />
-      <ListBox x:Name="NetworkItemsList"
-               Classes="VirtualizedFlatList InspectorTableList"
-               ItemsSource="{Binding PagedNetwork}"
-               SelectedItem="{Binding SelectedNetworkRow, Mode=TwoWay}"
-               IsVisible="{Binding ShowPagedNetworkList}"
-               ScrollViewer.HorizontalScrollBarVisibility="Auto"
-               ScrollViewer.VerticalScrollBarVisibility="Auto">
+      <appControls:RecyclingListBox x:Name="NetworkItemsList"
+                                    Classes="VirtualizedFlatList InspectorTableList"
+                                    appControls:InspectorTableColumns.Layout="{Binding NetworkColumns}"
+                                    ItemsSource="{Binding PagedNetwork}"
+                                    SelectedItem="{Binding SelectedNetworkRow, Mode=TwoWay}"
+                                    IsVisible="{Binding ShowPagedNetworkList}"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto">
         <ListBox.ItemsPanel>
           <ItemsPanelTemplate>
-            <VirtualizingStackPanel CacheLength="1.0" />
+            <appControls:UniformVirtualizingStackPanel ItemHeight="38" BufferItemCount="4" />
           </ItemsPanelTemplate>
         </ListBox.ItemsPanel>
         <ListBox.ItemTemplate>
@@ -192,94 +193,59 @@
             <Border Classes="InspectorRow"
                     Classes.Selected="{Binding IsSelected}"
                     Height="38"
-                    Padding="10,0"
-                    MinWidth="{Binding #NetworkTableHost.Bounds.Width}">
-              <StackPanel Orientation="Horizontal">
-                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col0}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding SequenceText}"
+                    Padding="0">
+              <appControls:InspectorTableRowPanel>
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding SequenceText}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding TimeText}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding Protocol}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding DestinationDisplay}"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding ProcessDisplay}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                  <Ellipse Grid.Column="0"
+                           Classes="StatusDot Danger"
+                           Margin="0,0,6,0"
+                           IsVisible="{Binding IsBlocked}"
+                           VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1"
+                             Classes="CellStatus"
+                             Classes.Danger="{Binding IsBlocked}"
+                             Text="{Binding StatusText}"
                              TextTrimming="CharacterEllipsis"
                              VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col1}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding TimeText}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col2}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding Protocol}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col3}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Text="{Binding DestinationDisplay}"
+                </Grid>
+                <Border Classes="SourceTag"
+                        Classes.Accent="{Binding IsDualSource}"
+                        Padding="5,1"
+                        ClipToBounds="True"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center">
+                  <TextBlock Text="{Binding SourceBadgeText}"
                              FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="12"
-                             Foreground="{DynamicResource InkBrush}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
+                             FontSize="10" />
                 </Border>
-                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col4}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Text="{Binding ProcessDisplay}"
-                             FontSize="12.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col5}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
-                    <Ellipse Grid.Column="0"
-                             Classes="StatusDot Danger"
-                             Margin="0,0,6,0"
-                             IsVisible="{Binding IsBlocked}"
-                             VerticalAlignment="Center" />
-                    <Panel Grid.Column="1" VerticalAlignment="Center">
-                      <TextBlock Text="{Binding StatusText}"
-                                 FontSize="12.5"
-                                 FontWeight="Medium"
-                                 Foreground="{DynamicResource DangerBrush}"
-                                 TextTrimming="CharacterEllipsis"
-                                 IsVisible="{Binding IsBlocked}" />
-                      <TextBlock Text="{Binding StatusText}"
-                                 FontSize="12.5"
-                                 Foreground="{DynamicResource InkSecondaryBrush}"
-                                 TextTrimming="CharacterEllipsis"
-                                 IsVisible="{Binding IsAllowed}" />
-                    </Panel>
-                  </Grid>
-                </Border>
-                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col6}"
-                        Padding="0,0,6,0"
-                        ClipToBounds="True">
-                  <Border Classes="SourceTag"
-                          Classes.Accent="{Binding IsDualSource}"
-                          Padding="5,1"
-                          HorizontalAlignment="Left"
-                          VerticalAlignment="Center">
-                    <TextBlock Text="{Binding SourceBadgeText}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="10" />
-                  </Border>
-                </Border>
-              </StackPanel>
+              </appControls:InspectorTableRowPanel>
             </Border>
           </DataTemplate>
         </ListBox.ItemTemplate>
-      </ListBox>
+      </appControls:RecyclingListBox>
     </Panel>
   </Grid>
 </UserControl>

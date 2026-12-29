@@ -36,7 +36,7 @@ public sealed partial class InspectorViewModel
 
     public ObservableCollection<string> ReportRecommendedActions { get; } = [];
 
-    public ObservableCollection<InspectorReportFindingRow> FilteredReportFindings { get; } = [];
+    public BulkObservableCollection<InspectorReportFindingRow> FilteredReportFindings { get; } = [];
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowReportWaitingPersistent))]
@@ -634,7 +634,7 @@ public sealed partial class InspectorViewModel
 
     private void ApplyReportRuleFilter()
     {
-        FilteredReportFindings.Clear();
+        var filtered = new List<InspectorReportFindingRow>(_allReportFindings.Count);
         for (int i = 0; i < _allReportFindings.Count; i++)
         {
             InspectorReportFindingRow item = _allReportFindings[i];
@@ -649,10 +649,11 @@ public sealed partial class InspectorViewModel
 
             if (match)
             {
-                FilteredReportFindings.Add(item);
+                filtered.Add(item);
             }
         }
 
+        FilteredReportFindings.ReplaceAll(filtered);
         OnPropertyChanged(nameof(HasReportFindings));
         OnPropertyChanged(nameof(HasAnyReportFindings));
         OnPropertyChanged(nameof(FilteredReportFindingsCountText));

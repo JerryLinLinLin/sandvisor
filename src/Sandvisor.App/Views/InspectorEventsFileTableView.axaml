@@ -175,16 +175,17 @@
                  Foreground="{DynamicResource InkMutedBrush}"
                  Padding="8,24"
                  IsVisible="{Binding ShowNoPagedFiles}" />
-      <ListBox x:Name="FileItemsList"
-               Classes="VirtualizedFlatList InspectorTableList"
-               ItemsSource="{Binding PagedFiles}"
-               SelectedItem="{Binding SelectedFileRow, Mode=TwoWay}"
-               IsVisible="{Binding ShowPagedFilesList}"
-               ScrollViewer.HorizontalScrollBarVisibility="Auto"
-               ScrollViewer.VerticalScrollBarVisibility="Auto">
+      <appControls:RecyclingListBox x:Name="FileItemsList"
+                                    Classes="VirtualizedFlatList InspectorTableList"
+                                    appControls:InspectorTableColumns.Layout="{Binding FileColumns}"
+                                    ItemsSource="{Binding PagedFiles}"
+                                    SelectedItem="{Binding SelectedFileRow, Mode=TwoWay}"
+                                    IsVisible="{Binding ShowPagedFilesList}"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto">
         <ListBox.ItemsPanel>
           <ItemsPanelTemplate>
-            <VirtualizingStackPanel CacheLength="1.0" />
+            <appControls:UniformVirtualizingStackPanel ItemHeight="38" BufferItemCount="4" />
           </ItemsPanelTemplate>
         </ListBox.ItemsPanel>
         <ListBox.ItemTemplate>
@@ -192,87 +193,51 @@
             <Border Classes="InspectorRow"
                     Classes.Selected="{Binding IsSelected}"
                     Height="38"
-                    Padding="10,0"
-                    MinWidth="{Binding #FileTableHost.Bounds.Width}">
-              <StackPanel Orientation="Horizontal">
-                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col0}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding SequenceText}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col1}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding TimeText}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col2}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <Panel VerticalAlignment="Center">
-                    <TextBlock Text="{Binding ActionDisplay}"
-                               FontSize="12.5"
-                               FontWeight="Medium"
-                               Foreground="{DynamicResource DangerBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               IsVisible="{Binding IsDeleted}" />
-                    <TextBlock Text="{Binding ActionDisplay}"
-                               FontSize="12.5"
-                               Foreground="{DynamicResource InkBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               IsVisible="{Binding !IsDeleted}" />
-                  </Panel>
-                </Border>
-                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col3}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Text="{Binding Path}"
+                    Padding="0">
+              <appControls:InspectorTableRowPanel>
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding SequenceText}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding TimeText}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Classes="CellAction"
+                           Classes.Danger="{Binding IsDeleted}"
+                           Text="{Binding ActionDisplay}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding Path}"
+                           FontFamily="{StaticResource MonoFontFamily}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding ProcessDisplay}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding SizeText}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Border Classes="SourceTag"
+                        Classes.Accent="{Binding IsDualSource}"
+                        Padding="5,1"
+                        ClipToBounds="True"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center">
+                  <TextBlock Text="{Binding SourceBadgeText}"
                              FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="12"
-                             Foreground="{DynamicResource InkBrush}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
+                             FontSize="10" />
                 </Border>
-                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col4}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Text="{Binding ProcessDisplay}"
-                             FontSize="12.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col5}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding SizeText}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col6}"
-                        Padding="0,0,6,0"
-                        ClipToBounds="True">
-                  <Border Classes="SourceTag"
-                          Classes.Accent="{Binding IsDualSource}"
-                          Padding="5,1"
-                          HorizontalAlignment="Left"
-                          VerticalAlignment="Center">
-                    <TextBlock Text="{Binding SourceBadgeText}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="10" />
-                  </Border>
-                </Border>
-              </StackPanel>
+              </appControls:InspectorTableRowPanel>
             </Border>
           </DataTemplate>
         </ListBox.ItemTemplate>
-      </ListBox>
+      </appControls:RecyclingListBox>
     </Panel>
   </Grid>
 </UserControl>

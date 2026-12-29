@@ -28,6 +28,10 @@ public sealed class ProcessTreeGuideControl : Control
 
     private const int MaxVisualDepth = 10;
 
+    private IBrush? _fallbackLineBrush;
+    private IBrush? _cachedPenBrush;
+    private Pen? _cachedPen;
+
     static ProcessTreeGuideControl()
     {
         AffectsMeasure<ProcessTreeGuideControl>(DepthProperty, IndentStepProperty);
@@ -81,6 +85,27 @@ public sealed class ProcessTreeGuideControl : Control
         return new Size(width, 0);
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        ActualThemeVariantChanged += OnThemeVariantChanged;
+        _fallbackLineBrush = null;
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        ActualThemeVariantChanged -= OnThemeVariantChanged;
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void OnThemeVariantChanged(object? sender, EventArgs e)
+    {
+        _fallbackLineBrush = null;
+        _cachedPenBrush = null;
+        _cachedPen = null;
+        InvalidateVisual();
+    }
+
     public override void Render(DrawingContext context)
     {
         base.Render(context);
@@ -96,7 +121,13 @@ public sealed class ProcessTreeGuideControl : Control
         double midY = Math.Floor(h * 0.5) + 0.5;
 
         IBrush brush = LineBrush ?? ResolveLineBrush();
-        var pen = new Pen(brush, 1.0);
+        if (!ReferenceEquals(_cachedPenBrush, brush) || _cachedPen is null)
+        {
+            _cachedPenBrush = brush;
+            _cachedPen = new Pen(brush, 1.0);
+        }
+
+        Pen pen = _cachedPen;
 
         ulong mask = AncestorContinuesMask;
         for (int level = 0; level < visualDepth - 1; level++)
@@ -120,11 +151,18 @@ public sealed class ProcessTreeGuideControl : Control
 
     private IBrush ResolveLineBrush()
     {
+        if (_fallbackLineBrush is not null)
+        {
+            return _fallbackLineBrush;
+        }
+
         if (this.TryFindResource("LineStrongBrush", ActualThemeVariant, out object? resource) && resource is IBrush brush)
         {
+            _fallbackLineBrush = brush;
             return brush;
         }
 
-        return new SolidColorBrush(Color.Parse("#CFD5E0"));
+        _fallbackLineBrush = new SolidColorBrush(Color.Parse("#CFD5E0"));
+        return _fallbackLineBrush;
     }
 }

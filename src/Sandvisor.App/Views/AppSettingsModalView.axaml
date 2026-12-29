@@ -8,6 +8,10 @@
              x:Class="Sandvisor.App.Views.AppSettingsModalView"
              x:DataType="vm:AppsViewModel">
 
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+  </UserControl.Styles>
+
   <UserControl.Resources>
     <conv:HexColorToBrushConverter x:Key="HexToBrush" />
   </UserControl.Resources>

@@ -264,6 +264,7 @@
     <Setter Property="FontSize" Value="13.5" />
     <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="controls:MotionStyleHost.Enable" Value="True" />
   </Style>
 
   <Style Selector="TextBlock">

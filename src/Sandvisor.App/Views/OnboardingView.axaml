@@ -6,6 +6,10 @@
              x:Class="Sandvisor.App.Views.OnboardingView"
              x:DataType="vm:OnboardingViewModel">
 
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/OnboardingStyles.axaml" />
+  </UserControl.Styles>
+
   <Grid RowDefinitions="48,Auto,*,Auto"
         Background="{DynamicResource MainBgBrush}">
     <!-- CLEAN BORDERLESS TOP CHROME (48px, Matching MainWindow) -->

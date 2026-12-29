@@ -288,22 +288,22 @@
                                                  PlayheadSeconds="{Binding TimelinePlayheadSeconds}"
                                                  SessionStartUtc="{Binding TimelineSessionStartUtc}" />
 
-                <ListBox x:Name="TimelineProcessListBox"
-                         Classes="VirtualizedFlatList InspectorGanttList"
-                         MaxHeight="152"
-                         IsVisible="{Binding HasTimelineProcessSpans}"
-                         ItemsSource="{Binding TimelineProcessSpans}"
-                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                         ScrollViewer.VerticalScrollBarVisibility="Auto"
-                         PointerPressed="OnGanttListEmptySpacePointerPressed">
+                <appControls:RecyclingListBox x:Name="TimelineProcessListBox"
+                                              Classes="VirtualizedFlatList InspectorGanttList"
+                                              MaxHeight="152"
+                                              IsVisible="{Binding HasTimelineProcessSpans}"
+                                              ItemsSource="{Binding TimelineProcessSpans}"
+                                              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                              ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                              PointerPressed="OnGanttListEmptySpacePointerPressed">
                   <ListBox.ItemsPanel>
                     <ItemsPanelTemplate>
-                      <VirtualizingStackPanel CacheLength="1.0" />
+                      <appControls:UniformVirtualizingStackPanel ItemHeight="30" BufferItemCount="4" />
                     </ItemsPanelTemplate>
                   </ListBox.ItemsPanel>
                   <ListBox.ItemTemplate>
                     <DataTemplate x:DataType="vm:InspectorTimelineProcessRow">
-                      <Border Classes="InspectorRow"
+                      <Border Classes="InspectorRow NoRowTransition"
                               Classes.Selected="{Binding IsSelected}"
                               Height="30"
                               MinHeight="30"
@@ -343,7 +343,7 @@
                       </Border>
                     </DataTemplate>
                   </ListBox.ItemTemplate>
-                </ListBox>
+                </appControls:RecyclingListBox>
               </StackPanel>
 
               <appControls:TimelinePlayheadOverlay x:Name="TimelinePlayheadNeedle"
@@ -469,28 +469,30 @@
                  VerticalAlignment="Center"
                  IsVisible="{Binding ShowTimelineEmptyState}" />
 
-      <ListBox x:Name="TimelineEventsListBox"
-               Classes="VirtualizedFlatList InspectorTableList"
-               IsVisible="{Binding ShowTimelineEventsList}"
-               ItemsSource="{Binding TimelineEvents}"
-               SelectedItem="{Binding SelectedTimelineEventRow, Mode=TwoWay}"
-               ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-               ScrollViewer.VerticalScrollBarVisibility="Auto">
+      <appControls:RecyclingListBox x:Name="TimelineEventsListBox"
+                                    Classes="VirtualizedFlatList InspectorTableList"
+                                    IsVisible="{Binding ShowTimelineEventsList}"
+                                    ItemsSource="{Binding TimelineEvents}"
+                                    SelectedItem="{Binding SelectedTimelineEventRow, Mode=TwoWay}"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto">
         <ListBox.ItemsPanel>
           <ItemsPanelTemplate>
-            <VirtualizingStackPanel CacheLength="1.0" />
+            <appControls:UniformVirtualizingStackPanel ItemHeight="38" BufferItemCount="4" />
           </ItemsPanelTemplate>
         </ListBox.ItemsPanel>
         <ListBox.ItemTemplate>
           <DataTemplate x:DataType="vm:InspectorTimelineEventRow">
-            <Border Classes="InspectorRow"
+            <Border Classes="InspectorRow NoRowTransition"
                     Classes.Selected="{Binding IsSelected}"
                     Height="38"
                     MinHeight="38"
                     Padding="0">
               <Panel>
-                <Border Classes="RowSeverityBar Danger" IsVisible="{Binding IsDanger}" />
-                <Border Classes="RowSeverityBar Warn" IsVisible="{Binding IsWarn}" />
+                <Border Classes="RowSeverityBar"
+                        Classes.Danger="{Binding IsDanger}"
+                        Classes.Warn="{Binding IsWarn}"
+                        IsVisible="{Binding HasSeverityBar}" />
                 <Grid ColumnDefinitions="72,Auto,116,*,160"
                       ColumnSpacing="10"
                       Margin="20,0"
@@ -531,7 +533,7 @@
             </Border>
           </DataTemplate>
         </ListBox.ItemTemplate>
-      </ListBox>
+      </appControls:RecyclingListBox>
     </Panel>
 
     <!-- KEYSET TIMELINE PAGINATION BAR -->

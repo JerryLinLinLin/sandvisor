@@ -115,6 +115,59 @@
     <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
   </Style>
 
+  <!-- Single-Node Semantic Cell Text Styles (Avoids Stacked Visibility-Toggled TextBlocks) -->
+  <Style Selector="TextBlock.CellAction">
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="TextBlock.CellAction.Danger">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+
+  <Style Selector="TextBlock.CellStatus">
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.CellStatus.Danger">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+
+  <Style Selector="TextBlock.CellApiResult.Warn">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+
+  <Style Selector="TextBlock.CellSeverity">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="TextBlock.CellSeverity.Danger">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="TextBlock.CellSeverity.Warn">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+
+  <!-- Disable Hover BrushTransitions on High-Churn Virtualized Row Buttons -->
+  <Style Selector="Button.NoRowTransition /template/ Border#PART_Border, Button.TreeToggleBtn /template/ Border#PART_Border, Button.FindingCard /template/ Border#PART_Border, Button.FlatRowBtn /template/ Border#PART_Border">
+    <Setter Property="Transitions" Value="{x:Null}" />
+  </Style>
+
+  <!-- Finding Card Single-Icon Semantic Foreground -->
+  <Style Selector="controls|SvgIcon.FindingSeverityIcon">
+    <Setter Property="Foreground" Value="{DynamicResource DotOnBrush}" />
+  </Style>
+  <Style Selector="controls|SvgIcon.FindingSeverityIcon.Danger">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="controls|SvgIcon.FindingSeverityIcon.Warn">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+
   <!-- Quiet Left Severity Hairline Bar Inside Flagged Inspector Rows -->
   <Style Selector="Border.RowSeverityBar">
     <Setter Property="Width" Value="2.5" />
@@ -328,30 +381,6 @@
   </Style>
 
   <!-- Inspector Level 1 Showcase (Borderless C1: Open-Canvas Bare Explorer Icons + 10px Hover Surface + Lucide Micro-Metrics) -->
-  <Style Selector="TextBox.OverviewSearchField">
-    <Setter Property="Height" Value="29" />
-    <Setter Property="MinHeight" Value="29" />
-    <Setter Property="Padding" Value="28,0,10,0" />
-    <Setter Property="CornerRadius" Value="6" />
-    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
-    <Setter Property="BorderBrush" Value="Transparent" />
-    <Setter Property="BorderThickness" Value="1" />
-    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
-    <Setter Property="CaretBrush" Value="{DynamicResource AccentBrush}" />
-    <Setter Property="SelectionBrush" Value="{DynamicResource ActiveBgBrush}" />
-    <Setter Property="FontFamily" Value="{DynamicResource AppFontFamily}" />
-    <Setter Property="FontSize" Value="12.5" />
-    <Setter Property="VerticalContentAlignment" Value="Center" />
-  </Style>
-  <Style Selector="TextBox.OverviewSearchField:pointerover /template/ Border#border">
-    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
-  </Style>
-  <Style Selector="TextBox.OverviewSearchField:focus /template/ Border#border">
-    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
-    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
-    <Setter Property="BorderThickness" Value="1" />
-  </Style>
-
   <Style Selector="Button.OverviewSpecimen">
     <Setter Property="Width" Value="152" />
     <Setter Property="Padding" Value="9,13,9,10" />

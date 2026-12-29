@@ -249,25 +249,25 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public ObservableCollection<InspectorSandboxOption> Sandboxes { get; } = [];
 
-    public ObservableCollection<InspectorProcessRow> PagedProcesses { get; } = [];
+    public BulkObservableCollection<InspectorProcessRow> PagedProcesses { get; } = [];
 
-    public ObservableCollection<InspectorArtifactRow> PagedArtifacts { get; } = [];
+    public BulkObservableCollection<InspectorArtifactRow> PagedArtifacts { get; } = [];
 
-    public ObservableCollection<InspectorFileRow> PagedFiles { get; } = [];
+    public BulkObservableCollection<InspectorFileRow> PagedFiles { get; } = [];
 
-    public ObservableCollection<InspectorRegistryRow> PagedRegistry { get; } = [];
+    public BulkObservableCollection<InspectorRegistryRow> PagedRegistry { get; } = [];
 
-    public ObservableCollection<InspectorNetworkRow> PagedNetwork { get; } = [];
+    public BulkObservableCollection<InspectorNetworkRow> PagedNetwork { get; } = [];
 
-    public ObservableCollection<InspectorApiRow> PagedApiEvents { get; } = [];
+    public BulkObservableCollection<InspectorApiRow> PagedApiEvents { get; } = [];
 
-    public ObservableCollection<InspectorSignalRow> PagedSignals { get; } = [];
+    public BulkObservableCollection<InspectorSignalRow> PagedSignals { get; } = [];
 
     public ObservableCollection<InspectorApiCategoryChip> ApiCategoryChips { get; } = [];
 
     public ObservableCollection<UnifiedSourceFilterOption> EventsSourceFilterOptions { get; } = [];
 
-    public ObservableCollection<InspectorDetailEvidenceItem> DrawerEvidenceItems { get; } = [];
+    public BulkObservableCollection<InspectorDetailEvidenceItem> DrawerEvidenceItems { get; } = [];
 
     [ObservableProperty]
     public partial UnifiedSourceFilterOption? SelectedEventsSourceFilter { get; set; }
@@ -1374,15 +1374,15 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     return;
                 }
 
-                DrawerEvidenceItems.Clear();
                 if (response.Success)
                 {
                     if (response.UnifiedBehaviorEvidence?.Records is { Count: > 0 } records)
                     {
+                        var evidenceRows = new List<InspectorDetailEvidenceItem>(records.Count);
                         for (int i = 0; i < records.Count; i++)
                         {
                             UnifiedBehaviorEvidenceRef rec = records[i];
-                            DrawerEvidenceItems.Add(new InspectorDetailEvidenceItem(
+                            evidenceRows.Add(new InspectorDetailEvidenceItem(
                                 SourceKind: rec.SourceKind,
                                 SourceTable: rec.SourceTable,
                                 SourceSeq: rec.SourceSeq,
@@ -1390,9 +1390,19 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                                 Summary: rec.Summary,
                                 Detail: rec.Detail));
                         }
+
+                        DrawerEvidenceItems.ReplaceAll(evidenceRows);
+                    }
+                    else
+                    {
+                        DrawerEvidenceItems.Clear();
                     }
 
                     _loadedEvidenceDetailKey = detail.ItemKey;
+                }
+                else
+                {
+                    DrawerEvidenceItems.Clear();
                 }
 
                 IsLoadingDrawerEvidence = false;
@@ -4076,6 +4086,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 PagedNetwork.Clear();
                 PagedApiEvents.Clear();
                 PagedSignals.Clear();
+                SetActiveHighlightedRow(null);
                 SelectedProcessRow = null;
                 SelectedArtifactRow = null;
                 SelectedFileRow = null;
@@ -4647,12 +4658,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     if (locatedRowIndex is int resolvedIdx && resolvedIdx >= 0 && resolvedIdx < PagedProcesses.Count)
                     {
                         _highlightedRowKey = PagedProcesses[resolvedIdx].NodeKey;
-                        PagedProcesses[resolvedIdx].IsSelected = true;
+                        SetActiveHighlightedRow(PagedProcesses[resolvedIdx]);
                         SelectedProcessRow = PagedProcesses[resolvedIdx];
                     }
                     else
                     {
                         SelectedProcessRow = PagedProcesses.FirstOrDefault(static r => r.IsSelected);
+                        SyncActiveHighlightedRowAfterReplace(SelectedProcessRow);
                     }
 
                     break;
@@ -4660,26 +4672,31 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Artifacts:
                 {
-                    PagedArtifacts.Clear();
                     IReadOnlyList<TelemetryArtifactRecord> items = page.Artifacts ?? [];
+                    var rows = new List<InspectorArtifactRow>(items.Count);
                     InspectorArtifactRow? selected = null;
                     for (int i = 0; i < items.Count; i++)
                     {
                         TelemetryArtifactRecord artifact = items[i];
+                        bool isSelected = selected is null
+                            && string.Equals(artifact.ItemKey, activeSelectionKey, StringComparison.Ordinal);
                         var row = new InspectorArtifactRow(artifact, sandboxHasDisk: IsSelectedHasDisk)
                         {
-                            IsSelected = string.Equals(artifact.ItemKey, activeSelectionKey, StringComparison.Ordinal),
+                            IsSelected = isSelected,
                             RuntimeUnavailableTooltip = ExtractSingleArtifactTooltip,
                         };
-                        if (row.IsSelected)
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedArtifacts.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedArtifacts.ReplaceAll(rows);
                     SelectedArtifactRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     if (SelectedDetail is not null
                         && SelectedDetail.ItemKey.StartsWith("artifact:", StringComparison.Ordinal)
                         && selected is null)
@@ -4687,6 +4704,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                         SelectedDetail = null;
                         _selectedDetailSourceRecord = null;
                         _highlightedRowKey = null;
+                        SetActiveHighlightedRow(null);
                     }
 
                     OnPropertyChanged(nameof(HasPagedArtifacts));
@@ -4698,9 +4716,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Files:
                 {
-                    PagedFiles.Clear();
                     IReadOnlyList<TelemetryFileEvent> items = page.Files ?? [];
+                    var rows = new List<InspectorFileRow>(items.Count);
                     InspectorFileRow? selected = null;
+                    long? targetSeq = TryParsePrefixedSequence(activeSelectionKey, "file:");
                     if (items.Count > 0 && pagination is not null)
                     {
                         pagination.FirstSequence = items[0].Sequence;
@@ -4710,19 +4729,23 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     for (int i = 0; i < items.Count; i++)
                     {
                         TelemetryFileEvent ev = items[i];
+                        bool isSelected = selected is null && targetSeq.HasValue && ev.Sequence == targetSeq.Value;
                         var row = new InspectorFileRow(ev)
                         {
-                            IsSelected = string.Equals($"file:{ev.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                            IsSelected = isSelected,
                         };
-                        if (row.IsSelected)
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedFiles.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedFiles.ReplaceAll(rows);
                     SelectedFileRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedFiles));
                     OnPropertyChanged(nameof(HasNoPagedFiles));
                     OnPropertyChanged(nameof(ShowPagedFilesList));
@@ -4732,9 +4755,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Registry:
                 {
-                    PagedRegistry.Clear();
                     IReadOnlyList<TelemetryRegistryEvent> items = page.Registry ?? [];
+                    var rows = new List<InspectorRegistryRow>(items.Count);
                     InspectorRegistryRow? selected = null;
+                    long? targetSeq = TryParsePrefixedSequence(activeSelectionKey, "reg:");
                     if (items.Count > 0 && pagination is not null)
                     {
                         pagination.FirstSequence = items[0].Sequence;
@@ -4744,19 +4768,23 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     for (int i = 0; i < items.Count; i++)
                     {
                         TelemetryRegistryEvent ev = items[i];
+                        bool isSelected = selected is null && targetSeq.HasValue && ev.Sequence == targetSeq.Value;
                         var row = new InspectorRegistryRow(ev)
                         {
-                            IsSelected = string.Equals($"reg:{ev.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                            IsSelected = isSelected,
                         };
-                        if (row.IsSelected)
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedRegistry.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedRegistry.ReplaceAll(rows);
                     SelectedRegistryRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedRegistry));
                     OnPropertyChanged(nameof(HasNoPagedRegistry));
                     OnPropertyChanged(nameof(ShowPagedRegistryList));
@@ -4766,9 +4794,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Network:
                 {
-                    PagedNetwork.Clear();
                     IReadOnlyList<TelemetryNetworkEvent> items = page.Network ?? [];
+                    var rows = new List<InspectorNetworkRow>(items.Count);
                     InspectorNetworkRow? selected = null;
+                    long? targetSeq = TryParsePrefixedSequence(activeSelectionKey, "net:");
                     if (items.Count > 0 && pagination is not null)
                     {
                         pagination.FirstSequence = items[0].Sequence;
@@ -4778,19 +4807,23 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     for (int i = 0; i < items.Count; i++)
                     {
                         TelemetryNetworkEvent ev = items[i];
+                        bool isSelected = selected is null && targetSeq.HasValue && ev.Sequence == targetSeq.Value;
                         var row = new InspectorNetworkRow(ev)
                         {
-                            IsSelected = string.Equals($"net:{ev.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                            IsSelected = isSelected,
                         };
-                        if (row.IsSelected)
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedNetwork.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedNetwork.ReplaceAll(rows);
                     SelectedNetworkRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedNetwork));
                     OnPropertyChanged(nameof(HasNoPagedNetwork));
                     OnPropertyChanged(nameof(ShowPagedNetworkList));
@@ -4800,9 +4833,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Api:
                 {
-                    PagedApiEvents.Clear();
                     IReadOnlyList<TelemetryApiEvent> items = page.ApiEvents ?? [];
+                    var rows = new List<InspectorApiRow>(items.Count);
                     InspectorApiRow? selected = null;
+                    long? targetSeq = TryParsePrefixedSequence(activeSelectionKey, "api:");
                     if (items.Count > 0 && pagination is not null)
                     {
                         pagination.FirstSequence = items[0].Sequence;
@@ -4814,19 +4848,23 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                         TelemetryApiEvent ev = items[i];
                         string? procImagePath = ResolveProcessImagePath(ev.ProcessId);
                         Bitmap? icon = _iconCache.TryGet(procImagePath);
+                        bool isSelected = selected is null && targetSeq.HasValue && ev.Sequence == targetSeq.Value;
                         var row = new InspectorApiRow(ev, icon)
                         {
-                            IsSelected = string.Equals($"api:{ev.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                            IsSelected = isSelected,
                         };
-                        if (row.IsSelected)
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedApiEvents.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedApiEvents.ReplaceAll(rows);
                     SelectedApiRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedApiEvents));
                     OnPropertyChanged(nameof(HasNoPagedApiEvents));
                     OnPropertyChanged(nameof(ShowPagedApiEventsList));
@@ -4836,9 +4874,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.SecuritySignals:
                 {
-                    PagedSignals.Clear();
                     IReadOnlyList<TelemetrySecuritySignal> items = page.SecuritySignals ?? [];
+                    var rows = new List<InspectorSignalRow>(items.Count);
                     InspectorSignalRow? selected = null;
+                    long? targetSeq = TryParsePrefixedSequence(activeSelectionKey, "sig:");
                     if (items.Count > 0 && pagination is not null)
                     {
                         pagination.FirstSequence = items[0].Sequence;
@@ -4850,19 +4889,23 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                         TelemetrySecuritySignal sig = items[i];
                         string? procImagePath = ResolveProcessImagePath(sig.ProcessId);
                         Bitmap? icon = _iconCache.TryGet(procImagePath);
+                        bool isSelected = selected is null && targetSeq.HasValue && sig.Sequence == targetSeq.Value;
                         var row = new InspectorSignalRow(sig, icon)
                         {
-                            IsSelected = string.Equals($"sig:{sig.Sequence}", activeSelectionKey, StringComparison.Ordinal),
+                            IsSelected = isSelected,
                         };
-                        if (row.IsSelected)
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedSignals.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedSignals.ReplaceAll(rows);
                     SelectedSignalRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedSignals));
                     OnPropertyChanged(nameof(HasNoPagedSignals));
                     OnPropertyChanged(nameof(ShowPagedSignalsList));
@@ -5085,22 +5128,28 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             {
                 case TelemetryPageTab.Files:
                 {
-                    PagedFiles.Clear();
+                    var rows = new List<InspectorFileRow>(items.Count);
                     InspectorFileRow? selected = null;
+                    long? targetFileSeq = TryParsePrefixedSequence(activeSelectionKey, "file:");
                     for (int i = 0; i < items.Count; i++)
                     {
                         var row = new InspectorFileRow(items[i]);
-                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
-                            || string.Equals($"file:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
-                        if (row.IsSelected)
+                        bool isSelected = selected is null
+                            && (string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                                || (targetFileSeq.HasValue && row.Sequence == targetFileSeq.Value));
+                        row.IsSelected = isSelected;
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedFiles.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedFiles.ReplaceAll(rows);
                     SelectedFileRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedFiles));
                     OnPropertyChanged(nameof(HasNoPagedFiles));
                     OnPropertyChanged(nameof(ShowPagedFilesList));
@@ -5110,22 +5159,28 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Registry:
                 {
-                    PagedRegistry.Clear();
+                    var rows = new List<InspectorRegistryRow>(items.Count);
                     InspectorRegistryRow? selected = null;
+                    long? targetRegSeq = TryParsePrefixedSequence(activeSelectionKey, "reg:");
                     for (int i = 0; i < items.Count; i++)
                     {
                         var row = new InspectorRegistryRow(items[i]);
-                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
-                            || string.Equals($"reg:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
-                        if (row.IsSelected)
+                        bool isSelected = selected is null
+                            && (string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                                || (targetRegSeq.HasValue && row.Sequence == targetRegSeq.Value));
+                        row.IsSelected = isSelected;
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedRegistry.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedRegistry.ReplaceAll(rows);
                     SelectedRegistryRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedRegistry));
                     OnPropertyChanged(nameof(HasNoPagedRegistry));
                     OnPropertyChanged(nameof(ShowPagedRegistryList));
@@ -5135,22 +5190,28 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Network:
                 {
-                    PagedNetwork.Clear();
+                    var rows = new List<InspectorNetworkRow>(items.Count);
                     InspectorNetworkRow? selected = null;
+                    long? targetNetSeq = TryParsePrefixedSequence(activeSelectionKey, "net:");
                     for (int i = 0; i < items.Count; i++)
                     {
                         var row = new InspectorNetworkRow(items[i]);
-                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
-                            || string.Equals($"net:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
-                        if (row.IsSelected)
+                        bool isSelected = selected is null
+                            && (string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                                || (targetNetSeq.HasValue && row.Sequence == targetNetSeq.Value));
+                        row.IsSelected = isSelected;
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedNetwork.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedNetwork.ReplaceAll(rows);
                     SelectedNetworkRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedNetwork));
                     OnPropertyChanged(nameof(HasNoPagedNetwork));
                     OnPropertyChanged(nameof(ShowPagedNetworkList));
@@ -5160,24 +5221,30 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                 case TelemetryPageTab.Api:
                 {
-                    PagedApiEvents.Clear();
+                    var rows = new List<InspectorApiRow>(items.Count);
                     InspectorApiRow? selected = null;
+                    long? targetApiSeq = TryParsePrefixedSequence(activeSelectionKey, "api:");
                     for (int i = 0; i < items.Count; i++)
                     {
                         UnifiedBehaviorEventDto ev = items[i];
                         Bitmap? icon = _iconCache.TryGet(ResolveProcessImagePath(ev.ProcessId));
                         var row = new InspectorApiRow(ev, icon);
-                        row.IsSelected = string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
-                            || string.Equals($"api:{row.Sequence}", activeSelectionKey, StringComparison.Ordinal);
-                        if (row.IsSelected)
+                        bool isSelected = selected is null
+                            && (string.Equals(row.ItemKey, activeSelectionKey, StringComparison.Ordinal)
+                                || (targetApiSeq.HasValue && row.Sequence == targetApiSeq.Value));
+                        row.IsSelected = isSelected;
+                        if (isSelected)
                         {
                             selected = row;
                         }
 
-                        PagedApiEvents.Add(row);
+                        rows.Add(row);
                     }
 
+                    PagedApiEvents.ReplaceAll(rows);
                     SelectedApiRow = selected;
+                    SyncActiveHighlightedRowAfterReplace(selected);
+
                     OnPropertyChanged(nameof(HasPagedApiEvents));
                     OnPropertyChanged(nameof(HasNoPagedApiEvents));
                     OnPropertyChanged(nameof(ShowPagedApiEventsList));
