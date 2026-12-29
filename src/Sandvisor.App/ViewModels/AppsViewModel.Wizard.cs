@@ -615,6 +615,8 @@ public sealed partial class AppsViewModel
             return;
         }
 
+        IsHiddenAppsPopoverOpen = false;
+
         // Always open a fresh Step 1 selection screen — never trap the user on an older Step 3 progress screen.
         // Active background installs continue running uninterrupted and stay visible as installing tiles in AppsView.
         if (_lastState is not null)

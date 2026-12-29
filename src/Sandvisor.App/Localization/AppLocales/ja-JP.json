@@ -1692,5 +1692,16 @@
   "Apps.WizardAppendToActiveHint": "このテンプレートで実行中のインストールキューに追加されます。",
   "Apps.WizardQueuedTag": "インストール中",
   "Settings.KeepWindowsInBackgroundLabel": "サンドボックスウィンドウを背面に保持",
-  "Tip.SettingsKeepWindowsInBackground": "サンドボックスのアプリウィンドウがフォーカスを奪ったり作業中の画面の前面に出たりするのを防ぎます。CLI からの GUI 自動操作時にも自動的に有効になります。"
+  "Tip.SettingsKeepWindowsInBackground": "サンドボックスのアプリウィンドウがフォーカスを奪ったり作業中の画面の前面に出たりするのを防ぎます。CLI からの GUI 自動操作時にも自動的に有効になります。",
+  "Apps.HiddenButtonTooltipFormat": "非表示のアプリ ({0} 件)",
+  "Apps.HiddenPopoverTitle": "非表示のアプリ",
+  "Apps.HiddenRestoreAction": "復元",
+  "Apps.HiddenRestoreAllAction": "すべて復元",
+  "Apps.AllHiddenEmptyTitle": "すべてのアプリが非表示です",
+  "Apps.AllHiddenEmptyDescFormat": "{0} 件のテンプレートアプリが非表示です。ソフトウェア自体はテンプレート内に残っており、いつでも再表示できます。",
+  "Apps.AllHiddenViewButtonFormat": "非表示のアプリを表示 ({0})",
+  "Apps.ToastHiddenTitleFormat": "「{0}」を非表示にしました",
+  "Apps.ToastHiddenBody": "右上の非表示リストからいつでも再表示できます。",
+  "Apps.ToastRestoredTitleFormat": "「{0}」を再表示しました",
+  "Apps.ToastRestoredAllFormat": "非表示のアプリ {0} 件をすべて復元しました"
 }

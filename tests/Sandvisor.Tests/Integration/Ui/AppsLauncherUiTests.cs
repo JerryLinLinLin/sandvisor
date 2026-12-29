@@ -61,6 +61,23 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.DoesNotContain(" and ", Loc.Instance.NavGroupEnvironment, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(" and ", Loc.Instance.NavGroupRecords, StringComparison.OrdinalIgnoreCase);
 
+            // Verify Workspace sidebar visual order is strictly Home -> Sandboxes -> Apps!
+            Button? navHome = window.FindControl<Button>("NavHomeButton");
+            Button? navSandboxes = window.FindControl<Button>("NavSandboxesButton");
+            Button? navApps = window.FindControl<Button>("NavAppsButton");
+            Assert.NotNull(navHome);
+            Assert.NotNull(navSandboxes);
+            Assert.NotNull(navApps);
+            Point? homePos = navHome!.TranslatePoint(default, window);
+            Point? sandboxesPos = navSandboxes!.TranslatePoint(default, window);
+            Point? appsPos = navApps!.TranslatePoint(default, window);
+            Assert.NotNull(homePos);
+            Assert.NotNull(sandboxesPos);
+            Assert.NotNull(appsPos);
+            Assert.True(
+                homePos!.Value.Y < sandboxesPos!.Value.Y && sandboxesPos.Value.Y < appsPos!.Value.Y,
+                $"Expected Workspace sidebar order Home ({homePos.Value.Y:F1}) < Sandboxes ({sandboxesPos.Value.Y:F1}) < Apps ({appsPos!.Value.Y:F1}).");
+
             // Navigate to Apps page.
             viewModel.NavigateAppsCommand.Execute(null);
             PumpUi(window);
@@ -894,6 +911,205 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
         }
     }
 
+    [AvaloniaFact]
+    public async Task AppsLauncherOptionBHiddenAppsPopoverRestoresStoreAndManualAppsAndHandlesAllHiddenEmptyState()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        if (Application.Current is not null)
+        {
+            Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+        }
+
+        AppShortcutService shortcutService = CreateIsolatedShortcutService();
+        (SandvisorStateDocument seed, List<RunningSandboxInfo> running) = CreateAppsSeedState("zh-CN");
+
+        // Add a manually installed non-store app (WingetId == null) to verify Option B restores non-store apps too!
+        SoftwareTemplateRecord tplWithManual = seed.Templates[0] with
+        {
+            SoftwareInventory =
+            [
+                .. seed.Templates[0].SoftwareInventory!,
+                new TemplateSoftwareEntry(
+                    DisplayName: "企业自研客户端",
+                    WingetId: null,
+                    Category: "utilities",
+                    Source: TemplateSoftwareSource.Manual,
+                    LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Program Files\Corp\CorpClient.exe"),
+                    IsLaunchableGuiApp: true),
+            ],
+        };
+        SandvisorStateDocument state = seed with { Templates = [tplWithManual, seed.Templates[1]] };
+
+        var backend = new RecordingBackendClient(state, running);
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: shortcutService);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+
+            AppsView appsView = FindSingleDescendant<AppsView>(window);
+            Button? hiddenBtn = appsView.FindControl<Button>("AppsHiddenButton");
+            Assert.NotNull(hiddenBtn);
+
+            // 1. Zero hidden apps -> zero extra chrome!
+            Assert.Equal(5, viewModel.Apps.TotalAppsCount);
+            Assert.Equal(0, viewModel.Apps.HiddenAppsCount);
+            Assert.False(viewModel.Apps.HasHiddenApps);
+            Assert.False(hiddenBtn!.IsVisible);
+
+            AssignTestIcons(viewModel.Apps.AllApps);
+            PumpUi(window);
+
+            // 2. Hide Google Chrome (store app) and 企业自研客户端 (manual non-store app).
+            AppLauncherTileViewModel chromeTile = viewModel.Apps.AllApps.Single(a => a.DisplayName == "Google Chrome");
+            AppLauncherTileViewModel manualTile = viewModel.Apps.AllApps.Single(a => a.DisplayName == "企业自研客户端");
+
+            await viewModel.Apps.HideAppCommand.ExecuteAsync(chromeTile);
+            await viewModel.Apps.HideAppCommand.ExecuteAsync(manualTile);
+            PumpUi(window);
+
+            Assert.Equal(3, viewModel.Apps.TotalAppsCount);
+            Assert.Equal(2, viewModel.Apps.HiddenAppsCount);
+            Assert.True(viewModel.Apps.HasHiddenApps);
+            Assert.True(hiddenBtn.IsVisible);
+            Assert.Contains(viewModel.Apps.HiddenApps, h => h.DisplayName == "Google Chrome");
+            Assert.Contains(viewModel.Apps.HiddenApps, h => h.DisplayName == "企业自研客户端");
+
+            // Paint crisp icons onto hidden items too for realistic rendered screenshots.
+            AssignTestIcons(viewModel.Apps.AllApps);
+            viewModel.Apps.HiddenApps[0].IconBitmap = CreateColoredIconBitmap(Color.Parse("#EA4335"));
+            viewModel.Apps.HiddenApps[1].IconBitmap = CreateColoredIconBitmap(Color.Parse("#7C3AED"));
+
+            // 3. Open Option B popover -> capture Light & Dark screenshots!
+            viewModel.Apps.ToggleHiddenAppsPopoverCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.IsHiddenAppsPopoverOpen);
+            CaptureIfRequested(window, screenshotDir, "apps_hidden_popover_zh_light.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Dark;
+            }
+
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "apps_hidden_popover_zh_dark.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+            }
+
+            PumpUi(window);
+
+            // Compact 820x560 layout check in ja-JP with BOTH multi-template dropdown AND hidden-apps button visible!
+            window.Width = 820;
+            window.Height = 560;
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
+            PumpUi(window);
+            TextBox? searchBox = appsView.FindControl<TextBox>("AppsSearchBox");
+            ComboBox? templateCombo = appsView.FindControl<ComboBox>("AppsTemplateFilterComboBox");
+            Button? addBtn = appsView.FindControl<Button>("AppsAddButton");
+            Assert.NotNull(searchBox);
+            Assert.NotNull(templateCombo);
+            Assert.NotNull(addBtn);
+            Point? searchRight = searchBox!.TranslatePoint(new Point(searchBox.Bounds.Width, 0), appsView);
+            Point? comboLeft = templateCombo!.TranslatePoint(default, appsView);
+            Point? comboRight = templateCombo.TranslatePoint(new Point(templateCombo.Bounds.Width, 0), appsView);
+            Point? hiddenLeft = hiddenBtn.TranslatePoint(default, appsView);
+            Point? hiddenRight = hiddenBtn.TranslatePoint(new Point(hiddenBtn.Bounds.Width, 0), appsView);
+            Point? addLeft = addBtn!.TranslatePoint(default, appsView);
+            Point? addBtnTopRightJa = addBtn.TranslatePoint(new Point(addBtn.Bounds.Width, 0), appsView);
+            Assert.NotNull(searchRight);
+            Assert.NotNull(comboLeft);
+            Assert.NotNull(comboRight);
+            Assert.NotNull(hiddenLeft);
+            Assert.NotNull(hiddenRight);
+            Assert.NotNull(addLeft);
+            Assert.NotNull(addBtnTopRightJa);
+            Assert.True(searchBox.Bounds.Width >= 80.0, $"ja-JP AppsSearchBox squeezed to {searchBox.Bounds.Width:F1}px.");
+            Assert.True(searchRight!.Value.X <= comboLeft!.Value.X + 0.5, $"AppsSearchBox ({searchRight.Value.X:F1}) overlapped AppsTemplateFilterComboBox ({comboLeft.Value.X:F1}).");
+            Assert.True(comboRight!.Value.X <= hiddenLeft!.Value.X + 0.5, $"AppsTemplateFilterComboBox ({comboRight.Value.X:F1}) overlapped AppsHiddenButton ({hiddenLeft.Value.X:F1}).");
+            Assert.True(hiddenRight!.Value.X <= addLeft!.Value.X + 0.5, $"AppsHiddenButton ({hiddenRight.Value.X:F1}) overlapped AppsAddButton ({addLeft.Value.X:F1}).");
+            Assert.True(
+                addBtnTopRightJa!.Value.X <= appsView.Bounds.Width + 1.0,
+                $"ja-JP AppsAddButton right edge ({addBtnTopRightJa.Value.X:F1}) clipped past AppsView width ({appsView.Bounds.Width:F1}) when AppsHiddenButton is visible.");
+
+            window.Width = 1160;
+            window.Height = 700;
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+
+            // Mutual exclusion with Top-Bar Status Popover: opening status popover closes hidden-apps popover and vice versa!
+            Assert.True(viewModel.Apps.IsHiddenAppsPopoverOpen);
+            viewModel.ToggleStatusPopoverCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.IsStatusPopoverOpen);
+            Assert.False(viewModel.Apps.IsHiddenAppsPopoverOpen);
+            viewModel.Apps.ToggleHiddenAppsPopoverCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.IsStatusPopoverOpen);
+            Assert.True(viewModel.Apps.IsHiddenAppsPopoverOpen);
+
+            // Navigating away closes the popover cleanly.
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsHiddenAppsPopoverOpen);
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+
+            // 4. Restore the manually installed non-store app -> reappears immediately in AllApps!
+            HiddenAppItemViewModel manualHidden = viewModel.Apps.HiddenApps.Single(h => h.DisplayName == "企业自研客户端");
+            await viewModel.Apps.RestoreHiddenAppCommand.ExecuteAsync(manualHidden);
+            PumpUi(window);
+
+            Assert.Equal(4, viewModel.Apps.TotalAppsCount);
+            Assert.Equal(1, viewModel.Apps.HiddenAppsCount);
+            Assert.Contains(viewModel.Apps.AllApps, a => a.DisplayName == "企业自研客户端");
+
+            // 5. Hide ALL remaining apps while a SearchText filter is active -> SearchText clears cleanly so restoring shows the apps!
+            viewModel.Apps.SearchText = "Notepad";
+            PumpUi(window);
+            List<AppLauncherTileViewModel> remaining = [.. viewModel.Apps.AllApps];
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                await viewModel.Apps.HideAppCommand.ExecuteAsync(remaining[i]);
+            }
+
+            viewModel.Notifications.Clear();
+            PumpUi(window);
+            Assert.Equal(0, viewModel.Apps.TotalAppsCount);
+            Assert.Equal(5, viewModel.Apps.HiddenAppsCount);
+            Assert.Equal(string.Empty, viewModel.Apps.SearchText);
+            Assert.False(viewModel.Apps.FilterRunningOnly);
+            Assert.False(viewModel.Apps.ShowEmptyState);
+            Assert.True(viewModel.Apps.ShowAllHiddenEmptyState);
+            Assert.True(hiddenBtn.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "apps_all_hidden_empty_zh_light.png");
+
+            // 6. Restore all hidden apps -> zero hidden chrome again, full grid restored!
+            await viewModel.Apps.RestoreAllHiddenAppsCommand.ExecuteAsync(null);
+            PumpUi(window);
+
+            Assert.Equal(5, viewModel.Apps.TotalAppsCount);
+            Assert.Equal(0, viewModel.Apps.HiddenAppsCount);
+            Assert.False(viewModel.Apps.HasHiddenApps);
+            Assert.False(viewModel.Apps.IsHiddenAppsPopoverOpen);
+            Assert.False(hiddenBtn.IsVisible);
+            Assert.True(viewModel.Apps.ShowAppsGrid);
+        }
+        finally
+        {
+            window.Close();
+            TestFsHelpers.CleanupDirectory(_tempRoot);
+        }
+    }
+
     private AppShortcutService CreateIsolatedShortcutService()
     {
         return new AppShortcutService(
@@ -965,15 +1181,17 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             SoftwareInventoryScannedAtUtc = now,
         };
 
-        string chromeAppId = AppsViewModel.BuildAutoAppId(cleanTpl.Id, "google.chrome");
-        string vscodeAppId = AppsViewModel.BuildAutoAppId(devTpl.Id, "microsoft.visualstudiocode");
+        string chromeAppKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey("Google.Chrome", "Google Chrome");
+        string vscodeAppKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey("Microsoft.VisualStudioCode", "Visual Studio Code");
+        string chromeAppId = AppsViewModel.BuildAutoAppId(cleanTpl.Id, chromeAppKey);
+        string vscodeAppId = AppsViewModel.BuildAutoAppId(devTpl.Id, vscodeAppKey);
 
         SandboxAppEntry chromeEntry = new(
             Id: chromeAppId,
             OwnerSid: string.Empty,
             DisplayName: "Google Chrome",
             TemplateId: cleanTpl.Id,
-            AppKey: "google.chrome",
+            AppKey: chromeAppKey,
             WingetId: "Google.Chrome",
             IconKey: "google.chrome",
             LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Program Files\Google\Chrome\Application\chrome.exe"),
@@ -987,7 +1205,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             OwnerSid: string.Empty,
             DisplayName: "Visual Studio Code",
             TemplateId: devTpl.Id,
-            AppKey: "microsoft.visualstudiocode",
+            AppKey: vscodeAppKey,
             WingetId: "Microsoft.VisualStudioCode",
             IconKey: "vscode",
             LaunchTarget: new GuestAppLaunchTarget(GuestAppLaunchKind.Executable, @"C:\Users\admin\AppData\Local\Programs\Microsoft VS Code\Code.exe"),

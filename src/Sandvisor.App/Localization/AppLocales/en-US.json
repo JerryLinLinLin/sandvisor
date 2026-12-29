@@ -1692,5 +1692,16 @@
   "Apps.WizardAppendToActiveHint": "Will be queued into this template's active installation.",
   "Apps.WizardQueuedTag": "Installing",
   "Settings.KeepWindowsInBackgroundLabel": "Keep sandbox windows in background",
-  "Tip.SettingsKeepWindowsInBackground": "Prevents sandbox app windows from taking focus or jumping in front of your current work. Sandvisor also turns this on automatically during CLI GUI automation."
+  "Tip.SettingsKeepWindowsInBackground": "Prevents sandbox app windows from taking focus or jumping in front of your current work. Sandvisor also turns this on automatically during CLI GUI automation.",
+  "Apps.HiddenButtonTooltipFormat": "{0} hidden app(s)",
+  "Apps.HiddenPopoverTitle": "Hidden apps",
+  "Apps.HiddenRestoreAction": "Restore",
+  "Apps.HiddenRestoreAllAction": "Restore all",
+  "Apps.AllHiddenEmptyTitle": "All apps are hidden",
+  "Apps.AllHiddenEmptyDescFormat": "{0} template app(s) are hidden. The software remains installed in your templates and can be restored anytime.",
+  "Apps.AllHiddenViewButtonFormat": "Hidden apps ({0})",
+  "Apps.ToastHiddenTitleFormat": "Hidden \"{0}\"",
+  "Apps.ToastHiddenBody": "Restore it anytime from the hidden apps list in the top toolbar.",
+  "Apps.ToastRestoredTitleFormat": "Restored \"{0}\"",
+  "Apps.ToastRestoredAllFormat": "Restored {0} hidden app(s)"
 }
