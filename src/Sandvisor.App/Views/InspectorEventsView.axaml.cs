@@ -1,136 +1,189 @@
+using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
 using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Models;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Views;
 
 public sealed partial class InspectorEventsView : UserControl
 {
-    private readonly Dictionary<TelemetryPageTab, (ScrollViewer Body, EventHandler<ScrollChangedEventArgs> Handler)> _scrollers = [];
+    private readonly EntranceTransitionRunner _subTabTransitionRunner = new();
+    private InspectorViewModel? _wiredViewModel;
+    private bool _suppressSubTabAnimationThisTurn;
 
     public InspectorEventsView()
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
-
-        ProcessTableHost.SizeChanged += (_, e) => AutoFit(TelemetryPageTab.ProcessTree, e.NewSize.Width);
-        FileTableHost.SizeChanged += (_, e) => AutoFit(TelemetryPageTab.Files, e.NewSize.Width);
-        RegistryTableHost.SizeChanged += (_, e) => AutoFit(TelemetryPageTab.Registry, e.NewSize.Width);
-        NetworkTableHost.SizeChanged += (_, e) => AutoFit(TelemetryPageTab.Network, e.NewSize.Width);
-        ApiTableHost.SizeChanged += (_, e) => AutoFit(TelemetryPageTab.Api, e.NewSize.Width);
-        SignalTableHost.SizeChanged += (_, e) => AutoFit(TelemetryPageTab.SecuritySignals, e.NewSize.Width);
-
-        WireListScrollSync(TelemetryPageTab.ProcessTree, ProcessItemsList, ProcessHeaderScroller);
-        WireListScrollSync(TelemetryPageTab.Files, FileItemsList, FileHeaderScroller);
-        WireListScrollSync(TelemetryPageTab.Registry, RegistryItemsList, RegistryHeaderScroller);
-        WireListScrollSync(TelemetryPageTab.Network, NetworkItemsList, NetworkHeaderScroller);
-        WireListScrollSync(TelemetryPageTab.Api, ApiItemsList, ApiHeaderScroller);
-        WireListScrollSync(TelemetryPageTab.SecuritySignals, SignalItemsList, SignalHeaderScroller);
     }
 
     public void ScrollToRow(TelemetryPageTab tab, int rowIndexOnPage)
     {
-        Dispatcher.UIThread.Post(() =>
+        ContentControl? host = EnsureHostMounted(tab);
+        if (host?.Content is IInspectorTableSubView subView)
         {
-            ListBox? list = GetListBox(tab);
-            if (list is null || list.ItemCount <= 0)
-            {
-                return;
-            }
-
-            int clamped = Math.Clamp(rowIndexOnPage, 0, list.ItemCount - 1);
-            list.ScrollIntoView(clamped);
-        }, DispatcherPriority.Background);
+            subView.ScrollToRow(rowIndexOnPage);
+        }
     }
 
     public void ScrollToTop(TelemetryPageTab tab)
     {
-        Dispatcher.UIThread.Post(() =>
+        if (GetHost(tab)?.Content is IInspectorTableSubView subView)
         {
-            if (_scrollers.TryGetValue(tab, out var entry))
-            {
-                entry.Body.Offset = new Vector(entry.Body.Offset.X, 0);
-            }
-        }, DispatcherPriority.Background);
+            subView.ScrollToTop();
+        }
+    }
+
+    public void ReleaseHostedTables()
+    {
+        _subTabTransitionRunner.Cancel();
+        ReleaseHost(ProcessTableHost);
+        ReleaseHost(FileTableHost);
+        ReleaseHost(RegistryTableHost);
+        ReleaseHost(NetworkTableHost);
+        ReleaseHost(ApiTableHost);
+        ReleaseHost(SignalTableHost);
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        foreach ((ScrollViewer body, EventHandler<ScrollChangedEventArgs> handler) in _scrollers.Values)
-        {
-            body.ScrollChanged -= handler;
-        }
-
-        _scrollers.Clear();
+        ReleaseHostedTables();
+        UnwireViewModel();
         base.OnDetachedFromVisualTree(e);
     }
 
     private void OnDataContextChanged(object? sender, EventArgs e)
     {
-        AutoFit(TelemetryPageTab.ProcessTree, ProcessTableHost.Bounds.Width);
-        AutoFit(TelemetryPageTab.Files, FileTableHost.Bounds.Width);
-        AutoFit(TelemetryPageTab.Registry, RegistryTableHost.Bounds.Width);
-        AutoFit(TelemetryPageTab.Network, NetworkTableHost.Bounds.Width);
-        AutoFit(TelemetryPageTab.Api, ApiTableHost.Bounds.Width);
-        AutoFit(TelemetryPageTab.SecuritySignals, SignalTableHost.Bounds.Width);
-    }
+        UnwireViewModel();
 
-    private void AutoFit(TelemetryPageTab tab, double width)
-    {
-        if (DataContext is InspectorViewModel vm && width > 0)
+        if (DataContext is InspectorViewModel vm)
         {
-            vm.AutoFitTableColumns(tab, width);
+            _wiredViewModel = vm;
+            vm.PropertyChanged += OnViewModelPropertyChanged;
+            _ = EnsureHostMounted(MapSubTab(vm.SelectedEventsSubTab));
+        }
+        else
+        {
+            ReleaseHostedTables();
         }
     }
 
-    private void WireListScrollSync(TelemetryPageTab tab, ListBox listBox, ScrollViewer headerScroller)
+    private void UnwireViewModel()
     {
-        listBox.TemplateApplied += (_, e) =>
+        if (_wiredViewModel is not null)
         {
-            if (_scrollers.Remove(tab, out var prev))
-            {
-                prev.Body.ScrollChanged -= prev.Handler;
-            }
-
-            if (e.NameScope.Find<ScrollViewer>("PART_ScrollViewer") is not ScrollViewer bodyScroller)
-            {
-                return;
-            }
-
-            void Handler(object? s, ScrollChangedEventArgs args)
-            {
-                if (s is not ScrollViewer scroller)
-                {
-                    return;
-                }
-
-                if (Math.Abs(headerScroller.Offset.X - scroller.Offset.X) > 0.5)
-                {
-                    headerScroller.Offset = new Vector(scroller.Offset.X, 0);
-                }
-
-                if (DataContext is InspectorViewModel vm && vm.ActiveTableTab == tab)
-                {
-                    vm.UpdateActiveTableScrollOffset(scroller.Offset.Y);
-                }
-            }
-
-            bodyScroller.ScrollChanged += Handler;
-            _scrollers[tab] = (bodyScroller, Handler);
-        };
+            _wiredViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            _wiredViewModel = null;
+        }
     }
 
-    private ListBox? GetListBox(TelemetryPageTab tab) => tab switch
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        TelemetryPageTab.ProcessTree => ProcessItemsList,
-        TelemetryPageTab.Files => FileItemsList,
-        TelemetryPageTab.Registry => RegistryItemsList,
-        TelemetryPageTab.Network => NetworkItemsList,
-        TelemetryPageTab.Api => ApiItemsList,
-        TelemetryPageTab.SecuritySignals => SignalItemsList,
+        if (_wiredViewModel is not InspectorViewModel vm)
+        {
+            return;
+        }
+
+        if (e.PropertyName == nameof(InspectorViewModel.SelectedTab))
+        {
+            if (vm.IsTabEvents)
+            {
+                _ = EnsureHostMounted(MapSubTab(vm.SelectedEventsSubTab));
+                SuppressSubTabAnimationForCurrentTurn();
+            }
+            else
+            {
+                _subTabTransitionRunner.Cancel();
+            }
+        }
+        else if (e.PropertyName == nameof(InspectorViewModel.SelectedEventsSubTab))
+        {
+            ContentControl? host = EnsureHostMounted(MapSubTab(vm.SelectedEventsSubTab));
+            if (host is not null
+                && vm.IsTabEvents
+                && IsEffectivelyVisible
+                && !_suppressSubTabAnimationThisTurn)
+            {
+                _subTabTransitionRunner.Run(host, EntranceTransitionKind.SubTabFade, () => vm.IsAnimationEnabled);
+            }
+        }
+    }
+
+    private void SuppressSubTabAnimationForCurrentTurn()
+    {
+        if (_suppressSubTabAnimationThisTurn)
+        {
+            return;
+        }
+
+        _suppressSubTabAnimationThisTurn = true;
+        Dispatcher.UIThread.Post(
+            () => _suppressSubTabAnimationThisTurn = false,
+            DispatcherPriority.Loaded);
+    }
+
+    private ContentControl? EnsureHostMounted(TelemetryPageTab tab)
+    {
+        ContentControl? host = GetHost(tab);
+        if (host is null)
+        {
+            return null;
+        }
+
+        if (host.Content is null)
+        {
+            UserControl? view = tab switch
+            {
+                TelemetryPageTab.ProcessTree => new InspectorEventsProcessTableView(),
+                TelemetryPageTab.Files => new InspectorEventsFileTableView(),
+                TelemetryPageTab.Registry => new InspectorEventsRegistryTableView(),
+                TelemetryPageTab.Network => new InspectorEventsNetworkTableView(),
+                TelemetryPageTab.Api => new InspectorEventsApiTableView(),
+                TelemetryPageTab.SecuritySignals => new InspectorEventsSignalTableView(),
+                _ => null,
+            };
+
+            if (view is not null)
+            {
+                host.Content = view;
+            }
+        }
+
+        return host;
+    }
+
+    private ContentControl? GetHost(TelemetryPageTab tab) => tab switch
+    {
+        TelemetryPageTab.ProcessTree => ProcessTableHost,
+        TelemetryPageTab.Files => FileTableHost,
+        TelemetryPageTab.Registry => RegistryTableHost,
+        TelemetryPageTab.Network => NetworkTableHost,
+        TelemetryPageTab.Api => ApiTableHost,
+        TelemetryPageTab.SecuritySignals => SignalTableHost,
         _ => null,
     };
+
+    private static TelemetryPageTab MapSubTab(InspectorEventsSubTab subTab) => subTab switch
+    {
+        InspectorEventsSubTab.Processes => TelemetryPageTab.ProcessTree,
+        InspectorEventsSubTab.Files => TelemetryPageTab.Files,
+        InspectorEventsSubTab.Registry => TelemetryPageTab.Registry,
+        InspectorEventsSubTab.Network => TelemetryPageTab.Network,
+        InspectorEventsSubTab.Api => TelemetryPageTab.Api,
+        InspectorEventsSubTab.Signals => TelemetryPageTab.SecuritySignals,
+        _ => TelemetryPageTab.ProcessTree,
+    };
+
+    private static void ReleaseHost(ContentControl host)
+    {
+        if (host.Content is Control child)
+        {
+            child.DataContext = null;
+        }
+
+        host.Content = null;
+    }
 }

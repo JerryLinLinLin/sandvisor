@@ -2378,4 +2378,120 @@ public sealed class SandboxesAndNetworkUiTests : AvaloniaUiTestBase
             window.Close();
         }
     }
+
+    [AvaloniaFact]
+    public async Task SandboxesStatusSkeletonAndTabTransitionsSuppressFalseEmptyAndIgnorePollingAsync()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
+        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true));
+
+        TaskCompletionSource? telemetryGate = null;
+        backend.CustomHandler = async (req, ct) =>
+        {
+            if (req.Command == IpcCommands.GetSandboxTelemetrySummary && telemetryGate is not null)
+            {
+                await telemetryGate.Task.WaitAsync(ct);
+            }
+
+            return null;
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Sandboxes.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(35), TimeSpan.FromMilliseconds(70));
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+
+            // Switch to DevSandbox first, then gate telemetry and switch back to ReviewSandbox to verify cold skeleton.
+            viewModel.Sandboxes.SelectSandboxById(DevSandboxId);
+            PumpUi(window);
+
+            telemetryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            PumpUi(window);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            Assert.True(viewModel.Sandboxes.IsStatusTelemetryPending);
+            Assert.False(viewModel.Sandboxes.ShowStatusKpiValues);
+            Assert.False(viewModel.Sandboxes.ShowStatusProcessTreeEmpty);
+            Assert.False(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
+
+            await Task.Delay(75);
+            PumpUi(window);
+            Assert.True(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
+            Assert.False(viewModel.Sandboxes.ShowStatusKpiValues);
+            Assert.True(sandboxesView.FindControl<StackPanel>("StatusProcessTreeSkeleton")!.IsVisible);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-sandboxes-status-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-sandboxes-status-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            telemetryGate.TrySetResult();
+            telemetryGate = null;
+            for (int i = 0; i < 60 && (viewModel.Sandboxes.ShowStatusTelemetrySkeleton || !viewModel.Sandboxes.ShowStatusProcessTreeList); i++)
+            {
+                await Task.Delay(20);
+                PumpUi(window);
+            }
+
+            Assert.False(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
+            Assert.True(viewModel.Sandboxes.ShowStatusKpiValues);
+            Assert.True(viewModel.Sandboxes.ShowStatusProcessTreeList);
+            Assert.Equal(6, viewModel.Sandboxes.StatusProcessCount);
+
+            // 4s background polling on already-loaded sandbox MUST NOT re-trigger skeleton!
+            telemetryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task pollTask = viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
+            await Task.Delay(75);
+            PumpUi(window);
+            Assert.False(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
+            Assert.True(viewModel.Sandboxes.ShowStatusKpiValues);
+            telemetryGate.TrySetResult();
+            telemetryGate = null;
+            await pollTask;
+            PumpUi(window);
+
+            // Verify all 6 primary underline tabs transition cleanly with settled Opacity == 1.0 (ON and OFF).
+            foreach (Action selectTab in new Action[]
+            {
+                () => viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null),
+                () => viewModel.Sandboxes.SelectTabNetworkCommand.Execute(null),
+                () => viewModel.Sandboxes.SelectTabFoldersCommand.Execute(null),
+                () => viewModel.Sandboxes.SelectTabComputeCommand.Execute(null),
+                () => viewModel.Sandboxes.SelectTabSnapshotsCommand.Execute(null),
+                () => viewModel.Sandboxes.SelectTabStatusCommand.Execute(null),
+            })
+            {
+                selectTab();
+                PumpUi(window);
+            }
+
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(1);
+            await Task.Delay(170);
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
+            PumpUi(window);
+            Assert.Equal(1.0, sandboxesView.FindControl<StackPanel>("TabStatusPanel")!.Opacity, precision: 2);
+        }
+        finally
+        {
+            telemetryGate?.TrySetCanceled();
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
 }

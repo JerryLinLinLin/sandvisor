@@ -9,6 +9,119 @@
              x:DataType="vm:InspectorViewModel">
 
   <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <!-- CALM FLAT-NEUTRAL SKELETON (Matches Report Header + 4-KPI Strip + Summary + Findings) -->
+    <ScrollViewer x:Name="ReportSkeletonPlaceholder"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowReportSkeleton}"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="22,16,22,28" Spacing="16">
+        <Border Padding="0,0,0,12"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <Border Classes="SkeletonBlock" Width="156" Height="15" />
+              <Border Classes="SkeletonBlock" Width="92" Height="12" />
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Border Classes="SkeletonBlock" Width="168" Height="28" CornerRadius="6" />
+              <Border Classes="SkeletonBlock" Width="29" Height="29" CornerRadius="6" />
+              <Border Classes="SkeletonBlock" Width="29" Height="29" CornerRadius="6" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- 4-Column Flat Hairline KPI Strip Skeleton -->
+        <Border CornerRadius="9"
+                Background="{DynamicResource MainBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="1">
+          <Grid ColumnDefinitions="*,1,*,1,*,1,*">
+            <StackPanel Grid.Column="0" Spacing="8" Margin="16,14">
+              <Border Classes="SkeletonBlock" Width="74" Height="10" HorizontalAlignment="Left" />
+              <Border Classes="SkeletonBlock" Width="88" Height="22" HorizontalAlignment="Left" />
+            </StackPanel>
+            <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
+            <StackPanel Grid.Column="2" Spacing="8" Margin="16,14">
+              <Border Classes="SkeletonBlock" Width="64" Height="10" HorizontalAlignment="Left" />
+              <Border Classes="SkeletonBlock" Width="46" Height="22" HorizontalAlignment="Left" />
+            </StackPanel>
+            <Border Grid.Column="3" Background="{DynamicResource LineBrush}" />
+            <StackPanel Grid.Column="4" Spacing="8" Margin="16,14">
+              <Border Classes="SkeletonBlock" Width="58" Height="10" HorizontalAlignment="Left" />
+              <Border Classes="SkeletonBlock" Width="42" Height="22" HorizontalAlignment="Left" />
+            </StackPanel>
+            <Border Grid.Column="5" Background="{DynamicResource LineBrush}" />
+            <StackPanel Grid.Column="6" Spacing="8" Margin="16,14">
+              <Border Classes="SkeletonBlock" Width="66" Height="10" HorizontalAlignment="Left" />
+              <Border Classes="SkeletonBlock" Width="48" Height="22" HorizontalAlignment="Left" />
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- AI Summary Card Skeleton -->
+        <Border CornerRadius="8"
+                Padding="16,14"
+                Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="1">
+          <StackPanel Spacing="10">
+            <Grid ColumnDefinitions="*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="124" Height="12" HorizontalAlignment="Left" />
+              <Border Grid.Column="1" Classes="SkeletonBlock" Width="82" Height="11" />
+            </Grid>
+            <Border Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="0,2,28,0" />
+            <Border Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="0,0,12,0" />
+            <Border Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="0,0,64,0" />
+            <Border Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="0,0,180,0" />
+          </StackPanel>
+        </Border>
+
+        <!-- Findings Header + 3 Finding Card Blocks -->
+        <Grid ColumnDefinitions="*,Auto">
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <Border Classes="SkeletonBlock" Width="96" Height="12" />
+            <Border Classes="SkeletonBlock" Width="210" Height="26" CornerRadius="6" />
+          </StackPanel>
+          <Border Grid.Column="1" Classes="SkeletonBlock" Width="32" Height="12" VerticalAlignment="Center" />
+        </Grid>
+
+        <StackPanel Spacing="8">
+          <Border CornerRadius="8" Padding="14,12" Background="{DynamicResource MainBgBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="18" Height="18" CornerRadius="9" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6">
+                <Border Classes="SkeletonBlock" Width="220" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,72,0" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="64" Height="20" CornerRadius="4" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border CornerRadius="8" Padding="14,12" Background="{DynamicResource MainBgBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="18" Height="18" CornerRadius="9" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6">
+                <Border Classes="SkeletonBlock" Width="186" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,108,0" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="20" CornerRadius="4" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border CornerRadius="8" Padding="14,12" Background="{DynamicResource MainBgBrush}" BorderBrush="{DynamicResource LineBrush}" BorderThickness="1">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="18" Height="18" CornerRadius="9" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6">
+                <Border Classes="SkeletonBlock" Width="244" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,54,0" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="70" Height="20" CornerRadius="4" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+
     <!-- LIFECYCLE STATE 1: RUNNING PERSISTENT (Calm Waiting State + Quick Link to Analysis) -->
     <StackPanel x:Name="ReportWaitingPersistentState"
                 IsVisible="{Binding ShowReportWaitingPersistent}"

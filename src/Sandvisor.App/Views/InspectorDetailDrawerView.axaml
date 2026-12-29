@@ -58,12 +58,14 @@
     </Border>
 
     <!-- Drawer Body -->
-    <ScrollViewer Grid.Row="2"
+    <ScrollViewer x:Name="DrawerScrollViewer"
+                  Grid.Row="2"
                   HorizontalScrollBarVisibility="Disabled"
                   VerticalScrollBarVisibility="Auto">
       <Panel>
         <!-- Overview Tab Body -->
-        <StackPanel Spacing="14"
+        <StackPanel x:Name="DrawerOverviewPanel"
+                    Spacing="14"
                     Margin="18,16,18,18"
                     IsVisible="{Binding IsDrawerOverviewTab}">
         <SelectableTextBlock Text="{Binding SelectedDetail.Title, FallbackValue=''}"
@@ -319,25 +321,53 @@
                     Spacing="10"
                     Margin="18,16,18,18"
                     IsVisible="{Binding IsDrawerRawRecordsTab}">
-          <StackPanel Orientation="Horizontal"
+          <!-- Structured 3-Card Skeleton Placeholder (Delayed Anti-Flash Gate) -->
+          <StackPanel x:Name="DrawerEvidenceSkeleton"
+                      Classes="SkeletonGroup"
                       Spacing="8"
-                      HorizontalAlignment="Center"
-                      Margin="0,18,0,0"
-                      IsVisible="{Binding IsLoadingDrawerEvidence}">
-            <Panel Width="14" Height="14" VerticalAlignment="Center">
-              <Ellipse Width="14"
-                       Height="14"
-                       Stroke="{DynamicResource LineStrongBrush}"
-                       StrokeThickness="1.8" />
-              <Arc Classes="OnboardingSpinner"
-                   Width="14"
-                   Height="14"
-                   StartAngle="0"
-                   SweepAngle="100"
-                   Stroke="{DynamicResource AccentTextBrush}"
-                   StrokeThickness="1.8"
-                   StrokeLineCap="Round" />
-            </Panel>
+                      IsVisible="{Binding ShowDrawerEvidenceSkeleton}">
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="11,10">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                  <Border Grid.Column="0" Classes="SkeletonBlock" Width="46" Height="16" CornerRadius="4" />
+                  <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
+                </Grid>
+                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,28,0" />
+                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,64,0" />
+              </StackPanel>
+            </Border>
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="11,10">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                  <Border Grid.Column="0" Classes="SkeletonBlock" Width="52" Height="16" CornerRadius="4" />
+                  <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
+                </Grid>
+                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,44,0" />
+                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,82,0" />
+              </StackPanel>
+            </Border>
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="11,10">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="Auto,*,Auto">
+                  <Border Grid.Column="0" Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" />
+                  <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
+                </Grid>
+                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,18,0" />
+                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,56,0" />
+              </StackPanel>
+            </Border>
           </StackPanel>
 
           <TextBlock Text="{Binding InspectorDrawerRawRecordsEmpty, Source={x:Static loc:Loc.Instance}}"
@@ -348,7 +378,7 @@
                      IsVisible="{Binding ShowDrawerEvidenceEmpty}" />
 
           <ItemsControl ItemsSource="{Binding DrawerEvidenceItems}"
-                        IsVisible="{Binding HasDrawerEvidenceItems}">
+                        IsVisible="{Binding ShowDrawerEvidenceList}">
             <ItemsControl.ItemTemplate>
               <DataTemplate x:DataType="vm:InspectorDetailEvidenceItem">
                 <Border Background="{DynamicResource SubtleBgBrush}"

@@ -1,0 +1,278 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="FileTableRoot"
+             x:Class="Sandvisor.App.Views.InspectorEventsFileTableView"
+             x:DataType="vm:InspectorViewModel">
+  <Grid x:Name="FileTableHost" RowDefinitions="Auto,*">
+    <ScrollViewer x:Name="FileHeaderScroller"
+                  Grid.Row="0"
+                  HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollBarVisibility="Disabled">
+      <Border Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,1"
+              Padding="10,2,24,2"
+              MinWidth="{Binding #FileTableHost.Bounds.Width}">
+        <StackPanel Orientation="Horizontal">
+          <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col0}"
+                                             Title="{Binding FileHeaderSeq}"
+                                             IsSortActive="{Binding IsFileSortSeq}"
+                                             SortCommand="{Binding SortFilesByCommand}"
+                                             SortCommandParameter="Sequence"
+                                             ResizeTag="File:0" />
+          <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col1}"
+                                             Title="{Binding FileHeaderTime}"
+                                             IsSortActive="{Binding IsFileSortTime}"
+                                             SortCommand="{Binding SortFilesByCommand}"
+                                             SortCommandParameter="Timestamp"
+                                             ResizeTag="File:1" />
+          <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col2}"
+                                             Title="{Binding FileHeaderAction}"
+                                             IsSortActive="{Binding IsFileSortAction}"
+                                             SortCommand="{Binding SortFilesByCommand}"
+                                             SortCommandParameter="Action"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsFileColActionFiltered}"
+                                             FilterTag="File:Action"
+                                             ResizeTag="File:2" />
+          <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col3}"
+                                             Title="{Binding FileHeaderPath}"
+                                             IsSortActive="{Binding IsFileSortPath}"
+                                             SortCommand="{Binding SortFilesByCommand}"
+                                             SortCommandParameter="Path"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsFileColPathFiltered}"
+                                             FilterTag="File:Path"
+                                             ResizeTag="File:3" />
+          <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col4}"
+                                             Title="{Binding FileHeaderProcess}"
+                                             IsSortActive="{Binding IsFileSortProcess}"
+                                             SortCommand="{Binding SortFilesByCommand}"
+                                             SortCommandParameter="Process"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsFileColProcessFiltered}"
+                                             FilterTag="File:Process"
+                                             ResizeTag="File:4" />
+          <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col5}"
+                                             Title="{Binding FileHeaderSize}"
+                                             IsSortActive="{Binding IsFileSortSize}"
+                                             SortCommand="{Binding SortFilesByCommand}"
+                                             SortCommandParameter="Size"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsFileColSizeFiltered}"
+                                             FilterTag="File:Size"
+                                             ResizeTag="File:5" />
+          <appControls:InspectorColumnHeader Width="{Binding FileColumns.Col6}"
+                                             Title="{Binding FileHeaderSource}"
+                                             IsSortActive="{Binding IsFileSortSource}"
+                                             SortCommand="{Binding SortFilesByCommand}"
+                                             SortCommandParameter="Source"
+                                             ResizeTag="File:6" />
+        </StackPanel>
+      </Border>
+    </ScrollViewer>
+
+    <Panel Grid.Row="1">
+      <StackPanel x:Name="FileTableSkeleton"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowActiveTableSkeleton}"
+                  ClipToBounds="True">
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="216" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="50" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="178" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="108" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="44" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="62" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="236" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="52" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="196" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="102" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="58" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="222" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="92" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="52" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="50" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="168" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="112" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="46" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="60" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="206" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="94" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding FileColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="186" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="100" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding FileColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkMutedBrush}"
+                 Padding="8,24"
+                 IsVisible="{Binding ShowNoPagedFiles}" />
+      <ListBox x:Name="FileItemsList"
+               Classes="VirtualizedFlatList InspectorTableList"
+               ItemsSource="{Binding PagedFiles}"
+               SelectedItem="{Binding SelectedFileRow, Mode=TwoWay}"
+               IsVisible="{Binding ShowPagedFilesList}"
+               ScrollViewer.HorizontalScrollBarVisibility="Auto"
+               ScrollViewer.VerticalScrollBarVisibility="Auto">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate>
+            <VirtualizingStackPanel CacheLength="1.0" />
+          </ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="vm:InspectorFileRow">
+            <Border Classes="InspectorRow"
+                    Classes.Selected="{Binding IsSelected}"
+                    Height="38"
+                    Padding="10,0"
+                    MinWidth="{Binding #FileTableHost.Bounds.Width}">
+              <StackPanel Orientation="Horizontal">
+                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col0}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding SequenceText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col1}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding TimeText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col2}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <Panel VerticalAlignment="Center">
+                    <TextBlock Text="{Binding ActionDisplay}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource DangerBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding IsDeleted}" />
+                    <TextBlock Text="{Binding ActionDisplay}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               IsVisible="{Binding !IsDeleted}" />
+                  </Panel>
+                </Border>
+                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col3}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Text="{Binding Path}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col4}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Text="{Binding ProcessDisplay}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col5}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding SizeText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #FileTableRoot.((vm:InspectorViewModel)DataContext).FileColumns.Col6}"
+                        Padding="0,0,6,0"
+                        ClipToBounds="True">
+                  <Border Classes="SourceTag"
+                          Classes.Accent="{Binding IsDualSource}"
+                          Padding="5,1"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Center">
+                    <TextBlock Text="{Binding SourceBadgeText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="10" />
+                  </Border>
+                </Border>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Panel>
+  </Grid>
+</UserControl>

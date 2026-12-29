@@ -2669,4 +2669,266 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             }
         }
     }
+
+    [AvaloniaFact]
+    public async Task SoftwareStoreSkeletonsDetailDrawerAndInventoryWorkAcrossLightAndDarkAsync()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"sandvisor-store-skel-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        var editableTemplate = new SoftwareTemplateRecord(
+            Id: "tpl-store-skel",
+            Name: "Skeleton Test Template",
+            Description: "Editable template with empty initial inventory",
+            BaseImageId: seed.BaseImages[0].Id,
+            VhdxPath: @"C:\ProgramData\Sandvisor\templates\tpl-store-skel.vhdx",
+            InstalledSoftware: [],
+            IsSealedReadOnly: false,
+            CreatedAtUtc: DateTimeOffset.UtcNow,
+            UpdatedAtUtc: DateTimeOffset.UtcNow,
+            TemplateEnvironmentVersion: GuestEnvironmentCompatibility.CurrentTemplateEnvironmentVersion,
+            SoftwareInventory: []);
+
+        var state = seed with { Templates = [.. seed.Templates, editableTemplate] };
+        var maintSandbox = new RunningSandboxInfo(
+            SandboxId: "maint-tpl-store-skel",
+            ComputeSystemId: "vm-maint-skel",
+            Name: editableTemplate.Name,
+            LifecycleMode: LifecycleMode.Persistent,
+            State: SandboxInstanceState.Running,
+            ActiveWindowCount: 0,
+            ActiveProcessCount: 1,
+            LocalRdpTunnelPort: 54099,
+            BorderAccentHex: "#0066CC",
+            GuestUsername: SandvisorConstants.DefaultGuestUsername,
+            ProtectedPasswordBase64: null,
+            StartedAtUtc: DateTimeOffset.UtcNow,
+            MaintenanceTemplateId: editableTemplate.Id);
+
+        var backend = new RecordingBackendClient(state, [.. CreateSeedRunning(), maintSandbox]);
+        TaskCompletionSource? inventoryGate = null;
+        backend.CustomHandler = async (req, ct) =>
+        {
+            if (req.Command == IpcCommands.RefreshTemplateSoftwareInventory && inventoryGate is not null)
+            {
+                await inventoryGate.Task.WaitAsync(ct);
+            }
+
+            return null;
+        };
+
+        await using var communityServer = new LoopbackHttpFileServer(
+            new Dictionary<string, (byte[] Body, string ContentType, string? ETag)>(StringComparer.OrdinalIgnoreCase));
+        TaskCompletionSource? communityGate = null;
+        communityServer.OnRequestAsync = async (path, ct) =>
+        {
+            if (string.Equals(path, "/cache/source2.msix", StringComparison.OrdinalIgnoreCase)
+                && communityGate is not null)
+            {
+                await communityGate.Task.WaitAsync(ct);
+            }
+        };
+        communityServer.Start();
+
+        using var isolatedIndex = new WingetIndexReader(
+            sourceMsixUrl: $"{communityServer.BaseUrl}cache/source2.msix",
+            cacheDirectory: Path.Combine(tempDir, "winget"),
+            requireMicrosoftSignature: false,
+            allowInsecureLoopbackForTesting: true);
+        var isolatedFeed = new CatalogFeedClient(
+            catalogBaseUrl: $"{communityServer.BaseUrl}catalog/v2/",
+            cacheDirectory: Path.Combine(tempDir, "catalog"),
+            allowInsecureLoopbackForTesting: true);
+        using var isolatedCatalog = new SoftwareCatalogService(backend, isolatedFeed, isolatedIndex, disableNetworkForTesting: false);
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail, softwareCatalog: isolatedCatalog);
+        viewModel.TemplateSoftwareModal.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(35), TimeSpan.FromMilliseconds(70));
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            viewModel.CurrentSection = NavigationSection.Templates;
+            PumpUi(window);
+
+            viewModel.OpenTemplateSoftwareModal(editableTemplate.Id, preferInventoryTab: true);
+            PumpUi(window);
+
+            TemplateSoftwareModalView modalView = FindSingleDescendant<TemplateSoftwareModalView>(window);
+
+            // 1. Slow refresh on empty Inventory -> suppresses empty state, shows 4-row skeleton, then clears cleanly.
+            inventoryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task refreshTask = viewModel.TemplateSoftwareModal.RefreshInventoryFromVmCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsInventoryRefreshPending);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowInventoryEmptyState);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowInventorySkeleton);
+
+            await Task.Delay(75);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowInventorySkeleton);
+            Assert.True(modalView.FindControl<StackPanel>("InventoryRefreshSkeleton")!.IsVisible);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-software-store-inventory-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-software-store-inventory-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            inventoryGate.TrySetResult();
+            inventoryGate = null;
+            await refreshTask;
+            for (int i = 0; i < 60 && viewModel.TemplateSoftwareModal.ShowInventorySkeleton; i++)
+            {
+                await Task.Delay(20);
+                PumpUi(window);
+            }
+
+            Assert.False(viewModel.TemplateSoftwareModal.ShowInventorySkeleton);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowInventoryEmptyState);
+
+            // 2. Package Detail Drawer slow manifest fetch -> structured description + metadata skeleton, then real content.
+            viewModel.TemplateSoftwareModal.SelectStoreTabCommand.Execute(null);
+            PumpUi(window);
+
+            StoreDetailDrawerViewModel drawer = viewModel.TemplateSoftwareModal.DetailDrawer;
+            drawer.BeginOpen(
+                wingetId: "Git.Git",
+                displayName: "Git",
+                publisher: "The Git Development Community",
+                versionDisplay: "2.49.0",
+                manifestVersion: "2.49.0",
+                iconBitmap: null,
+                needsLightBackdrop: false,
+                curatedEntry: null,
+                isManualApp: false,
+                isBuiltInApp: false,
+                willFetchManifest: true);
+            PumpUi(window);
+            Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
+            Assert.True(drawer.IsLoading);
+            Assert.True(drawer.IsLoadingPending);
+            Assert.False(drawer.ShowLoadingSkeleton);
+            Assert.False(drawer.ShowDescriptionSection);
+            Assert.False(drawer.ShowMetadataSection);
+            Assert.False(drawer.ShowReleaseNotesSection);
+            Assert.False(drawer.ShowTagsSection);
+
+            await Task.Delay(75);
+            PumpUi(window);
+            Assert.True(drawer.ShowLoadingSkeleton);
+            Assert.False(drawer.ShowMetadataSection);
+            Assert.True(modalView.FindControl<StackPanel>("DetailDrawerSkeleton")!.IsVisible);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-software-store-drawer-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-software-store-drawer-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            drawer.ApplyManifestDetails(
+                new WingetPackageDetails(
+                    WingetId: "Git.Git",
+                    PackageName: "Git",
+                    Publisher: "The Git Development Community",
+                    Author: "Git Contributors",
+                    PackageVersion: "2.49.0",
+                    ShortDescription: "Distributed version control system",
+                    Description: "Git is a fast, scalable, distributed revision control system.",
+                    License: "GPL-2.0",
+                    LicenseUrl: "https://git-scm.com/about/free-and-open-source",
+                    PackageUrl: "https://git-scm.com/",
+                    PublisherUrl: "https://git-scm.com/",
+                    InstallerType: "inno",
+                    Architecture: "x64",
+                    Scope: "machine",
+                    ReleaseDate: "2026-03-10",
+                    InstallerSha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                    InstallerUrl: "https://github.com/git-for-windows/git/releases/download/v2.49.0.windows.1/Git-2.49.0-64-bit.exe",
+                    ManifestWebUrl: "https://github.com/microsoft/winget-pkgs",
+                    ReleaseNotes: null,
+                    ReleaseNotesUrl: null,
+                    Tags: ["git", "vcs"]),
+                installedVersion: null,
+                availableUpdateVersion: null);
+
+            Assert.False(drawer.IsLoading);
+            for (int i = 0; i < 60 && drawer.ShowLoadingSkeleton; i++)
+            {
+                await Task.Delay(20);
+                PumpUi(window);
+            }
+
+            Assert.False(drawer.ShowLoadingSkeleton);
+            Assert.True(drawer.ShowDescriptionSection);
+            Assert.True(drawer.ShowMetadataSection);
+            Assert.True(drawer.ShowTagsSection);
+            drawer.Close();
+            PumpUi(window);
+
+            // 3. Community search with 0 curated matches -> shows delayed Community skeleton inside StoreCommunityHeaderRow,
+            //    suppresses ShowStoreEmptyState during search & min-hold, then removes header row & reveals empty state once min-hold clears.
+            communityGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.TemplateSoftwareModal.SearchQuery = "zzz-nonexistent-community-pkg";
+            PumpUi(window);
+
+            DateTimeOffset skeletonDeadline = DateTimeOffset.UtcNow.AddSeconds(4);
+            while (!viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton && DateTimeOffset.UtcNow < skeletonDeadline)
+            {
+                await Task.Delay(25);
+                PumpUi(window);
+            }
+
+            Assert.True(viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowCommunitySection);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+            Assert.Contains(viewModel.TemplateSoftwareModal.StoreFeedRows, static r => r is StoreCommunityHeaderRow);
+
+            // Release loopback server with 404 (0 results) -> min-hold keeps empty state suppressed until hold clears.
+            communityGate.TrySetResult();
+            communityGate = null;
+            DateTimeOffset clearDeadline = DateTimeOffset.UtcNow.AddSeconds(4);
+            while (viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton && DateTimeOffset.UtcNow < clearDeadline)
+            {
+                Assert.False(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+                await Task.Delay(15);
+                PumpUi(window);
+            }
+
+            Assert.False(viewModel.TemplateSoftwareModal.ShowCommunitySearchSkeleton);
+            Assert.False(viewModel.TemplateSoftwareModal.ShowCommunitySection);
+            Assert.DoesNotContain(viewModel.TemplateSoftwareModal.StoreFeedRows, static r => r is StoreCommunityHeaderRow);
+            Assert.True(viewModel.TemplateSoftwareModal.ShowStoreEmptyState);
+        }
+        finally
+        {
+            inventoryGate?.TrySetCanceled();
+            communityGate?.TrySetCanceled();
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+            try
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+        }
+    }
 }

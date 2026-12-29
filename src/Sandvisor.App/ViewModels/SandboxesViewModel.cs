@@ -101,8 +101,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private volatile bool _disposed;
     private TelemetrySummaryResponse? _lastStatusSummary;
     private readonly ProcessIconCache _iconCache = new();
+    private readonly DelayedSkeletonGate _statusTelemetrySkeletonGate;
     private readonly Dictionary<string, SandboxBusyAction> _busyBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, RunningSandboxInfo> _runningById = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _statusTelemetryCts;
+    private string? _loadedStatusSandboxId;
     private double _expandedSandboxListWidth = DefaultSandboxListWidth;
 
     public event Action? ActivityStatusChanged;
@@ -132,6 +135,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         _openNewSandboxWizard = openNewSandboxWizard;
         _openInInspector = openInInspector;
         _requestAdminViewAsync = requestAdminViewAsync;
+        _statusTelemetrySkeletonGate = new DelayedSkeletonGate(NotifyStatusTelemetrySkeletonChanged);
         _autoSaver = new CoalescedAutoSaver(
             persistAsync: context => PersistSandboxSnapshotAsync(
                 string.IsNullOrWhiteSpace(context) ? Loc.Instance.SandboxesApplyingSettings : context),
@@ -225,6 +229,22 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public bool HasStatusProcessTree => StatusProcessTree.Count > 0;
 
     public bool HasNoStatusProcessTree => StatusProcessTree.Count == 0;
+
+    public bool IsStatusTelemetryPending => _statusTelemetrySkeletonGate.IsPending;
+
+    public bool ShowStatusTelemetrySkeleton => _statusTelemetrySkeletonGate.IsSkeletonVisible;
+
+    public bool ShowStatusKpiValues => !IsStatusTelemetryPending;
+
+    public bool ShowStatusProcessTreeList => HasStatusProcessTree && !ShowStatusTelemetrySkeleton;
+
+    public bool ShowStatusProcessTreeEmpty => HasNoStatusProcessTree && !IsStatusTelemetryPending;
+
+    internal void SetSkeletonTimingsForTesting(TimeSpan showDelay, TimeSpan minHoldDuration)
+    {
+        _statusTelemetrySkeletonGate.ShowDelay = showDelay;
+        _statusTelemetrySkeletonGate.MinHoldDuration = minHoldDuration;
+    }
 
     [ObservableProperty]
     public partial int StatusProcessCount { get; set; }
@@ -1155,23 +1175,57 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public async Task RefreshSelectedTelemetryAsync(CancellationToken cancellationToken = default)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         string? sandboxId = SelectedSandboxItem?.Id;
         if (string.IsNullOrWhiteSpace(sandboxId))
         {
+            CancelStatusTelemetryQuery();
+            _loadedStatusSandboxId = null;
+            _statusTelemetrySkeletonGate.Reset();
             ApplyStatusTelemetry(null);
             return;
         }
 
-        IpcResponse response = await _backend.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetSandboxTelemetrySummary, SandboxId: sandboxId),
-            cancellationToken);
+        CancellationTokenSource linkedCts = ReplaceStatusTelemetryCts(cancellationToken);
+        CancellationToken ct = linkedCts.Token;
+        bool isColdSandboxLoad = !string.Equals(_loadedStatusSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase);
+        long skeletonToken = isColdSandboxLoad ? _statusTelemetrySkeletonGate.BeginLoad() : 0;
+        bool allowMinHold = false;
 
-        if (!string.Equals(SelectedSandboxItem?.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+        try
         {
-            return;
-        }
+            IpcResponse response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetSandboxTelemetrySummary, SandboxId: sandboxId),
+                ct);
 
-        ApplyStatusTelemetry(response.Success ? response.TelemetrySummary : null);
+            if (_disposed
+                || ct.IsCancellationRequested
+                || !ReferenceEquals(Volatile.Read(ref _statusTelemetryCts), linkedCts)
+                || !string.Equals(SelectedSandboxItem?.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            _loadedStatusSandboxId = sandboxId;
+            allowMinHold = response.Success;
+            ApplyStatusTelemetry(response.Success ? response.TelemetrySummary : null);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (skeletonToken > 0)
+            {
+                _statusTelemetrySkeletonGate.EndLoad(skeletonToken, allowMinHold: allowMinHold);
+            }
+
+            ReleaseStatusTelemetryCts(linkedCts);
+        }
     }
 
     public void RefreshLocalizedText()
@@ -1249,6 +1303,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
 
         _disposed = true;
+        CancelStatusTelemetryQuery();
+        _statusTelemetrySkeletonGate.Dispose();
         _autoSaver.Dispose();
         NetworkEditor.ConfigurationChanged -= OnNetworkEditorConfigurationChanged;
         _iconCache.Dispose();
@@ -1257,7 +1313,10 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     partial void OnSelectedSandboxItemChanged(SandboxListItemViewModel? value)
     {
         CancelPendingDebounce();
+        CancelStatusTelemetryQuery();
         ClearPendingRestartNotice();
+        _loadedStatusSandboxId = null;
+        _statusTelemetrySkeletonGate.Reset();
 
         for (int i = 0; i < Sandboxes.Count; i++)
         {
@@ -2840,6 +2899,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 StatusProcessTree.Clear();
                 OnPropertyChanged(nameof(HasStatusProcessTree));
                 OnPropertyChanged(nameof(HasNoStatusProcessTree));
+                OnPropertyChanged(nameof(ShowStatusProcessTreeList));
+                OnPropertyChanged(nameof(ShowStatusProcessTreeEmpty));
                 return;
             }
 
@@ -2857,7 +2918,49 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
             OnPropertyChanged(nameof(HasStatusProcessTree));
             OnPropertyChanged(nameof(HasNoStatusProcessTree));
+            OnPropertyChanged(nameof(ShowStatusProcessTreeList));
+            OnPropertyChanged(nameof(ShowStatusProcessTreeEmpty));
         });
+    }
+
+    private void NotifyStatusTelemetrySkeletonChanged()
+    {
+        OnPropertyChanged(nameof(IsStatusTelemetryPending));
+        OnPropertyChanged(nameof(ShowStatusTelemetrySkeleton));
+        OnPropertyChanged(nameof(ShowStatusKpiValues));
+        OnPropertyChanged(nameof(ShowStatusProcessTreeList));
+        OnPropertyChanged(nameof(ShowStatusProcessTreeEmpty));
+    }
+
+    private CancellationTokenSource ReplaceStatusTelemetryCts(CancellationToken externalToken)
+    {
+        CancellationTokenSource next = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
+        CancellationTokenSource? previous = Interlocked.Exchange(ref _statusTelemetryCts, next);
+        if (previous is not null)
+        {
+            previous.Cancel();
+            previous.Dispose();
+        }
+
+        return next;
+    }
+
+    private void CancelStatusTelemetryQuery()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _statusTelemetryCts, null);
+        if (cts is not null)
+        {
+            cts.Cancel();
+            cts.Dispose();
+        }
+    }
+
+    private void ReleaseStatusTelemetryCts(CancellationTokenSource cts)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _statusTelemetryCts, null, cts), cts))
+        {
+            cts.Dispose();
+        }
     }
 
     private static List<StatusProcessTreeRowItem> BuildStatusProcessTreeRows(

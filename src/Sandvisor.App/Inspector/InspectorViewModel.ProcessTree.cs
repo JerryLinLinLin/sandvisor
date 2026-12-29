@@ -166,6 +166,8 @@ public sealed partial class InspectorViewModel
                 SelectedProcessRow = null;
                 OnPropertyChanged(nameof(HasPagedProcesses));
                 OnPropertyChanged(nameof(HasNoPagedProcesses));
+                OnPropertyChanged(nameof(ShowPagedProcessesList));
+                OnPropertyChanged(nameof(ShowNoPagedProcesses));
                 NotifyProcessTreeControlsChanged();
                 return null;
             }
@@ -206,6 +208,8 @@ public sealed partial class InspectorViewModel
                 SelectedProcessRow = matchedSelected;
                 OnPropertyChanged(nameof(HasPagedProcesses));
                 OnPropertyChanged(nameof(HasNoPagedProcesses));
+                OnPropertyChanged(nameof(ShowPagedProcessesList));
+                OnPropertyChanged(nameof(ShowNoPagedProcesses));
                 NotifyProcessTreeControlsChanged();
                 return locatedVisibleIndex;
             }
@@ -367,6 +371,8 @@ public sealed partial class InspectorViewModel
             SelectedProcessRow = matchedSelected;
             OnPropertyChanged(nameof(HasPagedProcesses));
             OnPropertyChanged(nameof(HasNoPagedProcesses));
+            OnPropertyChanged(nameof(ShowPagedProcessesList));
+            OnPropertyChanged(nameof(ShowNoPagedProcesses));
             NotifyProcessTreeControlsChanged();
             return locatedVisibleIndex;
         }

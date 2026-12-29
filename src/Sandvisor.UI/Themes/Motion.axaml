@@ -128,6 +128,38 @@
     </Style.Animations>
   </Style>
 
+  <!-- Calm Flat-Neutral Skeleton Breathing Pulse (Container-Gated + Static Under Window.NoAnimations) -->
+  <Style Selector="Window:not(.NoAnimations) :is(Control).SkeletonGroup.ActiveAnim">
+    <Style.Animations>
+      <Animation Duration="0:0:1.5" IterationCount="INFINITE" Easing="SineEaseInOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="1.0" />
+        </KeyFrame>
+        <KeyFrame Cue="50%">
+          <Setter Property="Opacity" Value="0.45" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Border.SkeletonBlock.Pulse.ActiveAnim">
+    <Style.Animations>
+      <Animation Duration="0:0:1.5" IterationCount="INFINITE" Easing="SineEaseInOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="1.0" />
+        </KeyFrame>
+        <KeyFrame Cue="50%">
+          <Setter Property="Opacity" Value="0.45" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
   <!-- Unified Collapsible Sidebar Rail Width Transition (Instant 1:1 During Drag Resize) -->
   <Style Selector="Window:not(.NoAnimations) Border.CollapsibleRail:not(.Resizing)">
     <Setter Property="Transitions">

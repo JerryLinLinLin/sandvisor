@@ -1,0 +1,254 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="RegistryTableRoot"
+             x:Class="Sandvisor.App.Views.InspectorEventsRegistryTableView"
+             x:DataType="vm:InspectorViewModel">
+  <Grid x:Name="RegistryTableHost" RowDefinitions="Auto,*">
+    <ScrollViewer x:Name="RegistryHeaderScroller"
+                  Grid.Row="0"
+                  HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollBarVisibility="Disabled">
+      <Border Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,1"
+              Padding="10,2,24,2"
+              MinWidth="{Binding #RegistryTableHost.Bounds.Width}">
+        <StackPanel Orientation="Horizontal">
+          <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col0}"
+                                             Title="{Binding RegHeaderSeq}"
+                                             IsSortActive="{Binding IsRegSortSeq}"
+                                             SortCommand="{Binding SortRegistryByCommand}"
+                                             SortCommandParameter="Sequence"
+                                             ResizeTag="Registry:0" />
+          <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col1}"
+                                             Title="{Binding RegHeaderTime}"
+                                             IsSortActive="{Binding IsRegSortTime}"
+                                             SortCommand="{Binding SortRegistryByCommand}"
+                                             SortCommandParameter="Timestamp"
+                                             ResizeTag="Registry:1" />
+          <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col2}"
+                                             Title="{Binding RegHeaderAction}"
+                                             IsSortActive="{Binding IsRegSortAction}"
+                                             SortCommand="{Binding SortRegistryByCommand}"
+                                             SortCommandParameter="Action"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsRegColActionFiltered}"
+                                             FilterTag="Registry:Action"
+                                             ResizeTag="Registry:2" />
+          <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col3}"
+                                             Title="{Binding RegHeaderKey}"
+                                             IsSortActive="{Binding IsRegSortKey}"
+                                             SortCommand="{Binding SortRegistryByCommand}"
+                                             SortCommandParameter="KeyPath"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsRegColKeyFiltered}"
+                                             FilterTag="Registry:KeyPath"
+                                             ResizeTag="Registry:3" />
+          <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col4}"
+                                             Title="{Binding RegHeaderProcess}"
+                                             IsSortActive="{Binding IsRegSortProcess}"
+                                             SortCommand="{Binding SortRegistryByCommand}"
+                                             SortCommandParameter="Process"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsRegColProcessFiltered}"
+                                             FilterTag="Registry:Process"
+                                             ResizeTag="Registry:4" />
+          <appControls:InspectorColumnHeader Width="{Binding RegistryColumns.Col5}"
+                                             Title="{Binding RegHeaderSource}"
+                                             IsSortActive="{Binding IsRegSortSource}"
+                                             SortCommand="{Binding SortRegistryByCommand}"
+                                             SortCommandParameter="Source"
+                                             ResizeTag="Registry:5" />
+        </StackPanel>
+      </Border>
+    </ScrollViewer>
+
+    <Panel Grid.Row="1">
+      <StackPanel x:Name="RegistryTableSkeleton"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowActiveTableSkeleton}"
+                  ClipToBounds="True">
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="66" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="228" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="184" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="108" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="72" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="244" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="60" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="204" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="102" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="232" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="92" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="174" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="112" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="68" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="216" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="94" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding RegistryColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="58" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="192" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="100" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding RegistryColumns.Col5}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkMutedBrush}"
+                 Padding="8,24"
+                 IsVisible="{Binding ShowNoPagedRegistry}" />
+      <ListBox x:Name="RegistryItemsList"
+               Classes="VirtualizedFlatList InspectorTableList"
+               ItemsSource="{Binding PagedRegistry}"
+               SelectedItem="{Binding SelectedRegistryRow, Mode=TwoWay}"
+               IsVisible="{Binding ShowPagedRegistryList}"
+               ScrollViewer.HorizontalScrollBarVisibility="Auto"
+               ScrollViewer.VerticalScrollBarVisibility="Auto">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate>
+            <VirtualizingStackPanel CacheLength="1.0" />
+          </ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="vm:InspectorRegistryRow">
+            <Border Classes="InspectorRow"
+                    Classes.Selected="{Binding IsSelected}"
+                    Height="38"
+                    Padding="10,0"
+                    MinWidth="{Binding #RegistryTableHost.Bounds.Width}">
+              <StackPanel Orientation="Horizontal">
+                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col0}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding SequenceText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col1}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding TimeText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col2}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Text="{Binding ActionDisplay}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col3}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                    <Ellipse Grid.Column="0"
+                             Classes="StatusDot Warn"
+                             Margin="0,0,7,0"
+                             IsVisible="{Binding IsPersistence}"
+                             VerticalAlignment="Center"
+                             ToolTip.Tip="{Binding InspectorFilterPersistence, Source={x:Static loc:Loc.Instance}}" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding DisplayKeyPath}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col4}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Text="{Binding ProcessDisplay}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col5}"
+                        Padding="0,0,6,0"
+                        ClipToBounds="True">
+                  <Border Classes="SourceTag"
+                          Classes.Accent="{Binding IsDualSource}"
+                          Padding="5,1"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Center">
+                    <TextBlock Text="{Binding SourceBadgeText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="10" />
+                  </Border>
+                </Border>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Panel>
+  </Grid>
+</UserControl>

@@ -565,6 +565,7 @@ public sealed partial class InspectorViewModel
         long? cursorSequence = null,
         string? cursorDirection = null,
         DateTimeOffset? seekTimestampUtc = null,
+        bool isBackgroundRefresh = false,
         CancellationToken externalToken = default)
     {
         CancelPendingTimelineDebounce();
@@ -588,11 +589,20 @@ public sealed partial class InspectorViewModel
             return;
         }
 
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
         CancellationTokenSource linkedCts = externalToken.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
             : new CancellationTokenSource();
         ReplaceTimelineQueryCts(linkedCts);
         CancellationToken ct = linkedCts.Token;
+
+        bool isCold = !string.Equals(_loadedTimelineSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+            || (HasTimelineError && TimelineEvents.Count == 0 && TimelineProcessSpans.Count == 0);
+        DelayedSkeletonGate? activeGate = isCold
+            ? _timelineFullSkeletonGate
+            : (!isBackgroundRefresh ? _timelineEventsSkeletonGate : null);
+        long? gateToken = activeGate?.BeginLoad();
+        bool handedOffToUiEnd = false;
 
         DateTimeOffset? windowStart = null;
         DateTimeOffset? windowEnd = null;
@@ -633,6 +643,7 @@ public sealed partial class InspectorViewModel
             IpcResponse response = await _backend.QuerySandboxTimelineAsync(request, ct);
             if (_disposed
                 || ct.IsCancellationRequested
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
                 || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -643,7 +654,28 @@ public sealed partial class InspectorViewModel
                 _loadedTimelineSandboxId = sandboxId;
                 _loadedTimelineSequence = timeline.LastSequence;
                 _loadedTimelineWasArchived = isArchived;
-                RunOnUiThread(() => ApplyTimelineResponse(timeline, seekTimestampUtc));
+                handedOffToUiEnd = true;
+                RunOnUiThread(() =>
+                {
+                    if (_disposed
+                        || ct.IsCancellationRequested
+                        || sessionGen != Volatile.Read(ref _sessionGeneration)
+                        || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (activeGate is not null && gateToken is long staleToken)
+                        {
+                            activeGate.EndLoad(staleToken, allowMinHold: false);
+                        }
+
+                        return;
+                    }
+
+                    ApplyTimelineResponse(timeline, seekTimestampUtc);
+                    if (activeGate is not null && gateToken is long t)
+                    {
+                        activeGate.EndLoad(t, allowMinHold: true);
+                    }
+                });
             }
             else
             {
@@ -655,6 +687,7 @@ public sealed partial class InspectorViewModel
                 {
                     TimelineErrorMessage = err;
                     OnPropertyChanged(nameof(HasNoTimelineEvents));
+                    NotifyTimelineSkeletonChanged();
                 });
             }
         }
@@ -666,6 +699,7 @@ public sealed partial class InspectorViewModel
             AppDiagnostics.Warning("Inspector", $"QuerySandboxTimeline exception for '{sandboxId}'.", ex);
             if (!_disposed
                 && !ct.IsCancellationRequested
+                && sessionGen == Volatile.Read(ref _sessionGeneration)
                 && string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
                 RunOnUiThread(() =>
@@ -674,6 +708,7 @@ public sealed partial class InspectorViewModel
                         ? ex.Message
                         : Loc.Instance.InspectorTimelineLoadFailedFallback;
                     OnPropertyChanged(nameof(HasNoTimelineEvents));
+                    NotifyTimelineSkeletonChanged();
                 });
             }
         }
@@ -681,7 +716,18 @@ public sealed partial class InspectorViewModel
         {
             if (ReferenceEquals(_timelineQueryCts, linkedCts))
             {
-                IsLoadingTimeline = false;
+                RunOnUiThread(() =>
+                {
+                    if (ReferenceEquals(_timelineQueryCts, linkedCts))
+                    {
+                        IsLoadingTimeline = false;
+                    }
+                });
+            }
+
+            if (!handedOffToUiEnd && activeGate is not null && gateToken is long t)
+            {
+                activeGate.EndLoad(t, allowMinHold: false);
             }
         }
     }
@@ -803,6 +849,7 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(HasTimelineProcessSpans));
         OnPropertyChanged(nameof(HasTimelineEvents));
         OnPropertyChanged(nameof(HasNoTimelineEvents));
+        NotifyTimelineSkeletonChanged();
     }
 
     private static List<TimelineDensityBucketDto> CopyDensityBuckets(IReadOnlyList<TimelineDensityBucketDto>? source)
@@ -834,6 +881,8 @@ public sealed partial class InspectorViewModel
     {
         CancelPendingTimelineQuery();
         CancelPendingTimelineDebounce();
+        _timelineFullSkeletonGate.Reset();
+        _timelineEventsSkeletonGate.Reset();
         _loadedTimelineSandboxId = null;
         _loadedTimelineSequence = -1;
         _loadedTimelineWasArchived = false;
@@ -847,6 +896,7 @@ public sealed partial class InspectorViewModel
 
         RunOnUiThread(() =>
         {
+            IsLoadingTimeline = false;
             _suppressTimelineViewportQuery = true;
             try
             {

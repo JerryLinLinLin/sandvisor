@@ -195,17 +195,103 @@
       </ScrollViewer>
 
       <Panel Grid.Row="1">
+        <StackPanel x:Name="ArtifactsTableSkeleton"
+                    Classes="SkeletonGroup"
+                    IsVisible="{Binding ShowActiveTableSkeleton}"
+                    ClipToBounds="True">
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="118" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="210" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="78" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="94" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="176" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="112" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="136" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="232" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="62" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="82" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="106" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="194" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="104" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="52" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="76" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="124" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="218" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="92" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="58" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="80" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="168" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="108" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="46" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="128" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="206" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="94" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="60" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="78" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+          <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal">
+              <Border Width="{Binding ArtifactColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="102" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="184" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="100" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="50" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="76" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+              <Border Width="{Binding ArtifactColumns.Col5}" Padding="0,0,4,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="22" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
         <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
                    FontSize="13"
                    Foreground="{DynamicResource InkMutedBrush}"
                    Padding="8,24"
-                   IsVisible="{Binding HasNoPagedArtifacts}" />
+                   IsVisible="{Binding ShowNoPagedArtifacts}" />
 
         <ListBox x:Name="ArtifactItemsList"
                  Classes="VirtualizedFlatList InspectorTableList"
                  ItemsSource="{Binding PagedArtifacts}"
                  SelectedItem="{Binding SelectedArtifactRow, Mode=TwoWay}"
-                 IsVisible="{Binding HasPagedArtifacts}"
+                 IsVisible="{Binding ShowPagedArtifactsList}"
                  ScrollViewer.HorizontalScrollBarVisibility="Auto"
                  ScrollViewer.VerticalScrollBarVisibility="Auto">
           <ListBox.ItemsPanel>

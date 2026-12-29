@@ -118,6 +118,7 @@ public sealed partial class InspectorViewModel
 
     public bool ShowAnalysisWaitingData => HasSelectedSandbox
         && IsMonitoringEnabled
+        && !IsAnalysisPending
         && !ShowAnalysisLegacyUnscored
         && !ShowAnalysisActive;
 
@@ -234,7 +235,10 @@ public sealed partial class InspectorViewModel
         _openSettings?.Invoke();
     }
 
-    private async Task LoadAnalysisAsync(bool forceRefresh = false, CancellationToken externalToken = default)
+    private async Task LoadAnalysisAsync(
+        bool forceRefresh = false,
+        bool isBackgroundPrefetch = false,
+        CancellationToken externalToken = default)
     {
         string? sandboxId = SelectedSandbox?.SandboxId;
         if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
@@ -252,11 +256,18 @@ public sealed partial class InspectorViewModel
             return;
         }
 
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
         CancellationTokenSource linkedCts = externalToken.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
             : new CancellationTokenSource();
         ReplaceAnalysisQueryCts(linkedCts);
         CancellationToken ct = linkedCts.Token;
+
+        bool isCold = _analysisResponse is null
+            || !string.Equals(_loadedAnalysisSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase);
+        bool shouldGate = !isBackgroundPrefetch && isCold && IsMonitoringEnabled;
+        long? gateToken = shouldGate ? _analysisSkeletonGate.BeginLoad() : null;
+        bool handedOffToUiEnd = false;
 
         IsLoadingAnalysis = true;
         try
@@ -267,6 +278,7 @@ public sealed partial class InspectorViewModel
 
             if (_disposed
                 || ct.IsCancellationRequested
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
                 || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -276,7 +288,28 @@ public sealed partial class InspectorViewModel
             {
                 _loadedAnalysisSandboxId = sandboxId;
                 _loadedAnalysisRevision = analysis.AnalysisRevision;
-                RunOnUiThread(() => ApplyAnalysisResponse(analysis));
+                handedOffToUiEnd = true;
+                RunOnUiThread(() =>
+                {
+                    if (_disposed
+                        || ct.IsCancellationRequested
+                        || sessionGen != Volatile.Read(ref _sessionGeneration)
+                        || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (gateToken is long staleToken)
+                        {
+                            _analysisSkeletonGate.EndLoad(staleToken, allowMinHold: false);
+                        }
+
+                        return;
+                    }
+
+                    ApplyAnalysisResponse(analysis);
+                    if (gateToken is long t)
+                    {
+                        _analysisSkeletonGate.EndLoad(t, allowMinHold: true);
+                    }
+                });
             }
             else if (!response.Success)
             {
@@ -290,7 +323,18 @@ public sealed partial class InspectorViewModel
         {
             if (ReferenceEquals(_analysisQueryCts, linkedCts))
             {
-                IsLoadingAnalysis = false;
+                RunOnUiThread(() =>
+                {
+                    if (ReferenceEquals(_analysisQueryCts, linkedCts))
+                    {
+                        IsLoadingAnalysis = false;
+                    }
+                });
+            }
+
+            if (!handedOffToUiEnd && gateToken is long t)
+            {
+                _analysisSkeletonGate.EndLoad(t, allowMinHold: false);
             }
         }
     }
@@ -488,6 +532,7 @@ public sealed partial class InspectorViewModel
     private void ClearAnalysisState()
     {
         CancelPendingAnalysisQuery();
+        _analysisSkeletonGate.Reset();
         _analysisResponse = null;
         _loadedAnalysisSandboxId = null;
         _loadedAnalysisRevision = -1;
@@ -496,6 +541,7 @@ public sealed partial class InspectorViewModel
 
         RunOnUiThread(() =>
         {
+            IsLoadingAnalysis = false;
             AnalysisCurrentScore = null;
             AnalysisVerdictLabel = Loc.Instance.InspectorVerdictUnknown;
             AnalysisHasCoverageGap = false;
@@ -537,6 +583,7 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(ShowAnalysisWaitingData));
         OnPropertyChanged(nameof(ShowAnalysisLegacyUnscored));
         OnPropertyChanged(nameof(ShowAnalysisActive));
+        OnPropertyChanged(nameof(ShowAnalysisSkeleton));
     }
 
     private void CancelPendingAnalysisQuery()

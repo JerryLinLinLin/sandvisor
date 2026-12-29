@@ -34,7 +34,8 @@ internal static class UiScreenshotHelper
         PumpUi(window);
         if (!string.IsNullOrWhiteSpace(outputDir))
         {
-            // Allow 110-160ms GPU entrance/brush transitions to finish on wall-clock render ticks before snapshotting.
+            // Anchor Tick 0 on Loaded-deferred animations before waiting for 110-160ms transitions to settle.
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(1);
             Thread.Sleep(220);
             AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
             PumpUi(window);

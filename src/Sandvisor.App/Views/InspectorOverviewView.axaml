@@ -389,30 +389,8 @@
                           Classes.Unmonitored="{Binding IsUnmonitored}"
                           Classes.EditSelected="{Binding IsSelectedForEdit}"
                           Click="OnStoppedSpecimenClick"
+                          ContextRequested="OnStoppedSpecimenContextRequested"
                           ToolTip.Tip="{Binding SpecimenTooltip}">
-                    <Button.ContextMenu>
-                      <ContextMenu>
-                        <MenuItem Header="{Binding InspectorMenuOpen, Source={x:Static loc:Loc.Instance}}"
-                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenSandboxDetailCommand}"
-                                  CommandParameter="{Binding}" />
-                        <MenuItem Header="{Binding InspectorMenuExtractArtifacts, Source={x:Static loc:Loc.Instance}}"
-                                  IsEnabled="{Binding HasExtractableArtifacts}"
-                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ExtractSingleOverviewArtifactsCommand}"
-                                  CommandParameter="{Binding}" />
-                        <MenuItem Header="{Binding InspectorExportReportButton, Source={x:Static loc:Loc.Instance}}"
-                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).ExportSingleOverviewReportCommand}"
-                                  CommandParameter="{Binding}" />
-                        <MenuItem Header="{Binding InspectorMenuRename, Source={x:Static loc:Loc.Instance}}"
-                                  IsVisible="{Binding CanRenameArchived}"
-                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).BeginInlineRenameCommand}"
-                                  CommandParameter="{Binding}" />
-                        <Separator />
-                        <MenuItem Classes="DangerMenuItem"
-                                  Header="{Binding DeleteMenuLabel}"
-                                  Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).RequestDeleteSingleOverviewCommand}"
-                                  CommandParameter="{Binding}" />
-                      </ContextMenu>
-                    </Button.ContextMenu>
                     <Panel HorizontalAlignment="Stretch">
                       <Border Classes="OverviewEditCheckBox"
                               Classes.Checked="{Binding IsSelectedForEdit}"

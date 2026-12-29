@@ -609,9 +609,10 @@
         <Panel>
           <Panel Classes="TabWorkspace"
                  Classes.Applying="{Binding IsApplyingSettings}"
+                 ClipToBounds="True"
                  IsHitTestVisible="{Binding IsNotApplyingSettings}">
         <!-- TAB 0: STATUS (KPIs + COMPACT PROCESS TREE + OPEN IN INSPECTOR) -->
-        <StackPanel IsVisible="{Binding IsTabStatus}" Spacing="0" Margin="0,10,0,0">
+        <StackPanel x:Name="TabStatusPanel" IsVisible="{Binding IsTabStatus}" Spacing="0" Margin="0,10,0,0">
           <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,10">
             <TextBlock Grid.Column="0"
                        Classes="SecTitle"
@@ -635,11 +636,20 @@
                 <TextBlock Text="{Binding SandboxesKpiProcesses, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12"
                            Foreground="{DynamicResource InkSecondaryBrush}" />
-                <TextBlock Text="{Binding StatusProcessCount}"
-                           FontFamily="{StaticResource MonoFontFamily}"
-                           FontSize="22"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource InkBrush}" />
+                <Panel MinHeight="28">
+                  <Border Classes="SkeletonBlock Pulse"
+                          Width="44"
+                          Height="22"
+                          Margin="0,3,0,2"
+                          HorizontalAlignment="Left"
+                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
+                  <TextBlock Text="{Binding StatusProcessCount}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="22"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             IsVisible="{Binding ShowStatusKpiValues}" />
+                </Panel>
               </StackPanel>
               <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
 
@@ -647,11 +657,20 @@
                 <TextBlock Text="{Binding SandboxesKpiFiles, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12"
                            Foreground="{DynamicResource InkSecondaryBrush}" />
-                <TextBlock Text="{Binding StatusFileCount}"
-                           FontFamily="{StaticResource MonoFontFamily}"
-                           FontSize="22"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource InkBrush}" />
+                <Panel MinHeight="28">
+                  <Border Classes="SkeletonBlock Pulse"
+                          Width="48"
+                          Height="22"
+                          Margin="0,3,0,2"
+                          HorizontalAlignment="Left"
+                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
+                  <TextBlock Text="{Binding StatusFileCount}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="22"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             IsVisible="{Binding ShowStatusKpiValues}" />
+                </Panel>
               </StackPanel>
               <Border Grid.Column="3" Background="{DynamicResource LineBrush}" />
 
@@ -659,11 +678,20 @@
                 <TextBlock Text="{Binding SandboxesKpiRegistry, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12"
                            Foreground="{DynamicResource InkSecondaryBrush}" />
-                <TextBlock Text="{Binding StatusRegistryCount}"
-                           FontFamily="{StaticResource MonoFontFamily}"
-                           FontSize="22"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource InkBrush}" />
+                <Panel MinHeight="28">
+                  <Border Classes="SkeletonBlock Pulse"
+                          Width="44"
+                          Height="22"
+                          Margin="0,3,0,2"
+                          HorizontalAlignment="Left"
+                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
+                  <TextBlock Text="{Binding StatusRegistryCount}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="22"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             IsVisible="{Binding ShowStatusKpiValues}" />
+                </Panel>
               </StackPanel>
               <Border Grid.Column="5" Background="{DynamicResource LineBrush}" />
 
@@ -671,11 +699,20 @@
                 <TextBlock Text="{Binding SandboxesKpiNetwork, Source={x:Static loc:Loc.Instance}}"
                            FontSize="12"
                            Foreground="{DynamicResource InkSecondaryBrush}" />
-                <TextBlock Text="{Binding StatusNetworkCount}"
-                           FontFamily="{StaticResource MonoFontFamily}"
-                           FontSize="22"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource InkBrush}" />
+                <Panel MinHeight="28">
+                  <Border Classes="SkeletonBlock Pulse"
+                          Width="40"
+                          Height="22"
+                          Margin="0,3,0,2"
+                          HorizontalAlignment="Left"
+                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
+                  <TextBlock Text="{Binding StatusNetworkCount}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="22"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             IsVisible="{Binding ShowStatusKpiValues}" />
+                </Panel>
               </StackPanel>
             </Grid>
           </Border>
@@ -697,14 +734,61 @@
                            Foreground="{DynamicResource InkSecondaryBrush}" />
               </Border>
 
+              <!-- 4-Row Indented Process Tree Skeleton (Fluid Grid Matches Real Rows Down to 820x560) -->
+              <StackPanel x:Name="StatusProcessTreeSkeleton"
+                          Classes="SkeletonGroup"
+                          ClipToBounds="True"
+                          IsVisible="{Binding ShowStatusTelemetrySkeleton}">
+                <Border Padding="14,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
+                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="108" Height="11" />
+                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="42" Height="10" />
+                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
+                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,36,0" />
+                    </Border>
+                  </Grid>
+                </Border>
+                <Border Padding="14,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" Margin="18,0,0,0" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
+                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="96" Height="11" />
+                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="38" Height="10" />
+                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
+                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,64,0" />
+                    </Border>
+                  </Grid>
+                </Border>
+                <Border Padding="14,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" Margin="36,0,0,0" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
+                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="116" Height="11" />
+                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="44" Height="10" />
+                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
+                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,48,0" />
+                    </Border>
+                  </Grid>
+                </Border>
+                <Border Padding="14,10">
+                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" Margin="18,0,0,0" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
+                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="88" Height="11" />
+                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="40" Height="10" />
+                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
+                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,28,0" />
+                    </Border>
+                  </Grid>
+                </Border>
+              </StackPanel>
+
               <TextBlock Text="{Binding SandboxesProcessTreeEmpty, Source={x:Static loc:Loc.Instance}}"
                          FontSize="13"
                          Foreground="{DynamicResource InkMutedBrush}"
                          Padding="14,22"
-                         IsVisible="{Binding HasNoStatusProcessTree}" />
+                         IsVisible="{Binding ShowStatusProcessTreeEmpty}" />
 
               <ItemsControl ItemsSource="{Binding StatusProcessTree}"
-                            IsVisible="{Binding HasStatusProcessTree}">
+                            IsVisible="{Binding ShowStatusProcessTreeList}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:StatusProcessTreeRowItem">
                     <Border Padding="14,9"
@@ -769,7 +853,7 @@
         </StackPanel>
 
         <!-- TAB 1: GENERAL -->
-        <StackPanel IsVisible="{Binding IsTabGeneral}" Spacing="0">
+        <StackPanel x:Name="TabGeneralPanel" IsVisible="{Binding IsTabGeneral}" Spacing="0">
           <Border Classes="PropRow"
                   Background="Transparent"
                   ToolTip.Tip="{Binding TemporaryPersistentOnlyTooltip}"
@@ -916,7 +1000,7 @@
         </StackPanel>
 
         <!-- TAB 2: INTEGRATED NETWORK TAB -->
-        <StackPanel IsVisible="{Binding IsTabNetwork}" Spacing="0">
+        <StackPanel x:Name="TabNetworkPanel" IsVisible="{Binding IsTabNetwork}" Spacing="0">
           <StackPanel Spacing="0"
                       Opacity="{Binding NetworkTabOpacity}"
                       IsHitTestVisible="{Binding CanEditTemporaryNetworkLive}">
@@ -927,7 +1011,7 @@
         </StackPanel>
 
         <!-- TAB 3: FOLDERS & DEVICES -->
-        <StackPanel IsVisible="{Binding IsTabFolders}" Spacing="0">
+        <StackPanel x:Name="TabFoldersPanel" IsVisible="{Binding IsTabFolders}" Spacing="0">
           <!-- Temporary Session Mounts (Always Active on Running Sandboxes Independently of HasPlan9Device) -->
           <Border x:Name="SessionMountsSection"
                   IsVisible="{Binding ShowSessionMountsSection}"
@@ -1202,7 +1286,8 @@
         </StackPanel>
 
         <!-- TAB 4: COMPUTE -->
-        <StackPanel IsVisible="{Binding IsTabCompute}"
+        <StackPanel x:Name="TabComputePanel"
+                    IsVisible="{Binding IsTabCompute}"
                     Spacing="0"
                     Background="Transparent"
                     ToolTip.Tip="{Binding TemporaryPersistentOnlyTooltip}">
@@ -1330,7 +1415,7 @@
         </StackPanel>
 
         <!-- TAB 5: SNAPSHOTS -->
-        <StackPanel IsVisible="{Binding IsTabSnapshots}" Spacing="0">
+        <StackPanel x:Name="TabSnapshotsPanel" IsVisible="{Binding IsTabSnapshots}" Spacing="0">
           <!-- Clean Centered Unavailable Card for Auto-Clean Temporary Sandboxes -->
           <Border IsVisible="{Binding IsSelectedSandboxTemporary}"
                   Background="{DynamicResource SubtleBgBrush}"

@@ -397,6 +397,20 @@
     <Setter Property="Opacity" Value="1.0" />
   </Style>
 
+  <!-- Reusable Flat Neutral Skeleton Placeholder System (Container-Gated for Zero Idle CPU) -->
+  <Style Selector="Border.SkeletonBlock">
+    <Setter Property="Background" Value="{DynamicResource SkeletonBgBrush}" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+  </Style>
+  <Style Selector="Border.SkeletonBlock.Pulse">
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+  <Style Selector=":is(Control).SkeletonGroup">
+    <Setter Property="IsHitTestVisible" Value="False" />
+    <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
+  </Style>
+
   <!-- Text Helpers -->
   <Style Selector="TextBlock.SettingsSectionHeader">
     <Setter Property="FontSize" Value="15.5" />

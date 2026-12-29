@@ -1,0 +1,118 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="GraphRoot"
+             x:Class="Sandvisor.App.Views.InspectorGraphView"
+             x:DataType="vm:InspectorViewModel">
+
+  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <appControls:BehaviorGraphCanvas x:Name="BehaviorGraphControl"
+                                     IsVisible="{Binding IsGraphCanvasVisible}"
+                                     Graph="{Binding GraphModel}"
+                                     SelectedNodeId="{Binding SelectedGraphNodeId}"
+                                     EnableAnimations="{Binding IsAnimationEnabled}"
+                                     LayoutResetVersion="{Binding GraphLayoutResetVersion}" />
+
+    <!-- Calm Centered 5-Node Causal Graph Skeleton (Cold Summary Load Only) -->
+    <Panel x:Name="GraphSkeletonPlaceholder"
+           Classes="SkeletonGroup"
+           IsVisible="{Binding ShowGraphSkeleton}"
+           HorizontalAlignment="Center"
+           VerticalAlignment="Center">
+      <Canvas Width="440" Height="210">
+        <!-- Connecting Causal Edges -->
+        <Line StartPoint="72,102" EndPoint="184,54" Stroke="{DynamicResource LineBrush}" StrokeThickness="1.5" />
+        <Line StartPoint="72,102" EndPoint="184,150" Stroke="{DynamicResource LineBrush}" StrokeThickness="1.5" />
+        <Line StartPoint="220,54" EndPoint="334,54" Stroke="{DynamicResource LineBrush}" StrokeThickness="1.5" />
+        <Line StartPoint="220,150" EndPoint="334,150" Stroke="{DynamicResource LineBrush}" StrokeThickness="1.5" />
+
+        <!-- Root Process Node -->
+        <Border Canvas.Left="28" Canvas.Top="80" Classes="SkeletonBlock" Width="44" Height="44" CornerRadius="22" />
+        <Border Canvas.Left="18" Canvas.Top="132" Classes="SkeletonBlock" Width="64" Height="10" CornerRadius="5" />
+
+        <!-- Mid-Tier Nodes -->
+        <Border Canvas.Left="184" Canvas.Top="36" Classes="SkeletonBlock" Width="36" Height="36" CornerRadius="18" />
+        <Border Canvas.Left="168" Canvas.Top="80" Classes="SkeletonBlock" Width="68" Height="10" CornerRadius="5" />
+
+        <Border Canvas.Left="184" Canvas.Top="132" Classes="SkeletonBlock" Width="36" Height="36" CornerRadius="18" />
+        <Border Canvas.Left="172" Canvas.Top="176" Classes="SkeletonBlock" Width="60" Height="10" CornerRadius="5" />
+
+        <!-- Leaf Artifact / Network Nodes -->
+        <Border Canvas.Left="334" Canvas.Top="36" Classes="SkeletonBlock" Width="36" Height="36" CornerRadius="18" />
+        <Border Canvas.Left="316" Canvas.Top="80" Classes="SkeletonBlock" Width="72" Height="10" CornerRadius="5" />
+
+        <Border Canvas.Left="334" Canvas.Top="132" Classes="SkeletonBlock" Width="36" Height="36" CornerRadius="18" />
+        <Border Canvas.Left="320" Canvas.Top="176" Classes="SkeletonBlock" Width="64" Height="10" CornerRadius="5" />
+      </Canvas>
+    </Panel>
+
+    <TextBlock Text="{Binding InspectorGraphEmpty, Source={x:Static loc:Loc.Instance}}"
+               FontSize="13.5"
+               Foreground="{DynamicResource InkMutedBrush}"
+               HorizontalAlignment="Center"
+               VerticalAlignment="Center"
+               IsVisible="{Binding ShowGraphEmptyState}" />
+
+    <!-- Top-Left Filter Chips Overlay -->
+    <Border HorizontalAlignment="Left"
+            VerticalAlignment="Top"
+            Margin="16,14"
+            Padding="6,5"
+            CornerRadius="8"
+            Background="{DynamicResource MainBgBrush}"
+            BorderBrush="{DynamicResource LineBrush}"
+            BorderThickness="1">
+      <StackPanel Orientation="Horizontal" Spacing="5">
+        <Button Classes="FilterChip"
+                Classes.Active="{Binding ShowGraphProcesses}"
+                Command="{Binding ToggleGraphProcessesCommand}"
+                Content="{Binding InspectorGraphFilterProcesses, Source={x:Static loc:Loc.Instance}}" />
+        <Button Classes="FilterChip"
+                Classes.Active="{Binding ShowGraphFiles}"
+                Command="{Binding ToggleGraphFilesCommand}"
+                Content="{Binding InspectorGraphFilterFiles, Source={x:Static loc:Loc.Instance}}" />
+        <Button Classes="FilterChip"
+                Classes.Active="{Binding ShowGraphRegistry}"
+                Command="{Binding ToggleGraphRegistryCommand}"
+                Content="{Binding InspectorGraphFilterRegistry, Source={x:Static loc:Loc.Instance}}" />
+        <Button Classes="FilterChip"
+                Classes.Active="{Binding ShowGraphNetwork}"
+                Command="{Binding ToggleGraphNetworkCommand}"
+                Content="{Binding InspectorGraphFilterNetwork, Source={x:Static loc:Loc.Instance}}" />
+      </StackPanel>
+    </Border>
+
+    <!-- Top-Right InfoTip + Zoom Chip + Reset Icon Overlay -->
+    <StackPanel HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="16,14"
+                Orientation="Horizontal"
+                Spacing="6">
+      <controls:InfoTip Tip="{Binding InspectorGraphShortcutsTip, Source={x:Static loc:Loc.Instance}}"
+                        VerticalAlignment="Center" />
+
+      <Button x:Name="GraphZoomChipButton"
+              Classes="BtnSecondary Compact"
+              MinWidth="52"
+              Command="{Binding ResetGraphLayoutCommand}"
+              ToolTip.Tip="{Binding InspectorGraphResetZoomTooltip, Source={x:Static loc:Loc.Instance}}">
+        <TextBlock Text="{Binding ZoomDisplayText}"
+                   FontFamily="{StaticResource MonoFontFamily}"
+                   FontSize="12"
+                   VerticalAlignment="Center" />
+      </Button>
+
+      <Button x:Name="GraphResetLayoutButton"
+              Classes="IconBtn Bordered"
+              Width="29"
+              Height="29"
+              Command="{Binding ResetGraphLayoutCommand}"
+              ToolTip.Tip="{Binding InspectorGraphResetLayout, Source={x:Static loc:Loc.Instance}}">
+        <controls:SvgIcon Kind="Restore" IconSize="13.5" />
+      </Button>
+    </StackPanel>
+  </Panel>
+</UserControl>

@@ -480,6 +480,15 @@ public sealed class BehaviorGraphCanvas : Control
             hostWindow.PropertyChanged += OnHostWindowPropertyChanged;
         }
 
+        if (_nodeLookup.Count == 0 && Graph is { Nodes.Count: > 0 } graph)
+        {
+            for (int i = 0; i < graph.Nodes.Count; i++)
+            {
+                BehaviorGraphNode node = graph.Nodes[i];
+                _nodeLookup[node.Id] = node;
+            }
+        }
+
         InvalidateRenderCache();
         UpdatePhysicsTimerState();
         UpdateAmbientFloatTimerState();
@@ -502,11 +511,26 @@ public sealed class BehaviorGraphCanvas : Control
             _topLevel = null;
         }
 
+        if (_contextMenu is not null)
+        {
+            _contextMenu.Close();
+            _contextMenu = null;
+        }
+
+        _contextMenuNode = null;
+        _draggedNode = null;
+        _didDragNode = false;
+        _isPanning = false;
+        _hoveredNodeId = null;
+
         _isAttached = false;
         _hasActivePhysics = false;
         _physicsSettleSteps = 0;
         StopPhysicsTimer();
         StopAmbientFloatTimer(resetVisualOffsets: false);
+        InvalidateRenderCache();
+        _nodeLookup.Clear();
+        _edgeCurveCache.Clear();
         base.OnDetachedFromVisualTree(e);
     }
 

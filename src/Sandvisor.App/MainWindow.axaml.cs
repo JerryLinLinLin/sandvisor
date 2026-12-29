@@ -1,13 +1,10 @@
 using System.ComponentModel;
 using Avalonia;
-using Avalonia.Animation;
-using Avalonia.Animation.Easings;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
-using Avalonia.Styling;
 using Avalonia.Threading;
 using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
@@ -16,39 +13,12 @@ using Sandvisor.App.Tray;
 using Sandvisor.App.ViewModels;
 using Sandvisor.App.Views;
 using Sandvisor.Core.Interop;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App;
 
 public sealed partial class MainWindow : Window
 {
-    private static readonly Animation s_pageEntranceAnimation = new()
-    {
-        Duration = TimeSpan.FromMilliseconds(150),
-        Easing = new CubicEaseOut(),
-        FillMode = FillMode.None,
-        Children =
-        {
-            new KeyFrame
-            {
-                Cue = new Cue(0.0),
-                Setters =
-                {
-                    new Setter(OpacityProperty, 0.0),
-                    new Setter(TranslateTransform.YProperty, 6.0),
-                },
-            },
-            new KeyFrame
-            {
-                Cue = new Cue(1.0),
-                Setters =
-                {
-                    new Setter(OpacityProperty, 1.0),
-                    new Setter(TranslateTransform.YProperty, 0.0),
-                },
-            },
-        },
-    };
-
     private static readonly TimeSpan s_foregroundPollInterval = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan s_unfocusedPollInterval = TimeSpan.FromSeconds(12);
     private static readonly TimeSpan s_backgroundPollInterval = TimeSpan.FromSeconds(12);
@@ -58,8 +28,8 @@ public sealed partial class MainWindow : Window
     private readonly bool _ownsViewModel;
     private readonly bool _enableBackgroundPolling;
     private readonly TaskCompletionSource _stateReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly EntranceTransitionRunner _pageTransitionRunner = new();
     private DispatcherTimer? _pollTimer;
-    private CancellationTokenSource? _pageTransitionCts;
     private IDisposable? _licensesForegroundBinding;
     private Task? _preloadTask;
     private Task? _postOpenInitTask;
@@ -397,9 +367,7 @@ public sealed partial class MainWindow : Window
         Activated -= OnWindowActivated;
         Deactivated -= OnWindowDeactivated;
         PropertyChanged -= OnWindowPropertyChanged;
-        _pageTransitionCts?.Cancel();
-        _pageTransitionCts?.Dispose();
-        _pageTransitionCts = null;
+        _pageTransitionRunner.Cancel();
 
         _licensesForegroundBinding?.Dispose();
         _licensesForegroundBinding = null;
@@ -581,6 +549,11 @@ public sealed partial class MainWindow : Window
 
         bool becameVisible = !_wasWindowVisibleToUser && isVisibleNow;
         _wasWindowVisibleToUser = isVisibleNow;
+
+        if (!isVisibleNow)
+        {
+            _pageTransitionRunner.Cancel();
+        }
 
         UpdatePollingSchedule();
 
@@ -1254,8 +1227,23 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (e.PropertyName == nameof(MainViewModel.EnableAnimations))
+        {
+            if (!_viewModel.EnableAnimations)
+            {
+                _pageTransitionRunner.Cancel();
+            }
+
+            return;
+        }
+
         if (e.PropertyName == nameof(MainViewModel.IsOnboardingActive))
         {
+            if (_viewModel.IsOnboardingActive)
+            {
+                _pageTransitionRunner.Cancel();
+            }
+
             SyncOnboardingHost();
             return;
         }
@@ -1280,6 +1268,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        _pageTransitionRunner.Cancel();
         Control? activeControl = SyncActiveSectionView();
 
         if (_viewModel.IsScrollableStageVisible)
@@ -1291,14 +1280,17 @@ public sealed partial class MainWindow : Window
             activeSettingsView.ResetScrollPosition();
         }
 
-        if (!_viewModel.EnableAnimations || !IsVisible)
+        if (!_viewModel.EnableAnimations || !_viewModel.IsWorkspaceVisible || !IsVisible)
         {
             return;
         }
 
         if (activeControl is not null)
         {
-            _ = RunPageEntranceAnimationAsync(activeControl);
+            _pageTransitionRunner.Run(
+                activeControl,
+                EntranceTransitionKind.PageEntrance,
+                () => !_cleanedUp && _viewModel.EnableAnimations && _viewModel.IsWorkspaceVisible && IsVisible);
         }
     }
 
@@ -1662,31 +1654,6 @@ public sealed partial class MainWindow : Window
         }
 
         host.Content = null;
-    }
-
-    private async Task RunPageEntranceAnimationAsync(Control target)
-    {
-        _pageTransitionCts?.Cancel();
-        _pageTransitionCts?.Dispose();
-        var cts = new CancellationTokenSource();
-        _pageTransitionCts = cts;
-        CancellationToken token = cts.Token;
-
-        try
-        {
-            await s_pageEntranceAnimation.RunAsync(target, token);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            if (ReferenceEquals(_pageTransitionCts, cts))
-            {
-                _pageTransitionCts = null;
-                cts.Dispose();
-            }
-        }
     }
 
     private static bool IsInteractiveAncestor(Control? control)

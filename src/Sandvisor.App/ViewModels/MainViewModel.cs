@@ -1643,6 +1643,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Apps.Dispose();
         Sandboxes.Dispose();
         Inspector.Dispose();
+        Activity.Dispose();
         Settings.Dispose();
         AiModelsModal.Dispose();
         RulePacksModal.Dispose();
@@ -1711,20 +1712,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void OpenSandboxInInspector(string sandboxId)
     {
+        Inspector.SelectSandboxById(sandboxId);
+
         if (CurrentSection != NavigationSection.Inspector)
         {
             _suppressNextInspectorSectionRefresh = true;
             CurrentSection = NavigationSection.Inspector;
             _suppressNextInspectorSectionRefresh = false;
         }
-
-        Inspector.SelectSandboxById(sandboxId);
     }
 
     private void OpenSandboxGeneralSettings(string sandboxId)
     {
-        CurrentSection = NavigationSection.Sandboxes;
         Sandboxes.SelectSandboxGeneralTab(sandboxId);
+        CurrentSection = NavigationSection.Sandboxes;
     }
 
     [RelayCommand]

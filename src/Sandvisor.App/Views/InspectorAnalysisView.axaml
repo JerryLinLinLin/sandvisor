@@ -9,6 +9,123 @@
              x:DataType="vm:InspectorViewModel">
 
   <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <!-- CALM FLAT-NEUTRAL SKELETON (Matches 396,* Live Analysis Split; Adapts < 660px) -->
+    <Grid x:Name="AnalysisSkeletonPlaceholder"
+          Classes="SkeletonGroup"
+          IsVisible="{Binding ShowAnalysisSkeleton}">
+      <Grid x:Name="AnalysisSkeletonSplitGrid"
+            ColumnDefinitions="396,*"
+            RowDefinitions="*">
+        <Border x:Name="AnalysisSkeletonLeftBorder"
+                Grid.Column="0"
+                Grid.Row="0"
+                Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,1,0"
+                Padding="16,14">
+          <StackPanel Spacing="14">
+            <Border Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Left" />
+            <Border Classes="SkeletonBlock"
+                    Width="136"
+                    Height="136"
+                    CornerRadius="68"
+                    HorizontalAlignment="Center"
+                    Margin="0,6" />
+            <Border Height="1" Background="{DynamicResource LineBrush}" />
+            <Border Classes="SkeletonBlock" Width="112" Height="11" HorizontalAlignment="Left" />
+            <Grid ColumnDefinitions="*,10,*">
+              <Border Grid.Column="0"
+                      CornerRadius="8"
+                      Padding="10,12"
+                      Background="{DynamicResource MainBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1">
+                <StackPanel Spacing="10" HorizontalAlignment="Center">
+                  <Border Classes="SkeletonBlock" Width="54" Height="10" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="76" Height="76" CornerRadius="38" HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+              <Border Grid.Column="2"
+                      CornerRadius="8"
+                      Padding="10,12"
+                      Background="{DynamicResource MainBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1">
+                <StackPanel Spacing="10" HorizontalAlignment="Center">
+                  <Border Classes="SkeletonBlock" Width="62" Height="10" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="76" Height="76" CornerRadius="38" HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+            </Grid>
+            <Border Height="1" Background="{DynamicResource LineBrush}" />
+            <Border Classes="SkeletonBlock" Width="120" Height="11" HorizontalAlignment="Left" />
+            <Border CornerRadius="8"
+                    Background="{DynamicResource MainBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    Padding="12,10">
+              <StackPanel Spacing="12">
+                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,28,0" />
+                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,54,0" />
+                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,38,0" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </Border>
+
+        <StackPanel x:Name="AnalysisSkeletonRightPanel"
+                    Grid.Column="1"
+                    Grid.Row="0"
+                    Margin="22,16"
+                    Spacing="16">
+          <Grid ColumnDefinitions="*,Auto">
+            <Border Grid.Column="0" Margin="0,0,12,0" ClipToBounds="True" VerticalAlignment="Center">
+              <Border Classes="SkeletonBlock" Width="148" Height="12" HorizontalAlignment="Left" />
+            </Border>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+              <Border Classes="SkeletonBlock" Width="24" Height="24" CornerRadius="5" />
+              <Border Classes="SkeletonBlock" Width="24" Height="24" CornerRadius="5" />
+              <Border Classes="SkeletonBlock" Width="24" Height="24" CornerRadius="5" />
+            </StackPanel>
+          </Grid>
+
+          <Border Classes="SkeletonBlock"
+                  Height="196"
+                  CornerRadius="8"
+                  HorizontalAlignment="Stretch" />
+
+          <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+          <Grid ColumnDefinitions="*,Auto">
+            <Border Grid.Column="0" Margin="0,0,12,0" ClipToBounds="True" VerticalAlignment="Center">
+              <Border Classes="SkeletonBlock" Width="184" Height="18" HorizontalAlignment="Left" />
+            </Border>
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="118" Height="26" CornerRadius="6" VerticalAlignment="Center" />
+          </Grid>
+
+          <Border CornerRadius="8"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  Padding="14,12">
+            <StackPanel Spacing="14">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,36,0" />
+                <Border Grid.Column="1" Classes="SkeletonBlock" Width="56" Height="16" CornerRadius="4" />
+              </Grid>
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,72,0" />
+                <Border Grid.Column="1" Classes="SkeletonBlock" Width="48" Height="16" CornerRadius="4" />
+              </Grid>
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="14">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,52,0" />
+                <Border Grid.Column="1" Classes="SkeletonBlock" Width="62" Height="16" CornerRadius="4" />
+              </Grid>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Grid>
+    </Grid>
+
     <!-- NEUTRAL STATE 1: MONITORING DISABLED (Never False-Safe Green 100) -->
     <StackPanel x:Name="AnalysisUnmonitoredState"
                 IsVisible="{Binding ShowAnalysisUnmonitored}"
