@@ -20,7 +20,7 @@ public sealed record TemplateProvisioningOptions(
 /// </summary>
 public static class GuestBackgroundOptimizationPolicy
 {
-    public const int CurrentBaselineRevision = 5;
+    public const int CurrentBaselineRevision = 6;
     public const string BaselineRevisionValueName = "BaselineRevision";
     public const string BackgroundTrimEnabledValueName = "BackgroundTrimEnabled";
     public const string EdgeUpdateFirewallRuleNamePrefix = "Block Browser Auto-Update";
@@ -59,6 +59,12 @@ public static class GuestBackgroundOptimizationPolicy
     public const string DefenderSpynetPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows Defender\Spynet";
     public const string UserAppHostSubKey = @"Software\Microsoft\Windows\CurrentVersion\AppHost";
     public const string AppHostEnableWebContentEvaluationValueName = "EnableWebContentEvaluation";
+    public const string UserExplorerAdvancedSubKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    public const string UserCdpSubKey = @"Software\Microsoft\Windows\CurrentVersion\CDP";
+    public const string EnableSnapBarValueName = "EnableSnapBar";
+    public const string SnapAssistValueName = "SnapAssist";
+    public const string EnableSnapAssistFlyoutValueName = "EnableSnapAssistFlyout";
+    public const string DragTrayEnabledValueName = "DragTrayEnabled";
 
     private const string WindowsUpdatePoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
     private const string WindowsUpdateAuPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
@@ -155,11 +161,31 @@ public static class GuestBackgroundOptimizationPolicy
     private static readonly GuestRegistryDwordPolicy[] s_machinePolicyDwords =
         [.. s_coreSessionMachinePolicyDwords, .. s_backgroundTrimMachinePolicyDwords];
 
-    // Always-on user OOBE blockers (China PIPL personal-data-export prompt & post-logon SCOOBE).
+    // Always-on Windows 11 floating XAML Snap/DragTray overlay suppressions for RAIL sessions.
+    // Leaving Control Panel\Desktop\WindowArrangementActive untouched preserves native edge/hotkey
+    // snapping and host-initiated TS_RAIL_ORDER_SNAP_ARRANGE while preventing ShellAppRuntime.exe
+    // from projecting redundant full-width Snap Bar, half-screen Snap Assist, Snap Layouts flyout,
+    // or file Drag Tray overlays over RAIL.
+    private static readonly GuestRegistryDwordPolicy[] s_railSnapOverlayUserPolicyDwords =
+    [
+        new(UserExplorerAdvancedSubKey, EnableSnapBarValueName, 0),
+        new(UserExplorerAdvancedSubKey, SnapAssistValueName, 0),
+        new(UserExplorerAdvancedSubKey, EnableSnapAssistFlyoutValueName, 0),
+    ];
+
+    private static readonly GuestRegistryDwordPolicy[] s_railShellOverlayUserPolicyDwords =
+    [
+        .. s_railSnapOverlayUserPolicyDwords,
+        new(UserCdpSubKey, DragTrayEnabledValueName, 0),
+    ];
+
+    // Always-on user OOBE blockers (China PIPL personal-data-export prompt & post-logon SCOOBE)
+    // and RAIL floating shell overlay suppressions.
     private static readonly GuestRegistryDwordPolicy[] s_coreSessionUserPolicyDwords =
     [
         new(UserPersonalDataExportSubKey, "PDEShown", 2),
         new(UserProfileEngagementSubKey, "ScoobeSystemSettingEnabled", 0),
+        .. s_railShellOverlayUserPolicyDwords,
     ];
 
     // Optional user-scoped CloudContent and ContentDeliveryManager suppressions.
@@ -412,6 +438,8 @@ public static class GuestBackgroundOptimizationPolicy
     public static IReadOnlyList<GuestRegistryDwordPolicy> BackgroundTrimMachinePolicyDwords => s_backgroundTrimMachinePolicyDwords;
 
     public static IReadOnlyList<GuestRegistryDwordPolicy> MachinePolicyDwords => s_machinePolicyDwords;
+
+    public static IReadOnlyList<GuestRegistryDwordPolicy> RailSnapOverlayUserPolicyDwords => s_railSnapOverlayUserPolicyDwords;
 
     public static IReadOnlyList<GuestRegistryDwordPolicy> CoreSessionUserPolicyDwords => s_coreSessionUserPolicyDwords;
 

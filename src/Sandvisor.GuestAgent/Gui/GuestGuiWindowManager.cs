@@ -50,6 +50,7 @@ internal static unsafe class GuestGuiWindowManager
         "ForegroundStaging",
         "TsWindow_GeneralWindowClass",
         "StartAndCortanaFocusHoldingTank",
+        "XamlExplorerHostIslandWindow",
     };
 
     private const string RemoteAppMarkerTitle = "RemoteApp Marker Window";

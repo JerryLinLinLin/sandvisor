@@ -987,6 +987,9 @@ public sealed class GuiAutomationIntegrationTests : IAsyncDisposable
         Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("custom.exe", "SomeClass", "RemoteApp Marker Window"));
         Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("custom.exe", "RAIL_TRAYICON", string.Empty));
         Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("ShellAppRuntime.exe", "StartAndCortanaFocusHoldingTank", string.Empty));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("ShellAppRuntime.exe", "XamlExplorerHostIslandWindow", string.Empty));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("ShellAppRuntime.exe", "XamlExplorerHostIslandWindow", "Snap Assist"));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("explorer.exe", "XamlExplorerHostIslandWindow", "Task Switching"));
         Assert.False(GuestGuiWindowManager.IsIgnoredNonAppWindow("notepad.exe", "Notepad", "Untitled - Notepad"));
         Assert.False(GuestGuiWindowManager.IsIgnoredNonAppWindow("ApplicationFrameHost.exe", "ApplicationFrameWindow", "Calculator"));
 
