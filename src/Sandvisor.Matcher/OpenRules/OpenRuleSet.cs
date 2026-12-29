@@ -154,7 +154,8 @@ public sealed class OpenRuleSet
         OpenGraph? Graph = null,
         string? DistinctBy = null,
         OpenFileRate? FileRate = null,
-        OpenActivityGraph? ActivityGraph = null)
+        OpenActivityGraph? ActivityGraph = null,
+        string? PathEvidence = null)
     {
         internal bool IsSuspiciousOrHigher => Severity is "suspicious" or "malicious";
 
@@ -249,6 +250,17 @@ public sealed class OpenRuleSet
                 || rule.Sequence?.Any(static step => step.MatchesEvent(ApiCall) || step.MatchesEvent(ApiSignal)) == true))
             {
                 _apiCorrelations.Add(rule.Index);
+            }
+
+            if (rule.PathEvidence is not null && !UsesPathEvidence)
+            {
+                UsesPathEvidence = true;
+                foreach (string name in new[] { "file.read", "file.create", "file.delete", "file.rename" })
+                {
+                    EventPlan evidencePlan = Plan(name);
+                    evidencePlan.Cost++;
+                    evidencePlan.SuspiciousCost++;
+                }
             }
 
             if (rule.FileRate is not null)
@@ -406,6 +418,8 @@ public sealed class OpenRuleSet
     internal OpenFileRatePlan? FileRates { get; }
 
     internal bool UsesSequences { get; }
+
+    internal bool UsesPathEvidence { get; }
 
     internal bool UsesActivityGraphs { get; }
 
@@ -635,13 +649,14 @@ public sealed class OpenRuleSet
         ApiSignal => field is "api" or "category" or "operation" or "outcome" or "trust" or "source",
         HostSignal => field is "signal" or "category" or "severity" or "source" or "summary"
             or "protocol" or "endpoint" or "port" or "domain" or "path" or "key" or "process" or "reason" or "blocked",
-        DiskFile => field is "path" or "oldPath" or "action" or "sizeBytes" or "sha256" or "entropy"
+        DiskFile => field is "path" or "oldPath" or "action" or "sizeBytes" or "sha256" or "entropy" or "documentHeaderLost"
             or "fileKind" or "managed" or "originalFileName" or "fileDescription" or "productName"
             or "isExtractable" or "source" or "process",
         DiskRegistry => field is "key" or "value" or "data" or "action" or "registryType"
             or "registryNumber" or "dataBytes" or "isPersistence" or "source" or "process",
         ProcessCpu => field is "process" or "imagePath" or "cpuPercent" or "sustainedSeconds"
             or "userMs" or "kernelMs" or "sampleMs" or "coreCount" or "workingSetBytes",
+        "file.write" when field == "recentSmbPeer" => true,
         _ when Allows(name, field) => true,
         "process.start" => field is "creationMethod" or "originalFileName" or "signer" or "signatureStatus"
             or "companyName" or "productName" or "imageSha256" or "integrityLevel" or "fileDescription" or "managed"
@@ -687,6 +702,11 @@ public sealed class OpenRuleSet
         if (rule.After is { } after)
         {
             mask |= CategoryOf(after.Event);
+        }
+
+        if (rule.PathEvidence == "readBeforeWrite")
+        {
+            mask |= EventCategoryMask.FileRead;
         }
 
         if (rule.Graph is not null)

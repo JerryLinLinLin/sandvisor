@@ -26,7 +26,7 @@ internal sealed record OfflineRegistryDiffResult(
 /// <c>HvLE</c>) parser and offline persistence/tamper differ.
 /// Never calls host kernel registry APIs (<c>RegLoadAppKeyW</c>/<c>RegLoadKeyW</c>) on untrusted guest hives.
 /// </summary>
-internal sealed class OfflineRegistryHiveDiffer
+internal sealed partial class OfflineRegistryHiveDiffer
 {
     internal readonly record struct WatchedRegistryPath(
         string RelativeSubkeyPath,
@@ -37,7 +37,8 @@ internal sealed class OfflineRegistryHiveDiffer
     internal sealed record VolumeRegistrySnapshot(
         Dictionary<string, SnapshotValueRecord> Values,
         HashSet<string> PresentKeys,
-        int ReplayedDirtyHiveCount);
+        int ReplayedDirtyHiveCount,
+        InstallerSnapshot? Installer = null);
 
     internal readonly record struct SnapshotValueRecord(
         string HiveName,
@@ -208,6 +209,7 @@ internal sealed class OfflineRegistryHiveDiffer
         var values = new Dictionary<string, SnapshotValueRecord>(StringComparer.OrdinalIgnoreCase);
         var presentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int replayedDirtyHives = 0;
+        var installer = new InstallerSnapshot();
 
         if (string.IsNullOrWhiteSpace(volumeRootPath) || !Directory.Exists(volumeRootPath))
         {
@@ -230,7 +232,7 @@ internal sealed class OfflineRegistryHiveDiffer
                 values,
                 presentKeys,
                 ref replayedDirtyHives,
-                cancellationToken);
+                installer, cancellationToken);
         }
 
         // 2. SYSTEM hive (ControlSet001 + Select\Current if different)
@@ -285,7 +287,7 @@ internal sealed class OfflineRegistryHiveDiffer
                             values,
                             presentKeys,
                             ref replayedDirtyHives,
-                            cancellationToken);
+                            installer, cancellationToken);
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -295,7 +297,7 @@ internal sealed class OfflineRegistryHiveDiffer
             }
         }
 
-        return new VolumeRegistrySnapshot(values, presentKeys, replayedDirtyHives);
+        return new VolumeRegistrySnapshot(values, presentKeys, replayedDirtyHives, installer);
     }
 
     internal static OfflineRegistryDiffResult DiffSnapshots(
@@ -1134,6 +1136,7 @@ internal sealed class OfflineRegistryHiveDiffer
         Dictionary<string, SnapshotValueRecord> values,
         HashSet<string> presentKeys,
         ref int replayedDirtyHives,
+        InstallerSnapshot installer,
         CancellationToken cancellationToken)
     {
         byte[]? hiveBytes = LoadHiveWithDirtyLogReplay(hivePath, out bool replayed);
@@ -1163,6 +1166,7 @@ internal sealed class OfflineRegistryHiveDiffer
             values,
             presentKeys,
             cancellationToken);
+        CollectInstallerSample(parser, rootOffset, logicalRootPrefix, installer, cancellationToken);
     }
 
     private static void CollectWatchedPaths(
@@ -1486,6 +1490,21 @@ internal sealed class OfflineRegistryHiveDiffer
             }
 
             return false;
+        }
+
+        // A best-effort partial list is acceptable for ordinary inspection, but an incomplete
+        // baseline can turn an existing item into an apparent addition.
+        public int SampleSize(uint nkOffset, bool values)
+        {
+            if (!TryGetAllocatedCellBody(nkOffset, out ReadOnlySpan<byte> nkBody)
+                || nkBody.Length < 0x4C
+                || BinaryPrimitives.ReadUInt16LittleEndian(nkBody[..2]) != NkSignature)
+            {
+                return 0;
+            }
+
+            uint count = BinaryPrimitives.ReadUInt32LittleEndian(nkBody.Slice(values ? 0x24 : 0x14, 4));
+            return count <= InstallerSnapshot.MaxKeysPerRoot ? (int)count : 0;
         }
 
         public List<(string Name, uint NkOffset)> EnumerateSubkeys(uint nkOffset)

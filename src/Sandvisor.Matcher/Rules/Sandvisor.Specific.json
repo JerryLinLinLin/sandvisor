@@ -63,16 +63,31 @@
       "xls",
       "xlsx",
       "zip"
+    ],
+    "userDocumentExtensions": [
+      "csv",
+      "doc",
+      "docx",
+      "jpg",
+      "odt",
+      "pdf",
+      "png",
+      "ppt",
+      "pptx",
+      "rtf",
+      "txt",
+      "xls",
+      "xlsx"
     ]
   },
   "rules": [
     {
       "id": "Specific.Stealer.BrowserCredFileAccess",
-      "title": "Non-browser process read browser credential database",
-      "description": "A process other than the owning browser read Chrome, Edge, Brave, Opera, or Firefox credential files such as Login Data, Local State, logins.json, or key4.db.",
+      "title": "Browser profile file read",
+      "description": "A process read a browser profile file that can contain settings, login records or key material. Backup and migration software may read these files.",
       "group": "Specific.Stealer.BrowserChain",
-      "groupTitle": "Browser credential theft kill chain",
-      "severity": "suspicious",
+      "groupTitle": "Browser profile access",
+      "severity": "info",
       "enabled": true,
       "event": "file.read",
       "where": {
@@ -89,22 +104,51 @@
         ]
       },
       "except": {
-        "process": [
-          "chrome.exe",
-          "msedge.exe",
-          "brave.exe",
-          "opera.exe",
-          "firefox.exe"
+        "any": [
+          {
+            "process": "chrome.exe",
+            "path|windowsPath": [
+              "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Login Data",
+              "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\Local State"
+            ]
+          },
+          {
+            "process": "msedge.exe",
+            "path|windowsPath": [
+              "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\**\\Login Data",
+              "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\Local State"
+            ]
+          },
+          {
+            "process": "brave.exe",
+            "path|windowsPath": [
+              "?:\\Users\\*\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\**\\Login Data",
+              "?:\\Users\\*\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data\\Local State"
+            ]
+          },
+          {
+            "process": "opera.exe",
+            "path|windowsPath": [
+              "?:\\Users\\*\\AppData\\Roaming\\Opera Software\\**\\Login Data"
+            ]
+          },
+          {
+            "process": "firefox.exe",
+            "path|windowsPath": [
+              "?:\\Users\\*\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\**\\logins.json",
+              "?:\\Users\\*\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\**\\key4.db"
+            ]
+          }
         ]
       }
     },
     {
       "id": "Specific.Stealer.ChromeCredReadThenDpapi",
-      "title": "Chrome credential database read followed by DPAPI decryption",
-      "description": "A process read Chrome Login Data or Local State and immediately invoked DPAPI or CNG decryption APIs within sixty seconds.",
+      "title": "Chrome login or cookie store access followed by a decryption call",
+      "description": "The same process accessed a Chrome login or cookie file and completed a decryption call within one minute. The input to that call is unknown.",
       "group": "Specific.Stealer.BrowserChain",
-      "groupTitle": "Browser credential theft kill chain",
-      "severity": "malicious",
+      "groupTitle": "Browser profile access",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
@@ -114,7 +158,6 @@
               "where": {
                 "path|windowsPath": [
                   "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Login Data",
-                  "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\Local State",
                   "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Cookies"
                 ]
               },
@@ -132,9 +175,9 @@
                 "tag": "browser_cred_open",
                 "path|windowsPath": [
                   "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Login Data",
-                  "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\Local State",
                   "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Cookies"
-                ]
+                ],
+                "outcome": "success"
               }
             }
           ]
@@ -142,9 +185,16 @@
         {
           "event": "api.call",
           "where": {
-            "field": "api",
-            "op": "equals",
-            "list": "dpapiApis"
+            "all": [
+              {
+                "field": "api",
+                "op": "equals",
+                "list": "dpapiApis"
+              },
+              {
+                "outcome": "success"
+              }
+            ]
           }
         }
       ],
@@ -152,11 +202,11 @@
     },
     {
       "id": "Specific.Stealer.ChromeCredDpapiExfil",
-      "title": "Chrome credential theft chain: profile read, DPAPI decryption, and outbound transfer",
-      "description": "A non-browser process read Chrome credential storage, decrypted protected blobs with DPAPI, and transmitted data over the network within two minutes.",
+      "title": "Chrome store access, decryption and network activity",
+      "description": "One process accessed a Chrome login or cookie file, completed a decryption call and showed network activity. The contents of the transfer are unknown.",
       "group": "Specific.Stealer.BrowserChain",
-      "groupTitle": "Browser credential theft kill chain",
-      "severity": "malicious",
+      "groupTitle": "Browser profile access",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
@@ -166,7 +216,7 @@
               "where": {
                 "path|windowsPath": [
                   "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Login Data",
-                  "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\Local State"
+                  "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Cookies"
                 ]
               },
               "except": {
@@ -183,8 +233,9 @@
                 "tag": "browser_cred_open",
                 "path|windowsPath": [
                   "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Login Data",
-                  "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\Local State"
-                ]
+                  "?:\\Users\\*\\AppData\\Local\\Google\\Chrome\\User Data\\**\\Cookies"
+                ],
+                "outcome": "success"
               }
             }
           ]
@@ -192,9 +243,16 @@
         {
           "event": "api.call",
           "where": {
-            "field": "api",
-            "op": "equals",
-            "list": "dpapiApis"
+            "all": [
+              {
+                "field": "api",
+                "op": "equals",
+                "list": "dpapiApis"
+              },
+              {
+                "outcome": "success"
+              }
+            ]
           }
         },
         {
@@ -202,20 +260,33 @@
             {
               "event": "network.observe",
               "where": {
+                "blocked": "false",
+                "bytesSent|gt": "0",
                 "protocol": [
                   "TCP",
                   "UDP",
                   "HTTP",
                   "HTTPS"
-                ]
+                ],
+                "endpoint|regex": "\\S"
+              },
+              "except": {
+                "endpoint|regex": "^(?:localhost\\.?|0\\.0\\.0\\.0|127\\..*|::|::1|::ffff:127\\..*|0:0:0:0:0:0:0:1)$"
               }
             },
             {
               "event": "api.call",
               "where": {
-                "field": "api",
-                "op": "equals",
-                "list": "outboundSendApis"
+                "all": [
+                  {
+                    "field": "api",
+                    "op": "equals",
+                    "list": "outboundSendApis"
+                  },
+                  {
+                    "outcome": "success"
+                  }
+                ]
               }
             }
           ]
@@ -225,11 +296,11 @@
     },
     {
       "id": "Specific.Stealer.EdgeCredReadThenDpapi",
-      "title": "Microsoft Edge credential store read followed by DPAPI decryption",
-      "description": "A non-Edge process read Edge Login Data or Local State and invoked DPAPI or CNG decryption APIs within sixty seconds.",
+      "title": "Edge login or cookie store access followed by a decryption call",
+      "description": "The same process accessed a Edge login or cookie file and completed a decryption call within one minute. The input to that call is unknown.",
       "group": "Specific.Stealer.BrowserChain",
-      "groupTitle": "Browser credential theft kill chain",
-      "severity": "malicious",
+      "groupTitle": "Browser profile access",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
@@ -239,7 +310,6 @@
               "where": {
                 "path|windowsPath": [
                   "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\**\\Login Data",
-                  "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\Local State",
                   "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\**\\Cookies"
                 ]
               },
@@ -257,9 +327,9 @@
                 "tag": "browser_cred_open",
                 "path|windowsPath": [
                   "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\**\\Login Data",
-                  "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\Local State",
                   "?:\\Users\\*\\AppData\\Local\\Microsoft\\Edge\\User Data\\**\\Cookies"
-                ]
+                ],
+                "outcome": "success"
               }
             }
           ]
@@ -267,9 +337,16 @@
         {
           "event": "api.call",
           "where": {
-            "field": "api",
-            "op": "equals",
-            "list": "dpapiApis"
+            "all": [
+              {
+                "field": "api",
+                "op": "equals",
+                "list": "dpapiApis"
+              },
+              {
+                "outcome": "success"
+              }
+            ]
           }
         }
       ],
@@ -277,11 +354,11 @@
     },
     {
       "id": "Specific.Stealer.FirefoxProfileThenNss",
-      "title": "Firefox credential store read followed by NSS decryption or network exfiltration",
-      "description": "A non-Firefox process read Firefox logins.json or key4.db and invoked PK11_Decrypt within sixty seconds.",
+      "title": "Firefox profile access and a decryption call",
+      "description": "The same process read a Firefox login or key file and completed an NSS decryption call. Migration and password import software may do this.",
       "group": "Specific.Stealer.BrowserChain",
-      "groupTitle": "Browser credential theft kill chain",
-      "severity": "malicious",
+      "groupTitle": "Browser profile access",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
@@ -299,13 +376,8 @@
         {
           "event": "api.call",
           "where": {
-            "api": [
-              "PK11_Decrypt",
-              "PR_Send",
-              "PR_Write",
-              "WinHttpSendRequest",
-              "WSASend"
-            ]
+            "api": "PK11_Decrypt",
+            "outcome": "success"
           }
         }
       ],
@@ -313,19 +385,26 @@
     },
     {
       "id": "Specific.Stealer.DpapiArchiveExfil",
-      "title": "DPAPI decryption followed by archive staging in Temp and network exfiltration",
-      "description": "A process decrypted DPAPI secrets, wrote a compressed archive into Temp or AppData, and performed an outbound network transfer.",
+      "title": "Decryption, archive write and network activity",
+      "description": "One process completed a decryption call, wrote to an archive path and showed network activity. The archive contents and any link to the request are unknown.",
       "group": "Specific.Stealer.ExfilChain",
-      "groupTitle": "Credential staging and exfiltration chain",
-      "severity": "malicious",
+      "groupTitle": "Sensitive file, archive and network activity",
+      "severity": "info",
       "enabled": true,
       "sequence": [
         {
           "event": "api.call",
           "where": {
-            "field": "api",
-            "op": "equals",
-            "list": "dpapiApis"
+            "all": [
+              {
+                "field": "api",
+                "op": "equals",
+                "list": "dpapiApis"
+              },
+              {
+                "outcome": "success"
+              }
+            ]
           }
         },
         {
@@ -348,52 +427,92 @@
                   "rar",
                   "zip"
                 ]
+              },
+              {
+                "sizeBytes|gt": "0"
               }
             ]
           }
         },
         {
-          "event": "network.observe",
-          "where": {
-            "protocol": [
-              "TCP",
-              "UDP",
-              "HTTP",
-              "HTTPS"
-            ]
-          }
+          "anyOf": [
+            {
+              "event": "network.observe",
+              "where": {
+                "protocol": [
+                  "TCP",
+                  "UDP",
+                  "HTTP",
+                  "HTTPS"
+                ],
+                "blocked": "false",
+                "bytesSent|gt": "0",
+                "endpoint|regex": "\\S"
+              },
+              "except": {
+                "endpoint|regex": "^(?:localhost\\.?|0\\.0\\.0\\.0|127\\..*|::|::1|::ffff:127\\..*|0:0:0:0:0:0:0:1)$"
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "send",
+                  "SSL_write"
+                ],
+                "outcome": "success"
+              }
+            }
+          ]
         }
       ],
       "withinSeconds": 120
     },
     {
       "id": "Specific.Stealer.WalletAndArchiveStaging",
-      "title": "Cryptocurrency wallet file access followed by Temp archive creation",
-      "description": "A process read cryptocurrency wallet files and then staged an archive in Temp or AppData within two minutes.",
+      "title": "Wallet file read followed by an archive write",
+      "description": "One process read a wallet file and wrote to an archive in a temporary or application data folder. The archive contents are unknown.",
       "group": "Specific.Stealer.ExfilChain",
-      "groupTitle": "Credential staging and exfiltration chain",
+      "groupTitle": "Sensitive file, archive and network activity",
       "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
           "event": "file.read",
           "where": {
-            "path|contains": [
-              "wallet.dat",
-              "\\Exodus\\exodus.wallet\\",
-              "\\Electrum\\wallets\\",
-              "\\atomic\\Local Storage\\",
-              "\\nkbihfbeogaeaoehlefnkodbefgpgknn\\"
+            "path|windowsPath": [
+              "?:\\Users\\*\\**\\wallet.dat",
+              "?:\\Users\\*\\AppData\\Roaming\\Exodus\\exodus.wallet\\**\\*",
+              "?:\\Users\\*\\AppData\\Roaming\\Electrum\\wallets\\**\\*",
+              "?:\\Users\\*\\AppData\\Roaming\\atomic\\Local Storage\\**\\*",
+              "?:\\Users\\*\\AppData\\Local\\**\\nkbihfbeogaeaoehlefnkodbefgpgknn\\*"
             ]
           }
         },
         {
           "event": "file.write",
           "where": {
-            "extension": [
-              "7z",
-              "rar",
-              "zip"
+            "all": [
+              {
+                "field": "path",
+                "op": "windowsPath",
+                "value": [
+                  "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+                  "?:\\Users\\*\\AppData\\Roaming\\**\\*"
+                ]
+              },
+              {
+                "field": "extension",
+                "op": "equals",
+                "value": [
+                  "7z",
+                  "rar",
+                  "zip"
+                ]
+              },
+              {
+                "sizeBytes|gt": "0"
+              }
             ]
           }
         }
@@ -402,17 +521,21 @@
     },
     {
       "id": "Specific.Stealer.DiscordTokenAndNetwork",
-      "title": "Discord token storage read followed by outbound HTTP or socket send",
-      "description": "A non-Discord process read Discord Local Storage leveldb files and sent data over the network within sixty seconds.",
+      "title": "Discord local storage read and a network request",
+      "description": "One process read a Discord local database file and completed a network call. Neither token access nor the request contents are known.",
       "group": "Specific.Stealer.ExfilChain",
-      "groupTitle": "Credential staging and exfiltration chain",
-      "severity": "suspicious",
+      "groupTitle": "Sensitive file, archive and network activity",
+      "severity": "info",
       "enabled": true,
       "sequence": [
         {
           "event": "file.read",
           "where": {
-            "path|contains": "\\discord\\Local Storage\\leveldb\\"
+            "path|windowsPath": "?:\\Users\\*\\AppData\\Roaming\\discord\\Local Storage\\leveldb\\*",
+            "extension": [
+              "ldb",
+              "log"
+            ]
           },
           "except": {
             "process": "discord.exe"
@@ -421,9 +544,16 @@
         {
           "event": "api.call",
           "where": {
-            "field": "api",
-            "op": "equals",
-            "list": "outboundSendApis"
+            "all": [
+              {
+                "field": "api",
+                "op": "equals",
+                "list": "outboundSendApis"
+              },
+              {
+                "outcome": "success"
+              }
+            ]
           }
         }
       ],
@@ -431,10 +561,10 @@
     },
     {
       "id": "Specific.CredentialAccess.LsassMiniDumpWrite",
-      "title": "LSASS memory dump API followed by dump file write",
-      "description": "A process called MiniDumpWriteDump or targeted LSASS memory and wrote a dump artifact to disk within thirty seconds.",
+      "title": "LSASS memory access and a write to a dump file path",
+      "description": "A successful memory read or dump call targeting LSASS preceded a nonempty write to a dump file path. The file contents are unknown.",
       "group": "Specific.CredentialAccess.LsassDump",
-      "groupTitle": "LSASS credential dump chain",
+      "groupTitle": "Process memory and dump activity",
       "severity": "malicious",
       "enabled": true,
       "sequence": [
@@ -445,7 +575,8 @@
               "MiniDumpWriteDump",
               "NtReadVirtualMemory"
             ],
-            "tag": "lsass_target"
+            "tag": "lsass_target",
+            "outcome": "success"
           }
         },
         {
@@ -455,6 +586,13 @@
               "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
               "?:\\Users\\Public\\**\\*",
               "?:\\Windows\\Temp\\**\\*"
+            ],
+            "sizeBytes|gt": "0",
+            "extension": [
+              "dmp",
+              "mdmp",
+              "hdmp",
+              "dump"
             ]
           }
         }
@@ -463,33 +601,33 @@
     },
     {
       "id": "Specific.CredentialAccess.LsassDumpWithEvasion",
-      "title": "Defense tampering followed by LSASS process access or dump",
-      "description": "A process tampered with tracing or system DLL protection and then accessed or dumped LSASS memory within sixty seconds.",
+      "title": "Tracing integrity report followed by LSASS memory access",
+      "description": "A guest tracing integrity signal preceded a successful LSASS memory read or dump call by the same process.",
       "group": "Specific.CredentialAccess.LsassDump",
-      "groupTitle": "LSASS credential dump chain",
+      "groupTitle": "Process memory and dump activity",
       "severity": "malicious",
       "enabled": true,
       "sequence": [
         {
-          "event": "api.call",
+          "event": "api.signal",
           "where": {
             "api": [
-              "ControlTraceW",
-              "StopTraceW",
-              "NtProtectVirtualMemory",
-              "EtwEventWrite"
-            ]
+              "EtwEventWritePatched",
+              "EtwSessionTamper",
+              "DotNetEtwTampered"
+            ],
+            "category": "Integrity"
           }
         },
         {
           "event": "api.call",
           "where": {
             "api": [
-              "NtOpenProcess",
               "NtReadVirtualMemory",
               "MiniDumpWriteDump"
             ],
-            "tag": "lsass_target"
+            "tag": "lsass_target",
+            "outcome": "success"
           }
         }
       ],
@@ -497,108 +635,59 @@
     },
     {
       "id": "Specific.CredentialAccess.ComsvcsMiniDump",
-      "title": "LSASS dump via rundll32 and comsvcs.dll MiniDump",
-      "description": "Rundll32 started with comsvcs.dll MiniDump or ordinal #24 arguments commonly used to dump LSASS memory.",
+      "title": "A process requested a memory dump through the COM+ library",
+      "description": "The command line passed a process ID and output path to a dump function. The target identity and result are unknown.",
       "group": "Specific.CredentialAccess.LsassDump",
-      "groupTitle": "LSASS credential dump chain",
-      "severity": "malicious",
+      "groupTitle": "Process memory and dump activity",
+      "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
-        "all": [
-          {
-            "field": "process",
-            "op": "equals",
-            "value": "rundll32.exe"
-          },
-          {
-            "field": "commandLine",
-            "op": "contains",
-            "value": "comsvcs"
-          },
-          {
-            "field": "commandLine",
-            "op": "contains",
-            "value": [
-              "MiniDump",
-              "#24"
-            ]
-          }
+        "process": "rundll32.exe",
+        "arguments|regex": [
+          "^(?:(?:[a-z]:|%(?:systemroot|windir)%)\\\\(?:[^\\s\",\\\\]+\\\\)*)?comsvcs(?:\\.dll)?(?:\\s*,\\s*|\\s+)(?:MiniDump|#24)\\s+[1-9][0-9]*\\s+(?:\"[^\"]+\"|[^\"\\s]+)\\s+full\\s*$",
+          "^\"(?:(?:[a-z]:|%(?:systemroot|windir)%)\\\\(?:[^\",\\\\]+\\\\)*)?comsvcs(?:\\.dll)?\"(?:\\s*,\\s*|\\s+)(?:MiniDump|#24)\\s+[1-9][0-9]*\\s+(?:\"[^\"]+\"|[^\"\\s]+)\\s+full\\s*$"
         ]
+      },
+      "except": {
+        "arguments|regex": "(?:^|\\s)(?:/\\?|[-/](?:h|help)|--help)(?:\\s|$)"
       }
     },
     {
       "id": "Specific.CredentialAccess.RegSaveSamSystem",
-      "title": "Registry hive export targeting SAM, SYSTEM, or SECURITY",
-      "description": "Reg.exe started with save arguments targeting sensitive credential registry hives (SAM, SYSTEM, or SECURITY).",
+      "title": "Registry save command targeted a sensitive hive",
+      "description": "The registry tool started with save arguments for the root of SAM, SYSTEM or SECURITY and an output path. The result is unknown.",
       "group": "Specific.CredentialAccess.HiveDump",
-      "groupTitle": "Credential hive extraction",
-      "severity": "malicious",
+      "groupTitle": "Sensitive registry and directory services activity",
+      "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
-        "all": [
-          {
-            "field": "process",
-            "op": "equals",
-            "value": "reg.exe"
-          },
-          {
-            "field": "commandLine",
-            "op": "commandTerm",
-            "value": "save"
-          },
-          {
-            "field": "commandLine",
-            "op": "contains",
-            "value": [
-              "hklm\\sam",
-              "hklm\\security",
-              "hklm\\system",
-              "hkey_local_machine\\sam",
-              "hkey_local_machine\\security",
-              "hkey_local_machine\\system"
-            ]
-          }
-        ]
+        "process": "reg.exe",
+        "arguments|regex": "^\"?save\"?\\s+(?:\"(?:HKLM|HKEY_LOCAL_MACHINE)\\\\(?:SAM|SYSTEM|SECURITY)\\\\?\"|(?:HKLM|HKEY_LOCAL_MACHINE)\\\\(?:SAM|SYSTEM|SECURITY)\\\\?)\\s+(?:\"[^\"]+\"|[^\"/\\s][^\"\\s]*)(?:\\s+/y)?\\s*$"
       }
     },
     {
       "id": "Specific.CredentialAccess.NtdsUtilIfm",
-      "title": "Active Directory NTDS database dump via ntdsutil IFM",
-      "description": "Ntdsutil started with create full or IFM arguments used to dump Active Directory credentials.",
+      "title": "Directory services installation media requested",
+      "description": "The directory services utility started with arguments to create installation media. This can be part of domain administration. Completion is unknown.",
       "group": "Specific.CredentialAccess.HiveDump",
-      "groupTitle": "Credential hive extraction",
-      "severity": "malicious",
+      "groupTitle": "Sensitive registry and directory services activity",
+      "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
-        "all": [
-          {
-            "field": "process",
-            "op": "equals",
-            "value": "ntdsutil.exe"
-          },
-          {
-            "field": "commandLine",
-            "op": "contains",
-            "value": [
-              "ac i ntds",
-              "activate instance ntds",
-              "ifm",
-              "create full"
-            ]
-          }
-        ]
+        "process": "ntdsutil.exe",
+        "arguments|regex": "^(?:\"?(?:ac i|activate instance) ntds\"?\\s+)?\"?ifm\"?\\s+\"?create\\s+(?:sysvol\\s+)?(?:full|rodc)\\s+[^/?\\s]"
       }
     },
     {
       "id": "Specific.CredentialAccess.SamHiveReadThenExfil",
-      "title": "Sensitive hive file access followed by outbound network transfer",
-      "description": "A process accessed a SAM or SECURITY hive path and initiated an outbound network connection within two minutes.",
+      "title": "Sensitive registry hive read and network activity",
+      "description": "One process read a SAM, SYSTEM or SECURITY hive file and then showed network activity. The contents of the transfer are unknown.",
       "group": "Specific.CredentialAccess.HiveDump",
-      "groupTitle": "Credential hive extraction",
-      "severity": "malicious",
+      "groupTitle": "Sensitive registry and directory services activity",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
@@ -612,26 +701,46 @@
           }
         },
         {
-          "event": "network.observe",
-          "where": {
-            "protocol": [
-              "TCP",
-              "UDP",
-              "HTTP",
-              "HTTPS"
-            ]
-          }
+          "anyOf": [
+            {
+              "event": "network.observe",
+              "where": {
+                "protocol": [
+                  "TCP",
+                  "UDP",
+                  "HTTP",
+                  "HTTPS"
+                ],
+                "blocked": "false",
+                "bytesSent|gt": "0",
+                "endpoint|regex": "\\S"
+              },
+              "except": {
+                "endpoint|regex": "^(?:localhost\\.?|0\\.0\\.0\\.0|127\\..*|::|::1|::ffff:127\\..*|0:0:0:0:0:0:0:1)$"
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "send",
+                  "SSL_write"
+                ],
+                "outcome": "success"
+              }
+            }
+          ]
         }
       ],
       "withinSeconds": 120
     },
     {
       "id": "Specific.Ransomware.VssDeleteThenMassRename",
-      "title": "Shadow copy deletion followed by user document renaming in same process tree",
-      "description": "A process tree deleted Volume Shadow Copies and renamed user documents under profile directories within three minutes.",
+      "title": "Snapshot deletion command and a document rename",
+      "description": "A process started a snapshot deletion command. An ancestor process then renamed a user document. The command result and file contents are unknown.",
       "group": "Specific.Ransomware.KillChain",
-      "groupTitle": "Ransomware encryption kill chain",
-      "severity": "malicious",
+      "groupTitle": "Recovery and user document changes",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
@@ -639,34 +748,17 @@
           "where": {
             "any": [
               {
-                "all": [
-                  {
-                    "field": "process",
-                    "op": "equals",
-                    "value": "vssadmin.exe"
-                  },
-                  {
-                    "field": "commandLine",
-                    "op": "contains",
-                    "value": "delete shadows"
-                  }
-                ]
+                "process": "vssadmin.exe",
+                "arguments|regex": "^delete\\s+shadows(?:\\s+/quiet)?\\s+/(?:all|oldest|for=\\S+|shadow=\\S+)(?:\\s+/(?:all|oldest|quiet|for=\\S+|shadow=\\S+))*\\s*$"
               },
               {
-                "all": [
-                  {
-                    "field": "process",
-                    "op": "equals",
-                    "value": "wmic.exe"
-                  },
-                  {
-                    "field": "commandLine",
-                    "op": "contains",
-                    "value": "shadowcopy"
-                  }
-                ]
+                "process": "wmic.exe",
+                "arguments|regex": "^shadowcopy\\s+(?:where\\s+.+\\s+)?(?:call\\s+)?delete(?:\\s+/nointeractive)?\\s*$"
               }
             ]
+          },
+          "except": {
+            "arguments|regex": "(?:^|\\s)(?:/\\?|[-/]+help)(?:\\s|$)"
           }
         },
         {
@@ -697,186 +789,207 @@
     },
     {
       "id": "Specific.Ransomware.VssApiThenDocEncrypt",
-      "title": "VSS deletion API followed by symmetric encryption and user document overwrite",
-      "description": "A process invoked Volume Shadow Copy deletion APIs, called encryption APIs, and modified user documents within three minutes.",
+      "title": "Snapshot deletion call and repeated document writes",
+      "description": "After a successful snapshot deletion call, one process wrote nonzero data to five distinct user documents it had read. The written contents and remaining recovery options are unknown.",
       "group": "Specific.Ransomware.KillChain",
-      "groupTitle": "Ransomware encryption kill chain",
-      "severity": "malicious",
+      "groupTitle": "Recovery and user document changes",
+      "severity": "suspicious",
       "enabled": true,
-      "sequence": [
-        {
-          "event": "api.call",
-          "where": {
-            "api": [
-              "VssDeleteSnapshots",
-              "CreateVssBackupComponentsInternal"
-            ]
-          }
-        },
-        {
-          "event": "api.call",
-          "where": {
-            "field": "api",
+      "withinSeconds": 120,
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "userDocFolders"
+          },
+          {
+            "field": "extension",
             "op": "equals",
-            "list": "cryptoEncryptApis"
+            "list": "userDocumentExtensions"
+          },
+          {
+            "field": "sizeBytes",
+            "op": "gt",
+            "value": "0"
           }
-        },
-        {
-          "event": "file.write",
-          "where": {
-            "all": [
-              {
-                "field": "path",
-                "op": "windowsPath",
-                "list": "userDocFolders"
-              },
-              {
-                "field": "sizeBytes",
-                "op": "gt",
-                "value": "0"
-              }
-            ]
-          }
+        ]
+      },
+      "except": {
+        "fileName|startsWith": "~$"
+      },
+      "after": {
+        "event": "api.call",
+        "where": {
+          "api": "VssDeleteSnapshots",
+          "outcome": "success"
         }
-      ],
-      "withinSeconds": 180
+      },
+      "count": 5,
+      "distinctBy": "path",
+      "pathEvidence": "readBeforeWrite"
     },
     {
       "id": "Specific.Ransomware.RestartManagerThenDocOverwrite",
-      "title": "Restart Manager process shutdown followed by user document overwrite",
-      "description": "A process called RmShutdown to release locked files and immediately overwrote user documents within two minutes.",
+      "title": "Restart Manager shutdown followed by repeated document writes",
+      "description": "After a successful Restart Manager shutdown, one process wrote nonzero data to five distinct user documents it had read within two minutes.",
       "group": "Specific.Ransomware.KillChain",
-      "groupTitle": "Ransomware encryption kill chain",
-      "severity": "malicious",
+      "groupTitle": "Recovery and user document changes",
+      "severity": "suspicious",
       "enabled": true,
-      "sequence": [
-        {
-          "event": "api.call",
-          "where": {
-            "api": "RmShutdown"
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "userDocFolders"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "ransomDocExts"
+          },
+          {
+            "field": "sizeBytes",
+            "op": "gt",
+            "value": "0"
           }
-        },
-        {
-          "event": "file.write",
-          "where": {
-            "all": [
-              {
-                "field": "path",
-                "op": "windowsPath",
-                "list": "userDocFolders"
-              },
-              {
-                "field": "extension",
-                "op": "equals",
-                "list": "ransomDocExts"
-              },
-              {
-                "field": "sizeBytes",
-                "op": "gt",
-                "value": "0"
-              }
-            ]
-          }
+        ]
+      },
+      "except": {
+        "fileName|startsWith": "~$"
+      },
+      "after": {
+        "event": "api.call",
+        "where": {
+          "api": "RmShutdown",
+          "outcome": "success"
         }
-      ],
+      },
+      "count": 5,
+      "distinctBy": "path",
+      "pathEvidence": "readBeforeWrite",
       "withinSeconds": 120
     },
     {
       "id": "Specific.Ransomware.CryptoApiThenDocRename",
-      "title": "Non-system encryption API followed by user document rename",
-      "description": "A non-system process invoked symmetric encryption APIs and renamed a user document to a new extension within sixty seconds.",
+      "title": "Encryption call followed by repeated document extension changes",
+      "description": "After a successful encryption call, one process changed the extensions of five distinct user documents within one minute. The changes to file contents are unknown.",
       "group": "Specific.Ransomware.KillChain",
-      "groupTitle": "Ransomware encryption kill chain",
-      "severity": "malicious",
+      "groupTitle": "Recovery and user document changes",
+      "severity": "suspicious",
       "enabled": true,
-      "sequence": [
-        {
-          "event": "api.call",
-          "where": {
-            "all": [
-              {
-                "field": "api",
-                "op": "equals",
-                "list": "cryptoEncryptApis"
-              },
-              {
-                "field": "trust",
-                "op": "equals",
-                "value": [
-                  "app",
-                  "other"
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "event": "file.rename",
-          "where": {
-            "all": [
-              {
-                "field": "oldPath",
-                "op": "windowsPath",
-                "list": "userDocFolders"
-              },
-              {
-                "field": "oldExtension",
-                "op": "equals",
-                "list": "ransomDocExts"
-              }
-            ]
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "field": "oldPath",
+            "op": "windowsPath",
+            "list": "userDocFolders"
           },
-          "except": {
+          {
+            "field": "oldExtension",
+            "op": "equals",
+            "list": "ransomDocExts"
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
             "field": "path",
             "op": "endsWith",
             "list": "browserTempSuffixes"
+          },
+          {
+            "oldFileName|startsWith": "~$"
           }
+        ]
+      },
+      "after": {
+        "event": "api.call",
+        "where": {
+          "all": [
+            {
+              "field": "api",
+              "op": "equals",
+              "list": "cryptoEncryptApis"
+            },
+            {
+              "field": "trust",
+              "op": "equals",
+              "value": [
+                "app",
+                "other"
+              ]
+            },
+            {
+              "outcome": "success"
+            }
+          ]
         }
-      ],
+      },
+      "count": 5,
+      "distinctBy": "oldPath",
+      "pathEvidence": "extensionChange",
       "withinSeconds": 60
     },
     {
       "id": "Specific.Ransomware.UsnDeleteThenDocRename",
-      "title": "USN journal deletion followed by user document rename or destruction",
-      "description": "A process deleted the NTFS USN change journal and renamed user documents within three minutes.",
+      "title": "Journal deletion call and repeated document extension changes",
+      "description": "One process completed a journal deletion request and changed the extensions of five distinct user documents. The file contents are unknown.",
       "group": "Specific.Ransomware.KillChain",
-      "groupTitle": "Ransomware encryption kill chain",
-      "severity": "malicious",
+      "groupTitle": "Recovery and user document changes",
+      "severity": "suspicious",
       "enabled": true,
-      "sequence": [
-        {
-          "event": "api.call",
-          "where": {
-            "api": "NtFsControlFile",
-            "ioctl": "FSCTL_DELETE_USN_JOURNAL"
+      "withinSeconds": 180,
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "field": "oldPath",
+            "op": "windowsPath",
+            "list": "userDocFolders"
+          },
+          {
+            "field": "oldExtension",
+            "op": "equals",
+            "list": "ransomDocExts"
           }
-        },
-        {
-          "event": "file.rename",
-          "where": {
-            "all": [
-              {
-                "field": "oldPath",
-                "op": "windowsPath",
-                "list": "userDocFolders"
-              },
-              {
-                "field": "oldExtension",
-                "op": "equals",
-                "list": "ransomDocExts"
-              }
-            ]
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "path",
+            "op": "endsWith",
+            "list": "browserTempSuffixes"
+          },
+          {
+            "oldFileName|startsWith": "~$"
           }
+        ]
+      },
+      "count": 5,
+      "distinctBy": "oldPath",
+      "pathEvidence": "extensionChange",
+      "after": {
+        "event": "api.call",
+        "where": {
+          "api": "NtFsControlFile",
+          "ioctl": "FSCTL_DELETE_USN_JOURNAL",
+          "outcome": "success"
         }
-      ],
-      "withinSeconds": 180
+      }
     },
     {
       "id": "Specific.Ransomware.DiskDiffHighEntropyBurst",
-      "title": "Host-verified offline disk diff detected ten high-entropy user files",
-      "description": "Offline VHDX inspection observed at least ten distinct created or modified files under user document folders with Shannon entropy at or above 7.5.",
+      "title": "Ten modified user documents lost their original file headers",
+      "description": "Host comparisons found at least ten distinct documents whose recognized headers disappeared as entropy increased to at least 7.5 bits per byte. The cause is unknown.",
       "group": "Specific.Ransomware.DiskEvidence",
-      "groupTitle": "Host-verified ransomware disk evidence",
+      "groupTitle": "Offline document comparisons",
       "severity": "malicious",
       "enabled": true,
       "event": "disk.file",
@@ -893,12 +1006,8 @@
             "list": "userDocFolders"
           },
           {
-            "field": "action",
-            "op": "equals",
-            "value": [
-              "Created",
-              "Modified"
-            ]
+            "action": "Modified",
+            "documentHeaderLost": "true"
           },
           {
             "field": "entropy",
@@ -907,46 +1016,39 @@
           }
         ]
       },
-      "except": {
-        "field": "extension",
-        "op": "equals",
-        "value": [
-          "7z",
-          "gz",
-          "jpeg",
-          "jpg",
-          "mp4",
-          "png",
-          "rar",
-          "zip"
-        ]
-      },
       "count": 10,
       "withinSeconds": 86400,
       "distinctBy": "path"
     },
     {
       "id": "Specific.Ransomware.RecoveryWipeAndRansomNote",
-      "title": "Recovery deletion followed by ransom note drop in user folders",
-      "description": "A process tree ran recovery-deletion commands and dropped decryption instructions into a user profile folder within three minutes.",
+      "title": "Recovery command followed by a file named like a decryption note",
+      "description": "A recovery deletion or disable command started. An ancestor process then created a file with a name associated with decryption instructions. The command result and file contents are unknown.",
       "group": "Specific.Ransomware.KillChain",
-      "groupTitle": "Ransomware encryption kill chain",
+      "groupTitle": "Recovery and user document changes",
       "severity": "malicious",
       "enabled": true,
       "sequence": [
         {
           "event": "process.start",
           "where": {
-            "process": [
-              "vssadmin.exe",
-              "wbadmin.exe",
-              "bcdedit.exe"
-            ],
-            "commandLine|contains": [
-              "delete shadows",
-              "delete catalog",
-              "recoveryenabled no"
+            "any": [
+              {
+                "process": "vssadmin.exe",
+                "arguments|regex": "^delete\\s+shadows(?:\\s+/quiet)?\\s+/(?:all|oldest|for=\\S+|shadow=\\S+)(?:\\s+/(?:all|oldest|quiet|for=\\S+|shadow=\\S+))*\\s*$"
+              },
+              {
+                "process": "wbadmin.exe",
+                "arguments|regex": "^delete\\s+catalog(?:\\s+-quiet)?\\s*$"
+              },
+              {
+                "process": "bcdedit.exe",
+                "arguments|regex": "^[-/]set\\s+(?:(?:\\{[a-z0-9-]+\\}|\"\\{[a-z0-9-]+\\}\")\\s+)?recoveryenabled\\s+(?:no|off|0)\\s*$"
+              }
             ]
+          },
+          "except": {
+            "arguments|regex": "(?:^|\\s)(?:/\\?|[-/]+help)(?:\\s|$)"
           }
         },
         {
@@ -960,15 +1062,7 @@
                 "list": "userDocFolders"
               },
               {
-                "field": "fileName",
-                "op": "contains",
-                "value": [
-                  "DECRYPT",
-                  "HOW_TO_DECRYPT",
-                  "RANSOM",
-                  "RECOVER_FILES",
-                  "RESTORE_FILES"
-                ]
+                "fileName|regex": "^[!#_ -]*(?:(?:how|readme)[ _-]+(?:to[ _-]+)?)?(?:decrypt(?:ion)?(?:[ _-]+(?:my|your|all))?(?:[ _-]+files)?|ransom(?:[ _-]+note)?|(?:recover|restore)[ _-]+files)[!#_ -]*\\.(?:txt|html?|hta|rtf)$"
               }
             ]
           }
@@ -978,49 +1072,32 @@
     },
     {
       "id": "Specific.Injection.PowershellEncodedThenInject",
-      "title": "Encoded PowerShell execution followed by remote memory write or thread creation",
-      "description": "An encoded or hidden PowerShell process performed remote process memory injection API calls within two minutes.",
+      "title": "Encoded PowerShell launch and child process changes",
+      "description": "PowerShell started with an encoded command argument. The same process then made paired changes to a child process. The purpose is unknown.",
       "group": "Specific.Injection.FilelessChain",
-      "groupTitle": "Fileless execution and remote injection chain",
-      "severity": "malicious",
+      "groupTitle": "Script execution and process memory activity",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
           "event": "process.start",
           "where": {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": [
-                  "powershell.exe",
-                  "pwsh.exe"
-                ]
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "-enc",
-                  "-EncodedCommand",
-                  "FromBase64String",
-                  "IEX(",
-                  "Invoke-Expression"
-                ]
-              }
-            ]
+            "process": [
+              "powershell.exe",
+              "pwsh.exe"
+            ],
+            "arguments|regex": "(?:^|\\s)-(?:enc|encodedcommand|e)\\s+\"?[a-z0-9+/]{4,}={0,2}\"?(?:\\s|$)"
           }
         },
         {
           "event": "api.call",
           "where": {
             "api": [
-              "NtWriteVirtualMemory",
-              "WriteProcessMemory",
-              "NtCreateThreadEx",
-              "CreateRemoteThread",
-              "NtQueueApcThread"
-            ]
+              "NtSetContextThread",
+              "NtResumeThread"
+            ],
+            "outcome": "success",
+            "operation": "child_memory_transition"
           }
         }
       ],
@@ -1031,9 +1108,9 @@
       "title": "Unmanaged CLR host initialization followed by remote memory injection",
       "description": "A process initialized an in-process .NET CLR host, wrote remote process memory, and created a remote thread or APC within sixty seconds.",
       "group": "Specific.Injection.FilelessChain",
-      "groupTitle": "Fileless execution and remote injection chain",
+      "groupTitle": "Script execution and process memory activity",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "api.call",
@@ -1042,7 +1119,8 @@
               "CLRCreateInstance",
               "CorBindToRuntimeEx",
               "coreclr_initialize"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1051,7 +1129,8 @@
             "api": [
               "NtWriteVirtualMemory",
               "WriteProcessMemory"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1061,7 +1140,8 @@
               "NtCreateThreadEx",
               "CreateRemoteThread",
               "NtQueueApcThread"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1072,9 +1152,9 @@
       "title": "AMSI memory protection modification followed by script or CLR execution",
       "description": "A process modified or tampered with amsi.dll and then executed script or CLR hosting APIs within sixty seconds.",
       "group": "Specific.Injection.FilelessChain",
-      "groupTitle": "Fileless execution and remote injection chain",
+      "groupTitle": "Script execution and process memory activity",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "anyOf": [
@@ -1100,6 +1180,9 @@
                         "value": "amsi_patch"
                       }
                     ]
+                  },
+                  {
+                    "outcome": "success"
                   }
                 ]
               }
@@ -1121,7 +1204,8 @@
               "ActiveScriptParseText",
               "CLRCreateInstance",
               "coreclr_initialize"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1134,7 +1218,7 @@
       "group": "Specific.Injection.SyscallChain",
       "groupTitle": "Syscall bypass and remote injection",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "api.call",
@@ -1142,7 +1226,8 @@
             "api": [
               "DirectSyscall",
               "IndirectSyscall"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1153,7 +1238,8 @@
               "NtQueueApcThread",
               "NtSetContextThread",
               "NtCreateThreadEx"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1161,10 +1247,10 @@
     },
     {
       "id": "Specific.Injection.HollowingChain",
-      "title": "Process hollowing API sequence: create, unmap or overwrite, and resume",
-      "description": "A process created a child process, modified or unmapped its memory, and altered thread context or resumed execution within thirty seconds.",
+      "title": "Process creation and a paired change to child memory and thread state",
+      "description": "Following process creation, the parent wrote memory then set thread context, or unmapped memory then resumed a thread. Both calls succeeded on the same child within half a second. Image replacement is unconfirmed.",
       "group": "Specific.Injection.ProcessTamper",
-      "groupTitle": "Process hollowing and thread pool injection",
+      "groupTitle": "Child process memory and thread activity",
       "severity": "malicious",
       "enabled": true,
       "sequence": [
@@ -1174,7 +1260,8 @@
             "api": [
               "NtCreateUserProcess",
               "CreateProcessInternalW"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1182,9 +1269,10 @@
           "where": {
             "api": [
               "NtUnmapViewOfSection",
-              "NtUnmapViewOfSectionEx",
+              "NtWriteVirtualMemory",
               "WriteProcessMemory"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1192,9 +1280,10 @@
           "where": {
             "api": [
               "NtSetContextThread",
-              "RtlWow64SetThreadContext",
               "NtResumeThread"
-            ]
+            ],
+            "outcome": "success",
+            "operation": "child_memory_transition"
           }
         }
       ],
@@ -1205,9 +1294,9 @@
       "title": "PoolParty remote Windows Thread Pool injection sequence",
       "description": "A process queried a worker factory, wrote remote memory, and queued IO completion or timer work within thirty seconds.",
       "group": "Specific.Injection.ProcessTamper",
-      "groupTitle": "Process hollowing and thread pool injection",
+      "groupTitle": "Child process memory and thread activity",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "api.call",
@@ -1215,7 +1304,8 @@
             "api": [
               "NtQueryInformationWorkerFactory",
               "NtSetInformationWorkerFactory"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1224,7 +1314,8 @@
             "api": [
               "NtWriteVirtualMemory",
               "WriteProcessMemory"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1235,7 +1326,8 @@
               "NtSetIoCompletionEx",
               "NtSetTimer2",
               "TpAllocWork"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1243,10 +1335,10 @@
     },
     {
       "id": "Specific.Injection.ScriptHostDropAndExecute",
-      "title": "Script host wrote an executable in Temp or AppData and launched it",
-      "description": "A script interpreter wrote an executable payload into Temp, AppData, or ProgramData and spawned that same image path within two minutes.",
+      "title": "A script host wrote an executable that a descendant launched",
+      "description": "A script interpreter wrote to an executable in AppData or ProgramData. A descendant process started from the same path within two minutes. File identity is based on the path.",
       "group": "Specific.Injection.Dropper",
-      "groupTitle": "Script host dropper execution",
+      "groupTitle": "Script and executable activity",
       "severity": "suspicious",
       "enabled": true,
       "activityGraph": {
@@ -1276,6 +1368,9 @@
                     "?:\\ProgramData\\**\\*.exe",
                     "?:\\Users\\*\\AppData\\**\\*.exe"
                   ]
+                },
+                {
+                  "sizeBytes|gt": "0"
                 }
               ]
             }
@@ -1307,19 +1402,36 @@
     },
     {
       "id": "Specific.Miner.StratumPortWithHighCpu",
-      "title": "Stratum pool connection correlated with sustained high CPU utilization",
-      "description": "The same process connected to a Stratum mining pool port and reported CPU utilization at or above 75 percent within two minutes.",
+      "title": "Network activity and a high CPU sample",
+      "description": "One process contacted a port sometimes used by mining clients and had a high CPU sample. The protocol and purpose are unknown.",
       "group": "Specific.Miner.Chain",
-      "groupTitle": "Cryptocurrency mining kill chain",
-      "severity": "malicious",
+      "groupTitle": "Network and compute activity",
+      "severity": "info",
       "enabled": true,
       "sequence": [
         {
           "event": "network.observe",
           "where": {
-            "field": "port",
-            "op": "equals",
-            "list": "stratumPorts"
+            "all": [
+              {
+                "field": "port",
+                "op": "equals",
+                "list": "stratumPorts"
+              },
+              {
+                "blocked": "false"
+              },
+              {
+                "any": [
+                  {
+                    "protocol": "TCP"
+                  },
+                  {
+                    "bytesSent|gt": "0"
+                  }
+                ]
+              }
+            ]
           }
         },
         {
@@ -1333,11 +1445,11 @@
     },
     {
       "id": "Specific.Miner.StratumRpcWithHighCpu",
-      "title": "Stratum JSON-RPC socket send correlated with high CPU utilization",
-      "description": "The same process sent Stratum JSON-RPC mining messages and sustained CPU utilization at or above 70 percent within two minutes.",
+      "title": "A network send with a mining indicator and a high CPU sample",
+      "description": "The same process completed a send call tagged with a mining indicator and had a CPU sample of at least 70 percent. Sustained use is unknown.",
       "group": "Specific.Miner.Chain",
-      "groupTitle": "Cryptocurrency mining kill chain",
-      "severity": "malicious",
+      "groupTitle": "Network and compute activity",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
@@ -1347,7 +1459,8 @@
               "send",
               "WSASend"
             ],
-            "tag": "stratum_jsonrpc"
+            "tag": "stratum_jsonrpc",
+            "outcome": "success"
           }
         },
         {
@@ -1361,11 +1474,11 @@
     },
     {
       "id": "Specific.Miner.GpuComputeWithStratum",
-      "title": "GPU compute library load followed by Stratum mining connection",
-      "description": "A process loaded opencl.dll or nvcuda.dll via hook and then connected to a Stratum mining pool port within two minutes.",
+      "title": "GPU library load and network activity",
+      "description": "One process loaded a GPU compute library and contacted a port sometimes used by mining clients. The protocol and purpose are unknown.",
       "group": "Specific.Miner.Chain",
-      "groupTitle": "Cryptocurrency mining kill chain",
-      "severity": "malicious",
+      "groupTitle": "Network and compute activity",
+      "severity": "info",
       "enabled": true,
       "sequence": [
         {
@@ -1378,15 +1491,33 @@
             "module": [
               "opencl.dll",
               "nvcuda.dll"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
           "event": "network.observe",
           "where": {
-            "field": "port",
-            "op": "equals",
-            "list": "stratumPorts"
+            "all": [
+              {
+                "field": "port",
+                "op": "equals",
+                "list": "stratumPorts"
+              },
+              {
+                "blocked": "false"
+              },
+              {
+                "any": [
+                  {
+                    "protocol": "TCP"
+                  },
+                  {
+                    "bytesSent|gt": "0"
+                  }
+                ]
+              }
+            ]
           }
         }
       ],
@@ -1394,32 +1525,45 @@
     },
     {
       "id": "Specific.Miner.CliFlagsWithStratumConnect",
-      "title": "Miner command-line flags followed by Stratum pool connection",
-      "description": "A process launched with explicit cryptocurrency miner arguments and connected to a Stratum pool port within two minutes.",
+      "title": "Mining command options and network activity",
+      "description": "A process started with mining pool or algorithm options and contacted a port sometimes used by mining clients. The protocol is unconfirmed.",
       "group": "Specific.Miner.Chain",
-      "groupTitle": "Cryptocurrency mining kill chain",
-      "severity": "malicious",
+      "groupTitle": "Network and compute activity",
+      "severity": "suspicious",
       "enabled": true,
       "sequence": [
         {
           "event": "process.start",
           "where": {
-            "commandLine|contains": [
-              "stratum+tcp://",
-              "stratum+ssl://",
-              "--algo",
-              "--randomx",
-              "--donate-level",
-              "xmrig"
-            ]
+            "arguments|regex": "(?:^|\\s)(?:-o\\s+|--(?:url|pool)(?:\\s+|=))\"?stratum\\+(?:tcp|ssl)://[^\\s\"]+\"?(?:\\s|$)|(?:^|\\s)(?:-a\\s+|--algo(?:\\s+|=))\"?(?:rx/0|randomx|cryptonight|kawpow|ethash)\"?(?:\\s|$)"
+          },
+          "except": {
+            "arguments|regex": "(?:^|\\s)(?:/\\?|[-/](?:h|help)|--help)(?:\\s|$)"
           }
         },
         {
           "event": "network.observe",
           "where": {
-            "field": "port",
-            "op": "equals",
-            "list": "stratumPorts"
+            "all": [
+              {
+                "field": "port",
+                "op": "equals",
+                "list": "stratumPorts"
+              },
+              {
+                "blocked": "false"
+              },
+              {
+                "any": [
+                  {
+                    "protocol": "TCP"
+                  },
+                  {
+                    "bytesSent|gt": "0"
+                  }
+                ]
+              }
+            ]
           }
         }
       ],
@@ -1427,11 +1571,11 @@
     },
     {
       "id": "Specific.Miner.HiddenDropperMinerChain",
-      "title": "Dropped Temp or AppData executable sustained high CPU utilization",
-      "description": "A process launched from Temp, AppData, or ProgramData sustained high CPU utilization at or above 85 percent.",
+      "title": "High CPU sample from a process in a data directory",
+      "description": "An application in ProgramData, Temp or Roaming had a CPU sample of at least 85 percent. Installation and compilation can explain this.",
       "group": "Specific.Miner.Chain",
-      "groupTitle": "Cryptocurrency mining kill chain",
-      "severity": "suspicious",
+      "groupTitle": "Network and compute activity",
+      "severity": "info",
       "enabled": true,
       "sequence": [
         {
@@ -1455,83 +1599,38 @@
     },
     {
       "id": "Specific.Worm.LanScanThenSmbAdminDrop",
-      "title": "Internal LAN probe followed by remote SMB administrative share write",
-      "description": "A process connected to an internal RFC1918 lateral port and then created or wrote a file on a remote ADMIN$ or C$ share within two minutes.",
+      "title": "Executable write to a recently contacted SMB administrative share",
+      "description": "One process wrote data to an executable path on an administrative share after contacting the same SMB peer. Deployment tools may do this. File origin and remote execution are unknown.",
       "group": "Specific.Worm.SpreadChain",
-      "groupTitle": "SMB and RDP worm propagation chain",
-      "severity": "malicious",
+      "groupTitle": "Network shares and startup activity",
+      "severity": "suspicious",
       "enabled": true,
-      "sequence": [
-        {
-          "event": "network.observe",
-          "where": {
-            "all": [
-              {
-                "field": "port",
-                "op": "equals",
-                "list": "wormPorts"
-              },
-              {
-                "any": [
-                  {
-                    "field": "isPrivateIp",
-                    "op": "equals",
-                    "value": "true"
-                  },
-                  {
-                    "field": "endpoint",
-                    "op": "startsWith",
-                    "value": [
-                      "10.",
-                      "192.168."
-                    ]
-                  },
-                  {
-                    "field": "endpoint",
-                    "op": "regex",
-                    "value": "^172\\.(?:1[6-9]|2[0-9]|3[0-1])\\."
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "event": "file.create",
-          "where": {
-            "all": [
-              {
-                "field": "path",
-                "op": "startsWith",
-                "value": "\\\\"
-              },
-              {
-                "field": "path",
-                "op": "contains",
-                "value": [
-                  "\\ADMIN$\\",
-                  "\\C$\\"
-                ]
-              }
-            ]
-          },
-          "except": {
-            "field": "isPlan9Share",
-            "op": "equals",
-            "value": "true"
-          }
-        }
-      ],
-      "withinSeconds": 120
+      "event": "file.write",
+      "where": {
+        "path|regex": "^\\\\\\\\[^\\\\/:?]+\\\\(?:ADMIN|C)\\$\\\\.+",
+        "extension": [
+          "exe",
+          "dll",
+          "scr",
+          "vbs",
+          "ps1",
+          "bat",
+          "cmd",
+          "msi"
+        ],
+        "sizeBytes|gt": "0",
+        "isPlan9Share": "false",
+        "recentSmbPeer": "true"
+      }
     },
     {
       "id": "Specific.Worm.SmbMountAndRemoteService",
       "title": "SMB administrative share mount followed by service creation or start",
       "description": "A process mounted a remote SMB administrative share via WNetAddConnection2W and then called CreateServiceW or StartServiceW within two minutes.",
       "group": "Specific.Worm.SpreadChain",
-      "groupTitle": "SMB and RDP worm propagation chain",
+      "groupTitle": "Network shares and startup activity",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "api.call",
@@ -1559,6 +1658,9 @@
                     ]
                   }
                 ]
+              },
+              {
+                "outcome": "success"
               }
             ]
           }
@@ -1569,7 +1671,8 @@
             "api": [
               "CreateServiceW",
               "StartServiceW"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1577,11 +1680,11 @@
     },
     {
       "id": "Specific.Worm.HostWfpLanScanBurst",
-      "title": "Host-verified WFP blocked lateral LAN scan across five internal hosts",
-      "description": "Host firewall enforcement blocked outbound connections to five or more distinct RFC1918 endpoints on SMB, RDP, or RPC ports within sixty seconds.",
+      "title": "Blocked connections to five internal hosts",
+      "description": "The host blocked connections to at least five distinct private addresses on SMB, RDP or RPC ports within a minute. No successful connection is implied.",
       "group": "Specific.Worm.SpreadChain",
-      "groupTitle": "SMB and RDP worm propagation chain",
-      "severity": "malicious",
+      "groupTitle": "Network shares and startup activity",
+      "severity": "suspicious",
       "enabled": true,
       "event": "network.observe",
       "where": {
@@ -1602,26 +1705,8 @@
             "list": "wormPorts"
           },
           {
-            "any": [
-              {
-                "field": "isPrivateIp",
-                "op": "equals",
-                "value": "true"
-              },
-              {
-                "field": "endpoint",
-                "op": "startsWith",
-                "value": [
-                  "10.",
-                  "192.168."
-                ]
-              },
-              {
-                "field": "endpoint",
-                "op": "regex",
-                "value": "^172\\.(?:1[6-9]|2[0-9]|3[0-1])\\."
-              }
-            ]
+            "isPrivateIp": "true",
+            "protocol": "TCP"
           }
         ]
       },
@@ -1631,11 +1716,11 @@
     },
     {
       "id": "Specific.Worm.SelfReplicateAndPersistence",
-      "title": "Cross-volume executable drop followed by logon persistence registration",
-      "description": "A process dropped an executable onto a secondary volume (excluding Plan 9 shares) and wrote a Run or RunOnce persistence key within two minutes.",
+      "title": "Alternate drive file creation and a startup entry write",
+      "description": "One process created an executable or script path on a drive from D to Y and set a startup value. The events do not establish copying or identify the startup target.",
       "group": "Specific.Worm.SpreadChain",
-      "groupTitle": "SMB and RDP worm propagation chain",
-      "severity": "suspicious",
+      "groupTitle": "Network shares and startup activity",
+      "severity": "info",
       "enabled": true,
       "sequence": [
         {
@@ -1668,10 +1753,8 @@
         {
           "event": "registry.set",
           "where": {
-            "key|contains": [
-              "\\CurrentVersion\\Run",
-              "\\CurrentVersion\\RunOnce"
-            ]
+            "key|regex": "^(?:HKLM|HKCU|HKU\\\\[^\\\\]+)\\\\Software\\\\(?:WOW6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\Run(?:Once)?$",
+            "data|regex": "[^\\s\"]"
           }
         }
       ],
@@ -1682,9 +1765,9 @@
       "title": "WMI remote execution followed by SMB administrative file transfer",
       "description": "A process executed WMI remote methods and copied files to a remote SMB administrative share within two minutes.",
       "group": "Specific.Worm.SpreadChain",
-      "groupTitle": "SMB and RDP worm propagation chain",
+      "groupTitle": "Network shares and startup activity",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "api.call",
@@ -1692,7 +1775,8 @@
             "api": [
               "WbemExecMethod",
               "WbemExecQuery"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
@@ -1706,7 +1790,8 @@
             "path|contains": [
               "\\ADMIN$",
               "\\C$"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1714,11 +1799,11 @@
     },
     {
       "id": "Specific.HostVerified.NetworkMismatch",
-      "title": "Host-verified network telemetry mismatch detected outside guest",
-      "description": "Host VPN or firewall inspection observed outbound traffic that was missing or concealed in guest telemetry.",
+      "title": "Host and guest network observations differ",
+      "description": "The host reported network activity without corresponding guest telemetry. Missing or delayed events can cause this difference.",
       "group": "Specific.HostVerified.Tamper",
-      "groupTitle": "Host-verified tampering and integrity violations",
-      "severity": "malicious",
+      "groupTitle": "Host network and monitoring checks",
+      "severity": "suspicious",
       "enabled": true,
       "event": "host.signal",
       "where": {
@@ -1732,10 +1817,10 @@
     },
     {
       "id": "Specific.HostVerified.AgentBinaryTampered",
-      "title": "Host-verified tampering of GuestAgent or hook binary",
-      "description": "Host-side integrity verification detected unauthorized modification or replacement of the GuestAgent or hook DLL on disk or in memory.",
+      "title": "Host integrity check reported a monitoring component change",
+      "description": "A host integrity check reported a change affecting the guest agent, its service or a monitoring library.",
       "group": "Specific.HostVerified.Tamper",
-      "groupTitle": "Host-verified tampering and integrity violations",
+      "groupTitle": "Host network and monitoring checks",
       "severity": "malicious",
       "enabled": true,
       "event": "host.signal",
@@ -1750,32 +1835,28 @@
     },
     {
       "id": "Specific.HostVerified.WfpIsolationBypassAttempt",
-      "title": "Host-verified WFP isolation breach or covert channel attempt",
-      "description": "Host Windows Filtering Platform rules intercepted a blocked exfiltration, isolation breach, or covert DNS tunneling attempt.",
+      "title": "Host reported a network isolation integrity violation",
+      "description": "The host reported an isolation breach or network monitoring integrity violation. A blocked connection alone does not establish a breach.",
       "group": "Specific.HostVerified.Tamper",
-      "groupTitle": "Host-verified tampering and integrity violations",
+      "groupTitle": "Host network and monitoring checks",
       "severity": "malicious",
       "enabled": true,
       "event": "host.signal",
       "where": {
         "trustLevel": "HostVerified",
         "signal": [
-          "DnsTunnelingBlocked",
           "HostNetworkMismatchTampering",
-          "HostWfpBlockedExfil",
-          "WfpBlockedBurst",
-          "WfpBlockedExfilAttempt",
-          "WfpIsolationBreachAttempt"
+          "WfpIsolationBreach"
         ]
       }
     },
     {
       "id": "Specific.HostVerified.UnmappedPeMemoryPayload",
-      "title": "Host-verified unbacked PE image extracted from guest memory",
-      "description": "Host memory inspection reconstructed an unbacked or reflective PE executable image directly from guest process memory.",
+      "title": "Host memory inspection reported an executable image",
+      "description": "The host reported an executable image in memory without a corresponding file. The image origin and execution status are unknown.",
       "group": "Specific.HostVerified.Memory",
-      "groupTitle": "Host-verified memory payload discovery",
-      "severity": "malicious",
+      "groupTitle": "Host memory inspection",
+      "severity": "suspicious",
       "enabled": true,
       "event": "host.signal",
       "where": {
@@ -1789,41 +1870,86 @@
     },
     {
       "id": "Specific.HostVerified.DiskDiffPersistenceHijack",
-      "title": "Host-verified offline registry diff found high-risk persistence hijack",
-      "description": "Offline registry hive comparison uncovered persistence written to IFEO, Winlogon, AppInit_DLLs, LSA packages, or SafeBoot.",
+      "title": "Offline comparison found a new or changed startup target",
+      "description": "The host found a new or changed program, library or SafeBoot registration in a startup-related location. The comparison does not establish execution.",
       "group": "Specific.HostVerified.DiskAudit",
-      "groupTitle": "Host-verified offline disk and hive audit",
-      "severity": "malicious",
+      "groupTitle": "Offline file and registry changes",
+      "severity": "suspicious",
       "enabled": true,
       "event": "disk.registry",
       "where": {
         "all": [
           {
-            "field": "trustLevel",
-            "op": "equals",
-            "value": "HostVerified"
-          },
-          {
-            "field": "isPersistence",
-            "op": "equals",
-            "value": "true"
+            "trustLevel": "HostVerified",
+            "isPersistence": "true",
+            "action": [
+              "Added",
+              "Modified"
+            ]
           },
           {
             "any": [
               {
-                "field": "key",
-                "op": "contains",
+                "key|regex": "^HKLM\\\\SOFTWARE\\\\(?:WOW6432Node\\\\)?Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Windows$",
+                "value": "AppInit_DLLs",
+                "data|regex": "\\.dll(?:[\",;\\s]|$)"
+              },
+              {
+                "key|regex": "^HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Image File Execution Options\\\\[^\\\\]+(?:\\\\[^\\\\]+)?$",
                 "value": [
-                  "\\Image File Execution Options\\",
-                  "\\Winlogon",
-                  "\\Control\\Lsa",
-                  "\\Control\\SafeBoot\\"
+                  "Debugger",
+                  "MonitorProcess",
+                  "VerifierDlls"
+                ],
+                "data|regex": "\\.(?:exe|dll|cmd|bat|com|ps1|vbs)(?:[\",;\\s]|$)"
+              },
+              {
+                "all": [
+                  {
+                    "key|regex": "^(?:HKLM|HKCU|HKU\\\\[^\\\\]+)\\\\SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Winlogon$",
+                    "value": [
+                      "Shell",
+                      "Userinit",
+                      "GinaDLL",
+                      "AppSetup",
+                      "System",
+                      "DllName"
+                    ],
+                    "data|regex": "\\.(?:exe|dll|cmd|bat|com|ps1|vbs)(?:[\",;\\s]|$)"
+                  },
+                  {
+                    "not": {
+                      "any": [
+                        {
+                          "value": "Shell",
+                          "data|regex": "^\\s*\"?(?:(?:[a-z]:\\\\Windows|%systemroot%|%windir%)\\\\)?explorer\\.exe\"?\\s*$"
+                        },
+                        {
+                          "value": "Userinit",
+                          "data|regex": "^\\s*\"?(?:(?:(?:[a-z]:\\\\Windows|%systemroot%|%windir%)\\\\)?system32\\\\)?userinit\\.exe\"?,?\\s*$"
+                        },
+                        {
+                          "value": "AppSetup",
+                          "data|regex": "^\\s*UsrLogon\\.Cmd\\s*$"
+                        }
+                      ]
+                    }
+                  }
                 ]
               },
               {
-                "field": "value",
-                "op": "contains",
-                "value": "AppInit_DLLs"
+                "key|regex": "^HKLM\\\\SYSTEM\\\\(?:CurrentControlSet|ControlSet[0-9]{3})\\\\Control\\\\Lsa$",
+                "value": [
+                  "Authentication Packages",
+                  "Notification Packages",
+                  "Security Packages"
+                ],
+                "data|regex": "\\.dll(?:[\",;\\s]|$)|(?:[a-z]:|%)\\\\"
+              },
+              {
+                "key|regex": "^HKLM\\\\SYSTEM\\\\(?:CurrentControlSet|ControlSet[0-9]{3})\\\\Control\\\\SafeBoot\\\\(?:Minimal|Network)\\\\[^\\\\]+$",
+                "action": "Added",
+                "data": "(SafeBootKey)"
               }
             ]
           }
@@ -1832,11 +1958,11 @@
     },
     {
       "id": "Specific.HostVerified.DiskDiffSystemBinaryTamper",
-      "title": "Host-verified offline disk diff detected Windows system binary modification",
-      "description": "Offline VHDX inspection detected a created or modified executable, library, or driver under System32 or SysWOW64.",
+      "title": "An executable, library or driver path changed in a Windows directory",
+      "description": "An offline comparison found a created or modified file path in System32 or SysWOW64. Installation and servicing can produce these changes. File integrity is unknown.",
       "group": "Specific.HostVerified.DiskAudit",
-      "groupTitle": "Host-verified offline disk and hive audit",
-      "severity": "malicious",
+      "groupTitle": "Offline file and registry changes",
+      "severity": "info",
       "enabled": true,
       "event": "disk.file",
       "where": {
@@ -1879,9 +2005,9 @@
       "title": "Command or PowerShell interpreter initiated direct outbound socket connection",
       "description": "A command shell or PowerShell interpreter directly established an outbound network connection within thirty seconds of launch.",
       "group": "Specific.Backdoor.C2Chain",
-      "groupTitle": "Backdoor command-and-control chain",
+      "groupTitle": "Tracing, startup and network activity",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "process.start",
@@ -1899,7 +2025,8 @@
             "api": [
               "WSAConnect",
               "connect"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1907,33 +2034,29 @@
     },
     {
       "id": "Specific.Backdoor.EtwPatchThenPersistence",
-      "title": "Tracing tamper followed by service or logon persistence installation",
-      "description": "A process modified tracing sessions or EtwEventWrite and then registered a service or persistence registry key within two minutes.",
+      "title": "Tracing integrity report followed by a startup entry write",
+      "description": "One process produced a guest tracing integrity report and set a nonempty Run or RunOnce value within two minutes. The startup target has not been observed executing.",
       "group": "Specific.Backdoor.C2Chain",
-      "groupTitle": "Backdoor command-and-control chain",
+      "groupTitle": "Tracing, startup and network activity",
       "severity": "malicious",
       "enabled": true,
       "sequence": [
         {
-          "event": "api.call",
+          "event": "api.signal",
           "where": {
             "api": [
-              "ControlTraceW",
-              "StopTraceW",
-              "EtwEventWrite"
-            ]
+              "EtwEventWritePatched",
+              "EtwSessionTamper",
+              "DotNetEtwTampered"
+            ],
+            "category": "Integrity"
           }
         },
         {
           "event": "registry.set",
           "where": {
-            "key|contains": [
-              "\\CurrentVersion\\Run",
-              "\\CurrentVersion\\RunOnce",
-              "\\Winlogon",
-              "\\Image File Execution Options\\",
-              "\\Services\\"
-            ]
+            "key|regex": "^(?:HKLM|HKCU|HKU\\\\[^\\\\]+)\\\\Software\\\\(?:WOW6432Node\\\\)?Microsoft\\\\Windows\\\\CurrentVersion\\\\Run(?:Once)?$",
+            "data|regex": "[^\\s\"]"
           }
         }
       ],
@@ -1941,22 +2064,22 @@
     },
     {
       "id": "Specific.Backdoor.UnbackedNetworkBeacon",
-      "title": "Repeated outbound network API calls from unbacked executable memory",
-      "description": "Code executing outside any backed image module invoked outbound network connection APIs at least three times within two minutes.",
+      "title": "Repeated network calls from an unclassified caller",
+      "description": "Three network calls succeeded from callers outside the two recognized trust tiers. The underlying memory and purpose are unknown.",
       "group": "Specific.Backdoor.C2Chain",
-      "groupTitle": "Backdoor command-and-control chain",
-      "severity": "malicious",
+      "groupTitle": "Tracing, startup and network activity",
+      "severity": "info",
       "enabled": true,
       "event": "api.call",
       "where": {
         "api": [
-          "WSAConnect",
-          "connect",
-          "WinHttpConnect",
-          "InternetConnectW",
-          "WinHttpSendRequest"
+          "WinHttpSendRequest",
+          "HttpSendRequestW",
+          "WSASend",
+          "send"
         ],
-        "trust": "other"
+        "trust": "other",
+        "outcome": "success"
       },
       "count": 3,
       "withinSeconds": 120
@@ -1966,14 +2089,15 @@
       "title": "Go runtime command execution correlated with Go TLS or HTTP transport",
       "description": "A Go binary executed an OS command via os/exec and communicated over Go network or TLS APIs within sixty seconds.",
       "group": "Specific.Backdoor.C2Chain",
-      "groupTitle": "Backdoor command-and-control chain",
+      "groupTitle": "Tracing, startup and network activity",
       "severity": "suspicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "api.call",
           "where": {
-            "api": "GoExecCmdStart"
+            "api": "GoExecCmdStart",
+            "outcome": "success"
           }
         },
         {
@@ -1983,7 +2107,8 @@
               "GoNetDial",
               "GoTlsConnWrite",
               "GoHttpTransportRoundTrip"
-            ]
+            ],
+            "outcome": "success"
           }
         }
       ],
@@ -1996,7 +2121,7 @@
       "group": "Specific.Backdoor.Surveillance",
       "groupTitle": "Keylogging and clipboard exfiltration chain",
       "severity": "malicious",
-      "enabled": true,
+      "enabled": false,
       "sequence": [
         {
           "event": "api.call",
@@ -2005,15 +2130,23 @@
               "SetWindowsHookExW",
               "GetAsyncKeyState",
               "GetClipboardData"
-            ]
+            ],
+            "outcome": "success"
           }
         },
         {
           "event": "api.call",
           "where": {
-            "field": "api",
-            "op": "equals",
-            "list": "outboundSendApis"
+            "all": [
+              {
+                "field": "api",
+                "op": "equals",
+                "list": "outboundSendApis"
+              },
+              {
+                "outcome": "success"
+              }
+            ]
           }
         }
       ],

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Reflection;
@@ -7,12 +8,14 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Storage;
+using Sandvisor.Service.Detection;
 using Sandvisor.Service.Diagnostics;
 
 namespace Sandvisor.Service.Orchestration;
@@ -28,20 +31,36 @@ internal sealed partial class GuestControlClient
         string? dataRootPath = null,
         Action<CopiedInBaselineFile>? onFileCopied = null,
         Action<long, long>? onProgress = null,
+        bool assessLaunch = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostFilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(guestDestinationPath);
 
+        string? authorizedPath = null;
         long fileLength;
         DateTime lastWriteTimeUtc;
         FileStream fileStream;
         if (caller is not null)
         {
-            (SafeFileHandle pinnedHandle, string finalPath, long len, DateTime writeUtc, _, _) =
-                SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
-            fileLength = len;
-            lastWriteTimeUtc = writeUtc;
+            const int ErrorSharingViolation = 32;
+            SafeFileHandle pinnedHandle;
+            string finalPath;
+            try
+            {
+                (pinnedHandle, finalPath, fileLength, lastWriteTimeUtc, _, _) =
+                    SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
+                        caller, hostFilePath, lockForInspection: assessLaunch);
+            }
+            catch (Win32Exception ex) when (assessLaunch && ex.NativeErrorCode == ErrorSharingViolation)
+            {
+                // Preserve ordinary copy behavior for files open for editing. We cannot
+                // assert that a later inspection would refer to the bytes just transferred.
+                assessLaunch = false;
+                (pinnedHandle, finalPath, fileLength, lastWriteTimeUtc, _, _) =
+                    SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, hostFilePath);
+            }
+
             try
             {
                 // Re-evaluate HostPathMappingPolicy against canonical finalPath to defeat ancestor NTFS junctions/symlinks.
@@ -58,6 +77,7 @@ internal sealed partial class GuestControlClient
                         finalPolicy.Message ?? SandvisorLocalizer.Format("ServiceErr.PathBlockedSystem", finalPath));
                 }
 
+                authorizedPath = finalPath;
                 fileStream = new FileStream(pinnedHandle, FileAccess.Read, FileTransferChunkBytes, isAsync: false);
             }
             catch
@@ -79,11 +99,18 @@ internal sealed partial class GuestControlClient
             lastWriteTimeUtc = File.GetLastWriteTimeUtc(hostFilePath);
         }
 
+        LaunchFileEvidence? evidence = null;
+        DateTimeOffset deliveredUtc = default;
+        DateTimeOffset startedHostUtc = default;
         long bytesCopied = 0;
         string sha256Hex;
         await using (fileStream)
         {
             onProgress?.Invoke(0, fileLength);
+            LaunchTransferReceipt? receipt = assessLaunch && authorizedPath is not null
+                ? new LaunchTransferReceipt(authorizedPath, guestDestinationPath, fileLength)
+                : null;
+            startedHostUtc = receipt is null ? default : DateTimeOffset.UtcNow;
             sha256Hex = await SendFileFromStreamAsync(
                 runtimeVmId,
                 fileStream,
@@ -95,11 +122,29 @@ internal sealed partial class GuestControlClient
                     bytesCopied += chunkBytes;
                     onProgress?.Invoke(bytesCopied, Math.Max(fileLength, bytesCopied));
                 },
+                launchReceipt: receipt,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (receipt is { Confirmed: true } && authorizedPath is not null && bytesCopied == fileLength)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                deliveredUtc = receipt.GuestCompletedUtc;
+                evidence = LaunchFileInspector.Inspect(fileStream.SafeFileHandle, authorizedPath, fileLength, sha256Hex)
+                    ?? new LaunchFileEvidence(LaunchImageKind.Unknown, LaunchSignature.Unknown, fileLength, sha256Hex, false);
+                if (receipt.Container is { } container)
+                {
+                    // Preserve the receipt-bound guest observation separately from the host header.
+                    evidence = evidence with { Container = container.Result };
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+            }
         }
 
         onProgress?.Invoke(bytesCopied, bytesCopied);
-        onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, bytesCopied, lastWriteTimeUtc, sha256Hex));
+        onFileCopied?.Invoke(new CopiedInBaselineFile(
+            guestDestinationPath, bytesCopied, lastWriteTimeUtc, sha256Hex, evidence,
+            LaunchRuntimeVmId: evidence is null ? Guid.Empty : runtimeVmId,
+            LaunchDeliveredUtc: deliveredUtc,
+            LaunchStartedHostUtc: evidence is null ? default : startedHostUtc));
     }
 
     public async Task<string> SendFileFromStreamAsync(
@@ -111,6 +156,7 @@ internal sealed partial class GuestControlClient
         bool skipFlush = false,
         bool skipAclUpdate = false,
         Action<int>? onBytesWritten = null,
+        LaunchTransferReceipt? launchReceipt = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(sourceStream);
@@ -135,6 +181,7 @@ internal sealed partial class GuestControlClient
                 skipFlush,
                 skipAclUpdate,
                 onBytesWritten: onBytesWritten,
+                launchReceipt: launchReceipt,
                 cancellationToken).ConfigureAwait(false);
             totalLength = writtenLength;
 
@@ -363,6 +410,7 @@ internal sealed partial class GuestControlClient
                                         onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
                                     }
                                 },
+                                launchReceipt: null,
                                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
                             filesCompleted++;
@@ -539,6 +587,7 @@ internal sealed partial class GuestControlClient
         bool skipFlush,
         bool skipAclUpdate,
         Action<int>? onBytesWritten,
+        LaunchTransferReceipt? launchReceipt,
         CancellationToken cancellationToken)
     {
         long totalLength = sourceStream.Length;
@@ -572,7 +621,10 @@ internal sealed partial class GuestControlClient
                 GrantUserAccess: grantUserAccess,
                 LastWriteTimeUtcTicks: isFinal ? lastWriteTimeUtcTicks : null,
                 SkipFlush: skipFlush,
-                SkipAclUpdate: skipAclUpdate);
+                SkipAclUpdate: skipAclUpdate,
+                InspectLaunchContainer: launchReceipt?.Container?.ShouldInspect(offset, bytesRead, isFinal) == true
+                    ? true : null,
+                VerifyLaunchDelivery: launchReceipt is not null ? true : null);
 
             using var chunkTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             chunkTimeoutCts.CancelAfter(s_defaultRequestTimeout);
@@ -592,6 +644,15 @@ internal sealed partial class GuestControlClient
             {
                 throw new IOException(
                     $"GuestAgent failed to receive file chunk for '{guestDestinationPath}' at offset {offset}: {response?.ErrorMessage ?? "Connection closed."}");
+            }
+
+            if (launchReceipt is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string? digest = isFinal
+                    ? Convert.ToHexStringLower(sha256.GetCurrentHash())
+                    : null;
+                launchReceipt.Accept(chunkRequest, bytesRead, response, digest);
             }
 
             offset += bytesRead;

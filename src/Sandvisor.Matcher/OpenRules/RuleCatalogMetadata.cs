@@ -69,7 +69,7 @@ public sealed record RuleCatalogEntry(
 public static class RuleCatalogMetadata
 {
     public const string AttackVersion = "20.2";
-    public const string CatalogVersion = "sandvisor.matcher.catalog/v2/attack-20.2";
+    public const string CatalogVersion = "sandvisor.matcher.catalog/v3/attack-20.2";
     public const int NoHardCeiling = 100;
     public const int SinglePointHardCeiling = 45;
     public const int KillChainHardCeiling = 30;
@@ -237,7 +237,13 @@ public static class RuleCatalogMetadata
             string[] attackIds,
             params RuleAxisContribution[] contributions)
         {
-            bool isStrong = false;
+            // Context may support a workload classification, never a threat floor.
+            if (!suspicious)
+            {
+                contributions = Array.FindAll(contributions, static item => !IsMaliciousAxis(item.Axis));
+            }
+
+            bool isStrong = hardCeilingCap == KillChainHardCeiling;
             bool isPrimary = false;
             int maxPoints = 0;
             for (int i = 0; i < contributions.Length; i++)
@@ -339,7 +345,9 @@ public static class RuleCatalogMetadata
             string[] attackIds,
             params RuleAxisContribution[] contributions)
         {
-            Add(id, AstaRuleLayer.Specific, expectedEvent, true, baseWeight, RuleRiskTrack.PersistOnly, hardCeilingCap, attackIds, contributions);
+            bool suspicious = baseWeight > 0.0;
+            Add(id, AstaRuleLayer.Specific, expectedEvent, suspicious, baseWeight,
+                suspicious ? RuleRiskTrack.PersistOnly : RuleRiskTrack.None, hardCeilingCap, attackIds, contributions);
         }
 
         static RuleAxisContribution Primary(BehaviorAxis axis, string featureId, int points, bool strong, string rationale) =>
@@ -389,10 +397,10 @@ public static class RuleCatalogMetadata
         [
             Primary(BehaviorAxis.Stealer, "stealer.cred_policy_weak", 20, false, "Credential caching, isolation, or delegation policy write"),
         ];
-        // Hardened: ransomware.recovery_inhibit carries IsStrong = true!
+        // A command line describes an intent. The operation may still fail.
         RuleAxisContribution[] recoveryInhibit =
         [
-            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 40, true, "System recovery or backup inhibition"),
+            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 15, false, "Command targeting a recovery or backup setting"),
         ];
 
         // ====================================================================
@@ -671,49 +679,36 @@ public static class RuleCatalogMetadata
         AddGeneric("Behmon.C.taskfiles.delete", "file.delete", false, s_emptyAttackIds, null, NoHardCeiling, s_noContributions);
 
         // Hardened: ransomware.rename_burst carries IsStrong = true!
-        AddGeneric("Behmon.C.renameburst.documents", "file.rename", false, ["T1486"], 0.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.rename_burst", 25, true, "Rapid burst of twelve document renames in twelve seconds"));
-        AddGeneric("Behmon.C.renameburst.distinct", "file.rename", false, ["T1486"], 0.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.rename_burst", 40, true, "Distinct document rename burst in ten seconds"));
+        AddGeneric("Behmon.C.renameburst.documents", "file.rename", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Behmon.C.renameburst.distinct", "file.rename", false, s_emptyAttackIds, 0.0, NoHardCeiling);
 
         // Hardened Ransomware rules in Monitoring.json
-        AddGeneric("Sandvisor.Ransomware.rename.slow_userdocs", "file.rename", true, ["T1486"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.rename_burst", 50, true, "Slow-rate rename burst across 20 distinct user documents in 60s"));
-        AddGeneric("Sandvisor.Ransomware.rename.temp_ext_evasion", "file.rename", true, ["T1486"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.rename_burst", 45, true, "User documents repeatedly renamed to .bak/.tmp/.temp"));
-        AddGeneric("Sandvisor.Ransomware.overwrite.slow_userdocs", "file.write", true, ["T1486"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.overwrite_burst", 45, true, "In-place overwrite burst across 20 distinct user documents in 60s"));
-        AddGeneric("Sandvisor.Ransomware.delete.userdocs_burst", "file.delete", true, ["T1485", "T1486"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.delete_burst", 45, true, "Deletion burst across 20 distinct user documents in 60s"));
+        AddGeneric("Sandvisor.Ransomware.rename.slow_userdocs", "file.rename", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Sandvisor.Ransomware.rename.temp_ext_evasion", "file.rename", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Sandvisor.Ransomware.overwrite.slow_userdocs", "file.write", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Sandvisor.Ransomware.delete.userdocs_burst", "file.delete", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        // This band counts writes by extension across all directories, including installs.
+        // Specific document and recovery rules independently assess destructive effects.
         AddGenericMany(["Sandvisor.Ransomware.rate.write_burst", "Sandvisor.Ransomware.rate.write_slow"],
-            "file.write", true, ["T1486"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.overwrite_burst", 45, true, "Sliding-window document write rate threshold crossed"));
-        AddGenericMany(["Sandvisor.Ransomware.rate.suffix_fast", "Sandvisor.Ransomware.rate.suffix_slow"],
-            "file.rename", true, ["T1486"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.rename_burst", 50, true, "Sliding-window extension-appended rename rate threshold crossed"));
-        AddGeneric("Sandvisor.Ransomware.recovery.shadow_delete", "process.start", true, ["T1490"], 14.0, SinglePointHardCeiling, recoveryInhibit);
-        AddGeneric("Sandvisor.Ransomware.recovery.bcdedit_disable", "process.start", true, ["T1490"], 14.0, SinglePointHardCeiling, recoveryInhibit);
-        AddGeneric("Sandvisor.Ransomware.recovery.wbadmin_usn_wipe", "process.start", true, ["T1490"], 14.0, SinglePointHardCeiling, recoveryInhibit);
+            "file.write", false, s_emptyAttackIds, 0.0, NoHardCeiling, s_noContributions);
+        AddGenericMany(["Sandvisor.Ransomware.rate.suffix_fast", "Sandvisor.Ransomware.rate.suffix_slow"], "file.rename", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Sandvisor.Ransomware.recovery.shadow_delete", "process.start", true, ["T1490"], 14.0, NoHardCeiling, recoveryInhibit);
+        AddGeneric("Sandvisor.Ransomware.recovery.bcdedit_disable", "process.start", true, ["T1490"], 14.0, NoHardCeiling, recoveryInhibit);
+        AddGeneric("Sandvisor.Ransomware.recovery.wbadmin_usn_wipe", "process.start", true, ["T1490"], 14.0, NoHardCeiling, recoveryInhibit);
         AddGeneric("Sandvisor.Ransomware.ransom_note.burst", "file.create", true, ["T1486"], 14.0, NoHardCeiling,
             Primary(BehaviorAxis.Ransomware, "ransomware.ransom_note", 45, true, "Ransom note files created across three user directories"));
 
         // Real-telemetry Miner rules in Monitoring.json
-        AddGeneric("Sandvisor.Miner.network.stratum_port", "network.observe", true, ["T1496.001"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Miner, "miner.stratum_port", 45, true, "Outbound connection to common Stratum mining pool port"));
+        AddGeneric("Sandvisor.Miner.network.stratum_port", "network.observe", false, s_emptyAttackIds, 0.0, NoHardCeiling);
         AddGeneric("Sandvisor.Miner.process.cli_flags", "process.start", true, ["T1496.001"], 14.0, NoHardCeiling,
             Primary(BehaviorAxis.Miner, "miner.cli_flags", 50, true, "Process launched with explicit cryptocurrency miner flags"));
-        AddGeneric("Sandvisor.Miner.module.gpu_compute", "module.load", false, s_emptyAttackIds, 0.0, NoHardCeiling,
-            Secondary(BehaviorAxis.Miner, "miner.gpu_compute", 20, false, "GPU compute library loaded (opencl.dll or nvcuda.dll)"));
-        AddGeneric("Sandvisor.Miner.cpu.sustained_high", "process.cpu", false, s_emptyAttackIds, 0.0, NoHardCeiling,
-            Secondary(BehaviorAxis.Miner, "miner.sustained_cpu", 25, false, "Sustained high CPU utilization across 3 samples"));
-        AddGeneric("Sandvisor.Miner.cpu.extreme_sustained", "process.cpu", true, ["T1496.001"], 10.0, NoHardCeiling,
-            Primary(BehaviorAxis.Miner, "miner.sustained_cpu", 35, false, "Prolonged extreme CPU utilization across 6 samples"));
+        AddGeneric("Sandvisor.Miner.module.gpu_compute", "module.load", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Sandvisor.Miner.cpu.sustained_high", "process.cpu", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Sandvisor.Miner.cpu.extreme_sustained", "process.cpu", false, s_emptyAttackIds, 0.0, NoHardCeiling);
 
         // Real-telemetry Worm rules in Monitoring.json
-        AddGeneric("Sandvisor.Worm.network.lan_scan_burst", "network.observe", true, ["T1046", "T1021.002"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Worm, "worm.lan_scan", 50, true, "RFC1918 lateral port scan across 5+ distinct internal hosts"));
-        AddGeneric("Sandvisor.Worm.file.smb_admin_share", "file.create", true, ["T1021.002", "T1570"], 14.0, NoHardCeiling,
-            Primary(BehaviorAxis.Worm, "worm.smb_admin_share", 45, true, "File created on remote SMB ADMIN$, C$, or IPC$ share"));
+        AddGeneric("Sandvisor.Worm.network.lan_scan_burst", "network.observe", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddGeneric("Sandvisor.Worm.file.smb_admin_share", "file.create", false, s_emptyAttackIds, 0.0, NoHardCeiling);
         AddGeneric("Sandvisor.Worm.file.smb_admin_write", "file.write", true, ["T1021.002", "T1570"], 14.0, NoHardCeiling,
             Primary(BehaviorAxis.Worm, "worm.smb_admin_share", 50, true, "Executable or script written to remote SMB administrative share"));
         AddGeneric("Sandvisor.Worm.file.cross_drive_exe_copy", "file.create", false, ["T1091"], 0.0, NoHardCeiling,
@@ -731,51 +726,72 @@ public static class RuleCatalogMetadata
         AddGeneric("Sandvisor.Office.file.temp_save_rename", "file.rename", false, s_emptyAttackIds, 0.0, NoHardCeiling,
             Primary(BehaviorAxis.Office, "office.atomic_save", 30, false, "Office atomic temporary-to-document save rename"));
 
+        // Sandvisor.Workflows.json — Generic layer
+        AddGeneric("Behmon.E.document.logon-entry", "registry.set", true, ["T1059", "T1547.001"], 10.0, NoHardCeiling,
+            Secondary(BehaviorAxis.Backdoor, "backdoor.document_child_logon", 25, false,
+                "A document reader's child interpreter set a logon entry"));
+        AddGeneric("Behmon.E.messaging.startup-script", "file.write", true, ["T1059", "T1547.001"], 10.0, NoHardCeiling,
+            Secondary(BehaviorAxis.Backdoor, "backdoor.messaging_child_startup", 25, false,
+                "A messaging application's child interpreter wrote a startup script"));
+        AddGeneric("Behmon.E.document.temp-write", "file.write", true, ["T1059"], 10.0, NoHardCeiling,
+            Secondary(BehaviorAxis.Loader, "loader.document_child_write", 25, false,
+                "A document reader's child interpreter wrote a program or script in Temp"));
+        AddGeneric("Behmon.E.browser.script-startup", "registry.set", true, ["T1059", "T1547.001"], 12.0, NoHardCeiling,
+            Secondary(BehaviorAxis.Backdoor, "backdoor.browser_child_startup", 25, false,
+                "A browser's child interpreter read a script in Downloads and set a startup entry"));
+        AddGeneric("Behmon.E.messaging.ssh-key", "file.read", true, ["T1059", "T1552.004"], 10.0, NoHardCeiling,
+            Secondary(BehaviorAxis.Stealer, "stealer.messaging_child_ssh", 25, false,
+                "A mail or chat app's child interpreter read a standard SSH private key path"));
+        AddGeneric("Behmon.E.business.temp-archive", "file.write", false, ["T1560.001"], 0.0, NoHardCeiling,
+            Secondary(BehaviorAxis.Utility, "utility.business_archive", 15, false,
+                "A business app's child archiver read a data file and wrote an archive in Temp"));
+        AddGenericMany(["Behmon.E.admin.wifi-export", "Behmon.E.admin.rdp-export"],
+            "file.write", false, s_emptyAttackIds, 0.0, NoHardCeiling,
+            Secondary(BehaviorAxis.Utility, "utility.settings_export", 15, false,
+                "An administrative tool wrote a file after a settings export request"));
+
         // ====================================================================
         // 4. Sandvisor.Hooks.json (82 rules) — ApiHook Layer
         // ====================================================================
-        RuleAxisContribution injectionSignal = Primary(BehaviorAxis.Loader, "loader.module_injection", 35, true, "Cross-process injection reported by hook");
-        AddHook("Hook.RemotePeInjection", "api.signal", true, ["T1055.002"], 22.0, SinglePointHardCeiling, injectionSignal);
-        AddHook("Hook.ProcessHollowing", "api.signal", true, ["T1055.012"], 24.0, SinglePointHardCeiling, injectionSignal);
-        AddHook("Hook.WaitingThreadHijacking", "api.signal", true, ["T1055.003"], 24.0, SinglePointHardCeiling, injectionSignal);
-        AddHook("Hook.EarlyCascadeInjection", "api.signal", true, ["T1055"], 24.0, SinglePointHardCeiling, injectionSignal);
-        AddHook("Hook.PoolPartyInjection", "api.signal", true, ["T1055"], 24.0, SinglePointHardCeiling, injectionSignal);
-        AddHook("Hook.ProcessGhosting", "api.signal", true, ["T1055"], 24.0, SinglePointHardCeiling, injectionSignal);
-        AddHook("Hook.ProcessHerpaderping", "api.signal", true, ["T1055"], 24.0, SinglePointHardCeiling, injectionSignal);
+        RuleAxisContribution injectionSignal = Primary(BehaviorAxis.Loader, "loader.module_injection", 15, false, "Guest reported cross-process activity");
+        AddHook("Hook.RemotePeInjection", "api.signal", true, ["T1055.002"], 12.0, NoHardCeiling, injectionSignal);
+        AddHook("Hook.ProcessHollowing", "api.signal", true, ["T1055.012"], 12.0, NoHardCeiling, injectionSignal);
+        AddHook("Hook.WaitingThreadHijacking", "api.signal", true, ["T1055.003"], 12.0, NoHardCeiling, injectionSignal);
+        AddHook("Hook.EarlyCascadeInjection", "api.signal", true, ["T1055"], 12.0, NoHardCeiling, injectionSignal);
+        AddHook("Hook.PoolPartyInjection", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.ProcessGhosting", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.ProcessHerpaderping", "api.signal", true, ["T1055"], 12.0, NoHardCeiling, injectionSignal);
 
         RuleAxisContribution[] hookIntegrity =
         [
-            Secondary(BehaviorAxis.Loader, "loader.defense_impairment", 25, true, "Runtime tracing or AMSI integrity modification"),
-            Secondary(BehaviorAxis.Backdoor, "backdoor.defense_impairment", 25, true, "Runtime tracing or AMSI integrity modification"),
+            Secondary(BehaviorAxis.Loader, "loader.defense_impairment", 15, false, "Guest reported a monitor integrity concern"),
+            Secondary(BehaviorAxis.Backdoor, "backdoor.defense_impairment", 15, false, "Guest reported a monitor integrity concern"),
         ];
-        AddHook("Hook.EtwEventWritePatched", "api.signal", true, ["T1685"], 24.0, SinglePointHardCeiling, hookIntegrity);
-        AddHook("Hook.DotNetEtwTampered", "api.signal", true, ["T1685"], 24.0, SinglePointHardCeiling, hookIntegrity);
-        AddHook("Hook.AmsiTampered", "api.signal", true, ["T1685"], 24.0, SinglePointHardCeiling, hookIntegrity);
-        AddHook("Hook.EtwSessionTamper", "api.signal", true, ["T1685"], 22.0, SinglePointHardCeiling, hookIntegrity);
-        AddHook("Hook.UnhookProtectText", "api.signal", true, ["T1562.001"], 20.0, NoHardCeiling, hookIntegrity);
-        AddHook("Hook.HookTamperedOrUnhooked", "api.signal", true, ["T1562.001"], 24.0, SinglePointHardCeiling, hookIntegrity);
-        AddHook("Hook.HookRingTampered", "api.signal", true, ["T1562.001"], 24.0, SinglePointHardCeiling, hookIntegrity);
-        AddHook("Hook.InstrumentationCallbackTampered", "api.signal", true, ["T1562.001"], 24.0, SinglePointHardCeiling, hookIntegrity);
+        AddHook("Hook.EtwEventWritePatched", "api.signal", true, ["T1685"], 12.0, NoHardCeiling, hookIntegrity);
+        AddHook("Hook.DotNetEtwTampered", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.AmsiTampered", "api.signal", true, ["T1685"], 12.0, NoHardCeiling, hookIntegrity);
+        AddHook("Hook.EtwSessionTamper", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.UnhookProtectText", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.HookTamperedOrUnhooked", "api.signal", true, ["T1562.001"], 12.0, NoHardCeiling, hookIntegrity);
+        AddHook("Hook.HookRingTampered", "api.signal", true, ["T1562.001"], 12.0, NoHardCeiling, hookIntegrity);
+        AddHook("Hook.InstrumentationCallbackTampered", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
 
-        AddHook("Hook.AntiDebugHideThread", "api.signal", true, ["T1622"], 18.0, NoHardCeiling,
-            Secondary(BehaviorAxis.Loader, "loader.anti_debug", 15, false, "ThreadHideFromDebugger anti-debugging request"));
-        AddHook("Hook.VssShadowCopyDelete", "api.signal", true, ["T1490"], 24.0, SinglePointHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 45, true, "Shadow copy deletion reported by hook"));
-        AddHook("Hook.RansomwareRestartManager", "api.signal", false, ["T1486"], 0.0, NoHardCeiling,
-            Secondary(BehaviorAxis.Ransomware, "ransomware.restart_manager", 25, false, "Restart Manager shutdown reported by hook"));
-        AddHook("Hook.ChromiumAbeAttempt", "api.signal", true, ["T1555.003"], 22.0, NoHardCeiling,
-            Primary(BehaviorAxis.Stealer, "stealer.credential_read", 40, true, "Chromium App-Bound Encryption credential access attempt"));
-        AddHook("Hook.CredentialDump", "api.signal", true, ["T1003.001"], 24.0, SinglePointHardCeiling,
-            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump", 50, true, "LSASS or credential dump reported by hook"));
+        AddHook("Hook.AntiDebugHideThread", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.VssShadowCopyDelete", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.RansomwareRestartManager", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling, s_noContributions);
+        AddHook("Hook.ChromiumAbeAttempt", "api.signal", true, ["T1555.003"], 12.0, NoHardCeiling,
+            Primary(BehaviorAxis.Stealer, "stealer.credential_read", 15, false, "Request for the browser’s app-bound encryption service"));
+        AddHook("Hook.CredentialDump", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
         AddHook("Hook.ScreenCapture", "api.signal", false, ["T1113"], 0.0, NoHardCeiling,
             Secondary(BehaviorAxis.Stealer, "stealer.screen_capture", 15, false, "Screen capture via BitBlt"));
-        AddHook("Hook.KeyloggerOrHook", "api.signal", true, ["T1056.001"], 20.0, NoHardCeiling,
-            Primary(BehaviorAxis.Backdoor, "backdoor.keylogger", 35, true, "Global keyboard or mouse hook installed"),
-            Secondary(BehaviorAxis.Stealer, "stealer.keylogger", 25, false, "Global input hook corroborating credential theft"));
-        AddHook("Hook.CallStackSpoofedSyscall", "api.signal", true, ["T1106"], 22.0, NoHardCeiling,
-            Primary(BehaviorAxis.Loader, "loader.syscall_evasion", 35, true, "Call-stack spoofed syscall reported by hook"));
-        AddHookMany(["Hook.AgentOpenProcessTamperAttempt", "Hook.AgentTerminateProcessAttempt"],
-            "api.signal", true, ["T1562.001"], 24.0, SinglePointHardCeiling, hookIntegrity);
+        // Input hooks are also used for accessibility and global shortcuts. The
+        // signal alone does not establish that keyboard content was collected.
+        AddHook("Hook.KeyloggerOrHook", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling, s_noContributions);
+        AddHook("Hook.CallStackSpoofedSyscall", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        // Acquiring a handle with terminate rights and actually requesting termination
+        // are different observations. Preserve the former, without claiming impairment.
+        AddHook("Hook.AgentOpenProcessTamperAttempt", "api.signal", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.AgentTerminateProcessAttempt", "api.signal", true, ["T1562.001"], 12.0, NoHardCeiling, hookIntegrity);
 
         AddHookMany(["Hook.AgentPipeOrPathProbed", "Hook.AntiRdpProbe", "Hook.AntiVmRootDevice",
                 "Hook.AntiVmFirmware", "Hook.AntiDebugQuery", "Hook.EvasiveLongSleep",
@@ -795,83 +811,76 @@ public static class RuleCatalogMetadata
             "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling, s_noContributions);
 
         // New real-telemetry ApiHook rules
-        AddHook("Hook.Miner.GpuDllLoad", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling,
-            Secondary(BehaviorAxis.Miner, "miner.gpu_compute", 20, false, "Hook observed opencl.dll or nvcuda.dll load"));
-        AddHook("Hook.Miner.StratumJsonRpc", "api.call", true, ["T1496.001"], 22.0, NoHardCeiling,
-            Primary(BehaviorAxis.Miner, "miner.stratum_rpc", 55, true, "Stratum JSON-RPC mining message observed on socket send"));
+        AddHook("Hook.Miner.GpuDllLoad", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.Miner.StratumJsonRpc", "api.call", true, ["T1496.001"], 12.0, NoHardCeiling,
+            Primary(BehaviorAxis.Miner, "miner.stratum_rpc", 15, false, "A socket send matched a Stratum message signature"));
         AddHook("Hook.Worm.SmbShareConnect", "api.call", true, ["T1021.002"], 22.0, NoHardCeiling,
             Primary(BehaviorAxis.Worm, "worm.smb_admin_share", 50, true, "WNetAddConnection2W targeting SMB ADMIN$/C$/IPC$ share"));
-        AddHook("Hook.Worm.LanConnectBurst", "api.call", true, ["T1046", "T1021.002"], 22.0, NoHardCeiling,
-            Primary(BehaviorAxis.Worm, "worm.lan_scan", 55, true, "Socket connect burst across 5+ internal RFC1918 lateral endpoints"));
-        AddHook("Hook.Ransomware.UsnJournalDelete", "api.call", true, ["T1490"], 24.0, SinglePointHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 45, true, "NtFsControlFile FSCTL_DELETE_USN_JOURNAL invoked"));
-        AddHook("Hook.Ransomware.CryptoEncryptBurst", "api.call", true, ["T1486"], 20.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.crypto_burst", 40, true, "High-volume symmetric encryption API burst from non-system caller"));
-        AddHook("Hook.Ransomware.RestartManagerShutdown", "api.call", true, ["T1489", "T1486"], 22.0, NoHardCeiling,
-            Primary(BehaviorAxis.Ransomware, "ransomware.restart_manager", 45, true, "RmStartSession followed by RmShutdown sequence"));
-        AddHook("Hook.Stealer.LsassMemoryAccess", "api.call", true, ["T1003.001"], 24.0, SinglePointHardCeiling,
-            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump", 50, true, "Hook observed LSASS process handle or memory dump API"));
-        AddHook("Hook.Stealer.DpapiDecryptBurst", "api.call", true, ["T1555"], 20.0, NoHardCeiling,
-            Primary(BehaviorAxis.Stealer, "stealer.dpapi_burst", 40, true, "Repeated DPAPI or CNG secret decryption burst"));
-        AddHook("Hook.Evasion.UnbackedSensitiveCall", "api.call", true, ["T1055", "T1620"], 22.0, NoHardCeiling,
-            Primary(BehaviorAxis.Loader, "loader.unbacked_exec", 45, true, "Sensitive memory or thread API called from unbacked executable region"));
+        AddHook("Hook.Worm.LanConnectBurst", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.Ransomware.UsnJournalDelete", "api.call", true, ["T1490"], 12.0, NoHardCeiling,
+            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 15, false, "NTFS USN journal deletion requested via NtFsControlFile"));
+        AddHook("Hook.Ransomware.CryptoEncryptBurst", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        AddHook("Hook.Ransomware.RestartManagerShutdown", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling,
+            s_noContributions);
+        AddHook("Hook.Stealer.LsassMemoryAccess", "api.call", true, ["T1003.001"], 12.0, NoHardCeiling,
+            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump", 15, false, "A memory read or dump call targeting LSASS reported success"));
+        AddHook("Hook.Stealer.DpapiDecryptBurst", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling);
+        // JIT runtimes also call these APIs from memory outside an image.
+        AddHook("Hook.Evasion.UnbackedSensitiveCall", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling);
         AddHook("Hook.Loader.ClrHostInitialize", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling,
             Secondary(BehaviorAxis.Loader, "loader.clr_host", 20, false, "Unmanaged process initialized in-process .NET CLR host"));
 
         // ====================================================================
-        // 5. Sandvisor.Specific.json (48 rules) — Specific Layer
+        // 5. Sandvisor.Specific.json (49 rules) — Specific Layer
         // ====================================================================
         // 5.1 Browser & Credential Stealer Chains (8)
-        AddSpecific("Specific.Stealer.BrowserCredFileAccess", "file.read", 32.0, NoHardCeiling, ["T1555.003"],
-            Secondary(BehaviorAxis.Stealer, "stealer.browser_cred_file_read", 50, false, "Non-browser process read browser credential database"));
-        AddSpecific("Specific.Stealer.ChromeCredReadThenDpapi", "api.call", 40.0, KillChainHardCeiling, ["T1555.003"],
-            Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 75, true, "Non-browser read Chrome credentials and called DPAPI"));
-        AddSpecific("Specific.Stealer.ChromeCredDpapiExfil", "network.observe", 44.0, KillChainHardCeiling, ["T1555.003", "T1041"],
-            Primary(BehaviorAxis.Stealer, "stealer.browser_exfil_chain", 85, true, "Chrome credentials read, DPAPI decrypted, and exfiltrated over network"));
-        AddSpecific("Specific.Stealer.EdgeCredReadThenDpapi", "api.call", 40.0, KillChainHardCeiling, ["T1555.003"],
-            Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 75, true, "Non-browser read Edge credentials and called DPAPI"));
-        AddSpecific("Specific.Stealer.FirefoxProfileThenNss", "api.call", 40.0, KillChainHardCeiling, ["T1555.003"],
-            Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 75, true, "Non-browser read Firefox credentials and invoked NSS or network send"));
-        AddSpecific("Specific.Stealer.DpapiArchiveExfil", "network.observe", 42.0, KillChainHardCeiling, ["T1560", "T1041"],
-            Primary(BehaviorAxis.Stealer, "stealer.archive_exfil_chain", 80, true, "DPAPI decrypt followed by archive staging and outbound transfer"));
-        AddSpecific("Specific.Stealer.WalletAndArchiveStaging", "file.write", 34.0, SinglePointHardCeiling, ["T1560", "T1005"],
-            Primary(BehaviorAxis.Stealer, "stealer.wallet_theft", 65, true, "Cryptocurrency wallet read followed by archive staging"));
-        AddSpecific("Specific.Stealer.DiscordTokenAndNetwork", "api.call", 34.0, SinglePointHardCeiling, ["T1528", "T1041"],
-            Primary(BehaviorAxis.Stealer, "stealer.token_exfil", 65, true, "Discord token store read followed by outbound network send"));
+        AddSpecific("Specific.Stealer.BrowserCredFileAccess", "file.read", 0.0, NoHardCeiling, s_emptyAttackIds);
+        AddSpecific("Specific.Stealer.ChromeCredReadThenDpapi", "api.call", 16.0, NoHardCeiling, ["T1555.003"],
+            Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 20, false, "Chrome login or cookie store access followed by a decryption call"));
+        AddSpecific("Specific.Stealer.ChromeCredDpapiExfil", "network.observe", 16.0, NoHardCeiling, ["T1555.003"],
+            Primary(BehaviorAxis.Stealer, "stealer.browser_exfil_chain", 20, false, "Chrome store access, decryption and network activity"));
+        AddSpecific("Specific.Stealer.EdgeCredReadThenDpapi", "api.call", 16.0, NoHardCeiling, ["T1555.003"],
+            Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 20, false, "Edge login or cookie store access followed by a decryption call"));
+        AddSpecific("Specific.Stealer.FirefoxProfileThenNss", "api.call", 16.0, NoHardCeiling, ["T1555.003"],
+            Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 20, false, "Firefox profile access and a decryption call"));
+        AddSpecific("Specific.Stealer.DpapiArchiveExfil", "network.observe", 0.0, NoHardCeiling, s_emptyAttackIds);
+        AddSpecific("Specific.Stealer.WalletAndArchiveStaging", "file.write", 16.0, NoHardCeiling, ["T1560", "T1005"],
+            Primary(BehaviorAxis.Stealer, "stealer.wallet_theft", 20, false, "Wallet file read followed by an archive write"));
+        AddSpecific("Specific.Stealer.DiscordTokenAndNetwork", "api.call", 0.0, NoHardCeiling, s_emptyAttackIds);
 
         // 5.2 LSASS & Credential Access Chains (6)
         AddSpecific("Specific.CredentialAccess.LsassMiniDumpWrite", "file.write", 42.0, KillChainHardCeiling, ["T1003.001"],
-            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump_chain", 85, true, "LSASS dump API followed by dump file written to disk"));
+            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump_chain", 85, true, "LSASS memory access followed by a write to a dump file path"));
         AddSpecific("Specific.CredentialAccess.LsassDumpWithEvasion", "api.call", 44.0, KillChainHardCeiling, ["T1003.001", "T1562.001"],
-            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump_chain", 85, true, "Defense tampering followed by LSASS memory access"));
-        AddSpecific("Specific.CredentialAccess.ComsvcsMiniDump", "process.start", 38.0, SinglePointHardCeiling, ["T1003.001", "T1218.011"],
-            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump", 75, true, "Rundll32 comsvcs.dll MiniDump execution"));
-        AddSpecific("Specific.CredentialAccess.RegSaveSamSystem", "process.start", 38.0, SinglePointHardCeiling, ["T1003.002"],
-            Primary(BehaviorAxis.Stealer, "stealer.hive_dump", 75, true, "Reg.exe export of SAM, SYSTEM, or SECURITY hive"));
-        AddSpecific("Specific.CredentialAccess.NtdsUtilIfm", "process.start", 38.0, SinglePointHardCeiling, ["T1003.003"],
-            Primary(BehaviorAxis.Stealer, "stealer.directory_db", 75, true, "Ntdsutil IFM Active Directory database dump"));
-        AddSpecific("Specific.CredentialAccess.SamHiveReadThenExfil", "network.observe", 42.0, KillChainHardCeiling, ["T1003.002", "T1041"],
-            Primary(BehaviorAxis.Stealer, "stealer.hive_dump", 80, true, "SAM or SECURITY hive read followed by outbound transfer"));
+            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump_chain", 85, true, "Tracing integrity report followed by LSASS memory access"));
+        AddSpecific("Specific.CredentialAccess.ComsvcsMiniDump", "process.start", 16.0, NoHardCeiling, ["T1003.001", "T1218.011"],
+            Primary(BehaviorAxis.Stealer, "stealer.lsass_dump", 20, false, "A process requested a memory dump through the COM+ library"));
+        AddSpecific("Specific.CredentialAccess.RegSaveSamSystem", "process.start", 16.0, NoHardCeiling, ["T1003.002"],
+            Primary(BehaviorAxis.Stealer, "stealer.hive_dump", 20, false, "Registry save command targeted a sensitive hive"));
+        AddSpecific("Specific.CredentialAccess.NtdsUtilIfm", "process.start", 16.0, NoHardCeiling, ["T1003.003"],
+            Primary(BehaviorAxis.Stealer, "stealer.directory_db", 20, false, "Directory services installation media requested"));
+        AddSpecific("Specific.CredentialAccess.SamHiveReadThenExfil", "network.observe", 16.0, NoHardCeiling, ["T1003.002", "T1041"],
+            Primary(BehaviorAxis.Stealer, "stealer.hive_dump", 20, false, "Sensitive registry hive read and network activity"));
 
         // 5.3 Ransomware Kill Chains (7)
-        AddSpecific("Specific.Ransomware.VssDeleteThenMassRename", "file.rename", 44.0, KillChainHardCeiling, ["T1490", "T1486"],
-            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 85, true, "Shadow copy deletion followed by user document rename"));
-        AddSpecific("Specific.Ransomware.VssApiThenDocEncrypt", "file.write", 44.0, KillChainHardCeiling, ["T1490", "T1486"],
-            Primary(BehaviorAxis.Ransomware, "ransomware.encryption_chain", 85, true, "VSS deletion API, symmetric encryption, and user document write"));
-        AddSpecific("Specific.Ransomware.RestartManagerThenDocOverwrite", "file.write", 42.0, KillChainHardCeiling, ["T1489", "T1486"],
-            Primary(BehaviorAxis.Ransomware, "ransomware.encryption_chain", 80, true, "Restart Manager shutdown followed by user document overwrite"));
-        AddSpecific("Specific.Ransomware.CryptoApiThenDocRename", "file.rename", 40.0, KillChainHardCeiling, ["T1486"],
-            Primary(BehaviorAxis.Ransomware, "ransomware.rename_burst", 80, true, "Non-system encryption API followed by user document rename"));
-        AddSpecific("Specific.Ransomware.UsnDeleteThenDocRename", "file.rename", 42.0, KillChainHardCeiling, ["T1490", "T1486"],
-            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 80, true, "USN journal deletion followed by user document rename"));
+        AddSpecific("Specific.Ransomware.VssDeleteThenMassRename", "file.rename", 16.0, NoHardCeiling, ["T1490", "T1486"],
+            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 20, false, "Snapshot deletion command and a document rename"));
+        AddSpecific("Specific.Ransomware.VssApiThenDocEncrypt", "file.write", 16.0, NoHardCeiling, ["T1490", "T1486"],
+            Primary(BehaviorAxis.Ransomware, "ransomware.encryption_chain", 20, false, "Snapshot deletion call and repeated document writes"));
+        AddSpecific("Specific.Ransomware.RestartManagerThenDocOverwrite", "file.write", 16.0, NoHardCeiling, ["T1489", "T1486"],
+            Primary(BehaviorAxis.Ransomware, "ransomware.encryption_chain", 20, false, "Restart Manager shutdown followed by repeated document writes"));
+        AddSpecific("Specific.Ransomware.CryptoApiThenDocRename", "file.rename", 16.0, NoHardCeiling, ["T1486"],
+            Primary(BehaviorAxis.Ransomware, "ransomware.rename_burst", 20, false, "Encryption call followed by repeated document extension changes"));
+        AddSpecific("Specific.Ransomware.UsnDeleteThenDocRename", "file.rename", 16.0, NoHardCeiling, ["T1490", "T1486"],
+            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 20, false, "Journal deletion call and repeated document extension changes"));
         AddSpecific("Specific.Ransomware.DiskDiffHighEntropyBurst", "disk.file", 55.0, KillChainHardCeiling, ["T1486"],
-            Primary(BehaviorAxis.Ransomware, "ransomware.high_entropy_disk", 90, true, "Host-verified offline disk diff detected 10+ high-entropy user documents"));
+            Primary(BehaviorAxis.Ransomware, "ransomware.high_entropy_disk", 90, true, "At least ten changed documents lost their original headers and gained entropy"));
         AddSpecific("Specific.Ransomware.RecoveryWipeAndRansomNote", "file.create", 44.0, KillChainHardCeiling, ["T1490", "T1486"],
-            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 85, true, "Recovery wipe followed by ransom note drop in user folders"));
+            Primary(BehaviorAxis.Ransomware, "ransomware.recovery_inhibit", 85, true, "Recovery command followed by a file named like a decryption note"));
 
         // 5.4 Fileless .NET / PowerShell & Remote Injection Chains (7)
-        AddSpecific("Specific.Injection.PowershellEncodedThenInject", "api.call", 42.0, KillChainHardCeiling, ["T1059.001", "T1055"],
-            Primary(BehaviorAxis.Loader, "loader.fileless_injection", 80, true, "Encoded PowerShell followed by remote process injection"));
+        AddSpecific("Specific.Injection.PowershellEncodedThenInject", "api.call", 16.0, NoHardCeiling, ["T1059.001", "T1055"],
+            Primary(BehaviorAxis.Loader, "loader.fileless_injection", 20, false, "Encoded PowerShell launch and child process changes"));
         AddSpecific("Specific.Injection.DotNetReflectiveThenRemoteThread", "api.call", 42.0, KillChainHardCeiling, ["T1620", "T1055"],
             Primary(BehaviorAxis.Loader, "loader.fileless_injection", 80, true, "CLR hosting followed by remote write and remote thread creation"));
         AddSpecific("Specific.Injection.AmsiPatchThenScriptExec", "api.call", 38.0, SinglePointHardCeiling, ["T1562.001", "T1059"],
@@ -879,60 +888,49 @@ public static class RuleCatalogMetadata
         AddSpecific("Specific.Injection.DirectSyscallThenRemoteWrite", "api.call", 40.0, SinglePointHardCeiling, ["T1106", "T1055"],
             Primary(BehaviorAxis.Loader, "loader.syscall_injection", 80, true, "Direct or indirect syscall bypass followed by remote memory injection"));
         AddSpecific("Specific.Injection.HollowingChain", "api.call", 42.0, KillChainHardCeiling, ["T1055.012"],
-            Primary(BehaviorAxis.Loader, "loader.process_hollowing", 85, true, "Create-unmap/write-resume process hollowing API chain"));
+            Primary(BehaviorAxis.Loader, "loader.process_hollowing", 85, true, "Process creation and complementary changes to one child"));
         AddSpecific("Specific.Injection.PoolPartyChain", "api.call", 40.0, SinglePointHardCeiling, ["T1055"],
             Primary(BehaviorAxis.Loader, "loader.poolparty_injection", 80, true, "Worker factory query, remote write, and IO/timer completion injection"));
-        AddSpecific("Specific.Injection.ScriptHostDropAndExecute", "process.start", 34.0, SinglePointHardCeiling, ["T1059", "T1105"],
-            Primary(BehaviorAxis.Loader, "loader.script_drop_exec", 70, true, "Script host dropped executable to Temp/AppData and launched it"));
+        AddSpecific("Specific.Injection.ScriptHostDropAndExecute", "process.start", 16.0, NoHardCeiling, ["T1059", "T1105"],
+            Primary(BehaviorAxis.Loader, "loader.script_drop_exec", 20, false, "A script host wrote an executable that a descendant launched"));
 
         // 5.5 Stratum Crypto-Miner Chains (5)
-        AddSpecific("Specific.Miner.StratumPortWithHighCpu", "process.cpu", 40.0, SinglePointHardCeiling, ["T1496.001"],
-            Primary(BehaviorAxis.Miner, "miner.stratum_cpu_chain", 85, true, "Stratum pool connection correlated with sustained high CPU"));
-        AddSpecific("Specific.Miner.StratumRpcWithHighCpu", "process.cpu", 42.0, SinglePointHardCeiling, ["T1496.001"],
-            Primary(BehaviorAxis.Miner, "miner.stratum_cpu_chain", 90, true, "Stratum JSON-RPC send correlated with sustained high CPU"));
-        AddSpecific("Specific.Miner.GpuComputeWithStratum", "network.observe", 40.0, SinglePointHardCeiling, ["T1496.001"],
-            Primary(BehaviorAxis.Miner, "miner.gpu_stratum_chain", 85, true, "GPU compute library load followed by Stratum mining connection"));
-        AddSpecific("Specific.Miner.CliFlagsWithStratumConnect", "network.observe", 42.0, SinglePointHardCeiling, ["T1496.001"],
-            Primary(BehaviorAxis.Miner, "miner.cli_stratum_chain", 85, true, "Miner CLI flags followed by Stratum pool connection"));
-        AddSpecific("Specific.Miner.HiddenDropperMinerChain", "process.cpu", 32.0, SinglePointHardCeiling, ["T1496.001"],
-            Primary(BehaviorAxis.Miner, "miner.dropper_high_cpu", 65, true, "Dropped Temp or AppData executable sustained extreme CPU"));
+        AddSpecific("Specific.Miner.StratumPortWithHighCpu", "process.cpu", 0.0, NoHardCeiling, s_emptyAttackIds);
+        AddSpecific("Specific.Miner.StratumRpcWithHighCpu", "process.cpu", 16.0, NoHardCeiling, ["T1496.001"],
+            Primary(BehaviorAxis.Miner, "miner.stratum_cpu_chain", 20, false, "A network send with a mining indicator and a high CPU sample"));
+        AddSpecific("Specific.Miner.GpuComputeWithStratum", "network.observe", 0.0, NoHardCeiling, s_emptyAttackIds);
+        AddSpecific("Specific.Miner.CliFlagsWithStratumConnect", "network.observe", 16.0, NoHardCeiling, ["T1496.001"],
+            Primary(BehaviorAxis.Miner, "miner.cli_stratum_chain", 20, false, "Mining command options and network activity"));
+        AddSpecific("Specific.Miner.HiddenDropperMinerChain", "process.cpu", 0.0, NoHardCeiling, s_emptyAttackIds);
 
         // 5.6 SMB / RDP / Lateral Movement Worm Chains (5)
-        AddSpecific("Specific.Worm.LanScanThenSmbAdminDrop", "file.create", 42.0, KillChainHardCeiling, ["T1021.002", "T1570"],
-            Primary(BehaviorAxis.Worm, "worm.smb_spread_chain", 85, true, "Internal LAN probe followed by remote SMB administrative share drop"));
+        AddSpecific("Specific.Worm.LanScanThenSmbAdminDrop", "file.write", 16.0, NoHardCeiling, ["T1021.002", "T1570"],
+            Primary(BehaviorAxis.Worm, "worm.smb_spread_chain", 20, false, "Executable write to a recently contacted SMB administrative share"));
         AddSpecific("Specific.Worm.SmbMountAndRemoteService", "api.call", 42.0, KillChainHardCeiling, ["T1021.002", "T1543.003"],
             Primary(BehaviorAxis.Worm, "worm.smb_service_chain", 85, true, "Remote SMB share mount followed by service creation or start"));
-        AddSpecific("Specific.Worm.HostWfpLanScanBurst", "network.observe", 55.0, KillChainHardCeiling, ["T1046", "T1021.002"],
-            Primary(BehaviorAxis.Worm, "worm.host_wfp_scan", 90, true, "Host-verified WFP blocked lateral LAN scan across 5+ internal hosts"));
-        AddSpecific("Specific.Worm.SelfReplicateAndPersistence", "registry.set", 34.0, SinglePointHardCeiling, ["T1091", "T1547.001"],
-            Primary(BehaviorAxis.Worm, "worm.replicate_persist", 70, true, "Cross-volume executable drop followed by logon persistence"));
+        AddSpecific("Specific.Worm.HostWfpLanScanBurst", "network.observe", 16.0, NoHardCeiling, ["T1046", "T1021.002"],
+            Primary(BehaviorAxis.Worm, "worm.host_wfp_scan", 20, false, "Blocked connections to five internal hosts"));
+        AddSpecific("Specific.Worm.SelfReplicateAndPersistence", "registry.set", 0.0, NoHardCeiling, s_emptyAttackIds);
         AddSpecific("Specific.Worm.WmiLateralAndSmbCopy", "api.call", 42.0, KillChainHardCeiling, ["T1047", "T1021.002"],
             Primary(BehaviorAxis.Worm, "worm.wmi_smb_chain", 85, true, "WMI remote execution followed by SMB administrative file copy"));
 
         // 5.7 HostVerified Network, Binary & Agent Tampering (6)
-        AddSpecific("Specific.HostVerified.NetworkMismatch", "host.signal", 55.0, KillChainHardCeiling, ["T1562.001", "T1071"],
-            Primary(BehaviorAxis.Backdoor, "backdoor.host_network_mismatch", 90, true, "Host-verified network telemetry mismatch outside guest"));
-        AddSpecific("Specific.HostVerified.AgentBinaryTampered", "host.signal", 55.0, KillChainHardCeiling, ["T1562.001"],
-            Primary(BehaviorAxis.Backdoor, "backdoor.host_agent_tamper", 90, true, "Host-verified tampering of GuestAgent or hook binary"),
-            Secondary(BehaviorAxis.Loader, "loader.host_agent_tamper", 75, true, "Host-verified tampering of monitoring binary"));
-        AddSpecific("Specific.HostVerified.WfpIsolationBypassAttempt", "host.signal", 55.0, KillChainHardCeiling, ["T1048"],
-            Primary(BehaviorAxis.Stealer, "stealer.host_wfp_exfil", 80, true, "Host-verified WFP blocked exfiltration or covert channel attempt"),
-            Primary(BehaviorAxis.Backdoor, "backdoor.host_wfp_breach", 80, true, "Host-verified WFP isolation breach attempt"));
-        AddSpecific("Specific.HostVerified.UnmappedPeMemoryPayload", "host.signal", 55.0, KillChainHardCeiling, ["T1055", "T1620"],
-            Primary(BehaviorAxis.Loader, "loader.host_unmapped_pe", 90, true, "Host-verified unbacked PE image extracted from guest memory"));
-        AddSpecific("Specific.HostVerified.DiskDiffPersistenceHijack", "disk.registry", 55.0, SinglePointHardCeiling, ["T1547", "T1546"],
-            Primary(BehaviorAxis.Backdoor, "backdoor.host_disk_persistence", 85, true, "Host-verified offline registry diff uncovered high-risk persistence"));
-        AddSpecific("Specific.HostVerified.DiskDiffSystemBinaryTamper", "disk.file", 55.0, KillChainHardCeiling, ["T1554", "T1036"],
-            Primary(BehaviorAxis.Backdoor, "backdoor.host_system_binary_tamper", 90, true, "Host-verified offline VHDX diff detected System32/SysWOW64 binary tampering"));
+        // An integrity observation has no inherent malware family or transport technique.
+        AddSpecific("Specific.HostVerified.NetworkMismatch", "host.signal", 16.0, NoHardCeiling, s_emptyAttackIds);
+        AddSpecific("Specific.HostVerified.AgentBinaryTampered", "host.signal", 55.0, KillChainHardCeiling, ["T1562.001"]);
+        AddSpecific("Specific.HostVerified.WfpIsolationBypassAttempt", "host.signal", 55.0, KillChainHardCeiling, s_emptyAttackIds);
+        AddSpecific("Specific.HostVerified.UnmappedPeMemoryPayload", "host.signal", 16.0, NoHardCeiling, ["T1055", "T1620"],
+            Primary(BehaviorAxis.Loader, "loader.host_unmapped_pe", 20, false, "Host memory inspection reported an executable image"));
+        AddSpecific("Specific.HostVerified.DiskDiffPersistenceHijack", "disk.registry", 16.0, NoHardCeiling, ["T1547", "T1546"],
+            Primary(BehaviorAxis.Backdoor, "backdoor.host_disk_persistence", 20, false, "Offline comparison found a new or changed startup target"));
+        AddSpecific("Specific.HostVerified.DiskDiffSystemBinaryTamper", "disk.file", 0.0, NoHardCeiling, s_emptyAttackIds);
 
         // 5.8 Backdoor, C2 & Surveillance Chains (5)
         AddSpecific("Specific.Backdoor.ReverseShellChain", "api.call", 38.0, SinglePointHardCeiling, ["T1059", "T1071"],
             Primary(BehaviorAxis.Backdoor, "backdoor.reverse_shell", 75, true, "Shell or PowerShell established direct outbound socket connection"));
         AddSpecific("Specific.Backdoor.EtwPatchThenPersistence", "registry.set", 42.0, KillChainHardCeiling, ["T1685", "T1547"],
-            Primary(BehaviorAxis.Backdoor, "backdoor.evasion_persist_chain", 85, true, "Tracing tamper followed by persistence installation"));
-        AddSpecific("Specific.Backdoor.UnbackedNetworkBeacon", "api.call", 40.0, SinglePointHardCeiling, ["T1071", "T1620"],
-            Primary(BehaviorAxis.Backdoor, "backdoor.unbacked_beacon", 80, true, "Repeated outbound network API calls from unbacked memory"),
-            Secondary(BehaviorAxis.Loader, "loader.unbacked_exec", 45, true, "Unbacked executable memory network communication"));
+            Primary(BehaviorAxis.Backdoor, "backdoor.evasion_persist_chain", 85, true, "Guest tracing integrity report and logon entry write"));
+        AddSpecific("Specific.Backdoor.UnbackedNetworkBeacon", "api.call", 0.0, NoHardCeiling, s_emptyAttackIds);
         AddSpecific("Specific.Backdoor.GoExecThenTlsC2", "api.call", 34.0, SinglePointHardCeiling, ["T1059", "T1071.001"],
             Primary(BehaviorAxis.Backdoor, "backdoor.go_c2_chain", 70, true, "Go command execution correlated with Go TLS or HTTP transport"));
         AddSpecific("Specific.Backdoor.KeyloggerAndClipboardExfil", "api.call", 42.0, KillChainHardCeiling, ["T1056.001", "T1115", "T1041"],

@@ -47,6 +47,24 @@ public static class AuthenticodeVerifier
 
     private static readonly ConcurrentDictionary<SignerCacheKey, string> s_thumbprintCache = new();
 
+    /// <summary>Inspect the already authorized copy handle without reopening a user-controlled path.
+    /// Missing cached chain data is indeterminate. This result never grants execution privileges.</summary>
+    public static BinarySignatureState InspectOfflineSignature(SafeFileHandle handle, string resolvedPath)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
+        ArgumentException.ThrowIfNullOrWhiteSpace(resolvedPath);
+        (int status, SignerIdentity? identity, _, bool codeSigning) = VerifyTrustAndExtractChainOnHandle(
+            handle, resolvedPath, RevocationCheckMode.CachedOnly, requireTimestampCounterSigner: false);
+        if (status == 0 && identity is not null && codeSigning)
+        {
+            return BinarySignatureState.VerifiedSigned;
+        }
+
+        return status == AuthenticodeNative.TRUST_E_NOSIGNATURE && IsConfirmedUnsignedPeHandle(handle)
+            ? BinarySignatureState.ConfirmedUnsigned
+            : BinarySignatureState.VerificationError;
+    }
+
     public static BinarySignatureState GetBinarySignatureState(string? filePath) =>
         GetBinarySignatureState(filePath, out SignerIdentity? _);
 

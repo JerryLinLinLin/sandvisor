@@ -178,6 +178,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         _logger = logger ?? NullLogger.Instance;
         _openOfflineVolumeAsync = openOfflineVolumeAsync ?? AttachVhdxReadOnlyAsync;
         _isEffectiveAdmin = isEffectiveAdmin;
+        _decisionAdmission = new DecisionAdmission(dataRoot: configStore.DataRootPath);
         _modelProtocolClients = modelProtocolClients ?? new ModelProtocolClients();
         _modelVaultStore = modelVaultStore ?? new ModelVaultStore(configStore.DataRootPath, _modelProtocolClients, _logger);
         _rulePackManager = rulePackManager ?? new RulePackManager(configStore.DataRootPath, _logger);
@@ -389,6 +390,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 },
                 CancellationToken.None);
         }
+        else
+        {
+            stopPlan?.FinalDecisionPlan?.CancelBeforeDispatch();
+        }
     }
 
     public async Task MarkSandboxStoppedAsync(
@@ -463,6 +468,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
                 stopPlan = stopPlan with { GenerateFinalReport = false };
             }
+        }
+        else
+        {
+            stopPlan?.FinalDecisionPlan?.CancelBeforeDispatch();
         }
 
         // Clear detection runtime state BEFORE closing SQLite so zero concurrent backfills mutate
@@ -631,25 +640,46 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         string? ownerSid,
         IReadOnlyList<CopiedInBaselineFile> files)
     {
-        if (string.IsNullOrWhiteSpace(sandboxId)
-            || files is null or { Count: 0 }
-            || Volatile.Read(ref _disposed) != 0)
+        if (string.IsNullOrWhiteSpace(sandboxId) || files is null || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        TryExecuteWithDatabase(
-            sandboxId,
-            fallbackName: sandboxName,
-            createIfMissing: true,
-            preOpenGuard: null,
-            db =>
+        string trimmedId = sandboxId.Trim();
+        lock (GetIngestLock(trimmedId))
+        {
+            // An unassessed or ambiguous delivery invalidates prior context, even when it
+            // has no baseline rows (for example, a mapped target in a running sandbox).
+            if (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline))
             {
-                db.RecordCopiedInFiles(files, ownerSid);
-                return true;
-            },
-            out _,
-            ownerSid: ownerSid);
+                pipeline.ClearLaunchFile();
+            }
+
+            if (files.Count == 0)
+            {
+                return;
+            }
+
+            bool recorded = TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: sandboxName,
+                createIfMissing: true,
+                preOpenGuard: null,
+                db =>
+                {
+                    db.RecordCopiedInFiles(files, ownerSid);
+                    return db.GetCurrentBoot();
+                },
+                out (int BootSeq, Guid RuntimeVmId) boot,
+                ownerSid: ownerSid);
+
+            if (recorded && files is [{ LaunchEvidence: not null, LaunchRuntimeVmId: var runtimeVmId }]
+                && runtimeVmId != Guid.Empty)
+            {
+                GetOrCreatePipeline(trimmedId, sandboxName, ownerSid)
+                    .RecordLaunchDelivery(runtimeVmId, boot.BootSeq, boot.RuntimeVmId, files[0]);
+            }
+        }
     }
 
     public async Task PollRunningSessionAsync(
@@ -998,7 +1028,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         effectiveName,
                         frame.MemoryArtifactChunk,
                         effectiveOwnerSid,
-                        preOpenGuard: IsStreamStillActive);
+                        preOpenGuard: IsStreamStillActive,
+                        streamRuntime: runtimeVmId);
                     continue;
                 }
 
@@ -1053,9 +1084,16 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         || effectiveBatch.CategoryDropDelta is not null
                         || effectiveBatch.LastSequence > cursor.LastGuestSequence;
 
-                    long committedGuestSeq = Math.Max(cursor.LastGuestSequence, effectiveBatch.LastSequence);
-                    if (hasStreamPayload && HasSufficientTelemetryDiskSpace())
+                    long committedGuestSeq = cursor.LastGuestSequence;
+                    if (hasStreamPayload)
                     {
+                        // A credit also retires signal and drop watermarks. Disconnect on a
+                        // failed write so the guest can resume from the durable cursor.
+                        if (!HasSufficientTelemetryDiskSpace())
+                        {
+                            break;
+                        }
+
                         bool committed;
                         long dbSeq;
                         lock (GetIngestLock(trimmedId))
@@ -1082,14 +1120,16 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                                 ownerSid: effectiveOwnerSid);
                         }
 
-                        if (committed)
+                        if (!committed || dbSeq < effectiveBatch.LastSequence)
                         {
-                            committedGuestSeq = Math.Max(dbSeq, effectiveBatch.LastSequence);
-                            cursor.LastGuestSequence = committedGuestSeq;
-                            if (effectiveBatch.ProcessRevision.HasValue)
-                            {
-                                cursor.LastProcessRevision = effectiveBatch.ProcessRevision.Value;
-                            }
+                            break;
+                        }
+
+                        committedGuestSeq = dbSeq;
+                        cursor.LastGuestSequence = committedGuestSeq;
+                        if (effectiveBatch.ProcessRevision.HasValue)
+                        {
+                            cursor.LastProcessRevision = effectiveBatch.ProcessRevision.Value;
                         }
                     }
 

@@ -8,6 +8,17 @@
              x:Class="Sandvisor.App.Views.InspectorAnalysisView"
              x:DataType="vm:InspectorViewModel">
 
+  <UserControl.Resources>
+    <DataTemplate x:Key="AnalysisEvidenceRow" x:DataType="vm:InspectorDetailField">
+      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" Margin="0,2">
+        <TextBlock Text="{Binding Label}" FontSize="12" TextWrapping="Wrap"
+                   Foreground="{DynamicResource InkSecondaryBrush}" />
+        <TextBlock Grid.Column="1" Text="{Binding Value}" FontSize="12" FontWeight="Medium"
+                   Foreground="{DynamicResource InkBrush}" />
+      </Grid>
+    </DataTemplate>
+  </UserControl.Resources>
+
   <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
     <!-- CALM FLAT-NEUTRAL SKELETON (Matches 396,* Live Analysis Split; Adapts < 660px) -->
     <Grid x:Name="AnalysisSkeletonPlaceholder"
@@ -248,11 +259,16 @@
               <controls:InfoTip Tip="{Binding InspectorAnalysisSafetyScoreTip, Source={x:Static loc:Loc.Instance}}" />
             </StackPanel>
 
-            <!-- Skia Score Ring (P2: always crisp solid ring) -->
-            <appControls:ScoreRingControl HorizontalAlignment="Center"
-                                          Score="{Binding AnalysisCurrentScore}"
-                                          Verdict="{Binding AnalysisVerdictLabel}"
-                                          IsPartial="False" />
+            <!-- Skia Score Ring -->
+            <StackPanel Spacing="2">
+              <appControls:ScoreRingControl HorizontalAlignment="Center"
+                                            Score="{Binding AnalysisCurrentScore}"
+                                            Verdict="{Binding AnalysisVerdictLabel}"
+                                            IsPartial="False" />
+              <TextBlock Text="{Binding AnalysisCurrentSource}" IsVisible="{Binding HasAnalysisSource}"
+                         TextWrapping="Wrap" TextAlignment="Center" FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+            </StackPanel>
 
             <Border Height="1" Background="{DynamicResource LineBrush}" />
 
@@ -368,6 +384,23 @@
                   </ItemsControl>
                 </ScrollViewer>
               </Border>
+            </StackPanel>
+
+            <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+            <StackPanel Spacing="6">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Orientation="Horizontal" Spacing="6">
+                  <TextBlock Text="{Binding InspectorLaunchFile, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12" FontWeight="Medium" Foreground="{DynamicResource InkSecondaryBrush}" />
+                  <controls:InfoTip Tip="{Binding InspectorLaunchFileTip, Source={x:Static loc:Loc.Instance}}" />
+                </StackPanel>
+                <TextBlock Grid.Column="1" IsVisible="{Binding !HasLaunchEvidence}"
+                           Text="{Binding InspectorEvidenceUnavailable, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12" Foreground="{DynamicResource InkMutedBrush}" />
+              </Grid>
+              <ItemsControl x:Name="AnalysisLaunchEvidence" ItemsSource="{Binding LaunchEvidenceFields}"
+                            IsVisible="{Binding HasLaunchEvidence}" ItemTemplate="{StaticResource AnalysisEvidenceRow}" />
             </StackPanel>
           </StackPanel>
         </ScrollViewer>
@@ -562,6 +595,63 @@
               </ItemsControl.ItemTemplate>
             </ItemsControl>
           </Border>
+
+          <Border Height="1" Background="{DynamicResource LineBrush}" />
+
+          <StackPanel Spacing="6">
+            <Grid ColumnDefinitions="Auto,Auto" ColumnSpacing="6" HorizontalAlignment="Left">
+              <TextBlock Text="{Binding InspectorBehaviorEstimates, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5" FontWeight="Medium" Foreground="{DynamicResource InkSecondaryBrush}" />
+              <controls:InfoTip Grid.Column="1" Tip="{Binding InspectorBehaviorEstimatesTip, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+            <TextBlock x:Name="AnalysisNoBehaviorEstimate" IsVisible="{Binding !HasBehaviorEstimate}"
+                       Text="{Binding InspectorNoModelResponse, Source={x:Static loc:Loc.Instance}}"
+                       TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource InkMutedBrush}" />
+            <appControls:ModelTimelineCanvas x:Name="AnalysisModelTimeline"
+                                             Height="126" IsVisible="{Binding HasModelHistory}"
+                                             ModelPoints="{Binding AnalysisModelPoints}"
+                                             DurationSeconds="{Binding AnalysisDurationSeconds}"
+                                             SelectedIndex="{Binding SelectedModelPointIndex, Mode=TwoWay}"
+                                             CoverageGaps="{Binding AnalysisCoverageGaps}" />
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="4" IsVisible="{Binding HasBehaviorEstimate}">
+              <TextBlock Text="{Binding BehaviorEstimateOrigin}" VerticalAlignment="Center" TextWrapping="Wrap"
+                         FontSize="12" FontWeight="Medium" Foreground="{DynamicResource InkBrush}" />
+              <Button Grid.Column="1" Classes="IconBtn" Width="26" Height="26" IsVisible="{Binding HasModelHistory}"
+                      IsEnabled="{Binding CanStepPreviousModelPoint}" Command="{Binding StepPreviousModelPointCommand}"
+                      ToolTip.Tip="{Binding InspectorAnalysisPrevPointTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronLeft" IconSize="14" />
+              </Button>
+              <TextBlock Grid.Column="2" Text="{Binding BehaviorEstimateTime}" VerticalAlignment="Center"
+                         FontFamily="{StaticResource MonoFontFamily}" FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}" />
+              <Button Grid.Column="3" Classes="IconBtn" Width="26" Height="26" IsVisible="{Binding HasModelHistory}"
+                      IsEnabled="{Binding CanStepNextModelPoint}" Command="{Binding StepNextModelPointCommand}"
+                      ToolTip.Tip="{Binding InspectorAnalysisNextPointTooltip, Source={x:Static loc:Loc.Instance}}">
+                <controls:SvgIcon Kind="ChevronRight" IconSize="14" />
+              </Button>
+            </Grid>
+            <TextBlock x:Name="AnalysisEstimateWarning" Text="{Binding BehaviorEstimateWarning}"
+                       IsVisible="{Binding HasEstimateWarning}" TextWrapping="Wrap"
+                       FontSize="12" Foreground="{DynamicResource DotWarnBrush}" />
+            <ItemsControl x:Name="AnalysisBehaviorModel" ItemsSource="{Binding BehaviorModelFields}"
+                          IsVisible="{Binding HasBehaviorEstimate}" ItemTemplate="{StaticResource AnalysisEvidenceRow}" />
+            <Border Height="1" Background="{DynamicResource LineBrush}" IsVisible="{Binding HasBehaviorEstimate}" />
+            <ItemsControl x:Name="AnalysisBehaviorProbabilities" ItemsSource="{Binding BehaviorProbabilities}"
+                          IsVisible="{Binding HasBehaviorEstimate}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorBehaviorProbability">
+                  <Grid ColumnDefinitions="1*,2*,64" Margin="0,3" ColumnSpacing="8">
+                    <TextBlock Text="{Binding Group}" TextWrapping="Wrap"
+                               FontSize="12" FontWeight="Medium" Foreground="{DynamicResource InkBrush}" />
+                    <TextBlock Grid.Column="1" Text="{Binding Label}" TextWrapping="Wrap"
+                               FontSize="12" Foreground="{DynamicResource InkSecondaryBrush}" />
+                    <TextBlock Grid.Column="2" Text="{Binding Value}" TextAlignment="Right" FontSize="12" FontWeight="Medium"
+                               Foreground="{DynamicResource InkBrush}" />
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
         </StackPanel>
       </ScrollViewer>
         </Grid>

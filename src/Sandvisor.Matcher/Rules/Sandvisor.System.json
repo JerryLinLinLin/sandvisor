@@ -94,7 +94,8 @@
         "key|equals": [
           "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
           "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"
-        ]
+        ],
+        "data|regex": "\\S"
       }
     },
     {
@@ -133,7 +134,8 @@
         "value|equals": [
           "Run",
           "Load"
-        ]
+        ],
+        "data|regex": "\\S"
       }
     },
     {
@@ -552,7 +554,15 @@
           "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
           "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
         ],
-        "value|equals": "Shell"
+        "value|equals": "Shell",
+        "data|regex": "\\S"
+      },
+      "except": {
+        "data": [
+          "explorer.exe",
+          "%SystemRoot%\\explorer.exe",
+          "C:\\Windows\\explorer.exe"
+        ]
       }
     },
     {
@@ -573,7 +583,8 @@
           "GinaDLL",
           "AppSetup",
           "System"
-        ]
+        ],
+        "data|regex": "\\S"
       }
     },
     {
@@ -590,7 +601,12 @@
           "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Notify\\",
           "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Notify\\"
         ],
-        "value|equals": "DLLName"
+        "value|equals": "DLLName",
+        "data|contains": [
+          ".dll",
+          "\\",
+          "/"
+        ]
       }
     },
     {
@@ -641,7 +657,8 @@
           "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
           "HKLM\\Software\\Policies\\Microsoft\\Windows NT\\Terminal Services"
         ],
-        "value|equals": "InitialProgram"
+        "value|equals": "InitialProgram",
+        "data|regex": "\\S"
       }
     },
     {
@@ -650,8 +667,8 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.boot",
-      "title": "Session Manager command list written",
-      "description": "A process set a command list used during system or session initialization.",
+      "title": "Boot or session command list in a registry write request",
+      "description": "Check the command list preview against the expected boot and setup configuration. Confirm whether the requested value took effect.",
       "groupTitle": "Boot and session initialization",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager",
@@ -659,7 +676,12 @@
           "BootExecute",
           "SetupExecute",
           "Execute"
-        ]
+        ],
+        "data|regex": "\\S"
+      },
+      "except": {
+        "value": "BootExecute",
+        "data|regex": "^\\s*autocheck\\s+autochk\\s+\\*\\s*$"
       }
     },
     {
@@ -678,7 +700,8 @@
           "Required",
           "Optional",
           "Posix"
-        ]
+        ],
+        "data|regex": "\\S"
       }
     },
     {
@@ -692,7 +715,8 @@
       "groupTitle": "Boot and session initialization",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\BootVerificationProgram",
-        "value|equals": "ImagePath"
+        "value|equals": "ImagePath",
+        "data|regex": "\\S"
       }
     },
     {
@@ -706,7 +730,15 @@
       "groupTitle": "Boot and session initialization",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot",
-        "value|equals": "AlternateShell"
+        "value|equals": "AlternateShell",
+        "data|regex": "\\S"
+      },
+      "except": {
+        "data": [
+          "cmd.exe",
+          "%SystemRoot%\\System32\\cmd.exe",
+          "C:\\Windows\\System32\\cmd.exe"
+        ]
       }
     },
     {
@@ -773,7 +805,8 @@
           "Authentication Packages",
           "Security Packages",
           "Notification Packages"
-        ]
+        ],
+        "data|regex": "\\S"
       }
     },
     {
@@ -787,7 +820,8 @@
       "groupTitle": "Authentication modules and network providers",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders",
-        "value|equals": "SecurityProviders"
+        "value|equals": "SecurityProviders",
+        "data|regex": "\\S"
       }
     },
     {
@@ -801,7 +835,8 @@
       "groupTitle": "Authentication modules and network providers",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\OSConfig",
-        "value|equals": "Security Packages"
+        "value|equals": "Security Packages",
+        "data|regex": "\\S"
       }
     },
     {
@@ -810,15 +845,16 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.authentication",
-      "title": "Sign-in provider registration created",
-      "description": "A new key appeared under credential providers, their filters or providers available before sign-in.",
+      "title": "Sign-in provider registration key requested",
+      "description": "Check whether a sign-in application requested this provider or filter key. The key alone does not establish which library loaded.",
       "groupTitle": "Authentication modules and network providers",
       "where": {
         "key|startsWith": [
           "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\",
           "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Provider Filters\\",
           "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\PLAP Providers\\"
-        ]
+        ],
+        "key|regex": "\\\\\\{[a-f0-9]{8}-(?:[a-f0-9]{4}-)[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\}$"
       }
     },
     {
@@ -951,6 +987,14 @@
           "HKCR\\comfile\\shell\\open\\command",
           "HKCR\\batfile\\shell\\open\\command",
           "HKCR\\cmdfile\\shell\\open\\command"
+        ],
+        "data|regex": "\\S"
+      },
+      "except": {
+        "data": [
+          "\"%1\" %*",
+          "%1 %*",
+          "\"%1\" %2 %3 %4 %5 %6 %7 %8 %9"
         ]
       }
     },
@@ -1004,18 +1048,37 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.execution",
-      "title": "AppInit configuration written",
-      "description": "A write concerned the shared library list or loading policy for AppInit.",
+      "title": "AppInit library, loading or signature policy request",
+      "description": "The preview names a library, enables loading or removes the signature requirement. Check the other AppInit settings before concluding that a library can load.",
       "groupTitle": "Program launch settings and library registration",
       "where": {
-        "key|equals": [
-          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
-          "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
-        ],
-        "value|equals": [
-          "AppInit_DLLs",
-          "LoadAppInit_DLLs",
-          "RequireSignedAppInit_DLLs"
+        "all": [
+          {
+            "key": [
+              "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
+              "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
+            ]
+          },
+          {
+            "any": [
+              {
+                "value": "AppInit_DLLs",
+                "data|contains": [
+                  ".dll",
+                  "\\",
+                  "/"
+                ]
+              },
+              {
+                "value": "LoadAppInit_DLLs",
+                "data": "0x00000001 (1)"
+              },
+              {
+                "value": "RequireSignedAppInit_DLLs",
+                "data": "0x00000000 (0)"
+              }
+            ]
+          }
         ]
       }
     },
@@ -1029,7 +1092,11 @@
       "description": "A process wrote a registration in the system list of known libraries.",
       "groupTitle": "Program launch settings and library registration",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\KnownDLLs"
+        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\KnownDLLs",
+        "data|contains": [
+          ".dll",
+          ".ocx"
+        ]
       }
     },
     {
@@ -1038,15 +1105,20 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.execution",
-      "title": "Application Verifier library list set",
-      "description": "A process set the verifier library list for an image in its execution options.",
+      "title": "A write request names an Application Verifier library",
+      "description": "Review the image and library named in the preview. Check whether an authorized debugging session enabled the verifier and whether the library loaded.",
       "groupTitle": "Program launch settings and library registration",
       "where": {
         "key|startsWith": [
           "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
           "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
         ],
-        "value|equals": "VerifierDlls"
+        "value|equals": "VerifierDlls",
+        "data|contains": [
+          ".dll",
+          "\\",
+          "/"
+        ]
       }
     },
     {
@@ -1113,7 +1185,19 @@
       "groupTitle": "Program launch settings and library registration",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BITS\\Parameters",
-        "value|equals": "ServiceDll"
+        "value|equals": "ServiceDll",
+        "data|contains": [
+          ".dll",
+          "\\",
+          "/"
+        ]
+      },
+      "except": {
+        "data": [
+          "%SystemRoot%\\System32\\qmgr.dll",
+          "%windir%\\System32\\qmgr.dll",
+          "C:\\Windows\\System32\\qmgr.dll"
+        ]
       }
     },
     {
@@ -1130,7 +1214,12 @@
           "HKLM\\Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\",
           "HKLM\\Software\\Wow6432Node\\Microsoft\\Cryptography\\OID\\EncodingType 0\\"
         ],
-        "value|equals": "Dll"
+        "value|equals": "Dll",
+        "data|contains": [
+          ".dll",
+          "\\",
+          "/"
+        ]
       }
     },
     {
@@ -1153,7 +1242,7 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.security",
-      "title": "Memory integrity set to zero",
+      "title": "Request to turn off memory integrity",
       "description": "The recorded value requests that Windows turn off Memory integrity. Other policies may affect the result.",
       "groupTitle": "Kernel protections and security logging",
       "where": {
@@ -1182,7 +1271,7 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.security",
-      "title": "Vulnerable driver blocklist set to zero",
+      "title": "Request to turn off the vulnerable driver blocklist",
       "description": "The recorded value requests that Windows turn off Vulnerable driver blocklist. Other policies may affect the result.",
       "groupTitle": "Kernel protections and security logging",
       "where": {
@@ -1214,7 +1303,7 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.security",
-      "title": "PowerShell script block logging set to zero",
+      "title": "Request to turn off PowerShell script block logging",
       "description": "The recorded value requests that Windows turn off PowerShell script block logging. Other policies may affect the result.",
       "groupTitle": "Kernel protections and security logging",
       "where": {
@@ -1978,8 +2067,8 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.environment",
-      "title": "Windows system environment path set",
-      "description": "A process set a Windows directory or command interpreter variable in the user or machine environment.",
+      "title": "Windows directory or command interpreter value requested",
+      "description": "The write preview specifies a Windows directory or command interpreter. Compare it with the expected configuration for this installation.",
       "groupTitle": "Process environment variables",
       "where": {
         "key|equals": [
@@ -1990,6 +2079,29 @@
           "SystemRoot",
           "windir",
           "ComSpec"
+        ],
+        "data|regex": "\\S"
+      },
+      "except": {
+        "any": [
+          {
+            "value": [
+              "SystemRoot",
+              "windir"
+            ],
+            "data": [
+              "%SystemRoot%",
+              "C:\\Windows"
+            ]
+          },
+          {
+            "value": "ComSpec",
+            "data": [
+              "%SystemRoot%\\System32\\cmd.exe",
+              "%windir%\\System32\\cmd.exe",
+              "C:\\Windows\\System32\\cmd.exe"
+            ]
+          }
         ]
       }
     },
@@ -2188,8 +2300,8 @@
       "severity": "suspicious",
       "enabled": true,
       "group": "Behmon.B.startupscript",
-      "title": "Script renamed to a Startup path",
-      "description": "A rename with a recorded source path placed a script directly in a user or shared Startup folder.",
+      "title": "Request to rename a script into a Startup folder",
+      "description": "The proposed destination is a script directly in a user or shared Startup folder. Check whether the rename completed and whether it was part of an installation.",
       "groupTitle": "Script activity near startup changes",
       "where": {
         "path|windowsPath": [

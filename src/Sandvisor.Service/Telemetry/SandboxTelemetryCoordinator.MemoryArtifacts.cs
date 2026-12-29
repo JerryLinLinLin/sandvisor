@@ -8,12 +8,14 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
+using Sandvisor.Service.Detection;
 using Sandvisor.Service.Diagnostics;
 
 namespace Sandvisor.Service.Orchestration;
@@ -21,6 +23,8 @@ namespace Sandvisor.Service.Orchestration;
 internal sealed partial class SandboxTelemetryCoordinator
 {
     private const int MaxMemoryCaptureDotNetTagLength = 32;
+    // Guest ABI SvMemoryPayloadReason.AmsiFullScript.
+    private const uint ScriptCaptureReason = 7;
 
     internal sealed record MemoryArtifactIngestResult(
         string HostFilePath,
@@ -46,7 +50,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         public required string ExpectedSha256Hex;
         public required int TotalLength;
         public required MemoryStream Stream;
-        public required DateTimeOffset TimestampUtc;
+        public required DateTimeOffset? TimestampUtc;
+        public required Guid? StreamRuntime;
         public required long LastActivityTimestamp;
 
         public void Dispose() => Stream.Dispose();
@@ -80,7 +85,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         string sandboxId,
         string sandboxName,
         TelemetryMemoryArtifactChunk chunk,
-        string? ownerSid = null)
+        string? ownerSid = null,
+        Guid? streamRuntime = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(chunk);
@@ -88,7 +94,8 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         string trimmedId = sandboxId.Trim();
         string effectiveName = string.IsNullOrWhiteSpace(sandboxName) ? trimmedId : sandboxName.Trim();
-        return IngestMemoryArtifactChunkInternal(trimmedId, effectiveName, chunk, ownerSid, preOpenGuard: null);
+        return IngestMemoryArtifactChunkInternal(trimmedId, effectiveName, chunk, ownerSid,
+            preOpenGuard: null, streamRuntime: streamRuntime);
     }
 
     internal string GetSandboxMemoryCapturesDirectoryPath(string sandboxId)
@@ -106,7 +113,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         string sandboxName,
         TelemetryMemoryArtifactChunk chunk,
         string? ownerSid,
-        Func<bool>? preOpenGuard)
+        Func<bool>? preOpenGuard,
+        Guid? streamRuntime = null)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -147,7 +155,11 @@ internal sealed partial class SandboxTelemetryCoordinator
         {
             PurgeExpiredInFlightLocked(state, nowTimestamp);
 
-            if (state.CompletedSha256.Contains(chunk.Sha256Hex))
+            // A second script submission can belong to a new actor or boot. Never
+            // credit a guest-supplied hash alone. Charge the full verification to
+            // the same byte, attempt and in-flight limits as a new capture.
+            bool stored = state.CompletedSha256.Contains(chunk.Sha256Hex);
+            if (stored && chunk.Reason != ScriptCaptureReason)
             {
                 if (state.InFlight.Remove(safeArtifactId, out InFlightMemoryArtifact? duplicateEntry))
                 {
@@ -157,8 +169,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 return null;
             }
 
-            if (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
-                || state.CompletedBytes + chunk.TotalLength > MaxHostMemoryArtifactTotalBytesPerSandbox
+            if ((!stored && (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
+                    || state.CompletedBytes + chunk.TotalLength > MaxHostMemoryArtifactTotalBytesPerSandbox))
                 || state.IngestedChunkBytes + chunk.ChunkBytes.Length > MaxHostMemoryArtifactIngestedBytesPerSandbox)
             {
                 if (state.InFlight.Remove(safeArtifactId, out InFlightMemoryArtifact? overQuotaEntry))
@@ -194,14 +206,20 @@ internal sealed partial class SandboxTelemetryCoordinator
                     ExpectedSha256Hex = chunk.Sha256Hex,
                     TotalLength = chunk.TotalLength,
                     Stream = new MemoryStream(Math.Min(chunk.TotalLength, InitialMemoryArtifactStreamCapacityBytes)),
-                    TimestampUtc = chunk.TimestampUtc ?? DateTimeOffset.UtcNow,
+                    TimestampUtc = chunk.TimestampUtc,
+                    StreamRuntime = streamRuntime,
                     LastActivityTimestamp = nowTimestamp,
                 };
                 state.InFlight[safeArtifactId] = entry;
             }
             else
             {
-                if (entry.TotalLength != chunk.TotalLength
+                // Bind the complete stream to a single producer. A matching
+                // content digest alone says nothing about the caller or time.
+                if (entry.StreamRuntime != streamRuntime || entry.TotalLength != chunk.TotalLength
+                    || entry.ProcessId != chunk.ProcessId || entry.ProcessStartKey != chunk.ProcessStartKey
+                    || entry.BaseAddress != chunk.BaseAddress || entry.Reason != chunk.Reason
+                    || (entry.Reason == ScriptCaptureReason && entry.TimestampUtc != chunk.TimestampUtc)
                     || !string.Equals(entry.ExpectedSha256Hex, chunk.Sha256Hex, StringComparison.OrdinalIgnoreCase)
                     || chunk.ChunkOffset != entry.Stream.Length
                     || entry.Stream.Length + chunk.ChunkBytes.Length > entry.TotalLength)
@@ -240,7 +258,11 @@ internal sealed partial class SandboxTelemetryCoordinator
             return null;
         }
 
-        PeUnmapResult unmapped = PeMemoryUnmapper.TryUnmap(rawBytes);
+        // AMSI can also submit a PE. Keep those on the existing image path.
+        bool isScript = completed.Reason == ScriptCaptureReason && !rawBytes.AsSpan().StartsWith("MZ"u8);
+        PeUnmapResult unmapped = isScript
+            ? new PeUnmapResult(rawBytes, false, false, false, false, 0)
+            : PeMemoryUnmapper.TryUnmap(rawBytes);
         byte[] finalBytes = unmapped.Bytes;
         string finalSha256 = unmapped.WasUnmapped
             ? Convert.ToHexStringLower(SHA256.HashData(finalBytes))
@@ -251,17 +273,49 @@ internal sealed partial class SandboxTelemetryCoordinator
             return null;
         }
 
+        // Refuse stale or pre-boot script frames before reserving a hash or
+        // touching a capture path. Recheck under the ingest lock at commit.
+        if (isScript && streamRuntime is { } runtime
+            && (runtime == Guid.Empty || !TryExecuteWithDatabase(
+                sandboxId, sandboxName, createIfMissing: false, preOpenGuard: preOpenGuard,
+                static db => db.GetCurrentBoot().RuntimeVmId, out Guid current, ownerSid: ownerSid)
+                || current != runtime))
+        {
+            return null;
+        }
+
+        // Keep legacy captures without a guest time available for local inspection.
+        // A host receipt timestamp cannot serve as evidence of a guest lifetime.
+        ScriptArtifact? script = isScript && completed.TimestampUtc is { } at && at != default
+            ? ScriptArtifact.Create(completed.ProcessId, completed.ProcessStartKey, at, rawBytes)
+            : null;
+        bool duplicate;
         lock (state.SyncRoot)
         {
-            if (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
-                || state.CompletedBytes + finalBytes.Length > MaxHostMemoryArtifactTotalBytesPerSandbox
-                || !state.CompletedSha256.Add(actualRawSha256))
+            duplicate = state.CompletedSha256.Contains(actualRawSha256);
+            if (!duplicate)
             {
-                return null;
+                if (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
+                    || state.CompletedBytes + finalBytes.Length > MaxHostMemoryArtifactTotalBytesPerSandbox)
+                {
+                    return null;
+                }
+
+                state.CompletedSha256.Add(actualRawSha256);
+                state.CompletedCount++;
+                state.CompletedBytes += finalBytes.Length;
+            }
+        }
+
+        if (duplicate)
+        {
+            if (script is not null)
+            {
+                _ = PersistMemoryObservation(sandboxId, sandboxName, ownerSid, preOpenGuard,
+                    streamRuntime, null, script);
             }
 
-            state.CompletedCount++;
-            state.CompletedBytes += finalBytes.Length;
+            return null;
         }
 
         string captureDir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
@@ -285,7 +339,7 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         var fileEvent = new TelemetryFileEvent(
             Sequence: 0,
-            TimestampUtc: completed.TimestampUtc,
+            TimestampUtc: completed.TimestampUtc ?? DateTimeOffset.UtcNow,
             Action: "MemoryCapture",
             Path: hostFilePath,
             ProcessName: completed.ProcessName,
@@ -293,26 +347,11 @@ internal sealed partial class SandboxTelemetryCoordinator
             SizeBytes: finalBytes.Length,
             Sha256: finalSha256,
             CanExtract: true,
-            Source: TelemetrySource.UserApiHook);
+            Source: TelemetrySource.UserApiHook,
+            ProcessStartKey: completed.ProcessStartKey);
 
-        bool persisted;
-        lock (GetIngestLock(sandboxId))
-        {
-            persisted = TryExecuteWithDatabase(
-                sandboxId,
-                sandboxName,
-                createIfMissing: true,
-                preOpenGuard: preOpenGuard,
-                db =>
-                {
-                    db.InsertHostMemoryCaptureEvent(fileEvent, Volatile.Read(ref _maxStorageBytes));
-                    return true;
-                },
-                out _,
-                ownerSid: ownerSid);
-        }
-
-        if (!persisted)
+        if (!PersistMemoryObservation(sandboxId, sandboxName, ownerSid, preOpenGuard,
+            isScript ? streamRuntime : null, fileEvent, script))
         {
             TryDeleteFileBestEffort(hostFilePath);
             RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length);
@@ -344,6 +383,69 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         return result;
+    }
+
+    private bool PersistMemoryObservation(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        Func<bool>? preOpenGuard,
+        Guid? streamRuntime,
+        TelemetryFileEvent? fileEvent,
+        ScriptArtifact? script)
+    {
+        lock (GetIngestLock(sandboxId))
+        {
+            return TryExecuteWithDatabase(
+                sandboxId,
+                sandboxName,
+                createIfMissing: !streamRuntime.HasValue,
+                preOpenGuard: preOpenGuard,
+                db =>
+                {
+                    // A stream can deliver a capture before its first batch initializes
+                    // the boot, or finish as the runtime changes. Leave it retryable.
+                    if (streamRuntime is { } runtime
+                        && (runtime == Guid.Empty || db.GetCurrentBoot().RuntimeVmId != runtime))
+                    {
+                        return false;
+                    }
+
+                    SandboxDetectionPipeline? pipeline = null;
+                    try
+                    {
+                        JuliusStateSnapshot? snapshot = null;
+                        if (script is not null)
+                        {
+                            pipeline = GetOrCreatePipeline(sandboxId, sandboxName, ownerSid ?? db.OwnerSid);
+                            pipeline.EnsureHydrated(db);
+                            snapshot = pipeline.ObserveScriptArtifact(script);
+                        }
+
+                        if (fileEvent is not null)
+                        {
+                            db.InsertHostMemoryCaptureEvent(fileEvent, Volatile.Read(ref _maxStorageBytes), snapshot);
+                        }
+                        else if (snapshot is not null)
+                        {
+                            db.SaveDetectionSessionState(snapshot);
+                        }
+                    }
+                    catch
+                    {
+                        if (pipeline is not null)
+                        {
+                            InvalidatePipelineLocked(sandboxId, pipeline);
+                        }
+
+                        throw;
+                    }
+
+                    return true;
+                },
+                out bool accepted,
+                ownerSid: ownerSid) && accepted;
+        }
     }
 
     private static void PurgeExpiredInFlightLocked(SandboxMemoryArtifactState state, long nowTimestamp)

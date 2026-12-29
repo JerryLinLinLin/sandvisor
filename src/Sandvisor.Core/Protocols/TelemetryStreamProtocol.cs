@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Net;
 using System.Text;
 using Sandvisor.Core.Models;
 
@@ -66,6 +67,8 @@ public sealed record TelemetryStreamFrame(
 /// </summary>
 public static class TelemetryStreamProtocol
 {
+    private static readonly SearchValues<char> s_addressCharacters = SearchValues.Create("0123456789abcdefABCDEF:.");
+
     private enum ExtensionSubBlockKind : byte
     {
         CategoryDropDelta = 1,
@@ -74,6 +77,8 @@ public static class TelemetryStreamProtocol
         NetworkStartKeys = 4,
         ProcessCpuDeltas = 5,
         ApiExtensions = 6,
+        NetworkLocalEndpoints = 7,
+        ProvisionalRootStarts = 8,
     }
 
     public const int ProtocolVersion = 1;
@@ -465,6 +470,7 @@ public static class TelemetryStreamProtocol
         WriteInt64(body, batch.ProcessRevision ?? 0);
 
         IReadOnlyList<TelemetryProcessRecord> processes = batch.Processes ?? [];
+        int promotionCount = 0;
         WriteInt32(body, processes.Count);
         for (int i = 0; i < processes.Count; i++)
         {
@@ -486,6 +492,10 @@ public static class TelemetryStreamProtocol
             WriteUInt64(body, p.ParentProcessStartKey);
             WriteInt32(body, p.CreatorProcessId);
             WriteInt32(body, Intern(p.CreationMethod));
+            if (p.ProvisionalStartUtc.HasValue)
+            {
+                promotionCount++;
+            }
         }
 
         IReadOnlyList<TelemetryFileEvent> files = batch.Files ?? [];
@@ -535,6 +545,13 @@ public static class TelemetryStreamProtocol
         }
 
         IReadOnlyList<TelemetryNetworkEvent> network = batch.Network ?? [];
+        if (network.Count > MaxEventsPerCategoryPerBatch)
+        {
+            throw new InvalidDataException("Too many telemetry network events.");
+        }
+
+        using var endpoints = new PooledBufferWriter(64);
+        int endpointCount = 0;
         bool hasNetworkStartKeys = false;
         WriteInt32(body, network.Count);
         for (int i = 0; i < network.Count; i++)
@@ -543,6 +560,11 @@ public static class TelemetryStreamProtocol
             if (!hasNetworkStartKeys && n.ProcessStartKey != 0)
             {
                 hasNetworkStartKeys = true;
+            }
+
+            if (TryWriteEndpoint(endpoints, i, n))
+            {
+                endpointCount++;
             }
 
             WriteInt64(body, n.Sequence);
@@ -559,6 +581,11 @@ public static class TelemetryStreamProtocol
         }
 
         IReadOnlyList<TelemetryApiEvent> apiEvents = batch.ApiEvents ?? [];
+        if (apiEvents.Count > MaxEventsPerCategoryPerBatch)
+        {
+            throw new InvalidDataException("Too many telemetry API events.");
+        }
+
         WriteInt32(body, apiEvents.Count);
         for (int i = 0; i < apiEvents.Count; i++)
         {
@@ -647,7 +674,9 @@ public static class TelemetryStreamProtocol
             + (hasRegistryStartKeys ? 1 : 0)
             + (hasNetworkStartKeys ? 1 : 0)
             + (hasCpuDeltas ? 1 : 0)
-            + (hasApiExtensions ? 1 : 0);
+            + (hasApiExtensions ? 1 : 0)
+            + (endpointCount > 0 ? 1 : 0)
+            + (promotionCount > 0 ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -703,6 +732,14 @@ public static class TelemetryStreamProtocol
                 }
             }
 
+            if (endpointCount > 0)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.NetworkLocalEndpoints);
+                WriteInt32(body, sizeof(int) + endpoints.WrittenCount);
+                WriteInt32(body, endpointCount);
+                WriteRawBytes(body, endpoints.WrittenSpan);
+            }
+
             if (hasCpuDeltas)
             {
                 int cpuCount = Math.Min(cpuDeltas!.Count, MaxProcessesPerBatch);
@@ -718,6 +755,21 @@ public static class TelemetryStreamProtocol
                     WriteInt64(body, c.KernelTicksDelta);
                     WriteInt64(body, c.UserTicksDelta);
                     WriteInt32(body, c.SampleWindowMs);
+                }
+            }
+
+            if (promotionCount > 0)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.ProvisionalRootStarts);
+                WriteInt32(body, sizeof(int) + (promotionCount * (sizeof(ushort) + sizeof(long))));
+                WriteInt32(body, promotionCount);
+                for (int i = 0; i < processes.Count; i++)
+                {
+                    if (processes[i].ProvisionalStartUtc is { } start)
+                    {
+                        WriteUInt16(body, checked((ushort)i));
+                        WriteInt64(body, start.UtcTicks);
+                    }
                 }
             }
 
@@ -962,7 +1014,10 @@ public static class TelemetryStreamProtocol
                     $"Invalid telemetry stream extension trailer magic 0x{magic:X8}.");
             }
 
-            _ = reader.ReadByte(); // extension trailer format version
+            byte trailerVersion = reader.ReadByte();
+            bool sawEndpoints = false;
+            bool sawApiExtensions = false;
+            bool sawPromotions = false;
             int subBlockCount = reader.ReadBoundedCount(MaxExtensionSubBlocks, "extension_sub_blocks");
             for (int s = 0; s < subBlockCount; s++)
             {
@@ -1033,6 +1088,26 @@ public static class TelemetryStreamProtocol
                         break;
                     }
 
+                    case ExtensionSubBlockKind.NetworkLocalEndpoints when trailerVersion == ExtensionTrailerVersion:
+                        if (sawEndpoints)
+                        {
+                            throw new InvalidDataException("Duplicate local endpoint block.");
+                        }
+
+                        sawEndpoints = true;
+                        ReadEndpoints(subReader, network);
+                        break;
+
+                    case ExtensionSubBlockKind.ProvisionalRootStarts when trailerVersion == ExtensionTrailerVersion:
+                        if (sawPromotions)
+                        {
+                            throw new InvalidDataException("Duplicate provisional root block.");
+                        }
+
+                        sawPromotions = true;
+                        ReadProvisionalRootStarts(subReader, processes);
+                        break;
+
                     case ExtensionSubBlockKind.ProcessCpuDeltas:
                     {
                         int cpuCount = subReader.ReadBoundedCount(MaxProcessesPerBatch, "process_cpu_deltas");
@@ -1062,14 +1137,40 @@ public static class TelemetryStreamProtocol
                         break;
                     }
 
-                    case ExtensionSubBlockKind.ApiExtensions:
+                    case ExtensionSubBlockKind.ApiExtensions when trailerVersion == ExtensionTrailerVersion:
                     {
-                        int apiAvail = apiEvents?.Count ?? 0;
-                        int extCount = subReader.ReadBoundedCount(apiAvail, "api_extensions");
+                        // Protocol v1 uses tag 6 for a dense API array. Older guests
+                        // used it for sparse endpoints. The count disambiguates the layouts,
+                        // even when the total byte lengths happen to be identical.
+                        int extCount = subReader.ReadBoundedCount(Math.Max(apiCount, network.Count), "api_extensions");
+                        int payload = subLength - sizeof(int);
+                        int extra = payload - (9 * extCount); // IPv4 row = index, port, length, four bytes.
+                        if (!sawEndpoints && !sawApiExtensions && extCount > 0 && extCount <= network.Count
+                            && extra >= 0 && extra <= 12 * extCount && extra % 12 == 0)
+                        {
+                            ReadEndpoints(new BinarySpanReader(subSpan), network);
+                            // Legacy endpoints cannot be paired with another block of kind 6 or 7.
+                            sawEndpoints = true;
+                            sawApiExtensions = true;
+                            break;
+                        }
+
+                        if (sawApiExtensions || extCount == 0 || extCount != apiCount
+                            || payload != extCount * (sizeof(int) + sizeof(ushort)))
+                        {
+                            throw new InvalidDataException("Invalid telemetry API extension block.");
+                        }
+
+                        sawApiExtensions = true;
                         for (int i = 0; i < extCount; i++)
                         {
                             int targetPid = subReader.ReadInt32();
                             ushort auxPort = subReader.ReadUInt16();
+                            if (targetPid < 0)
+                            {
+                                throw new InvalidDataException("Invalid telemetry target process ID.");
+                            }
+
                             if (targetPid != 0 || auxPort != 0)
                             {
                                 apiEvents![i] = apiEvents[i] with
@@ -1087,6 +1188,11 @@ public static class TelemetryStreamProtocol
                         // Forward-compatible: skip unrecognized sub-block kinds.
                         break;
                 }
+            }
+
+            if (trailerVersion == ExtensionTrailerVersion && !reader.IsAtEnd)
+            {
+                throw new InvalidDataException("Trailing data in telemetry extension trailer.");
             }
         }
 
@@ -1106,6 +1212,99 @@ public static class TelemetryStreamProtocol
             cpuDeltas);
 
         return (batch, flags);
+    }
+
+    // Sparse, ordered network row indices. Local addresses use raw bytes and never
+    // enter the shared string table. Peers unaware of kind 7 skip the entire block.
+    private static bool TryWriteEndpoint(PooledBufferWriter output, int index, TelemetryNetworkEvent row)
+    {
+        if (row.LocalPort == 0 || row.LocalAddress is not { Length: > 0 and <= 45 } text
+            || text.AsSpan().ContainsAnyExcept(s_addressCharacters)
+            || !IPAddress.TryParse(text, out IPAddress? address)
+            || (!text.Contains(':') && text != address.ToString()))
+        {
+            return false;
+        }
+
+        Span<byte> bytes = stackalloc byte[16];
+        if (!address.TryWriteBytes(bytes, out int size) || !ValidLocalAddress(bytes[..size]))
+        {
+            return false;
+        }
+
+        WriteUInt16(output, checked((ushort)index));
+        WriteUInt16(output, row.LocalPort);
+        WriteByte(output, (byte)size);
+        WriteRawBytes(output, bytes[..size]);
+        return true;
+    }
+
+    private static void ReadProvisionalRootStarts(BinarySpanReader reader, List<TelemetryProcessRecord> processes)
+    {
+        int count = reader.ReadBoundedCount(processes.Count, "provisional_root_starts");
+        int previous = -1;
+        for (int i = 0; i < count; i++)
+        {
+            int index = reader.ReadUInt16();
+            long ticks = reader.ReadInt64();
+            if (index <= previous || index >= processes.Count || ticks <= 0 || ticks > DateTimeOffset.MaxValue.UtcTicks)
+            {
+                throw new InvalidDataException("Invalid provisional root entry.");
+            }
+
+            // The receiving lifetime tracker still requires an exact match to its
+            // pending start and checks both bounds of the corrected lifetime.
+            processes[index] = processes[index] with { ProvisionalStartUtc = new DateTimeOffset(ticks, TimeSpan.Zero) };
+            previous = index;
+        }
+
+        if (count == 0 || !reader.IsAtEnd)
+        {
+            throw new InvalidDataException("Invalid provisional root block length.");
+        }
+    }
+
+    private static void ReadEndpoints(BinarySpanReader reader, List<TelemetryNetworkEvent> network)
+    {
+        int count = reader.ReadBoundedCount(network.Count, "network_local_endpoints");
+        int previous = -1;
+        for (int i = 0; i < count; i++)
+        {
+            int index = reader.ReadUInt16();
+            ushort port = reader.ReadUInt16();
+            int size = reader.ReadByte();
+            if (index <= previous || index >= network.Count || port == 0 || size is not (4 or 16))
+            {
+                throw new InvalidDataException("Invalid telemetry local endpoint.");
+            }
+
+            ReadOnlySpan<byte> bytes = reader.ReadBytes(size);
+            if (!ValidLocalAddress(bytes))
+            {
+                throw new InvalidDataException("Invalid telemetry local address.");
+            }
+
+            network[index] = network[index] with { LocalAddress = new IPAddress(bytes).ToString(), LocalPort = port };
+            previous = index;
+        }
+
+        if (!reader.IsAtEnd)
+        {
+            throw new InvalidDataException("Trailing data in telemetry local endpoint block.");
+        }
+    }
+
+    private static bool ValidLocalAddress(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length == 4)
+        {
+            return bytes[0] is > 0 and < 224 and not 127;
+        }
+
+        // Exclude multicast, ::/96 (unspecified, loopback, obsolete compatible
+        // addresses) and IPv4-mapped IPv6. Never convert between address families.
+        bool mapped = !bytes[..10].ContainsAnyExcept((byte)0) && bytes[10] == 0xff && bytes[11] == 0xff;
+        return bytes[0] != 0xff && bytes[..12].ContainsAnyExcept((byte)0) && !mapped;
     }
 
     private static void EncodeMemoryArtifactChunkBinary(

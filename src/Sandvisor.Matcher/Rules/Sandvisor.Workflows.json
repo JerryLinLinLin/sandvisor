@@ -1,0 +1,308 @@
+{
+  "version": 2,
+  "lists": {
+    "interpreters": [
+      "cmd.exe",
+      "powershell.exe",
+      "pwsh.exe",
+      "cscript.exe",
+      "wscript.exe"
+    ]
+  },
+  "rules": [
+    {
+      "id": "Behmon.E.document.temp-write",
+      "title": "A document reader's child shell wrote a program or script in Temp",
+      "description": "An office app or PDF reader read a document in Downloads or the Outlook attachment cache. Within 45 seconds its child shell or script host wrote to a program or script path in the user's Temp folder.",
+      "group": "Behmon.E.document",
+      "groupTitle": "File activity after opening a document",
+      "severity": "suspicious",
+      "enabled": true,
+      "withinSeconds": 45,
+      "sequence": [
+        {
+          "event": "file.read",
+          "where": {
+            "process": ["winword.exe", "excel.exe", "powerpnt.exe", "acrord32.exe", "acrobat.exe", "soffice.bin"],
+            "path|windowsPath": [
+              "?:\\Users\\*\\Downloads\\**\\*",
+              "?:\\Users\\*\\AppData\\Local\\Microsoft\\Windows\\INetCache\\Content.Outlook\\**\\*"
+            ],
+            "extension": ["doc", "docx", "docm", "rtf", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm", "pdf", "odt", "ods"],
+            "sizeBytes|gt": "0"
+          }
+        },
+        {
+          "event": "file.write",
+          "relation": "child",
+          "where": {
+            "all": [
+              { "field": "process", "op": "equals", "list": "interpreters" },
+              {
+                "path|windowsPath": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+                "extension": ["exe", "dll", "scr", "ps1", "cmd", "bat", "vbs", "js", "wsf"],
+                "sizeBytes|gt": "0"
+              }
+            ]
+          },
+          "except": { "fileName|startsWith": "__PSScriptPolicyTest_", "extension": "ps1" }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.E.browser.script-startup",
+      "title": "A browser's child interpreter read a script and requested a startup entry",
+      "description": "Within five minutes of browser startup, a direct child read a script in Downloads and requested a Run or RunOnce write. Verify the resulting value and the program it names.",
+      "group": "Behmon.E.browser",
+      "groupTitle": "Startup changes by browser children",
+      "severity": "suspicious",
+      "enabled": true,
+      "withinSeconds": 300,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": { "process": ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"] }
+        },
+        {
+          "event": "process.start",
+          "relation": "child",
+          "where": { "field": "process", "op": "equals", "list": "interpreters" }
+        },
+        {
+          "event": "file.read",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\Downloads\\**\\*",
+            "extension": ["ps1", "cmd", "bat", "vbs", "js", "wsf"],
+            "sizeBytes|gt": "0"
+          }
+        },
+        {
+          "event": "registry.set",
+          "where": {
+            "key": [
+              "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+              "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+              "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+              "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.E.messaging.ssh-key",
+      "title": "A mail or chat app's child interpreter read an SSH key path",
+      "description": "A shell or script host started by a mail or chat app read a file at a standard private key path within five minutes of app startup. Check whether the user expected an SSH operation.",
+      "group": "Behmon.E.messaging",
+      "groupTitle": "File activity by mail or chat app children",
+      "severity": "suspicious",
+      "enabled": true,
+      "withinSeconds": 300,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": { "process": ["outlook.exe", "olk.exe", "thunderbird.exe", "teams.exe", "ms-teams.exe", "slack.exe"] }
+        },
+        {
+          "event": "process.start",
+          "relation": "child",
+          "where": { "field": "process", "op": "equals", "list": "interpreters" }
+        },
+        {
+          "event": "file.read",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\.ssh\\*",
+            "fileName": ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk"],
+            "sizeBytes|gt": "0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.E.business.temp-archive",
+      "title": "A business app's child archiver read a data file and wrote a temporary archive",
+      "description": "Within five minutes of app startup, a child archiver read a workbook, database or accounting file in Documents and wrote an archive in Temp. Check for an expected backup or export. The archive contents are unknown.",
+      "group": "Behmon.E.business",
+      "groupTitle": "Archives created by business app children",
+      "severity": "info",
+      "enabled": true,
+      "withinSeconds": 300,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": { "process": ["excel.exe", "msaccess.exe", "qbw32.exe", "qbw.exe", "soffice.bin"] }
+        },
+        {
+          "event": "process.start",
+          "relation": "child",
+          "where": { "process": ["7z.exe", "7za.exe", "rar.exe", "winrar.exe", "tar.exe"] }
+        },
+        {
+          "event": "file.read",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\Documents\\**\\*",
+            "extension": ["xls", "xlsx", "xlsm", "ods", "mdb", "accdb", "qbw"],
+            "sizeBytes|gt": "0"
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+            "extension": ["zip", "7z", "rar", "tar", "tgz"],
+            "sizeBytes|gt": "0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.E.admin.wifi-export",
+      "title": "Netsh wrote an XML file after a Wi-Fi profile export request",
+      "description": "Netsh received a wireless profile export command and wrote XML in a user profile within 30 seconds. Check the destination and whether the export was part of a migration or backup.",
+      "group": "Behmon.E.admin",
+      "groupTitle": "Administrative exports to user folders",
+      "severity": "info",
+      "enabled": true,
+      "withinSeconds": 30,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "process": "netsh.exe",
+            "arguments|startsWith": "wlan export profile",
+            "commandLine|commandTerm": "profile"
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\**\\*.xml",
+            "sizeBytes|gt": "0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.E.admin.rdp-export",
+      "title": "Reg wrote a file after a Remote Desktop client settings export request",
+      "description": "Reg received a request to export Remote Desktop client settings and wrote a .reg file in a user profile within 30 seconds. Check whether the user intended to back up connection settings.",
+      "group": "Behmon.E.admin",
+      "groupTitle": "Administrative exports to user folders",
+      "severity": "info",
+      "enabled": true,
+      "withinSeconds": 30,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "process": "reg.exe",
+            "arguments|startsWith": [
+              "export \"HKCU\\Software\\Microsoft\\Terminal Server Client\"",
+              "export \"HKCU\\Software\\Microsoft\\Terminal Server Client\\",
+              "export \"HKEY_CURRENT_USER\\Software\\Microsoft\\Terminal Server Client\"",
+              "export \"HKEY_CURRENT_USER\\Software\\Microsoft\\Terminal Server Client\\"
+            ]
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "path|windowsPath": "?:\\Users\\*\\**\\*.reg",
+            "sizeBytes|gt": "0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.E.document.logon-entry",
+      "title": "A document reader's child interpreter requested a logon entry",
+      "description": "After a document read, a direct child interpreter requested a Run or RunOnce write. Check the resulting value and whether the user expected this action.",
+      "group": "Behmon.E.document",
+      "groupTitle": "File activity after opening a document",
+      "severity": "suspicious",
+      "enabled": true,
+      "withinSeconds": 45,
+      "sequence": [
+        {
+          "event": "file.read",
+          "where": {
+            "process": ["winword.exe", "excel.exe", "powerpnt.exe", "acrord32.exe", "acrobat.exe", "soffice.bin"],
+            "path|windowsPath": ["?:\\Users\\*\\Downloads\\**\\*", "?:\\Users\\*\\AppData\\Local\\Microsoft\\Windows\\INetCache\\Content.Outlook\\**\\*"],
+            "extension": [
+              "doc",
+              "docx",
+              "docm",
+              "rtf",
+              "xls",
+              "xlsx",
+              "xlsm",
+              "ppt",
+              "pptx",
+              "pptm",
+              "pdf",
+              "odt",
+              "ods"
+            ],
+            "sizeBytes|gt": "0"
+          }
+        },
+        {
+          "event": "registry.set",
+          "relation": "child",
+          "where": {
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "list": "interpreters"
+              },
+              {
+                "key": [
+                  "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                  "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                  "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                  "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "Behmon.E.messaging.startup-script",
+      "title": "A messaging application's child interpreter wrote a startup script",
+      "description": "An interpreter started by a mail or chat application wrote a nonempty script directly into a Startup folder. Execution is unconfirmed.",
+      "group": "Behmon.E.messaging",
+      "groupTitle": "File activity by mail or chat app children",
+      "severity": "suspicious",
+      "enabled": true,
+      "withinSeconds": 300,
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "process": ["outlook.exe", "olk.exe", "thunderbird.exe", "teams.exe", "ms-teams.exe", "slack.exe"]
+          }
+        },
+        {
+          "event": "process.start",
+          "relation": "child",
+          "where": {
+            "field": "process",
+            "op": "equals",
+            "list": "interpreters"
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "path|windowsPath": ["?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*", "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*"],
+            "extension": ["vbs", "js", "wsf", "cmd", "bat"],
+            "sizeBytes|gt": "0"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -293,6 +293,8 @@ public sealed partial class KernelTelemetryCollector
 
         lock (_stateLock)
         {
+            _fileObservationFloorUtc = DateTimeOffset.UtcNow;
+            _resetFilePathsPending = true;
             _fileEvents.Clear();
             _fileReadEvents.Clear();
             _registryEvents.Clear();
@@ -2867,16 +2869,19 @@ public sealed partial class KernelTelemetryCollector
 
         Volatile.Write(ref _lastPruneTimestamp, Stopwatch.GetTimestamp());
 
-        List<int>? aliveSnapshot = null;
+        List<(int Pid, ulong Key)>? aliveSnapshot = null;
         lock (_stateLock)
         {
             PruneExpiredExitedParentsLocked();
             if (_aliveTrackedPids.Count > 0)
             {
-                aliveSnapshot = new List<int>(_aliveTrackedPids.Count);
+                aliveSnapshot = new List<(int Pid, ulong Key)>(_aliveTrackedPids.Count);
                 foreach (int pid in _aliveTrackedPids)
                 {
-                    aliveSnapshot.Add(pid);
+                    if (_activeInstanceKeyByPid.TryGetValue(pid, out ulong key))
+                    {
+                        aliveSnapshot.Add((pid, key));
+                    }
                 }
             }
         }
@@ -2886,14 +2891,13 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        List<int>? exited = null;
+        List<(int Pid, ulong Key)>? exited = null;
         for (int i = 0; i < aliveSnapshot.Count; i++)
         {
-            int pid = aliveSnapshot[i];
-            if (!IsProcessAlive(pid))
+            if (!IsProcessAlive(aliveSnapshot[i].Pid))
             {
                 exited ??= [];
-                exited.Add(pid);
+                exited.Add(aliveSnapshot[i]);
             }
         }
 
@@ -2908,27 +2912,27 @@ public sealed partial class KernelTelemetryCollector
         {
             for (int i = 0; i < exited.Count; i++)
             {
-                int pid = exited[i];
-                if (!_aliveTrackedPids.Remove(pid))
+                // An unlocked liveness check can race promotion of a new process on the same PID.
+                (int pid, ulong instKey) = exited[i];
+                if (!_activeInstanceKeyByPid.TryGetValue(pid, out ulong activeKey)
+                    || activeKey != instKey || !_aliveTrackedPids.Remove(pid))
                 {
                     continue;
                 }
 
                 bool wasHeadless = _headlessExecTrackedPids.Remove(pid);
                 _ = _trackedPids.Remove(pid);
-                RemoveTrackedPid(pid);
                 _ = _explorerPids.Remove(pid);
                 _ = _packageByPid.Remove(pid);
                 _ = _processNameCache.TryRemove(pid, out _);
 
-                ulong instKey = _activeInstanceKeyByPid.Remove(pid, out ulong activeKey)
-                    ? activeKey
-                    : GetSyntheticInstanceKey(pid);
+                _ = _activeInstanceKeyByPid.Remove(pid);
                 ulong startKey = _activeStartKeyByPid.Remove(pid, out ulong activeStart)
                     ? activeStart
                     : 0ul;
 
                 RecordRecentlyExitedTrackedParentLocked(pid, startKey);
+                RemoveTrackedPid(pid);
                 if (wasHeadless)
                 {
                     _recentlyExitedHeadlessExecPids.Add(pid);

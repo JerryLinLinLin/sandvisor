@@ -18,47 +18,54 @@ namespace Sandvisor.Core.Detection;
 public sealed class ModelProtocolClients
 {
     public const string AnthropicVersionHeader = "2023-06-01";
-    public const string DefaultOpenAiDecisionsCacheKey = "sandvisor-julius-v1";
+    public const string DefaultOpenAiDecisionsCacheKey = "sandvisor-julius-" + JuliusTaxonomy.Version;
     public const int DefaultDecisionTimeoutSeconds = 12;
     public const int DefaultAnalysisTimeoutSeconds = 90;
     public const int DefaultAnalysisMaxTokens = 2048;
 
+    private static readonly IReadOnlyDictionary<string, string> s_launchCriteria =
+        new Dictionary<string, string>(4, StringComparer.Ordinal)
+        {
+            ["benign"] = "The coarse file metadata is consistent with an ordinary file.",
+            ["low_risk"] = "The metadata is inconclusive, with no specific indication of elevated risk.",
+            ["suspicious"] = "A specific inconsistency in the available metadata warrants caution.",
+            ["malicious"] = "The metadata itself gives compelling evidence of a harmful file. Uncertainty alone is insufficient.",
+        };
+
+    private static readonly IReadOnlyList<OpenAiDecisionChoiceSpec> s_openAiLaunchChoices =
+        s_launchCriteria.Select(static pair => new OpenAiDecisionChoiceSpec(pair.Key, pair.Value)).ToArray();
+
     private static readonly IReadOnlyDictionary<string, string> s_riskLevelCriteria =
         new Dictionary<string, string>(4, StringComparer.Ordinal)
         {
-            ["benign"] = "Normal benign software activity with no credible threat indicators.",
-            ["low_risk"] = "Minor administrative or noisy activity with low security risk.",
-            ["suspicious"] = "Anomalous or potentially unwanted behavior requiring caution.",
-            ["malicious"] = "High-confidence malicious behavior such as credential theft, ransomware, backdoor, or evasion.",
+            ["benign"] = "Ordinary Windows or application activity, including routine file operations.",
+            ["low_risk"] = "Ambiguous or dual-use activity without a concrete abuse indicator. "
+                + "This includes installation, backup, settings sync and managed configuration.",
+            ["suspicious"] = "A specific anomalous effect or coherent sequence that a routine workflow does not adequately explain.",
+            ["malicious"] = "Compelling evidence of harm such as destructive loss, theft or hostile process takeover.",
         };
 
     private static readonly IReadOnlyList<OpenAiDecisionChoiceSpec> s_openAiRiskLevelChoices =
-    [
-        new("benign", "Normal benign software activity with no credible threat indicators."),
-        new("low_risk", "Minor administrative or noisy activity with low security risk."),
-        new("suspicious", "Anomalous or potentially unwanted behavior requiring caution."),
-        new("malicious", "High-confidence malicious behavior such as credential theft, ransomware, backdoor, or evasion."),
-    ];
+        s_riskLevelCriteria.Select(static pair => new OpenAiDecisionChoiceSpec(pair.Key, pair.Value)).ToArray();
 
-    private static readonly (string QuestionKey, string AxisKey, string Prompt)[] s_benignAxisQuestions =
-    [
-        ("is_installer", DetectionRadarAxes.Installer, "Does the telemetry match a legitimate software installer?"),
-        ("is_updater", DetectionRadarAxes.Updater, "Does the telemetry match a legitimate software updater?"),
-        ("is_browser", DetectionRadarAxes.Browser, "Does the telemetry match normal web browser activity?"),
-        ("is_developer", DetectionRadarAxes.Developer, "Does the telemetry match software development tooling?"),
-        ("is_utility", DetectionRadarAxes.Utility, "Does the telemetry match a benign desktop utility?"),
-        ("is_office", DetectionRadarAxes.Office, "Does the telemetry match office or document productivity software?"),
-    ];
+    private const string LaunchQuestion =
+        "Estimate file risk from the supplied coarse metadata alone. No behavior has been observed. "
+        + "This is weak evidence. Unknown reputation, an unsigned file or an unverified name hint alone do not establish abuse. "
+        + "Do not infer execution, intent, publisher reputation or trust from a file signature.";
 
-    private static readonly (string QuestionKey, string AxisKey, string Prompt)[] s_maliciousAxisQuestions =
-    [
-        ("is_stealer", DetectionRadarAxes.Stealer, "Does the telemetry indicate credential or browser data theft (stealer)?"),
-        ("is_ransomware", DetectionRadarAxes.Ransomware, "Does the telemetry indicate ransomware encryption or recovery inhibition?"),
-        ("is_backdoor", DetectionRadarAxes.Backdoor, "Does the telemetry indicate remote access trojan, C2 beacon, or backdoor persistence?"),
-        ("is_miner", DetectionRadarAxes.Miner, "Does the telemetry indicate unauthorized cryptocurrency mining?"),
-        ("is_worm", DetectionRadarAxes.Worm, "Does the telemetry indicate self-propagating worm or lateral movement behavior?"),
-        ("is_loader", DetectionRadarAxes.Loader, "Does the telemetry indicate staged malware loader, injection, or defense evasion?"),
-    ];
+    private const string RiskQuestion =
+        "Classify observed behavior so far. Check whether the evidence distinguishes abuse from an ordinary workflow. "
+        + "Use low_risk for uncertainty alone. Distinguish attempts from effects. A failed call does not establish its requested change. "
+        + "Totals, samples and recent rows overlap. Never construct a sequence from totals or combine unrelated actors. "
+        + "Writing to other paths after reads does not show loss of the originals. Encryption alone can be backup. "
+        + "Unprotecting application settings and sending bytes does not establish access to credentials or what was sent. "
+        + "Setup can deploy many files, start helpers and change policies. An API name or count alone proves no abuse. "
+        + "Suspicion can rest on a coherent sequence by one caller even if the exact target or payload is unknown. "
+        + "Examples include successful memory writes followed by thread redirection, credential-store reads followed "
+        + "by decryption and transfer, and a document handler spawning a child that sets autorun. "
+        + "Do not infer a shared target. Separate evidence of harm such as damage to existing data still counts "
+        + "under incomplete attribution, ordinary setup or signed delivery. "
+        + "Judge PUA separately.";
 
     private readonly Func<HardenedModelHttpOptions, HttpMessageHandler>? _handlerFactoryOverride;
     private readonly Func<string, CancellationToken, Task<IPAddress[]>>? _dnsResolverOverride;
@@ -181,12 +188,95 @@ public sealed class ModelProtocolClients
         }
     }
 
-    public async Task<JuliusModelAnswer> QueryDecisionAsync(
+    public Task<JuliusModelAnswer> QueryDecisionAsync(
         ModelProfileRecord profile,
         string decisionInputPrompt,
         string? proxyUrl = null,
         bool allowPrivateLanProxy = false,
+        CancellationToken cancellationToken = default) =>
+        QueryDecisionCoreAsync(profile, decisionInputPrompt, proxyUrl, allowPrivateLanProxy, true, cancellationToken);
+
+    public async Task<LaunchDecisionEvidence> QueryLaunchAsync(
+        ModelProfileRecord profile,
+        LaunchFileEvidence file,
+        string? proxyUrl = null,
+        bool allowPrivateLanProxy = false,
         CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        string prompt = "STATIC_METADATA_ONLY\nNo execution observed. Estimate risk from this limited file context. "
+            + "A name hint is untrusted. Unknown or missing offline signature verification alone is not suspicious. "
+            + "Do not infer unobserved actions or give signed files an exemption.\n" + DescribeLaunch(file);
+        if (file.StaticEvidence is not null)
+        {
+            prompt += "FILE_PROFILE_V1\nUse only these metadata. Application purpose may be unknown.\n";
+        }
+
+        JuliusModelAnswer answer = await QueryDecisionCoreAsync(
+            profile, prompt, proxyUrl, allowPrivateLanProxy, false, cancellationToken,
+            requestFileRoles: file.StaticEvidence is not null).ConfigureAwait(false);
+        if (!JuliusScoringEngine.TryGetModelEstimate(answer, out double score, out double confidence))
+        {
+            throw new InvalidDataException("No usable metadata estimate.");
+        }
+
+        return new LaunchDecisionEvidence(score, confidence, file.StaticEvidence is not null
+            ? LaunchProfile.ReadRoles(answer.BehaviorProbabilities) : null);
+    }
+
+    public static string DescribeLaunch(LaunchFileEvidence file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        string size = file.SizeBytes switch
+        {
+            < 1024 * 1024 => "small",
+            < 32 * 1024 * 1024 => "medium",
+            _ => "large",
+        };
+        string context = string.Create(CultureInfo.InvariantCulture,
+            $"host_copy kind={file.ImageKind} signature={file.Signature} size={size} installer_name_hint={(file.InstallerNameHint ? 1 : 0)} execution_identity=unconfirmed reputation=unknown\n");
+        if (file.StaticEvidence is { } metadata)
+        {
+            context += string.Create(CultureInfo.InvariantCulture,
+                $"host_static suffix_hint={metadata.Suffix} header_hint={metadata.Header} scope={metadata.Status}");
+            if (metadata is { Status: LaunchInspectionStatus.SectionTable, Pe: { } pe })
+            {
+                context += string.Create(CultureInfo.InvariantCulture,
+                    $" declared_sections={pe.Sections} executable={pe.ExecutableSections} writable_executable={pe.WritableExecutableSections} dll_flag={Flag(pe.Dll)} clr_directory={Flag(pe.ClrDirectoryDeclared)} entry_in_executable_section={Flag(pe.EntryInExecutableSection)}");
+            }
+            else if (metadata is { Status: LaunchInspectionStatus.Lexical, Script: { } terms })
+            {
+                context += string.Create(CultureInfo.InvariantCulture,
+                    $" literal_terms_only content_read={Flag(terms.ContentRead)} content_write={Flag(terms.ContentWrite)} web_request={Flag(terms.WebRequest)} process_start={Flag(terms.ProcessStart)} archive={Flag(terms.Archive)}");
+            }
+
+            context += " (weak file hints, no actions established)\n";
+        }
+
+        if (file.Container is not { } container)
+        {
+            return context;
+        }
+
+        // Directory markers describe the guest's inspection of the copy. They
+        // do not imply that a nested document opened or that a macro ran.
+        string entries = container.EntryCount is >= 0 and <= LaunchContainerEvidence.MaxEntries
+            ? container.EntryCount.Value.ToString(CultureInfo.InvariantCulture)
+            : "?";
+        return context + string.Create(CultureInfo.InvariantCulture,
+            $"guest_metadata_unverified kind={container.Kind} status={container.Status} entries={entries} nested_hint={Flag(container.HasNestedArchive)} macro_project_hint={Flag(container.HasMacroProject)} encryption_flag={Flag(container.HasEncryptedEntry)}\n");
+
+        static string Flag(bool? value) => value switch { true => "1", false => "0", null => "?" };
+    }
+
+    private async Task<JuliusModelAnswer> QueryDecisionCoreAsync(
+        ModelProfileRecord profile,
+        string decisionInputPrompt,
+        string? proxyUrl,
+        bool allowPrivateLanProxy,
+        bool includeBehavior,
+        CancellationToken cancellationToken,
+        bool requestFileRoles = false)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentException.ThrowIfNullOrWhiteSpace(decisionInputPrompt);
@@ -226,7 +316,7 @@ public sealed class ModelProtocolClients
                 endpointUri,
                 useOpenAiDecisions,
                 decisionInputPrompt,
-                includeAllRadarQuestions: true);
+                includeAllRadarQuestions: includeBehavior, metadataOnly: !includeBehavior, requestFileRoles: requestFileRoles);
 
             using HttpResponseMessage response = await client.SendAsync(
                 request,
@@ -239,7 +329,7 @@ public sealed class ModelProtocolClients
                 timeoutCts.Token).ConfigureAwait(false);
 
             EnsureSuccessOrThrowSanitized(response.StatusCode, responseBytes, profile.Protocol, profile.ApiKey);
-            return ParseDecisionResponse(responseBytes);
+            return ParseDecisionResponse(responseBytes, !includeBehavior);
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
@@ -563,21 +653,24 @@ public sealed class ModelProtocolClients
         return HardenedModelHttpHandler.CreateClient(options, Timeout.InfiniteTimeSpan);
     }
 
-    private static HttpRequestMessage BuildDecisionRequest(
+    internal static HttpRequestMessage BuildDecisionRequest(
         ModelProfileRecord profile,
         string modelId,
         Uri endpointUri,
         bool useOpenAiDecisions,
         string inputPrompt,
-        bool includeAllRadarQuestions)
+        bool includeAllRadarQuestions,
+        bool metadataOnly = false,
+        bool requestFileRoles = false)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, endpointUri);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
+        bool roles = metadataOnly && requestFileRoles;
         if (profile.Protocol == ModelProtocolKind.GeminiDecisions)
         {
             ApplyHeaderIfNotEmpty(request, "x-goog-api-key", profile.ApiKey);
-            var questions = BuildDecisionQuestionMap(includeAllRadarQuestions);
+            var questions = BuildDecisionQuestionMap(includeAllRadarQuestions, metadataOnly, roles);
             var payload = new GeminiDecisionsRequestWire(modelId, inputPrompt, questions);
             request.Content = SerializeJsonContent(payload, DetectionWireJsonContext.Default.GeminiDecisionsRequestWire);
             return request;
@@ -587,79 +680,87 @@ public sealed class ModelProtocolClients
 
         if (useOpenAiDecisions)
         {
-            var questions = BuildOpenAiDecisionQuestionList(includeAllRadarQuestions);
+            var questions = BuildOpenAiDecisionQuestionList(includeAllRadarQuestions, metadataOnly, roles);
             var payload = new OpenAiDecisionsRequestWire(
                 modelId,
                 inputPrompt,
-                DefaultOpenAiDecisionsCacheKey,
+                roles ? "sandvisor-launch-v2" : metadataOnly ? "sandvisor-launch-v1" : DefaultOpenAiDecisionsCacheKey,
                 questions);
             request.Content = SerializeJsonContent(payload, DetectionWireJsonContext.Default.OpenAiDecisionsRequestWire);
             return request;
         }
 
         // Native JEV /v1/systemone uses "state" + object-map "questions" with "noul"/"choice".
-        var systemOneQuestions = BuildDecisionQuestionMap(includeAllRadarQuestions);
+        var systemOneQuestions = BuildDecisionQuestionMap(includeAllRadarQuestions, metadataOnly, roles);
         var systemOnePayload = new JevSystemOneRequestWire(modelId, inputPrompt, systemOneQuestions);
         request.Content = SerializeJsonContent(systemOnePayload, DetectionWireJsonContext.Default.JevSystemOneRequestWire);
         return request;
     }
 
-    private static Dictionary<string, DecisionQuestionSpec> BuildDecisionQuestionMap(bool includeAllRadarQuestions)
+    private static Dictionary<string, DecisionQuestionSpec> BuildDecisionQuestionMap(
+        bool includeAllRadarQuestions, bool metadataOnly, bool roles)
     {
-        var map = new Dictionary<string, DecisionQuestionSpec>(includeAllRadarQuestions ? 13 : 1, StringComparer.Ordinal)
+        var map = new Dictionary<string, DecisionQuestionSpec>(
+            includeAllRadarQuestions ? 1 + JuliusTaxonomy.SupportedQuestions.Count : 1, StringComparer.Ordinal)
         {
             ["risk_level"] = new DecisionQuestionSpec(
                 Type: "choice",
-                Instructions: "Classify overall sandbox runtime risk level.",
-                Criteria: s_riskLevelCriteria),
+                Instructions: metadataOnly ? LaunchQuestion : RiskQuestion,
+                Criteria: metadataOnly ? s_launchCriteria : s_riskLevelCriteria),
         };
+
+        if (roles)
+        {
+            foreach (LaunchProfile.RoleQuestion question in LaunchProfile.Questions)
+            {
+                map.Add(question.Key, new DecisionQuestionSpec(Type: "noul", Instructions: question.Question));
+            }
+        }
 
         if (!includeAllRadarQuestions)
         {
             return map;
         }
 
-        for (int i = 0; i < s_benignAxisQuestions.Length; i++)
+        foreach (JuliusFacetQuestion question in JuliusTaxonomy.SupportedQuestions)
         {
-            (string key, _, string prompt) = s_benignAxisQuestions[i];
-            map[key] = new DecisionQuestionSpec(Type: "noul", Instructions: prompt);
-        }
-
-        for (int i = 0; i < s_maliciousAxisQuestions.Length; i++)
-        {
-            (string key, _, string prompt) = s_maliciousAxisQuestions[i];
-            map[key] = new DecisionQuestionSpec(Type: "noul", Instructions: prompt);
+            map.Add(question.QuestionKey, new DecisionQuestionSpec(Type: "noul", Instructions: question.Prompt));
         }
 
         return map;
     }
 
-    private static List<OpenAiDecisionQuestionSpec> BuildOpenAiDecisionQuestionList(bool includeAllRadarQuestions)
+    private static List<OpenAiDecisionQuestionSpec> BuildOpenAiDecisionQuestionList(
+        bool includeAllRadarQuestions, bool metadataOnly, bool roles)
     {
-        var list = new List<OpenAiDecisionQuestionSpec>(includeAllRadarQuestions ? 13 : 1)
+        var list = new List<OpenAiDecisionQuestionSpec>(
+            includeAllRadarQuestions ? 1 + JuliusTaxonomy.SupportedQuestions.Count : 1)
         {
             new(
                 Name: "risk_level",
                 Type: "choice",
-                Instructions: "Classify overall sandbox runtime risk level.",
-                Choices: s_openAiRiskLevelChoices),
+                Instructions: metadataOnly ? LaunchQuestion : RiskQuestion,
+                Choices: metadataOnly ? s_openAiLaunchChoices : s_openAiRiskLevelChoices),
         };
+
+        if (roles)
+        {
+            foreach (LaunchProfile.RoleQuestion question in LaunchProfile.Questions)
+            {
+                list.Add(new OpenAiDecisionQuestionSpec(
+                    Name: question.Key, Type: "predicate", Instructions: question.Question));
+            }
+        }
 
         if (!includeAllRadarQuestions)
         {
             return list;
         }
 
-        for (int i = 0; i < s_benignAxisQuestions.Length; i++)
+        foreach (JuliusFacetQuestion question in JuliusTaxonomy.SupportedQuestions)
         {
-            (string key, _, string prompt) = s_benignAxisQuestions[i];
-            list.Add(new OpenAiDecisionQuestionSpec(Name: key, Type: "predicate", Instructions: prompt));
-        }
-
-        for (int i = 0; i < s_maliciousAxisQuestions.Length; i++)
-        {
-            (string key, _, string prompt) = s_maliciousAxisQuestions[i];
-            list.Add(new OpenAiDecisionQuestionSpec(Name: key, Type: "predicate", Instructions: prompt));
+            list.Add(new OpenAiDecisionQuestionSpec(
+                Name: question.QuestionKey, Type: "predicate", Instructions: question.Prompt));
         }
 
         return list;
@@ -974,315 +1075,359 @@ public sealed class ModelProtocolClients
         return ExtractGeminiGenerateContent(bytes);
     }
 
-    public static JuliusModelAnswer ParseDecisionResponse(ReadOnlySpan<byte> responseBytes)
+    public static JuliusModelAnswer ParseDecisionResponse(ReadOnlySpan<byte> responseBytes) =>
+        ParseDecisionResponse(responseBytes, false);
+
+    private static JuliusModelAnswer ParseDecisionResponse(ReadOnlySpan<byte> responseBytes, bool metadataOnly)
     {
-        using JsonDocument doc = JsonDocument.Parse(responseBytes.ToArray());
-        JsonElement root = doc.RootElement;
-        if (root.ValueKind != JsonValueKind.Object)
+        try
         {
-            throw new InvalidDataException("Decision response root must be a JSON object.");
+            using JsonDocument doc = JsonDocument.Parse(responseBytes.ToArray());
+            return ParseDecisionAnswers(doc.RootElement, metadataOnly);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // Malformed JSON or invalid UTF-8 can include untrusted text in the decoder exception.
+            throw new InvalidDataException("Decision response contains invalid JSON or text.");
+        }
+    }
+
+    private static JuliusModelAnswer ParseDecisionAnswers(JsonElement root, bool metadataOnly)
+    {
+        if (IsUnavailable(root))
+        {
+            throw new InvalidDataException("Decision provider blocked the response or reported an error.");
         }
 
-        if (!root.TryGetProperty("answers", out JsonElement answersElement))
+        if (root.ValueKind != JsonValueKind.Object
+            || CountFields(root, out JsonElement answers, "answers", "results") != 1
+            || answers.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array))
         {
-            if (root.TryGetProperty("results", out JsonElement resultsElement))
+            throw new InvalidDataException("Decision response requires one 'answers' or 'results' object or array.");
+        }
+
+        Dictionary<string, JsonElement> indexed = IndexDecisionAnswers(answers);
+        if (!indexed.TryGetValue("risk_level", out JsonElement risk))
+        {
+            throw new InvalidDataException("Decision response is missing 'risk_level'.");
+        }
+
+        if (risk.ValueKind == JsonValueKind.Undefined)
+        {
+            throw new InvalidDataException("Decision response contains duplicate or ambiguous 'risk_level' answers.");
+        }
+
+        if (IsUnavailable(risk))
+        {
+            throw new InvalidDataException("Decision provider blocked 'risk_level' or reported an error.");
+        }
+
+        if (risk.ValueKind == JsonValueKind.String
+            || (risk.ValueKind == JsonValueKind.Object
+                && CountFields(risk, out _, "choice", "value", "answer") != 0
+                && CountFields(risk, out _, "probabilities", "distribution", "scores",
+                    "benign", "low_risk", "suspicious", "malicious") == 0))
+        {
+            throw new InvalidDataException("Decision 'risk_level' supplied only a choice without probabilities.");
+        }
+
+        Span<double> probabilities = stackalloc double[4];
+        if (!MatchesAnswerType(risk, binary: false) || !TryReadDistribution(risk, probabilities))
+        {
+            throw new InvalidDataException(
+                "Decision 'risk_level' requires four unique named probabilities in [0, 1] totaling one.");
+        }
+
+        var benign = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var malicious = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var behavior = new Dictionary<string, double>(StringComparer.Ordinal);
+        if (metadataOnly)
+        {
+            foreach (LaunchProfile.RoleQuestion role in LaunchProfile.Questions)
             {
-                answersElement = resultsElement;
-            }
-            else
-            {
-                throw new InvalidDataException("Decision response is missing 'answers'.");
+                if (indexed.TryGetValue(role.Key, out JsonElement item)
+                    && TryParseBinaryProbability(item, role.Key, out double likelihood))
+                {
+                    behavior.Add(role.Key, likelihood);
+                }
             }
         }
 
-        var answersByName = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
-        if (answersElement.ValueKind == JsonValueKind.Object)
+        foreach (JuliusFacetQuestion question in JuliusTaxonomy.SupportedQuestions)
         {
-            foreach (JsonProperty prop in answersElement.EnumerateObject())
+            if (indexed.TryGetValue(question.QuestionKey, out JsonElement answer)
+                && TryParseBinaryProbability(answer, question.QuestionKey, out double probability))
             {
-                answersByName[prop.Name] = prop.Value;
+                question.SelectMap(benign, malicious, behavior).Add(question.AxisKey, probability);
             }
         }
-        else if (answersElement.ValueKind == JsonValueKind.Array)
+
+        return new JuliusModelAnswer(
+            BenignProbability: probabilities[0],
+            LowRiskProbability: probabilities[1],
+            SuspiciousProbability: probabilities[2],
+            MaliciousProbability: probabilities[3],
+            BenignAxisProbabilities: benign,
+            MaliciousAxisProbabilities: malicious,
+            BehaviorProbabilities: behavior.Count == 0 ? null : behavior);
+    }
+
+    private static Dictionary<string, JsonElement> IndexDecisionAnswers(JsonElement answers)
+    {
+        // Gemini and SystemOne use a map. OpenAI-compatible gateways also return named arrays.
+        var indexed = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        if (answers.ValueKind == JsonValueKind.Object)
         {
-            foreach (JsonElement item in answersElement.EnumerateArray())
+            foreach (JsonProperty property in answers.EnumerateObject())
+            {
+                AddAnswer(property.Name, property.Value);
+            }
+        }
+        else
+        {
+            foreach (JsonElement item in answers.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object)
                 {
                     continue;
                 }
 
-                if (TryGetStringProperty(item, "name", out string? name)
-                    || TryGetStringProperty(item, "id", out name)
-                    || TryGetStringProperty(item, "question", out name))
+                int count = CountFields(item, out JsonElement name, "name", "id", "question");
+                if (count == 1 && name.ValueKind == JsonValueKind.String)
                 {
-                    if (!string.IsNullOrWhiteSpace(name))
+                    AddAnswer(name.GetString()!, item);
+                }
+                else if (count > 1)
+                {
+                    // An ambiguous item invalidates every question it purports to answer.
+                    foreach (JsonProperty field in item.EnumerateObject())
                     {
-                        answersByName[name] = item;
+                        if (field.Name is "name" or "id" or "question" && field.Value.ValueKind == JsonValueKind.String)
+                        {
+                            AddAnswer(field.Value.GetString()!, default);
+                        }
                     }
+                }
+            }
+        }
+
+        return indexed;
+
+        void AddAnswer(string name, JsonElement answer)
+        {
+            name = name.Trim();
+            if (!indexed.TryAdd(name, answer))
+            {
+                // Keep duplicates invalid even if a later value is well-formed.
+                indexed[name] = default;
+            }
+        }
+    }
+
+    private static bool IsUnavailable(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty field in element.EnumerateObject())
+            {
+                if (field.Name is "blocked" or "error" && field.Value.ValueKind is not (JsonValueKind.False or JsonValueKind.Null))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesAnswerType(JsonElement answer, bool binary)
+    {
+        if (answer.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        // Gateways can omit the discriminator. An explicit type must match the requested question.
+        int count = CountFields(answer, out JsonElement type, "type");
+        return count == 0 || (count == 1 && type.ValueKind == JsonValueKind.String
+            && (binary ? type.ValueEquals("noul") || type.ValueEquals("predicate") : type.ValueEquals("choice")));
+    }
+
+    private static bool TryParseBinaryProbability(JsonElement answer, string questionKey, out double probability)
+    {
+        if (TryReadProbability(answer, out probability))
+        {
+            return true;
+        }
+
+        if (IsUnavailable(answer) || !MatchesAnswerType(answer, binary: true))
+        {
+            return false;
+        }
+
+        int names = CountFields(answer, out JsonElement name, "name", "id", "question");
+        int confidences = CountFields(answer, out JsonElement confidence, "confidence");
+        if (names > 1 || (names == 1 && (name.ValueKind != JsonValueKind.String
+                || !string.Equals(name.GetString()?.Trim(), questionKey, StringComparison.OrdinalIgnoreCase)))
+            || confidences > 1 || (confidences == 1 && !TryReadProbability(confidence, out _)))
+        {
+            return false;
+        }
+
+        // True/false and yes/no are distributions, even if one entry is missing.
+        // A Boolean winner conveys no probability. Never rescue an ambiguous answer with confidence.
+        if (CountFields(answer, out _, "probabilities", "distribution", "scores", "true", "false", "yes", "no") != 0)
+        {
+            Span<double> pair = stackalloc double[2];
+            if (CountFields(answer, out _, "noul", "predicate", "probability", "score", "p_true") != 0
+                || !TryReadDistribution(answer, pair))
+            {
+                return false;
+            }
+
+            probability = pair[0];
+            int winners = CountFields(answer, out JsonElement winner, "value", "answer", "choice");
+            return winners == 0 || (winners == 1 && winner.ValueKind switch
+            {
+                JsonValueKind.True => pair[0] >= pair[1],
+                JsonValueKind.False => pair[1] >= pair[0],
+                _ => false,
+            });
+        }
+
+        return CountFields(answer, out _, "choice", "answer") == 0
+            && CountFields(answer, out JsonElement scalar,
+                "noul", "predicate", "probability", "score", "p_true", "value") == 1
+            && TryReadProbability(scalar, out probability);
+    }
+
+    private static bool TryReadDistribution(JsonElement answer, Span<double> probabilities)
+    {
+        bool binary = probabilities.Length == 2;
+        int wrappers = CountFields(answer, out JsonElement distribution, "probabilities", "distribution", "scores");
+        if (wrappers > 1)
+        {
+            return false;
+        }
+
+        if (wrappers == 0)
+        {
+            distribution = answer;
+        }
+        else if (binary
+            ? CountFields(answer, out _, "true", "false", "yes", "no") != 0
+            : CountFields(answer, out _, "benign", "low_risk", "suspicious", "malicious") != 0)
+        {
+            return false;
+        }
+
+        probabilities.Fill(-1);
+        if (distribution.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty property in distribution.EnumerateObject())
+            {
+                if (wrappers == 0 && property.Name is "name" or "id" or "question" or "type" or "error" or "blocked"
+                    or "choice" or "answer" or "value" or "confidence" or "probability")
+                {
+                    continue;
+                }
+
+                if (!TryAddProbability(probabilities, property.Name, property.Value))
+                {
+                    return false;
+                }
+            }
+        }
+        else if (distribution.ValueKind == JsonValueKind.Array && distribution.GetArrayLength() == probabilities.Length)
+        {
+            foreach (JsonElement item in distribution.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object || IsUnavailable(item)
+                    || CountFields(item, out JsonElement label, "value", "choice", "label") != 1
+                    || CountFields(item, out JsonElement number, "probability", "score") != 1)
+                {
+                    return false;
+                }
+
+                string? name = label.ValueKind switch
+                {
+                    JsonValueKind.String => label.GetString(),
+                    JsonValueKind.True => "true",
+                    JsonValueKind.False => "false",
+                    _ => null,
+                };
+                if (name is null || !TryAddProbability(probabilities, name, number))
+                {
+                    return false;
                 }
             }
         }
         else
         {
-            throw new InvalidDataException("Decision response 'answers' must be a JSON object or array.");
+            return false;
         }
 
-        if (!answersByName.TryGetValue("risk_level", out JsonElement riskElement))
+        double sum = 0;
+        foreach (double value in probabilities)
         {
-            throw new InvalidDataException("Decision response is missing 'risk_level' answer.");
-        }
-
-        (double pBenign, double pLowRisk, double pSuspicious, double pMalicious) = ParseRiskLevelProbabilities(riskElement);
-
-        var benignProbs = new Dictionary<string, double>(s_benignAxisQuestions.Length, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < s_benignAxisQuestions.Length; i++)
-        {
-            (string qKey, string axisKey, _) = s_benignAxisQuestions[i];
-            if (answersByName.TryGetValue(qKey, out JsonElement axisEl)
-                && TryParseBinaryProbability(axisEl, out double prob))
+            if (value < 0)
             {
-                benignProbs[axisKey] = prob;
+                return false;
             }
+
+            sum += value;
         }
 
-        var maliciousProbs = new Dictionary<string, double>(s_maliciousAxisQuestions.Length, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < s_maliciousAxisQuestions.Length; i++)
+        // Independent rounding to four decimal places costs at most 0.00005 per class.
+        // Allow a small floating-point margin and normalize only after validating the whole reply.
+        if (Math.Abs(sum - 1) > (probabilities.Length * 0.00005) + 0.00001)
         {
-            (string qKey, string axisKey, _) = s_maliciousAxisQuestions[i];
-            if (answersByName.TryGetValue(qKey, out JsonElement axisEl)
-                && TryParseBinaryProbability(axisEl, out double prob))
-            {
-                maliciousProbs[axisKey] = prob;
-            }
+            return false;
         }
 
-        return new JuliusModelAnswer(
-            BenignProbability: pBenign,
-            LowRiskProbability: pLowRisk,
-            SuspiciousProbability: pSuspicious,
-            MaliciousProbability: pMalicious,
-            BenignAxisProbabilities: benignProbs,
-            MaliciousAxisProbabilities: maliciousProbs);
+        for (int i = 0; i < probabilities.Length; i++)
+        {
+            probabilities[i] /= sum;
+        }
+
+        return true;
     }
 
-    private static (double Benign, double LowRisk, double Suspicious, double Malicious) ParseRiskLevelProbabilities(
-        JsonElement riskElement)
+    private static bool TryAddProbability(Span<double> probabilities, string label, JsonElement number)
     {
-        if (riskElement.ValueKind == JsonValueKind.Object)
+        int index = (probabilities.Length, label.Trim().ToLowerInvariant()) switch
         {
-            if (riskElement.TryGetProperty("probabilities", out JsonElement probsEl)
-                || riskElement.TryGetProperty("distribution", out probsEl)
-                || riskElement.TryGetProperty("scores", out probsEl))
-            {
-                if (TryExtractFourClassDistribution(probsEl, out var dist))
-                {
-                    return dist;
-                }
-            }
-
-            if (TryExtractFourClassDistribution(riskElement, out var directDist))
-            {
-                return directDist;
-            }
-
-            // Fallback when a gateway returns only winning choice + optional confidence/probability.
-            if (TryGetStringProperty(riskElement, "choice", out string? choice)
-                || TryGetStringProperty(riskElement, "value", out choice)
-                || TryGetStringProperty(riskElement, "answer", out choice))
-            {
-                double conf = TryGetDoubleProperty(riskElement, "probability", out double p)
-                    || TryGetDoubleProperty(riskElement, "confidence", out p)
-                    ? Math.Clamp(p, 0.25, 0.99)
-                    : 0.75;
-                return BuildChoiceFallbackDistribution(choice, conf);
-            }
-        }
-        else if (riskElement.ValueKind == JsonValueKind.String)
-        {
-            return BuildChoiceFallbackDistribution(riskElement.GetString(), 0.75);
-        }
-
-        throw new InvalidDataException("Unable to parse 'risk_level' probabilities from decision response.");
-    }
-
-    private static bool TryExtractFourClassDistribution(
-        JsonElement element,
-        out (double Benign, double LowRisk, double Suspicious, double Malicious) distribution)
-    {
-        distribution = default;
-
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            bool hasBenign = TryGetDoubleProperty(element, "benign", out double p0);
-            bool hasLowRisk = TryGetDoubleProperty(element, "low_risk", out double p1);
-            bool hasSusp = TryGetDoubleProperty(element, "suspicious", out double p2);
-            bool hasMal = TryGetDoubleProperty(element, "malicious", out double p3);
-
-            if (hasBenign || hasLowRisk || hasSusp || hasMal)
-            {
-                distribution = NormalizeFourClass(p0, p1, p2, p3);
-                return true;
-            }
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            // OpenAI Decisions API returns probabilities as an array of { "value": "...", "probability": 0.0 } objects.
-            double p0 = 0.0;
-            double p1 = 0.0;
-            double p2 = 0.0;
-            double p3 = 0.0;
-            bool matchedNamed = false;
-            foreach (JsonElement item in element.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object)
-                {
-                    continue;
-                }
-
-                if ((TryGetStringProperty(item, "value", out string? label)
-                    || TryGetStringProperty(item, "choice", out label)
-                    || TryGetStringProperty(item, "label", out label))
-                    && (TryGetDoubleProperty(item, "probability", out double prob)
-                        || TryGetDoubleProperty(item, "score", out prob)))
-                {
-                    switch ((label ?? string.Empty).Trim().ToLowerInvariant())
-                    {
-                        case "benign":
-                            p0 = prob;
-                            matchedNamed = true;
-                            break;
-                        case "low_risk":
-                            p1 = prob;
-                            matchedNamed = true;
-                            break;
-                        case "suspicious":
-                            p2 = prob;
-                            matchedNamed = true;
-                            break;
-                        case "malicious":
-                            p3 = prob;
-                            matchedNamed = true;
-                            break;
-                    }
-                }
-            }
-
-            if (matchedNamed)
-            {
-                distribution = NormalizeFourClass(p0, p1, p2, p3);
-                return true;
-            }
-
-            if (element.GetArrayLength() == 4)
-            {
-                double[] vals = new double[4];
-                int idx = 0;
-                foreach (JsonElement item in element.EnumerateArray())
-                {
-                    if (!TryReadDouble(item, out vals[idx++]))
-                    {
-                        return false;
-                    }
-                }
-
-                distribution = NormalizeFourClass(vals[0], vals[1], vals[2], vals[3]);
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static (double Benign, double LowRisk, double Suspicious, double Malicious) BuildChoiceFallbackDistribution(
-        string? choice,
-        double topProbability)
-    {
-        double remainder = (1.0 - topProbability) / 3.0;
-        return (choice ?? string.Empty).Trim().ToLowerInvariant() switch
-        {
-            "benign" => (topProbability, remainder, remainder, remainder),
-            "low_risk" => (remainder, topProbability, remainder, remainder),
-            "suspicious" => (remainder, remainder, topProbability, remainder),
-            "malicious" => (remainder, remainder, remainder, topProbability),
-            _ => (0.25, 0.25, 0.25, 0.25),
+            (4, "benign") or (2, "true" or "yes") => 0,
+            (4, "low_risk") or (2, "false" or "no") => 1,
+            (4, "suspicious") => 2,
+            (4, "malicious") => 3,
+            _ => -1,
         };
+        return index >= 0 && probabilities[index] < 0 && TryReadProbability(number, out probabilities[index]);
     }
 
-    private static (double Benign, double LowRisk, double Suspicious, double Malicious) NormalizeFourClass(
-        double p0,
-        double p1,
-        double p2,
-        double p3)
+    private static bool TryReadProbability(JsonElement number, out double value)
     {
-        double a = double.IsFinite(p0) && p0 > 0.0 ? p0 : 0.0;
-        double b = double.IsFinite(p1) && p1 > 0.0 ? p1 : 0.0;
-        double c = double.IsFinite(p2) && p2 > 0.0 ? p2 : 0.0;
-        double d = double.IsFinite(p3) && p3 > 0.0 ? p3 : 0.0;
-        double sum = a + b + c + d;
-        if (sum <= 0.0)
-        {
-            return (0.25, 0.25, 0.25, 0.25);
-        }
-
-        return (a / sum, b / sum, c / sum, d / sum);
+        value = 0;
+        return number.ValueKind == JsonValueKind.Number && number.TryGetDouble(out value)
+            && double.IsFinite(value) && value is >= 0 and <= 1;
     }
 
-    private static bool TryParseBinaryProbability(JsonElement element, out double probability)
+    // JsonElement.TryGetProperty silently selects the last duplicate. Count all equivalent spellings.
+    private static int CountFields(JsonElement item, out JsonElement value, params ReadOnlySpan<string> names)
     {
-        probability = 0.0;
-
-        if (TryReadDouble(element, out double scalar))
+        int count = 0;
+        value = default;
+        foreach (JsonProperty property in item.EnumerateObject())
         {
-            probability = Math.Clamp(scalar, 0.0, 1.0);
-            return true;
-        }
-
-        if (element.ValueKind == JsonValueKind.True)
-        {
-            probability = 1.0;
-            return true;
-        }
-
-        if (element.ValueKind == JsonValueKind.False)
-        {
-            probability = 0.0;
-            return true;
-        }
-
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            if (TryGetDoubleProperty(element, "noul", out double val)
-                || TryGetDoubleProperty(element, "predicate", out val)
-                || TryGetDoubleProperty(element, "probability", out val)
-                || TryGetDoubleProperty(element, "score", out val)
-                || TryGetDoubleProperty(element, "yes", out val)
-                || TryGetDoubleProperty(element, "true", out val)
-                || TryGetDoubleProperty(element, "p_true", out val)
-                || TryGetDoubleProperty(element, "value", out val))
+            if (names.Contains(property.Name))
             {
-                probability = Math.Clamp(val, 0.0, 1.0);
-                return true;
-            }
-
-            if (element.TryGetProperty("probabilities", out JsonElement nested)
-                && nested.ValueKind == JsonValueKind.Object
-                && (TryGetDoubleProperty(nested, "true", out val)
-                    || TryGetDoubleProperty(nested, "yes", out val)))
-            {
-                probability = Math.Clamp(val, 0.0, 1.0);
-                return true;
-            }
-
-            if (element.TryGetProperty("value", out JsonElement boolVal)
-                && boolVal.ValueKind is JsonValueKind.True or JsonValueKind.False)
-            {
-                probability = boolVal.ValueKind == JsonValueKind.True ? 1.0 : 0.0;
-                return true;
+                value = property.Value;
+                count++;
             }
         }
 
-        return false;
+        return count;
     }
 
     private static string ExtractOpenAiChatContent(byte[] responseBytes)
@@ -1323,28 +1468,55 @@ public sealed class ModelProtocolClients
 
     private static string ExtractOpenAiResponsesContent(byte[] responseBytes)
     {
-        using JsonDocument doc = JsonDocument.Parse(responseBytes);
+        using JsonDocument doc = JsonDocument.Parse(responseBytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
         JsonElement root = doc.RootElement;
 
-        if (TryGetStringProperty(root, "output_text", out string? topLevelText)
-            && !string.IsNullOrWhiteSpace(topLevelText))
+        // Some compatible gateways omit the status and type tags. An explicit nonterminal
+        // status must never yield a report, even if the truncated output happens to parse.
+        static bool MatchesIfPresent(JsonElement item, string property, string expected) =>
+            !item.TryGetProperty(property, out JsonElement value)
+            || (value.ValueKind == JsonValueKind.String && value.ValueEquals(expected));
+
+        if (root.ValueKind != JsonValueKind.Object || !MatchesIfPresent(root, "status", "completed")
+            || (root.TryGetProperty("error", out JsonElement error) && error.ValueKind != JsonValueKind.Null)
+            || (root.TryGetProperty("incomplete_details", out JsonElement details) && details.ValueKind != JsonValueKind.Null))
         {
-            return topLevelText;
+            throw new InvalidDataException("OpenAI Responses did not finish the report.");
         }
 
-        if (root.TryGetProperty("output", out JsonElement output)
-            && output.ValueKind == JsonValueKind.Array)
+        // Prefer typed output. A convenience string cannot override an incomplete message
+        // or substitute for a final answer when the output contains only reasoning or tools.
+        if (!root.TryGetProperty("output", out JsonElement output))
+        {
+            if (TryGetStringProperty(root, "output_text", out string? text) && !string.IsNullOrWhiteSpace(text))
+            {
+                return text;
+            }
+        }
+        else if (output.ValueKind == JsonValueKind.Array)
         {
             var sb = new StringBuilder();
             foreach (JsonElement item in output.EnumerateArray())
             {
-                if (item.TryGetProperty("content", out JsonElement contentArray)
-                    && contentArray.ValueKind == JsonValueKind.Array)
+                if (item.ValueKind != JsonValueKind.Object || !MatchesIfPresent(item, "type", "message")
+                    || !MatchesIfPresent(item, "role", "assistant")
+                    || (item.TryGetProperty("phase", out JsonElement phase) && phase.ValueKind != JsonValueKind.Null
+                        && (phase.ValueKind != JsonValueKind.String || !phase.ValueEquals("final_answer"))))
                 {
-                    foreach (JsonElement contentItem in contentArray.EnumerateArray())
+                    continue;
+                }
+
+                if (!MatchesIfPresent(item, "status", "completed"))
+                {
+                    throw new InvalidDataException("OpenAI Responses returned an incomplete report message.");
+                }
+
+                if (item.TryGetProperty("content", out JsonElement parts) && parts.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement part in parts.EnumerateArray())
                     {
-                        if (TryGetStringProperty(contentItem, "text", out string? partText)
-                            && !string.IsNullOrWhiteSpace(partText))
+                        if (part.ValueKind == JsonValueKind.Object && MatchesIfPresent(part, "type", "output_text")
+                            && TryGetStringProperty(part, "text", out string? partText))
                         {
                             sb.Append(partText);
                         }
@@ -1400,7 +1572,7 @@ public sealed class ModelProtocolClients
 
     private static string ExtractGeminiGenerateContent(byte[] responseBytes)
     {
-        using JsonDocument doc = JsonDocument.Parse(responseBytes);
+        using JsonDocument doc = JsonDocument.Parse(responseBytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
         JsonElement root = doc.RootElement;
 
         if (root.TryGetProperty("candidates", out JsonElement candidates)
@@ -1408,14 +1580,25 @@ public sealed class ModelProtocolClients
             && candidates.GetArrayLength() > 0)
         {
             JsonElement first = candidates[0];
+            if (first.ValueKind != JsonValueKind.Object
+                || (first.TryGetProperty("finishReason", out JsonElement reason)
+                    && (reason.ValueKind != JsonValueKind.String || !reason.ValueEquals("STOP"))))
+            {
+                throw new InvalidDataException("Gemini did not finish the report.");
+            }
+
             if (first.TryGetProperty("content", out JsonElement content)
+                && content.ValueKind == JsonValueKind.Object
                 && content.TryGetProperty("parts", out JsonElement parts)
                 && parts.ValueKind == JsonValueKind.Array)
             {
                 var sb = new StringBuilder();
                 foreach (JsonElement part in parts.EnumerateArray())
                 {
-                    if (TryGetStringProperty(part, "text", out string? text) && text is not null)
+                    // Only final answer parts may reach the report parser or retained history.
+                    if (part.ValueKind == JsonValueKind.Object
+                        && (!part.TryGetProperty("thought", out JsonElement thought) || thought.ValueKind == JsonValueKind.False)
+                        && TryGetStringProperty(part, "text", out string? text) && text is not null)
                     {
                         sb.Append(text);
                     }
@@ -1536,30 +1719,6 @@ public sealed class ModelProtocolClients
             && prop.ValueKind == JsonValueKind.String)
         {
             value = prop.GetString();
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool TryGetDoubleProperty(JsonElement obj, string propertyName, out double value)
-    {
-        value = 0.0;
-        if (obj.ValueKind == JsonValueKind.Object
-            && obj.TryGetProperty(propertyName, out JsonElement prop))
-        {
-            return TryReadDouble(prop, out value);
-        }
-
-        return false;
-    }
-
-    private static bool TryReadDouble(JsonElement element, out double value)
-    {
-        value = 0.0;
-        if (element.ValueKind == JsonValueKind.Number && element.TryGetDouble(out double d) && double.IsFinite(d))
-        {
-            value = d;
             return true;
         }
 

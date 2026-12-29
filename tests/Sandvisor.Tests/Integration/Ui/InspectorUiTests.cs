@@ -4860,6 +4860,291 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
     }
 
     [AvaloniaFact]
+    public async Task InspectorShowsIndependentModelEvidenceAndClearsItWhenUnavailable()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshots = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorStateDocument state = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        List<RunningSandboxInfo> running = CreateSeedRunning();
+        var backend = new RecordingBackendClient(state, running);
+        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "Review", isRunning: true));
+        DateTimeOffset start = DateTimeOffset.UtcNow.AddSeconds(-90);
+        var answer = new JuliusModelAnswer(0.6, 0.25, 0.1, 0.05, new Dictionary<string, double>(),
+            new Dictionary<string, double>(), new Dictionary<string, double>
+            {
+                ["adware"] = 0,
+                ["bundling"] = 0.075,
+                ["browser_change"] = 0.13,
+                ["surveillance"] = 0,
+                ["destructive"] = 0.075,
+                ["storage_utility"] = 0.84,
+                ["graphics_tool"] = 0.0001,
+            });
+        var prepared = new DecisionAuditEntry(4, 93, 100, null, "private-input", 88, "posterior_carry", 72, 0.4, 0.1);
+        var analysis = new DetectionAnalysisResponse(
+            ReviewSandboxId, 1, 1, true, false, 88, 83, 10, DetectionVerdict.Safe, 100, false, null, 15,
+            BenignRadarAxes: [.. DetectionRadarAxes.BenignKeys.Select(k => new DetectionRadarAxisDto(k, 15))],
+            MaliciousRadarAxes: [.. DetectionRadarAxes.MaliciousKeys.Select(k => new DetectionRadarAxisDto(k, 5))],
+            AttckHits: [],
+            Slices:
+            [
+                new(3, start, start.AddSeconds(10), 10, 83, -17, false, null, "decision_model"),
+                new(4, start.AddSeconds(10), start.AddSeconds(15), 15, 88, 5, false, null, "posterior_carry"),
+            ],
+            Findings: [], ActiveDecisionModelName: "Review model", IsUsingOfflineBaseline: false,
+            DecisionAudit: [new(3, 92, 100, null, null, 83, "decision_model", 72, 0.81, 0.2, answer), prepared],
+            LaunchFile: new(LaunchImageKind.PeX64, LaunchSignature.Unknown, 10240, "private-hash", true),
+            LaunchDecision: new(94, 0.73));
+        backend.SetDetectionAnalysis(ReviewSandboxId, analysis);
+
+        var callbacks = new ShellUiCallbacks(
+            ShowToast: static (_, _, _) => { },
+            ShowErrorDialog: static message => Assert.Fail(message),
+            ShowDialog: static _ => { },
+            CloseDialog: static () => { });
+        using var inspector = new InspectorViewModel(backend, callbacks);
+        inspector.UpdateSandboxes(state, running);
+        inspector.SelectSandboxById(ReviewSandboxId);
+        var view = new InspectorAnalysisView { DataContext = inspector };
+        var window = new Window { Content = view, Width = 1160, Height = 700 };
+        window.Show();
+        try
+        {
+            await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+            ItemsControl launch = Assert.IsType<ItemsControl>(view.FindControl<ItemsControl>("AnalysisLaunchEvidence"));
+            ItemsControl model = Assert.IsType<ItemsControl>(view.FindControl<ItemsControl>("AnalysisBehaviorModel"));
+            ItemsControl probabilities = Assert.IsType<ItemsControl>(view.FindControl<ItemsControl>("AnalysisBehaviorProbabilities"));
+            ModelTimelineCanvas history = Assert.IsType<ModelTimelineCanvas>(
+                view.FindControl<ModelTimelineCanvas>("AnalysisModelTimeline"));
+            ScoreTimelineCanvas host = Assert.IsType<ScoreTimelineCanvas>(
+                view.FindControl<ScoreTimelineCanvas>("AnalysisScoreTimeline"));
+            Assert.False(history.IsVisible);
+            Assert.Contains("Earlier model answer", RenderedText(view));
+            Assert.Contains("Using an earlier model answer and host rules", RenderedText(view));
+            Assert.Contains("Evidence sufficiency unknown", RenderedText(view));
+            Assert.Contains("00:05", RenderedText(model));
+            Assert.True(probabilities.IsEffectivelyVisible);
+            Assert.Equal(6, probabilities.ItemCount);
+            Assert.Contains("Potentially unwanted application (PUA)", RenderedText(probabilities));
+            Assert.DoesNotContain("Intrusive ads", RenderedText(probabilities));
+            Assert.DoesNotContain("Graphics tool", RenderedText(probabilities));
+            Assert.Contains("94", RenderedText(launch));
+            Assert.Contains("73%", RenderedText(launch));
+            Assert.Contains("Unknown", RenderedText(launch));
+            Assert.Contains("72", RenderedText(model));
+            Assert.Contains("81%", RenderedText(model));
+            Assert.Contains("00:10", RenderedText(view));
+            Assert.Contains("0%", RenderedText(probabilities));
+            Assert.Contains("7.5%", RenderedText(probabilities));
+            Assert.Contains("Unknown", RenderedText(probabilities));
+            Assert.DoesNotContain(RenderedText(view), text => text?.Contains("private-", StringComparison.Ordinal) == true);
+            CaptureEvidence("available");
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            inspector.RefreshLocalizedText();
+            PumpUi(window);
+            Assert.Contains("证据不足", RenderedText(probabilities));
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            backend.SetDetectionAnalysis(ReviewSandboxId, analysis with
+            {
+                AnalysisRevision = 2,
+                Slices = [analysis.Slices[0], analysis.Slices[1] with { Source = "stale_model" }],
+                DecisionAudit =
+                [
+                    analysis.DecisionAudit![0],
+                    prepared with { Source = "stale_model", ModelSafety = null, ModelConfidence = 0, ModelWeight = 0 },
+                ],
+                LaunchFile = null,
+                LaunchDecision = null,
+            });
+            await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(probabilities.IsVisible);
+            Assert.False(launch.IsVisible);
+            Assert.Empty(RenderedText(model));
+            Assert.True(view.FindControl<TextBlock>("AnalysisNoBehaviorEstimate")!.IsEffectivelyVisible);
+            CaptureEvidence("unavailable");
+
+            // A reopened session has no live audit. Rule floors, carried scores and
+            // stale windows must not be mistaken for fresh provider observations.
+            string key = new('a', 64);
+            var first = new JuliusEstimateDto(45.25, 0.78, key, new Dictionary<string, double>
+            {
+                ["insufficient_evidence"] = 0.1,
+                [DetectionRadarAxes.Ransomware] = 0.02,
+                ["pua"] = 0.86,
+                ["surveillance"] = 0.0001,
+                ["destructive"] = 0,
+            });
+            var limited = new JuliusEstimateDto(61, 0.47, key, new Dictionary<string, double>
+            {
+                ["pua"] = 0.96,
+                ["insufficient_evidence"] = 0.83,
+                ["storage_utility"] = 0.97,
+            }, LimitedCoverage: true);
+            DetectionAnalysisResponse saved = analysis with
+            {
+                AnalysisRevision = 3,
+                DecisionAudit = null,
+                ActiveElapsedSec = 90,
+                HasCoverageGap = true,
+                MaliciousRadarAxes = [.. DetectionRadarAxes.MaliciousKeys.Select(static axis =>
+                    axis == DetectionRadarAxes.Ransomware
+                        ? new DetectionRadarAxisDto(axis, 85, true, 60, 0.02, 8,
+                            RuleIds: ["File.Write", "File.Write", "File.Delete", "File.Rename", "File.Overflow"])
+                        : new DetectionRadarAxisDto(axis, 15))],
+                Slices =
+                [
+                    Sample(3, first with { Probabilities = new Dictionary<string, double>() }),
+                    Sample(4, first),
+                    Sample(5, null) with { Source = "posterior_carry" },
+                    Sample(6, first with { Safety = 58 }),
+                    Sample(7, null),
+                    Sample(8, first with { Safety = 47.5 }),
+                    Sample(9, null),
+                    Sample(10, limited) with { IsPartial = true },
+                    Sample(11, null),
+                ],
+            };
+            backend.SetDetectionAnalysis(ReviewSandboxId, saved);
+            await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(history.IsEffectivelyVisible);
+            Assert.Same(inspector.AnalysisScorePoints, host.Points);
+            int selectedHostIndex = host.SelectedIndex;
+            Assert.Equal(9, inspector.AnalysisScorePoints.Count);
+            IReadOnlyList<InspectorModelPoint> points = Assert.IsAssignableFrom<IReadOnlyList<InspectorModelPoint>>(history.ModelPoints);
+            Assert.Equal(5, points.Count);
+            Assert.Null(points[0].InsufficientEvidence);
+            Assert.True(points[4].IsPartial);
+            Assert.True(points[4].InsufficientEvidence);
+            Assert.Equal(4, history.SelectedIndex);
+            Assert.Equal("01:20", inspector.BehaviorEstimateTime);
+            Assert.Contains("Model answer expired. Host rules apply.", RenderedText(view));
+            Assert.Contains("Latest saved answer", RenderedText(view));
+            Assert.Contains("00:10", RenderedText(model));
+            Assert.Contains("61", RenderedText(model));
+            Assert.Contains("—", RenderedText(model));
+            Assert.Contains("83%", RenderedText(probabilities));
+            Assert.DoesNotContain("96%", RenderedText(probabilities));
+            Assert.Contains("Partial coverage and insufficient evidence", RenderedText(view));
+            string tooltip = inspector.MaliciousRadarAxes.Single(axis => axis.AxisKey == DetectionRadarAxes.Ransomware).Tooltip;
+            Assert.Contains("Host score   85/100", tooltip, StringComparison.Ordinal);
+            Assert.Contains("Rule score   60", tooltip, StringComparison.Ordinal);
+            Assert.Contains("Model probability   2%  (01:00)", tooltip, StringComparison.Ordinal);
+            Assert.Contains("minimum score", tooltip, StringComparison.Ordinal);
+            Assert.Contains("Matched rules\nFile.Write\nFile.Delete\nFile.Rename", tooltip, StringComparison.Ordinal);
+            Assert.DoesNotContain("File.Overflow", tooltip, StringComparison.Ordinal);
+            Assert.DoesNotContain("Matched rules", inspector.BenignRadarAxes[0].Tooltip, StringComparison.Ordinal);
+            Assert.Contains("Selected answer at 01:20   Unknown", tooltip, StringComparison.Ordinal);
+            Assert.DoesNotContain(RenderedText(view), text => text?.Contains(key, StringComparison.Ordinal) == true);
+            CaptureEvidence("limited");
+
+            inspector.StepPreviousModelPointCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(3, history.SelectedIndex);
+            Assert.Equal(selectedHostIndex, host.SelectedIndex);
+            Assert.False(view.FindControl<TextBlock>("AnalysisEstimateWarning")!.IsVisible);
+            Assert.Contains("-10.5", RenderedText(model));
+            Assert.Contains("Unknown", RenderedText(probabilities));
+            Assert.Contains("0%", RenderedText(probabilities));
+            Assert.Contains("<0.1%", RenderedText(probabilities));
+            Assert.Contains("Role", RenderedText(probabilities));
+            Assert.Contains("Harm", RenderedText(probabilities));
+            Assert.Contains("Potentially unwanted application (PUA)", RenderedText(probabilities));
+            Assert.Contains("86%", RenderedText(probabilities));
+            Assert.Contains("Evidence", RenderedText(probabilities));
+            inspector.StepPreviousModelPointCommand.Execute(null);
+            PumpUi(window);
+            Assert.Contains("+12.75", RenderedText(model));
+            CaptureEvidence("history");
+            inspector.StepPreviousModelPointCommand.Execute(null);
+            inspector.StepPreviousModelPointCommand.Execute(null);
+            PumpUi(window);
+            Assert.Contains("Evidence sufficiency unknown", RenderedText(view));
+            Assert.Contains("—", RenderedText(model));
+
+            backend.SetDetectionAnalysis(ReviewSandboxId, saved with
+            {
+                AnalysisRevision = 4,
+                Slices = [Sample(11, null)],
+            });
+            await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(history.IsVisible);
+            Assert.False(probabilities.IsVisible);
+            Assert.Empty(RenderedText(model));
+
+            // A live answer from an older service still needs its collection and
+            // evidence warnings, even when it cannot produce a saved history point.
+            backend.SetDetectionAnalysis(ReviewSandboxId, analysis with
+            {
+                AnalysisRevision = 5,
+                Slices = [analysis.Slices[0] with { IsPartial = true }],
+                DecisionAudit = [analysis.DecisionAudit![0] with
+                {
+                    Answer = answer with { BehaviorProbabilities = limited.Probabilities },
+                }],
+            });
+            await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(history.IsVisible);
+            Assert.Contains("Live model answer", RenderedText(view));
+            Assert.Contains("Partial coverage and insufficient evidence", RenderedText(view));
+
+            backend.SetDetectionAnalysis(ReviewSandboxId, analysis with
+            {
+                AnalysisRevision = 6,
+                DecisionAudit = [analysis.DecisionAudit![0]],
+            });
+            await inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Contains("Earlier model answer", RenderedText(view));
+
+            DetectionSliceDto Sample(int index, JuliusEstimateDto? estimate) => new(
+                index, start.AddSeconds((index - 3) * 10), start.AddSeconds((index - 2) * 10),
+                (index - 2) * 10, 88, 0, false, null, estimate is null ? "stale_model" : "decision_model",
+                ModelEstimate: estimate);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        static IEnumerable<string?> RenderedText(Visual visual) =>
+            visual.GetVisualDescendants().OfType<TextBlock>().Select(static text => text.Text);
+
+        void CaptureEvidence(string condition)
+        {
+            if (string.IsNullOrWhiteSpace(screenshots))
+            {
+                return;
+            }
+
+            foreach (AppThemeMode theme in new[] { AppThemeMode.Light, AppThemeMode.Dark })
+            {
+                global::Sandvisor.App.App.ApplyThemeMode(theme);
+                string prefix = $"inspector-{condition}-{theme}";
+                window.Width = 1160;
+                window.Height = 700;
+                PumpUi(window);
+                view.FindControl<ScrollViewer>("AnalysisLeftScrollViewer")!.ScrollToEnd();
+                view.FindControl<ScrollViewer>("AnalysisRightScrollViewer")!.ScrollToEnd();
+                CaptureIfRequested(window, screenshots, $"{prefix}.png");
+                window.Width = 1920;
+                window.Height = 1080;
+                CaptureIfRequested(window, screenshots, $"{prefix}-wide.png");
+                window.Width = 560;
+                window.Height = 560;
+                PumpUi(window);
+                view.FindControl<ScrollViewer>("AnalysisCompactOuterScroller")!.ScrollToEnd();
+                CaptureIfRequested(window, screenshots, $"{prefix}-compact.png", 500, 500);
+            }
+        }
+    }
+
+    [AvaloniaFact]
     public async Task InspectorSixTabWorkspaceAnalysisNeutralStatesRadarsTimelineReportEventsAndForensicHoldEndToEnd()
     {
         SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);

@@ -420,11 +420,11 @@
     },
     {
       "id": "Sandvisor.Ransomware.rename.slow_userdocs",
-      "title": "Slow-rate rename burst across twenty distinct user documents in sixty seconds",
-      "description": "A process renamed at least twenty distinct user documents under Desktop, Documents, Downloads, OneDrive, or Pictures within one minute.",
+      "title": "Rename requests for twenty user documents in one minute",
+      "description": "A process requested renames for at least twenty distinct paths in user folders. Check whether a batch rename or synchronization accounts for the activity.",
       "group": "Sandvisor.Ransomware.rename",
       "groupTitle": "Mass user document rename activity",
-      "severity": "suspicious",
+      "severity": "info",
       "enabled": true,
       "event": "file.rename",
       "where": {
@@ -452,11 +452,11 @@
     },
     {
       "id": "Sandvisor.Ransomware.rename.temp_ext_evasion",
-      "title": "Repeated user document renames to temporary or backup extensions",
-      "description": "A process renamed at least ten distinct user documents to .bak, .tmp, or .temp within sixty seconds, a common ransomware rename-evasion pattern.",
+      "title": "Repeated document renames to temporary or backup extensions",
+      "description": "A process requested renames of at least ten distinct documents to .bak, .tmp or .temp in one minute. Check whether backups or automatic saves explain the changes.",
       "group": "Sandvisor.Ransomware.rename",
       "groupTitle": "Mass user document rename activity",
-      "severity": "suspicious",
+      "severity": "info",
       "enabled": true,
       "event": "file.rename",
       "where": {
@@ -488,11 +488,11 @@
     },
     {
       "id": "Sandvisor.Ransomware.overwrite.slow_userdocs",
-      "title": "In-place overwrite burst across twenty distinct user documents in sixty seconds",
-      "description": "A process wrote nonzero data to at least twenty distinct user documents under user profile directories within sixty seconds without requiring file renames.",
+      "title": "Writes to twenty document paths in one minute",
+      "description": "The writes include newly created files. Confirm that any originals were replaced before concluding that documents were overwritten.",
       "group": "Sandvisor.Ransomware.overwrite",
-      "groupTitle": "Mass user document overwrite or deletion",
-      "severity": "suspicious",
+      "groupTitle": "Document writes and deletion requests",
+      "severity": "info",
       "enabled": true,
       "event": "file.write",
       "where": {
@@ -534,11 +534,11 @@
     },
     {
       "id": "Sandvisor.Ransomware.delete.userdocs_burst",
-      "title": "Deletion burst across twenty distinct user documents in sixty seconds",
-      "description": "A process deleted at least twenty distinct user documents under user profile folders within sixty seconds, consistent with encrypt-copy-and-delete behavior.",
+      "title": "Deletion requests for twenty user documents in one minute",
+      "description": "The requests target at least twenty distinct user document paths. Check whether cleanup or synchronization was expected and whether the files were removed.",
       "group": "Sandvisor.Ransomware.overwrite",
-      "groupTitle": "Mass user document overwrite or deletion",
-      "severity": "suspicious",
+      "groupTitle": "Document writes and deletion requests",
+      "severity": "info",
       "enabled": true,
       "event": "file.delete",
       "where": {
@@ -566,11 +566,11 @@
     },
     {
       "id": "Sandvisor.Ransomware.rate.write_burst",
-      "title": "High-rate document write burst (25 writes in 15 seconds)",
-      "description": "Sliding-window file rate monitor observed twenty-five qualifying document writes by a single process within fifteen seconds.",
+      "title": "High-rate write burst (25 writes in 15 seconds)",
+      "description": "High write volume for selected file extensions. The count includes new files in application directories and does not establish document replacement.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
-      "severity": "suspicious",
+      "severity": "info",
       "enabled": true,
       "fileRate": {
         "activity": "write",
@@ -582,11 +582,11 @@
     },
     {
       "id": "Sandvisor.Ransomware.rate.write_slow",
-      "title": "Sustained document write rate (40 writes in 60 seconds)",
-      "description": "Sliding-window file rate monitor observed forty qualifying document writes by a single process within sixty seconds.",
+      "title": "Sustained write rate (40 writes in 60 seconds)",
+      "description": "High write volume for selected file extensions. The count includes new files in application directories and does not establish document replacement.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
-      "severity": "suspicious",
+      "severity": "info",
       "enabled": true,
       "fileRate": {
         "activity": "write",
@@ -602,7 +602,7 @@
       "description": "Sliding-window file rate monitor observed eight document renames appending a new suffix within ten seconds.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
-      "severity": "suspicious",
+      "severity": "info",
       "enabled": true,
       "fileRate": {
         "activity": "suffixAppended",
@@ -618,7 +618,7 @@
       "description": "Sliding-window file rate monitor observed twenty document renames appending a new suffix within sixty seconds.",
       "group": "Sandvisor.Ransomware.fileRate",
       "groupTitle": "Sliding-window document mutation rate",
-      "severity": "suspicious",
+      "severity": "info",
       "enabled": true,
       "fileRate": {
         "activity": "suffixAppended",
@@ -630,159 +630,75 @@
     },
     {
       "id": "Sandvisor.Ransomware.recovery.shadow_delete",
-      "title": "Volume Shadow Copy deletion command",
-      "description": "A process started with arguments instructing Windows utilities or PowerShell to delete Volume Shadow Copies.",
+      "title": "A command requested shadow copy deletion",
+      "description": "The arguments request deletion of one or more shadow copies. Check the outcome and whether backup maintenance explains the command.",
       "group": "Sandvisor.Ransomware.recovery",
-      "groupTitle": "System recovery inhibition",
+      "groupTitle": "Recovery and journal commands",
       "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
         "any": [
           {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": "vssadmin.exe"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "delete shadows",
-                  "resize shadowstorage"
-                ]
-              }
-            ]
+            "process": "vssadmin.exe",
+            "arguments|regex": "^delete\\s+shadows(?:\\s+/quiet)?\\s+/(?:all|oldest|for=[a-z]:\\\\?|shadow=\\{[a-f0-9-]+\\})(?:\\s+/(?:all|oldest|quiet|for=[a-z]:\\\\?|shadow=\\{[a-f0-9-]+\\}))*\\s*$"
           },
           {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": "wmic.exe"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": "shadowcopy"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": "delete"
-              }
-            ]
+            "process": "wmic.exe",
+            "arguments|regex": "^shadowcopy(?:\\s+where\\s+\"[^\"]+\")?\\s+(?:call\\s+)?delete(?:\\s+/nointeractive)?\\s*$"
           },
           {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": [
-                  "powershell.exe",
-                  "pwsh.exe"
-                ]
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": "Win32_ShadowCopy"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "Delete",
-                  "Remove-CimInstance",
-                  "Remove-WmiObject"
-                ]
-              }
-            ]
+            "process": [
+              "powershell.exe",
+              "pwsh.exe"
+            ],
+            "arguments|regex": "^(?:-(?:noprofile|noninteractive)\\s+)*(?:-(?:command|c)\\s+)?\"?Get-(?:CimInstance|WmiObject)\\s+(?:-Class(?:Name)?\\s+)?Win32_ShadowCopy\\s*\\|\\s*Remove-(?:CimInstance|WmiObject)\"?\\s*$"
           }
         ]
       }
     },
     {
       "id": "Sandvisor.Ransomware.recovery.bcdedit_disable",
-      "title": "Boot recovery disabled via bcdedit",
-      "description": "Bcdedit started with arguments disabling Windows automatic recovery or ignoring boot failures.",
+      "title": "A boot configuration command requested a recovery policy change",
+      "description": "The command requests disabling automatic recovery or ignoring boot failures. Confirm the active boot policy and whether the change was authorized.",
       "group": "Sandvisor.Ransomware.recovery",
-      "groupTitle": "System recovery inhibition",
+      "groupTitle": "Recovery and journal commands",
       "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
-        "all": [
-          {
-            "field": "process",
-            "op": "equals",
-            "value": "bcdedit.exe"
-          },
-          {
-            "field": "commandLine",
-            "op": "contains",
-            "value": [
-              "recoveryenabled no",
-              "bootstatuspolicy ignoreallfailures"
-            ]
-          }
-        ]
+        "process": "bcdedit.exe",
+        "arguments|regex": "^[-/]set\\s+(?:\"?\\{[a-z0-9-]+\\}\"?\\s+)?(?:recoveryenabled\\s+no|bootstatuspolicy\\s+ignoreallfailures)\\s*$"
       }
     },
     {
       "id": "Sandvisor.Ransomware.recovery.wbadmin_usn_wipe",
-      "title": "Backup catalog or NTFS USN journal deletion command",
-      "description": "Wbadmin or fsutil started with arguments deleting the Windows backup catalog, system state backups, or NTFS USN change journal.",
+      "title": "A command requested backup or change journal deletion",
+      "description": "A backup utility requested removal of a catalog or backup, or a file system utility requested change journal deletion. Confirm the outcome and the intended retention policy.",
       "group": "Sandvisor.Ransomware.recovery",
-      "groupTitle": "System recovery inhibition",
+      "groupTitle": "Recovery and journal commands",
       "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
         "any": [
           {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": "wbadmin.exe"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "delete catalog",
-                  "delete systemstatebackup",
-                  "delete backup"
-                ]
-              }
-            ]
+            "process": "wbadmin.exe",
+            "arguments|regex": "^delete\\s+(?:catalog(?:\\s+-quiet)?|(?:systemstatebackup|backup)(?:\\s+-(?:quiet|deleteoldest|keepversions:[0-9]+|version:\\S+|backuptarget:\\S+|machine:\\S+))+)\\s*$"
           },
           {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": "fsutil.exe"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": "deletejournal"
-              }
-            ]
+            "process": "fsutil.exe",
+            "arguments|regex": "^usn\\s+deletejournal\\s+/(?:d(?:\\s*/n)?|n\\s*/d)\\s+[a-z]:\\\\?\\s*$"
           }
         ]
       }
     },
     {
       "id": "Sandvisor.Ransomware.ransom_note.burst",
-      "title": "Ransom note files dropped across multiple user directories",
-      "description": "A process created recovery or decryption instruction files across at least three distinct user directories within sixty seconds.",
+      "title": "Decryption instruction names appeared in three user folders",
+      "description": "A process requested files with names suggesting decryption instructions in at least three user folders in a minute. Review the contents and check for changes to existing documents.",
       "group": "Sandvisor.Ransomware.note",
-      "groupTitle": "Ransom note creation",
+      "groupTitle": "Repeated instruction file names",
       "severity": "suspicious",
       "enabled": true,
       "event": "file.create",
@@ -804,18 +720,7 @@
             ]
           },
           {
-            "field": "fileName",
-            "op": "contains",
-            "value": [
-              "DECRYPT",
-              "HOW_TO_DECRYPT",
-              "HOW_TO_RECOVER",
-              "RANSOM",
-              "READ_ME_FOR_DECRYPT",
-              "README_TO_DECRYPT",
-              "RECOVER_FILES",
-              "RESTORE_FILES"
-            ]
+            "stem|regex": "^(?:how[-_ ]to[-_ ](?:decrypt|recover)(?:[-_ ](?:your[-_ ])?files)?|read[-_ ]?me[-_ ](?:for|to)[-_ ]decrypt|decrypt[-_ ](?:your[-_ ])?files|ransom[-_ ]?note)$"
           }
         ]
       },
@@ -825,50 +730,56 @@
     },
     {
       "id": "Sandvisor.Miner.network.stratum_port",
-      "title": "Outbound connection to common Stratum mining pool port",
-      "description": "A process initiated a network connection to a well-known cryptocurrency mining Stratum port (3333, 4444, 5555, 7777, 14433, or 14444).",
+      "title": "Traffic to a port also used for mining",
+      "description": "The guest reported network activity on a port also used by mining software. A port number alone cannot identify the protocol.",
       "group": "Sandvisor.Miner.network",
-      "groupTitle": "Cryptocurrency mining network activity",
-      "severity": "suspicious",
+      "groupTitle": "Network port observations",
+      "severity": "info",
       "enabled": true,
       "event": "network.observe",
       "where": {
-        "field": "port",
-        "op": "equals",
-        "list": "stratumPorts"
+        "all": [
+          {
+            "field": "port",
+            "op": "equals",
+            "list": "stratumPorts"
+          },
+          {
+            "blocked": "false"
+          },
+          {
+            "any": [
+              {
+                "protocol": "TCP"
+              },
+              {
+                "bytesSent|gt": "0"
+              }
+            ]
+          }
+        ]
       }
     },
     {
       "id": "Sandvisor.Miner.process.cli_flags",
-      "title": "Process started with cryptocurrency miner command-line parameters",
-      "description": "A command line included mining pool URI schemes or miner algorithm flags such as stratum+tcp://, --algo, --randomx, or --donate-level.",
+      "title": "A program started with a Stratum pool option or a mining algorithm",
+      "description": "The program supplied a mining pool URI as an option value or selected a mining algorithm. Check for related protocol activity and whether the workload was expected.",
       "group": "Sandvisor.Miner.process",
-      "groupTitle": "Cryptocurrency miner execution",
+      "groupTitle": "Mining pool or algorithm arguments",
       "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
-        "commandLine|contains": [
-          "stratum+tcp://",
-          "stratum+ssl://",
-          "--donate-level",
-          "--randomx",
-          "--algo",
-          "--coin",
-          "--cuda-devices",
-          "--opencl-devices",
-          "cryptonight",
-          "kawpow",
-          "ethash",
-          "xmrig",
-          "rx/0"
-        ]
+        "arguments|regex": "(?:^|\\s)(?:-o\\s+|--(?:url|pool)(?:\\s+|=))\"?stratum\\+(?:tcp|ssl)://[^\\s\"]+\"?(?:\\s|$)|(?:^|\\s)(?:-a\\s+|--algo(?:\\s+|=))\"?(?:rx/0|randomx|cryptonight|kawpow|ethash)\"?(?:\\s|$)"
+      },
+      "except": {
+        "arguments|regex": "(?:^|\\s)(?:/\\?|[-/](?:h|help)|--help)(?:\\s|$)"
       }
     },
     {
       "id": "Sandvisor.Miner.module.gpu_compute",
       "title": "Process loaded GPU compute runtime library",
-      "description": "A process loaded opencl.dll or nvcuda.dll, indicating GPU compute access used by compute workloads or GPU cryptocurrency miners.",
+      "description": "A process loaded an OpenCL or CUDA library. Graphics, rendering and scientific applications also use these libraries.",
       "group": "Sandvisor.Miner.compute",
       "groupTitle": "GPU compute library load",
       "severity": "info",
@@ -898,11 +809,11 @@
     },
     {
       "id": "Sandvisor.Miner.cpu.extreme_sustained",
-      "title": "Prolonged extreme CPU utilization across six periodic samples",
+      "title": "Six CPU samples at or above 85 percent in 45 seconds",
       "description": "Periodic process CPU telemetry reported at least 85 percent CPU utilization across six samples within forty-five seconds.",
       "group": "Sandvisor.Miner.cpu",
       "groupTitle": "Sustained high CPU consumption",
-      "severity": "suspicious",
+      "severity": "info",
       "enabled": true,
       "event": "process.cpu",
       "where": {
@@ -913,11 +824,11 @@
     },
     {
       "id": "Sandvisor.Worm.network.lan_scan_burst",
-      "title": "Internal LAN scan burst across SMB, RDP, or RPC ports",
-      "description": "A process attempted connections to at least five distinct RFC1918 internal IP addresses on ports 445, 3389, 135, or 139 within sixty seconds.",
+      "title": "Traffic on management or file sharing ports across five private addresses",
+      "description": "A process contacted or attempted to contact five distinct private addresses within a minute. Check for file server inventory or remote administration.",
       "group": "Sandvisor.Worm.scan",
-      "groupTitle": "Internal lateral network scanning",
-      "severity": "suspicious",
+      "groupTitle": "Connections on a private network",
+      "severity": "info",
       "enabled": true,
       "event": "network.observe",
       "where": {
@@ -928,26 +839,7 @@
             "list": "wormPorts"
           },
           {
-            "any": [
-              {
-                "field": "isPrivateIp",
-                "op": "equals",
-                "value": "true"
-              },
-              {
-                "field": "endpoint",
-                "op": "startsWith",
-                "value": [
-                  "10.",
-                  "192.168."
-                ]
-              },
-              {
-                "field": "endpoint",
-                "op": "regex",
-                "value": "^172\\.(?:1[6-9]|2[0-9]|3[0-1])\\."
-              }
-            ]
+            "isPrivateIp": "true"
           }
         ]
       },
@@ -957,30 +849,15 @@
     },
     {
       "id": "Sandvisor.Worm.file.smb_admin_share",
-      "title": "File created on remote SMB administrative share",
-      "description": "A process created a file targeting an SMB ADMIN$, C$, or IPC$ UNC share, excluding Plan 9 mapped host shares.",
+      "title": "A file creation request targeted an administrative share",
+      "description": "A file path names an ADMIN$, C$ or IPC$ share. Check the requested path and whether the file was created.",
       "group": "Sandvisor.Worm.smb",
-      "groupTitle": "SMB administrative share staging",
-      "severity": "suspicious",
+      "groupTitle": "Administrative share file activity",
+      "severity": "info",
       "enabled": true,
       "event": "file.create",
       "where": {
-        "all": [
-          {
-            "field": "path",
-            "op": "startsWith",
-            "value": "\\\\"
-          },
-          {
-            "field": "path",
-            "op": "contains",
-            "value": [
-              "\\ADMIN$\\",
-              "\\C$\\",
-              "\\IPC$\\"
-            ]
-          }
-        ]
+        "path|regex": "^\\\\\\\\[^\\\\/:?]+\\\\(?:ADMIN|C|IPC)\\$\\\\[^\\\\]"
       },
       "except": {
         "any": [
@@ -995,7 +872,9 @@
             "value": [
               "\\\\tsclient\\",
               "\\\\sandvisor-share\\",
-              "\\\\127.0.0.1\\"
+              "\\\\127.0.0.1\\",
+              "\\\\localhost\\",
+              "\\\\.\\"
             ]
           }
         ]
@@ -1003,41 +882,24 @@
     },
     {
       "id": "Sandvisor.Worm.file.smb_admin_write",
-      "title": "Executable or script written to remote SMB administrative share",
-      "description": "A process wrote an executable or script payload to a remote SMB ADMIN$ or C$ UNC share.",
+      "title": "Write to a program or script path on an administrative share",
+      "description": "The destination names a program or script on an ADMIN$ or C$ share. Check whether the write belongs to an authorized deployment and whether the file was run.",
       "group": "Sandvisor.Worm.smb",
-      "groupTitle": "SMB administrative share staging",
+      "groupTitle": "Administrative share file activity",
       "severity": "suspicious",
       "enabled": true,
       "event": "file.write",
       "where": {
-        "all": [
-          {
-            "field": "path",
-            "op": "startsWith",
-            "value": "\\\\"
-          },
-          {
-            "field": "path",
-            "op": "contains",
-            "value": [
-              "\\ADMIN$\\",
-              "\\C$\\"
-            ]
-          },
-          {
-            "field": "extension",
-            "op": "equals",
-            "value": [
-              "bat",
-              "cmd",
-              "dll",
-              "exe",
-              "ps1",
-              "vbs"
-            ]
-          }
-        ]
+        "path|regex": "^\\\\\\\\[^\\\\/:?]+\\\\(?:ADMIN|C)\\$\\\\[^\\\\]",
+        "extension": [
+          "bat",
+          "cmd",
+          "dll",
+          "exe",
+          "ps1",
+          "vbs"
+        ],
+        "sizeBytes|gt": "0"
       },
       "except": {
         "any": [
@@ -1052,7 +914,9 @@
             "value": [
               "\\\\tsclient\\",
               "\\\\sandvisor-share\\",
-              "\\\\127.0.0.1\\"
+              "\\\\127.0.0.1\\",
+              "\\\\localhost\\",
+              "\\\\.\\"
             ]
           }
         ]
@@ -1063,7 +927,7 @@
       "title": "Executable files copied across secondary or removable volumes",
       "description": "A process created at least three executable or script files on non-system drives while excluding the system volume and Plan 9 mapped shared drives.",
       "group": "Sandvisor.Worm.replication",
-      "groupTitle": "Cross-volume executable replication",
+      "groupTitle": "Executable files on secondary volumes",
       "severity": "info",
       "enabled": true,
       "event": "file.create",
@@ -1100,74 +964,27 @@
     },
     {
       "id": "Sandvisor.Worm.process.remote_exec_cmd",
-      "title": "Remote execution or administrative share mount command",
-      "description": "A process started with arguments mounting a remote ADMIN$/IPC$ share or invoking remote WMI, SC, or PsExec execution.",
+      "title": "A utility requested a remote process or service action",
+      "description": "The arguments identify a remote process creation or a remote service start, creation or configuration request. Check the remote system for the outcome.",
       "group": "Sandvisor.Worm.lateral",
-      "groupTitle": "Lateral movement command execution",
+      "groupTitle": "Remote administration commands",
       "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
         "any": [
           {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": [
-                  "net.exe",
-                  "net1.exe"
-                ]
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "\\ADMIN$",
-                  "\\C$",
-                  "\\IPC$"
-                ]
-              }
-            ]
+            "process": "wmic.exe",
+            "arguments|regex": "^/node:\"?[a-z0-9_.-]+\"?\\s+process\\s+call\\s+create\\s+\\S"
           },
           {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": "wmic.exe"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": "/node:"
-              }
-            ]
-          },
-          {
-            "all": [
-              {
-                "field": "process",
-                "op": "equals",
-                "value": "sc.exe"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": "\\\\"
-              },
-              {
-                "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "create",
-                  "start",
-                  "config"
-                ]
-              }
-            ]
+            "process": "sc.exe",
+            "arguments|regex": "^\\\\\\\\[a-z0-9_.-]+\\s+(?:create|start|config)\\s+\\S"
           }
         ]
+      },
+      "except": {
+        "arguments|regex": "(?:^|\\s)(?:/\\?|[-/](?:h|help)|--help)(?:\\s|$)"
       }
     },
     {

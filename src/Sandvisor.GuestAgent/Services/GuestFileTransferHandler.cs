@@ -2,6 +2,7 @@ using System.Security;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 
@@ -137,6 +138,9 @@ internal sealed class GuestFileTransferHandler
         byte[] payload = string.IsNullOrEmpty(request.ContentBase64)
             ? []
             : Convert.FromBase64String(request.ContentBase64);
+        string? launchDigest = null;
+        long? launchLength = null;
+        DateTimeOffset? launchCompletedUtc = null;
 
         try
         {
@@ -248,14 +252,7 @@ internal sealed class GuestFileTransferHandler
                         EnsureParentDirectory(parentDir, request.GrantUserAccess && !request.SkipAclUpdate);
                     }
 
-                    FileMode fileMode = request.FileOffset == 0 ? FileMode.Create : FileMode.OpenOrCreate;
-                    fileStream = new FileStream(
-                        destinationPath,
-                        fileMode,
-                        FileAccess.Write,
-                        FileShare.Read,
-                        bufferSize: 65536,
-                        FileOptions.Asynchronous);
+                    fileStream = GuestLaunchWriteStream.Open(destinationPath, request);
 
                     openReceiveStreams[streamKey] = fileStream;
                 }
@@ -272,12 +269,23 @@ internal sealed class GuestFileTransferHandler
                         await fileStream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
                     }
 
+                    GuestLaunchWriteStream? launch = fileStream as GuestLaunchWriteStream;
+                    launch?.RecordChunk(request, payload);
                     if (request.IsFinalChunk)
                     {
                         await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
                         if (!request.SkipFlush)
                         {
                             fileStream.Flush(flushToDisk: true);
+                        }
+
+                        if (launch is not null && launch.Complete() is { } digest)
+                        {
+                            // Same clock as the guest kernel events. The exclusive handle
+                            // still prevents readers or writers from racing this boundary.
+                            launchDigest = digest;
+                            launchLength = launch.Position;
+                            launchCompletedUtc = DateTimeOffset.UtcNow;
                         }
 
                         openReceiveStreams.Remove(streamKey);
@@ -365,10 +373,25 @@ internal sealed class GuestFileTransferHandler
                 ErrorCode: IpcErrorCodes.AccessDenied);
         }
 
+        // Inspect only an entire single-chunk copy, after the write succeeded. Never
+        // reopen the destination, which a guest program may already have replaced.
+        LaunchContainerEvidence? container = null;
+        if (launchDigest is not null && request.InspectLaunchContainer == true
+            && request.IsFinalChunk && request.FileOffset == 0
+            && payload.Length <= LaunchContainerEvidence.MaxInputBytes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            container = GuestLaunchContainerInspector.Inspect(payload);
+        }
+
         return new GuestControlResponse(
             RequestId: request.RequestId,
             Success: true,
-            ResolvedGuestPath: destinationPath);
+            ResolvedGuestPath: destinationPath,
+            TotalFileBytes: launchLength,
+            FileSha256: launchDigest,
+            LaunchContainer: container,
+            LaunchCompletedUtc: launchCompletedUtc);
     }
 
     public GuestControlResponse HandlePrepareDirectoryCopy(GuestControlRequest request)

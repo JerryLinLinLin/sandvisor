@@ -152,6 +152,10 @@ Opening Behavior Inspector starts on a borderless sandbox overview showing real 
 
 The Process Tree anchors every process with 64-bit start keys, native icons, and Scheduled Task provenance badges. The Behavior Graph maps those relationships without opening the detail drawer while dragging nodes. Zhao captures a bounded process memory dump and stops the sandbox. He then runs sequential offline VHDX file diffing and pure user-mode offline Registry hive diffing with dirty log replay to verify dropped Artifacts and persistence keys. After exporting two samples as a ZIP archive, he clicks Export Diagnostics to save an HMAC-redacted support archive with usernames and hostnames replaced by consistent pseudonyms.
 
+In the Analysis view he compares host safety with individual model estimates. Higher numbers indicate greater estimated safety. A square marks partial coverage, and an amber marker means the model had insufficient evidence. With rules only, findings still appear and the Inspector leaves the model history empty. The [privacy guide](../PRIVACY.md) describes what a configured endpoint receives.
+
+For an offline packet review he runs `sandvisor telemetry inspect-network capture.pcap --guest-ip 192.0.2.10 --json`. He can add `--eve eve.json` for alerts generated separately by Suricata. He supplies `--events events.json --same-boot` only when those network events came from the same boot with aligned clocks. He adds `--loss` if records may be missing. A packet association identifies a candidate process. Imported alerts do not change the saved safety score.
+
 ### Story 8: Route a sandbox exclusively through a host VPN adapter
 
 Gao tests regional clients over a WireGuard or Clash TUN VPN running on his PC. Every packet and DNS lookup must exit through that VPN with instant cutoff if it drops. He selects VPN Tunnel, picks his WireGuard adapter, and launches.

@@ -3265,6 +3265,13 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             string? callerProfileForCopy = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];
+            // A persistent profile can retain the original target across unrelated launches.
+            string? launchCopyTarget = resolvedTargets switch
+            {
+                [{ IsDirectory: false, EffectiveMode: FileDeliveryMode.Copy } item] => item.HostPath,
+                null when targetPaths.Count == 1 => targetPaths[0],
+                _ => null,
+            };
 
             async Task DeliverPlannedCopiesAsync(CancellationToken phaseToken)
             {
@@ -3281,6 +3288,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         copiedBaselineFiles: copiedBaselineFiles,
                         trackedCopyOp: trackedCopyOp,
                         onDestinationDelivered: null,
+                        assessLaunch: initialTelemetryEnabled && plannedCopies.Count == 1
+                            && plannedDirectoryCopies.Count == 0
+                            && string.Equals(launchDescriptor.FilePath ?? launchDescriptor.ExecutablePath,
+                                plannedCopies[0].GuestDestinationPath, StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(launchCopyTarget, plannedCopies[0].HostFilePath, StringComparison.OrdinalIgnoreCase),
                         cancellationToken: phaseToken).ConfigureAwait(false);
                 }
                 finally
@@ -3357,12 +3369,6 @@ internal sealed partial class SandboxRuntimeCoordinator
             else if (useVpnTunnel)
             {
                 vpnTunnelBridge = await ConfigureAndStartVpnAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            if (copiedBaselineFiles.Count > 0 && !isTemplateMaintenance)
-            {
-                string ownerSidForTelemetry = !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid;
-                InvokeTelemetryCopiedInFilesBestEffort(profile.Id, profile.Name, ownerSidForTelemetry, copiedBaselineFiles);
             }
 
             // P0-1: Interactive GUI apps are NOT spawned in Session 0!
@@ -3470,6 +3476,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.RecordWatchPersistenceTargets(watchServiceNames, watchScheduledTaskNames, watchPersistentPaths);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_runningSessions.TryAdd(profile.Id, session))
             {
                 session.DisposeFocusGateSection();
@@ -3501,6 +3508,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             for (int i = 0; i < plannedDirectoryCopies.Count; i++)
             {
                 session.RecordDeliveredDropPath(plannedDirectoryCopies[i].GuestDestinationRoot);
+            }
+
+            if (!isTemplateMaintenance)
+            {
+                InvokeTelemetryCopiedInFilesBestEffort(profile.Id, profile.Name, admissionOwnerSid, copiedBaselineFiles);
             }
 
             session.WatcherTask = Task.Run(() => WatchSessionLifecycleAsync(session), CancellationToken.None);
@@ -3673,6 +3685,9 @@ internal sealed partial class SandboxRuntimeCoordinator
     {
         HostEnvironmentService.EnforceCallerAuthorizedForSession(caller, session, IsEffectiveAdmin(caller));
 
+        List<CopiedInBaselineFile> copiedBaselineFiles = [];
+        bool acceptedLaunch = false;
+        GuestLaunchDescriptor? committedLaunch = null;
         await session.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -3706,7 +3721,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             List<string> newWatchPaths = [];
             var seenWatchPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            List<CopiedInBaselineFile> copiedBaselineFiles = [];
+            acceptedLaunch = !session.IsTemplateMaintenance;
             string? callerProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
 
             GuestLaunchDescriptor launchDescriptor;
@@ -3749,6 +3764,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 session.RecordDeliveredDropPath(deliveredPath);
                                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
                             },
+                            assessLaunch: session.IsTelemetryEnabled && !session.IsTemplateMaintenance,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
 
                         launchDescriptor = SandboxDeliveryPlanner.BuildGuestLaunchDescriptor(
@@ -4121,15 +4137,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                 launchDescriptor = SandboxDeliveryPlanner.CreateDefaultExplorerLaunchDescriptor();
             }
 
-            if (copiedBaselineFiles.Count > 0 && !session.IsTemplateMaintenance)
-            {
-                InvokeTelemetryCopiedInFilesBestEffort(
-                    session.SandboxId,
-                    session.Name,
-                    session.OwnerSid,
-                    copiedBaselineFiles);
-            }
-
             if (!session.IsTemplateMaintenance)
             {
                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, launchDescriptor.ExecutablePath, excludeExplorer: true);
@@ -4150,9 +4157,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                     watchLaunchPaths: newWatchPaths.Count > 0 ? newWatchPaths : null,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
             }
-
-            session.LastLaunchCommand = launchDescriptor;
-            session.RecordActiveAppId(appId);
 
             (string? reusedLaunchPath, bool? reusedLaunchIsDirectory) = SandboxDeliveryPlanner.ResolvePrimaryLaunchTarget(
                 resolvedTargets,
@@ -4192,10 +4196,36 @@ internal sealed partial class SandboxRuntimeCoordinator
                 ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
 
             LogSessionReused(_logger, session.SandboxId, session.ComputeSystemId, targetPaths.Count);
-            return session.ToRunningInfo(launchDescriptor);
+            cancellationToken.ThrowIfCancellationRequested();
+            session.RecordActiveAppId(appId);
+            RunningSandboxInfo running = session.ToRunningInfo(launchDescriptor);
+            committedLaunch = launchDescriptor;
+            session.LastLaunchCommand = launchDescriptor;
+            return running;
         }
         finally
         {
+            if (acceptedLaunch)
+            {
+                // A canceled open may have delivered bytes. Retain its copy baseline without
+                // binding any launch evidence, and retire the previous launch on this VM.
+                if (copiedBaselineFiles is [{ LaunchEvidence: not null } file]
+                    && !string.Equals(committedLaunch?.FilePath ?? committedLaunch?.ExecutablePath,
+                        file.GuestPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    copiedBaselineFiles[0] = file with
+                    {
+                        LaunchEvidence = null,
+                        LaunchRuntimeVmId = default,
+                        LaunchDeliveredUtc = default,
+                        LaunchStartedHostUtc = default,
+                    };
+                }
+
+                InvokeTelemetryCopiedInFilesBestEffort(
+                    session.SandboxId, session.Name, session.OwnerSid, copiedBaselineFiles);
+            }
+
             session.SessionLock.Release();
         }
     }
@@ -4629,7 +4659,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         List<CopiedInBaselineFile> copiedBaselineFiles,
         TrackedCopyOperation? trackedCopyOp,
         Action<string>? onDestinationDelivered,
-        CancellationToken cancellationToken)
+        bool assessLaunch = false,
+        CancellationToken cancellationToken = default)
     {
         if (looseCopies.Count == 0 && directoryCopies.Count == 0)
         {
@@ -4669,6 +4700,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                     copy.GuestDestinationPath,
                     caller: caller,
                     dataRootPath: _configStore.DataRootPath,
+                    assessLaunch: assessLaunch,
                     onFileCopied: baseline =>
                     {
                         copiedBaselineFiles.Add(baseline);

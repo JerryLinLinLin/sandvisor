@@ -34,7 +34,7 @@ internal sealed record ProcessTreeResolution(
 /// and offline VHDX/Registry hive diffs into validated <see cref="OpenEvent"/> streams for
 /// <see cref="AstaRuleBatchEvaluator"/>. Tracks <c>ExecutionTreeGroup</c> (rooted at the first
 /// non-shell/non-browser payload process with <c>CreatorProcessId</c> bridging for WMI/SCM/Task
-/// breakaways), maintains the 500 ms cross-batch <c>HookCoincidence</c> ring (up to 64 signals/slice),
+/// breakaways), maintains the bounded cross-batch <c>HookCoincidence</c> ring (up to 64 signals/slice),
 /// and extracts strictly sanitized whitelisted API arguments (<c>opencl.dll</c>/<c>nvcuda.dll</c>,
 /// <c>stratum_jsonrpc</c>, <c>smb_admin_share</c>, <c>FSCTL_DELETE_USN_JOURNAL</c>, <c>lsass_target</c>,
 /// <c>callerTrustTier</c>).
@@ -48,16 +48,17 @@ internal sealed class DetectionEventAdapter
     private const int MaxTrackedProcesses = 4_096;
     private const int ProcessEvictionBatchSize = 512;
     private const int MaxHookCoincidenceRingEntries = 256;
+    private const int MaxSmbContacts = 256;
     private const int MaxWfpBlockedWindowEntries = 512;
     private const int WfpBurstEventThreshold = 10;
     private const int WfpBurstDistinctEndpointThreshold = 5;
     private const int WfpLanBreachAttemptThreshold = 5;
     private const long WfpExfilBytesThreshold = 65_536L;
-    private const uint EventFlagUnhookSuspicious = 0x0004u;
     private const int MaxFieldChars = 16_384;
     private const int MaxApiPathChars = 512;
     private static readonly TimeSpan s_hookCoincidenceWindow = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_secretExfilCoincidenceWindow = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_smbContactWindow = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_wfpBurstWindow = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_wfpSignalCooldown = TimeSpan.FromSeconds(60);
 
@@ -85,10 +86,21 @@ internal sealed class DetectionEventAdapter
 
         public (int Pid, ulong Key)? ParentKey { get; init; }
 
+        // Tree grouping may split at a shell or follow a creator. A memory operation
+        // requires the actual parent identity from the kernel snapshot.
+        public (int Pid, ulong Key)? ObservedParent { get; set; }
+
         public int ChildCount { get; set; }
 
         public long InsertionOrder { get; init; }
     }
+
+    private readonly record struct SmbContact(
+        long Sequence,
+        DateTimeOffset TimestampUtc,
+        int ProcessId,
+        ulong ProcessStartKey,
+        string Address);
 
     private readonly record struct WfpBlockedObservation(
         DateTimeOffset TimestampUtc,
@@ -99,24 +111,23 @@ internal sealed class DetectionEventAdapter
 
     private readonly record struct HookRingObservation(
         DateTimeOffset TimestampUtc,
+        long Sequence,
         int ProcessId,
         ulong ProcessStartKey,
-        string ApiName,
-        string Category,
-        uint CallerTrustTier,
-        HookCoincidenceTrait Traits);
+        int TargetPid,
+        ulong TargetStartKey,
+        HookAction Action);
 
-    [Flags]
-    private enum HookCoincidenceTrait
+    private enum HookAction
     {
-        None = 0,
-        RemoteMemoryWrite = 1 << 0,
-        ThreadOrApcStart = 1 << 1,
-        SecretRead = 1 << 2,
-        OutboundSend = 1 << 3,
-        CryptoEncrypt = 1 << 4,
-        MemoryProtectionChange = 1 << 5,
-        EvasionOrTamper = 1 << 6,
+        None,
+        RemoteWrite,
+        RemoteUnmap,
+        SetContext,
+        Resume,
+        RemoteThreadOrApc,
+        SecretRead,
+        OutboundSend,
     }
 
     private static readonly HashSet<string> s_shellOrBrowserContainers = new(StringComparer.OrdinalIgnoreCase)
@@ -161,20 +172,17 @@ internal sealed class DetectionEventAdapter
         "stratum",
     ];
 
-    private sealed record SessionHealthWatermark(
-        ulong EventsLost,
-        ulong RealTimeBuffersLost,
-        ulong RingDropped,
-        ulong HookRingDropped);
-
     private readonly Dictionary<(int Pid, ulong Key), TrackedProcessNode> _processesByKey = [];
     private readonly Dictionary<int, TrackedProcessNode> _latestByPid = [];
-    private readonly HashSet<int> _lsassPids = [];
+    private readonly HookProcessLifetimes _hookLifetimes = new(MaxTrackedProcesses);
     private readonly Queue<HookRingObservation> _hookCoincidenceRing = new();
     private readonly HashSet<(int Pid, ulong Key, string RuleId)> _coincidenceDedupe = [];
+    private readonly Queue<SmbContact> _smbContacts = new();
     private readonly Queue<WfpBlockedObservation> _wfpBlockedWindow = new();
-    private readonly Dictionary<string, SessionHealthWatermark> _healthWatermarks = new(StringComparer.OrdinalIgnoreCase);
-    private ulong _hookRingDroppedWatermark;
+    private readonly GuestGapTracker _gaps = new();
+    private readonly WeakReference<GuestTelemetryBatch> _gapPage = new(null!);
+    private bool? _pendingAdaptation;
+    private GuestPageGaps _pageGaps;
     private readonly List<string> _plan9SharePrefixes =
     [
         @"C:\Shared\",
@@ -183,6 +191,8 @@ internal sealed class DetectionEventAdapter
     ];
 
     private int _bootSeq;
+    private string? _hookAgent;
+    private long _lastHookSequence;
     private long _nextEventSequence;
     private long _nextSignalSequence;
     private long _nextInsertionOrder;
@@ -205,14 +215,17 @@ internal sealed class DetectionEventAdapter
     public void ResetForBoot(int bootSeq)
     {
         _bootSeq = Math.Max(1, bootSeq);
+        _hookAgent = null;
+        _lastHookSequence = 0;
         _processesByKey.Clear();
         _latestByPid.Clear();
-        _lsassPids.Clear();
+        _hookLifetimes.Clear();
         _hookCoincidenceRing.Clear();
         _coincidenceDedupe.Clear();
+        _smbContacts.Clear();
         _wfpBlockedWindow.Clear();
-        _healthWatermarks.Clear();
-        _hookRingDroppedWatermark = 0UL;
+        _gaps.Reset();
+        _pendingAdaptation = null;
         _nextEventSequence = 0;
         _nextSignalSequence = 0;
         _nextInsertionOrder = 0;
@@ -234,113 +247,30 @@ internal sealed class DetectionEventAdapter
         _ = TrackProcess(process);
     }
 
-    public EventCategoryMask ComputePreBatchGapMask(GuestTelemetryBatch batch)
+    public EventCategoryMask ComputePreBatchGapMask(GuestTelemetryBatch batch) => PrepareGuestPage(batch).BeforePage;
+
+    internal GuestPageGaps PrepareGuestPage(GuestTelemetryBatch batch) => GetPageGaps(batch, adapting: false);
+
+    // Standalone consumers can adapt a page before or after asking for its gap mask.
+    // Share the result once across the two calls without retaining a potentially large guest page.
+    private GuestPageGaps GetPageGaps(GuestTelemetryBatch batch, bool adapting)
     {
         ArgumentNullException.ThrowIfNull(batch);
-
-        EventCategoryMask mask = EventCategoryMask.None;
-        TelemetryCategoryDropDelta? drops = batch.CategoryDropDelta;
-        if (drops is not null)
+        if (_pendingAdaptation == adapting && _gapPage.TryGetTarget(out GuestTelemetryBatch? page)
+            && ReferenceEquals(page, batch))
         {
-            if (drops.FileReadDropped > 0)
-            {
-                mask |= EventCategoryMask.FileRead;
-            }
-
-            if (drops.FileMutationDropped > 0)
-            {
-                mask |= EventCategoryMask.FileMutation;
-            }
-
-            if (drops.RegistryDropped > 0)
-            {
-                mask |= EventCategoryMask.Registry;
-            }
-
-            if (drops.NetworkDropped > 0)
-            {
-                mask |= EventCategoryMask.Network;
-            }
-
-            if (drops.ApiDropped > 0)
-            {
-                mask |= EventCategoryMask.ApiCall;
-            }
-
-            if (drops.SignalDropped > 0)
-            {
-                mask |= EventCategoryMask.ApiSignal;
-            }
+            _pendingAdaptation = null;
+            return _pageGaps;
         }
 
-        if (batch.HealthMetrics is { Count: > 0 } health)
-        {
-            for (int i = 0; i < health.Count; i++)
-            {
-                TelemetryHealthMetric metric = health[i];
-                string sessionKey = string.IsNullOrWhiteSpace(metric.SessionName) ? "__default__" : metric.SessionName;
-                _healthWatermarks.TryGetValue(sessionKey, out SessionHealthWatermark? prev);
-
-                ulong curEventsLost = metric.EventsLost > 0 ? (ulong)metric.EventsLost : 0UL;
-                ulong curBuffersLost = metric.RealTimeBuffersLost > 0 ? (ulong)metric.RealTimeBuffersLost : 0UL;
-                ulong curRingDropped = metric.RingDropped > 0 ? (ulong)metric.RingDropped : 0UL;
-                ulong curHookDropped = metric.HookRingDropped > 0 ? (ulong)metric.HookRingDropped : 0UL;
-
-                ulong deltaEventsLost = ComputeMonotonicDelta(curEventsLost, prev?.EventsLost ?? 0UL);
-                ulong deltaBuffersLost = ComputeMonotonicDelta(curBuffersLost, prev?.RealTimeBuffersLost ?? 0UL);
-                ulong deltaRingDropped = ComputeMonotonicDelta(curRingDropped, prev?.RingDropped ?? 0UL);
-                // HookRingDropped is guest-wide (may be reported on primary or bulk transition notices):
-                // track monotonically with a single guest-wide high-water mark so bulk-shedding notices
-                // never double-count or regress watermarks.
-                ulong deltaHookDropped = ComputeMonotonicDelta(curHookDropped, _hookRingDroppedWatermark);
-                _hookRingDroppedWatermark = Math.Max(_hookRingDroppedWatermark, curHookDropped);
-
-                _healthWatermarks[sessionKey] = new SessionHealthWatermark(
-                    Math.Max(prev?.EventsLost ?? 0UL, curEventsLost),
-                    Math.Max(prev?.RealTimeBuffersLost ?? 0UL, curBuffersLost),
-                    Math.Max(prev?.RingDropped ?? 0UL, curRingDropped),
-                    Math.Max(prev?.HookRingDropped ?? 0UL, curHookDropped));
-
-                if (deltaHookDropped > 0UL)
-                {
-                    mask |= EventCategoryMask.ApiCall | EventCategoryMask.ApiSignal;
-                }
-
-                if (deltaEventsLost > 0UL || deltaBuffersLost > 0UL || deltaRingDropped > 0UL)
-                {
-                    // Classify by known GuestEnvironmentLayout session suffixes rather than brittle "Crit" substring
-                    // matching (the 5 randomized primary session prefixes SysDiagTrace/PerfMonSess/EvtKernelLog/
-                    // DevTraceSess/DispPerfTrace carry no suffix and host Critical Kernel-Process/Network/DNS/WMI).
-                    if (sessionKey.EndsWith("_Bulk", StringComparison.OrdinalIgnoreCase)
-                        || sessionKey.Contains("Bulk", StringComparison.OrdinalIgnoreCase))
-                    {
-                        // _Bulk hosts both Kernel-File (Create/Write/Rename/Delete) and Kernel-Registry, not only FileRead.
-                        mask |= EventCategoryMask.FileMutation | EventCategoryMask.Registry | EventCategoryMask.FileRead;
-                    }
-                    else if (sessionKey.EndsWith("_SysProc", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mask |= EventCategoryMask.Process;
-                    }
-                    else if (sessionKey.EndsWith("_Watchdog", StringComparison.OrdinalIgnoreCase)
-                        || sessionKey.Contains("Watchdog", StringComparison.OrdinalIgnoreCase))
-                    {
-                        mask |= EventCategoryMask.Process | EventCategoryMask.Network;
-                    }
-                    else
-                    {
-                        // Unsuffixed primary randomized session (or explicit Critical session):
-                        // hosts Kernel-Process, Kernel-Network, DNS, WMI, Services, TaskScheduler, AuditApiCalls.
-                        mask |= EventCategoryMask.Process | EventCategoryMask.Network;
-                    }
-                }
-            }
-        }
-
-        return mask;
+        bool valid = GuestControlClient.TryNormalizeAgentInstanceId(batch.AgentInstanceId, out string? agent);
+        bool changed = !valid || (agent is not null && _hookAgent is not null && agent != _hookAgent);
+        _hookAgent = agent ?? _hookAgent;
+        _pageGaps = new GuestPageGaps(_gaps.Observe(batch, changed), changed);
+        _gapPage.SetTarget(batch);
+        _pendingAdaptation = !adapting;
+        return _pageGaps;
     }
-
-    private static ulong ComputeMonotonicDelta(ulong current, ulong previous) =>
-        current > previous ? current - previous : 0UL;
 
     public void AdaptGuestBatch(
         GuestTelemetryBatch batch,
@@ -350,6 +280,8 @@ internal sealed class DetectionEventAdapter
         ArgumentNullException.ThrowIfNull(batch);
         ArgumentNullException.ThrowIfNull(outputEvents);
         ArgumentNullException.ThrowIfNull(outputCoincidences);
+
+        PrepareHookBatch(GetPageGaps(batch, adapting: true));
 
         DateTimeOffset latestGuestTimestamp = default;
         static void TrackLatestTimestamp(ref DateTimeOffset latest, DateTimeOffset candidate)
@@ -440,17 +372,7 @@ internal sealed class DetectionEventAdapter
                 {
                     TelemetryApiEvent api = apiEvents[i];
                     TrackLatestTimestamp(ref latestGuestTimestamp, api.TimestampUtc);
-                    if (BuildApiCallEvent(api, out OpenEvent? syntheticModuleLoad) is { } ev)
-                    {
-                        outputEvents.Add(ev);
-                    }
-
-                    if (syntheticModuleLoad is not null)
-                    {
-                        outputEvents.Add(syntheticModuleLoad);
-                    }
-
-                    EvaluateHookCoincidence(api, outputCoincidences);
+                    AdaptApiCall(api, outputEvents, outputCoincidences);
                 }
             }
         }
@@ -551,17 +473,7 @@ internal sealed class DetectionEventAdapter
 
                     case 3:
                         TelemetryApiEvent api = apiEvents![idx];
-                        if (BuildApiCallEvent(api, out OpenEvent? syntheticModuleLoad) is { } apiEv)
-                        {
-                            outputEvents.Add(apiEv);
-                        }
-
-                        if (syntheticModuleLoad is not null)
-                        {
-                            outputEvents.Add(syntheticModuleLoad);
-                        }
-
-                        EvaluateHookCoincidence(api, outputCoincidences);
+                        AdaptApiCall(api, outputEvents, outputCoincidences);
                         break;
                 }
             }
@@ -747,9 +659,18 @@ internal sealed class DetectionEventAdapter
                 fields["sha256"] = SanitizeField(file.Sha256, 128);
             }
 
-            if (diff.TryGetFileEntropy(file.Path, out double entropy) && double.IsFinite(entropy))
+            bool hasEntropy = diff.TryGetFileEntropy(file.Path, out double entropy);
+            if (hasEntropy && double.IsFinite(entropy))
             {
                 fields["entropy"] = entropy.ToString("F2", CultureInfo.InvariantCulture);
+            }
+
+            if (file.OfflineProfile is { } profile && (!hasEntropy || entropy == profile.Entropy)
+                && HasLostDocumentHeader(file, profile))
+            {
+                // Use the sample bound to this file. Rounding 7.499 to 7.50 would cross the rule threshold.
+                fields["entropy"] = profile.Entropy.ToString("R", CultureInfo.InvariantCulture);
+                fields["documentHeaderLost"] = "true";
             }
 
             outputEvents.Add(new OpenEvent(
@@ -848,13 +769,42 @@ internal sealed class DetectionEventAdapter
         }
 
         ulong fallbackKey = SanitizeStartKey(processStartKey, processId, 0);
-        string fallbackGroup = string.Create(CultureInfo.InvariantCulture, $"tree:{_bootSeq}:pid{processId}");
+        string fallbackGroup = Core.Detection.DetectionTreeGroups.Unresolved(_bootSeq, processId);
         return new ProcessTreeResolution(
             ExecutionTreeGroup: fallbackGroup,
             IsCrossProcess: hasMultipleActors,
             LeadActor: null,
             InstanceKey: null,
             ResolvedStartKey: fallbackKey);
+    }
+
+    private static bool HasLostDocumentHeader(TelemetryFileEvent file, OfflineFileProfile profile)
+    {
+        // Only the offline scanner supplies a complete original profile on the same guest path.
+        const int MinSampleBytes = 4096;
+        if (file.Source != TelemetrySource.DiskDiff || file.Action != "Modified" || file.SizeBytes < MinSampleBytes
+            || profile.PrefixKind != "unrecognized"
+            || profile.OriginalSizeBytes is not (>= MinSampleBytes and <= VhdxOfflineDiffer.MaxTemplateProfileBytes)
+            || profile.OriginalEntropy is not (>= 0 and <= 8) || profile.Entropy is not (>= 0 and <= 8)
+            || profile.Entropy - profile.OriginalEntropy.Value < 1
+            || file.Sha256 is not { Length: 64 } current || profile.OriginalSha256 is not { Length: 64 } original
+            || !current.All(char.IsAsciiHexDigit) || !original.All(char.IsAsciiHexDigit)
+            || current.Equals(original, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // A ZIP signature alone could be an ordinary archive. Require a matching document type.
+        return Path.GetExtension(file.Path).ToLowerInvariant() switch
+        {
+            ".pdf" => profile.OriginalPrefixKind == "pdf",
+            ".docx" or ".docm" or ".xlsx" or ".xlsm" or ".pptx" or ".pptm"
+                or ".odt" or ".ods" or ".odp" => profile.OriginalPrefixKind == "zip",
+            ".doc" or ".xls" or ".ppt" => profile.OriginalPrefixKind == "compound",
+            ".png" => profile.OriginalPrefixKind == "png",
+            ".jpeg" or ".jpg" => profile.OriginalPrefixKind == "jpeg",
+            _ => false,
+        };
     }
 
     private TrackedProcessNode TrackProcess(TelemetryProcessRecord proc)
@@ -865,14 +815,7 @@ internal sealed class DetectionEventAdapter
         string imageName = ExtractImageName(proc.ImageName, proc.ImagePath, pid);
         bool isAlive = proc.IsAlive && !proc.ExitedAtUtc.HasValue;
 
-        if (string.Equals(imageName, "lsass.exe", StringComparison.OrdinalIgnoreCase))
-        {
-            _lsassPids.Add(pid);
-        }
-        else if (!imageName.StartsWith("pid-", StringComparison.OrdinalIgnoreCase))
-        {
-            _lsassPids.Remove(pid);
-        }
+        _hookLifetimes.Observe(proc);
 
         if (_processesByKey.TryGetValue((pid, startKey), out TrackedProcessNode? existing))
         {
@@ -884,6 +827,11 @@ internal sealed class DetectionEventAdapter
             if (!string.IsNullOrWhiteSpace(proc.ImagePath))
             {
                 existing.ImagePath = proc.ImagePath;
+            }
+
+            if (existing.ObservedParent != (proc.ParentProcessId, proc.ParentProcessStartKey))
+            {
+                existing.ObservedParent = null;
             }
 
             existing.IsAlive = isAlive;
@@ -981,6 +929,9 @@ internal sealed class DetectionEventAdapter
             IsShellOrBrowserContainer = isContainer,
             InstanceKey = instanceKey,
             IsAlive = isAlive,
+            ObservedParent = proc.Source == TelemetrySource.LiveKernel
+                ? (proc.ParentProcessId, proc.ParentProcessStartKey)
+                : null,
             ParentKey = parentKey,
             InsertionOrder = ++_nextInsertionOrder,
         };
@@ -1158,6 +1109,11 @@ internal sealed class DetectionEventAdapter
             fields["sizeBytes"] = Math.Max(0L, ev.SizeBytes).ToString(CultureInfo.InvariantCulture);
         }
 
+        if (eventName == "file.write" && cleanPath == ev.Path && HasRecentSmbPeer(ev))
+        {
+            fields["recentSmbPeer"] = "true";
+        }
+
         if (!string.IsNullOrWhiteSpace(ev.Sha256))
         {
             fields["sha256"] = SanitizeField(ev.Sha256, 128);
@@ -1251,6 +1207,11 @@ internal sealed class DetectionEventAdapter
             ["source"] = effectiveSource.ToString(),
         };
 
+        if (!isHostVerified && fields["isPrivateIp"] == "true")
+        {
+            ObserveSmbContact(ev);
+        }
+
         if (!string.IsNullOrWhiteSpace(ev.DomainName))
         {
             fields["domain"] = SanitizeField(ev.DomainName, 512);
@@ -1278,21 +1239,73 @@ internal sealed class DetectionEventAdapter
         };
     }
 
-    private OpenEvent? BuildApiCallEvent(
-        TelemetryApiEvent api,
-        out OpenEvent? syntheticModuleLoad)
+    private void ObserveSmbContact(TelemetryNetworkEvent ev)
     {
-        syntheticModuleLoad = null;
+        // Guest kernel TCP records are outbound connects. A zero-byte connect can precede a real write.
+        // Never infer a missing actor from the latest process with that PID or an address from a DNS name.
+        if (ev.Source != TelemetrySource.LiveKernel || ev.IsBlocked || ev.RemotePort != 445 || ev.Sequence <= 0
+            || !string.Equals(ev.Protocol, "TCP", StringComparison.OrdinalIgnoreCase)
+            || !_hookLifetimes.IsCompatible(ev.ProcessId, ev.ProcessStartKey, ev.TimestampUtc)
+            || ev.RemoteEndpoint is not { Length: >= 7 and <= 15 } address
+            || !IPAddress.TryParse(address, out IPAddress? ip) || ip.AddressFamily != AddressFamily.InterNetwork
+            || !address.Equals(ip.ToString(), StringComparison.Ordinal))
+        {
+            return;
+        }
 
+        if (_smbContacts.Count >= MaxSmbContacts)
+        {
+            _ = _smbContacts.Dequeue();
+        }
+
+        _smbContacts.Enqueue(new SmbContact(ev.Sequence, ev.TimestampUtc, ev.ProcessId, ev.ProcessStartKey, address));
+    }
+
+    private bool HasRecentSmbPeer(TelemetryFileEvent ev)
+    {
+        if (_smbContacts.Count == 0 || ev.Source != TelemetrySource.LiveKernel || ev.SizeBytes <= 0
+            || !ev.Path.StartsWith(@"\\", StringComparison.Ordinal)
+            || !_hookLifetimes.IsCompatible(ev.ProcessId, ev.ProcessStartKey, ev.TimestampUtc))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> unc = ev.Path.AsSpan(2);
+        int separator = unc.IndexOf('\\');
+        if (separator is < 7 or > 15)
+        {
+            return false;
+        }
+
+        foreach (SmbContact contact in _smbContacts)
+        {
+            if (contact.ProcessId == ev.ProcessId && contact.ProcessStartKey == ev.ProcessStartKey
+                && contact.Sequence < ev.Sequence && contact.TimestampUtc <= ev.TimestampUtc
+                && ev.TimestampUtc - contact.TimestampUtc <= s_smbContactWindow
+                && unc[..separator].SequenceEqual(contact.Address)
+                && _hookLifetimes.IsCompatible(contact.ProcessId, contact.ProcessStartKey, contact.TimestampUtc))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void AdaptApiCall(
+        TelemetryApiEvent api,
+        List<OpenEvent> outputEvents,
+        List<HookCoincidenceSignal> outputCoincidences)
+    {
         if (api.ProcessId <= 0)
         {
-            return null;
+            return;
         }
 
         string apiToken = SanitizeApiIdentifier(api.ApiName);
         if (apiToken.Length == 0)
         {
-            return null;
+            return;
         }
 
         int pid = api.ProcessId;
@@ -1303,7 +1316,13 @@ internal sealed class DetectionEventAdapter
         }
 
         string trust = MapCallerTrustTier(api.CallerTrustTier);
-        string outcome = MapReturnStatusOutcome(apiToken, api.ReturnStatus);
+        HookApiObservation observation = HookApiObservation.Decode(api);
+        string outcome = observation.Outcome switch
+        {
+            "ok" => "success",
+            "failed" => "failure",
+            _ => "unknown",
+        };
 
         var fields = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -1318,7 +1337,16 @@ internal sealed class DetectionEventAdapter
             fields["category"] = categoryToken;
         }
 
-        ExtractWhitelistedApiArguments(api, apiToken, fields, out string? loadedGpuModule);
+        ExtractWhitelistedApiArguments(api, apiToken, outcome == "success", fields, out string? loadedGpuModule);
+
+        if (api.Source == TelemetrySource.UserApiHook && api.Sequence > _lastHookSequence)
+        {
+            _lastHookSequence = api.Sequence;
+            if (outcome == "success")
+            {
+                EvaluateHookCoincidence(api, fields, outputCoincidences);
+            }
+        }
 
         DateTimeOffset timestamp = NormalizeTimestamp(api.TimestampUtc);
         var apiEvent = new OpenEvent(
@@ -1332,8 +1360,10 @@ internal sealed class DetectionEventAdapter
             TrustLevel = EventTrustLevel.GuestReported,
         };
 
+        outputEvents.Add(apiEvent);
+
         // Emit a companion module.load event for GPU compute libraries so Monitoring rules also match.
-        if (!string.IsNullOrEmpty(loadedGpuModule))
+        if (outcome == "success" && !string.IsNullOrEmpty(loadedGpuModule))
         {
             var modFields = new Dictionary<string, string>(StringComparer.Ordinal)
             {
@@ -1345,7 +1375,7 @@ internal sealed class DetectionEventAdapter
                 modFields["process"] = SanitizeField(procName, 260);
             }
 
-            syntheticModuleLoad = new OpenEvent(
+            outputEvents.Add(new OpenEvent(
                 Event: "module.load",
                 Sequence: ++_nextEventSequence,
                 TimestampUtc: timestamp,
@@ -1354,10 +1384,8 @@ internal sealed class DetectionEventAdapter
                 Fields: modFields)
             {
                 TrustLevel = EventTrustLevel.GuestReported,
-            };
+            });
         }
-
-        return apiEvent;
     }
 
     private OpenEvent? BuildSecuritySignalEvent(TelemetrySecuritySignal signal, bool forceHostVerified)
@@ -1515,68 +1543,132 @@ internal sealed class DetectionEventAdapter
         };
     }
 
+    private void PrepareHookBatch(GuestPageGaps page)
+    {
+        EventCategoryMask gaps = page.BeforePage;
+        if (page.AgentChanged)
+        {
+            // An agent restart can reuse both sequence numbers and process identifiers.
+            _lastHookSequence = 0;
+            _coincidenceDedupe.Clear();
+        }
+
+        if ((gaps & EventCategoryMask.Process) != 0)
+        {
+            _hookLifetimes.Clear();
+        }
+
+        if ((gaps & (EventCategoryMask.Process | EventCategoryMask.Network | EventCategoryMask.FileMutation)) != 0)
+        {
+            _smbContacts.Clear();
+        }
+
+        if ((gaps & (EventCategoryMask.Process | EventCategoryMask.ApiCall)) != 0)
+        {
+            _hookCoincidenceRing.Clear();
+        }
+    }
+
+    // Only successful, typed returns reach this method. An ordinary scan or trace call
+    // says nothing about the pages affected by a protection change. Preserve explicit
+    // guest integrity reports via BuildSecuritySignalEvent instead of inferring a patch.
     private void EvaluateHookCoincidence(
         TelemetryApiEvent api,
+        Dictionary<string, string> fields,
         List<HookCoincidenceSignal> outputCoincidences)
     {
-        if (api.ProcessId <= 0)
+        HookAction action = api.ApiName switch
+        {
+            "NtWriteVirtualMemory" or "WriteProcessMemory" => HookAction.RemoteWrite,
+            "NtUnmapViewOfSection" => HookAction.RemoteUnmap,
+            "NtSetContextThread" => HookAction.SetContext,
+            "NtResumeThread" => HookAction.Resume,
+            "CreateRemoteThread" or "CreateRemoteThreadEx" or "NtCreateThreadEx"
+                or "NtQueueApcThread" or "NtQueueApcThreadEx" => HookAction.RemoteThreadOrApc,
+            "CryptUnprotectData" or "NCryptUnprotectSecret" or "CredReadW"
+                or "CredReadDomainCredentialsW" or "VaultGetItem" => HookAction.SecretRead,
+            "send" or "SSL_write" or "WSASend" or "WinHttpSendRequest"
+                or "WinHttpWriteData" or "HttpSendRequestW" => HookAction.OutboundSend,
+            _ => HookAction.None,
+        };
+        if (action == HookAction.None || api.TimestampUtc == default
+            || !_hookLifetimes.TryResolve(api.ProcessId, api.TimestampUtc, out ulong actor)
+            || actor != api.ProcessStartKey)
         {
             return;
         }
 
-        DateTimeOffset ts = NormalizeTimestamp(api.TimestampUtc);
-        PruneExpiredHookRing(ts);
-
-        HookCoincidenceTrait trait = ClassifyApiCoincidenceTrait(api);
-        if (trait == HookCoincidenceTrait.None)
+        bool remote = action is HookAction.RemoteWrite or HookAction.RemoteThreadOrApc
+            or HookAction.RemoteUnmap or HookAction.SetContext or HookAction.Resume;
+        int targetPid = 0;
+        ulong targetKey = 0;
+        if (remote && (!HookProcessTarget.TryGetPid(api, out targetPid) || targetPid == api.ProcessId
+            || !_hookLifetimes.TryResolve(targetPid, api.TimestampUtc, out targetKey) || targetKey == actor))
         {
             return;
         }
 
-        ulong startKey = ResolveEventStartKey(api.ProcessId, api.ProcessStartKey);
-        var current = new HookRingObservation(
-            ts,
-            api.ProcessId,
-            startKey,
-            api.ApiName,
-            api.Category,
-            api.CallerTrustTier,
-            trait);
-
-        if (_coincidenceCountInCurrentSlice < MaxCoincidenceSignalsPerSlice)
+        DateTimeOffset timestamp = api.TimestampUtc.ToUniversalTime();
+        PruneExpiredHookRing(timestamp);
+        var current = new HookRingObservation(timestamp, api.Sequence, api.ProcessId, actor, targetPid, targetKey, action);
+        if (action is HookAction.RemoteWrite or HookAction.RemoteUnmap or HookAction.SecretRead)
         {
-            HookCoincidenceTrait fastPeerTraits = HookCoincidenceTrait.None;
-            HookCoincidenceTrait exfilPeerTraits = HookCoincidenceTrait.None;
-            foreach (HookRingObservation prior in _hookCoincidenceRing)
+            if (_hookCoincidenceRing.Count >= MaxHookCoincidenceRingEntries)
             {
-                if (prior.ProcessId == current.ProcessId
-                    && (prior.ProcessStartKey == 0 || current.ProcessStartKey == 0 || prior.ProcessStartKey == current.ProcessStartKey))
-                {
-                    TimeSpan delta = ts - prior.TimestampUtc;
-                    if (delta <= s_hookCoincidenceWindow)
-                    {
-                        fastPeerTraits |= prior.Traits;
-                    }
-
-                    if (delta <= s_secretExfilCoincidenceWindow)
-                    {
-                        exfilPeerTraits |= prior.Traits;
-                    }
-                }
+                _ = _hookCoincidenceRing.Dequeue();
             }
 
-            HookCoincidenceTrait combinedFast = fastPeerTraits | trait;
-            HookCoincidenceTrait combinedExfil = exfilPeerTraits | trait;
+            _hookCoincidenceRing.Enqueue(current);
+            return;
+        }
 
-            if ((combinedFast & (HookCoincidenceTrait.RemoteMemoryWrite | HookCoincidenceTrait.ThreadOrApcStart))
-                == (HookCoincidenceTrait.RemoteMemoryWrite | HookCoincidenceTrait.ThreadOrApcStart)
-                && (trait & (HookCoincidenceTrait.RemoteMemoryWrite | HookCoincidenceTrait.ThreadOrApcStart)) != 0)
+        TimeSpan window = remote ? s_hookCoincidenceWindow : s_secretExfilCoincidenceWindow;
+        foreach (HookRingObservation prior in _hookCoincidenceRing)
+        {
+            // A late process page may have invalidated an earlier lifetime. Both calls
+            // must still resolve unambiguously, even when the queue is out of time order.
+            TimeSpan delay = timestamp - prior.TimestampUtc;
+            if (prior.ProcessId != api.ProcessId || prior.ProcessStartKey != actor
+                || prior.TargetPid != targetPid || prior.TargetStartKey != targetKey
+                || prior.Sequence >= api.Sequence || delay < TimeSpan.Zero || delay > window
+                || !_hookLifetimes.TryResolve(api.ProcessId, prior.TimestampUtc, out ulong priorActor)
+                || priorActor != actor
+                || (remote && (!_hookLifetimes.TryResolve(targetPid, prior.TimestampUtc, out ulong priorTarget)
+                    || priorTarget != targetKey)))
             {
+                continue;
+            }
+
+            // Routine process creation can write child memory and then resume a thread.
+            // Only join complementary operations on one verified child generation.
+            if (action is HookAction.SetContext or HookAction.Resume)
+            {
+                if ((prior.Action, action) is (HookAction.RemoteWrite, HookAction.SetContext)
+                    or (HookAction.RemoteUnmap, HookAction.Resume))
+                {
+                    if (_processesByKey.TryGetValue((targetPid, targetKey), out TrackedProcessNode? target)
+                        && target.ObservedParent == (api.ProcessId, actor))
+                    {
+                        fields["operation"] = "child_memory_transition";
+                        return;
+                    }
+                }
+
+                continue;
+            }
+
+            if (remote)
+            {
+                if (prior.Action != HookAction.RemoteWrite)
+                {
+                    continue;
+                }
+
                 EmitCoincidenceIfNew(
                     "HookCoincidence.RemoteInjectionPair",
                     "HookCoincidence.Injection",
-                    "Cross-batch remote memory write paired with remote execution primitive",
-                    "Process wrote remote memory and triggered remote thread/APC execution within 500 ms.",
+                    "Remote memory write followed by thread creation or APC queueing",
+                    "Both calls reported success for the same remote process within 500 ms. Execution is unconfirmed.",
                     TelemetrySignalSeverity.High,
                     current,
                     ["T1055"],
@@ -1584,48 +1676,23 @@ internal sealed class DetectionEventAdapter
                     isStrong: true,
                     outputCoincidences);
             }
-
-            if ((combinedExfil & (HookCoincidenceTrait.SecretRead | HookCoincidenceTrait.OutboundSend))
-                == (HookCoincidenceTrait.SecretRead | HookCoincidenceTrait.OutboundSend)
-                && (trait & (HookCoincidenceTrait.SecretRead | HookCoincidenceTrait.OutboundSend)) != 0)
+            else
             {
                 EmitCoincidenceIfNew(
                     "HookCoincidence.SecretReadAndSend",
                     "HookCoincidence.Exfiltration",
-                    "Cross-batch protected secret read paired with outbound transmission",
-                    "Process decrypted protected secrets and transmitted network data within 5 s.",
-                    TelemetrySignalSeverity.High,
+                    "Protected data access followed by a network send call",
+                    "Both calls reported success in one process within 5 s. The content sent is unknown.",
+                    TelemetrySignalSeverity.Info,
                     current,
-                    ["T1555", "T1041"],
-                    ["stealer"],
-                    isStrong: true,
+                    [],
+                    [],
+                    isStrong: false,
                     outputCoincidences);
             }
 
-            if ((combinedFast & (HookCoincidenceTrait.EvasionOrTamper | HookCoincidenceTrait.MemoryProtectionChange))
-                == (HookCoincidenceTrait.EvasionOrTamper | HookCoincidenceTrait.MemoryProtectionChange)
-                && (trait & (HookCoincidenceTrait.EvasionOrTamper | HookCoincidenceTrait.MemoryProtectionChange)) != 0)
-            {
-                EmitCoincidenceIfNew(
-                    "HookCoincidence.EvasionMemoryPatch",
-                    "HookCoincidence.Evasion",
-                    "Cross-batch tracing/AMSI evasion paired with memory protection change",
-                    "Process modified code memory protection alongside tracing/AMSI routines within 500 ms.",
-                    TelemetrySignalSeverity.High,
-                    current,
-                    ["T1562.001"],
-                    ["loader"],
-                    isStrong: true,
-                    outputCoincidences);
-            }
+            break;
         }
-
-        if (_hookCoincidenceRing.Count >= MaxHookCoincidenceRingEntries)
-        {
-            _ = _hookCoincidenceRing.Dequeue();
-        }
-
-        _hookCoincidenceRing.Enqueue(current);
     }
 
     private void EmitCoincidenceIfNew(
@@ -1682,61 +1749,6 @@ internal sealed class DetectionEventAdapter
                 break;
             }
         }
-    }
-
-    private static bool IsSelfTargetedApiCall(TelemetryApiEvent api)
-    {
-        string summary = api.ArgumentsSummary ?? string.Empty;
-        string detail = api.Detail ?? string.Empty;
-        if (summary.Contains("0xFFFFFFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase)
-            || summary.Contains("0xFFFFFFFFFFFFFFFE", StringComparison.OrdinalIgnoreCase)
-            || detail.Contains("0xFFFFFFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase)
-            || detail.Contains("0xFFFFFFFFFFFFFFFE", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if ((TryExtractTargetPid(summary, out int targetPid) || TryExtractTargetPid(detail, out targetPid))
-            && targetPid > 0
-            && targetPid == api.ProcessId)
-        {
-            return true;
-        }
-
-        return false;
-    }
-
-    private static HookCoincidenceTrait ClassifyApiCoincidenceTrait(TelemetryApiEvent api)
-    {
-        string? apiName = api.ApiName;
-        if (string.IsNullOrWhiteSpace(apiName))
-        {
-            return HookCoincidenceTrait.None;
-        }
-
-        return apiName switch
-        {
-            "NtWriteVirtualMemory" or "WriteProcessMemory" or "NtMapViewOfSection" =>
-                IsSelfTargetedApiCall(api) ? HookCoincidenceTrait.None : HookCoincidenceTrait.RemoteMemoryWrite,
-            // Exclude bare NtResumeThread because Windows CreateProcessInternalW routinely invokes
-            // NtWriteVirtualMemory + NtResumeThread on every normal child process creation.
-            "CreateRemoteThread" or "CreateRemoteThreadEx" or "NtCreateThreadEx"
-                or "NtQueueApcThread" or "NtSetContextThread" or "RtlWow64SetThreadContext" =>
-                IsSelfTargetedApiCall(api) ? HookCoincidenceTrait.None : HookCoincidenceTrait.ThreadOrApcStart,
-            "CryptUnprotectData" or "NCryptDecrypt" or "NCryptUnprotectSecret"
-                or "CredReadW" or "CredReadDomainCredentialsW" or "VaultGetItem" or "PK11_Decrypt" =>
-                HookCoincidenceTrait.SecretRead,
-            "WSASend" or "send" or "WinHttpSendRequest" or "WinHttpWriteData"
-                or "HttpSendRequestW" or "SSL_write" =>
-                HookCoincidenceTrait.OutboundSend,
-            "BCryptEncrypt" or "CryptEncrypt" or "EVP_EncryptUpdate" =>
-                HookCoincidenceTrait.CryptoEncrypt,
-            "NtProtectVirtualMemory" =>
-                HookCoincidenceTrait.MemoryProtectionChange,
-            "EtwEventWrite" or "AmsiScanBuffer" or "ControlTraceW" or "StopTraceW" =>
-                HookCoincidenceTrait.EvasionOrTamper,
-            _ => HookCoincidenceTrait.None,
-        };
     }
 
     private void TrackWfpBlockedNetworkEvent(
@@ -1867,6 +1879,7 @@ internal sealed class DetectionEventAdapter
     private void ExtractWhitelistedApiArguments(
         TelemetryApiEvent api,
         string apiToken,
+        bool succeeded,
         Dictionary<string, string> fields,
         out string? loadedGpuModule)
     {
@@ -1930,38 +1943,18 @@ internal sealed class DetectionEventAdapter
             }
         }
 
-        // 5. LSASS target tag for credential dump primitives (text OR tracked lsass.exe targetPid).
-        if (apiToken is "NtOpenProcess" or "NtReadVirtualMemory" or "MiniDumpWriteDump")
+        // 5. Resolve the hook's actual target slot against the observed process lifetime.
+        // Caller names and free text cannot establish the identity of an affected process.
+        if (succeeded && apiToken is ("NtOpenProcess" or "NtReadVirtualMemory" or "MiniDumpWriteDump")
+            && HookProcessTarget.TryGetPid(api, out int targetPid) && targetPid != api.ProcessId
+            && _hookLifetimes.TryResolve(targetPid, api.TimestampUtc, out ulong targetKey)
+            && _processesByKey.TryGetValue((targetPid, targetKey), out TrackedProcessNode? target)
+            && string.Equals(target.ImageName, "lsass.exe", StringComparison.OrdinalIgnoreCase))
         {
-            bool isLsassTarget = summary.Contains("lsass", StringComparison.OrdinalIgnoreCase)
-                || detail.Contains("lsass", StringComparison.OrdinalIgnoreCase)
-                || (TryExtractTargetPid(summary, out int summaryTargetPid) && _lsassPids.Contains(summaryTargetPid))
-                || (TryExtractTargetPid(detail, out int detailTargetPid) && _lsassPids.Contains(detailTargetPid));
-            if (isLsassTarget)
-            {
-                fields["tag"] = "lsass_target";
-            }
+            fields["tag"] = "lsass_target";
         }
 
-        // 6. AMSI patch / unhook-suspicious memory protection change on NtProtectVirtualMemory.
-        if (apiToken == "NtProtectVirtualMemory")
-        {
-            bool referencesAmsi = summary.Contains("amsi.dll", StringComparison.OrdinalIgnoreCase)
-                || detail.Contains("amsi.dll", StringComparison.OrdinalIgnoreCase)
-                || (api.CallerModule is not null && api.CallerModule.Contains("amsi.dll", StringComparison.OrdinalIgnoreCase));
-            bool hasUnhookSuspicious = (api.Flags & EventFlagUnhookSuspicious) != 0u;
-            if (referencesAmsi)
-            {
-                fields["module"] = "amsi.dll";
-                fields["tag"] = "amsi_patch";
-            }
-            else if (hasUnhookSuspicious)
-            {
-                fields["tag"] = "amsi_patch";
-            }
-        }
-
-        // 7. Socket connect endpoints & ports for LAN scan detection.
+        // 6. Socket connect endpoints & ports for LAN scan detection.
         if (apiToken is "WSAConnect" or "connect" or "WinHttpConnect" or "InternetConnectW")
         {
             if (TryExtractIpEndpointAndPort(summary, out string? ip, out ushort port)
@@ -1979,9 +1972,9 @@ internal sealed class DetectionEventAdapter
             }
         }
 
-        // 8. Browser credential store file opens via NtCreateFile/NtOpenFile from non-browser processes.
+        // 7. Browser credential store file opens via NtCreateFile/NtOpenFile from non-browser processes.
         //    Correlating on the same real-time hook ring eliminates cross-stream ETW Bulk flush ordering races.
-        if (apiToken is "NtCreateFile" or "NtOpenFile")
+        if (succeeded && apiToken is ("NtCreateFile" or "NtOpenFile"))
         {
             string? openedPath = ExtractNtCreateFileWindowsPath(summary) ?? ExtractNtCreateFileWindowsPath(detail);
             if (!string.IsNullOrEmpty(openedPath) && IsBrowserCredentialStorePath(openedPath))
@@ -2043,7 +2036,7 @@ internal sealed class DetectionEventAdapter
             return false;
         }
 
-        string leaf = Path.GetFileName(path);
+        string leaf = GuestFileName(path);
         return leaf.Equals("Login Data", StringComparison.OrdinalIgnoreCase)
             || leaf.Equals("Local State", StringComparison.OrdinalIgnoreCase)
             || leaf.Equals("Cookies", StringComparison.OrdinalIgnoreCase)
@@ -2058,7 +2051,7 @@ internal sealed class DetectionEventAdapter
             return false;
         }
 
-        string leaf = Path.GetFileName(processName.Trim());
+        string leaf = GuestFileName(processName.Trim());
         if (path.Contains(@"\Google\Chrome\", StringComparison.OrdinalIgnoreCase))
         {
             return leaf.Equals("chrome.exe", StringComparison.OrdinalIgnoreCase);
@@ -2112,36 +2105,7 @@ internal sealed class DetectionEventAdapter
             >= 2u => "other",
         };
 
-    private static string MapReturnStatusOutcome(string apiName, string? returnStatus)
-    {
-        if (string.IsNullOrWhiteSpace(returnStatus))
-        {
-            return "unknown";
-        }
-
-        string trimmed = returnStatus.Trim();
-        if (apiName.StartsWith("Nt", StringComparison.Ordinal)
-            || apiName.StartsWith("Zw", StringComparison.Ordinal)
-            || apiName.StartsWith("Ldr", StringComparison.Ordinal)
-            || apiName.StartsWith("BCrypt", StringComparison.Ordinal)
-            || apiName.StartsWith("NCrypt", StringComparison.Ordinal))
-        {
-            if (trimmed is "0" or "0x0" or "0x00000000")
-            {
-                return "success";
-            }
-
-            if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-                && uint.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint code))
-            {
-                return code >= 0x8000_0000u ? "failure" : "success";
-            }
-        }
-
-        return "unknown";
-    }
-
-    private static string? MapFileActionToEventName(string? action)
+    internal static string? MapFileActionToEventName(string? action)
     {
         if (string.IsNullOrWhiteSpace(action))
         {
@@ -2304,16 +2268,19 @@ internal sealed class DetectionEventAdapter
         return synthetic == 0 ? 1UL : synthetic;
     }
 
+    // Guest paths retain Windows separators when telemetry is replayed on another OS.
+    private static string GuestFileName(string path) => path[(path.AsSpan().LastIndexOfAny('\\', '/') + 1)..];
+
     private static string ExtractImageName(string? imageName, string? imagePath, int pid)
     {
         if (!string.IsNullOrWhiteSpace(imageName))
         {
-            return Path.GetFileName(imageName.Trim());
+            return GuestFileName(imageName.Trim());
         }
 
         if (!string.IsNullOrWhiteSpace(imagePath))
         {
-            string leaf = Path.GetFileName(imagePath.Trim());
+            string leaf = GuestFileName(imagePath.Trim());
             if (!string.IsNullOrWhiteSpace(leaf))
             {
                 return leaf;
@@ -2457,72 +2424,6 @@ internal sealed class DetectionEventAdapter
         }
 
         return end > start ? text[start..end] : null;
-    }
-
-    private static bool TryExtractTargetPid(string text, out int pid)
-    {
-        pid = 0;
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        ReadOnlySpan<char> span = text.AsSpan();
-        int searchFrom = 0;
-        while (searchFrom < span.Length)
-        {
-            int rel = span[searchFrom..].IndexOf("targetPid=", StringComparison.OrdinalIgnoreCase);
-            if (rel < 0)
-            {
-                return false;
-            }
-
-            int idx = searchFrom + rel;
-            bool leftBoundary = idx == 0 || !char.IsAsciiLetterOrDigit(span[idx - 1]);
-            int valueStart = idx + 10;
-            if (leftBoundary && valueStart < span.Length)
-            {
-                if (valueStart + 2 < span.Length
-                    && span[valueStart] == '0'
-                    && span[valueStart + 1] is 'x' or 'X')
-                {
-                    int hexStart = valueStart + 2;
-                    int hexEnd = hexStart;
-                    while (hexEnd < span.Length && Uri.IsHexDigit(span[hexEnd]))
-                    {
-                        hexEnd++;
-                    }
-
-                    if (hexEnd > hexStart
-                        && int.TryParse(span[hexStart..hexEnd], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int hexPid)
-                        && hexPid > 0)
-                    {
-                        pid = hexPid;
-                        return true;
-                    }
-                }
-                else
-                {
-                    int decEnd = valueStart;
-                    while (decEnd < span.Length && char.IsAsciiDigit(span[decEnd]))
-                    {
-                        decEnd++;
-                    }
-
-                    if (decEnd > valueStart
-                        && int.TryParse(span[valueStart..decEnd], NumberStyles.Integer, CultureInfo.InvariantCulture, out int decPid)
-                        && decPid > 0)
-                    {
-                        pid = decPid;
-                        return true;
-                    }
-                }
-            }
-
-            searchFrom = idx + 10;
-        }
-
-        return false;
     }
 
     private static bool IsSmbAdminSharePath(string path) =>
@@ -2779,4 +2680,130 @@ internal sealed class DetectionEventAdapter
 
     private static DateTimeOffset NormalizeTimestamp(DateTimeOffset raw) =>
         raw == default ? DateTimeOffset.UtcNow : raw.ToUniversalTime();
+}
+
+// An agent restart breaks links to earlier pages, even when the new page itself is complete.
+internal readonly record struct GuestPageGaps(EventCategoryMask Reported, bool AgentChanged)
+{
+    public EventCategoryMask BeforePage => AgentChanged ? EventCategoryMask.AllGuest : Reported;
+}
+
+// ETW and ring losses are cumulative. CategoryDropDelta already describes one page.
+internal sealed class GuestGapTracker
+{
+    private const int MaxSessions = 64;
+    private const int MaxSessionChars = 256;
+    private readonly record struct Totals(long Events, long Buffers, long Ring);
+    private readonly Dictionary<string, Totals> _sessions = new(StringComparer.OrdinalIgnoreCase);
+    private long _hookDropped;
+
+    public void Reset()
+    {
+        _sessions.Clear();
+        _hookDropped = 0;
+    }
+
+    public EventCategoryMask Observe(GuestTelemetryBatch batch, bool agentChanged)
+    {
+        if (agentChanged)
+        {
+            Reset();
+        }
+
+        EventCategoryMask mask = EventCategoryMask.None;
+        TelemetryCategoryDropDelta? drops = batch.CategoryDropDelta;
+        if (drops is not null)
+        {
+            if (drops.FileReadDropped > 0)
+            {
+                mask |= EventCategoryMask.FileRead;
+            }
+
+            if (drops.FileMutationDropped > 0)
+            {
+                mask |= EventCategoryMask.FileMutation;
+            }
+
+            if (drops.RegistryDropped > 0)
+            {
+                mask |= EventCategoryMask.Registry;
+            }
+
+            if (drops.NetworkDropped > 0)
+            {
+                mask |= EventCategoryMask.Network;
+            }
+
+            if (drops.ApiDropped > 0)
+            {
+                mask |= EventCategoryMask.ApiCall;
+            }
+
+            if (drops.SignalDropped > 0)
+            {
+                mask |= EventCategoryMask.ApiSignal;
+            }
+        }
+
+        if (batch.HealthMetrics is not { Count: > 0 } health)
+        {
+            return mask;
+        }
+
+        foreach (TelemetryHealthMetric metric in health)
+        {
+            // A guest must not grow an unbounded session index or alias counters by truncation.
+            if (metric.SessionName is { Length: > MaxSessionChars })
+            {
+                Reset();
+                return EventCategoryMask.AllGuest;
+            }
+
+            string key = string.IsNullOrWhiteSpace(metric.SessionName) ? string.Empty : metric.SessionName;
+            if (!_sessions.TryGetValue(key, out Totals prior) && _sessions.Count == MaxSessions)
+            {
+                Reset();
+                return EventCategoryMask.AllGuest;
+            }
+
+            bool bulk = key.Contains("Bulk", StringComparison.OrdinalIgnoreCase);
+            bool sysProc = key.EndsWith("_SysProc", StringComparison.OrdinalIgnoreCase);
+            bool primary = !bulk && !sysProc && !key.Contains("Watchdog", StringComparison.OrdinalIgnoreCase);
+
+            // The primary session reports the guest-wide hook total. Ordinary bulk and SysProc
+            // snapshots contain a placeholder zero. A bulk transition can report a newer total.
+            if (metric.HookRingDropped > _hookDropped)
+            {
+                mask |= EventCategoryMask.ApiCall | EventCategoryMask.ApiSignal;
+            }
+
+            if (primary || metric.HookRingDropped > _hookDropped)
+            {
+                _hookDropped = Math.Max(0, metric.HookRingDropped);
+            }
+
+            if (metric.BulkSheddingActive)
+            {
+                mask |= EventCategoryMask.FileRead | EventCategoryMask.FileMutation;
+            }
+
+            // Adaptive shedding notices use zeros for both ETW counters. Only a complete
+            // sample can lower those baselines after a session restart or counter reset.
+            bool transition = bulk && metric.EventsLost == 0 && metric.RealTimeBuffersLost == 0
+                && metric.Detail?.StartsWith("Adaptive bulk shedding ", StringComparison.Ordinal) == true;
+            var current = new Totals(
+                transition ? prior.Events : Math.Max(0, metric.EventsLost),
+                transition ? prior.Buffers : Math.Max(0, metric.RealTimeBuffersLost),
+                Math.Max(0, metric.RingDropped));
+            _sessions[key] = current;
+            if (current.Events > prior.Events || current.Buffers > prior.Buffers || current.Ring > prior.Ring)
+            {
+                mask |= bulk
+                    ? EventCategoryMask.FileMutation | EventCategoryMask.Registry | EventCategoryMask.FileRead
+                    : sysProc ? EventCategoryMask.Process : EventCategoryMask.Process | EventCategoryMask.Network;
+            }
+        }
+
+        return mask;
+    }
 }

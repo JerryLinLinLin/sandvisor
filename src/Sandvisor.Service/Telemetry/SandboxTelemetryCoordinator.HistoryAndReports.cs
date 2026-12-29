@@ -294,6 +294,10 @@ internal sealed partial class SandboxTelemetryCoordinator
                 },
                 CancellationToken.None);
         }
+        else
+        {
+            stopPlan?.FinalDecisionPlan?.CancelBeforeDispatch();
+        }
     }
 
     public void ReconcileUnclosedEphemeralDatabasesOnStartup()

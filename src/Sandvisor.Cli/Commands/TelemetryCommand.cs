@@ -18,6 +18,7 @@ internal static class TelemetryCommand
     [
         "list",
         "summary",
+        "inspect-network",
         "query",
         "api",
         "signals",
@@ -202,6 +203,7 @@ internal static class TelemetryCommand
         {
             "list" or "ls" => await HandleListAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "summary" => await HandleSummaryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
+            "inspect-network" => await NetworkInspectionCommand.ExecuteAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "query" => await HandleQueryAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "api" => await HandleApiAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
             "signals" => await HandleSignalsAsync(ctx, rest, cancellationToken).ConfigureAwait(false),
@@ -1773,7 +1775,8 @@ internal static class TelemetryCommand
             ProcessIconsBase64: includeIcons ? snapshot.ProcessIconsBase64 : null,
             ApiEvents: snapshot.ApiEvents,
             SecuritySignals: snapshot.SecuritySignals,
-            HealthMetrics: snapshot.HealthMetrics);
+            HealthMetrics: snapshot.HealthMetrics,
+            NetworkScopeIncomplete: snapshot.NetworkScopeIncomplete);
 
         if (ctx.Output.IsJson)
         {

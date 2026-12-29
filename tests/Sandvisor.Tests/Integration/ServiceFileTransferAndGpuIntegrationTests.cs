@@ -16,6 +16,7 @@ using System.Xml.Linq;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.App.Services;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -2228,15 +2229,33 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         // 1. Direct SendFileAsync streams real-time chunk-by-chunk progress (0 -> 1 MB -> 2 MB -> 2.5 MB).
         string directDest = Path.Combine(TempRoot, "guest-dest", "direct-installer.bin");
         List<(long Copied, long Total)> singleFileProgress = [];
+        List<CopiedInBaselineFile> multiChunk = [];
         await controlClient.SendFileAsync(
             fakeVmId,
             largeFile,
             directDest,
             caller: caller,
             dataRootPath: DataRoot,
-            onProgress: (copied, total) => singleFileProgress.Add((copied, total)),
+            onFileCopied: multiChunk.Add,
+            onProgress: (copied, total) =>
+            {
+                singleFileProgress.Add((copied, total));
+                if (copied > 0 && copied < total)
+                {
+                    // No consumer can obtain a handle to a partially delivered launch.
+                    Assert.Throws<IOException>(() =>
+                    {
+                        using FileStream reader = File.Open(directDest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    });
+                }
+            },
+            assessLaunch: true,
             cancellationToken: ct);
 
+        CopiedInBaselineFile multiDelivery = Assert.Single(multiChunk);
+        Assert.NotEqual(default, multiDelivery.LaunchDeliveredUtc);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(largePayload)),
+            Assert.IsType<LaunchFileEvidence>(multiDelivery.LaunchEvidence).Sha256);
         Assert.Equal(largePayload, await File.ReadAllBytesAsync(directDest, ct));
         Assert.Contains(singleFileProgress, p => p.Copied > 0 && p.Copied < LargeFileLength && p.Total == LargeFileLength);
         Assert.Equal((LargeFileLength, LargeFileLength), singleFileProgress[^1]);
@@ -2244,6 +2263,59 @@ public sealed class ServiceFileTransferAndGpuIntegrationTests : ServiceOrchestra
         {
             Assert.True(singleFileProgress[i].Copied >= singleFileProgress[i - 1].Copied);
         }
+
+        // Assess only bytes stable across the authorized transfer and inspection.
+        string source = Path.Combine(sourceRoot, "private.ps1");
+        string destination = Path.Combine(TempRoot, "guest-dest", "private (2).ps1");
+        byte[] text = "# inert text for the transfer fixture"u8.ToArray();
+        await File.WriteAllBytesAsync(source, text, ct);
+        List<CopiedInBaselineFile> deliveries = [];
+        await controlClient.SendFileAsync(fakeVmId, source, destination, grantUserAccess: false, caller: caller,
+            dataRootPath: DataRoot, onFileCopied: deliveries.Add,
+            onProgress: (copied, _) =>
+            {
+                if (copied == 0)
+                {
+                    Assert.Throws<IOException>(() =>
+                    {
+                        using FileStream writer = File.Open(source, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    });
+                }
+            },
+            assessLaunch: true, cancellationToken: ct);
+        CopiedInBaselineFile delivered = Assert.Single(deliveries);
+        Assert.Equal(destination, delivered.GuestPath);
+        Assert.Equal(fakeVmId, delivered.LaunchRuntimeVmId);
+        Assert.NotEqual(default, delivered.LaunchDeliveredUtc);
+        LaunchFileEvidence metadata = Assert.IsType<LaunchFileEvidence>(delivered.LaunchEvidence);
+        Assert.Equal(LaunchImageKind.ScriptNameHint, metadata.ImageKind);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(text)), metadata.Sha256);
+
+        // An active writer can still share the source with ordinary copy. No static
+        // classification is allowed to ride that unlocked transfer.
+        deliveries.Clear();
+        await using (FileStream editor = File.Open(source, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+        {
+            await controlClient.SendFileAsync(fakeVmId, source, destination, grantUserAccess: false, caller: caller,
+                dataRootPath: DataRoot, onFileCopied: deliveries.Add, assessLaunch: true, cancellationToken: ct);
+            Assert.Null(Assert.Single(deliveries).LaunchEvidence);
+            Assert.Equal(text, await File.ReadAllBytesAsync(destination, ct));
+        }
+
+        deliveries.Clear();
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            controlClient.SendFileAsync(fakeVmId, source, destination, grantUserAccess: false, caller: caller,
+                dataRootPath: DataRoot, onFileCopied: deliveries.Add, assessLaunch: true,
+                onProgress: (copied, _) =>
+                {
+                    if (copied > 0)
+                    {
+                        canceled.Cancel();
+                    }
+                },
+                cancellationToken: canceled.Token));
+        Assert.Empty(deliveries);
 
         // 2. Registered TrackedCopyOperation is NOT exposed in GetActiveCopyOperationsForCaller before transfer begins
         //    (no premature 0/0 bar during VM boot), updates accurately mid-batch, and immediately disappears after

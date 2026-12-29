@@ -27,6 +27,7 @@ public static class BuiltInRulePackRegistry
     public const string CommunityPackId = "community";
     public const string SystemPackId = "system";
     public const string MonitoringPackId = "monitoring";
+    public const string WorkflowsPackId = "workflows";
     public const string HooksPackId = "hooks";
     public const string SpecificPackId = "specific";
 
@@ -38,6 +39,8 @@ public static class BuiltInRulePackRegistry
             "Sandvisor.Matcher.Rules.Sandvisor.System.json", true),
         new(MonitoringPackId, AstaRuleLayer.Generic, "Monitoring & File Activity",
             "Sandvisor.Matcher.Rules.Sandvisor.Monitoring.json", true),
+        new(WorkflowsPackId, AstaRuleLayer.Generic, "Application Workflows",
+            "Sandvisor.Matcher.Rules.Sandvisor.Workflows.json", true),
         new(HooksPackId, AstaRuleLayer.ApiHook, "Deep User-Mode API & Hook",
             "Sandvisor.Matcher.Rules.Sandvisor.Hooks.json", true),
         new(SpecificPackId, AstaRuleLayer.Specific, "Precision Threat Chains",

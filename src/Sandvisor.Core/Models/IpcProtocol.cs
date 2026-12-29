@@ -690,7 +690,9 @@ public sealed record GuestControlRequest(
     bool? ResetTelemetry = null,
     bool? DisableWindowsSecurity = null,
     ResolveGuestAppLaunchRequest? ResolveAppLaunch = null,
-    bool? SkipNetworkConnections = null);
+    bool? SkipNetworkConnections = null,
+    bool? InspectLaunchContainer = null,
+    bool? VerifyLaunchDelivery = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -739,7 +741,9 @@ public sealed record GuestControlResponse(
     string? GuestDefaultKeyboardLayout = null,
     ResolveGuestAppLaunchResult? ResolvedAppLaunch = null,
     bool? SupportsRuntimeMetrics = null,
-    GuestRuntimeMetricsSnapshot? RuntimeMetrics = null);
+    GuestRuntimeMetricsSnapshot? RuntimeMetrics = null,
+    LaunchContainerEvidence? LaunchContainer = null,
+    DateTimeOffset? LaunchCompletedUtc = null);
 
 public sealed record GuestSessionPrimeBootstrap(
     int WorkerProcessId,

@@ -42,7 +42,7 @@
       "title": "Thread debugging flags reported by hook",
       "group": "Hook.report.debug",
       "groupTitle": "Guest report — Debugger checks",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "AntiDebugHideThread",
@@ -78,7 +78,7 @@
       "title": "Library code protection change reported by hook",
       "group": "Hook.report.integrity",
       "groupTitle": "Guest report — Runtime integrity",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "UnhookProtectText",
@@ -99,7 +99,7 @@
     },
     {
       "id": "Hook.HookTamperedOrUnhooked",
-      "title": "Hook integrity change reported by hook",
+      "title": "Hook integrity signal from the guest",
       "group": "Hook.report.integrity",
       "groupTitle": "Guest report — Runtime integrity",
       "severity": "suspicious",
@@ -111,7 +111,7 @@
     },
     {
       "id": "Hook.EtwEventWritePatched",
-      "title": "ETW routine modification reported by hook",
+      "title": "ETW writer integrity signal from the guest",
       "group": "Hook.report.tracing",
       "groupTitle": "Guest report — Trace integrity",
       "severity": "suspicious",
@@ -123,7 +123,7 @@
     },
     {
       "id": "Hook.RemotePeInjection",
-      "title": "Remote PE write reported by hook",
+      "title": "Guest reported a remote memory write with an executable signature",
       "group": "Hook.report.injection",
       "groupTitle": "Guest report — Cross-process memory signals",
       "severity": "suspicious",
@@ -159,10 +159,10 @@
     },
     {
       "id": "Hook.CredentialDump",
-      "title": "Credential access or dump request reported by hook",
+      "title": "Credential API request reported by the hook",
       "group": "Hook.report.credentials",
       "groupTitle": "Guest report — Credential access signals",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "CredentialDump",
@@ -171,10 +171,10 @@
     },
     {
       "id": "Hook.EtwSessionTamper",
-      "title": "ETW session change reported by hook",
+      "title": "Trace session stop request reported by the hook",
       "group": "Hook.report.tracing",
       "groupTitle": "Guest report — Trace integrity",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "EtwSessionTamper",
@@ -207,10 +207,10 @@
     },
     {
       "id": "Hook.KeyloggerOrHook",
-      "title": "Global input hook reported by hook",
+      "title": "Global input hook reported",
       "group": "Hook.report.input",
       "groupTitle": "Guest report — Screen and input collection",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "KeyloggerOrHook",
@@ -231,7 +231,7 @@
     },
     {
       "id": "Hook.ProcessHollowing",
-      "title": "Process hollowing pattern reported by hook",
+      "title": "Guest reported a process image or thread resumption anomaly",
       "group": "Hook.report.injection",
       "groupTitle": "Guest report — Cross-process memory signals",
       "severity": "suspicious",
@@ -243,7 +243,7 @@
     },
     {
       "id": "Hook.EarlyCascadeInjection",
-      "title": "Early cascade pattern reported by hook",
+      "title": "Guest reported a remote write request in the system library data region",
       "group": "Hook.report.injection",
       "groupTitle": "Guest report — Cross-process memory signals",
       "severity": "suspicious",
@@ -255,7 +255,7 @@
     },
     {
       "id": "Hook.WaitingThreadHijacking",
-      "title": "Waiting thread hijack pattern reported by hook",
+      "title": "Guest reported a cross-process write after a thread context query",
       "group": "Hook.report.injection",
       "groupTitle": "Guest report — Cross-process memory signals",
       "severity": "suspicious",
@@ -267,10 +267,10 @@
     },
     {
       "id": "Hook.ProcessGhosting",
-      "title": "Delete-pending image pattern reported by hook",
+      "title": "Process image section or backing file reported by the guest",
       "group": "Hook.report.injection",
       "groupTitle": "Guest report — Cross-process memory signals",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "ProcessGhosting",
@@ -279,7 +279,7 @@
     },
     {
       "id": "Hook.ProcessHerpaderping",
-      "title": "Process image rewrite pattern reported by hook",
+      "title": "Guest reported a mismatch between process and file images",
       "group": "Hook.report.injection",
       "groupTitle": "Guest report — Cross-process memory signals",
       "severity": "suspicious",
@@ -291,10 +291,10 @@
     },
     {
       "id": "Hook.PoolPartyInjection",
-      "title": "Remote thread pool pattern reported by hook",
+      "title": "Thread pool activity reported by the hook",
       "group": "Hook.report.injection",
       "groupTitle": "Guest report — Cross-process memory signals",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "PoolPartyInjection",
@@ -318,7 +318,7 @@
       "title": "Shadow copy deletion request reported by hook",
       "group": "Hook.report.recovery",
       "groupTitle": "Guest report — Recovery and file access",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "VssShadowCopyDelete",
@@ -327,7 +327,7 @@
     },
     {
       "id": "Hook.ChromiumAbeAttempt",
-      "title": "Browser credential access request reported by hook",
+      "title": "Request for the browser’s app-bound encryption service",
       "group": "Hook.report.credentials",
       "groupTitle": "Guest report — Credential access signals",
       "severity": "suspicious",
@@ -363,10 +363,10 @@
     },
     {
       "id": "Hook.DotNetEtwTampered",
-      "title": "CLR tracing change reported by hook",
+      "title": "CLR tracing configuration or integrity signal from the guest",
       "group": "Hook.report.tracing",
       "groupTitle": "Guest report — Trace integrity",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "DotNetEtwTampered",
@@ -375,7 +375,7 @@
     },
     {
       "id": "Hook.AmsiTampered",
-      "title": "AMSI integrity change reported by hook",
+      "title": "AMSI integrity signal from the guest",
       "group": "Hook.report.tracing",
       "groupTitle": "Guest report — Trace integrity",
       "severity": "suspicious",
@@ -426,7 +426,7 @@
       "title": "Unexpected call stack reported by hook",
       "group": "Hook.report.syscall",
       "groupTitle": "Guest report — System call observations",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "CallStackSpoofedSyscall",
@@ -435,10 +435,10 @@
     },
     {
       "id": "Hook.InstrumentationCallbackTampered",
-      "title": "Instrumentation callback change reported by hook",
+      "title": "Instrumentation callback activity reported by the guest",
       "group": "Hook.report.tracing",
       "groupTitle": "Guest report — Trace integrity",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "InstrumentationCallbackTampered",
@@ -474,7 +474,7 @@
       "title": "Monitor process access reported by hook",
       "group": "Hook.report.agent",
       "groupTitle": "Guest report — Monitor integrity",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.signal",
       "where": {
         "api": "AgentOpenProcessTamperAttempt",
@@ -495,7 +495,7 @@
     },
     {
       "id": "Hook.HookRingTampered",
-      "title": "Hook ring integrity change reported by hook",
+      "title": "Guest rejected a hook handoff or ring buffer record",
       "group": "Hook.report.agent",
       "groupTitle": "Guest report — Monitor integrity",
       "severity": "suspicious",
@@ -895,7 +895,7 @@
       "id": "Hook.Miner.GpuDllLoad",
       "title": "GPU compute DLL loaded via user-mode hook",
       "group": "Hook.call.miner",
-      "groupTitle": "API request — Mining indicators",
+      "groupTitle": "API request — Compute and network activity",
       "severity": "info",
       "event": "api.call",
       "where": {
@@ -906,14 +906,15 @@
         "module": [
           "opencl.dll",
           "nvcuda.dll"
-        ]
+        ],
+        "outcome": "success"
       }
     },
     {
       "id": "Hook.Miner.StratumJsonRpc",
-      "title": "Stratum JSON-RPC mining traffic observed in socket send hook",
+      "title": "A socket send matched a Stratum message signature",
       "group": "Hook.call.miner",
-      "groupTitle": "API request — Mining indicators",
+      "groupTitle": "API request — Compute and network activity",
       "severity": "suspicious",
       "event": "api.call",
       "where": {
@@ -921,14 +922,15 @@
           "send",
           "WSASend"
         ],
-        "tag": "stratum_jsonrpc"
+        "tag": "stratum_jsonrpc",
+        "outcome": "success"
       }
     },
     {
       "id": "Hook.Worm.SmbShareConnect",
       "title": "SMB administrative share connection via WNetAddConnection2W",
       "group": "Hook.call.worm",
-      "groupTitle": "API request — Lateral movement",
+      "groupTitle": "API request — Network and share access",
       "severity": "suspicious",
       "event": "api.call",
       "where": {
@@ -955,16 +957,20 @@
                 ]
               }
             ]
+          },
+          {
+            "outcome": "success"
           }
         ]
-      }
+      },
+      "enabled": false
     },
     {
       "id": "Hook.Worm.LanConnectBurst",
-      "title": "Socket connection burst across five internal LAN endpoints on lateral ports",
+      "title": "Connections to five private network addresses on management or file sharing ports",
       "group": "Hook.call.worm",
-      "groupTitle": "API request — Lateral movement",
-      "severity": "suspicious",
+      "groupTitle": "API request — Network and share access",
+      "severity": "info",
       "event": "api.call",
       "where": {
         "all": [
@@ -1002,6 +1008,9 @@
                 "value": "^172\\.(?:1[6-9]|2[0-9]|3[0-1])\\."
               }
             ]
+          },
+          {
+            "outcome": "success"
           }
         ]
       },
@@ -1013,7 +1022,7 @@
       "id": "Hook.Ransomware.UsnJournalDelete",
       "title": "NTFS USN journal deletion requested via NtFsControlFile",
       "group": "Hook.call.ransomware",
-      "groupTitle": "API request — Ransomware primitives",
+      "groupTitle": "API request — Journal and encryption activity",
       "severity": "suspicious",
       "event": "api.call",
       "where": {
@@ -1036,16 +1045,19 @@
                 "value": "delete_usn_journal"
               }
             ]
+          },
+          {
+            "outcome": "success"
           }
         ]
       }
     },
     {
       "id": "Hook.Ransomware.CryptoEncryptBurst",
-      "title": "High-volume symmetric encryption API burst from non-system caller",
+      "title": "At least 25 successful encryption calls in 30 seconds",
       "group": "Hook.call.ransomware",
-      "groupTitle": "API request — Ransomware primitives",
-      "severity": "suspicious",
+      "groupTitle": "API request — Journal and encryption activity",
+      "severity": "info",
       "event": "api.call",
       "where": {
         "api": [
@@ -1053,6 +1065,7 @@
           "CryptEncrypt",
           "EVP_EncryptUpdate"
         ],
+        "outcome": "success",
         "trust": [
           "app",
           "other"
@@ -1063,21 +1076,23 @@
     },
     {
       "id": "Hook.Ransomware.RestartManagerShutdown",
-      "title": "Restart Manager session followed by file-locking process shutdown",
-      "group": "Hook.call.ransomware",
-      "groupTitle": "API request — Ransomware primitives",
-      "severity": "suspicious",
+      "title": "Restart Manager session and shutdown succeeded",
+      "group": "Hook.call.recovery",
+      "groupTitle": "API request — Recovery and file access",
+      "severity": "info",
       "sequence": [
         {
           "event": "api.call",
           "where": {
-            "api": "RmStartSession"
+            "api": "RmStartSession",
+            "outcome": "success"
           }
         },
         {
           "event": "api.call",
           "where": {
-            "api": "RmShutdown"
+            "api": "RmShutdown",
+            "outcome": "success"
           }
         }
       ],
@@ -1085,26 +1100,27 @@
     },
     {
       "id": "Hook.Stealer.LsassMemoryAccess",
-      "title": "LSASS process access or memory dump API call",
+      "title": "A memory read or dump call targeting LSASS reported success",
       "group": "Hook.call.stealer",
-      "groupTitle": "API request — Credential theft primitives",
+      "groupTitle": "API request — Sensitive memory and protected data",
       "severity": "suspicious",
       "event": "api.call",
       "where": {
         "api": [
-          "NtOpenProcess",
           "NtReadVirtualMemory",
           "MiniDumpWriteDump"
         ],
-        "tag": "lsass_target"
-      }
+        "tag": "lsass_target",
+        "outcome": "success"
+      },
+      "description": "Verify the requester and target against process lifetimes. Security tools may read process memory. The call alone does not establish credential extraction."
     },
     {
       "id": "Hook.Stealer.DpapiDecryptBurst",
-      "title": "Repeated DPAPI or CNG secret decryption calls from non-system caller",
+      "title": "At least five successful data unprotection or decryption calls in 30 seconds",
       "group": "Hook.call.stealer",
-      "groupTitle": "API request — Credential theft primitives",
-      "severity": "suspicious",
+      "groupTitle": "API request — Sensitive memory and protected data",
+      "severity": "info",
       "event": "api.call",
       "where": {
         "api": [
@@ -1115,17 +1131,18 @@
         "trust": [
           "app",
           "other"
-        ]
+        ],
+        "outcome": "success"
       },
       "count": 5,
       "withinSeconds": 30
     },
     {
       "id": "Hook.Evasion.UnbackedSensitiveCall",
-      "title": "Sensitive memory or thread injection API invoked from unbacked executable memory",
+      "title": "Memory or thread operation by a caller outside a recognized module",
       "group": "Hook.call.evasion",
       "groupTitle": "API request — Unbacked execution",
-      "severity": "suspicious",
+      "severity": "info",
       "event": "api.call",
       "where": {
         "api": [
@@ -1136,12 +1153,13 @@
           "NtQueueApcThread",
           "NtMapViewOfSection"
         ],
-        "trust": "other"
+        "trust": "other",
+        "outcome": "success"
       }
     },
     {
       "id": "Hook.Loader.ClrHostInitialize",
-      "title": "In-process .NET CLR hosting interface initialized",
+      "title": "A process requested in-process .NET hosting",
       "group": "Hook.call.loader",
       "groupTitle": "API request — Runtime hosting",
       "severity": "info",

@@ -78,6 +78,7 @@ internal sealed partial class SandboxTelemetryCoordinator
 
     private readonly RulePackManager _rulePackManager;
     private readonly ModelVaultStore _modelVaultStore;
+    private readonly DecisionAdmission _decisionAdmission;
     private readonly ModelProtocolClients _modelProtocolClients;
     private readonly NeroReportEngine _neroReportEngine;
     private readonly CancellationTokenSource _detectionCts = new();
@@ -113,7 +114,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 _modelVaultStore,
                 _modelProtocolClients,
                 _neroReportEngine,
-                _logger));
+                _logger,
+                admission: _decisionAdmission));
 
         pipeline.UpdateMetadata(sandboxName, ownerSid);
         return pipeline;
@@ -133,7 +135,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             _modelVaultStore,
             _modelProtocolClients,
             _neroReportEngine,
-            _logger);
+            _logger,
+            admission: _decisionAdmission);
     }
 
     /// <summary>
@@ -264,9 +267,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                         isFinalEvaluation: true);
                     pipeline.PersistBatchOutput(db, output);
                     if (output.AsyncDecisionPlan is not null
-                        && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                        && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, db))
                     {
-                        db.SaveDetectionSessionState(dispatchState!);
                         finalDecisionPlan = output.AsyncDecisionPlan;
                     }
 
@@ -333,9 +335,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                     DetectionBatchOutput output = pipeline.FinalizeSessionEvaluation(DateTimeOffset.UtcNow);
                     pipeline.PersistBatchOutput(db, output);
                     if (output.AsyncDecisionPlan is not null
-                        && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                        && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, db))
                     {
-                        db.SaveDetectionSessionState(dispatchState!);
                         finalDecisionPlan = output.AsyncDecisionPlan;
                     }
 
@@ -579,6 +580,14 @@ internal sealed partial class SandboxTelemetryCoordinator
                 analysisRequest.BootSeq ?? 1,
                 activeDecisionModelName,
                 isUsingOfflineBaseline);
+        }
+
+        if (hasDb && _pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline))
+        {
+            lock (GetIngestLock(trimmedId))
+            {
+                analysis = pipeline.AttachLiveEvidence(analysis);
+            }
         }
 
         return new IpcResponse(
@@ -860,6 +869,14 @@ internal sealed partial class SandboxTelemetryCoordinator
             DetectionReport: finalResponse);
     }
 
+    private void InvalidatePipelineLocked(string sandboxId, SandboxDetectionPipeline pipeline)
+    {
+        if (_pipelines.TryRemove(new KeyValuePair<string, SandboxDetectionPipeline>(sandboxId, pipeline)))
+        {
+            pipeline.MarkFinalized();
+        }
+    }
+
     internal void IngestGuestBatchWithDetectionLocked(
         SandboxTelemetryDatabase db,
         string sandboxId,
@@ -883,24 +900,39 @@ internal sealed partial class SandboxTelemetryCoordinator
         SandboxDetectionPipeline pipeline = GetOrCreatePipeline(sandboxId, sandboxName, ownerSid ?? db.OwnerSid);
         pipeline.EnsureHydrated(db);
 
-        // Run Asta + Julius in memory BEFORE SQLite write transaction.
-        DetectionBatchOutput detectionOutput = pipeline.EvaluateGuestBatch(batch);
+        DetectionBatchOutput detectionOutput;
+        try
+        {
+            // Run Asta + Julius in memory BEFORE SQLite write transaction.
+            detectionOutput = pipeline.EvaluateGuestBatch(batch);
 
-        // Commit raw telemetry batch and detection artifacts sequentially inside per-sandbox ingest lock.
-        db.MergeGuestBatch(
-            sandboxName,
-            batch,
-            runtimeVmId,
-            maxStorageBytes,
-            ownerSid,
-            isResumingSavedState);
-        pipeline.PersistBatchOutput(db, detectionOutput);
+            // Commit raw rows, the cursor and new decision evidence together.
+            // Rule artifacts retain their independent persistence path.
+            db.MergeGuestBatch(
+                sandboxName,
+                batch,
+                runtimeVmId,
+                maxStorageBytes,
+                ownerSid,
+                isResumingSavedState,
+                detectionOutput.UpdatedState,
+                detectionOutput.Slice);
+        }
+        catch
+        {
+            // Evaluation advances in-memory sequence filters before the database commit.
+            // A retry must rehydrate from SQLite, even if the commit outcome is unknown.
+            InvalidatePipelineLocked(sandboxId, pipeline);
+
+            throw;
+        }
+
+        pipeline.PersistBatchOutput(db, detectionOutput with { UpdatedState = null, Slice = null });
 
         AsyncDecisionDispatchPlan? reservedPlan = null;
         if (detectionOutput.AsyncDecisionPlan is not null
-            && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+            && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, db))
         {
-            db.SaveDetectionSessionState(dispatchState!);
             reservedPlan = detectionOutput.AsyncDecisionPlan;
         }
 
@@ -1133,9 +1165,8 @@ internal sealed partial class SandboxTelemetryCoordinator
 
                     pipeline.PersistBatchOutput(db, detectionOutput);
                     if (detectionOutput.AsyncDecisionPlan is not null
-                        && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                        && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, db))
                     {
-                        db.SaveDetectionSessionState(dispatchState!);
                         reservedPlan = detectionOutput.AsyncDecisionPlan;
                     }
 
@@ -1152,7 +1183,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 }
                 else
                 {
-                    pipeline.ReleaseReservedDecisionDispatchSlot();
+                    pipeline.ReleaseReservedDecisionDispatchSlot(reservedPlan, rollbackBudget: true);
                 }
             }
         }
@@ -1207,14 +1238,6 @@ internal sealed partial class SandboxTelemetryCoordinator
         DetectionBatchOutput finalOutput = pipeline.FinalizeSessionEvaluation(DateTimeOffset.UtcNow);
         pipeline.PersistBatchOutput(db, finalOutput);
 
-        AsyncDecisionDispatchPlan? reservedFinalPlan = null;
-        if (finalOutput.AsyncDecisionPlan is not null
-            && pipeline.TryReserveDecisionDispatch(finalOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
-        {
-            db.SaveDetectionSessionState(dispatchState!);
-            reservedFinalPlan = finalOutput.AsyncDecisionPlan;
-        }
-
         bool shouldGenerateReport = !deferFinalReport && !db.IsForensicHoldActive;
         UserAiPreferences ownerPrefs = _modelVaultStore.GetUserAiPreferences(db.OwnerSid);
         bool hasRemoteAnalysisModel = !string.IsNullOrWhiteSpace(ownerPrefs.ActiveAnalysisModelProfileId)
@@ -1222,6 +1245,13 @@ internal sealed partial class SandboxTelemetryCoordinator
                 ownerPrefs.ActiveAnalysisModelProfileId,
                 ModelVaultStore.BuiltInOfflineProfileId,
                 StringComparison.OrdinalIgnoreCase);
+
+        AsyncDecisionDispatchPlan? reservedFinalPlan = null;
+        if (finalOutput.AsyncDecisionPlan is not null
+            && pipeline.TryReserveDecisionDispatch(finalOutput.AsyncDecisionPlan, db))
+        {
+            reservedFinalPlan = finalOutput.AsyncDecisionPlan;
+        }
 
         if (shouldGenerateReport && reservedFinalPlan is null && !hasRemoteAnalysisModel)
         {
@@ -1249,6 +1279,7 @@ internal sealed partial class SandboxTelemetryCoordinator
     {
         if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
         {
+            plan.CancelBeforeDispatch();
             return;
         }
 
@@ -1279,7 +1310,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                         answer,
                         isFinalEvaluationBackfill: true,
                         preTargetLowestSafetyScore: preLowest,
-                        preTargetLowestElapsedSec: preLowestElapsed);
+                        preTargetLowestElapsedSec: preLowestElapsed, dispatch: plan);
                     if (backfill is null)
                     {
                         return false;
@@ -1487,7 +1518,9 @@ internal sealed partial class SandboxTelemetryCoordinator
                             sandboxName,
                             isRunning: reportKind == DetectionReportKind.InterimSnapshot,
                             isMonitoringEnabled: true,
-                            canOfflineScan: false),
+                            canOfflineScan: false,
+                            forAdvisor: true,
+                            advisorBootSeq: requestedBootSeq),
                         Overview: db.GetOverviewItem(
                             isMonitoringEnabled: true,
                             includePrimaryProcessIcon: false),
@@ -1533,11 +1566,11 @@ internal sealed partial class SandboxTelemetryCoordinator
     {
         if (!TryGetDetectionToken(out CancellationToken detectionToken))
         {
-            pipeline.ReleaseReservedDecisionDispatchSlot();
+            pipeline.ReleaseReservedDecisionDispatchSlot(plan);
             return;
         }
 
-        pipeline.LaunchReservedAsyncDecisionCall(
+        _ = pipeline.LaunchReservedAsyncDecisionCall(
             plan,
             (bootSeq, targetSliceIdx, prevScore, modelAnswer, ct) =>
             {
@@ -1572,7 +1605,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                                 modelAnswer,
                                 isFinalEvaluationBackfill: false,
                                 preTargetLowestSafetyScore: preLowest,
-                                preTargetLowestElapsedSec: preLowestElapsed);
+                                preTargetLowestElapsedSec: preLowestElapsed, dispatch: plan);
                             if (backfill is null)
                             {
                                 return false;

@@ -1332,7 +1332,9 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string RulePacksPackHooksName => GetApp("RulePacks.PackHooksName");
     public string RulePacksPackHooksTip => GetApp("RulePacks.PackHooksTip");
     public string RulePacksPackSpecificName => GetApp("RulePacks.PackSpecificName");
+    public string RulePacksPackWorkflowsName => GetApp("RulePacks.PackWorkflowsName");
     public string RulePacksPackSpecificTip => GetApp("RulePacks.PackSpecificTip");
+    public string RulePacksPackWorkflowsTip => GetApp("RulePacks.PackWorkflowsTip");
     public string RulePacksPackCustomDefaultTip => GetApp("RulePacks.PackCustomDefaultTip");
     public string RulePacksJsonPreviewUnavailable => GetApp("RulePacks.JsonPreviewUnavailable");
     public string RulePacksLoading => GetApp("RulePacks.Loading");
@@ -1364,6 +1366,12 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorAnalysisConfigureDecisionModelTooltip => GetApp("Inspector.AnalysisConfigureDecisionModelTooltip");
     public string InspectorAnalysisNoDrivers => GetApp("Inspector.AnalysisNoDrivers");
     public string InspectorAnalysisNoAttckHits => GetApp("Inspector.AnalysisNoAttckHits");
+    public string InspectorLaunchFile => GetApp("Inspector.LaunchFile");
+    public string InspectorLaunchFileTip => GetApp("Inspector.LaunchFileTip");
+    public string InspectorBehaviorEstimates => GetApp("Inspector.BehaviorEstimates");
+    public string InspectorBehaviorEstimatesTip => GetApp("Inspector.BehaviorEstimatesTip");
+    public string InspectorEvidenceUnavailable => GetApp("Inspector.EvidenceUnavailable");
+    public string InspectorNoModelResponse => GetApp("Inspector.NoModelResponse");
     public string InspectorVerdictSafe => GetApp("Inspector.VerdictSafe");
     public string InspectorVerdictSuspicious => GetApp("Inspector.VerdictSuspicious");
     public string InspectorVerdictMalicious => GetApp("Inspector.VerdictMalicious");

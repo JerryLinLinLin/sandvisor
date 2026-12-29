@@ -824,6 +824,8 @@ internal sealed partial class RulePackManager
     private static string BuildBuiltInDescription(RulePackDescriptor desc) =>
         desc.Layer switch
         {
+            MatcherAstaRuleLayer.Generic when desc.PackId == BuiltInRulePackRegistry.WorkflowsPackId =>
+                "Links document, browser, mail and business app activity to child processes and checks where administrative tools write exports.",
             MatcherAstaRuleLayer.Generic => "Built-in general Windows behavioral baseline rules.",
             MatcherAstaRuleLayer.ApiHook => "Built-in user-mode API hooking and evasion rules.",
             MatcherAstaRuleLayer.Specific => "Built-in multi-stage threat chain and host-verified rules.",

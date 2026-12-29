@@ -226,6 +226,11 @@ public static partial class OpenRuleJson
                 writer.WriteString("distinctBy", field);
             }
 
+            if (rule.PathEvidence is { } pathEvidence)
+            {
+                writer.WriteString("pathEvidence", pathEvidence);
+            }
+
             if (rule.Count > 0)
             {
                 writer.WriteNumber("count", rule.Count);
@@ -311,6 +316,7 @@ public static partial class OpenRuleJson
                 "sequence",
                 "graph",
                 "distinctBy",
+                "pathEvidence",
                 "fileRate",
                 "activityGraph");
         }
@@ -429,9 +435,7 @@ public static partial class OpenRuleJson
         bool hasAfter = item.TryGetProperty("after", out JsonElement previous);
         bool hasWindow = item.TryGetProperty("withinSeconds", out _);
         Require(name != ApiSignal || !hasWindow, "API signals support only single-event rules.");
-        Require(
-            !(hasCount && hasAfter) && hasWindow == (hasCount || hasAfter),
-            "A time window needs exactly one of count or after.");
+        Require(hasWindow == (hasCount || hasAfter), "A time window needs count or after.");
         int count = hasCount ? Integer(item, "count") : 0;
         string? distinct = item.TryGetProperty("distinctBy", out JsonElement field) ? Text(field, 32) : null;
         Require(distinct is null || (hasCount && AllowsV2(name, distinct)), "A distinct field needs a count and a valid field.");
@@ -444,6 +448,19 @@ public static partial class OpenRuleJson
             string lead = EventName(previous, version);
             Require(lead != ApiSignal, "API signals cannot be prerequisites.");
             after = new Lead(lead, Expression(Required(previous, "where"), lead, version, lists, ref budget));
+        }
+
+        string? pathEvidence = item.TryGetProperty("pathEvidence", out JsonElement evidence) ? Text(evidence, 32) : null;
+        Require(
+            (hasCount && hasAfter) == (pathEvidence is not null),
+            "Counted prerequisites require explicit path evidence.");
+        if (pathEvidence is not null)
+        {
+            Require(
+                version == 2 && after?.Event == ApiCall && severity != "info"
+                    && (name, distinct, pathEvidence) is ("file.write", "path", "readBeforeWrite")
+                        or ("file.rename", "oldPath", "extensionChange"),
+                "Expected distinct document writes or extension changes after an API call.");
         }
 
         return new Rule(
@@ -461,7 +478,8 @@ public static partial class OpenRuleJson
             after,
             count,
             window,
-            DistinctBy: distinct);
+            DistinctBy: distinct,
+            PathEvidence: pathEvidence);
     }
 
     private static OpenExpression Expression(

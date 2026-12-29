@@ -1,16 +1,12 @@
 using System.Globalization;
-using System.Text;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.Core.Detection;
 
 /// <summary>
-/// Non-monotonic <c>100 -&gt; 0</c> sandbox safety scoring engine and 12-axis dual-radar fusion
-/// calculator (<c>Julius</c>). Implements dual-track anti-sleep risk accumulation
-/// (<c>R_persist</c> + <c>R_burst</c>), session-cumulative marginal log increments, 2-tier
-/// irreversible anti-whitewash ceilings (<c>30</c> / <c>45</c>), calibrated 4-class risk fusion
-/// with normalized entropy confidence, posterior carry-forward, async slice backfill, reserved
-/// decision-call budgeting, and zero-guest-string decision prompt assembly.
+/// Coordinates independent provider estimates and Asta evidence for the session timeline.
+/// The host timeline can display Asta policy. Only a validated provider response creates a Julius estimate.
+/// Dispatch depends exclusively on observations, host time and the available budget.
 /// </summary>
 public static class JuliusScoringEngine
 {
@@ -32,10 +28,6 @@ public static class JuliusScoringEngine
     private const double MaxEffectiveBurstDeltaSeconds = 15.0;
     private const double BurstHalfLifeSeconds = 60.0;
     private const double BenignDiscountRate = 0.20;
-    private const double RiskScaleDivisor = 65.0;
-    private const double LambdaMaxZeroAstaSuspicious = 0.85;
-    private const double LambdaMaxWithAstaSuspicious = 0.70;
-    private const double CriticalPartialAttenuation = 0.30;
     private const double PosteriorDecayPerActiveSlice = 0.92;
     private const double RadarFusionWeight = 0.65;
     private const double MinDecisionIntervalSeconds = 10.0;
@@ -140,7 +132,7 @@ public static class JuliusScoringEngine
         double p3 = double.IsFinite(maliciousProbability) && maliciousProbability > 0.0 ? maliciousProbability : 0.0;
 
         double sum = p0 + p1 + p2 + p3;
-        if (sum <= 0.0)
+        if (!double.IsFinite(sum) || sum <= 0.0)
         {
             return (ScoreWeightBenign, 0.0);
         }
@@ -154,6 +146,22 @@ public static class JuliusScoringEngine
             + (ScoreWeightLowRisk * p1)
             + (ScoreWeightSuspicious * p2)
             + (ScoreWeightMalicious * p3);
+
+        // Keep the continuous estimate inside the model's ordinal median class.
+        // A diffuse split between suspicious and malicious must not become a
+        // malicious verdict unless the latter carries a majority of the mass.
+        if (p3 > 0.5)
+        {
+            score = Math.Min(score, SuspiciousThreshold - 1);
+        }
+        else if (p3 + p2 > 0.5)
+        {
+            score = Math.Clamp(score, SuspiciousThreshold, SafeThreshold - 1);
+        }
+        else
+        {
+            score = Math.Max(score, SafeThreshold);
+        }
 
         double entropy = 0.0;
         if (p0 > 0.0)
@@ -180,6 +188,24 @@ public static class JuliusScoringEngine
         double safeScore = double.IsFinite(score) ? Math.Clamp(score, 0.0, 100.0) : ScoreWeightBenign;
         double safeConfidence = double.IsFinite(confidence) ? Math.Clamp(confidence, 0.0, 1.0) : 0.0;
         return (safeScore, safeConfidence);
+    }
+
+    internal static bool TryGetModelEstimate(JuliusModelAnswer answer, out double score, out double confidence)
+    {
+        score = confidence = 0;
+        if (!Valid(answer.BenignProbability) || !Valid(answer.LowRiskProbability)
+            || !Valid(answer.SuspiciousProbability) || !Valid(answer.MaliciousProbability)
+            || Math.Abs(answer.BenignProbability + answer.LowRiskProbability
+                + answer.SuspiciousProbability + answer.MaliciousProbability - 1.0) > 0.00021)
+        {
+            return false;
+        }
+
+        (score, confidence) = ComputeModelScoreAndConfidence(answer.BenignProbability, answer.LowRiskProbability,
+            answer.SuspiciousProbability, answer.MaliciousProbability);
+        return confidence > 0;
+
+        static bool Valid(double probability) => double.IsFinite(probability) && probability is >= 0 and <= 1;
     }
 
     public static int ComputeFinalSessionScore(JuliusStateSnapshot state)
@@ -219,10 +245,6 @@ public static class JuliusScoringEngine
         double deltaBurst = 0.0;
         int hardCeiling = Math.Clamp(state.HardCeiling, HardCeilingKillChain, 100);
         bool hasSpecificApiOrHostSusp = state.HasSpecificOrApiOrHostSuspiciousHit;
-        bool hasNewSuspiciousFinding = false;
-        bool hasCriticalFinding = false;
-        bool hasNewCriticalFinding = false;
-        bool hasGenuineCeilingDrop = false;
 
         var drivers = new List<DetectionSliceDriverDto>();
 
@@ -246,12 +268,17 @@ public static class JuliusScoringEngine
                 strongMaliciousAxes);
 
             double wBase = GetBaseWeight(finding.Layer, finding.Severity, effectiveTrust);
+            // Catalog limits may reduce the layer default for an ambiguous observation.
+            // They cannot raise a weight, override custom-rule policy or affect the model input.
+            if (finding.Layer != AstaRuleLayer.Custom && finding.MaxBaseWeight is double limit && limit >= 0.0)
+            {
+                wBase = Math.Min(wBase, limit);
+            }
             if (wBase <= 0.0)
             {
                 continue;
             }
 
-            hasNewSuspiciousFinding = true;
             if (finding.Layer is AstaRuleLayer.Specific or AstaRuleLayer.ApiHook
                 || effectiveTrust == TelemetryTrustLevel.HostVerified)
             {
@@ -262,15 +289,6 @@ public static class JuliusScoringEngine
             int nOld = groupHitCounts.GetValueOrDefault(groupCompositeKey, 0);
             int nNew = checked(nOld + addedCount);
             groupHitCounts[groupCompositeKey] = nNew;
-
-            if (finding.Severity == TelemetrySignalSeverity.Critical)
-            {
-                hasCriticalFinding = true;
-                if (nOld == 0)
-                {
-                    hasNewCriticalFinding = true;
-                }
-            }
 
             double gammaTrust = effectiveTrust == TelemetryTrustLevel.HostVerified
                 ? TrustMultiplierHostVerified
@@ -321,7 +339,6 @@ public static class JuliusScoringEngine
                     Title: finding.Title));
             }
 
-            int previousCeiling = hardCeiling;
             if (finding.Layer != AstaRuleLayer.Custom)
             {
                 if (finding.IsIrreversibleCeiling30
@@ -338,11 +355,6 @@ public static class JuliusScoringEngine
             {
                 hardCeiling = Math.Min(hardCeiling, HardCeilingIrreversibleEvasion);
             }
-
-            if (hardCeiling < previousCeiling)
-            {
-                hasGenuineCeilingDrop = true;
-            }
         }
 
         if (input.HasHostVerifiedTamper)
@@ -351,7 +363,6 @@ public static class JuliusScoringEngine
             if (hardCeiling > HardCeilingKillChain)
             {
                 hardCeiling = HardCeilingKillChain;
-                hasGenuineCeilingDrop = true;
             }
         }
 
@@ -373,18 +384,13 @@ public static class JuliusScoringEngine
             ? BenignDiscountRate
             : 0.0;
 
-        double rEff = (1.0 - effectiveBenignDiscount) * (rPersist + rBurst);
-        double rawDet = 100.0 * Math.Exp(-rEff / RiskScaleDivisor);
-        int deterministicScore = Math.Clamp(
-            (int)Math.Round(Math.Min(hardCeiling, rawDet), MidpointRounding.AwayFromZero),
-            0,
-            hardCeiling);
+        int deterministicScore = AstaScorePolicy.OfflineSafety(rPersist, rBurst, effectiveBenignDiscount, hardCeiling);
 
-        // Step C: Calibrated 4-class fusion, posterior carry-forward, and 12-axis dual radar.
+        // Keep the last response for history. Only a short explicitly marked hold affects host policy.
         double? lastModelScore = state.LastModelScore is { } carriedScore && double.IsFinite(carriedScore)
             ? Math.Clamp(carriedScore, 0.0, 100.0)
             : null;
-        double? lastModelConf = state.LastModelConf is { } carriedConf && double.IsFinite(carriedConf)
+        double? lastModelConf = state.LastModelConf is { } carriedConf && double.IsFinite(carriedConf) && carriedConf > 0
             ? Math.Clamp(carriedConf, 0.0, 1.0)
             : null;
         int? lastModelSliceIndex = state.LastModelSliceIndex;
@@ -399,49 +405,48 @@ public static class JuliusScoringEngine
         double? effectiveModelScore = null;
         string sourceTag = "offline";
 
-        if (modelAnswer is not null)
+        bool receivedAnswer = modelAnswer is not null;
+        if (receivedAnswer)
         {
-            (double modelScore, double modelConfidence) = ComputeModelScoreAndConfidence(
-                modelAnswer.BenignProbability,
-                modelAnswer.LowRiskProbability,
-                modelAnswer.SuspiciousProbability,
-                modelAnswer.MaliciousProbability);
-
-            lastModelScore = double.IsFinite(modelScore) ? Math.Clamp(modelScore, 0.0, 100.0) : 0.0;
-            lastModelConf = double.IsFinite(modelConfidence) ? Math.Clamp(modelConfidence, 0.0, 1.0) : 0.0;
-            lastModelSliceIndex = input.SliceIndex;
             lastDecisionRequestElapsedSec = activeElapsedSec;
             decisionCallsUsed = checked(decisionCallsUsed + 1);
+        }
 
+        // An empty or uniform response consumes a call, but supplies no evidence.
+        if (modelAnswer is not null && TryGetModelEstimate(modelAnswer, out double score, out double confidence))
+        {
+            lastModelScore = score;
+            lastModelConf = confidence;
+            lastModelSliceIndex = input.SliceIndex;
             effectiveModelScore = lastModelScore;
             effectiveModelConfidence = lastModelConf.Value;
             sourceTag = "decision_model";
         }
-        else if (lastModelScore.HasValue && lastModelConf.HasValue && lastModelSliceIndex.HasValue)
+        else
         {
-            int deltaActiveSlices = Math.Max(0, input.SliceIndex - lastModelSliceIndex.Value);
-            double decayedConf = lastModelConf.Value * Math.Pow(PosteriorDecayPerActiveSlice, deltaActiveSlices);
-            effectiveModelConfidence = double.IsFinite(decayedConf) ? Math.Clamp(decayedConf, 0.0, 1.0) : 0.0;
-            effectiveModelScore = lastModelScore.Value;
-            sourceTag = effectiveModelConfidence >= 0.05 ? "posterior_carry" : "offline";
+            modelAnswer = null;
         }
 
-        bool hasAnyAstaSuspicious = (rPersist + rBurst) > 0.0001 || hasSpecificApiOrHostSusp;
-        double effectiveLambda = ComputeAdaptiveLambda(
-            hasAnyAstaSuspicious,
-            effectiveModelConfidence,
-            input.IsCriticalPartial);
+        if (modelAnswer is null && lastModelScore.HasValue && lastModelConf.HasValue && lastModelSliceIndex.HasValue)
+        {
+            int distance = input.SliceIndex - lastModelSliceIndex.Value;
+            if (!input.PriorEstimateExpired && CanHold(distance, input.IsFinalEvaluation))
+            {
+                effectiveModelConfidence = DecayedConfidence(lastModelConf.Value, distance);
+                effectiveModelScore = lastModelScore.Value;
+                sourceTag = "posterior_carry";
+            }
+            else
+            {
+                sourceTag = "stale_model";
+            }
+        }
 
-        int finalSafetyScore = effectiveModelScore.HasValue
-            && double.IsFinite(effectiveModelScore.Value)
-            && effectiveLambda > 0.0
-            ? Math.Clamp(
-                (int)Math.Round(
-                    ((1.0 - effectiveLambda) * deterministicScore) + (effectiveLambda * effectiveModelScore.Value),
-                    MidpointRounding.AwayFromZero),
-                0,
-                hardCeiling)
-            : deterministicScore;
+        int finalSafetyScore = effectiveModelScore is double estimate
+            ? AstaScorePolicy.ApplyCeiling(estimate, hardCeiling)
+            : sourceTag == "stale_model" && lastModelScore is double unresolved
+                ? AstaScorePolicy.WithUnresolvedConcern(deterministicScore, unresolved)
+                : deterministicScore;
 
         int safetyDelta = finalSafetyScore - state.LastSafetyScore;
 
@@ -454,10 +459,12 @@ public static class JuliusScoringEngine
                 state.CurrentBenignRadar,
                 state.CurrentMaliciousRadar,
                 modelAnswer,
-                effectiveModelConfidence);
+                effectiveModelConfidence,
+                lastModelSliceIndex);
 
-        bool irreversibleRedPeakHit = state.IrreversibleRedPeakHit
-            || (finalSafetyScore < SuspiciousThreshold && hasSpecificApiOrHostSusp);
+        // A provisional model prediction cannot authorize a permanent verdict. Preserve
+        // existing persisted decisions and the explicit destructive-evidence ceiling.
+        bool irreversibleRedPeakHit = state.IrreversibleRedPeakHit || hardCeiling <= HardCeilingKillChain;
 
         int lowestSafetyScore = Math.Clamp(state.LowestSafetyScore, 0, 100);
         double lowestSafetyScoreElapsedSec = SanitizeNonNegativeFinite(state.LowestSafetyScoreElapsedSec);
@@ -467,28 +474,14 @@ public static class JuliusScoringEngine
             lowestSafetyScoreElapsedSec = activeElapsedSec;
         }
 
-        // Determine whether an async decision model call should be triggered for this slice.
-        DetectionVerdict previousVerdict = ClassifyVerdict(state.LastSafetyScore);
-        DetectionVerdict currentVerdict = ClassifyVerdict(finalSafetyScore);
-        bool verdictTransitioned = currentVerdict != previousVerdict;
-
         (bool shouldInvokeModel, string? triggerReason, bool isReservedTrigger) = EvaluateModelTrigger(
-            modelAlreadyProvidedForSlice: modelAnswer is not null,
-            decisionCallsUsed: decisionCallsUsed,
-            decisionCallBudget: Math.Max(ReservedHighRiskBudget, decisionCallBudget),
-            activeElapsedSec: activeElapsedSec,
-            lastDecisionRequestElapsedSec: lastDecisionRequestElapsedSec,
-            isActiveSlice: input.IsActiveSlice,
-            hasNewSuspiciousFinding: hasNewSuspiciousFinding,
-            hasCriticalFinding: hasCriticalFinding,
-            hasNewCriticalFinding: hasNewCriticalFinding,
-            hasGenuineCeilingDrop: hasGenuineCeilingDrop,
-            hasUsedFirstCriticalBypass: state.HasUsedFirstCriticalBypass,
-            verdictTransitioned: verdictTransitioned,
-            isFinalEvaluation: input.IsFinalEvaluation);
+            receivedAnswer, decisionCallsUsed, decisionCallBudget, activeElapsedSec, lastDecisionRequestElapsedSec,
+            input.IsActiveSlice, input.HasHostVerifiedTamper, input.SignalHighCriticalCount > 0,
+            state.HasUsedFirstCriticalBypass, input.IsFinalEvaluation, input.HasNovelEvidence,
+            input.SecondsSinceDispatch, state.Window?.FinalSpent == true);
 
         bool updatedHasUsedFirstCriticalBypass = state.HasUsedFirstCriticalBypass
-            || (hasCriticalFinding && (modelAnswer is not null || shouldInvokeModel));
+            || (shouldInvokeModel && input.HasHostVerifiedTamper);
         if (shouldInvokeModel)
         {
             lastDecisionRequestElapsedSec = activeElapsedSec;
@@ -519,7 +512,9 @@ public static class JuliusScoringEngine
             CurrentBenignRadar: benignRadar,
             CurrentMaliciousRadar: maliciousRadar,
             HasUsedFirstCriticalBypass: updatedHasUsedFirstCriticalBypass,
-            ObservedRadarRuleAxisBoosts: observedRadarBoosts);
+            ObservedRadarRuleAxisBoosts: observedRadarBoosts,
+            Window: state.Window,
+            Checkpoint: state.Checkpoint);
 
         var sliceDto = new DetectionSliceDto(
             SliceIndex: input.SliceIndex,
@@ -539,7 +534,7 @@ public static class JuliusScoringEngine
             DeterministicScore: deterministicScore,
             ModelScore: effectiveModelScore,
             EffectiveModelConfidence: effectiveModelConfidence,
-            EffectiveLambda: effectiveLambda,
+            EffectiveLambda: effectiveModelScore.HasValue ? 1.0 : 0.0,
             ShouldInvokeDecisionModel: shouldInvokeModel,
             ModelTriggerReason: triggerReason,
             IsReservedBudgetTrigger: isReservedTrigger,
@@ -559,19 +554,26 @@ public static class JuliusScoringEngine
         IReadOnlyList<JuliusBackfillSliceRecord> trailingSlices,
         int previousScoreBeforeTarget = 100,
         int? preTargetLowestSafetyScore = null,
-        double? preTargetLowestElapsedSec = null)
+        double? preTargetLowestElapsedSec = null,
+        string? comparisonKey = null,
+        bool limitedCoverage = false)
     {
         ArgumentNullException.ThrowIfNull(currentState);
         ArgumentNullException.ThrowIfNull(modelAnswer);
         ArgumentNullException.ThrowIfNull(trailingSlices);
 
-        (double rawModelScore, double rawModelConfidence) = ComputeModelScoreAndConfidence(
-            modelAnswer.BenignProbability,
-            modelAnswer.LowRiskProbability,
-            modelAnswer.SuspiciousProbability,
-            modelAnswer.MaliciousProbability);
-        double modelScore = double.IsFinite(rawModelScore) ? Math.Clamp(rawModelScore, 0.0, 100.0) : 0.0;
-        double modelConfidence = double.IsFinite(rawModelConfidence) ? Math.Clamp(rawModelConfidence, 0.0, 1.0) : 0.0;
+        // A late response cannot supersede a newer observation or be applied to
+        // only a suffix of an evicted window. Preserve the accepted state verbatim.
+        if (targetSliceIndex < 0 || targetSliceIndex <= currentState.LastModelSliceIndex
+            || trailingSlices.Count == 0 || trailingSlices[0].SliceIndex != targetSliceIndex)
+        {
+            return new JuliusBackfillResult(currentState, []);
+        }
+
+        if (!TryGetModelEstimate(modelAnswer, out double modelScore, out double modelConfidence))
+        {
+            return new JuliusBackfillResult(currentState, []);
+        }
 
         var updatedSlices = new List<DetectionSliceDto>(trailingSlices.Count);
         int runningPrevScore = Math.Clamp(previousScoreBeforeTarget, 0, 100);
@@ -594,18 +596,14 @@ public static class JuliusScoringEngine
         for (int i = 0; i < trailingSlices.Count; i++)
         {
             JuliusBackfillSliceRecord record = trailingSlices[i];
-            int deltaSlices = Math.Max(0, record.SliceIndex - targetSliceIndex);
-            double cEff = modelConfidence * Math.Pow(PosteriorDecayPerActiveSlice, deltaSlices);
-            double lambda = ComputeAdaptiveLambda(record.HadAnyAstaSuspicious, cEff, record.IsCriticalPartial);
+            int distance = record.SliceIndex - targetSliceIndex;
+            bool fresh = distance == 0;
+            bool held = CanHoldBackfill(trailingSlices[0], record);
+            int fusedScore = fresh || held
+                ? AstaScorePolicy.ApplyCeiling(modelScore, record.HardCeiling)
+                : AstaScorePolicy.WithUnresolvedConcern(record.DeterministicScore, modelScore);
 
-            int fusedScore = Math.Clamp(
-                (int)Math.Round(
-                    ((1.0 - lambda) * record.DeterministicScore) + (lambda * modelScore),
-                    MidpointRounding.AwayFromZero),
-                0,
-                record.HardCeiling);
-
-            if (fusedScore < SuspiciousThreshold && record.HadSpecificApiOrHostSuspicious)
+            if (record.HardCeiling <= HardCeilingKillChain)
             {
                 irreversibleRedPeakHit = true;
             }
@@ -631,15 +629,23 @@ public static class JuliusScoringEngine
                 lowestElapsed = SanitizeNonNegativeFinite(record.OriginalSlice.ActiveElapsedSec);
             }
 
-            string source = deltaSlices == 0 ? "decision_model" : "posterior_carry";
+            string source = fresh ? "decision_model" : held ? "posterior_carry" : "stale_model";
             updatedSlices.Add(record.OriginalSlice with
             {
                 SafetyScore = fusedScore,
                 SafetyDelta = delta,
                 Source = source,
+                // The score above includes policy. Only the requested slice received a
+                // model answer, even if its effect carries into the following intervals.
+                ModelEstimate = fresh && comparisonKey is not null
+                    ? JuliusEstimateFactory.Create(modelAnswer, comparisonKey, limitedCoverage)
+                    : null,
             });
         }
 
+        JuliusBackfillSliceRecord latest = trailingSlices[^1];
+        int age = latest.SliceIndex - targetSliceIndex;
+        bool expired = age != 0 && !CanHoldBackfill(trailingSlices[0], latest);
         var astaBenign = CreateAxisScoreMap(DetectionRadarAxes.BenignKeys, currentState.AstaBenignRadar);
         var astaMalicious = CreateAxisScoreMap(DetectionRadarAxes.MaliciousKeys, currentState.AstaMaliciousRadar);
         var strongAxes = new HashSet<string>(currentState.StrongMaliciousAxes ?? [], StringComparer.OrdinalIgnoreCase);
@@ -651,8 +657,9 @@ public static class JuliusScoringEngine
                 strongAxes,
                 currentState.CurrentBenignRadar,
                 currentState.CurrentMaliciousRadar,
-                modelAnswer,
-                modelConfidence);
+                expired ? null : modelAnswer,
+                expired ? 0 : DecayedConfidence(modelConfidence, age),
+                targetSliceIndex);
 
         JuliusStateSnapshot updatedState = currentState with
         {
@@ -671,205 +678,90 @@ public static class JuliusScoringEngine
     }
 
     /// <summary>
-    /// Builds a compact (<c>&lt;= 4 KiB</c>) host-authored decision input containing strictly
-    /// rule identifiers, layers, severities, ATT&amp;CK IDs, trust levels, and numeric counters.
-    /// Zero raw guest strings (paths, command lines, domains, filenames, or custom titles) are ever emitted.
+    /// Independent model header. The service appends only normalized observations. Neither historical
+    /// scores nor rule-derived values (including the benign count and signal severities) are evidence.
     /// </summary>
-    public static string BuildZeroGuestStringDecisionInput(
-        JuliusStateSnapshot state,
-        JuliusSliceInput input,
-        IReadOnlyList<JuliusFindingInput>? sessionFindings = null)
+    public static string BuildZeroGuestStringDecisionInput(JuliusStateSnapshot state, JuliusSliceInput input)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(input);
 
-        var sb = new StringBuilder(1024);
-        sb.AppendLine("SANDBOX_BEHAVIOR_STATE_V1");
-        sb.AppendFormat(
-            CultureInfo.InvariantCulture,
-            "slice={0} active_sec={1:F1} ceiling={2} persist_risk={3:F1} burst_risk={4:F1} partial={5} crit_partial={6} host_tamper={7}",
-            input.SliceIndex,
-            SanitizeNonNegativeFinite(state.ActiveElapsedSec),
-            state.HardCeiling,
-            SanitizeNonNegativeFinite(state.PersistRisk),
-            SanitizeNonNegativeFinite(state.BurstRisk),
-            input.IsPartial ? 1 : 0,
-            input.IsCriticalPartial ? 1 : 0,
-            input.HasHostVerifiedTamper ? 1 : 0);
-        sb.AppendLine();
-
-        sb.AppendFormat(
-            CultureInfo.InvariantCulture,
-            "counts proc={0} file_mut={1} reg_persist={2} net_ext={3} net_blocked={4} api_susp={5} sig_high={6} benign_feat={7}",
-            input.ProcessCount,
-            input.FileMutationCount,
-            input.RegistryPersistenceCount,
-            input.NetworkExternalCount,
-            input.BlockedNetworkCount,
-            input.ApiSuspiciousCount,
-            input.SignalHighCriticalCount,
-            input.CumulativeBenignFeatureCount);
-        sb.AppendLine();
-
-        IReadOnlyList<JuliusFindingInput> allFindings = sessionFindings is { Count: > 0 }
-            ? sessionFindings
-            : input.Findings ?? [];
-
-        if (allFindings.Count > 0)
-        {
-            sb.AppendLine("RULES:");
-            for (int i = 0; i < allFindings.Count; i++)
-            {
-                JuliusFindingInput f = allFindings[i];
-                string safeRuleToken = f.Layer == AstaRuleLayer.Custom
-                    ? "custom.rule"
-                    : SanitizeHostAuthoredToken(f.RuleId, maxLength: 64);
-                TelemetryTrustLevel effectiveTrust = f.Layer == AstaRuleLayer.Custom
-                    ? TelemetryTrustLevel.GuestReported
-                    : f.TrustLevel;
-
-                var line = new StringBuilder(128);
-                line.AppendFormat(
-                    CultureInfo.InvariantCulture,
-                    "- id={0} layer={1} sev={2} trust={3} count={4} strong={5} xproc={6}",
-                    safeRuleToken,
-                    f.Layer,
-                    f.Severity,
-                    effectiveTrust,
-                    Math.Max(1, f.Occurrences),
-                    f.IsStrong ? 1 : 0,
-                    f.IsCrossProcess ? 1 : 0);
-
-                if (f.AttckIds is { Count: > 0 })
-                {
-                    line.Append(" attck=");
-                    int appended = 0;
-                    for (int a = 0; a < f.AttckIds.Count && appended < 4; a++)
-                    {
-                        string token = SanitizeHostAuthoredToken(f.AttckIds[a], maxLength: 16);
-                        if (token.Length > 0)
-                        {
-                            if (appended > 0)
-                            {
-                                line.Append(',');
-                            }
-
-                            line.Append(token);
-                            appended++;
-                        }
-                    }
-                }
-
-                line.Append('\n');
-                if (Encoding.UTF8.GetByteCount(sb.ToString()) + Encoding.UTF8.GetByteCount(line.ToString()) > MaxDecisionPromptUtf8Bytes - 32)
-                {
-                    sb.AppendLine("...truncated");
-                    break;
-                }
-
-                sb.Append(line);
-            }
-        }
-
-        string text = sb.ToString();
-        if (Encoding.UTF8.GetByteCount(text) <= MaxDecisionPromptUtf8Bytes)
-        {
-            return text;
-        }
-
-        // Defensive UTF-8 byte truncation.
-        while (text.Length > 0 && Encoding.UTF8.GetByteCount(text) > MaxDecisionPromptUtf8Bytes)
-        {
-            text = text[..Math.Max(0, text.Length - 64)];
-        }
-
-        return text;
+        return string.Create(CultureInfo.InvariantCulture,
+            $"SANDBOX_OBSERVATIONS_V2\nslice={input.SliceIndex} active_sec={SanitizeNonNegativeFinite(state.ActiveElapsedSec):F1} final={(input.IsFinalEvaluation ? 1 : 0)} partial={(input.IsPartial ? 1 : 0)} critical_gap={(input.IsCriticalPartial ? 1 : 0)} host_tamper={(input.HasHostVerifiedTamper ? 1 : 0)}\ncurrent_window_all_sources process_records={input.ProcessCount} file_changes={input.FileMutationCount} persistence_writes={input.RegistryPersistenceCount} net_allowed={input.NetworkExternalCount} net_blocked={input.BlockedNetworkCount}\n");
     }
 
-    private static double ComputeAdaptiveLambda(
-        bool hasAnyAstaSuspicious,
-        double effectiveModelConfidence,
-        bool isCriticalPartial)
-    {
-        if (!double.IsFinite(effectiveModelConfidence) || effectiveModelConfidence <= 0.0)
-        {
-            return 0.0;
-        }
+    public const double EstimateLifetimeSeconds = 15.0;
 
-        double lambdaMax = hasAnyAstaSuspicious
-            ? LambdaMaxWithAstaSuspicious
-            : LambdaMaxZeroAstaSuspicious;
-        double partialMultiplier = isCriticalPartial ? (1.0 - CriticalPartialAttenuation) : 1.0;
-        return Math.Clamp(lambdaMax * effectiveModelConfidence * partialMultiplier, 0.0, 1.0);
-    }
+    private static bool CanHoldBackfill(JuliusBackfillSliceRecord target, JuliusBackfillSliceRecord current) =>
+        CanHold(current.SliceIndex - target.SliceIndex, current.IsFinalEvaluation)
+        && (current.HostElapsedSeconds - target.HostElapsedSeconds is null or (>= 0 and < EstimateLifetimeSeconds));
+
+    // Never extend a live estimate past two subsequent slices, even at high cadence.
+    // A final window always needs its own answer.
+    private static bool CanHold(int distance, bool final) => !final && distance is 1 or 2;
+
+    public static double DecayedConfidence(double confidence, int subsequentSlices) =>
+        confidence * Math.Pow(PosteriorDecayPerActiveSlice, Math.Max(0, subsequentSlices));
 
     private static (bool ShouldInvoke, string? Reason, bool IsReservedTrigger) EvaluateModelTrigger(
-        bool modelAlreadyProvidedForSlice,
-        int decisionCallsUsed,
-        int decisionCallBudget,
-        double activeElapsedSec,
-        double? lastDecisionRequestElapsedSec,
-        bool isActiveSlice,
-        bool hasNewSuspiciousFinding,
-        bool hasCriticalFinding,
-        bool hasNewCriticalFinding,
-        bool hasGenuineCeilingDrop,
-        bool hasUsedFirstCriticalBypass,
-        bool verdictTransitioned,
-        bool isFinalEvaluation)
+        bool answered,
+        int callsUsed,
+        int budget,
+        double elapsed,
+        double? lastRequest,
+        bool active,
+        bool hostTamper,
+        bool sensorSignal,
+        bool bypassUsed,
+        bool final,
+        bool? novel,
+        double? secondsSinceDispatch,
+        bool finalSpent)
     {
-        if (modelAlreadyProvidedForSlice || decisionCallsUsed >= decisionCallBudget)
+        if (answered || callsUsed >= budget || (final && finalSpent))
         {
             return (false, null, false);
         }
 
-        double elapsedSinceLastCall = lastDecisionRequestElapsedSec.HasValue
-            ? activeElapsedSec - lastDecisionRequestElapsedSec.Value
-            : double.PositiveInfinity;
-
-        int normalBudgetLimit = Math.Max(0, decisionCallBudget - ReservedHighRiskBudget);
-
-        // Reserved high-priority triggers may use the final 6 reserved calls.
-        if (isFinalEvaluation)
+        if (final)
         {
             return (true, "final_evaluation", true);
         }
 
-        // Bypass the 10 s throttle ONLY on a genuine ceiling drop or the first-ever critical finding;
-        // subsequent critical slices obey MinDecisionIntervalSeconds so repeated critical hits
-        // cannot exhaust the 24-call budget in 24 s and starve final_evaluation.
-        bool bypassThrottle = hasGenuineCeilingDrop || (hasNewCriticalFinding && !hasUsedFirstCriticalBypass);
-        if (bypassThrottle)
-        {
-            return (true, "critical_or_ceiling_transition", true);
-        }
-
-        if (hasCriticalFinding && elapsedSinceLastCall >= MinDecisionIntervalSeconds)
-        {
-            return (true, "critical_or_ceiling_transition", true);
-        }
-
-        if (verdictTransitioned && elapsedSinceLastCall >= MinDecisionIntervalSeconds)
-        {
-            return (true, "verdict_transition", true);
-        }
-
-        if (decisionCallsUsed >= normalBudgetLimit)
+        // Even repeated host signals cannot spend the final slot.
+        if (callsUsed >= budget - 1)
         {
             return (false, null, false);
         }
 
-        if (hasNewSuspiciousFinding && elapsedSinceLastCall >= MinDecisionIntervalSeconds)
+        double sinceRequest = secondsSinceDispatch
+            ?? (lastRequest.HasValue ? elapsed - lastRequest.Value : double.PositiveInfinity);
+        if (hostTamper && (!bypassUsed || sinceRequest >= MinDecisionIntervalSeconds))
         {
-            return (true, "new_suspicious_finding", false);
+            return (true, "host_observation", true);
         }
 
-        if (isActiveSlice && elapsedSinceLastCall >= ActiveHeartbeatIntervalSeconds)
+        if (callsUsed >= Math.Max(1, budget - ReservedHighRiskBudget))
         {
-            return (true, "active_heartbeat", false);
+            return (false, null, false);
         }
 
-        return (false, null, false);
+        if (sensorSignal && sinceRequest >= MinDecisionIntervalSeconds)
+        {
+            return (true, "sensor_observation", false);
+        }
+
+        // The standalone caller can omit novelty and retain the legacy cadence.
+        // The service coalesces active repeats and sends new observations sooner.
+        if (active && novel == true && sinceRequest >= MinDecisionIntervalSeconds)
+        {
+            return (true, "new_observation", false);
+        }
+
+        double heartbeat = novel == false ? 60.0 : ActiveHeartbeatIntervalSeconds;
+        return active && sinceRequest >= heartbeat
+            ? (true, "active_heartbeat", false)
+            : (false, null, false);
     }
 
     private static void UpdateDeterministicRadarForFinding(
@@ -916,7 +808,8 @@ public static class JuliusScoringEngine
 
                 double delta = RecordDeduplicatedRadarBoost(observedRadarBoosts, "M", ruleToken, axis, boost);
                 double next = Math.Min(100.0, current + delta);
-                if (finding.IsStrong && finding.Layer != AstaRuleLayer.Custom)
+                if (finding.IsStrong && finding.Layer != AstaRuleLayer.Custom
+                    && (finding.IsIrreversibleCeiling30 || effectiveTrust == TelemetryTrustLevel.HostVerified))
                 {
                     strongMaliciousAxes.Add(axis);
                     next = Math.Max(next, StrongMaliciousAxisFloor);
@@ -987,71 +880,64 @@ public static class JuliusScoringEngine
         IReadOnlyList<DetectionRadarAxisDto>? previousBenignRadar,
         IReadOnlyList<DetectionRadarAxisDto>? previousMaliciousRadar,
         JuliusModelAnswer? modelAnswer,
-        double effectiveModelConfidence)
+        double effectiveModelConfidence,
+        int? modelSliceIndex)
     {
-        double safeConf = double.IsFinite(effectiveModelConfidence)
-            ? Math.Clamp(effectiveModelConfidence, 0.0, 1.0)
+        double weight = double.IsFinite(effectiveModelConfidence)
+            ? RadarFusionWeight * Math.Clamp(effectiveModelConfidence, 0.0, 1.0)
             : 0.0;
-        double lambdaR = Math.Clamp(RadarFusionWeight * safeConf, 0.0, 1.0);
+        return (
+            BuildGroup(DetectionRadarAxes.BenignKeys, astaBenignRadar,
+                previousBenignRadar, modelAnswer?.BenignAxisProbabilities, null),
+            BuildGroup(DetectionRadarAxes.MaliciousKeys, astaMaliciousRadar,
+                previousMaliciousRadar, modelAnswer?.MaliciousAxisProbabilities, strongMaliciousAxes));
 
-        var prevBenignMap = ToAxisLookup(previousBenignRadar);
-        var prevMaliciousMap = ToAxisLookup(previousMaliciousRadar);
-
-        var benignResult = new List<DetectionRadarAxisDto>(DetectionRadarAxes.BenignKeys.Count);
-        for (int i = 0; i < DetectionRadarAxes.BenignKeys.Count; i++)
+        List<DetectionRadarAxisDto> BuildGroup(
+            IReadOnlyList<string> keys,
+            Dictionary<string, double> rules,
+            IReadOnlyList<DetectionRadarAxisDto>? prior,
+            IReadOnlyDictionary<string, double>? observed,
+            HashSet<string>? strong)
         {
-            string key = DetectionRadarAxes.BenignKeys[i];
-            double rAsta = astaBenignRadar.GetValueOrDefault(key, 0.0);
-            int fused;
-            if (modelAnswer?.BenignAxisProbabilities is not null
-                && modelAnswer.BenignAxisProbabilities.TryGetValue(key, out double qBenign))
+            var axes = new List<DetectionRadarAxisDto>(keys.Count);
+            foreach (string key in keys)
             {
-                double safeQBenign = double.IsFinite(qBenign) ? Math.Clamp(qBenign, 0.0, 1.0) : 0.0;
-                double raw = ((1.0 - lambdaR) * rAsta) + (lambdaR * 100.0 * safeQBenign);
-                fused = Math.Clamp((int)Math.Round(raw, MidpointRounding.AwayFromZero), 0, 100);
-            }
-            else if (prevBenignMap.TryGetValue(key, out int prevScore) && safeConf > 0.0)
-            {
-                fused = Math.Clamp(Math.Max(prevScore, (int)Math.Round(rAsta, MidpointRounding.AwayFromZero)), 0, 100);
-            }
-            else
-            {
-                fused = Math.Clamp((int)Math.Round(rAsta, MidpointRounding.AwayFromZero), 0, 100);
+                double baseline = rules.GetValueOrDefault(key);
+                bool floor = strong?.Contains(key) == true;
+                double? probability = null;
+                if (weight > 0 && modelSliceIndex is >= 0)
+                {
+                    if (observed is not null && observed.TryGetValue(key, out double value) && value is >= 0 and <= 1)
+                    {
+                        probability = value;
+                    }
+                    else if (modelAnswer is null && prior is not null)
+                    {
+                        // Carry only a known probability from the same accepted answer.
+                        // A legacy fused value or a missing field in a fresh reply is not a probability.
+                        foreach (DetectionRadarAxisDto previous in prior)
+                        {
+                            if (previous.AxisKey == key && previous.ModelSliceIndex == modelSliceIndex
+                                && previous.ModelProbability is >= 0 and <= 1)
+                            {
+                                probability = previous.ModelProbability;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                double combined = probability is double q ? (1 - weight) * baseline + weight * 100 * q : baseline;
+                int score = RoundScore(floor ? Math.Max(StrongMaliciousAxisFloor, combined) : combined);
+                axes.Add(new DetectionRadarAxisDto(key, score, floor, RoundScore(baseline),
+                    probability, probability.HasValue ? modelSliceIndex : null));
             }
 
-            benignResult.Add(new DetectionRadarAxisDto(key, fused, IsStrongFloorActive: false));
+            return axes;
         }
 
-        var maliciousResult = new List<DetectionRadarAxisDto>(DetectionRadarAxes.MaliciousKeys.Count);
-        for (int i = 0; i < DetectionRadarAxes.MaliciousKeys.Count; i++)
-        {
-            string key = DetectionRadarAxes.MaliciousKeys[i];
-            double rAsta = astaMaliciousRadar.GetValueOrDefault(key, 0.0);
-            bool hasStrongFloor = strongMaliciousAxes.Contains(key);
-            double floor = hasStrongFloor ? StrongMaliciousAxisFloor : 0.0;
-
-            int fused;
-            if (modelAnswer?.MaliciousAxisProbabilities is not null
-                && modelAnswer.MaliciousAxisProbabilities.TryGetValue(key, out double qMal))
-            {
-                double safeQMal = double.IsFinite(qMal) ? Math.Clamp(qMal, 0.0, 1.0) : 0.0;
-                double blended = ((1.0 - lambdaR) * rAsta) + (lambdaR * 100.0 * safeQMal);
-                fused = Math.Clamp((int)Math.Round(Math.Max(floor, blended), MidpointRounding.AwayFromZero), 0, 100);
-            }
-            else if (prevMaliciousMap.TryGetValue(key, out int prevScore) && safeConf > 0.0)
-            {
-                double baseline = Math.Max(floor, Math.Max(prevScore, rAsta));
-                fused = Math.Clamp((int)Math.Round(baseline, MidpointRounding.AwayFromZero), 0, 100);
-            }
-            else
-            {
-                fused = Math.Clamp((int)Math.Round(Math.Max(floor, rAsta), MidpointRounding.AwayFromZero), 0, 100);
-            }
-
-            maliciousResult.Add(new DetectionRadarAxisDto(key, fused, IsStrongFloorActive: hasStrongFloor));
-        }
-
-        return (benignResult, maliciousResult);
+        static int RoundScore(double value) =>
+            Math.Clamp((int)Math.Round(value, MidpointRounding.AwayFromZero), 0, 100);
     }
 
     private static double SanitizeNonNegativeFinite(double value) =>
@@ -1097,45 +983,9 @@ public static class JuliusScoringEngine
         return map;
     }
 
-    private static Dictionary<string, int> ToAxisLookup(IReadOnlyList<DetectionRadarAxisDto>? axes)
-    {
-        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        if (axes is null)
-        {
-            return map;
-        }
-
-        for (int i = 0; i < axes.Count; i++)
-        {
-            map[axes[i].AxisKey] = axes[i].Score;
-        }
-
-        return map;
-    }
-
     private static string BuildGroupCompositeKey(
         AstaRuleLayer layer,
         string groupKey,
         string executionTreeGroup) =>
         string.Concat(((int)layer).ToString(CultureInfo.InvariantCulture), ":", groupKey, "|", executionTreeGroup);
-
-    private static string SanitizeHostAuthoredToken(string? raw, int maxLength)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return string.Empty;
-        }
-
-        var sb = new StringBuilder(Math.Min(raw.Length, maxLength));
-        for (int i = 0; i < raw.Length && sb.Length < maxLength; i++)
-        {
-            char c = raw[i];
-            if (char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or ':')
-            {
-                sb.Append(c);
-            }
-        }
-
-        return sb.ToString();
-    }
 }

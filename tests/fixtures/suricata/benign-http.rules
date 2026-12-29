@@ -1,0 +1,2 @@
+# Synthetic parser control only. A match has no security significance.
+alert http any any -> any 8080 (msg:"Sandvisor paper crane fixture"; flow:established,to_server; http.method; content:"GET"; bsize:3; http.host; content:"art.example.test"; bsize:16; http.uri; content:"/paper-crane"; bsize:12; priority:3; sid:9902601; rev:1;)

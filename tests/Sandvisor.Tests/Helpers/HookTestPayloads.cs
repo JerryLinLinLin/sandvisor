@@ -653,6 +653,14 @@ internal static class HookTestPayloads
     public static byte[] BuildMinimalRunHive(
         uint primarySeq,
         uint secondarySeq,
+        params (string Name, string Value)[] runEntries) =>
+        BuildMinimalValueHive(primarySeq, secondarySeq,
+            ["Software", "Microsoft", "Windows", "CurrentVersion", "Run"], runEntries);
+
+    internal static byte[] BuildMinimalValueHive(
+        uint primarySeq,
+        uint secondarySeq,
+        string[] keys,
         params (string Name, string Value)[] runEntries)
     {
         byte[] hive = new byte[8192]; // 4096-byte base block + 4096-byte hbin
@@ -742,13 +750,14 @@ internal static class HookTestPayloads
 
         uint valListOff = AllocCell(valListBody);
 
-        // Build key chain bottom-up: Software -> Microsoft -> Windows -> CurrentVersion -> Run
-        uint runNk = AllocNk("Run", 0u, 0xFFFF_FFFFu, (uint)vkOffsets.Length, valListOff);
-        uint cvNk = AllocNk("CurrentVersion", 1u, AllocLfSingle(runNk, "Run"), 0u, 0xFFFF_FFFFu);
-        uint winNk = AllocNk("Windows", 1u, AllocLfSingle(cvNk, "CurrentVersion"), 0u, 0xFFFF_FFFFu);
-        uint msNk = AllocNk("Microsoft", 1u, AllocLfSingle(winNk, "Windows"), 0u, 0xFFFF_FFFFu);
-        uint swNk = AllocNk("Software", 1u, AllocLfSingle(msNk, "Microsoft"), 0u, 0xFFFF_FFFFu);
-        uint rootSubkeyList = AllocLfSingle(swNk, "Software");
+        // Build the chain bottom-up, keeping the same layout for Run fixtures.
+        uint current = AllocNk(keys[^1], 0u, 0xFFFF_FFFFu, (uint)vkOffsets.Length, valListOff);
+        for (int i = keys.Length - 2; i >= 0; i--)
+        {
+            current = AllocNk(keys[i], 1u, AllocLfSingle(current, keys[i + 1]), 0u, 0xFFFF_FFFFu);
+        }
+
+        uint rootSubkeyList = AllocLfSingle(current, keys[0]);
 
         // Patch rootNk's subkeyListOffset at cell body + 0x1C (file offset 0x1000 + rootNk + 4 + 0x1C)
         BinaryPrimitives.WriteUInt32LittleEndian(hive.AsSpan(0x1000 + (int)rootNk + 4 + 0x1C, 4), rootSubkeyList);

@@ -29,6 +29,10 @@ public sealed class OpenRuleSession
 
     private readonly record struct DistinctEntry(Guid Digest, long Ticks);
 
+    private readonly record struct ReadKey(int Pid, ulong Key, Guid Digest);
+
+    private readonly record struct Observation(long Ticks, long Sequence);
+
     // Remember only field presence and unresolved predicates, never guest strings.
     // Separate bits for a rule and its lead allow both to refer to process.start.
     private sealed class StartState(long ticks, long gapNumber, int fields)
@@ -58,6 +62,10 @@ public sealed class OpenRuleSession
 
         internal long LastTicks { get; set; }
 
+        internal long LeadTicks { get; set; }
+
+        internal Queue<Observation>? ReadLeads { get; set; }
+
         internal Queue<long>? Times { get; set; }
 
         internal List<DistinctEntry>? Values { get; set; }
@@ -65,6 +73,8 @@ public sealed class OpenRuleSession
 
     private const int MaxStarts = 4_096;
     private const int MaxWindows = 2_048;
+    private const int MaxObservedPaths = 4_096;
+    private const int MaxReadLeads = 256;
     private const int MaxFieldsPerEvent = 32;
 
     // Bit positions are checkpoint data. Append new fields at the end.
@@ -81,6 +91,10 @@ public sealed class OpenRuleSession
     private readonly HashSet<(int Pid, ulong Key)> _dirtyStarts = [];
     private readonly Dictionary<WindowKey, LinkedListNode<Window>> _windows = [];
     private readonly LinkedList<Window> _recent = [];
+    private readonly Dictionary<ReadKey, Observation> _reads = [];
+    private readonly Queue<ReadKey> _readOrder = new();
+    private readonly Dictionary<Guid, Observation> _replacements = [];
+    private readonly Queue<Guid> _replacementOrder = new();
     private readonly OpenSequenceState? _sequences;
     private readonly OpenGraphState? _graphs;
     private readonly OpenFileRateSession? _rates;
@@ -89,6 +103,7 @@ public sealed class OpenRuleSession
     private long _gapNumber;
     private const long MaxBoundedClockSkewTicks = 2L * TimeSpan.TicksPerSecond;
     private long _lastSequence;
+    private Observation _evictedReplacement = new(long.MinValue, 0);
     private long _lastInfoSequence;
     private long _lastSignalSequence;
     private long _lastInfoSignalSequence;
@@ -258,6 +273,13 @@ public sealed class OpenRuleSession
             }
 
             _graphs?.Gap();
+        }
+
+        if ((guestCategories & (EventCategoryMask.FileRead | EventCategoryMask.FileMutation)) != EventCategoryMask.None)
+        {
+            // Neither kind of loss can turn a known replacement into a pre-existing file.
+            _reads.Clear();
+            _readOrder.Clear();
         }
 
         if ((guestCategories & EventCategoryMask.FileMutation) != EventCategoryMask.None)
@@ -533,7 +555,14 @@ public sealed class OpenRuleSession
             }
         }
 
-        if (currentRules.Count == 0 && leadRules.Count == 0 && !(start is not null && runProcessTracking && _graphs is not null))
+        if (runProcessTracking && _rules.UsesPathEvidence && item.Event is "file.read" or "file.create" or "file.delete")
+        {
+            ObservePath(item, "path", created: item.Event != "file.read");
+        }
+
+        bool observeRename = runProcessTracking && _rules.UsesPathEvidence && item.Event == "file.rename";
+        if (!observeRename && currentRules.Count == 0 && leadRules.Count == 0
+            && !(start is not null && runProcessTracking && _graphs is not null))
         {
             return null;
         }
@@ -599,6 +628,13 @@ public sealed class OpenRuleSession
                 GroupTitle = rule.GroupTitle,
                 Description = rule.Description,
             });
+        }
+
+        // Evaluate the original file before invalidating the source and destination identities.
+        if (observeRename)
+        {
+            ObservePath(item, "oldPath", created: true);
+            ObservePath(item, "path", created: true);
         }
 
         if (start is not null && _graphs is not null)
@@ -753,11 +789,102 @@ public sealed class OpenRuleSession
             && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-'),
     };
 
-    private static bool CountDistinct(Window state, Rule rule, OpenEvent item, long earliest, string value)
+    private static Guid Digest(string value)
     {
         Span<byte> digest = stackalloc byte[32];
         SHA256.HashData(MemoryMarshal.AsBytes(value.AsSpan()), digest);
-        var key = new Guid(digest[..16]);
+        return new Guid(digest[..16]);
+    }
+
+    // Bounded path history stores no guest strings. A read of a newly created file must
+    // not turn installation or extraction into evidence of an in-place overwrite.
+    private void ObservePath(OpenEvent item, string field, bool created)
+    {
+        if (GuestDrivePath.Normalize(item.Fields.GetValueOrDefault(field)) is not { } path)
+        {
+            return;
+        }
+
+        Guid key = Digest(path.ToUpperInvariant());
+        long ticks = item.TimestampUtc.UtcTicks;
+        if (created)
+        {
+            if (!_replacements.TryGetValue(key, out Observation prior))
+            {
+                if (_replacementOrder.Count == MaxObservedPaths)
+                {
+                    _replacements.Remove(_replacementOrder.Dequeue(), out Observation lost);
+                    // Until the lost marker expires, absence from this cache proves nothing.
+                    _evictedReplacement = new Observation(
+                        Math.Max(_evictedReplacement.Ticks, lost.Ticks),
+                        Math.Max(_evictedReplacement.Sequence, lost.Sequence));
+                    HasGap = true;
+                }
+
+                _replacementOrder.Enqueue(key);
+            }
+
+            _replacements[key] = new Observation(Math.Max(ticks, prior.Ticks), item.Sequence);
+            return;
+        }
+
+        var reader = new ReadKey(item.ProcessId, item.ProcessStartKey, key);
+        if (!_reads.ContainsKey(reader))
+        {
+            if (_readOrder.Count == MaxObservedPaths)
+            {
+                _reads.Remove(_readOrder.Dequeue());
+                HasGap = true;
+            }
+
+            _readOrder.Enqueue(reader);
+        }
+
+        _reads[reader] = new Observation(ticks, item.Sequence);
+    }
+
+    private bool HasPathEvidence(Rule rule, OpenEvent item, Guid key, Window window, long earliest, out long leadTicks)
+    {
+        leadTicks = window.LeadTicks;
+        if (leadTicks < earliest || _evictedReplacement.Ticks >= earliest
+            || (_replacements.TryGetValue(key, out Observation replaced) && replaced.Ticks >= earliest))
+        {
+            return false;
+        }
+
+        if (rule.PathEvidence == "readBeforeWrite")
+        {
+            if (!_reads.TryGetValue(new ReadKey(item.ProcessId, item.ProcessStartKey, key), out Observation read)
+                || read.Sequence <= Math.Max(replaced.Sequence, _evictedReplacement.Sequence)
+                || read.Ticks < earliest || read.Ticks > item.TimestampUtc.UtcTicks)
+            {
+                return false;
+            }
+
+            // Bind to the latest qualifying API *before the read*, including sequence
+            // order when timestamps coincide. Later calls leave that chain intact.
+            leadTicks = long.MinValue;
+            foreach (Observation lead in window.ReadLeads!)
+            {
+                if (lead.Ticks > read.Ticks || lead.Sequence >= read.Sequence)
+                {
+                    break;
+                }
+
+                leadTicks = lead.Ticks;
+            }
+
+            return leadTicks >= earliest;
+        }
+
+        string? extension = OpenExpression.ReadField(item, "extension");
+        return GuestDrivePath.Normalize(item.Fields.GetValueOrDefault("path")) is not null
+            && !string.IsNullOrEmpty(extension)
+            && !extension.Equals(OpenExpression.ReadField(item, "oldExtension"), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool CountDistinct(Window state, Rule rule, long observed, long earliest, Guid key)
+    {
         List<DistinctEntry> entries = state.Values ??= [];
         int stale = 0;
         while (stale < entries.Count && entries[stale].Ticks < earliest)
@@ -772,6 +899,12 @@ public sealed class OpenRuleSession
         {
             if (entries[i].Digest == key)
             {
+                if (rule.PathEvidence is not null)
+                {
+                    // A second write cannot refresh an already counted prerequisite.
+                    return false;
+                }
+
                 remove = i;
                 break;
             }
@@ -779,10 +912,22 @@ public sealed class OpenRuleSession
 
         if (remove >= 0)
         {
+            if (alreadyMet && rule.PathEvidence is not null && observed < entries[0].Ticks)
+            {
+                return false;
+            }
+
             entries.RemoveAt(remove);
         }
 
-        entries.Add(new DistinctEntry(key, item.TimestampUtc.UtcTicks));
+        // Reads may complete in a different order from their API prerequisites.
+        int insert = entries.Count;
+        while (insert > 0 && entries[insert - 1].Ticks > observed)
+        {
+            insert--;
+        }
+
+        entries.Insert(insert, new DistinctEntry(key, observed));
         return !alreadyMet && entries.Count == rule.Count;
     }
 
@@ -796,9 +941,14 @@ public sealed class OpenRuleSession
         }
 
         string? value = null;
-        if (rule.DistinctBy is { } field)
+        if (!lead && rule.DistinctBy is { } field)
         {
             value = OpenExpression.ReadField(item, field);
+            if (rule.PathEvidence is not null)
+            {
+                value = GuestDrivePath.Normalize(value);
+            }
+
             if (string.IsNullOrEmpty(value))
             {
                 _missingFields = true;
@@ -854,7 +1004,21 @@ public sealed class OpenRuleSession
             _recent.AddLast(node);
             if (!lead && rule.After is not null)
             {
-                return true;
+                if (rule.PathEvidence is null)
+                {
+                    return true;
+                }
+
+                Guid digest = Digest(value!);
+                if (!HasPathEvidence(rule, item, digest, node.Value, earliest, out long leadTicks))
+                {
+                    return false;
+                }
+
+                // Expire each path with its prerequisite. Repeated API calls may
+                // start new chains, but must never extend an earlier observation.
+                node.Value.LastTicks = now;
+                return CountDistinct(node.Value, rule, leadTicks, earliest, digest);
             }
         }
         else
@@ -886,12 +1050,30 @@ public sealed class OpenRuleSession
         node.Value.LastTicks = now;
         if (lead)
         {
+            if (rule.PathEvidence == "readBeforeWrite" && node.Value.LeadTicks != now)
+            {
+                Queue<Observation> leads = node.Value.ReadLeads ??= new();
+                while (leads.TryPeek(out Observation firstLead) && firstLead.Ticks < earliest)
+                {
+                    leads.Dequeue();
+                }
+
+                if (leads.Count == MaxReadLeads)
+                {
+                    leads.Dequeue();
+                    HasGap = true;
+                }
+
+                leads.Enqueue(new Observation(now, item.Sequence));
+            }
+
+            node.Value.LeadTicks = now;
             return false;
         }
 
         if (value is not null)
         {
-            return CountDistinct(node.Value, rule, item, earliest, value);
+            return CountDistinct(node.Value, rule, now, earliest, Digest(value));
         }
 
         // Keep only the most recent threshold events. Fire on crossing, not every extra record.

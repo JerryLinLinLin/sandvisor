@@ -3,8 +3,8 @@
   "rules": [
     {
       "id": "Behmon.A.settingshandler.delegate",
-      "title": "A process wrote the current user's delegate for opening Settings links",
-      "description": "Check the program that wrote DelegateExecute and inspect the default command beside it. The registration applies to the current user.",
+      "title": "Write request for the current user's Settings link delegate",
+      "description": "Inspect the associated default command and the requesting process. The delegate value alone does not establish which program, if any, will run.",
       "group": "Behmon.A.settingshandler",
       "groupTitle": "Settings protocol registration",
       "severity": "suspicious",
@@ -25,21 +25,25 @@
       "enabled": true,
       "event": "file.write",
       "where": {
-        "path|windowsPath": "?:\\Windows\\System32\\config\\SAM"
+        "path|windowsPath": "?:\\Windows\\System32\\config\\SAM",
+        "sizeBytes|gt": "0"
       }
     },
     {
       "id": "Behmon.A.moduleinjection.launch",
-      "title": "MavInject started with the running process switch",
-      "description": "Identify the target process and the library named on the command line. Check whether an approved application virtualization task requested the load.",
+      "title": "MavInject requested a module load in a running process",
+      "description": "The arguments identify a process ID and a module. Check whether application virtualization explains the request and whether the load completed.",
       "group": "Behmon.A.moduleinjection",
       "groupTitle": "Requests to load a module into a running process",
       "severity": "suspicious",
       "enabled": true,
       "event": "process.start",
       "where": {
-        "process|equals": "mavinject.exe",
-        "commandLine|commandSwitch": "INJECTRUNNING"
+        "process": "mavinject.exe",
+        "arguments|regex": "^[1-9]\\d*\\s+[-/]INJECTRUNNING\\s+(?:\"[^\"]+\\.dll\"|[^\\s\"]+\\.dll)(?:\\s|$)"
+      },
+      "except": {
+        "arguments|regex": "(?:^|\\s)(?:/\\?|[-/](?:h|help)|--help)(?:\\s|$)"
       }
     },
     {

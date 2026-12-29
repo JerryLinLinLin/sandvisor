@@ -26,7 +26,9 @@ internal sealed record StoredDetectionStateExt(
     Dictionary<string, double>? AstaMaliciousRadar = null,
     List<string>? StrongMaliciousAxes = null,
     bool HasUsedFirstCriticalBypass = false,
-    Dictionary<string, double>? ObservedRadarRuleAxisBoosts = null);
+    Dictionary<string, double>? ObservedRadarRuleAxisBoosts = null,
+    DecisionWindow? Window = null,
+    ObservationCheckpoint? Checkpoint = null);
 
 internal sealed record StoredFindingEvidenceEnvelope(
     bool IsStrong = false,
@@ -43,6 +45,7 @@ internal sealed record StoredReportBodyEnvelope(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     UseStringEnumConverter = true)]
+[JsonSerializable(typeof(List<StoredOfflineProfile>))]
 [JsonSerializable(typeof(StoredDetectionStateExt))]
 [JsonSerializable(typeof(StoredFindingEvidenceEnvelope))]
 [JsonSerializable(typeof(StoredReportBodyEnvelope))]
@@ -54,6 +57,7 @@ internal sealed partial class ServiceDetectionStorageJsonContext : JsonSerialize
 internal sealed partial class SandboxTelemetryDatabase
 {
     private const int MaxTimelinePageSize = 1_000;
+    private const int MaxModelEstimateBytes = 4_096;
     private const int MaxTimelineNonCursorStreamRows = 5_000;
     private const int MaxTimelineBucketCount = 256;
     private const int DefaultTimelineBucketCount = 128;
@@ -78,6 +82,15 @@ internal sealed partial class SandboxTelemetryDatabase
         DateTimeOffset maxSane = DateTimeOffset.UtcNow.AddDays(1);
         return utc >= s_minSaneTimelineUtc && utc <= maxSane;
     }
+
+    // An omitted number in a damaged row must never deserialize as an observed zero.
+    private static readonly DetectionJsonContext s_estimateJson = new(new JsonSerializerOptions
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        RespectRequiredConstructorParameters = true,
+        AllowDuplicateProperties = false,
+        MaxDepth = 8,
+    });
 
     private readonly record struct TimelineBucketAccumulator(
         int FileCount,
@@ -500,7 +513,8 @@ internal sealed partial class SandboxTelemetryDatabase
                     UPDATE detection_slices
                     SET safety_score = @safetyScore,
                         safety_delta = @safetyDelta,
-                        source = @source
+                        source = @source,
+                        model_estimate_json = @modelEstimate
                     WHERE boot_seq = @bootSeq AND slice_index = @sliceIndex;
                     """;
 
@@ -509,6 +523,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 SqliteParameter pScore = updateCmd.Parameters.Add("@safetyScore", SqliteType.Integer);
                 SqliteParameter pDelta = updateCmd.Parameters.Add("@safetyDelta", SqliteType.Integer);
                 SqliteParameter pSource = updateCmd.Parameters.Add("@source", SqliteType.Text);
+                SqliteParameter pEstimate = updateCmd.Parameters.Add("@modelEstimate", SqliteType.Text);
+                bool inserted = false;
                 pBootSeq.Value = effectiveBootSeq;
 
                 for (int i = 0; i < updatedSlices.Count; i++)
@@ -518,11 +534,18 @@ internal sealed partial class SandboxTelemetryDatabase
                     pScore.Value = Math.Clamp(slice.SafetyScore, 0, 100);
                     pDelta.Value = slice.SafetyDelta;
                     pSource.Value = TruncateNonNull(string.IsNullOrWhiteSpace(slice.Source) ? "offline" : slice.Source.Trim(), MaxCreationMethodChars);
+                    pEstimate.Value = ToDbValue(SerializeModelEstimate(slice));
                     int updated = updateCmd.ExecuteNonQuery();
                     if (updated == 0)
                     {
                         UpsertDetectionSliceLocked(tx, effectiveBootSeq, slice);
+                        inserted = true;
                     }
+                }
+
+                if (inserted)
+                {
+                    EnforceDetectionSlicesCapLocked(tx);
                 }
             }
 
@@ -827,7 +850,9 @@ internal sealed partial class SandboxTelemetryDatabase
             double lowestElapsed = sessionState?.LowestSafetyScoreElapsedSec ?? 0.0;
             DetectionVerdict verdict = DetectionVerdict.Unknown;
 
-            if (hasData)
+            // A recoverable checkpoint can precede the first scored interval.
+            // The default state score of 100 is not an observation.
+            if (hasData && (slices.Count != 0 || sessionState?.Checkpoint?.PendingSlice != true))
             {
                 int computedCurrent = slices.Count > 0
                     ? Math.Clamp(slices[^1].SafetyScore, 0, hardCeiling)
@@ -874,6 +899,12 @@ internal sealed partial class SandboxTelemetryDatabase
             List<DetectionRadarAxisDto> maliciousAxes = NormalizeRadarAxes(
                 DetectionRadarAxes.MaliciousKeys,
                 sessionState?.CurrentMaliciousRadar);
+            if (sessionState?.ObservedRadarRuleAxisBoosts is { Count: > 0 } boosts)
+            {
+                AttachRuleEvidence(benignAxes, "B:", boosts, findings);
+                AttachRuleEvidence(maliciousAxes, "M:", boosts, findings);
+            }
+
             List<DetectionAttckHitDto> attckHits = AggregateAttckHits(findings);
 
             string resolvedModelName = !string.IsNullOrWhiteSpace(activeDecisionModelName)
@@ -1154,6 +1185,7 @@ internal sealed partial class SandboxTelemetryDatabase
                               'is_forensic_hold',
                               'forensic_hold_reason',
                               'has_coverage_gap',
+                              'network_scope_incomplete',
                               'coverage_gap_reason'
                           ) OR key LIKE 'detection_state_ext:%';
                           """
@@ -1185,6 +1217,7 @@ internal sealed partial class SandboxTelemetryDatabase
                               'is_forensic_hold',
                               'forensic_hold_reason',
                               'has_coverage_gap',
+                              'network_scope_incomplete',
                               'coverage_gap_reason'
                           ) OR key LIKE 'detection_state_ext:%';
                           """;
@@ -1321,7 +1354,9 @@ internal sealed partial class SandboxTelemetryDatabase
             HasUsedFirstCriticalBypass: state.HasUsedFirstCriticalBypass,
             ObservedRadarRuleAxisBoosts: state.ObservedRadarRuleAxisBoosts is { Count: > 0 }
                 ? new Dictionary<string, double>(state.ObservedRadarRuleAxisBoosts, StringComparer.OrdinalIgnoreCase)
-                : null);
+                : null,
+            Window: state.Window,
+            Checkpoint: state.Checkpoint);
 
         string extKey = string.Create(CultureInfo.InvariantCulture, $"{MetaKeyDetectionStateExtPrefix}{bootSeq}");
         string extJson = JsonSerializer.Serialize(ext, ServiceDetectionStorageJsonContext.Default.StoredDetectionStateExt);
@@ -1418,7 +1453,9 @@ internal sealed partial class SandboxTelemetryDatabase
             CurrentBenignRadar: currentBenign,
             CurrentMaliciousRadar: currentMalicious,
             HasUsedFirstCriticalBypass: ext?.HasUsedFirstCriticalBypass ?? false,
-            ObservedRadarRuleAxisBoosts: ext?.ObservedRadarRuleAxisBoosts);
+            ObservedRadarRuleAxisBoosts: ext?.ObservedRadarRuleAxisBoosts,
+            Window: ext?.Window,
+            Checkpoint: ext?.Checkpoint);
     }
 
     private StoredDetectionStateExt? TryReadDetectionStateExtLocked(int bootSeq)
@@ -1521,7 +1558,13 @@ internal sealed partial class SandboxTelemetryDatabase
             return;
         }
 
-        int effectiveScore = latestSliceScore ?? TryReadDetectionStateExtLocked(resolvedBootSeq)?.LastSafetyScore ?? lowestScore;
+        StoredDetectionStateExt? state = latestSliceScore.HasValue ? null : TryReadDetectionStateExtLocked(resolvedBootSeq);
+        if (state?.Checkpoint?.PendingSlice == true)
+        {
+            return;
+        }
+
+        int effectiveScore = latestSliceScore ?? state?.LastSafetyScore ?? lowestScore;
         effectiveScore = Math.Clamp(effectiveScore, 0, hardCeiling);
         if (redPeakHit)
         {
@@ -1541,19 +1584,28 @@ internal sealed partial class SandboxTelemetryDatabase
             ? "detection_findings.occurrences + excluded.occurrences"
             : "MAX(detection_findings.occurrences, excluded.occurrences)";
 
+        // Mirror MergeFinding for both unique keys. Null metadata from a new winning rule clears stale attribution.
+        const string KeepPrior = "excluded.severity < detection_findings.severity";
+        const string Repeat = "excluded.severity = detection_findings.severity AND excluded.rule_id = detection_findings.rule_id";
         string updateAssignments = $"""
-            rule_id = excluded.rule_id,
+            rule_id = CASE WHEN {KeepPrior} THEN detection_findings.rule_id ELSE excluded.rule_id END,
             severity = MAX(detection_findings.severity, excluded.severity),
             trust_level = MIN(detection_findings.trust_level, excluded.trust_level),
-            title = CASE WHEN length(trim(excluded.title)) > 0 THEN excluded.title ELSE detection_findings.title END,
-            detail = CASE WHEN length(trim(excluded.detail)) > 0 THEN excluded.detail ELSE detection_findings.detail END,
-            attck_ids_json = COALESCE(excluded.attck_ids_json, detection_findings.attck_ids_json),
+            title = CASE WHEN {KeepPrior} OR ({Repeat} AND length(trim(excluded.title)) = 0)
+                THEN detection_findings.title ELSE excluded.title END,
+            detail = CASE WHEN {KeepPrior} OR ({Repeat} AND length(trim(excluded.detail)) = 0)
+                THEN detection_findings.detail ELSE excluded.detail END,
+            attck_ids_json = CASE WHEN {KeepPrior} OR ({Repeat} AND excluded.attck_ids_json IS NULL)
+                THEN detection_findings.attck_ids_json ELSE excluded.attck_ids_json END,
             occurrences = {occurrenceExpr},
-            first_utc = CASE WHEN excluded.first_utc < detection_findings.first_utc THEN excluded.first_utc ELSE detection_findings.first_utc END,
-            last_utc = CASE WHEN excluded.last_utc > detection_findings.last_utc THEN excluded.last_utc ELSE detection_findings.last_utc END,
-            lead_actor = COALESCE(excluded.lead_actor, detection_findings.lead_actor),
-            lead_pid = CASE WHEN excluded.lead_pid > 0 THEN excluded.lead_pid ELSE detection_findings.lead_pid END,
-            evidence_json = COALESCE(excluded.evidence_json, detection_findings.evidence_json)
+            first_utc = MIN(detection_findings.first_utc, excluded.first_utc),
+            last_utc = MAX(detection_findings.last_utc, excluded.last_utc),
+            lead_actor = CASE WHEN {KeepPrior} OR ({Repeat} AND excluded.lead_actor IS NULL)
+                THEN detection_findings.lead_actor ELSE excluded.lead_actor END,
+            lead_pid = CASE WHEN {KeepPrior} OR ({Repeat} AND excluded.lead_pid <= 0)
+                THEN detection_findings.lead_pid ELSE excluded.lead_pid END,
+            evidence_json = CASE WHEN {KeepPrior} OR ({Repeat} AND excluded.evidence_json IS NULL)
+                THEN detection_findings.evidence_json ELSE excluded.evidence_json END
             """;
 
         using (SqliteCommand cmd = _connection.CreateCommand())
@@ -1760,10 +1812,10 @@ internal sealed partial class SandboxTelemetryDatabase
         cmd.CommandText = """
             INSERT INTO detection_slices (
                 boot_seq, slice_index, start_utc, end_utc, active_elapsed_sec,
-                safety_score, safety_delta, is_partial, gap_reason, source, drivers_json)
+                safety_score, safety_delta, is_partial, gap_reason, source, drivers_json, model_estimate_json)
             VALUES (
                 @bootSeq, @sliceIndex, @startUtc, @endUtc, @activeElapsed,
-                @safetyScore, @safetyDelta, @isPartial, @gapReason, @source, @driversJson)
+                @safetyScore, @safetyDelta, @isPartial, @gapReason, @source, @driversJson, @modelEstimate)
             ON CONFLICT(boot_seq, slice_index) DO UPDATE SET
                 start_utc = excluded.start_utc,
                 end_utc = excluded.end_utc,
@@ -1773,7 +1825,8 @@ internal sealed partial class SandboxTelemetryDatabase
                 is_partial = excluded.is_partial,
                 gap_reason = excluded.gap_reason,
                 source = excluded.source,
-                drivers_json = excluded.drivers_json;
+                drivers_json = excluded.drivers_json,
+                model_estimate_json = excluded.model_estimate_json;
             """;
 
         cmd.Parameters.AddWithValue("@bootSeq", bootSeq);
@@ -1787,6 +1840,7 @@ internal sealed partial class SandboxTelemetryDatabase
         cmd.Parameters.AddWithValue("@gapReason", ToDbValue(TruncateNullable(slice.GapReason, MaxSignalSummaryChars)));
         cmd.Parameters.AddWithValue("@source", TruncateNonNull(string.IsNullOrWhiteSpace(slice.Source) ? "offline" : slice.Source.Trim(), MaxCreationMethodChars));
         cmd.Parameters.AddWithValue("@driversJson", ToDbValue(driversJson));
+        cmd.Parameters.AddWithValue("@modelEstimate", ToDbValue(SerializeModelEstimate(slice)));
         cmd.ExecuteNonQuery();
     }
 
@@ -1809,7 +1863,7 @@ internal sealed partial class SandboxTelemetryDatabase
         // Downsample older slices first (keeping recent half at full resolution and preserving
         // global minimum safety_score, partial gaps, and model-scored slices).
         int recentHighResWindow = MaxDetectionSliceRows / 2;
-        var candidates = new List<(int BootSeq, int SliceIndex, int SafetyScore, bool Protected)>();
+        var candidates = new List<(int BootSeq, int SliceIndex, bool Protected, bool HasEstimate)>();
         int minScore = int.MaxValue;
         int minScorePos = -1;
 
@@ -1817,7 +1871,7 @@ internal sealed partial class SandboxTelemetryDatabase
         {
             selectCmd.Transaction = tx;
             selectCmd.CommandText = """
-                SELECT boot_seq, slice_index, safety_score, is_partial, source
+                SELECT boot_seq, slice_index, safety_score, is_partial, source, model_estimate_json IS NOT NULL
                 FROM detection_slices
                 ORDER BY boot_seq ASC, slice_index ASC;
                 """;
@@ -1839,7 +1893,7 @@ internal sealed partial class SandboxTelemetryDatabase
                     minScorePos = pos;
                 }
 
-                candidates.Add((b, idx, score, isProtected));
+                candidates.Add((b, idx, isProtected, reader.GetInt32(5) != 0));
             }
         }
 
@@ -1863,21 +1917,28 @@ internal sealed partial class SandboxTelemetryDatabase
             toDelete.Add((candidates[i].BootSeq, candidates[i].SliceIndex));
         }
 
-        // Pass 2: if still over cap, drop remaining oldest non-min-score slices (preferring older boot_seq first).
+        // A long run of posterior/stale host scores can fill the protected window.
+        // Prefer dropping them over a real answer, even when the answer is older.
         if (toDelete.Count < excess)
         {
             var marked = new HashSet<(int, int)>(toDelete);
-            for (int i = 1; i < candidates.Count - 1 && toDelete.Count < excess; i++)
-            {
-                if (i == minScorePos)
-                {
-                    continue;
-                }
+            DropOldest(hasEstimate: false);
+            DropOldest(hasEstimate: true);
 
-                var key = (candidates[i].BootSeq, candidates[i].SliceIndex);
-                if (marked.Add(key))
+            void DropOldest(bool hasEstimate)
+            {
+                for (int i = 1; i < candidates.Count - 1 && toDelete.Count < excess; i++)
                 {
-                    toDelete.Add(key);
+                    if (i == minScorePos || candidates[i].HasEstimate != hasEstimate)
+                    {
+                        continue;
+                    }
+
+                    var key = (candidates[i].BootSeq, candidates[i].SliceIndex);
+                    if (marked.Add(key))
+                    {
+                        toDelete.Add(key);
+                    }
                 }
             }
         }
@@ -1906,14 +1967,24 @@ internal sealed partial class SandboxTelemetryDatabase
         var all = new List<DetectionSliceDto>();
         using (SqliteCommand cmd = _readConnection.CreateCommand())
         {
-            cmd.CommandText = """
+            const string EstimateColumn = """
+                CASE WHEN source = 'decision_model' AND typeof(model_estimate_json) = 'text'
+                     AND length(CAST(model_estimate_json AS BLOB)) <= @maxEstimateBytes
+                     THEN model_estimate_json END
+                """;
+            cmd.CommandText = $"""
                 SELECT slice_index, start_utc, end_utc, active_elapsed_sec,
-                       safety_score, safety_delta, is_partial, gap_reason, source, drivers_json
+                       safety_score, safety_delta, is_partial, gap_reason, source, drivers_json,
+                       {(HasModelEstimateColumn ? EstimateColumn : "NULL")}
                 FROM detection_slices
                 WHERE boot_seq = @bootSeq
                 ORDER BY slice_index ASC;
                 """;
             cmd.Parameters.AddWithValue("@bootSeq", bootSeq);
+            if (HasModelEstimateColumn)
+            {
+                cmd.Parameters.AddWithValue("@maxEstimateBytes", MaxModelEstimateBytes);
+            }
 
             using SqliteDataReader reader = cmd.ExecuteReader();
             while (reader.Read())
@@ -1929,7 +2000,8 @@ internal sealed partial class SandboxTelemetryDatabase
                     IsPartial: reader.GetInt32(6) != 0,
                     GapReason: reader.IsDBNull(7) ? null : reader.GetString(7),
                     Source: reader.GetString(8),
-                    Drivers: TryDeserializeSliceDrivers(driversRaw)));
+                    Drivers: TryDeserializeSliceDrivers(driversRaw),
+                    ModelEstimate: reader.IsDBNull(10) ? null : TryDeserializeModelEstimate(reader.GetString(10))));
             }
         }
 
@@ -1964,11 +2036,33 @@ internal sealed partial class SandboxTelemetryDatabase
         }
 
         var selectedIndices = new SortedSet<int> { 0, source.Count - 1, minPos };
-        double step = (double)(source.Count - 1) / (maxSlices - 1);
-        for (int i = 1; i < maxSlices - 1 && selectedIndices.Count < maxSlices; i++)
+        // Preserve the host endpoints and minimum, then take the most recent actual answers.
+        // Sample the remaining host history evenly without attaching a point to a different slice.
+        for (int i = source.Count - 2; i > 0 && selectedIndices.Count < maxSlices; i--)
         {
-            int idx = Math.Clamp((int)Math.Round(i * step, MidpointRounding.AwayFromZero), 1, source.Count - 2);
-            selectedIndices.Add(idx);
+            if (source[i].ModelEstimate is not null)
+            {
+                selectedIndices.Add(i);
+            }
+        }
+
+        int slots = maxSlices - selectedIndices.Count;
+        if (slots > 0)
+        {
+            var remaining = new List<int>(source.Count - selectedIndices.Count);
+            for (int i = 1; i < source.Count - 1; i++)
+            {
+                if (!selectedIndices.Contains(i))
+                {
+                    remaining.Add(i);
+                }
+            }
+
+            double step = (double)remaining.Count / slots;
+            for (int i = 0; i < slots; i++)
+            {
+                selectedIndices.Add(remaining[(int)((i + 0.5) * step)]);
+            }
         }
 
         var result = new List<DetectionSliceDto>(selectedIndices.Count);
@@ -3798,6 +3892,48 @@ internal sealed partial class SandboxTelemetryDatabase
         return hits;
     }
 
+    // Use only rule IDs that occur in both the same-boot findings and the
+    // scorer's contribution ledger. A similarly named finding is not evidence.
+    internal static void AttachRuleEvidence(
+        List<DetectionRadarAxisDto> axes,
+        string prefix,
+        IReadOnlyDictionary<string, double> boosts,
+        IReadOnlyList<DetectionFindingDto> findings)
+    {
+        for (int i = 0; i < axes.Count; i++)
+        {
+            DetectionRadarAxisDto axis = axes[i];
+            if (axis.RuleScore is not > 0)
+            {
+                continue;
+            }
+
+            List<string>? ids = null;
+            foreach (DetectionFindingDto finding in findings)
+            {
+                string id = finding.RuleId;
+                if (id is not { Length: > 0 and <= 96 } || id.AsSpan().Contains('|') || id.Any(char.IsControl)
+                    || !boosts.TryGetValue(string.Concat(prefix, id, "|", axis.AxisKey), out double contribution)
+                    || !double.IsFinite(contribution) || contribution <= 0)
+                {
+                    continue;
+                }
+
+                ids ??= new List<string>(3);
+                if (!ids.Contains(id, StringComparer.OrdinalIgnoreCase))
+                {
+                    ids.Add(id);
+                    if (ids.Count == 3)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            axes[i] = axis with { RuleIds = ids };
+        }
+    }
+
     private static List<DetectionRadarAxisDto> NormalizeRadarAxes(
         IReadOnlyList<string> canonicalKeys,
         IReadOnlyList<DetectionRadarAxisDto>? storedAxes)
@@ -3821,7 +3957,7 @@ internal sealed partial class SandboxTelemetryDatabase
             string key = canonicalKeys[i];
             if (byKey.TryGetValue(key, out DetectionRadarAxisDto? existing))
             {
-                normalized.Add(existing with { AxisKey = key, Score = Math.Clamp(existing.Score, 0, 100) });
+                normalized.Add(existing with { AxisKey = key, Score = Math.Clamp(existing.Score, 0, 100), RuleIds = null });
             }
             else
             {
@@ -3842,6 +3978,30 @@ internal sealed partial class SandboxTelemetryDatabase
         try
         {
             return JsonSerializer.Deserialize(json, DetectionJsonContext.Default.IReadOnlyListDetectionRadarAxisDto);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? SerializeModelEstimate(DetectionSliceDto slice)
+    {
+        if (!JuliusEstimateFactory.IsPoint(slice))
+        {
+            return null;
+        }
+
+        string json = JsonSerializer.Serialize(slice.ModelEstimate!, s_estimateJson.JuliusEstimateDto);
+        return Encoding.UTF8.GetByteCount(json) <= MaxModelEstimateBytes ? json : null;
+    }
+
+    private static JuliusEstimateDto? TryDeserializeModelEstimate(string json)
+    {
+        try
+        {
+            JuliusEstimateDto? estimate = JsonSerializer.Deserialize(json, s_estimateJson.JuliusEstimateDto);
+            return JuliusEstimateFactory.IsValid(estimate) ? estimate : null;
         }
         catch (JsonException)
         {

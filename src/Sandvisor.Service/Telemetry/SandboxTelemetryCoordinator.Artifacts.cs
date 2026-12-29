@@ -188,9 +188,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                         pipeline.PersistBatchOutput(db, detectionOutput);
                         _ = db.MarkReportsStaleAfterOfflineScan();
                         if (detectionOutput.AsyncDecisionPlan is not null
-                            && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                            && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, db))
                         {
-                            db.SaveDetectionSessionState(dispatchState!);
                             finalDecisionPlan = detectionOutput.AsyncDecisionPlan;
                         }
 

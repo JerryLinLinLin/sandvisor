@@ -229,12 +229,14 @@ internal static class HelpCommand
                 return 0;
 
             case "telemetry":
-                stdout.WriteLine("Usage: sandvisor telemetry <list|summary|query|api|signals|analysis|report|rules|events|scan|extract|dump-memory|rename|delete|export> ...");
+                stdout.WriteLine("Usage: sandvisor telemetry <list|summary|inspect-network|query|api|signals|analysis|report|rules|events|scan|extract|dump-memory|rename|delete|export> ...");
                 stdout.WriteLine("Privilege: [Owner or Admin] (rules mutations: [Admin / UAC])");
                 stdout.WriteLine();
                 stdout.WriteLine("Subcommands:");
                 stdout.WriteLine("  list [--archived | --running | --stopped]");
                 stdout.WriteLine("  summary <sandbox-id-or-name> [--include-graph] [--include-icons]");
+                stdout.WriteLine("  inspect-network <capture.pcap> --guest-ip <address> [--eve <eve.json>] [--events <events.json> --same-boot] [--loss]");
+                stdout.WriteLine("    Offline only. Supply events from one boot with aligned clocks. Mark loss or uncertainty with --loss.");
                 stdout.WriteLine("  query <sandbox-id-or-name> --tab <processes|artifacts|files|registry|network|api|signals> [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]");
                 stdout.WriteLine("  api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N]");
                 stdout.WriteLine("  signals <sandbox-id-or-name> [--severity <sev>] [--pid N] [--page N] [--page-size N] [--search text]");

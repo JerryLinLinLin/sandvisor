@@ -59,7 +59,13 @@ public sealed record TelemetryProcessRecord(
     ulong ParentProcessStartKey = 0,
     int CreatorProcessId = 0,
     string? CreationMethod = null,
-    int BootSeq = 1);
+    int BootSeq = 1)
+{
+    // Only emitted when the collector atomically replaces a provisional root.
+    // It links the earlier snapshot without weakening the kernel start boundary.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? ProvisionalStartUtc { get; init; }
+}
 
 public sealed record TelemetryArtifactRecord(
     string ItemKey,
@@ -89,7 +95,22 @@ public sealed record TelemetryFileEvent(
     bool CanExtract = false,
     TelemetrySource Source = TelemetrySource.LiveKernel,
     string? OldPath = null,
-    ulong ProcessStartKey = 0);
+    ulong ProcessStartKey = 0)
+{
+    // Derived by the host's read-only disk scan. Guest JSON cannot supply these fields.
+    [JsonIgnore]
+    public OfflineFileProfile? OfflineProfile { get; init; }
+}
+
+// Optional original values are from a complete read of the same template path.
+// Both hashes remain local. Missing values also cover profiles saved before comparison was supported.
+public sealed record OfflineFileProfile(
+    string PrefixKind,
+    double Entropy,
+    string? OriginalPrefixKind = null,
+    long? OriginalSizeBytes = null,
+    double? OriginalEntropy = null,
+    string? OriginalSha256 = null);
 
 public sealed record TelemetryRegistryEvent(
     long Sequence,
@@ -116,7 +137,9 @@ public sealed record TelemetryNetworkEvent(
     bool IsBlocked = false,
     long BytesSent = 0,
     TelemetrySource Source = TelemetrySource.LiveKernel,
-    ulong ProcessStartKey = 0);
+    ulong ProcessStartKey = 0,
+    string? LocalAddress = null,
+    ushort LocalPort = 0);
 
 public sealed record TelemetryProcessCpuDelta(
     int ProcessId,
@@ -202,7 +225,8 @@ public sealed record SandboxTelemetrySnapshot(
     IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null,
     bool IsArchived = false,
     bool HasDisk = true,
-    DateTimeOffset? ArchivedAtUtc = null);
+    DateTimeOffset? ArchivedAtUtc = null,
+    bool? NetworkScopeIncomplete = null);
 
 public sealed record TelemetrySummaryResponse(
     string SandboxId,

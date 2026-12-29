@@ -1147,14 +1147,14 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.True(migratedChild.IsAlive);
             }
 
-            // Inspect migrated SQLite table directly to confirm schema_version='7' (v1->v7) and synthesized instance_key values.
+            // Inspect migrated SQLite table directly to confirm schema_version='9' (v1->v9) and synthesized instance_key values.
             using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand verCmd = verifyConn.CreateCommand())
                 {
                     verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("7", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("9", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 Dictionary<int, string> keysByPid = [];
@@ -1365,7 +1365,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             using (var db = new SandboxTelemetryDatabase("sbx-v2-upgrade", "V2 Upgrade Box", dbPath, NullLogger.Instance))
             {
-                // Pre-migration .bak-v2 backup must exist and schema_version must be upgraded to 3.
+                // Pre-migration .bak-v2 backup must exist and schema_version must be upgraded to 9.
                 Assert.True(File.Exists($"{dbPath}.bak-v2"));
                 TelemetrySummaryResponse summary = db.GetSummary(
                     sandboxNameOverride: "V2 Upgrade Box",
@@ -1390,7 +1390,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyConn.Open();
                 using SqliteCommand verCmd = verifyConn.CreateCommand();
                 verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("7", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("9", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             // 2. Run VhdxOfflineDiffer with the copied_in_files baseline:
@@ -3205,14 +3205,116 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         }
     }
 
-    [Fact]
-    public void TelemetrySqliteV4ToV5MigrationPreservesRowsSetsUserVersionAndRefusesFutureV6()
+    [Theory]
+    [InlineData(7, true)]
+    [InlineData(7, false)]
+    [InlineData(8, false)]
+    public void TelemetrySchemaVariantsConvergeWithoutLosingEvidence(int version, bool hadUnifiedEvents)
     {
-        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryV4ToV5_{Guid.NewGuid():N}");
+        const string Id = "schema-history";
+        string folder = Directory.CreateTempSubdirectory().FullName;
+        string path = Path.Combine(folder, "telemetry.db");
+        string connectionString = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
+        bool hadLocalEndpoint = version == 8;
+        try
+        {
+            DateTimeOffset time = DateTimeOffset.UtcNow.AddMinutes(-1);
+            Guid runtime = Guid.NewGuid();
+            using (var seed = new SandboxTelemetryDatabase(Id, Id, path))
+            {
+                seed.PreparePollCursor(Id, runtime);
+                var connection = new TelemetryNetworkEvent(1, time, "TCP", "192.0.2.8", null, 443, "client.exe", 4100,
+                    ProcessStartKey: 123, LocalAddress: "192.0.2.4", LocalPort: 49155);
+                seed.MergeGuestBatch(Id, new GuestTelemetryBatch(1, [], [], [], [connection]), runtime);
+                var answer = new JuliusEstimateDto(86.25, 0.875, new string('a', 64), new Dictionary<string, double>());
+                seed.AppendDetectionSlice(1, new DetectionSliceDto(0, time, time.AddSeconds(5), 5, 80, -20, false,
+                    null, "decision_model", ModelEstimate: answer));
+            }
+
+            // Recreate the persisted differences between the two v7 layouts and v8.
+            using (var legacy = new SqliteConnection(connectionString))
+            {
+                legacy.Open();
+                using SqliteCommand setup = legacy.CreateCommand();
+                setup.CommandText = hadUnifiedEvents
+                    ? "ALTER TABLE detection_slices DROP COLUMN model_estimate_json;"
+                    : """
+                      DROP TABLE unified_event_links;
+                      DROP TABLE unified_events;
+                      DROP TABLE timeline_density_1s;
+                      DELETE FROM sandbox_counters WHERE metric LIKE 'unified_%';
+                      """;
+                setup.ExecuteNonQuery();
+                if (!hadLocalEndpoint)
+                {
+                    setup.CommandText = """
+                        ALTER TABLE network_events DROP COLUMN local_address;
+                        ALTER TABLE network_events DROP COLUMN local_port;
+                        """;
+                    setup.ExecuteNonQuery();
+                }
+
+                setup.CommandText = FormattableString.Invariant(
+                    $"PRAGMA user_version = {version}; UPDATE meta SET value = '{version}' WHERE key = 'schema_version';");
+                setup.ExecuteNonQuery();
+            }
+
+            using (var archived = new SandboxTelemetryDatabase(Id, Id, path, readOnly: true))
+            {
+                Assert.Equal(version, archived.LoadedSchemaVersion);
+                Assert.Equal(hadUnifiedEvents, archived.HasUnifiedEventsTable);
+                VerifyHistory(archived);
+            }
+
+            Assert.Empty(Directory.GetFiles(folder, "*.bak-*"));
+            for (int pass = 0; pass < 2; pass++)
+            {
+                using var upgraded = new SandboxTelemetryDatabase(Id, Id, path);
+                Assert.Equal(9, upgraded.LoadedSchemaVersion);
+                Assert.True(upgraded.HasUnifiedEventsTable);
+                VerifyHistory(upgraded);
+            }
+
+            Assert.True(File.Exists(path + FormattableString.Invariant($".bak-v{version}")));
+            using var verify = new SqliteConnection(connectionString);
+            verify.Open();
+            using SqliteCommand count = verify.CreateCommand();
+            count.CommandText = "SELECT SUM(network_count) FROM timeline_density_1s;";
+            Assert.Equal(1L, Assert.IsType<long>(count.ExecuteScalar()));
+            count.CommandText = "SELECT COUNT(*) FROM unified_event_links WHERE source_table = 'network_events';";
+            Assert.Equal(1L, Assert.IsType<long>(count.ExecuteScalar()));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+
+        void VerifyHistory(SandboxTelemetryDatabase database)
+        {
+            SandboxTelemetrySnapshot snapshot = database.BuildSnapshot(Id, false, true, false, null);
+            TelemetryNetworkEvent row = Assert.Single(snapshot.Network);
+            Assert.Equal("192.0.2.8", row.RemoteEndpoint);
+            Assert.Equal(hadLocalEndpoint ? "192.0.2.4" : null, row.LocalAddress);
+            Assert.Equal((ushort)(hadLocalEndpoint ? 49155 : 0), row.LocalPort);
+            Assert.Equal(!hadLocalEndpoint, snapshot.NetworkScopeIncomplete);
+            DetectionSliceDto slice = Assert.Single(database.LoadDetectionSlices(1));
+            Assert.Equal(80, slice.SafetyScore);
+            Assert.Equal(hadUnifiedEvents ? null : (double?)86.25, slice.ModelEstimate?.Safety);
+            UnifiedBehaviorPageResponse page = database.QueryUnifiedBehaviorPage(
+                new UnifiedBehaviorPageRequest(Id, UnifiedBehaviorDomain.Network));
+            Assert.Equal(1, page.TotalCount);
+            Assert.Equal(!database.HasUnifiedEventsTable, page.IsLegacyReadOnlyFallback);
+        }
+    }
+
+    [Fact]
+    public void TelemetrySqliteV4ToV9MigrationPreservesRowsSetsUserVersionAndRefusesFutureV10()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"SandvisorTelemetryV4ToV9_{Guid.NewGuid():N}");
         Directory.CreateDirectory(workspace);
         string v4DbPath = Path.Combine(workspace, "sbx-v4-legacy.db");
-        string v6DbPath = Path.Combine(workspace, "sbx-v6-future.db");
-        string v6UserVerOnlyDbPath = Path.Combine(workspace, "sbx-v6-userver-only.db");
+        string v10DbPath = Path.Combine(workspace, "sbx-v10-future.db");
+        string v10UserVerOnlyDbPath = Path.Combine(workspace, "sbx-v10-userver-only.db");
 
         try
         {
@@ -3362,7 +3464,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 cmd.ExecuteNonQuery();
             }
 
-            // 2. Open with SandboxTelemetryDatabase -> creates .bak-v4, migrates in-place to v5, preserves all v4 rows.
+            // 2. Open with SandboxTelemetryDatabase -> creates .bak-v4, migrates in-place to v9, preserves all v4 rows.
             using (var migrated = new SandboxTelemetryDatabase("sbx-v4-legacy", "V4 Legacy Lab", v4DbPath, NullLogger.Instance))
             {
                 string backupPath = v4DbPath + ".bak-v4";
@@ -3426,20 +3528,20 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                         ]));
             }
 
-            // Verify meta.schema_version == "7", PRAGMA user_version == 7, and PRAGMA mmap_size == 0.
+            // Verify meta.schema_version == "9", PRAGMA user_version == 9, and PRAGMA mmap_size == 0.
             using (var verifyConn = new SqliteConnection(v4Builder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand schemaCmd = verifyConn.CreateCommand())
                 {
                     schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("7", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("9", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand userVerCmd = verifyConn.CreateCommand())
                 {
                     userVerCmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(7L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal(9L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand mmapCmd = verifyConn.CreateCommand())
@@ -3455,8 +3557,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 }
             }
 
-            // 2b. Authentic legacy v5 -> v6 upgrade migration preserves all rows, creates .bak-v5,
-            //     backfills sandbox_counters, and upgrades schema_version / user_version to 6.
+            // 2b. Authentic legacy v5 -> v9 upgrade migration preserves all rows, creates .bak-v5,
+            //     backfills sandbox_counters, and upgrades schema_version / user_version to 9.
             string v5DbPath = Path.Combine(workspace, "sbx-v5-legacy.db");
             var v5Builder = new SqliteConnectionStringBuilder
             {
@@ -3624,11 +3726,11 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                     verifyV5.Open();
                     using SqliteCommand schemaCmd = verifyV5.CreateCommand();
                     schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("7", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("9", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
 
                     using SqliteCommand uvCmd = verifyV5.CreateCommand();
                     uvCmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(7L, Convert.ToInt64(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal(9L, Convert.ToInt64(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
             }
             finally
@@ -3636,76 +3738,76 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 SandboxTelemetryDatabase.DeleteDatabaseFiles(v5DbPath);
             }
 
-            // 3. Downgrade protection: future v8 DB (both meta.schema_version='8' and PRAGMA user_version=8)
+            // 3. Downgrade protection: future v10 DB (both meta.schema_version='10' and PRAGMA user_version=10)
             //    must refuse safely via SqliteException WITHOUT truncating, wiping, or mutating existing rows!
-            var v7Builder = new SqliteConnectionStringBuilder
+            var v10Builder = new SqliteConnectionStringBuilder
             {
-                DataSource = v6DbPath,
+                DataSource = v10DbPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
                 Pooling = false,
             };
 
-            using (var v7Conn = new SqliteConnection(v7Builder.ToString()))
+            using (var v10Conn = new SqliteConnection(v10Builder.ToString()))
             {
-                v7Conn.Open();
-                using SqliteCommand cmd = v7Conn.CreateCommand();
+                v10Conn.Open();
+                using SqliteCommand cmd = v10Conn.CreateCommand();
                 cmd.CommandText = """
-                    PRAGMA user_version = 8;
+                    PRAGMA user_version = 10;
                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-                    INSERT INTO meta (key, value) VALUES ('schema_version', '8'), ('sandbox_name', 'Future V8 Box');
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '10'), ('sandbox_name', 'Future V10 Box');
                     CREATE TABLE future_sentinel (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-                    INSERT INTO future_sentinel (id, payload) VALUES (1, 'DO_NOT_WIPE_V7_DATA');
+                    INSERT INTO future_sentinel (id, payload) VALUES (1, 'DO_NOT_WIPE_V10_DATA');
                     """;
                 cmd.ExecuteNonQuery();
             }
 
-            long v7LengthBefore = new FileInfo(v6DbPath).Length;
-            SqliteException v7Ex = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v8-future", "Future V8 Box", v6DbPath, NullLogger.Instance));
-            Assert.Contains("8", v7Ex.Message, StringComparison.Ordinal);
+            long v10LengthBefore = new FileInfo(v10DbPath).Length;
+            SqliteException v10Ex = Assert.Throws<SqliteException>(
+                () => _ = new SandboxTelemetryDatabase("sbx-v10-future", "Future V10 Box", v10DbPath, NullLogger.Instance));
+            Assert.Contains("10", v10Ex.Message, StringComparison.Ordinal);
 
             // Confirm file was NOT truncated/wiped and sentinel row survived intact.
-            Assert.True(new FileInfo(v6DbPath).Length >= v7LengthBefore);
-            using (var verifyV7 = new SqliteConnection(v7Builder.ToString()))
+            Assert.True(new FileInfo(v10DbPath).Length >= v10LengthBefore);
+            using (var verifyV10 = new SqliteConnection(v10Builder.ToString()))
             {
-                verifyV7.Open();
-                using SqliteCommand checkVer = verifyV7.CreateCommand();
+                verifyV10.Open();
+                using SqliteCommand checkVer = verifyV10.CreateCommand();
                 checkVer.CommandText = "PRAGMA user_version;";
-                Assert.Equal(8L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal(10L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
 
-                using SqliteCommand checkMeta = verifyV7.CreateCommand();
+                using SqliteCommand checkMeta = verifyV10.CreateCommand();
                 checkMeta.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("8", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("10", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
 
-                using SqliteCommand checkSentinel = verifyV7.CreateCommand();
+                using SqliteCommand checkSentinel = verifyV10.CreateCommand();
                 checkSentinel.CommandText = "SELECT payload FROM future_sentinel WHERE id = 1;";
-                Assert.Equal("DO_NOT_WIPE_V7_DATA", Convert.ToString(checkSentinel.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("DO_NOT_WIPE_V10_DATA", Convert.ToString(checkSentinel.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
-            // Also refuse when ONLY PRAGMA user_version = 8 is set (even without meta table).
-            var v7UserVerBuilder = new SqliteConnectionStringBuilder
+            // Also refuse when ONLY PRAGMA user_version = 10 is set (even without meta table).
+            var v10UserVerBuilder = new SqliteConnectionStringBuilder
             {
-                DataSource = v6UserVerOnlyDbPath,
+                DataSource = v10UserVerOnlyDbPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
                 Pooling = false,
             };
 
-            using (var v7UvConn = new SqliteConnection(v7UserVerBuilder.ToString()))
+            using (var v10UvConn = new SqliteConnection(v10UserVerBuilder.ToString()))
             {
-                v7UvConn.Open();
-                using SqliteCommand cmd = v7UvConn.CreateCommand();
-                cmd.CommandText = "PRAGMA user_version = 8; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
+                v10UvConn.Open();
+                using SqliteCommand cmd = v10UvConn.CreateCommand();
+                cmd.CommandText = "PRAGMA user_version = 10; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
                 cmd.ExecuteNonQuery();
             }
 
             _ = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v8-uv", "Future V8 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
+                () => _ = new SandboxTelemetryDatabase("sbx-v10-uv", "Future V10 UV", v10UserVerOnlyDbPath, NullLogger.Instance));
         }
         finally
         {
             SandboxTelemetryDatabase.DeleteDatabaseFiles(v4DbPath);
-            SandboxTelemetryDatabase.DeleteDatabaseFiles(v6DbPath);
-            SandboxTelemetryDatabase.DeleteDatabaseFiles(v6UserVerOnlyDbPath);
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(v10DbPath);
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(v10UserVerOnlyDbPath);
             if (Directory.Exists(workspace))
             {
                 try
@@ -5691,6 +5793,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 }
             }
 
+            byte[] mainBefore = SHA256.HashData(File.ReadAllBytes(legacyDbPath));
+            byte[] walBefore = SHA256.HashData(File.ReadAllBytes(legacyDbPath + "-wal"));
             // Open strictly ReadOnly: MUST auto-recover dirty WAL without bumping user_version or creating .bak-v6!
             using (var roDb = new SandboxTelemetryDatabase(legacyId, "Legacy Stopped V6", legacyDbPath, readOnly: true))
             {
@@ -5737,25 +5841,15 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             // Verify user_version remained strictly 6 and NO .bak-v6 backup was created on ReadOnly inspection!
             Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(legacyDbPath)!, "*.bak*"));
-            using (var checkVerConn = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = legacyDbPath,
-                Mode = SqliteOpenMode.ReadOnly,
-                Pooling = false,
-            }.ToString()))
-            {
-                checkVerConn.Open();
-                using SqliteCommand verCmd = checkVerConn.CreateCommand();
-                verCmd.CommandText = "PRAGMA user_version;";
-                Assert.Equal(6L, Convert.ToInt64(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
-            }
+            Assert.Equal(mainBefore, SHA256.HashData(File.ReadAllBytes(legacyDbPath)));
+            Assert.Equal(walBefore, SHA256.HashData(File.ReadAllBytes(legacyDbPath + "-wal")));
 
-            // Now verify RW open migrates v6 -> v7 cleanly, backfills unified_events + timeline_density_1s,
+            // Now verify RW open migrates v6 -> v9 cleanly, backfills unified_events + timeline_density_1s,
             // and MarkArchived converts journal_mode WAL -> DELETE!
             using (var rwDb = new SandboxTelemetryDatabase(legacyId, "Legacy Stopped V6", legacyDbPath, readOnly: false))
             {
                 Assert.False(rwDb.IsReadOnly);
-                Assert.Equal(7, rwDb.LoadedSchemaVersion);
+                Assert.Equal(9, rwDb.LoadedSchemaVersion);
                 Assert.True(rwDb.HasUnifiedEventsTable);
                 Assert.True(rwDb.HasTimelineDensityTable);
 

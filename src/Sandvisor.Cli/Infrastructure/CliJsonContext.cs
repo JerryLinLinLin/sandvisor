@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Sandvisor.Cli.Commands;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Models;
@@ -39,6 +40,9 @@ namespace Sandvisor.Cli.Infrastructure;
 [JsonSerializable(typeof(CliTelemetrySignalsDto))]
 [JsonSerializable(typeof(TelemetryPageResponse))]
 [JsonSerializable(typeof(CliTelemetryEventsDto))]
+[JsonSerializable(typeof(NetworkInspectionReport))]
+[JsonSerializable(typeof(TelemetryNetworkEvent[]))]
+[JsonSerializable(typeof(NetworkLocalEndpoint[]))]
 [JsonSerializable(typeof(TelemetryApiEvent))]
 [JsonSerializable(typeof(IReadOnlyList<TelemetryApiEvent>))]
 [JsonSerializable(typeof(TelemetrySecuritySignal))]

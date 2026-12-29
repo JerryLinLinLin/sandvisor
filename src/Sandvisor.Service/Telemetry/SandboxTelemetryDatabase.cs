@@ -14,7 +14,11 @@ internal readonly record struct CopiedInBaselineFile(
     string GuestPath,
     long SizeBytes,
     DateTime LastWriteTimeUtc,
-    string? Sha256 = null);
+    string? Sha256 = null,
+    LaunchFileEvidence? LaunchEvidence = null,
+    Guid LaunchRuntimeVmId = default,
+    DateTimeOffset LaunchDeliveredUtc = default,
+    DateTimeOffset LaunchStartedHostUtc = default);
 
 internal readonly record struct CopiedInBaselineEntry(
     long SizeBytes,
@@ -126,8 +130,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const double WalEscalateQuotaRatio = 0.15;
     private const long BackupFreeSpaceReserveBytes = 1024L * 1024L * 1024L;
 
-    internal const int CurrentSchemaVersionNumber = 7;
-    private const string CurrentSchemaVersion = "7";
+    // One v7 layout added unified events. The alternate layout stored model history,
+    // followed by local network endpoints in v8. V9 combines the two histories.
+    internal const int CurrentSchemaVersionNumber = 9;
+    private const string CurrentSchemaVersion = "9";
     private const string MetaKeySchemaVersion = "schema_version";
     private const string MetaKeySandboxName = "sandbox_name";
     private const string MetaKeyLastRuntimeVmId = "last_runtime_vm_id";
@@ -144,6 +150,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const string MetaKeyForensicHoldActive = "forensic_hold_active";
     private const string MetaKeyForensicHoldReason = "forensic_hold_reason";
     private const string MetaKeyHasCoverageGap = "has_coverage_gap";
+    private const string MetaKeyNetworkLoss = "network_scope_incomplete";
     private const string MetaKeyCoverageGapReason = "coverage_gap_reason";
     private const string MetaKeyActiveDecisionModelName = "active_decision_model_name";
     private const string MetaKeyIsUsingOfflineBaseline = "is_using_offline_baseline";
@@ -226,6 +233,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private readonly Lock _readLock = new();
     private readonly SqliteConnection _connection = null!;
     private readonly SqliteConnection _readConnection;
+    private readonly DirectoryInfo? _readRecoveryDirectory;
     private readonly ILogger _logger;
 
     // Cached prepared writer commands to eliminate per-batch / per-event SQL compilation overhead.
@@ -327,17 +335,20 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 throw new FileNotFoundException($"Telemetry database '{DbPath}' does not exist.", DbPath);
             }
 
-            _readConnection = OpenReadOnlyConnectionWithDirtyWalRecovery(DbPath);
+            _readConnection = OpenReadOnlyConnectionWithDirtyWalRecovery(DbPath, out _readRecoveryDirectory);
             try
             {
                 LoadedSchemaVersion = ValidateReadOnlySchemaVersionLocked(_readConnection);
                 HasUnifiedEventsTable = TableExistsOnConnection(_readConnection, "unified_events");
                 HasTimelineDensityTable = TableExistsOnConnection(_readConnection, "timeline_density_1s");
+                HasNetworkTupleColumns = HasNetworkEndpoints(_readConnection);
+                HasModelEstimateColumn = ColumnExists(_readConnection, "detection_slices", "model_estimate_json");
                 LoadMetaReadOnlyLocked(_readConnection);
             }
             catch
             {
                 _readConnection.Dispose();
+                RemoveReadRecoveryCopy(_readRecoveryDirectory);
                 throw;
             }
 
@@ -411,6 +422,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     public bool HasTimelineDensityTable { get; }
 
+    private bool HasNetworkTupleColumns { get; } = true;
+
+    private bool HasModelEstimateColumn { get; } = true;
+
     private void ThrowIfReadOnly()
     {
         if (IsReadOnly || _connection is null)
@@ -419,8 +434,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
-    private static SqliteConnection OpenReadOnlyConnectionWithDirtyWalRecovery(string dbPath)
+    private static SqliteConnection OpenReadOnlyConnectionWithDirtyWalRecovery(
+        string dbPath, out DirectoryInfo? recoveryDirectory)
     {
+        recoveryDirectory = null;
         var readerConnectionBuilder = new SqliteConnectionStringBuilder
         {
             DataSource = dbPath,
@@ -448,21 +465,28 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     || File.Exists(dbPath + "-shm"))))
         {
             conn?.Dispose();
-            RecoverDirtyWalForReadOnly(dbPath);
-
-            var retryConn = new SqliteConnection(readerConnectionBuilder.ToString());
+            // A read-only inspection must never checkpoint or change journal mode on evidence.
+            // Copy only on a recovery error. An active writer prevents taking a stable copy.
+            recoveryDirectory = Directory.CreateTempSubdirectory("SandvisorTelemetry-");
+            SqliteConnection? retry = null;
             try
             {
-                retryConn.Open();
-                ConfigureReadPragmasLocked(retryConn);
-                using SqliteCommand probeCmd = retryConn.CreateCommand();
+                string copy = Path.Combine(recoveryDirectory.FullName, "snapshot.db");
+                CopyForReadRecovery(dbPath, copy);
+                RecoverDirtyWalForReadOnly(copy);
+                readerConnectionBuilder.DataSource = copy;
+                retry = new SqliteConnection(readerConnectionBuilder.ToString());
+                retry.Open();
+                ConfigureReadPragmasLocked(retry);
+                using SqliteCommand probeCmd = retry.CreateCommand();
                 probeCmd.CommandText = "PRAGMA user_version;";
                 _ = probeCmd.ExecuteScalar();
-                return retryConn;
+                return retry;
             }
             catch
             {
-                retryConn.Dispose();
+                retry?.Dispose();
+                RemoveReadRecoveryCopy(recoveryDirectory);
                 throw;
             }
         }
@@ -473,10 +497,51 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
-    /// <summary>
-    /// Recovers a pre-existing dirty WAL database into a clean single-file DELETE-journal database
-    /// WITHOUT running schema migrations, WITHOUT writing .bak copies, and WITHOUT bumping user_version.
-    /// </summary>
+    private static void CopyForReadRecovery(string source, string destination)
+    {
+        using var file = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            file.CopyTo(output);
+        }
+
+        // Hold the main database read lock until both sidecars have been copied. The
+        // transient shared-memory index is rebuilt by SQLite from committed WAL frames.
+        foreach (string suffix in new[] { "-wal", "-journal" })
+        {
+            string path = source + suffix;
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            SqliteDatabaseSupport.EnsurePathsNotReparsePoints(Path.GetDirectoryName(source)!, path, "Telemetry");
+            using var sidecar = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var output = new FileStream(destination + suffix, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            sidecar.CopyTo(output);
+        }
+    }
+
+    private static void RemoveReadRecoveryCopy(DirectoryInfo? directory)
+    {
+        if (directory is null)
+        {
+            return;
+        }
+
+        string copy = Path.Combine(directory.FullName, "snapshot.db");
+        DeleteActiveDatabaseFilesOnly(copy);
+        SqliteDatabaseSupport.TryDeleteFileWithRetry(copy + "-journal");
+        try
+        {
+            directory.Delete();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Never recursively delete unknown contents.
+        }
+    }
+
     private static void RecoverDirtyWalForReadOnly(string dbPath)
     {
         var recoverBuilder = new SqliteConnectionStringBuilder
@@ -504,6 +569,21 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         using SqliteCommand cmd = conn.CreateCommand();
         cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = @name LIMIT 1;";
         cmd.Parameters.AddWithValue("@name", tableName);
+        return cmd.ExecuteScalar() is not null and not DBNull;
+    }
+
+    private static bool HasNetworkEndpoints(SqliteConnection connection) =>
+        ColumnExists(connection, "network_events", "local_address")
+        && ColumnExists(connection, "network_events", "local_port");
+
+    private static bool ColumnExists(
+        SqliteConnection connection, string table, string column, SqliteTransaction? transaction = null)
+    {
+        using SqliteCommand cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "SELECT 1 FROM pragma_table_info(@table) WHERE name = @column COLLATE NOCASE LIMIT 1;";
+        cmd.Parameters.AddWithValue("@table", table);
+        cmd.Parameters.AddWithValue("@column", column);
         return cmd.ExecuteScalar() is not null and not DBNull;
     }
 
@@ -1122,6 +1202,14 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             {
                 _ = Interlocked.Increment(ref _processRevision);
             }
+        }
+    }
+
+    internal (int BootSeq, Guid RuntimeVmId) GetCurrentBoot()
+    {
+        lock (_syncLock)
+        {
+            return (CurrentBootSeq, _lastRuntimeVmId);
         }
     }
 
@@ -2119,7 +2207,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     public void InsertHostMemoryCaptureEvent(
         TelemetryFileEvent ev,
-        long maxStorageBytes = DefaultMaxStorageBytes)
+        long maxStorageBytes = DefaultMaxStorageBytes,
+        JuliusStateSnapshot? decisionState = null)
     {
         ArgumentNullException.ThrowIfNull(ev);
 
@@ -2200,7 +2289,17 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
                 UpdateLastEventUtcIfNewerLocked(tx, ev.TimestampUtc.UtcTicks, ref txLastEventTicks);
                 UpsertMetaLocked(tx, MetaKeyGlobalSequence, txGlobalSeq.ToString(CultureInfo.InvariantCulture));
+                if (decisionState is not null)
+                {
+                    SaveDetectionSessionStateLocked(tx, decisionState);
+                }
+
                 tx.Commit();
+                if (decisionState is not null)
+                {
+                    _ = Interlocked.Increment(ref _analysisRevision);
+                }
+
                 estimatedBytes = 128L + action.Length + path.Length + (procName?.Length ?? 0) + (sha256?.Length ?? 0) + (oldPath?.Length ?? 0);
             }
 
@@ -2223,7 +2322,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         Guid? runtimeVmId = null,
         long maxStorageBytes = DefaultMaxStorageBytes,
         string? ownerSid = null,
-        bool isResumingSavedState = false)
+        bool isResumingSavedState = false,
+        JuliusStateSnapshot? decisionState = null,
+        DetectionSliceDto? decisionSlice = null)
     {
         ArgumentNullException.ThrowIfNull(batch);
 
@@ -2329,10 +2430,13 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             bool hasApiEvents = batch.ApiEvents is { Count: > 0 };
             bool hasSecuritySignals = batch.SecuritySignals is { Count: > 0 };
             bool hasHealthMetrics = batch.HealthMetrics is { Count: > 0 };
+            bool networkLoss = batch.CategoryDropDelta is { NetworkDropped: not 0 }
+                || batch.Network is { Count: > MaxBatchNetworkEvents }
+                || batch.HealthMetrics is { Count: > MaxBatchHealthMetrics };
             bool sequenceAdvanced = batch.LastSequence > baseGuestSequence;
 
             // Avoid opening a SQLite write transaction when an idle poll carries zero changes.
-            if (!metaChanged
+            if (decisionState is null && decisionSlice is null && !metaChanged
                 && !shouldMarkProcessesExited
                 && !hasProcesses
                 && !hasIcons
@@ -2342,6 +2446,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 && !hasApiEvents
                 && !hasSecuritySignals
                 && !hasHealthMetrics
+                && !networkLoss
                 && !sequenceAdvanced)
             {
                 return;
@@ -2459,6 +2564,15 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     insertedHealth = MergeHealthMetricsLocked(tx, batch.HealthMetrics!);
                 }
 
+                // The exported health window is small. Once a loss occurs, later clean
+                // samples cannot restore missing packet-to-process evidence.
+                if (networkLoss || (hasHealthMetrics && batch.HealthMetrics!.Any(static metric =>
+                    metric.EventsLost != 0 || metric.RealTimeBuffersLost != 0 || metric.RingDropped != 0
+                    || metric.HookRingDropped != 0 || metric.BulkSheddingActive)))
+                {
+                    UpsertMetaLocked(tx, MetaKeyNetworkLoss, "1");
+                }
+
                 if ((processesChanged > 0 || iconsChanged > 0 || insertedHealth > 0) && insertedEvents == 0 && insertedSignals == 0)
                 {
                     txGlobalSeq++;
@@ -2501,7 +2615,30 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     }
                 }
 
+                // The telemetry cursor must not acknowledge a new fact until
+                // the corresponding Julius checkpoint is durable in the same WAL.
+                if (decisionState is not null)
+                {
+                    if (decisionState.BootSeq != nextBootSeq)
+                    {
+                        throw new InvalidOperationException("Decision state belongs to another boot.");
+                    }
+
+                    SaveDetectionSessionStateLocked(tx, decisionState);
+                }
+
+                if (decisionSlice is not null)
+                {
+                    UpsertDetectionSliceLocked(tx, nextBootSeq, decisionSlice);
+                    EnforceDetectionSlicesCapLocked(tx);
+                }
+
                 tx.Commit();
+            }
+
+            if (decisionState is not null || decisionSlice is not null)
+            {
+                _ = Interlocked.Increment(ref _analysisRevision);
             }
 
             // Publish metadata, sequences, and revisions strictly AFTER tx.Commit() succeeds so
@@ -2587,6 +2724,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     resetCmd.ExecuteNonQuery();
                 }
 
+                long firstScanSequence = txGlobalSeq + 1;
                 long maxOfflineEventTicks = 0;
                 for (int i = 0; i < diff.Files.Count; i++)
                 {
@@ -2614,6 +2752,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 UpsertMetaLocked(tx, MetaKeyGlobalSequence, txGlobalSeq.ToString(CultureInfo.InvariantCulture));
                 UpsertMetaLocked(tx, MetaKeyHasOfflineScan, "1");
                 UpsertMetaLocked(tx, MetaKeyLastOfflineScanUtc, FormatUtc(effectiveScanUtc));
+                SaveOfflineProfilesLocked(tx, diff.Files, firstScanSequence);
                 if (!string.IsNullOrWhiteSpace(nextOwnerSid))
                 {
                     UpsertMetaLocked(tx, MetaKeyOwnerSid, nextOwnerSid);
@@ -2711,6 +2850,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 }
 
                 _readConnection.Dispose();
+                RemoveReadRecoveryCopy(_readRecoveryDirectory);
 
                 if (!IsReadOnly && _connection is not null)
                 {
@@ -2757,26 +2897,31 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     private bool EnsureSchemaLocked(int? priorSchemaVersion, bool isBrandNew)
     {
+        bool hadUnifiedEvents = !isBrandNew && TableExistsLocked("unified_events");
         if (!isBrandNew
             && priorSchemaVersion == CurrentSchemaVersionNumber
             && TableExistsLocked("sandbox_counters")
             && TableExistsLocked("detection_reports")
-            && TableExistsLocked("unified_events")
+            && hadUnifiedEvents
+            && TableExistsLocked("unified_event_links")
             && TableExistsLocked("timeline_density_1s"))
         {
             return false;
         }
 
-        UpgradeProcessesTableIfLegacyLocked();
-
         if (priorSchemaVersion is int v && v >= 2 && v < CurrentSchemaVersionNumber)
         {
-            TryBackupLegacyDatabaseBestEffort(string.Create(CultureInfo.InvariantCulture, $".bak-v{v}"));
+            BackupLegacyDatabase(string.Create(CultureInfo.InvariantCulture, $".bak-v{v}"), required: v >= 7);
         }
+
+        // An intact v8 database already records network losses durably. Adding the
+        // unified projection must not make a complete capture appear incomplete.
+        bool hadNetworkHistory = priorSchemaVersion is >= 8 && HasNetworkEndpoints(_connection);
+        UpgradeProcessesTableIfLegacyLocked();
 
         bool isLegacyMigration = !isBrandNew && (priorSchemaVersion is null || priorSchemaVersion < CurrentSchemaVersionNumber);
 
-        // Execute all v6 table creation, O(1) metadata-only ALTER TABLE column additions,
+        // Execute all table creation, O(1) metadata-only ALTER TABLE column additions,
         // partial/composite indexes, counter triggers, counter backfill, and schema version bump
         // inside ONE atomic migration transaction.
         using (SqliteTransaction tx = _connection.BeginTransaction())
@@ -2873,7 +3018,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         is_blocked INTEGER NOT NULL,
                         bytes_sent INTEGER NOT NULL,
                         source INTEGER NOT NULL,
-                        process_start_key INTEGER NOT NULL DEFAULT 0
+                        process_start_key INTEGER NOT NULL DEFAULT 0,
+                        local_address TEXT,
+                        local_port INTEGER NOT NULL DEFAULT 0
                     );
 
                     CREATE TABLE IF NOT EXISTS copied_in_files (
@@ -2987,6 +3134,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         gap_reason TEXT,
                         source TEXT NOT NULL,
                         drivers_json TEXT,
+                        model_estimate_json TEXT,
                         PRIMARY KEY (boot_seq, slice_index)
                     );
 
@@ -3091,6 +3239,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
 
             // O(1) metadata-only ALTER TABLE ADD COLUMN upgrades for existing legacy tables (NEVER full-table UPDATE).
+            EnsureColumnExistsLocked(tx, "detection_slices", "model_estimate_json", "TEXT");
             EnsureColumnExistsLocked(tx, "copied_in_files", "sha256", "TEXT");
             EnsureColumnExistsLocked(tx, "artifacts", "is_host_verified", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExistsLocked(tx, "processes", "boot_seq", "INTEGER NOT NULL DEFAULT 1");
@@ -3099,6 +3248,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             EnsureColumnExistsLocked(tx, "file_events", "process_start_key", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExistsLocked(tx, "registry_events", "process_start_key", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExistsLocked(tx, "network_events", "process_start_key", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExistsLocked(tx, "network_events", "local_address", "TEXT");
+            EnsureColumnExistsLocked(tx, "network_events", "local_port", "INTEGER NOT NULL DEFAULT 0");
 
             using (SqliteCommand idxAndTriggersCmd = _connection.CreateCommand())
             {
@@ -3232,13 +3383,19 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             }
             else
             {
-                if (priorSchemaVersion is null or < 7)
+                if (!hadUnifiedEvents)
                 {
-                    BackfillV7TablesOnMigrationLocked(tx);
+                    BackfillUnifiedEventsAndDensityLocked(tx);
                 }
 
                 BackfillCountersLocked(tx);
                 seededLastEventUtcTicks = SeedLastEventUtcFromExistingTablesLocked(tx);
+            }
+
+            if (isLegacyMigration && !hadNetworkHistory)
+            {
+                // Older databases have no durable loss history for network exports.
+                UpsertMetaLocked(tx, MetaKeyNetworkLoss, "1");
             }
 
             UpsertMetaLocked(tx, MetaKeySchemaVersion, CurrentSchemaVersion);
@@ -3271,23 +3428,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
     private void EnsureColumnExistsLocked(SqliteTransaction tx, string tableName, string columnName, string columnDefinition)
     {
-        bool exists = false;
-        using (SqliteCommand infoCmd = _connection.CreateCommand())
-        {
-            infoCmd.Transaction = tx;
-            infoCmd.CommandText = $"PRAGMA table_info({tableName});";
-            using SqliteDataReader reader = infoCmd.ExecuteReader();
-            while (reader.Read())
-            {
-                if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
-                {
-                    exists = true;
-                    break;
-                }
-            }
-        }
-
-        if (exists)
+        if (ColumnExists(_connection, tableName, columnName, tx))
         {
             return;
         }
@@ -3484,7 +3625,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
 
         // Preserve a best-effort standalone snapshot of the legacy v1 database before rewriting schema.
-        TryBackupLegacyDatabaseBestEffort(".bak-v1");
+        BackupLegacyDatabase(".bak-v1", required: false);
 
         string pidColumn = legacyColumns.Contains("process_id")
             ? "process_id"
@@ -3660,12 +3801,18 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         LogLegacySchemaMigrated(_logger, SandboxId, DbPath, legacyRows.Count);
     }
 
-    private void TryBackupLegacyDatabaseBestEffort(string backupSuffix)
+    private void BackupLegacyDatabase(string backupSuffix, bool required)
     {
         string backupPath = DbPath + backupSuffix;
         if (File.Exists(backupPath))
         {
-            return;
+            if (!required)
+            {
+                return;
+            }
+
+            // A previous failed upgrade may have left a snapshot of an older database.
+            backupPath += $".{Guid.NewGuid():N}";
         }
 
         long dbBytes = SqliteDatabaseSupport.GetFileLengthSafe(DbPath);
@@ -3676,6 +3823,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         if (!HasSufficientFreeSpaceForBackup(DbPath, totalDbBytes))
         {
             LogLegacyBackupSkippedLowDisk(_logger, SandboxId, backupPath, totalDbBytes);
+            if (required)
+            {
+                throw new IOException("Insufficient free space for the pre-migration telemetry database backup.");
+            }
+
             return;
         }
 
@@ -3726,23 +3878,14 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
 
             File.Move(tempBackupPath, backupPath, overwrite: false);
         }
-        catch (SqliteException ex)
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException)
         {
             LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
             SqliteDatabaseSupport.TryDeleteFileWithRetry(tempBackupPath);
-            SqliteDatabaseSupport.TryDeleteFileWithRetry(backupPath);
-        }
-        catch (IOException ex)
-        {
-            LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
-            SqliteDatabaseSupport.TryDeleteFileWithRetry(tempBackupPath);
-            SqliteDatabaseSupport.TryDeleteFileWithRetry(backupPath);
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            LogLegacyBackupWarning(_logger, SandboxId, backupPath, ex);
-            SqliteDatabaseSupport.TryDeleteFileWithRetry(tempBackupPath);
-            SqliteDatabaseSupport.TryDeleteFileWithRetry(backupPath);
+            if (required)
+            {
+                throw;
+            }
         }
     }
 
@@ -4220,10 +4363,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         _insertNetworkEventCmd.CommandText = """
             INSERT INTO network_events (
                 sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
-                process_name, process_id, is_blocked, bytes_sent, source, process_start_key)
+                process_name, process_id, is_blocked, bytes_sent, source, process_start_key, local_address, local_port)
             VALUES (
                 @seq, @ts, @protocol, @endpoint, @domain, @port,
-                @procName, @pid, @isBlocked, @bytesSent, @source, @startKey);
+                @procName, @pid, @isBlocked, @bytesSent, @source, @startKey, @localAddress, @localPort);
             """;
         _insertNetworkEventCmd.Parameters.Add("@seq", SqliteType.Integer);
         _insertNetworkEventCmd.Parameters.Add("@ts", SqliteType.Text);
@@ -4237,6 +4380,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         _insertNetworkEventCmd.Parameters.Add("@bytesSent", SqliteType.Integer);
         _insertNetworkEventCmd.Parameters.Add("@source", SqliteType.Integer);
         _insertNetworkEventCmd.Parameters.Add("@startKey", SqliteType.Integer);
+        _insertNetworkEventCmd.Parameters.Add("@localAddress", SqliteType.Text);
+        _insertNetworkEventCmd.Parameters.Add("@localPort", SqliteType.Integer);
         _insertNetworkEventCmd.Prepare();
 
         _insertApiEventCmd = _connection.CreateCommand();
@@ -5462,6 +5607,13 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             string? domainName = TruncateNullable(ev.DomainName, MaxImageNameChars);
             string? procName = TruncateNullable(ev.ProcessName, MaxImageNameChars);
 
+            // A guest can claim a different source which is clamped to LiveKernel on ingest.
+            // Require both sources and a complete numeric endpoint before retaining a local tuple.
+            string? localAddress = source == TelemetrySource.LiveKernel && ev.Source == TelemetrySource.LiveKernel
+                && ev.LocalPort != 0 && NetworkCapture.IsValidGuestAddress(ev.LocalAddress)
+                ? ev.LocalAddress
+                : null;
+
             cmd.Parameters[0].Value = globalSeq;
             cmd.Parameters[1].Value = FormatUtc(ev.TimestampUtc);
             cmd.Parameters[2].Value = protocol;
@@ -5474,9 +5626,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             cmd.Parameters[9].Value = ev.BytesSent;
             cmd.Parameters[10].Value = (int)source;
             cmd.Parameters[11].Value = unchecked((long)ev.ProcessStartKey);
+            cmd.Parameters[12].Value = ToDbValue(localAddress);
+            cmd.Parameters[13].Value = localAddress is null ? 0 : (int)ev.LocalPort;
             cmd.ExecuteNonQuery();
 
-            estimatedBatchBytes += 128L
+            estimatedBatchBytes += 132L
+                + (localAddress?.Length ?? 0)
                 + protocol.Length
                 + remoteEndpoint.Length
                 + (domainName?.Length ?? 0)
@@ -6057,11 +6212,11 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     prunedTables.Add(("registry_events", rCut));
                 }
 
-                (int nDel, long nCut) = DeleteOldestRowsFractionLocked(tx, "network_events", CounterMetricNetwork, flagColumn: "is_blocked", flagCounterMetric: CounterMetricBlockedNet, pruneFraction);
-                eventDeleted += nDel;
-                if (nDel > 0)
+                (int networkDeleted, long networkCutoff) = DeleteOldestRowsFractionLocked(tx, "network_events", CounterMetricNetwork, flagColumn: "is_blocked", flagCounterMetric: CounterMetricBlockedNet, pruneFraction);
+                eventDeleted += networkDeleted;
+                if (networkDeleted > 0)
                 {
-                    prunedTables.Add(("network_events", nCut));
+                    prunedTables.Add(("network_events", networkCutoff));
                 }
 
                 (int aDel, long aCut) = DeleteOldestRowsFractionLocked(tx, "api_events", CounterMetricApi, flagColumn: null, flagCounterMetric: null, pruneFraction);
@@ -6089,6 +6244,13 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     passDeleted += DeleteOldestCopiedInFilesFractionLocked(tx, pruneFraction);
                     processesDeletedInPass = DeleteOldestProcessesWithFloorLocked(tx, pruneFraction);
                     passDeleted += processesDeletedInPass;
+                }
+
+                // PruneRevision invalidates caches in this process only. Persist actual
+                // attribution gaps atomically with eviction, including on later reopens.
+                if (networkDeleted > 0 || processesDeletedInPass > 0)
+                {
+                    UpsertMetaLocked(tx, MetaKeyNetworkLoss, "1");
                 }
 
                 tx.Commit();
@@ -6457,7 +6619,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     [LoggerMessage(
         EventId = 2305,
         Level = LogLevel.Warning,
-        Message = "Best-effort legacy v1 telemetry database backup failed for sandbox {SandboxId} ('{BackupPath}').")]
+        Message = "Pre-migration telemetry database backup failed for sandbox {SandboxId} ('{BackupPath}').")]
     private static partial void LogLegacyBackupWarning(
         ILogger logger,
         string sandboxId,

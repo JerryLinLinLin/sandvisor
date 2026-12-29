@@ -84,6 +84,12 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         long ApiDropped,
         long SignalDropped);
 
+    private readonly record struct FileObjectPath(
+        string Path,
+        int PendingPid = 0,
+        ulong PendingKey = 0,
+        long OpenedUtcTicks = 0);
+
     private readonly record struct FileActionThrottleKey(
         int Pid,
         ulong StartKey,
@@ -220,7 +226,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly HashSet<int> _aliveTrackedPids = [];
     private readonly HashSet<int> _headlessExecTrackedPids = [];
     private readonly HashSet<int> _recentlyExitedHeadlessExecPids = [];
-    private readonly Dictionary<int, ExitedTrackedParent> _recentlyExitedTrackedPids = [];
+    // Written under _stateLock, also read by the independent Bulk ETW callback.
+    private readonly ConcurrentDictionary<int, ExitedTrackedParent> _recentlyExitedTrackedPids = new();
     private readonly Dictionary<ulong, long> _recentlyExitedStartKeys = [];
     private readonly HashSet<int> _stoppedPids = [];
     private readonly Queue<int> _stoppedPidOrder = new();
@@ -249,8 +256,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly ConcurrentDictionary<int, string?> _processNameCache = new();
     private readonly ConcurrentDictionary<string, string> _dnsCache = new(StringComparer.OrdinalIgnoreCase);
 
-    // Single-threaded ETW consumer caches (reset only when ETW consumer thread is stopped).
-    private readonly TwoGenerationCache<ulong, string> _fileObjects = new(MaxObjectPathCacheEntries);
+    private DateTimeOffset _fileObservationFloorUtc;
+    private bool _resetFilePathsPending;
+
+    // ETW path caches are mutated only by the consumer or when it is stopped.
+    private readonly TwoGenerationCache<ulong, FileObjectPath> _fileObjects = new(MaxObjectPathCacheEntries);
     private readonly TwoGenerationCache<ulong, string> _fileKeys = new(MaxObjectPathCacheEntries);
     private readonly TwoGenerationCache<ulong, string> _registryKeyObjects = new(MaxObjectPathCacheEntries);
     private readonly TwoGenerationCache<FileActionThrottleKey, long> _recentFileWriteTicks =
@@ -1069,6 +1079,41 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         return true;
     }
 
+    private TelemetryProcessRecord? ResolveFileOwnerLocked(int pid, ulong headerKey, DateTimeOffset timestamp)
+    {
+        if (timestamp < _fileObservationFloorUtc)
+        {
+            return null;
+        }
+
+        if (_activeInstanceKeyByPid.TryGetValue(pid, out ulong activeKey))
+        {
+            if (!_processesByInstanceKey.TryGetValue(activeKey, out TelemetryProcessRecord? current)
+                || current.ProcessId != pid || !current.IsAlive
+                || (current.ProcessStartKey != 0 && headerKey != 0 && current.ProcessStartKey != headerKey)
+                || timestamp < current.StartedAtUtc)
+            {
+                return null;
+            }
+
+            return current;
+        }
+
+        // An exited parent is no longer a live PID. Require an exact kernel identity
+        // and a timestamp inside the stored lifetime, never a PID-only match.
+        if (headerKey == 0 || !_recentlyExitedTrackedPids.TryGetValue(pid, out ExitedTrackedParent exited)
+            || exited.ProcessStartKey != headerKey
+            || Stopwatch.GetElapsedTime(exited.ExitedTimestamp) >= s_exitedParentGracePeriod
+            || !_processesByInstanceKey.TryGetValue(headerKey, out TelemetryProcessRecord? previous)
+            || previous.ProcessId != pid || previous.ProcessStartKey != headerKey || previous.IsAlive
+            || previous.ExitedAtUtc is not { } stop || timestamp < previous.StartedAtUtc || timestamp > stop)
+        {
+            return null;
+        }
+
+        return previous;
+    }
+
     internal void RecordFileEvent(
         string action,
         string rawPath,
@@ -1082,7 +1127,6 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         if (!IsTelemetryEnabled
             || processId <= 0
             || IsExcludedProcessId(processId)
-            || !_trackedPidSet.ContainsKey(processId)
             || string.IsNullOrWhiteSpace(rawPath))
         {
             return;
@@ -1114,17 +1158,19 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             && char.IsAsciiLetter(normalizedPath[0])
             && normalizedPath[1] == ':';
 
-        string? processName = ResolveProcessName(processId);
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending = 0;
         lock (_stateLock)
         {
-            if (!TryResolveEventStartKeyLocked(processId, headerStartKey, out ulong processStartKey))
+            // Recheck after decoding in case the process exited or its PID was reused.
+            TelemetryProcessRecord? owner = ResolveFileOwnerLocked(processId, headerStartKey, timestamp);
+            if (owner is null)
             {
                 return;
             }
 
+            ulong processStartKey = owner.ProcessStartKey != 0 ? owner.ProcessStartKey : headerStartKey;
             if (coalesce && !ShouldEmitFileActionLocked(
                 new FileActionThrottleKey(processId, processStartKey, action, normalizedPath, sizeBytes > 0),
                 timestamp.UtcTicks))
@@ -1140,7 +1186,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 return;
             }
 
-            if (canExtract)
+            if (canExtract && owner.IsAlive)
             {
                 TryAutoWatchDroppedExecutableLocked(normalizedPath);
                 TryRecordScheduledTaskFileTouchLocked(processId, normalizedPath);
@@ -1153,7 +1199,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 TimestampUtc: timestamp,
                 Action: action,
                 Path: normalizedPath,
-                ProcessName: processName,
+                ProcessName: owner.ImageName,
                 ProcessId: processId,
                 SizeBytes: Math.Max(0L, sizeBytes),
                 Sha256: null,
@@ -1275,7 +1321,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         int processId,
         long bytesSent = 0,
         DateTimeOffset? timestampUtc = null,
-        ulong headerStartKey = 0)
+        ulong headerStartKey = 0,
+        string? localAddress = null,
+        ushort localPort = 0,
+        (ulong ContextKey, bool ValidPayloadOwner)? tcpCompletion = null)
     {
         if (!IsTelemetryEnabled
             || processId <= 0
@@ -1298,6 +1347,23 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 return;
             }
 
+            if (tcpCompletion is { } completion && (!completion.ValidPayloadOwner
+                || processStartKey == completion.ContextKey
+                || processStartKey is 0 or >= SyntheticInstanceKeyBase
+                || !_processesByInstanceKey.TryGetValue(processStartKey, out TelemetryProcessRecord? owner)
+                || owner.ProcessId != processId || owner.Source != TelemetrySource.LiveKernel
+                || owner.ProcessStartKey != processStartKey || !owner.IsAlive || owner.ExitedAtUtc is not null
+                || owner.StartedAtUtc == default || timestamp <= owner.StartedAtUtc))
+            {
+                // Keep the remote fact. Clear all owner fields so downstream PID
+                // fallback cannot join an earlier generation or a provisional root.
+                processId = 0;
+                processName = null;
+                processStartKey = 0;
+                localAddress = null;
+                localPort = 0;
+            }
+
             long seq = ++_sequence;
             bool evicted = _networkEvents.EnqueueEvicting(new TelemetryNetworkEvent(
                 Sequence: seq,
@@ -1311,7 +1377,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 IsBlocked: false,
                 BytesSent: Math.Max(0L, bytesSent),
                 Source: TelemetrySource.LiveKernel,
-                ProcessStartKey: processStartKey));
+                ProcessStartKey: processStartKey,
+                LocalAddress: localAddress,
+                LocalPort: localPort));
 
             if (evicted)
             {

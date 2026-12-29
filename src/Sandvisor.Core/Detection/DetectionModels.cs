@@ -94,7 +94,22 @@ public static class DetectionRadarAxes
 public sealed record DetectionRadarAxisDto(
     string AxisKey,
     int Score,
-    bool IsStrongFloorActive = false);
+    bool IsStrongFloorActive = false,
+    int? RuleScore = null,
+    double? ModelProbability = null,
+    int? ModelSliceIndex = null,
+    IReadOnlyList<string>? RuleIds = null);
+
+/// <summary>
+/// An accepted behavior answer before host policy. Missing categories have no dictionary
+/// entry. The local comparison key excludes credentials and must never enter a prompt.
+/// </summary>
+public sealed record JuliusEstimateDto(
+    [property: JsonRequired] double Safety,
+    [property: JsonRequired] double Confidence,
+    [property: JsonRequired] string ComparisonKey,
+    [property: JsonRequired] IReadOnlyDictionary<string, double> Probabilities,
+    bool LimitedCoverage = false);
 
 public sealed record DetectionAnalysisRequest(
     string SandboxId,
@@ -119,7 +134,15 @@ public sealed record DetectionSliceDto(
     bool IsPartial,
     string? GapReason,
     string Source,
-    IReadOnlyList<DetectionSliceDriverDto>? Drivers = null);
+    IReadOnlyList<DetectionSliceDriverDto>? Drivers = null,
+    JuliusEstimateDto? ModelEstimate = null);
+
+public static class DetectionTreeGroups
+{
+    // A PID-only group has no verified process instance or connection to a tracked root.
+    public static string Unresolved(int bootSeq, int pid) =>
+        FormattableString.Invariant($"tree:{bootSeq}:pid{pid}");
+}
 
 public sealed record DetectionFindingDto(
     string FindingId,
@@ -170,7 +193,74 @@ public sealed record DetectionAnalysisResponse(
     string ActiveDecisionModelName,
     bool IsUsingOfflineBaseline,
     int DecisionCallsUsed = 0,
-    int DecisionCallBudget = 24);
+    int DecisionCallBudget = 24,
+    IReadOnlyList<DecisionAuditEntry>? DecisionAudit = null,
+    LaunchFileEvidence? LaunchFile = null,
+    LaunchDecisionEvidence? LaunchDecision = null,
+    LaunchConsumptionEvidence? LaunchConsumption = null);
+
+/// <summary>Guest observations of a delivered path. No observation proves execution of the host bytes.</summary>
+public enum LaunchConsumptionState
+{
+    Unobserved,
+    Read,
+    ImageStart,
+    Changed,
+    Ambiguous,
+    Incomplete,
+}
+
+public sealed record LaunchConsumptionEvidence(
+    LaunchConsumptionState State,
+    int? Actor = null,
+    bool? StartedBeforeDelivery = null,
+    bool HashMatched = false);
+
+/// <summary>Provider estimate from the copied image metadata alone, independent of runtime evidence.</summary>
+public sealed record LaunchDecisionEvidence(double SafetyScore, double Confidence,
+    IReadOnlyList<LaunchRoleEstimate>? Roles = null);
+
+/// <summary>Live, bounded diagnostics. A prepared input does not establish that a provider was called.</summary>
+public sealed record DecisionAuditEntry(
+    int SliceIndex,
+    int RuleSafety,
+    int HardCeiling,
+    string? Trigger,
+    string? PreparedInput,
+    int CombinedSafety,
+    string Source,
+    double? ModelSafety,
+    double ModelConfidence,
+    double ModelWeight,
+    JuliusModelAnswer? Answer = null,
+    bool FileHintOmitted = false);
+
+public enum LaunchImageKind
+{
+    Unknown,
+    PeX86,
+    PeX64,
+    PeArm64,
+    PeOther,
+    ScriptNameHint,
+}
+
+public enum LaunchSignature
+{
+    Unknown,
+    ConfirmedUnsigned,
+    VerifiedOffline,
+    Unverified,
+}
+
+public sealed record LaunchFileEvidence(
+    LaunchImageKind ImageKind,
+    LaunchSignature Signature,
+    long SizeBytes,
+    string Sha256,
+    bool InstallerNameHint,
+    LaunchContainerEvidence? Container = null,
+    LaunchStaticEvidence? StaticEvidence = null);
 
 public sealed record DetectionReportRequest(
     string SandboxId,
@@ -410,7 +500,8 @@ public sealed record JuliusFindingInput(
     IReadOnlyList<string>? AttckIds = null,
     IReadOnlyList<string>? BenignAxes = null,
     IReadOnlyList<string>? MaliciousAxes = null,
-    string? Title = null);
+    string? Title = null,
+    double? MaxBaseWeight = null);
 
 public sealed record JuliusSliceInput(
     int SliceIndex,
@@ -431,7 +522,10 @@ public sealed record JuliusSliceInput(
     int ApiSuspiciousCount = 0,
     int SignalHighCriticalCount = 0,
     bool HasHostVerifiedTamper = false,
-    bool IsFinalEvaluation = false);
+    bool IsFinalEvaluation = false,
+    bool? HasNovelEvidence = null,
+    double? SecondsSinceDispatch = null,
+    bool PriorEstimateExpired = false);
 
 public sealed record JuliusStateSnapshot(
     int BootSeq = 1,
@@ -458,7 +552,9 @@ public sealed record JuliusStateSnapshot(
     IReadOnlyList<DetectionRadarAxisDto>? CurrentBenignRadar = null,
     IReadOnlyList<DetectionRadarAxisDto>? CurrentMaliciousRadar = null,
     bool HasUsedFirstCriticalBypass = false,
-    IReadOnlyDictionary<string, double>? ObservedRadarRuleAxisBoosts = null);
+    IReadOnlyDictionary<string, double>? ObservedRadarRuleAxisBoosts = null,
+    DecisionWindow? Window = null,
+    ObservationCheckpoint? Checkpoint = null);
 
 public sealed record JuliusModelAnswer(
     double BenignProbability,
@@ -466,7 +562,8 @@ public sealed record JuliusModelAnswer(
     double SuspiciousProbability,
     double MaliciousProbability,
     IReadOnlyDictionary<string, double> BenignAxisProbabilities,
-    IReadOnlyDictionary<string, double> MaliciousAxisProbabilities);
+    IReadOnlyDictionary<string, double> MaliciousAxisProbabilities,
+    IReadOnlyDictionary<string, double>? BehaviorProbabilities = null);
 
 public sealed record JuliusDecisionResult(
     JuliusStateSnapshot State,
@@ -489,7 +586,8 @@ public sealed record JuliusBackfillSliceRecord(
     bool HadAnyAstaSuspicious,
     bool HadSpecificApiOrHostSuspicious,
     DetectionSliceDto OriginalSlice,
-    bool IsFinalEvaluation = false);
+    bool IsFinalEvaluation = false,
+    double? HostElapsedSeconds = null);
 
 public sealed record JuliusBackfillResult(
     JuliusStateSnapshot UpdatedState,
@@ -511,7 +609,15 @@ public sealed record NeroArtifactHighlight(
     long SizeBytes,
     string? Sha256Prefix = null,
     double? ShannonEntropy = null,
-    bool IsFromDiskScan = false);
+    bool IsFromDiskScan = false,
+    string? ArtifactKind = null,
+    bool IsMetadataOnly = true,
+    bool SizeKnown = false,
+    string? ObservedPrefix = null,
+    bool? MatchesTemplateHash = null,
+    string? OriginalPrefix = null,
+    long? OriginalSizeBytes = null,
+    double? EntropyDelta = null);
 
 public sealed record NeroNetworkHighlight(
     string Protocol,
@@ -543,7 +649,11 @@ public sealed record NeroReportInput(
     IReadOnlyList<NeroProcessHighlight>? ProcessHighlights = null,
     IReadOnlyList<NeroArtifactHighlight>? ArtifactHighlights = null,
     IReadOnlyList<NeroNetworkHighlight>? NetworkHighlights = null,
-    IReadOnlyList<DetectionSliceDto>? RecentSlices = null);
+    IReadOnlyList<DetectionSliceDto>? RecentSlices = null,
+    bool ArtifactSampleIncomplete = false,
+    LaunchFileEvidence? DeliveredFile = null,
+    LaunchDecisionEvidence? FileAssessment = null,
+    LaunchConsumptionState? FileAccess = null);
 
 public sealed record NeroReportOutput(
     string ExecutiveSummary,
@@ -693,7 +803,10 @@ internal sealed record NeroRedactedTelemetryWire(
     [property: JsonPropertyName("findings")] IReadOnlyList<NeroRedactedFindingWire> Findings,
     [property: JsonPropertyName("processes")] IReadOnlyList<NeroRedactedProcessWire> Processes,
     [property: JsonPropertyName("artifacts")] IReadOnlyList<NeroRedactedArtifactWire> Artifacts,
-    [property: JsonPropertyName("network")] IReadOnlyList<NeroRedactedNetworkWire> Network);
+    [property: JsonPropertyName("network")] IReadOnlyList<NeroRedactedNetworkWire> Network,
+    [property: JsonPropertyName("recent_slices")] IReadOnlyList<NeroRedactedSliceWire>? RecentSlices = null,
+    [property: JsonPropertyName("artifact_sample_incomplete")] bool ArtifactSampleIncomplete = false,
+    [property: JsonPropertyName("file_hypothesis")] string? FileHypothesis = null);
 
 internal sealed record NeroRedactedAttckWire(
     [property: JsonPropertyName("technique_id")] string TechniqueId,
@@ -711,7 +824,10 @@ internal sealed record NeroRedactedFindingWire(
     [property: JsonPropertyName("detail")] string? Detail,
     [property: JsonPropertyName("occurrences")] int Occurrences,
     [property: JsonPropertyName("lead_actor")] string? LeadActor,
-    [property: JsonPropertyName("attck_ids")] IReadOnlyList<string> AttckIds);
+    [property: JsonPropertyName("attck_ids")] IReadOnlyList<string> AttckIds,
+    [property: JsonPropertyName("first_order")] int? FirstOrder = null,
+    [property: JsonPropertyName("last_order")] int? LastOrder = null,
+    [property: JsonPropertyName("actor_link")] string? ActorLink = null);
 
 internal sealed record NeroRedactedProcessWire(
     [property: JsonPropertyName("pid")] int Pid,
@@ -725,7 +841,15 @@ internal sealed record NeroRedactedArtifactWire(
     [property: JsonPropertyName("action")] string Action,
     [property: JsonPropertyName("size_bytes")] long SizeBytes,
     [property: JsonPropertyName("shannon_entropy")] double? ShannonEntropy,
-    [property: JsonPropertyName("from_disk_scan")] bool FromDiskScan);
+    [property: JsonPropertyName("from_disk_scan")] bool FromDiskScan,
+    [property: JsonPropertyName("artifact_kind")] string? ArtifactKind = null,
+    [property: JsonPropertyName("metadata_only")] bool IsMetadataOnly = true,
+    [property: JsonPropertyName("size_known")] bool SizeKnown = false,
+    [property: JsonPropertyName("observed_prefix")] string? ObservedPrefix = null,
+    [property: JsonPropertyName("template_comparison")] string TemplateComparison = "unavailable",
+    [property: JsonPropertyName("original_prefix")] string? OriginalPrefix = null,
+    [property: JsonPropertyName("original_size_bytes")] long? OriginalSizeBytes = null,
+    [property: JsonPropertyName("entropy_delta")] double? EntropyDelta = null);
 
 internal sealed record NeroRedactedNetworkWire(
     [property: JsonPropertyName("protocol")] string Protocol,
@@ -761,6 +885,7 @@ internal sealed record NeroLlmResponseWire(
 [JsonSerializable(typeof(DetectionSliceDriverDto))]
 [JsonSerializable(typeof(IReadOnlyList<DetectionSliceDriverDto>))]
 [JsonSerializable(typeof(DetectionSliceDto))]
+[JsonSerializable(typeof(JuliusEstimateDto))]
 [JsonSerializable(typeof(IReadOnlyList<DetectionSliceDto>))]
 [JsonSerializable(typeof(DetectionFindingDto))]
 [JsonSerializable(typeof(IReadOnlyList<DetectionFindingDto>))]

@@ -10,6 +10,8 @@ using Sandvisor.Core.Models;
 
 namespace Sandvisor.App.ViewModels;
 
+public sealed record InspectorBehaviorProbability(string Group, string Label, string Value);
+
 public sealed partial class InspectorViewModel
 {
     private DetectionAnalysisResponse? _analysisResponse;
@@ -24,6 +26,56 @@ public sealed partial class InspectorViewModel
 
     [ObservableProperty]
     public partial IReadOnlyList<InspectorRadarAxisPoint> MaliciousRadarAxes { get; set; } = [];
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasLaunchEvidence))]
+    public partial IReadOnlyList<InspectorDetailField> LaunchEvidenceFields { get; set; } = [];
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasBehaviorEstimate))]
+    public partial IReadOnlyList<InspectorDetailField> BehaviorModelFields { get; set; } = [];
+
+    [ObservableProperty]
+    public partial IReadOnlyList<InspectorBehaviorProbability> BehaviorProbabilities { get; set; } = [];
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasModelHistory))]
+    [NotifyPropertyChangedFor(nameof(CanStepPreviousModelPoint))]
+    [NotifyPropertyChangedFor(nameof(CanStepNextModelPoint))]
+    public partial IReadOnlyList<InspectorModelPoint> AnalysisModelPoints { get; set; } = [];
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanStepPreviousModelPoint))]
+    [NotifyPropertyChangedFor(nameof(CanStepNextModelPoint))]
+    public partial int SelectedModelPointIndex { get; set; } = -1;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAnalysisSource))]
+    public partial string AnalysisCurrentSource { get; set; } = string.Empty;
+
+    public bool HasAnalysisSource => AnalysisCurrentSource.Length > 0;
+
+    [ObservableProperty]
+    public partial string BehaviorEstimateOrigin { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasEstimateWarning))]
+    public partial string BehaviorEstimateWarning { get; set; } = string.Empty;
+
+    public bool HasEstimateWarning => BehaviorEstimateWarning.Length > 0;
+
+    public bool HasModelHistory => AnalysisModelPoints.Count > 0;
+
+    public bool CanStepPreviousModelPoint => SelectedModelPointIndex > 0;
+
+    public bool CanStepNextModelPoint => SelectedModelPointIndex >= 0 && SelectedModelPointIndex < AnalysisModelPoints.Count - 1;
+
+    [ObservableProperty]
+    public partial string BehaviorEstimateTime { get; set; } = string.Empty;
+
+    public bool HasLaunchEvidence => LaunchEvidenceFields.Count > 0;
+
+    public bool HasBehaviorEstimate => BehaviorModelFields.Count > 0;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ActiveScorePointElapsedText))]
@@ -357,6 +409,14 @@ public sealed partial class InspectorViewModel
         }
 
         AnalysisCurrentScore = analysis.HasData ? analysis.CurrentSafetyScore : null;
+        AnalysisCurrentSource = (analysis.Slices.Count > 0 ? analysis.Slices[^1].Source : null) switch
+        {
+            "decision_model" => Loc.GetApp("Inspector.SourceModel"),
+            "posterior_carry" => Loc.GetApp("Inspector.SourceHeld"),
+            "stale_model" => Loc.GetApp("Inspector.SourceExpired"),
+            "offline" => Loc.GetApp("Inspector.SourceRules"),
+            _ => string.Empty,
+        };
         AnalysisVerdictLabel = FormatDetectionVerdict(analysis.HasData ? analysis.Verdict : DetectionVerdict.Unknown);
         AnalysisHasCoverageGap = analysis.HasCoverageGap;
         AnalysisCoverageGapTooltip = !string.IsNullOrWhiteSpace(analysis.CoverageGapReason)
@@ -368,7 +428,7 @@ public sealed partial class InspectorViewModel
             ? Loc.Instance.SettingsBuiltinOfflineModel
             : analysis.ActiveDecisionModelName;
 
-        RebuildAnalysisRadars(analysis);
+        RebuildAnalysisEvidence(analysis);
         RebuildAnalysisAttckHits(analysis);
         RebuildAnalysisScoreTimeline(analysis);
         NotifyAnalysisVisibilityChanged();
@@ -376,43 +436,317 @@ public sealed partial class InspectorViewModel
 
     private void RebuildAnalysisRadars(DetectionAnalysisResponse analysis)
     {
-        IReadOnlyList<DetectionRadarAxisDto> benignSource = analysis.BenignRadarAxes is { Count: >= 3 }
-            ? analysis.BenignRadarAxes
-            : BuildZeroAxes(DetectionRadarAxes.BenignKeys);
-        var nextBenign = new List<InspectorRadarAxisPoint>(benignSource.Count);
-        for (int i = 0; i < benignSource.Count; i++)
-        {
-            DetectionRadarAxisDto axis = benignSource[i];
-            string label = FormatRadarAxisLabel(axis.AxisKey);
-            int score = Math.Clamp(axis.Score, 0, 100);
-            nextBenign.Add(new InspectorRadarAxisPoint(
-                axis.AxisKey,
-                label,
-                score,
-                string.Create(CultureInfo.InvariantCulture, $"{label}: {score}%"),
-                axis.IsStrongFloorActive));
-        }
+        BenignRadarAxes = BuildRadar(analysis.BenignRadarAxes, DetectionRadarAxes.BenignKeys);
+        MaliciousRadarAxes = BuildRadar(analysis.MaliciousRadarAxes, DetectionRadarAxes.MaliciousKeys);
 
-        IReadOnlyList<DetectionRadarAxisDto> malSource = analysis.MaliciousRadarAxes is { Count: >= 3 }
-            ? analysis.MaliciousRadarAxes
-            : BuildZeroAxes(DetectionRadarAxes.MaliciousKeys);
-        var nextMalicious = new List<InspectorRadarAxisPoint>(malSource.Count);
-        for (int i = 0; i < malSource.Count; i++)
+        List<InspectorRadarAxisPoint> BuildRadar(IReadOnlyList<DetectionRadarAxisDto> axes, IReadOnlyList<string> keys)
         {
-            DetectionRadarAxisDto axis = malSource[i];
-            string label = FormatRadarAxisLabel(axis.AxisKey);
-            int score = Math.Clamp(axis.Score, 0, 100);
-            nextMalicious.Add(new InspectorRadarAxisPoint(
-                axis.AxisKey,
-                label,
-                score,
-                string.Create(CultureInfo.InvariantCulture, $"{label}: {score}%"),
-                axis.IsStrongFloorActive));
-        }
+            List<InspectorRadarAxisPoint> points = [];
+            string unknown = Loc.GetApp("Inspector.EvidenceUnknown");
+            foreach (string key in keys)
+            {
+                string label = FormatRadarAxisLabel(key);
+                DetectionRadarAxisDto? axis = axes.FirstOrDefault(item => item.AxisKey == key);
+                if (axis is null)
+                {
+                    points.Add(new(key, label, 0, $"{label}   {unknown}"));
+                    continue;
+                }
 
-        BenignRadarAxes = nextBenign;
-        MaliciousRadarAxes = nextMalicious;
+                int score = Math.Clamp(axis.Score, 0, 100);
+                string rule = axis.RuleScore is >= 0 and <= 100
+                    ? axis.RuleScore.Value.ToString(CultureInfo.InvariantCulture)
+                    : unknown;
+                string model = axis.ModelProbability is >= 0 and <= 1
+                    ? FormatProbability(axis.ModelProbability.Value)
+                    : unknown;
+                if (axis.ModelSliceIndex is int index && axis.ModelProbability is >= 0 and <= 1)
+                {
+                    DetectionSliceDto? source = analysis.Slices.FirstOrDefault(slice => slice.SliceIndex == index);
+                    string time = source is null ? $"#{index}" : FormatElapsedMmSs(source.ActiveElapsedSec);
+                    model = $"{model}  ({time})";
+                }
+
+                string tooltip = $"{label}\n{Loc.FormatApp("Inspector.RadarSources", score, rule, model)}";
+                if (axis.IsStrongFloorActive)
+                {
+                    tooltip += $"\n{Loc.GetApp("Inspector.RadarFloor")}";
+                }
+
+                if (SelectedModelPointIndex >= 0 && SelectedModelPointIndex < AnalysisModelPoints.Count
+                    && AnalysisModelPoints[SelectedModelPointIndex].SliceIndex != axis.ModelSliceIndex)
+                {
+                    InspectorModelPoint selected = AnalysisModelPoints[SelectedModelPointIndex];
+                    string value = selected.Estimate.Probabilities.TryGetValue(key, out double probability)
+                        ? FormatProbability(probability)
+                        : unknown;
+                    tooltip += "\n" + Loc.FormatApp("Inspector.RadarSelected", FormatElapsedMmSs(selected.ActiveElapsedSec), value);
+                }
+
+                if (axis.RuleIds is { Count: > 0 } ruleIds)
+                {
+                    const int MaxVisibleRules = 3;
+                    string evidence = string.Join("\n", ruleIds
+                        .Where(static id => !string.IsNullOrWhiteSpace(id) && id.Length <= 128 && !id.Any(char.IsControl))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Take(MaxVisibleRules));
+                    if (evidence.Length > 0)
+                    {
+                        tooltip += $"\n{Loc.GetApp("Inspector.RadarMatchedRules")}\n{evidence}";
+                    }
+                }
+
+                points.Add(new(key, label, score, tooltip, axis.IsStrongFloorActive));
+            }
+
+            return points;
+        }
     }
+
+    private void RebuildAnalysisEvidence(DetectionAnalysisResponse analysis)
+    {
+        List<InspectorDetailField> launch = [];
+        if (analysis.LaunchFile is { } file)
+        {
+            string image = file.ImageKind switch
+            {
+                LaunchImageKind.PeX86 => "PE x86",
+                LaunchImageKind.PeX64 => "PE x64",
+                LaunchImageKind.PeArm64 => "PE ARM64",
+                LaunchImageKind.PeOther => Loc.GetApp("Inspector.LaunchOtherPe"),
+                _ => Loc.GetApp("Inspector.EvidenceUnknown"),
+            };
+            string signature = file.Signature switch
+            {
+                LaunchSignature.ConfirmedUnsigned => Loc.GetApp("Inspector.LaunchUnsigned"),
+                LaunchSignature.VerifiedOffline => Loc.GetApp("Inspector.LaunchVerifiedOffline"),
+                LaunchSignature.Unverified => Loc.GetApp("Inspector.LaunchUnverified"),
+                _ => Loc.GetApp("Inspector.EvidenceUnknown"),
+            };
+            launch.Add(new(Loc.GetApp("Inspector.LaunchFormat"), image));
+            launch.Add(new(Loc.Instance.InspectorColSize, FormatByteSize(file.SizeBytes)));
+            launch.Add(new(Loc.GetApp("Inspector.LaunchSignature"), signature));
+            launch.Add(new(Loc.GetApp("Inspector.LaunchInstallerHint"),
+                Loc.GetApp(file.InstallerNameHint ? "Inspector.LaunchHintYes" : "Inspector.LaunchHintNo")));
+        }
+
+        if (analysis.LaunchDecision is { } prediction)
+        {
+            launch.Add(new(Loc.GetApp("Inspector.FileModelSafety"), FormatModelSafety(prediction.SafetyScore)));
+            launch.Add(new(Loc.GetApp("Inspector.ModelConfidence"), FormatProbability(prediction.Confidence)));
+        }
+        else if (launch.Count > 0)
+        {
+            launch.Add(new(Loc.GetApp("Inspector.FileModelSafety"), Loc.Instance.InspectorEvidenceUnavailable));
+        }
+
+        LaunchEvidenceFields = launch;
+
+        // Follow the newest saved answer until the user selects an older one. Preserve
+        // its slice identity if polling changes the start of the bounded history.
+        int? selected = CanStepNextModelPoint ? AnalysisModelPoints[SelectedModelPointIndex].SliceIndex : null;
+        List<InspectorModelPoint> points = [];
+        int previousIndex = -1;
+        for (int i = 0; i < analysis.Slices.Count; i++)
+        {
+            DetectionSliceDto slice = analysis.Slices[i];
+            if (!JuliusEstimateFactory.IsPoint(slice))
+            {
+                continue;
+            }
+
+            double? delta = previousIndex >= 0
+                ? JuliusEstimateFactory.ComparableDelta(analysis.Slices, previousIndex, i)
+                : null;
+            JuliusEstimateDto estimate = slice.ModelEstimate!;
+            points.Add(new(slice.SliceIndex, slice.ActiveElapsedSec, estimate, delta,
+                estimate.LimitedCoverage || HasPartialCoverage(slice), IsEvidenceInsufficient(estimate.Probabilities),
+                JuliusEstimateFactory.PuaProbability(slice)));
+            previousIndex = i;
+        }
+
+        AnalysisModelPoints = points;
+        int index = selected.HasValue ? points.FindIndex(point => point.SliceIndex == selected) : -1;
+        int next = index >= 0 ? index : points.Count - 1;
+        if (next == SelectedModelPointIndex)
+        {
+            RebuildSelectedEstimate();
+        }
+        else
+        {
+            SelectedModelPointIndex = next;
+        }
+    }
+
+    partial void OnSelectedModelPointIndexChanged(int value) => RebuildSelectedEstimate();
+
+    [RelayCommand]
+    private void StepPreviousModelPoint()
+    {
+        if (CanStepPreviousModelPoint)
+        {
+            SelectedModelPointIndex--;
+        }
+    }
+
+    [RelayCommand]
+    private void StepNextModelPoint()
+    {
+        if (CanStepNextModelPoint)
+        {
+            SelectedModelPointIndex++;
+        }
+    }
+
+    private void RebuildSelectedEstimate()
+    {
+        if (_analysisResponse is not { } analysis)
+        {
+            return;
+        }
+
+        RebuildAnalysisRadars(analysis);
+        BehaviorEstimateWarning = string.Empty;
+        if (SelectedModelPointIndex >= 0 && SelectedModelPointIndex < AnalysisModelPoints.Count)
+        {
+            InspectorModelPoint point = AnalysisModelPoints[SelectedModelPointIndex];
+            JuliusEstimateDto estimate = point.Estimate;
+            BehaviorEstimateOrigin = Loc.GetApp(CanStepNextModelPoint ? "Inspector.EstimateSaved" : "Inspector.EstimateLatest");
+            BehaviorEstimateTime = FormatElapsedMmSs(point.ActiveElapsedSec);
+            string delta = point.SafetyDelta is double change
+                ? change.ToString("+0.##;-0.##;0", CultureInfo.InvariantCulture)
+                : "—";
+            BehaviorModelFields =
+            [
+                new(Loc.GetApp("Inspector.EstimateAge"), FormatElapsedMmSs(analysis.ActiveElapsedSec - point.ActiveElapsedSec)),
+                new(Loc.GetApp("Inspector.BehaviorModelSafety"), FormatModelSafety(estimate.Safety)),
+                new(Loc.GetApp("Inspector.EstimateChange"), delta),
+                new(Loc.GetApp("Inspector.ModelConfidence"), FormatProbability(estimate.Confidence)),
+            ];
+            BehaviorEstimateWarning = FormatEstimateWarning(point.IsPartial, point.InsufficientEvidence);
+            BehaviorProbabilities = BuildProbabilities(estimate.Probabilities, point.PuaProbability);
+            return;
+        }
+
+        // Older services expose live audit entries only. Never turn them into
+        // historical points or resurrect a stale answer.
+        DetectionSliceDto? lastSlice = analysis.Slices.Count > 0 ? analysis.Slices[^1] : null;
+        DecisionAuditEntry? current = analysis.DecisionAudit?.MaxBy(static entry => entry.SliceIndex);
+        DecisionAuditEntry? latest = current is { ModelSafety: not null, Source: not ("stale_model" or "offline") }
+            && lastSlice?.Source is not ("stale_model" or "offline")
+            ? analysis.DecisionAudit?.Where(static entry => entry is
+                {
+                    Answer: not null,
+                    ModelSafety: >= 0 and <= 100,
+                    Source: not ("posterior_carry" or "stale_model" or "offline"),
+                }).MaxBy(static entry => entry.SliceIndex)
+            : null;
+        if (latest?.Answer is not { } answer)
+        {
+            BehaviorModelFields = [];
+            BehaviorProbabilities = [];
+            BehaviorEstimateTime = string.Empty;
+            BehaviorEstimateOrigin = string.Empty;
+            return;
+        }
+
+        DetectionSliceDto? source = analysis.Slices.FirstOrDefault(slice => slice.SliceIndex == latest.SliceIndex);
+        bool held = current?.Source == "posterior_carry" || lastSlice?.Source == "posterior_carry"
+            || latest.SliceIndex < current?.SliceIndex || latest.SliceIndex < lastSlice?.SliceIndex;
+        BehaviorEstimateOrigin = Loc.GetApp(held ? "Inspector.EstimateAuditHeld" : "Inspector.EstimateAudit");
+        BehaviorEstimateTime = source is null ? string.Empty : FormatElapsedMmSs(source.ActiveElapsedSec);
+        string age = source is null ? Loc.GetApp("Inspector.EvidenceUnknown")
+            : FormatElapsedMmSs(analysis.ActiveElapsedSec - source.ActiveElapsedSec);
+        BehaviorModelFields =
+        [
+            new(Loc.GetApp("Inspector.EstimateAge"), age),
+            new(Loc.GetApp("Inspector.BehaviorModelSafety"), FormatModelSafety(latest.ModelSafety)),
+            new(Loc.GetApp("Inspector.ModelConfidence"), FormatProbability(latest.ModelConfidence)),
+        ];
+        BehaviorEstimateWarning = FormatEstimateWarning(
+            analysis.HasCoverageGap || source is not null && HasPartialCoverage(source),
+            IsEvidenceInsufficient(answer.BehaviorProbabilities));
+        BehaviorProbabilities = BuildProbabilities(answer.BehaviorProbabilities, puaProbability: null);
+    }
+
+    private static bool HasPartialCoverage(DetectionSliceDto slice) =>
+        slice.IsPartial || !string.IsNullOrWhiteSpace(slice.GapReason);
+
+    private static bool? IsEvidenceInsufficient(IReadOnlyDictionary<string, double>? probabilities) =>
+        probabilities?.TryGetValue(JuliusTaxonomy.InsufficientEvidence, out double probability) == true
+            && probability is >= 0 and <= 1
+                ? probability >= JuliusEstimateFactory.InsufficientThreshold
+                : null;
+
+    private static string FormatEstimateWarning(bool limited, bool? insufficient) =>
+        (limited, insufficient) switch
+        {
+            (true, true) => Loc.GetApp("Inspector.EstimateLimitedAndInsufficient"),
+            (true, null) => Loc.GetApp("Inspector.EstimateLimitedAndUnknown"),
+            (true, false) => Loc.Instance.InspectorAnalysisPartialCoverage,
+            (false, true) => Loc.GetApp("Inspector.EstimateInsufficientEvidence"),
+            (false, null) => Loc.GetApp("Inspector.EstimateUnknownEvidence"),
+            _ => string.Empty,
+        };
+
+    private static List<InspectorBehaviorProbability> BuildProbabilities(
+        IReadOnlyDictionary<string, double>? probabilities, double? puaProbability)
+    {
+        string unknown = Loc.GetApp("Inspector.EvidenceUnknown");
+        List<InspectorBehaviorProbability> rows = [];
+        JuliusFacetGroup? previous = null;
+        foreach (JuliusFacetQuestion question in JuliusTaxonomy.Questions.OrderBy(static item => item.Group))
+        {
+            if (!JuliusTaxonomy.IsSupported(question.AxisKey))
+            {
+                continue;
+            }
+
+            string? label = question.AxisKey switch
+            {
+                "storage_utility" => "Inspector.EstimateStorageUtility",
+                "graphics_tool" => "Inspector.EstimateGraphicsTool",
+                "uninstaller" => "Inspector.EstimateUninstaller",
+                "surveillance" => "Inspector.EstimateSurveillance",
+                "destructive" => "Inspector.EstimateDestructive",
+                JuliusTaxonomy.Pua => "Inspector.EstimatePua",
+                JuliusTaxonomy.InsufficientEvidence => "Inspector.EstimateInsufficientEvidence",
+                _ => null, // The twelve original axes remain on the two radars.
+            };
+            if (label is null)
+            {
+                continue;
+            }
+
+            string group = previous == question.Group ? string.Empty : question.Group switch
+            {
+                JuliusFacetGroup.Role => Loc.GetApp("Inspector.EstimateRole"),
+                JuliusFacetGroup.Harm => Loc.GetApp("Inspector.EstimateHarm"),
+                JuliusFacetGroup.Nuisance => Loc.GetApp("Inspector.EstimateNuisance"),
+                _ => Loc.GetApp("Inspector.EstimateSufficiency"),
+            };
+            double? valueToShow = question.AxisKey == JuliusTaxonomy.Pua
+                ? puaProbability
+                : probabilities?.TryGetValue(question.AxisKey, out double probability) == true ? probability : null;
+            string value = valueToShow is >= 0 and <= 1 ? FormatProbability(valueToShow.Value) : unknown;
+            rows.Add(new(group, Loc.GetApp(label), value));
+            previous = question.Group;
+        }
+
+        return rows;
+    }
+
+    private static string FormatModelSafety(double? score) => score is >= 0 and <= 100
+        ? score.Value.ToString("0.#", CultureInfo.InvariantCulture)
+        : "—";
+
+    private static string FormatProbability(double probability) => probability switch
+    {
+        > 0 and < 0.001 => "<0.1%",
+        > 0.999 and < 1 => ">99.9%",
+        >= 0 and <= 1 => probability.ToString("0.#%", CultureInfo.InvariantCulture),
+        _ => "—",
+    };
 
     private void RebuildAnalysisAttckHits(DetectionAnalysisResponse analysis)
     {
@@ -544,6 +878,7 @@ public sealed partial class InspectorViewModel
         {
             IsLoadingAnalysis = false;
             AnalysisCurrentScore = null;
+            AnalysisCurrentSource = string.Empty;
             AnalysisVerdictLabel = Loc.Instance.InspectorVerdictUnknown;
             AnalysisHasCoverageGap = false;
             AnalysisCoverageGapTooltip = string.Empty;
@@ -553,6 +888,14 @@ public sealed partial class InspectorViewModel
             IsDecisionUsingOfflineBaseline = true;
             BenignRadarAxes = [];
             MaliciousRadarAxes = [];
+            LaunchEvidenceFields = [];
+            BehaviorModelFields = [];
+            BehaviorProbabilities = [];
+            BehaviorEstimateTime = string.Empty;
+            BehaviorEstimateOrigin = string.Empty;
+            BehaviorEstimateWarning = string.Empty;
+            AnalysisModelPoints = [];
+            SelectedModelPointIndex = -1;
             AnalysisScorePoints = [];
             AnalysisCoverageGaps = [];
             SelectedPointDrivers.Clear();
@@ -607,17 +950,6 @@ public sealed partial class InspectorViewModel
 
             prev.Dispose();
         }
-    }
-
-    private static DetectionRadarAxisDto[] BuildZeroAxes(IReadOnlyList<string> keys)
-    {
-        var list = new DetectionRadarAxisDto[keys.Count];
-        for (int i = 0; i < keys.Count; i++)
-        {
-            list[i] = new DetectionRadarAxisDto(keys[i], 0);
-        }
-
-        return list;
     }
 
     internal static string FormatRadarAxisLabel(string axisKey)

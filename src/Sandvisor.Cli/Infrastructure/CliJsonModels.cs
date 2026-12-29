@@ -412,7 +412,8 @@ internal sealed record CliTelemetryEventsDto(
     IReadOnlyDictionary<string, string>? ProcessIconsBase64 = null,
     IReadOnlyList<TelemetryApiEvent>? ApiEvents = null,
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
-    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null);
+    IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null,
+    bool? NetworkScopeIncomplete = null);
 
 internal sealed record CliArtifactExtractDto(
     string SandboxId,

@@ -388,16 +388,14 @@ public sealed partial class KernelTelemetryCollector
             inheritHandle: false,
             (uint)pid);
 
-        if (handle.IsInvalid)
-        {
-            return false;
-        }
-
-        return GuestSystemNative.GetExitCodeProcess(handle, out uint exitCode)
-            && exitCode == GuestSystemNative.StillActiveExitCode;
+        return IsProcessAlive(handle);
     }
 
-    private static unsafe string? TryQueryLiveProcessImagePath(int pid)
+    private static bool IsProcessAlive(SafeKernelHandle handle) =>
+        !handle.IsInvalid && GuestSystemNative.GetExitCodeProcess(handle, out uint exitCode)
+        && exitCode == GuestSystemNative.StillActiveExitCode;
+
+    private static string? TryQueryLiveProcessImagePath(int pid)
     {
         if (pid <= 0)
         {
@@ -409,6 +407,11 @@ public sealed partial class KernelTelemetryCollector
             inheritHandle: false,
             (uint)pid);
 
+        return TryQueryLiveProcessImagePath(handle);
+    }
+
+    private static unsafe string? TryQueryLiveProcessImagePath(SafeKernelHandle handle)
+    {
         if (handle.IsInvalid)
         {
             return null;

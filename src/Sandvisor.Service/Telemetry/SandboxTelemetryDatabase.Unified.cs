@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Sandvisor.Core.Models;
+using Sandvisor.Service.Detection;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -506,7 +507,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 : (cls.IsPersistence ? TelemetrySignalSeverity.Medium : TelemetrySignalSeverity.Info);
 
         // 1. Process creation API enrichment on (ParentStartKey/ParentPid, TargetProcessId) in current boot.
-        if (cls.IsProcessCreation && ev.TargetProcessId > 0)
+        if (cls.IsProcessCreation && HookProcessTarget.CanEnrichCreation(ev))
         {
             if (TryEnrichProcessCreationMethodLocked(
                 tx,
@@ -1101,19 +1102,9 @@ internal sealed partial class SandboxTelemetryDatabase
         }
     }
 
-    private void BackfillV7TablesOnMigrationLocked(SqliteTransaction tx)
+    // Called only when this migration created the unified projection.
+    private void BackfillUnifiedEventsAndDensityLocked(SqliteTransaction tx)
     {
-        // Only backfill if unified_events is empty while raw tables have pre-existing rows (v6 -> v7 persistent upgrade).
-        using (SqliteCommand checkCmd = _connection!.CreateCommand())
-        {
-            checkCmd.Transaction = tx;
-            checkCmd.CommandText = "SELECT EXISTS(SELECT 1 FROM unified_events LIMIT 1);";
-            if (Convert.ToInt64(checkCmd.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
-            {
-                return;
-            }
-        }
-
         // Backfill File events
         using (SqliteCommand cmd = _connection.CreateCommand())
         {

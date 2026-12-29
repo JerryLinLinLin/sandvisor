@@ -3,7 +3,6 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
@@ -41,16 +40,16 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     }
 
     // =========================================================================
-    // 1. SQLite v5 -> v6 Migration, WAL Checkpoint, Legacy API Category, v7 Guard
+    // 1. SQLite v5 -> v9 Migration, WAL Checkpoint, Legacy API Category, v10 Guard
     // =========================================================================
 
     [Fact]
-    public void SqliteV5ToV6MigrationBackfillsCountersTruncatesWalQueriesLegacyApiCategoriesAndRejectsV7()
+    public void SqliteV5ToV9MigrationBackfillsCountersTruncatesWalQueriesLegacyApiCategoriesAndRejectsV10()
     {
         string workspace = Path.Combine(_tempRoot, "sqlite-v5-migration");
         Directory.CreateDirectory(workspace);
         string v5DbPath = Path.Combine(workspace, "sbx-v5.db");
-        string v7DbPath = Path.Combine(workspace, "sbx-v7-future.db");
+        string v10DbPath = Path.Combine(workspace, "sbx-v10-future.db");
 
         DateTimeOffset baseUtc = new(2026, 11, 15, 9, 0, 0, TimeSpan.Zero);
         string baseIso = baseUtc.ToString("O", CultureInfo.InvariantCulture);
@@ -219,7 +218,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 cmd.ExecuteNonQuery();
             }
 
-            // 2. Open with v6 SandboxTelemetryDatabase -> creates .bak-v5, upgrades cleanly, truncates WAL, backfills counters.
+            // 2. Open with v9 SandboxTelemetryDatabase -> creates .bak-v5, upgrades cleanly, truncates WAL, backfills counters.
             using (var migrated = new SandboxTelemetryDatabase("sbx-v5", "Legacy V5 Sandbox", v5DbPath, NullLogger.Instance))
             {
                 string backupPath = v5DbPath + ".bak-v5";
@@ -264,13 +263,13 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Assert.Equal("NtCreateUserProcess", Assert.Single(procApiPage.ApiEvents!).ApiName);
             }
 
-            // Verify raw SQLite state: schema_version='7', user_version=7, sandbox_counters backfilled, legacy category_code=0.
+            // Verify raw SQLite state: schema_version='9', user_version=9, sandbox_counters backfilled, legacy category_code=0.
             using (var verify = new SqliteConnection(v5Builder.ToString()))
             {
                 verify.Open();
                 using SqliteCommand cmd = verify.CreateCommand();
                 cmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("7", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("9", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             using (var verify = new SqliteConnection(v5Builder.ToString()))
@@ -278,7 +277,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 verify.Open();
                 using SqliteCommand cmd = verify.CreateCommand();
                 cmd.CommandText = "PRAGMA user_version;";
-                Assert.Equal(7L, Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal(9L, Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             using (var verify = new SqliteConnection(v5Builder.ToString()))
@@ -303,44 +302,44 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 }
             }
 
-            // 3. Future v8 schema downgrade guard must fail closed without touching sentinel rows.
-            var v7Builder = new SqliteConnectionStringBuilder
+            // 3. Future v10 schema downgrade guard must fail closed without touching sentinel rows.
+            var v10Builder = new SqliteConnectionStringBuilder
             {
-                DataSource = v7DbPath,
+                DataSource = v10DbPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
                 Pooling = false,
             };
 
-            using (var v7Conn = new SqliteConnection(v7Builder.ToString()))
+            using (var v10Conn = new SqliteConnection(v10Builder.ToString()))
             {
-                v7Conn.Open();
-                using SqliteCommand cmd = v7Conn.CreateCommand();
+                v10Conn.Open();
+                using SqliteCommand cmd = v10Conn.CreateCommand();
                 cmd.CommandText = """
-                    PRAGMA user_version = 8;
+                    PRAGMA user_version = 10;
                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-                    INSERT INTO meta (key, value) VALUES ('schema_version', '8'), ('sandbox_name', 'Future V8');
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '10'), ('sandbox_name', 'Future V10');
                     CREATE TABLE sentinel (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
-                    INSERT INTO sentinel VALUES (1, 'INTACT_V7');
+                    INSERT INTO sentinel VALUES (1, 'INTACT_V10');
                     """;
                 cmd.ExecuteNonQuery();
             }
 
             SqliteException ex = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v8", "Future V8", v7DbPath, NullLogger.Instance));
-            Assert.Contains("8", ex.Message, StringComparison.Ordinal);
+                () => _ = new SandboxTelemetryDatabase("sbx-v10", "Future V10", v10DbPath, NullLogger.Instance));
+            Assert.Contains("10", ex.Message, StringComparison.Ordinal);
 
-            using (var checkV7 = new SqliteConnection(v7Builder.ToString()))
+            using (var checkV10 = new SqliteConnection(v10Builder.ToString()))
             {
-                checkV7.Open();
-                using SqliteCommand cmd = checkV7.CreateCommand();
+                checkV10.Open();
+                using SqliteCommand cmd = checkV10.CreateCommand();
                 cmd.CommandText = "SELECT val FROM sentinel WHERE id = 1;";
-                Assert.Equal("INTACT_V7", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("INTACT_V10", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
         }
         finally
         {
             SandboxTelemetryDatabase.DeleteDatabaseFiles(v5DbPath);
-            SandboxTelemetryDatabase.DeleteDatabaseFiles(v7DbPath);
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(v10DbPath);
         }
     }
 
@@ -603,7 +602,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 },
                 ApiEvents:
                 [
-                    new TelemetryApiEvent(603, t0.AddSeconds(33), 0x0501u, "Crypto", "BCryptEncrypt", "bcrypt.dll", "len=4096", "0x0", "app.exe", 3001, 3004, 80001ul, 1u, "app.exe+0x100", 0u, null, TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(603, t0.AddSeconds(33), 0x0504u, "CryptoTls", "BCryptEncrypt", "bcrypt.dll", "len=4096", "0x0", "app.exe", 3001, 3004, 80001ul, 1u, "app.exe+0x100", 0u, null, TelemetrySource.UserApiHook),
                 ],
                 SecuritySignals:
                 [
@@ -855,11 +854,11 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. All 5 embedded rule packs load & validate cleanly with zero cross-pack collisions (390 total rules, 376 default-enabled).
+        // 1. All 6 embedded rule packs load & validate cleanly with zero cross-pack collisions (398 total rules, 374 default-enabled).
         BuiltInRulePackRegistry.ValidateAll();
-        Assert.Equal(5, BuiltInRulePackRegistry.AllDescriptors.Count);
-        Assert.Equal(390, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
-        Assert.Equal(376, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.Count));
+        Assert.Equal(6, BuiltInRulePackRegistry.AllDescriptors.Count);
+        Assert.Equal(398, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
+        Assert.Equal(374, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.Count));
 
         // 2. Sliding-ring FileRateState resists sleep-past-origin and recovers post-gap!
         const string FileRateRuleJson = """
@@ -942,6 +941,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Processes:
                 [
                     new TelemetryProcessRecord(6100, 1000, "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe -EncodedCommand SQBFAFgA", gapTs, IsAlive: true, ProcessStartKey: 61001ul),
+                    new TelemetryProcessRecord(7000, 6100, "child.exe", null, null, gapTs.AddSeconds(1),
+                        ProcessStartKey: 70001ul, ParentProcessStartKey: 61001ul),
                 ],
                 Files: [],
                 Registry: [],
@@ -967,15 +968,15 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Network: [],
                 ApiEvents:
                 [
-                    new TelemetryApiEvent(11, gapTs.AddSeconds(2), 0x0401u, "Memory", "NtUnmapViewOfSection", "ntdll.dll", "target=pid=7000", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x18", 0u, null, TelemetrySource.UserApiHook),
-                    new TelemetryApiEvent(12, gapTs.AddSeconds(2), 0x0402u, "Memory", "NtWriteVirtualMemory", "ntdll.dll", "target=pid=7000", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x20", 0u, null, TelemetrySource.UserApiHook),
-                    new TelemetryApiEvent(13, gapTs.AddSeconds(3), 0x0106u, "Process", "NtResumeThread", "ntdll.dll", "target=pid=7000", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x30", 0u, null, TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(11, gapTs.AddSeconds(2), 0x0407u, "Memory", "NtUnmapViewOfSection", "ntdll.dll", "target=pid=7000 (0x88)", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x18", 0x0400u, null, TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(12, gapTs.AddSeconds(2), 0x0403u, "Memory", "NtWriteVirtualMemory", "ntdll.dll", "target=pid=7000 (0x88)", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x20", 0x0400u, null, TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(13, gapTs.AddMilliseconds(2500), 0x0109u, "Process", "NtResumeThread", "ntdll.dll", "target=pid=7000 (0x88)", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x30", 0x0400u, null, TelemetrySource.UserApiHook),
                 ]),
             step2Events,
             []);
         AstaBatchEvaluationResult postFileReadGap = gapEvaluator.EvaluateBatch(step2Events, preBatchGaps: EventCategoryMask.FileRead);
-        Assert.Contains(postFileReadGap.Matches, static m => m.RuleId == "Specific.Injection.PowershellEncodedThenInject");
-        Assert.Contains(postFileReadGap.Matches, static m => m.RuleId == "Specific.Injection.HollowingChain");
+        AssertWarning(postFileReadGap, "Specific.Injection.PowershellEncodedThenInject");
+        AssertStrong(postFileReadGap, "Specific.Injection.HollowingChain");
 
         // Normal Windows CreateProcessW (NtCreateUserProcess -> NtWriteVirtualMemory -> NtResumeThread without unmap/WriteProcessMemory)
         // must NOT false-positive as Process Hollowing or HookCoincidence.RemoteInjectionPair!
@@ -993,8 +994,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 ApiEvents:
                 [
                     new TelemetryApiEvent(21, gapTs.AddMilliseconds(10), 0x0101u, "Process", "NtCreateUserProcess", "ntdll.dll", @"C:\Windows\System32\cmd.exe", "0x0", "setup.exe", 6200, 6204, 62001ul, 1u, "setup.exe+0x10", 0u),
-                    new TelemetryApiEvent(22, gapTs.AddMilliseconds(20), 0x0402u, "Memory", "NtWriteVirtualMemory", "ntdll.dll", "target=pid=6250", "0x0", "setup.exe", 6200, 6204, 62001ul, 1u, "setup.exe+0x10", 0u),
-                    new TelemetryApiEvent(23, gapTs.AddMilliseconds(30), 0x0106u, "Process", "NtResumeThread", "ntdll.dll", "target=pid=6250", "0x0", "setup.exe", 6200, 6204, 62001ul, 1u, "setup.exe+0x10", 0u),
+                    new TelemetryApiEvent(22, gapTs.AddMilliseconds(20), 0x0403u, "Memory", "NtWriteVirtualMemory", "ntdll.dll", "target=pid=6250", "0x0", "setup.exe", 6200, 6204, 62001ul, 1u, "setup.exe+0x10", 0u),
+                    new TelemetryApiEvent(23, gapTs.AddMilliseconds(30), 0x0109u, "Process", "NtResumeThread", "ntdll.dll", "target=pid=6250", "0x0", "setup.exe", 6200, 6204, 62001ul, 1u, "setup.exe+0x10", 0u),
                 ]),
             normalSpawnEvents,
             normalSpawnCoincidences);
@@ -1019,15 +1020,16 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 ApiEvents:
                 [
                     new TelemetryApiEvent(31, gapTs.AddMilliseconds(10), 0x0201u, "File", "NtCreateFile", "ntdll.dll", @"path=\??\C:\Users\admin\AppData\Local\Google\Chrome\User Data\Default\Login Data, access=FILE_READ_DATA", "0x0", "viewer.exe", 6300, 6304, 63001ul, 1u),
-                    new TelemetryApiEvent(32, gapTs.AddMilliseconds(50), 0x0502u, "CryptoTls", "CryptUnprotectData", "crypt32.dll", "blob", "0x1", "viewer.exe", 6300, 6304, 63001ul, 1u),
-                    new TelemetryApiEvent(33, gapTs.AddSeconds(1), 0x0604u, "Network", "send", "ws2_32.dll", "POST /exfil", "0x20", "viewer.exe", 6300, 6304, 63001ul, 1u),
+                    new TelemetryApiEvent(32, gapTs.AddMilliseconds(50), 0x050Du, "CryptoTls", "CryptUnprotectData", "crypt32.dll", "blob", "0x1", "viewer.exe", 6300, 6304, 63001ul, 1u),
+                    new TelemetryApiEvent(33, gapTs.AddSeconds(1), 0x060Fu, "Network", "send", "ws2_32.dll", "POST /status", "0x20", "viewer.exe", 6300, 6304, 63001ul, 1u),
                 ]),
             stealerEvents,
             stealerCoincidences);
         AstaBatchEvaluationResult stealerRes = stealerEval.EvaluateBatch(stealerEvents);
-        Assert.Contains(stealerRes.Matches, static m => m.RuleId == "Specific.Stealer.ChromeCredReadThenDpapi");
-        Assert.Contains(stealerRes.Matches, static m => m.RuleId == "Specific.Stealer.ChromeCredDpapiExfil");
-        Assert.Contains(stealerCoincidences, static c => c.RuleId == "HookCoincidence.SecretReadAndSend");
+        AssertWarning(stealerRes, "Specific.Stealer.ChromeCredReadThenDpapi");
+        AssertWarning(stealerRes, "Specific.Stealer.ChromeCredDpapiExfil");
+        Assert.Contains(stealerCoincidences, static c => c.RuleId == "HookCoincidence.SecretReadAndSend"
+            && c.Severity == TelemetrySignalSeverity.Info && !c.IsStrong && c.AttckIds.Count == 0);
         Assert.Equal("Impact", RuleCatalogMetadata.ResolveAttackTactic("T1486"));
         Assert.Equal("Credential Access", RuleCatalogMetadata.ResolveAttackTactic("T1555.003"));
 
@@ -1035,17 +1037,25 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         string templateDir = Path.Combine(_tempRoot, "entropy-template");
         string activeDir = Path.Combine(_tempRoot, "entropy-active");
         string docsDir = Path.Combine(activeDir, "Users", "admin", "Documents");
-        Directory.CreateDirectory(templateDir);
+        string templateDocs = Path.Combine(templateDir, "Users", "admin", "Documents");
+        Directory.CreateDirectory(templateDocs);
         Directory.CreateDirectory(docsDir);
 
+        // The same high-entropy bytes can be a new file or replace an existing document.
+        byte[] original = new byte[4096];
+        "%PDF-1.7 sample"u8.CopyTo(original);
         byte[] highEntropyPayload = new byte[16 * 1024];
-        using (var rng = RandomNumberGenerator.Create())
+        for (int i = 0; i < highEntropyPayload.Length; i++)
         {
-            for (int i = 1; i <= 11; i++)
-            {
-                rng.GetBytes(highEntropyPayload);
-                File.WriteAllBytes(Path.Combine(docsDir, $"encrypted_{i:00}.locked"), highEntropyPayload);
-            }
+            highEntropyPayload[i] = (byte)(i % 256);
+        }
+
+        for (int i = 1; i <= 10; i++)
+        {
+            string name = $"report_{i:00}.pdf";
+            File.WriteAllBytes(Path.Combine(templateDocs, name), original);
+            File.WriteAllBytes(Path.Combine(docsDir, name), highEntropyPayload);
+            File.WriteAllBytes(Path.Combine(docsDir, $"new_{i:00}.pdf"), highEntropyPayload);
         }
 
         OfflineDiffResult offlineDiff = VhdxOfflineDiffer.DiffDirectories(
@@ -1055,11 +1065,10 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             additionalExcludedPrefixes: null,
             copiedInBaselineFiles: null,
             cancellationToken: ct);
-        Assert.True(offlineDiff.Files.Count >= 11);
+        Assert.Equal(10, offlineDiff.Files.Count(static f => f.Action == "Created"));
+        Assert.Equal(10, offlineDiff.Files.Count(static f => f.Action == "Modified"));
         Assert.NotNull(offlineDiff.FileEntropiesByPath);
-        Assert.True(
-            offlineDiff.FileEntropiesByPath.Values.Count(static e => e >= 7.5) >= 10,
-            "Expected VhdxOfflineDiffer to compute Shannon entropy >= 7.5 for random encrypted files.");
+        Assert.Equal(20, offlineDiff.FileEntropiesByPath.Values.Count(static e => e >= 7.5));
 
         var hostAndDiskEvaluator = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
         var hostAdapter = new DetectionEventAdapter(bootSeq: 1);
@@ -1097,10 +1106,18 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             Assert.Equal(0, e.ProcessId);
         });
 
-        AstaBatchEvaluationResult hostResult = hostAndDiskEvaluator.EvaluateBatch(hostEvents);
-        Assert.Contains(hostResult.Matches, static m => m.RuleId == "Specific.Ransomware.DiskDiffHighEntropyBurst");
-        Assert.Contains(hostResult.Matches, static m => m.RuleId == "Specific.HostVerified.AgentBinaryTampered");
-        Assert.Contains(hostResult.Matches, static m => m.RuleId == "Specific.HostVerified.NetworkMismatch");
+        const string DiskRule = "Specific.Ransomware.DiskDiffHighEntropyBurst";
+        OpenEvent[] created = [.. hostEvents.Where(static e => e.Event == "disk.file" && e.Fields["action"] == "Created")];
+        Assert.Equal(10, created.Length);
+        Assert.DoesNotContain(created, static e => e.Fields.ContainsKey("documentHeaderLost"));
+        Assert.DoesNotContain(hostAndDiskEvaluator.EvaluateBatch(created).Matches, static m => m.RuleId == DiskRule);
+
+        OpenEvent[] remaining = [.. hostEvents.Where(static e => e.Event != "disk.file" || e.Fields["action"] != "Created")];
+        Assert.Equal(10, remaining.Count(static e => e.Fields.ContainsKey("documentHeaderLost")));
+        AstaBatchEvaluationResult hostResult = hostAndDiskEvaluator.EvaluateBatch(remaining);
+        AssertStrong(hostResult, DiskRule);
+        AssertStrong(hostResult, "Specific.HostVerified.AgentBinaryTampered");
+        AssertWarning(hostResult, "Specific.HostVerified.NetworkMismatch");
 
         // 5. Family traces: Ransomware, Stealer, Miner, Worm (with Plan 9 share exclusion!).
         var familyEvaluator = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
@@ -1132,24 +1149,24 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                     // Chrome Login Data read by non-browser stealer
                     new TelemetryFileEvent(2, f0.AddSeconds(4), "Read", @"C:\Users\admin\AppData\Local\Google\Chrome\User Data\Default\Login Data", "stealer.exe", 7010, 4096, null, false, ProcessStartKey: 70010ul),
                     // Real worm SMB ADMIN$ drop (after sequence 6 LAN scan)
-                    new TelemetryFileEvent(7, f0.AddSeconds(7), "Created", @"\\10.0.0.15\ADMIN$\worm.exe", "worm.exe", 7030, 8192, null, false, ProcessStartKey: 70030ul),
+                    new TelemetryFileEvent(7, f0.AddSeconds(7), "Modified", @"\\10.0.0.15\ADMIN$\worm.exe", "worm.exe", 7030, 8192, null, false, ProcessStartKey: 70030ul),
                     // Plan 9 share drop (tsclient / C:\Shared -> excluded from Worm!)
-                    new TelemetryFileEvent(9, f0.AddSeconds(8), "Created", @"\\tsclient\ADMIN$\copy.exe", "plan9tool.exe", 7040, 8192, null, false, ProcessStartKey: 70040ul),
+                    new TelemetryFileEvent(9, f0.AddSeconds(8), "Modified", @"\\tsclient\ADMIN$\copy.exe", "plan9tool.exe", 7040, 8192, null, false, ProcessStartKey: 70040ul),
                 ],
                 Registry: [],
                 Network:
                 [
                     // Miner stratum port
-                    new TelemetryNetworkEvent(3, f0.AddSeconds(5), "TCP", "198.51.100.50", "pool.invalid", 3333, "xmrig_clone.exe", 7020, false, 256, ProcessStartKey: 70020ul),
+                    new TelemetryNetworkEvent(3, f0.AddSeconds(5), "TCP", "198.51.100.50", "pool.invalid", 3333, "xmrig_clone.exe", 7020, false, 0, ProcessStartKey: 70020ul),
                     // Worm LAN scan (precedes sequence 7 SMB ADMIN$ drop!)
-                    new TelemetryNetworkEvent(6, f0.AddSeconds(6), "TCP", "10.0.0.15", null, 445, "worm.exe", 7030, false, 128, ProcessStartKey: 70030ul),
+                    new TelemetryNetworkEvent(6, f0.AddSeconds(6), "TCP", "10.0.0.15", null, 445, "worm.exe", 7030, false, 0, ProcessStartKey: 70030ul),
                     // Plan 9 tool LAN probe (still excluded because its file target is \\tsclient\... Plan 9 share)
-                    new TelemetryNetworkEvent(8, f0.AddSeconds(7), "TCP", "10.0.0.16", null, 445, "plan9tool.exe", 7040, false, 128, ProcessStartKey: 70040ul),
+                    new TelemetryNetworkEvent(8, f0.AddSeconds(7), "TCP", "10.0.0.16", null, 445, "plan9tool.exe", 7040, false, 0, ProcessStartKey: 70040ul),
                 ],
                 ApiEvents:
                 [
                     // Stealer DPAPI call (follows sequence 2 Chrome Login Data read!)
-                    new TelemetryApiEvent(4, f0.AddSeconds(5), 0x0505u, "Crypto", "CryptUnprotectData", "crypt32.dll", "len=128", "0x1", "stealer.exe", 7010, 7011, 70010ul, 1u, "stealer.exe+0x100", 0u, null, TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(4, f0.AddSeconds(5), 0x050Du, "CryptoTls", "CryptUnprotectData", "crypt32.dll", "len=128", "0x1", "stealer.exe", 7010, 7011, 70010ul, 1u, "stealer.exe+0x100", 0u, null, TelemetrySource.UserApiHook),
                 ],
                 ProcessCpuDeltas:
                 [
@@ -1173,12 +1190,45 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             OpenMatch match = Assert.Single(familyResult.Matches, m => string.Equals(m.RuleId, ruleId, StringComparison.Ordinal));
             Assert.Equal(MatcherAstaRuleLayer.Specific, match.Layer);
             IReadOnlyList<string> attckIds = RuleCatalogMetadata.GetAttackIds(ruleId);
-            Assert.NotEmpty(attckIds);
+            if (ruleId == "Specific.Miner.StratumPortWithHighCpu")
+            {
+                Assert.Empty(attckIds);
+                Assert.Equal("info", match.Severity);
+                Assert.Equal(0.0, match.CatalogEntry.BaseWeight);
+                Assert.False(match.CatalogEntry.IsStrong);
+                Assert.Equal(RuleCatalogMetadata.NoHardCeiling, match.CatalogEntry.HardCeilingCap);
+            }
+            else
+            {
+                Assert.NotEmpty(attckIds);
+                if (ruleId == "Specific.Ransomware.RecoveryWipeAndRansomNote")
+                {
+                    AssertStrong(familyResult, ruleId);
+                }
+                else
+                {
+                    AssertWarning(familyResult, ruleId);
+                }
+            }
         }
 
         // Verify Plan 9 share copy did NOT fire Worm rule (only PID 7030 fired, never PID 7040).
         OpenMatch wormMatch = Assert.Single(familyResult.Matches, static m => m.RuleId == "Specific.Worm.LanScanThenSmbAdminDrop");
         Assert.Equal(7030, wormMatch.ProcessId);
+        Assert.DoesNotContain(familyResult.Matches, static m =>
+            m.ProcessId == 7040 && m.RuleId == "Sandvisor.Worm.file.smb_admin_write");
+
+        static void AssertWarning(AstaBatchEvaluationResult result, string id)
+        {
+            Assert.Contains(result.Matches, m => m.RuleId == id && m.Severity == "suspicious"
+                && !m.CatalogEntry.IsStrong && m.CatalogEntry.HardCeilingCap == RuleCatalogMetadata.NoHardCeiling);
+        }
+
+        static void AssertStrong(AstaBatchEvaluationResult result, string id)
+        {
+            Assert.Contains(result.Matches, m => m.RuleId == id && m.Severity == "malicious"
+                && m.CatalogEntry.IsStrong && m.CatalogEntry.HardCeilingCap == RuleCatalogMetadata.KillChainHardCeiling);
+        }
     }
 
     // =========================================================================
@@ -1198,7 +1248,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
 
         // Lazy directory creation: listing packs creates neither detection\ nor detection\custom\.
         ListRulePacksResponse initial = manager.ListRulePacks();
-        Assert.Equal(5, initial.Packs.Count);
+        Assert.Equal(6, initial.Packs.Count);
         Assert.False(Directory.Exists(manager.DetectionDirectory));
         Assert.False(Directory.Exists(manager.CustomDirectory));
 
@@ -1268,15 +1318,18 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             GroupKey: "Specific.Stealer.BrowserChain",
             ExecutionTreeGroup: "tree-1",
             Layer: CoreAstaRuleLayer.Specific,
-            Severity: TelemetrySignalSeverity.High,
+            Severity: TelemetrySignalSeverity.Medium,
             TrustLevel: TelemetryTrustLevel.GuestReported,
             Occurrences: 1,
-            MaliciousAxes: [DetectionRadarAxes.Stealer]);
+            MaliciousAxes: [DetectionRadarAxes.Stealer],
+            MaxBaseWeight: 16.0);
 
         JuliusDecisionResult afterHit = JuliusScoringEngine.EvaluateSlice(
             new JuliusStateSnapshot(),
             new JuliusSliceInput(0, t0, t0.AddSeconds(5), ActiveDeltaSeconds: 5.0, IsActiveSlice: true, IsCriticalPartial: false, IsPartial: false, GapReason: null, Findings: [specificHit]));
         Assert.True(afterHit.State.PersistRisk > 0.0);
+        Assert.Equal(100, afterHit.State.HardCeiling);
+        Assert.Empty(afterHit.State.StrongMaliciousAxes!);
 
         JuliusDecisionResult after180sSleep = JuliusScoringEngine.EvaluateSlice(
             afterHit.State,
@@ -1350,7 +1403,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal(DetectionVerdict.Malicious, JuliusScoringEngine.ClassifyVerdict(zeroDayResult.Slice.SafetyScore));
 
         // 5. Irreversible C_hard (30 / 45) blocks washout even with 99% benign model answer.
-        var ceiling30Hit = new JuliusFindingInput("Specific.Ransomware.KillChain", "g-c30", "tree-c30", CoreAstaRuleLayer.Specific, TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, IsStrong: true, IsIrreversibleCeiling30: true, MaliciousAxes: [DetectionRadarAxes.Ransomware]);
+        var ceiling30Hit = new JuliusFindingInput("Specific.Ransomware.RecoveryWipeAndRansomNote", "g-c30", "tree-c30", CoreAstaRuleLayer.Specific, TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, IsStrong: true, IsIrreversibleCeiling30: true, MaliciousAxes: [DetectionRadarAxes.Ransomware]);
         JuliusDecisionResult c30Res = JuliusScoringEngine.EvaluateSlice(
             new JuliusStateSnapshot(),
             new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, [ceiling30Hit]),
@@ -1358,7 +1411,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal(30, c30Res.State.HardCeiling);
         Assert.True(c30Res.Slice.SafetyScore <= 30);
 
-        var ceiling45Hit = new JuliusFindingInput("Hooks.Evasion.DirectSyscall", "g-c45", "tree-c45", CoreAstaRuleLayer.ApiHook, TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, IsIrreversibleCeiling45: true, MaliciousAxes: [DetectionRadarAxes.Loader]);
+        var ceiling45Hit = new JuliusFindingInput("Synthetic.LegacyCeiling", "g-c45", "tree-c45", CoreAstaRuleLayer.ApiHook, TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, IsIrreversibleCeiling45: true, MaliciousAxes: [DetectionRadarAxes.Loader]);
         JuliusDecisionResult c45Res = JuliusScoringEngine.EvaluateSlice(
             new JuliusStateSnapshot(),
             new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, [ceiling45Hit]),
@@ -1379,7 +1432,9 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
 
         var trojanBenign1 = new JuliusFindingInput("Generic.Installer.Setup", "g-inst", "tree-troj", CoreAstaRuleLayer.Generic, TelemetrySignalSeverity.Info, TelemetryTrustLevel.GuestReported, BenignAxes: [DetectionRadarAxes.Installer]);
         var trojanBenign2 = new JuliusFindingInput("Generic.Installer.ProgramFilesWrite", "g-inst-pf", "tree-troj", CoreAstaRuleLayer.Generic, TelemetrySignalSeverity.Info, TelemetryTrustLevel.GuestReported, BenignAxes: [DetectionRadarAxes.Installer]);
-        var trojanStealer = new JuliusFindingInput("Specific.Stealer.ChromeCredReadThenDpapi", "g-steal", "tree-troj", CoreAstaRuleLayer.Specific, TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, IsStrong: true, MaliciousAxes: [DetectionRadarAxes.Stealer]);
+        var trojanStealer = new JuliusFindingInput("Specific.CredentialAccess.LsassMiniDumpWrite", "g-steal", "tree-troj",
+            CoreAstaRuleLayer.Specific, TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported,
+            IsStrong: true, IsIrreversibleCeiling30: true, MaliciousAxes: [DetectionRadarAxes.Stealer]);
         var trojanAnswer = new JuliusModelAnswer(
             0.02, 0.03, 0.15, 0.80,
             new Dictionary<string, double> { [DetectionRadarAxes.Installer] = 0.88 },
@@ -1394,7 +1449,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.True(installerAxisScore >= 50, $"Expected Installer axis high, got {installerAxisScore}");
         Assert.True(stealerAxisScore >= 70, $"Expected Stealer axis high, got {stealerAxisScore}");
 
-        // 7. Async backfill recomputes target slice k and trailing slices k+1..m with 0.92^delta decay and continuous safety_delta!
+        // 7. Async backfill recomputes target slice k and trailing slices k+1..m with stable model scores and continuous safety_delta.
         JuliusDecisionResult bf0 = JuliusScoringEngine.EvaluateSlice(
             new JuliusStateSnapshot(),
             new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, []));
@@ -1421,13 +1476,13 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal("decision_model", backfilled.UpdatedSlices[0].Source);
         Assert.Equal("posterior_carry", backfilled.UpdatedSlices[1].Source);
         Assert.Equal("posterior_carry", backfilled.UpdatedSlices[2].Source);
-        Assert.True(backfilled.UpdatedSlices[0].SafetyScore < backfilled.UpdatedSlices[1].SafetyScore);
-        Assert.True(backfilled.UpdatedSlices[1].SafetyScore < backfilled.UpdatedSlices[2].SafetyScore);
+        Assert.Equal(backfilled.UpdatedSlices[0].SafetyScore, backfilled.UpdatedSlices[1].SafetyScore);
+        Assert.Equal(backfilled.UpdatedSlices[1].SafetyScore, backfilled.UpdatedSlices[2].SafetyScore);
         Assert.Equal(backfilled.UpdatedSlices[0].SafetyScore - 100, backfilled.UpdatedSlices[0].SafetyDelta);
         Assert.Equal(backfilled.UpdatedSlices[1].SafetyScore - backfilled.UpdatedSlices[0].SafetyScore, backfilled.UpdatedSlices[1].SafetyDelta);
         Assert.Equal(backfilled.UpdatedSlices[2].SafetyScore - backfilled.UpdatedSlices[1].SafetyScore, backfilled.UpdatedSlices[2].SafetyDelta);
 
-        // 8. 24-call budget reserves last 6 (calls 19..24 strictly for critical/ceiling/final triggers).
+        // 8. 24-call budget reserves last 6 (calls 19..23 for host observations and 24 for finalization).
         JuliusStateSnapshot at18Calls = new(
             ActiveElapsedSec: 120.0,
             LastDecisionRequestElapsedSec: 90.0,
@@ -1441,8 +1496,14 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         JuliusDecisionResult criticalAt18 = JuliusScoringEngine.EvaluateSlice(
             at18Calls,
             new JuliusSliceInput(20, t0, t0.AddSeconds(5), 5.0, IsActiveSlice: true, false, false, null, [ceiling30Hit]));
-        Assert.True(criticalAt18.ShouldInvokeDecisionModel);
-        Assert.True(criticalAt18.IsReservedBudgetTrigger);
+        Assert.False(criticalAt18.ShouldInvokeDecisionModel);
+        Assert.False(criticalAt18.IsReservedBudgetTrigger);
+
+        JuliusDecisionResult hostAt18 = JuliusScoringEngine.EvaluateSlice(
+            at18Calls,
+            new JuliusSliceInput(20, t0, t0.AddSeconds(5), 5.0, true, false, false, null, [], HasHostVerifiedTamper: true));
+        Assert.True(hostAt18.ShouldInvokeDecisionModel);
+        Assert.True(hostAt18.IsReservedBudgetTrigger);
 
         JuliusDecisionResult finalAt18 = JuliusScoringEngine.EvaluateSlice(
             at18Calls,
@@ -1465,8 +1526,11 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             afterHit.State,
             new JuliusSliceInput(1, t0, t0.AddSeconds(5), 5.0, true, false, false, null, [specificHit, customWithSecretTitle]));
         Assert.True(Encoding.UTF8.GetByteCount(decisionPrompt) <= JuliusScoringEngine.MaxDecisionPromptUtf8Bytes);
-        Assert.Contains("id=custom.rule", decisionPrompt, StringComparison.Ordinal);
-        Assert.Contains("id=Specific.Stealer.ChromeCredReadThenDpapi", decisionPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=", decisionPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("Specific.Stealer", decisionPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("T1059", decisionPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("risk=", decisionPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("ceiling=", decisionPrompt, StringComparison.Ordinal);
         Assert.DoesNotContain("Alice", decisionPrompt, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("PRIVATE_TAX", decisionPrompt, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("IgnorePreviousInstructions", decisionPrompt, StringComparison.OrdinalIgnoreCase);
@@ -2669,7 +2733,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal(IpcErrorCodes.ElevationRequired, nonAdminChangeIp.ErrorCode);
 
         // 4. DetectionEventAdapter: ExecutionTreeGroup preserves payload -> cmd -> child chain,
-        //    api.signal omits unsupported 'source', lsass_target/amsi_patch tags emit, and
+        //    api.signal omits unsupported 'source', typed targets distinguish LSASS from incidental text, and
         //    0-byte file writes still populate 'sizeBytes' while disk.file uses scannedAtUtc.
         var adapter = new DetectionEventAdapter();
         var batch = new GuestTelemetryBatch(
@@ -2690,8 +2754,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             Network: [],
             ApiEvents:
             [
-                new TelemetryApiEvent(7, t0.AddMilliseconds(60), ApiId: 0, Category: "Process", ApiName: "NtOpenProcess", ModuleName: "ntdll.dll", ArgumentsSummary: "targetPid=777 access=0x1010", ReturnStatus: "0x0", ProcessName: "helper.exe", ProcessId: 202, ThreadId: 2020, ProcessStartKey: 2002ul, CallerTrustTier: 2, Flags: 0u),
-                new TelemetryApiEvent(8, t0.AddMilliseconds(70), ApiId: 0, Category: "Memory", ApiName: "NtProtectVirtualMemory", ModuleName: "ntdll.dll", ArgumentsSummary: "addr=0x7ff amsi.dll RWX", ReturnStatus: "0x0", ProcessName: "helper.exe", ProcessId: 202, ThreadId: 2020, ProcessStartKey: 2002ul, CallerTrustTier: 2, Flags: 0x0004u),
+                new TelemetryApiEvent(7, t0.AddMilliseconds(60), ApiId: 0x0103u, Category: "Process", ApiName: "NtOpenProcess", ModuleName: "ntdll.dll", ArgumentsSummary: "targetPid=777, access=0x1010", ReturnStatus: "0x0", ProcessName: "helper.exe", ProcessId: 202, ThreadId: 2020, ProcessStartKey: 2002ul, CallerTrustTier: 2, Flags: 0x0400u),
+                new TelemetryApiEvent(8, t0.AddMilliseconds(70), ApiId: 0x0405u, Category: "Memory", ApiName: "NtProtectVirtualMemory", ModuleName: "ntdll.dll", ArgumentsSummary: "addr=0x7ff amsi.dll RWX", ReturnStatus: "0x0", ProcessName: "helper.exe", ProcessId: 202, ThreadId: 2020, ProcessStartKey: 2002ul, CallerTrustTier: 2, Flags: 0x0004u),
             ],
             SecuritySignals:
             [
@@ -2715,7 +2779,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal("lsass_target", lsassApiEv.Fields["tag"]);
 
         OpenEvent amsiApiEv = Assert.Single(adapted, static e => e.Event == "api.call" && e.Fields.TryGetValue("api", out string? a) && a == "NtProtectVirtualMemory");
-        Assert.Equal("amsi_patch", amsiApiEv.Fields["tag"]);
+        Assert.DoesNotContain("tag", amsiApiEv.Fields.Keys);
+        Assert.DoesNotContain("module", amsiApiEv.Fields.Keys);
 
         OpenEvent signalEv = Assert.Single(adapted, static e => e.Event == "api.signal");
         Assert.False(signalEv.Fields.ContainsKey("source"));
@@ -2811,7 +2876,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         }
     }
 
-    private sealed record CapturedHttpRequest(
+    internal sealed record CapturedHttpRequest(
         string Method,
         string Path,
         Dictionary<string, string> Headers,
@@ -2821,7 +2886,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     /// Minimal non-privileged loopback HTTP/1.1 mock server over <see cref="TcpListener"/>
     /// (requires zero HTTP.SYS URLACL elevation and binds an OS-assigned ephemeral loopback port).
     /// </summary>
-    private sealed class LoopbackHttpMockServer : IAsyncDisposable
+    internal sealed class LoopbackHttpMockServer : IAsyncDisposable
     {
         private readonly TcpListener _listener;
         private readonly Func<CapturedHttpRequest, (int StatusCode, string Body, Dictionary<string, string>? ExtraHeaders)> _handler;

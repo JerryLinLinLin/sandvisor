@@ -12,7 +12,8 @@ internal sealed record OfflineDiffResult(
     IReadOnlyList<OfflineRegistryDiffEntry>? RegistryChanges = null,
     bool GuestAgentServiceTampered = false,
     string? GuestAgentServiceTamperDetail = null,
-    IReadOnlyDictionary<string, double>? FileEntropiesByPath = null)
+    IReadOnlyDictionary<string, double>? FileEntropiesByPath = null,
+    InstallerObservations? Installer = null)
 {
     public bool TryGetFileEntropy(string? guestPath, out double entropy)
     {
@@ -35,9 +36,51 @@ internal sealed record OfflineDiffResult(
 /// </summary>
 internal sealed class VhdxOfflineDiffer
 {
-    private readonly record struct BaselineFileEntry(long SizeBytes, DateTime LastWriteTimeUtc);
+    private sealed record TemplateProfile(string GuestPath, long SizeBytes, string Sha256, string PrefixKind, double Entropy);
+    private readonly record struct BaselineFileEntry(
+        long SizeBytes, DateTime LastWriteTimeUtc, TemplateProfile? Profile = null);
+    private sealed record TemplateVerification(string RelativePath, FileInfo File, TemplateProfile Original);
+
+    private sealed class FileScan
+    {
+        public List<TelemetryFileEvent> Files { get; } = [];
+        public Dictionary<string, double> EntropiesByPath { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<TemplateVerification> Pending { get; } = [];
+
+        public void Add(string guestPath, FileInfo fileInfo, string action, string? sha256, long observedLength,
+            string? prefixKind, double? entropy, TemplateProfile? original)
+        {
+            if (entropy.HasValue)
+            {
+                EntropiesByPath[guestPath] = entropy.Value;
+            }
+
+            DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
+            Files.Add(new TelemetryFileEvent(
+                Sequence: Files.Count + 1,
+                TimestampUtc: new DateTimeOffset(timestampUtc),
+                Action: action,
+                Path: guestPath,
+                ProcessName: null,
+                ProcessId: 0,
+                SizeBytes: fileInfo.Length,
+                Sha256: sha256,
+                CanExtract: true,
+                Source: TelemetrySource.DiskDiff)
+            {
+                OfflineProfile = sha256 is not null && observedLength == fileInfo.Length
+                    && prefixKind is not null && entropy is double measured
+                    ? new OfflineFileProfile(prefixKind, measured, original?.PrefixKind, original?.SizeBytes,
+                        original?.Entropy, original?.Sha256)
+                    : null,
+            });
+        }
+    }
 
     private const int MaxFileEvents = 5000;
+    private const int MaxTemplateProfiles = 128;
+    internal const long MaxTemplateProfileBytes = 8L * 1024 * 1024;
+    private const long MaxTotalTemplateProfileBytes = 32L * 1024 * 1024;
     private const long MaxHashFileBytes = 64L * 1024 * 1024;
     private const long MaxTotalHashedBytes = 512L * 1024 * 1024;
     private const long MaxCopiedInHashFileBytes = 512L * 1024 * 1024;
@@ -50,6 +93,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static readonly TimeSpan s_baselineScanTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan s_activeDiffScanTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_templateVerificationTimeout = TimeSpan.FromSeconds(2);
 
     private static readonly EnumerationOptions s_safeEnumOptions = new()
     {
@@ -208,22 +252,8 @@ internal sealed class VhdxOfflineDiffer
                     baselineTimeoutCts.CancelAfter(s_baselineScanTimeout);
 
                     (baselineFiles, baselineRegistrySnapshot) = await Task.Run(
-                        () =>
-                        {
-                            Dictionary<string, BaselineFileEntry>? capturedFiles = CaptureBaselineFiles(
-                                templateMount.VolumeRootPath,
-                                additionalExcludedPrefixes,
-                                baselineTimeoutCts.Token,
-                                cancellationToken);
-                            OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? capturedRegistry = includeRegistryDiff
-                                ? CaptureRegistrySnapshotBestEffort(
-                                    templateMount.VolumeRootPath,
-                                    guestAgentServiceName,
-                                    baselineTimeoutCts.Token,
-                                    cancellationToken)
-                                : null;
-                            return (capturedFiles, capturedRegistry);
-                        },
+                        () => CaptureBaseline(templateMount.VolumeRootPath, additionalExcludedPrefixes,
+                            guestAgentServiceName, includeRegistryDiff, baselineTimeoutCts.Token, cancellationToken),
                         cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -249,7 +279,7 @@ internal sealed class VhdxOfflineDiffer
         return await Task.Run(
             () =>
             {
-                (List<TelemetryFileEvent> diffFiles, Dictionary<string, double> entropiesByPath) = DiffFiles(
+                FileScan scan = DiffFiles(
                     activeMount.VolumeRootPath,
                     baselineFiles,
                     createdAfterUtc,
@@ -260,8 +290,7 @@ internal sealed class VhdxOfflineDiffer
 
                 return BuildForensicDiffResult(
                     activeMount.VolumeRootPath,
-                    diffFiles,
-                    entropiesByPath,
+                    scan,
                     baselineRegistrySnapshot,
                     guestAgentExecutablePath,
                     expectedGuestAgentSha256,
@@ -312,21 +341,14 @@ internal sealed class VhdxOfflineDiffer
         {
             using var baselineTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             baselineTimeoutCts.CancelAfter(s_baselineScanTimeout);
-            baselineFiles = CaptureBaselineFiles(templateRootDir, additionalExcludedPrefixes, baselineTimeoutCts.Token, cancellationToken);
-            if (includeRegistryDiff)
-            {
-                baselineRegistrySnapshot = CaptureRegistrySnapshotBestEffort(
-                    templateRootDir,
-                    guestAgentServiceName,
-                    baselineTimeoutCts.Token,
-                    cancellationToken);
-            }
+            (baselineFiles, baselineRegistrySnapshot) = CaptureBaseline(templateRootDir, additionalExcludedPrefixes,
+                guestAgentServiceName, includeRegistryDiff, baselineTimeoutCts.Token, cancellationToken);
         }
 
         using var activeDiffTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         activeDiffTimeoutCts.CancelAfter(s_activeDiffScanTimeout);
 
-        (List<TelemetryFileEvent> files, Dictionary<string, double> entropiesByPath) = DiffFiles(
+        FileScan scan = DiffFiles(
             activeRootDir,
             baselineFiles,
             createdAfterUtc,
@@ -337,8 +359,7 @@ internal sealed class VhdxOfflineDiffer
 
         return BuildForensicDiffResult(
             activeRootDir,
-            files,
-            entropiesByPath,
+            scan,
             baselineRegistrySnapshot,
             guestAgentExecutablePath,
             expectedGuestAgentSha256,
@@ -350,8 +371,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static OfflineDiffResult BuildForensicDiffResult(
         string activeVolumeRoot,
-        List<TelemetryFileEvent> files,
-        Dictionary<string, double> entropiesByPath,
+        FileScan scan,
         OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot,
         string? guestAgentExecutablePath,
         string? expectedGuestAgentSha256,
@@ -375,6 +395,7 @@ internal sealed class VhdxOfflineDiffer
         }
 
         IReadOnlyList<OfflineRegistryDiffEntry>? registryChanges = null;
+        InstallerObservations? installer = null;
         bool serviceTampered = false;
         string? serviceTamperDetail = null;
 
@@ -392,20 +413,23 @@ internal sealed class VhdxOfflineDiffer
                     activeRegistry,
                     guestAgentServiceName);
                 registryChanges = regDiff.Entries;
+                installer = activeRegistry.Installer?.Compare(baselineRegistrySnapshot?.Installer);
                 serviceTampered = regDiff.GuestAgentServiceTampered;
                 serviceTamperDetail = regDiff.GuestAgentServiceTamperDetail;
             }
         }
 
+        VerifyMatchingMetadata(activeVolumeRoot, scan, scanToken, callerToken);
         return new OfflineDiffResult(
-            Files: files,
+            Files: scan.Files,
             GuestAgentBinaryTampered: binaryTampered,
             GuestAgentBinaryTamperDetail: binaryTamperDetail,
             ObservedGuestAgentSha256: observedSha256,
             RegistryChanges: registryChanges,
+            Installer: installer,
             GuestAgentServiceTampered: serviceTampered,
             GuestAgentServiceTamperDetail: serviceTamperDetail,
-            FileEntropiesByPath: entropiesByPath.Count > 0 ? entropiesByPath : null);
+            FileEntropiesByPath: scan.EntropiesByPath.Count > 0 ? scan.EntropiesByPath : null);
     }
 
     private static OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? CaptureRegistrySnapshotBestEffort(
@@ -465,6 +489,7 @@ internal sealed class VhdxOfflineDiffer
             MaxHashFileBytes,
             computeEntropy: false,
             cancellationToken,
+            out _,
             out _,
             out _);
         if (string.IsNullOrWhiteSpace(actualSha256))
@@ -626,38 +651,125 @@ internal sealed class VhdxOfflineDiffer
         return false;
     }
 
-    private static Dictionary<string, BaselineFileEntry>? CaptureBaselineFiles(
+    private static bool IsPriorityUserFile(string guestPath)
+    {
+        // The caller has already restricted this to C:\Users\. Look only at the
+        // first directory below the user so a nested download cannot take its place.
+        int separator = guestPath.IndexOf('\\', @"C:\Users\".Length);
+        if (separator < 0)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> relative = guestPath.AsSpan(separator + 1);
+        return relative.StartsWith(@"Documents\", StringComparison.OrdinalIgnoreCase)
+            || relative.StartsWith(@"Desktop\", StringComparison.OrdinalIgnoreCase)
+            || relative.StartsWith(@"Pictures\", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static (Dictionary<string, BaselineFileEntry>? Files,
+        OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? Registry) CaptureBaseline(
         string rootDir,
         IReadOnlyList<string>? additionalExcludedPrefixes,
+        string? guestAgentServiceName,
+        bool includeRegistryDiff,
         CancellationToken scanToken,
         CancellationToken callerToken)
     {
         var baselineFiles = new Dictionary<string, BaselineFileEntry>(StringComparer.OrdinalIgnoreCase);
+        // Each tier holds at most one sample's worth of descriptors. Charge the shared
+        // hash budget only after enumeration, even if a large Downloads folder came first.
+        var preferred = new Dictionary<string, (string RelativePath, FileInfo File)>(StringComparer.OrdinalIgnoreCase);
+        var other = new Dictionary<string, (string RelativePath, FileInfo File)>(StringComparer.OrdinalIgnoreCase);
+        bool completedWithoutTruncation = false;
 
         try
         {
-            bool completedWithoutTruncation = EnumerateTargetFiles(
+            completedWithoutTruncation = EnumerateTargetFiles(
                 rootDir,
                 (relativePath, fileInfo) =>
                 {
                     string guestPath = ToGuestPath(relativePath);
-                    baselineFiles[guestPath] = new BaselineFileEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc);
+                    var entry = new BaselineFileEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc);
+                    if (!baselineFiles.TryAdd(guestPath, entry))
+                    {
+                        // A case-sensitive directory can have multiple paths under one comparison key.
+                        preferred.Remove(guestPath);
+                        other.Remove(guestPath);
+                        baselineFiles[guestPath] = entry;
+                    }
+                    else if (entry.SizeBytes is >= 8 and <= MaxTemplateProfileBytes
+                        && guestPath.StartsWith(@"C:\Users\", StringComparison.OrdinalIgnoreCase)
+                        && !guestPath.Contains(@"\AppData\", StringComparison.OrdinalIgnoreCase)
+                        && (fileInfo.Attributes & FileAttributes.SparseFile) == 0)
+                    {
+                        Dictionary<string, (string RelativePath, FileInfo File)> tier =
+                            IsPriorityUserFile(guestPath) ? preferred : other;
+                        if (tier.Count < MaxTemplateProfiles)
+                        {
+                            tier.Add(guestPath, (relativePath, fileInfo));
+                        }
+                    }
+
                     return true;
                 },
                 additionalExcludedPrefixes,
                 scanToken);
-
-            // If baseline enumeration truncated on a cap, discard the partial baseline so DiffFiles
-            // safely falls back to createdAfterUtc instead of flagging unvisited baseline files as Created.
-            return completedWithoutTruncation ? baselineFiles : null;
         }
         catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
         {
-            return null;
+            // An incomplete baseline cannot establish whether an unvisited path is new.
         }
+
+        OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? registry = includeRegistryDiff
+            ? CaptureRegistrySnapshotBestEffort(rootDir, guestAgentServiceName, scanToken, callerToken)
+            : null;
+        if (!completedWithoutTruncation)
+        {
+            return (null, registry);
+        }
+
+        // Use only the time left on the existing read-only template mount. No path supplied by
+        // the active disk is ever opened on the parent, and a timeout preserves completed metadata.
+        try
+        {
+            long remainingBytes = MaxTotalTemplateProfileBytes;
+            int attempts = 0;
+            foreach (KeyValuePair<string, (string RelativePath, FileInfo File)> candidate in preferred.Concat(other))
+            {
+                scanToken.ThrowIfCancellationRequested();
+                if (attempts >= MaxTemplateProfiles)
+                {
+                    break;
+                }
+
+                string path = candidate.Key;
+                (string relativePath, FileInfo file) = candidate.Value;
+                BaselineFileEntry entry = baselineFiles[path];
+                if (entry.SizeBytes > remainingBytes || ContainsReparsePointInRelativePath(rootDir, relativePath))
+                {
+                    continue;
+                }
+
+                attempts++;
+                remainingBytes -= entry.SizeBytes;
+                string? hash = TryComputeFileSha256AndEntropy(file.FullName, entry.SizeBytes, true, scanToken,
+                    out long length, out double? entropy, out string? prefix);
+                if (hash is not null && length == entry.SizeBytes && entropy is double measured && prefix is not null)
+                {
+                    baselineFiles[path] = entry with { Profile = new TemplateProfile(path, length, hash, prefix, measured) };
+                }
+            }
+        }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+        {
+            // A partially read file has no profile.
+        }
+
+        return (baselineFiles, registry);
     }
 
-    private static (List<TelemetryFileEvent> Files, Dictionary<string, double> EntropiesByPath) DiffFiles(
+    private static FileScan DiffFiles(
         string activeRootDir,
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
@@ -666,9 +778,7 @@ internal sealed class VhdxOfflineDiffer
         CancellationToken scanToken,
         CancellationToken callerToken)
     {
-        List<TelemetryFileEvent> results = [];
-        var entropiesByPath = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-        long sequence = 0;
+        var scan = new FileScan();
         long totalHashedBytes = 0;
         long totalCopiedInHashedBytes = 0;
         DateTime thresholdUtc = createdAfterUtc.UtcDateTime;
@@ -679,7 +789,7 @@ internal sealed class VhdxOfflineDiffer
                 activeRootDir,
                 (relativePath, fileInfo) =>
                 {
-                    if (results.Count >= MaxFileEvents)
+                    if (scan.Files.Count >= MaxFileEvents)
                     {
                         return false;
                     }
@@ -688,6 +798,9 @@ internal sealed class VhdxOfflineDiffer
                     string? action = null;
                     string? precomputedSha256 = null;
                     double? precomputedEntropy = null;
+                    string? prefixKind = null;
+                    TemplateProfile? original = null;
+                    long observedLength = 0;
                     bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
 
                     // Filter unmodified host-copied input files from offline artifacts while still reporting
@@ -711,7 +824,9 @@ internal sealed class VhdxOfflineDiffer
                                     computeEntropy: true,
                                     scanToken,
                                     out long copiedHashedBytes,
-                                    out precomputedEntropy);
+                                    out precomputedEntropy,
+                                    out prefixKind);
+                                observedLength = copiedHashedBytes;
                                 totalCopiedInHashedBytes += copiedHashedBytes;
 
                                 if (precomputedSha256 is not null
@@ -745,10 +860,22 @@ internal sealed class VhdxOfflineDiffer
                         {
                             action = "Created";
                         }
-                        else if (fileInfo.Length != baseEntry.SizeBytes
-                            || Math.Abs((fileInfo.LastWriteTimeUtc - baseEntry.LastWriteTimeUtc).TotalSeconds) > ModifiedTimestampToleranceSeconds)
+                        else
                         {
-                            action = "Modified";
+                            if (baseEntry.Profile is { } prior && prior.GuestPath.Equals(guestPath, StringComparison.Ordinal))
+                            {
+                                original = prior;
+                            }
+
+                            if (fileInfo.Length != baseEntry.SizeBytes
+                                || Math.Abs((fileInfo.LastWriteTimeUtc - baseEntry.LastWriteTimeUtc).TotalSeconds) > ModifiedTimestampToleranceSeconds)
+                            {
+                                action = "Modified";
+                            }
+                            else if (original is not null && !isSparse && scan.Pending.Count < MaxTemplateProfiles)
+                            {
+                                scan.Pending.Add(new TemplateVerification(relativePath, fileInfo, original));
+                            }
                         }
                     }
                     else
@@ -782,29 +909,14 @@ internal sealed class VhdxOfflineDiffer
                             computeEntropy: true,
                             scanToken,
                             out long hashedBytes,
-                            out entropy);
+                            out entropy,
+                            out prefixKind);
+                        observedLength = hashedBytes;
                         totalHashedBytes += hashedBytes;
                     }
 
-                    if (entropy.HasValue)
-                    {
-                        entropiesByPath[guestPath] = entropy.Value;
-                    }
-
-                    DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
-                    results.Add(new TelemetryFileEvent(
-                        Sequence: ++sequence,
-                        TimestampUtc: new DateTimeOffset(timestampUtc),
-                        Action: action,
-                        Path: guestPath,
-                        ProcessName: null,
-                        ProcessId: 0,
-                        SizeBytes: fileInfo.Length,
-                        Sha256: sha256,
-                        CanExtract: true,
-                        Source: TelemetrySource.DiskDiff));
-
-                    return results.Count < MaxFileEvents;
+                    scan.Add(guestPath, fileInfo, action, sha256, observedLength, prefixKind, entropy, original);
+                    return scan.Files.Count < MaxFileEvents;
                 },
                 additionalExcludedPrefixes,
                 scanToken);
@@ -814,7 +926,52 @@ internal sealed class VhdxOfflineDiffer
             // Bound offline diff runtime on pathological guest directory trees and return events collected so far.
         }
 
-        return (results, entropiesByPath);
+        return scan;
+    }
+
+    private static void VerifyMatchingMetadata(
+        string activeRoot, FileScan scan, CancellationToken scanToken, CancellationToken callerToken)
+    {
+        if (scan.Pending.Count == 0 || scan.Files.Count >= MaxFileEvents)
+        {
+            return;
+        }
+
+        // Ordinary file, binary and registry checks have already run. Recheck only the
+        // bounded template sample, within the remaining active timer and a shorter sublimit.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(scanToken);
+        timeout.CancelAfter(s_templateVerificationTimeout);
+        long remainingBytes = MaxTotalTemplateProfileBytes;
+        try
+        {
+            foreach (TemplateVerification pending in scan.Pending.OrderByDescending(p => IsPriorityUserFile(p.Original.GuestPath)))
+            {
+                timeout.Token.ThrowIfCancellationRequested();
+                if (scan.Files.Count >= MaxFileEvents)
+                {
+                    break;
+                }
+
+                TemplateProfile original = pending.Original;
+                if (original.SizeBytes > remainingBytes || ContainsReparsePointInRelativePath(activeRoot, pending.RelativePath))
+                {
+                    continue;
+                }
+
+                remainingBytes -= original.SizeBytes;
+                string? hash = TryComputeFileSha256AndEntropy(pending.File.FullName, original.SizeBytes, true,
+                    timeout.Token, out long length, out double? entropy, out string? prefix);
+                if (length == original.SizeBytes && hash is not null && prefix is not null && entropy.HasValue
+                    && !hash.Equals(original.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    scan.Add(original.GuestPath, pending.File, "Modified", hash, length, prefix, entropy, original);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (!callerToken.IsCancellationRequested)
+        {
+            // An incomplete comparison cannot establish a modification.
+        }
     }
 
     private static bool EnumerateTargetFiles(
@@ -1048,14 +1205,28 @@ internal sealed class VhdxOfflineDiffer
         return Math.Clamp(entropy, 0.0, 8.0);
     }
 
+    // Signatures are hints only. Never decompress, render or interpret a guest file.
+    private static string ClassifyPrefix(ReadOnlySpan<byte> prefix) => prefix switch
+    {
+        [0x50, 0x4B, 0x03, 0x04, ..] => "zip",
+        [0x25, 0x50, 0x44, 0x46, 0x2D, ..] => "pdf",
+        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] => "png",
+        [0xFF, 0xD8, 0xFF, ..] => "jpeg",
+        [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] => "compound",
+        [0x4D, 0x5A, ..] => "mz",
+        _ => "unrecognized",
+    };
+
     private static string? TryComputeFileSha256AndEntropy(
         string filePath,
         long maxBytes,
         bool computeEntropy,
         CancellationToken cancellationToken,
         out long bytesReadTotal,
-        out double? shannonEntropy)
+        out double? shannonEntropy,
+        out string? prefixKind)
     {
+        prefixKind = null;
         bytesReadTotal = 0;
         shannonEntropy = null;
         try
@@ -1069,6 +1240,8 @@ internal sealed class VhdxOfflineDiffer
                 FileOptions.SequentialScan);
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             Span<long> byteCounts = stackalloc long[256];
+            byteCounts.Clear();
+            Span<byte> prefix = stackalloc byte[8];
             byte[] buffer = new byte[65536];
             while (true)
             {
@@ -1077,6 +1250,12 @@ internal sealed class VhdxOfflineDiffer
                 if (read <= 0)
                 {
                     break;
+                }
+
+                if (computeEntropy && bytesReadTotal < prefix.Length)
+                {
+                    Span<byte> remaining = prefix[(int)bytesReadTotal..];
+                    buffer.AsSpan(0, Math.Min(read, remaining.Length)).CopyTo(remaining);
                 }
 
                 bytesReadTotal += read;
@@ -1098,6 +1277,10 @@ internal sealed class VhdxOfflineDiffer
             if (computeEntropy)
             {
                 shannonEntropy = ComputeShannonEntropy(byteCounts, bytesReadTotal);
+                if (bytesReadTotal >= prefix.Length)
+                {
+                    prefixKind = ClassifyPrefix(prefix);
+                }
             }
 
             return Convert.ToHexStringLower(hasher.GetHashAndReset());

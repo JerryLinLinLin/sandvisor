@@ -51,10 +51,14 @@ internal sealed partial class SandboxTelemetryDatabase
         process_name, process_id, is_persistence, source, process_start_key
         """;
 
-    private const string NetworkEventSelectColumns = """
+    private const string NetworkEventBaseColumns = """
         sequence, timestamp_utc, protocol, remote_endpoint, domain_name, remote_port,
         process_name, process_id, is_blocked, bytes_sent, source, process_start_key
         """;
+
+    private string NetworkEventSelectColumns => HasNetworkTupleColumns
+        ? NetworkEventBaseColumns + ", local_address, local_port"
+        : NetworkEventBaseColumns;
 
     private const string ApiEventSelectColumns = """
         sequence, timestamp_utc, api_id, category, api_name, module_name,
@@ -121,7 +125,9 @@ internal sealed partial class SandboxTelemetryDatabase
         LifecycleMode? lifecycleModeOverride = null,
         bool hasDiskBacking = true,
         DateTimeOffset? archivedAtUtcOverride = null,
-        long extraStorageBytes = 0)
+        long extraStorageBytes = 0,
+        bool forAdvisor = false,
+        int? advisorBootSeq = null)
     {
         lock (_readLock)
         {
@@ -214,12 +220,63 @@ internal sealed partial class SandboxTelemetryDatabase
                 $"""
                 SELECT {ProcessSelectColumns}
                 FROM processes
+                {(forAdvisor ? "WHERE boot_seq = @boot" : "")}
                 ORDER BY is_tracked_root DESC, started_at_ticks ASC, process_id ASC
                 LIMIT {GraphMaxProcesses};
-                """);
+                """, forAdvisor ? [new SqliteParameter("@boot", advisorBootSeq ?? CurrentBootSeq)] : null);
 
             // Two-step partial-index Top-N queries (O(log N) instead of full-table temp B-tree sorts).
             List<TelemetryFileEvent> graphFiles = QueryTopGraphFilesTwoStepLocked(hasDiskBacking);
+            if (forAdvisor)
+            {
+                // Offline scans populate artifacts, never file_events. Read a bounded sample
+                // via the scan index. Only a bound comparison can establish the scan action
+                // on a live-merged row. Never borrow its live action, timestamp or attribution.
+                List<StoredOfflineProfile> profiles = ReadOfflineProfilesLocked();
+                string comparison = ComparisonPredicate(
+                    profiles.Where(p => p?.Profile?.OriginalSha256 is { Length: 64 }).Select(p => p.Sequence),
+                    out List<SqliteParameter> parameters);
+                List<TelemetryArtifactRecord> scanned = ReadArtifactsLocked(
+                    $"""
+                    SELECT {ArtifactSelectColumns}
+                    FROM artifacts
+                    WHERE is_from_disk_scan = 1
+                    ORDER BY ({comparison}) DESC, {OfflineSampleOrder}
+                    LIMIT {OfflineSampleLimit};
+                    """,
+                    parameters,
+                    hasDiskBacking: false);
+                foreach (TelemetryArtifactRecord item in scanned)
+                {
+                    if (item.Source is not (TelemetrySource.DiskDiff or TelemetrySource.LiveKernel))
+                    {
+                        continue;
+                    }
+
+                    bool merged = item.Source != TelemetrySource.DiskDiff || item.FirstSequence != item.LatestSequence;
+                    OfflineFileProfile? profile = StoredOfflineProfile.Match(profiles, item);
+                    bool boundPair = item.Source == TelemetrySource.LiveKernel && profile?.OriginalSha256 is { Length: 64 };
+                    graphFiles.Add(new TelemetryFileEvent(item.LatestSequence,
+                        merged ? snapshotLastOfflineScanUtc.GetValueOrDefault() : item.LastWriteUtc,
+                        boundPair ? "Modified" : merged ? "Observed" : item.InitialAction, item.NormalizedPath, null, 0,
+                        merged && !boundPair ? -1 : item.SizeBytes, Sha256: profile is null ? null : item.Sha256,
+                        Source: TelemetrySource.DiskDiff)
+                    {
+                        OfflineProfile = merged && !boundPair ? null : profile,
+                    });
+                }
+
+                // Recent file events can overlap the graph. Deduplicate by sequence at projection.
+                graphFiles.AddRange(ReadFileEventsLocked(
+                    $"""
+                    SELECT {FileEventSelectColumns}
+                    FROM file_events
+                    ORDER BY sequence DESC
+                    LIMIT {Sandvisor.Core.Detection.NeroReportEngine.MaxArtifactsInPrompt + 1};
+                    """,
+                    hasDiskBacking: false));
+            }
+
             List<TelemetryRegistryEvent> graphRegistry = QueryTopGraphRegistryTwoStepLocked();
             List<TelemetryNetworkEvent> graphNetwork = QueryTopGraphNetworkTwoStepLocked();
 
@@ -1006,9 +1063,14 @@ internal sealed partial class SandboxTelemetryDatabase
                 FROM network_events
                 WHERE sequence > @cursor
                 ORDER BY sequence ASC
-                LIMIT {SnapshotMaxNetworkEvents};
+                LIMIT {SnapshotMaxNetworkEvents + 1};
                 """,
                 cursor);
+            bool moreNetwork = rawNetwork.Count > SnapshotMaxNetworkEvents;
+            if (moreNetwork)
+            {
+                rawNetwork.RemoveAt(SnapshotMaxNetworkEvents);
+            }
 
             List<TelemetryApiEvent> rawApiEvents = ReadApiEventsLocked(
                 $"""
@@ -1097,7 +1159,11 @@ internal sealed partial class SandboxTelemetryDatabase
                 HealthMetrics: healthMetrics,
                 IsArchived: isArchived || IsArchived,
                 HasDisk: hasDiskBacking,
-                ArchivedAtUtc: archivedAtUtcOverride ?? ArchivedAtUtc);
+                ArchivedAtUtc: archivedAtUtcOverride ?? ArchivedAtUtc,
+                NetworkScopeIncomplete: !HasNetworkTupleColumns || cursor != 0 || moreNetwork || network.Count < rawNetwork.Count
+                    || healthMetrics.Count < rawHealth.Count || !isMonitoringEnabled || agentHealth != GuestAgentHealth.Healthy
+                    || HasCoverageGap || CurrentBootSeq != 1
+                    || ExecuteReadScalarLongLocked($"SELECT EXISTS(SELECT 1 FROM meta WHERE key = '{MetaKeyNetworkLoss}');") != 0);
         }
     }
 
@@ -3549,6 +3615,18 @@ internal sealed partial class SandboxTelemetryDatabase
         using SqliteDataReader reader = cmd.ExecuteReader();
         while (reader.Read())
         {
+            // An invalid stored pair must not abort the whole query or turn into a valid port.
+            // Preserve a malformed pair as incomplete, distinct from the null/0 legacy default.
+            string? address = HasNetworkTupleColumns && !reader.IsDBNull(12)
+                ? TruncateNullable(reader.GetString(12), 64)
+                : null;
+            long port = !HasNetworkTupleColumns ? 0 : reader.GetValue(13) is long value ? value : -1;
+            if (port is < 0 or > ushort.MaxValue)
+            {
+                port = 0;
+                address = string.Empty;
+            }
+
             results.Add(new TelemetryNetworkEvent(
                 Sequence: reader.GetInt64(0),
                 TimestampUtc: ParseUtc(reader.GetString(1)),
@@ -3561,7 +3639,9 @@ internal sealed partial class SandboxTelemetryDatabase
                 IsBlocked: reader.GetInt32(8) != 0,
                 BytesSent: reader.GetInt64(9),
                 Source: (TelemetrySource)reader.GetInt32(10),
-                ProcessStartKey: reader.FieldCount > 11 && !reader.IsDBNull(11) ? unchecked((ulong)reader.GetInt64(11)) : 0UL));
+                ProcessStartKey: unchecked((ulong)reader.GetInt64(11)),
+                LocalAddress: address,
+                LocalPort: (ushort)port));
         }
 
         return results;
@@ -3994,8 +4074,9 @@ internal sealed partial class SandboxTelemetryDatabase
             + EstimateJsonUtf8Bytes(e.ValueName) + EstimateJsonUtf8Bytes(e.ValueData) + EstimateJsonUtf8Bytes(e.ProcessName);
 
     private static int EstimateNetworkEventJsonBytes(TelemetryNetworkEvent e) =>
-        220 + EstimateJsonUtf8Bytes(e.Protocol) + EstimateJsonUtf8Bytes(e.RemoteEndpoint)
-            + EstimateJsonUtf8Bytes(e.DomainName) + EstimateJsonUtf8Bytes(e.ProcessName);
+        264 + EstimateJsonUtf8Bytes(e.Protocol) + EstimateJsonUtf8Bytes(e.RemoteEndpoint)
+            + EstimateJsonUtf8Bytes(e.DomainName) + EstimateJsonUtf8Bytes(e.ProcessName)
+            + EstimateJsonUtf8Bytes(e.LocalAddress);
 
     private static int EstimateArtifactJsonBytes(TelemetryArtifactRecord a) =>
         256 + EstimateJsonUtf8Bytes(a.ItemKey) + EstimateJsonUtf8Bytes(a.FileName)

@@ -125,7 +125,7 @@ internal static class CliArgumentParser
         "--channel", "--ref", "--scope", "--project-dir", "--agent", "--dir",
         "--lifecycle",
         "--shell", "-s", "--workdir", "-w", "--env", "-e",
-        "--max-output-kb", "--output-encoding", "--max-mb",
+        "--max-output-kb", "--output-encoding", "--max-mb", "--guest-ip", "--eve", "--events",
         "--hwnd", "--x", "--y", "--width", "--height",
         "--from-x", "--from-y", "--to-x", "--to-y", "--duration-ms",
         "--delta", "--button", "--method", "--snapshot-id", "--text", "--key",

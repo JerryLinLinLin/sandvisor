@@ -377,7 +377,8 @@ public static class SafeHostFileAccess
         OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
             CallerIdentityInfo caller,
             string hostPath,
-            SafeKernelHandle? callerPrimaryToken = null)
+            SafeKernelHandle? callerPrimaryToken = null,
+            bool lockForInspection = false)
     {
         ArgumentNullException.ThrowIfNull(caller);
 
@@ -385,14 +386,16 @@ public static class SafeHostFileAccess
 
         return ProcessTokenHelper.RunWithCallerToken(caller, callerPrimaryToken, () =>
         {
-            const uint ShareAll = Kernel32.FileShareRead
-                | Kernel32.FileShareWrite
-                | Kernel32.FileShareDelete;
+            // A pin alone allows content changes between streaming and signature inspection.
+            // Keep ordinary copies and mapped files compatible with an open writer.
+            uint share = lockForInspection
+                ? Kernel32.FileShareRead
+                : Kernel32.FileShareRead | Kernel32.FileShareWrite | Kernel32.FileShareDelete;
 
             SafeFileHandle handle = Kernel32.CreateFileW(
                 fullPath,
                 Kernel32.GenericRead,
-                ShareAll,
+                share,
                 nint.Zero,
                 Kernel32.OpenExisting,
                 Kernel32.FileAttributeNormal | Kernel32.FileFlagOpenReparsePoint,
@@ -412,7 +415,7 @@ public static class SafeHostFileAccess
                     fullPath,
                     isDirectory: false,
                     Kernel32.GenericRead,
-                    ShareAll,
+                    share,
                     Kernel32.FileAttributeNormal);
 
                 uint fileType = Kernel32.GetFileType(handle);

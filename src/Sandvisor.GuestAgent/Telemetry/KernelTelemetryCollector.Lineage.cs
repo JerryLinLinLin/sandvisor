@@ -595,7 +595,8 @@ public sealed partial class KernelTelemetryCollector
             creationMethod: null,
             packageFullName: null,
             isHeadlessExec: isHeadlessExec,
-            suppressLateAttach: suppressLateAttach);
+            suppressLateAttach: suppressLateAttach,
+            captureLaunchIdentity: true);
     }
 
     internal void UnregisterUnstartedSuspendedRoot(int processId)
@@ -662,7 +663,8 @@ public sealed partial class KernelTelemetryCollector
             creatorProcessId: 0,
             creationMethod: null,
             packageFullName: null,
-            isHeadlessExec: isHeadlessExec);
+            isHeadlessExec: isHeadlessExec,
+            captureLaunchIdentity: true);
     }
 
     internal void MarkHeadlessExecProcessExited(int processId, int? exitCode)
@@ -747,14 +749,19 @@ public sealed partial class KernelTelemetryCollector
         string? creationMethod,
         string? packageFullName = null,
         bool isHeadlessExec = false,
-        bool suppressLateAttach = false)
+        bool suppressLateAttach = false,
+        bool captureLaunchIdentity = false)
     {
         if (processId <= 0 || IsExcludedProcessId(processId) || Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
 
-        string? rawLiveImagePath = TryQueryLiveProcessImagePath(processId);
+        // The job callback can register a suspended root before the launcher does.
+        // Capture the same process object for image, lifetime and generation queries.
+        using SafeKernelHandle process = GuestSystemNative.OpenProcess(
+            GuestSystemNative.ProcessQueryLimitedInformation, inheritHandle: false, (uint)processId);
+        string? rawLiveImagePath = TryQueryLiveProcessImagePath(process);
         string? normalizedLivePath = !string.IsNullOrWhiteSpace(rawLiveImagePath)
             ? NormalizeWatchPath(rawLiveImagePath)
             : null;
@@ -772,7 +779,20 @@ public sealed partial class KernelTelemetryCollector
         }
 
         bool callerIsExecutable = IsDirectExecutableImagePath(callerNormalizedPath);
-        bool isAliveNow = IsProcessAlive(processId);
+        bool isAliveNow = IsProcessAlive(process);
+        ulong liveStartKey = 0;
+        DateTimeOffset? liveStart = null;
+        if (captureLaunchIdentity && isAliveNow
+            && GuestSystemNative.GetProcessTimes(process, out GuestSystemNative.NativeFileTime created, out _, out _, out _)
+            && created.ToInt64() is > 0 and <= MaxValidFileTimeTicks)
+        {
+            liveStartKey = Hooks.ApiHookInjector.TryQueryProcessStartKey(process.DangerousGetHandle());
+            if (liveStartKey != 0)
+            {
+                liveStart = ConvertFileTimeTimestamp(created.ToInt64());
+            }
+        }
+
         string? liveCommandLine = string.IsNullOrWhiteSpace(commandLine) && isAliveNow
             ? GuestSystemNative.TryQueryProcessCommandLine(processId)
             : null;
@@ -822,6 +842,10 @@ public sealed partial class KernelTelemetryCollector
             {
                 targetKey = priorSnapshot.ProcessStartKey;
             }
+            else if (liveStartKey != 0 && priorSnapshot is null)
+            {
+                targetKey = liveStartKey;
+            }
 
             int knownParentPid = overrideParentPid > 0
                 ? overrideParentPid
@@ -832,7 +856,7 @@ public sealed partial class KernelTelemetryCollector
 
             ulong effectiveStartKey = existing?.ProcessStartKey is > 0
                 ? existing.ProcessStartKey
-                : (priorSnapshot?.ProcessStartKey ?? 0ul);
+                : (priorSnapshot?.ProcessStartKey ?? (existing is null ? liveStartKey : 0ul));
             ulong effectiveParentStartKey = existing?.ParentProcessStartKey is > 0
                 ? existing.ParentProcessStartKey
                 : (priorSnapshot?.ParentProcessStartKey ?? 0ul);
@@ -943,7 +967,7 @@ public sealed partial class KernelTelemetryCollector
             else
             {
                 EvictOldestProcessIfNeededLocked(targetKey);
-                DateTimeOffset startedAt = priorSnapshot?.StartedAtUtc ?? now;
+                DateTimeOffset startedAt = priorSnapshot?.StartedAtUtc ?? liveStart ?? now;
                 DateTimeOffset? exitedAt = alive ? null : priorSnapshot?.ExitedAtUtc ?? now;
 
                 _processesByInstanceKey[targetKey] = new TelemetryProcessRecord(
@@ -988,7 +1012,7 @@ public sealed partial class KernelTelemetryCollector
 
                 _activeInstanceKeyByPid[processId] = targetKey;
                 _activeStartKeyByPid[processId] = effectiveStartKey;
-                _ = _recentlyExitedTrackedPids.Remove(processId);
+                _ = _recentlyExitedTrackedPids.TryRemove(processId, out _);
                 _ = _recentlyExitedHeadlessExecPids.Remove(processId);
                 if (!suppressLateAttach && !wasAlreadyTracked && !IsNoisyOrInfraProcess(effectiveImageName))
                 {
@@ -1208,7 +1232,6 @@ public sealed partial class KernelTelemetryCollector
                 _ = _aliveTrackedPids.Remove(processId);
                 bool wasHeadlessExec = _headlessExecTrackedPids.Remove(processId);
                 bool wasTracked = _trackedPids.Remove(processId);
-                RemoveTrackedPid(processId);
                 _ = _explorerPids.Remove(processId);
                 _ = _activeInstanceKeyByPid.Remove(processId);
                 _ = _activeStartKeyByPid.Remove(processId);
@@ -1223,6 +1246,8 @@ public sealed partial class KernelTelemetryCollector
                     }
                 }
 
+                // Publish the exit before retiring the active bit seen by the Bulk callback.
+                RemoveTrackedPid(processId);
                 if (_aliveTrackedPids.Count == 0 || CountNonExecAliveTrackedPidsLocked() == 0)
                 {
                     signaledZero = true;
@@ -1411,6 +1436,15 @@ public sealed partial class KernelTelemetryCollector
 
         lock (_stateLock)
         {
+            // Polling or a headless job completion can close the exact generation
+            // before its buffered ProcessStart arrives. Keep the recorded exit.
+            if (processStartKey != 0
+                && _processesByInstanceKey.TryGetValue(processStartKey, out TelemetryProcessRecord? closed)
+                && closed.ProcessId == processId && !closed.IsAlive)
+            {
+                return false;
+            }
+
             if (string.IsNullOrWhiteSpace(packageFullName)
                 && _packageByPid.TryGetValue(processId, out string? mappedPackage))
             {
@@ -1445,7 +1479,16 @@ public sealed partial class KernelTelemetryCollector
                     // Migrate early pre-ETW promoted record (created with synthetic key) to real StartKey.
                     if (_processesByInstanceKey.Remove(previousActiveKey, out TelemetryProcessRecord? earlyRec))
                     {
-                        _processesByInstanceKey[instanceKey] = earlyRec with { ProcessStartKey = processStartKey };
+                        // Promotion time can be later than the first kernel event. Once
+                        // the real key is known, use the kernel's start boundary.
+                        _processesByInstanceKey[instanceKey] = earlyRec with
+                        {
+                            ProcessStartKey = processStartKey,
+                            StartedAtUtc = startedAtUtc ?? earlyRec.StartedAtUtc,
+                            ProvisionalStartUtc = earlyRec.IsTrackedRoot && earlyRec.IsAlive
+                                && earlyRec.ExitedAtUtc is null && startedAtUtc < earlyRec.StartedAtUtc
+                                ? earlyRec.StartedAtUtc : null,
+                        };
                         _processesDirty = true;
                     }
 
@@ -1485,7 +1528,7 @@ public sealed partial class KernelTelemetryCollector
                 // If processId exited earlier and is now reused:
                 // - Always drop stale PID-keyed recentlyExited and child-link state when PID is reused
                 //   so unrelated new incarnations don't borrow the old PID's parent status or children.
-                bool hadExitedParent = _recentlyExitedTrackedPids.Remove(processId);
+                bool hadExitedParent = _recentlyExitedTrackedPids.TryRemove(processId, out _);
                 _ = _recentlyExitedHeadlessExecPids.Remove(processId);
                 bool wasStopped = _stoppedPids.Remove(processId);
                 bool hadUntrackedExit = _knownUntrackedMetadata.Remove(processId, out UntrackedProcessSnapshot? priorSnapshot)
@@ -2557,7 +2600,7 @@ public sealed partial class KernelTelemetryCollector
 
     private void PruneExpiredExitedParentsLocked()
     {
-        if (_recentlyExitedTrackedPids.Count > 0)
+        if (!_recentlyExitedTrackedPids.IsEmpty)
         {
             List<int>? expiredExitedPids = null;
             foreach (KeyValuePair<int, ExitedTrackedParent> entry in _recentlyExitedTrackedPids)
@@ -2574,7 +2617,7 @@ public sealed partial class KernelTelemetryCollector
                 for (int i = 0; i < expiredExitedPids.Count; i++)
                 {
                     int expiredPid = expiredExitedPids[i];
-                    _ = _recentlyExitedTrackedPids.Remove(expiredPid);
+                    _ = _recentlyExitedTrackedPids.TryRemove(expiredPid, out _);
                     _ = _recentlyExitedHeadlessExecPids.Remove(expiredPid);
                     if (!_aliveTrackedPids.Contains(expiredPid))
                     {
@@ -2905,7 +2948,7 @@ public sealed partial class KernelTelemetryCollector
         RemoveTrackedPid(pid);
         _ = _aliveTrackedPids.Remove(pid);
         _ = _headlessExecTrackedPids.Remove(pid);
-        _ = _recentlyExitedTrackedPids.Remove(pid);
+        _ = _recentlyExitedTrackedPids.TryRemove(pid, out _);
         _ = _recentlyExitedHeadlessExecPids.Remove(pid);
         _ = _stoppedPids.Remove(pid);
         _ = _explorerPids.Remove(pid);
@@ -2933,7 +2976,7 @@ public sealed partial class KernelTelemetryCollector
             _ = _trackedPids.Remove(pid);
             RemoveTrackedPid(pid);
             _ = _aliveTrackedPids.Remove(pid);
-            _ = _recentlyExitedTrackedPids.Remove(pid);
+            _ = _recentlyExitedTrackedPids.TryRemove(pid, out _);
             _ = _stoppedPids.Remove(pid);
             _ = _explorerPids.Remove(pid);
             _ = _processNameCache.TryRemove(pid, out _);

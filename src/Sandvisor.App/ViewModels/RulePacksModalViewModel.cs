@@ -144,6 +144,7 @@ public sealed partial class RulePackRowViewModel : ObservableObject
             "monitoring" => Loc.Instance.RulePacksPackMonitoringName,
             "hooks" => Loc.Instance.RulePacksPackHooksName,
             "specific" => Loc.Instance.RulePacksPackSpecificName,
+            "workflows" => Loc.Instance.RulePacksPackWorkflowsName,
             _ => info.Name,
         };
     }
@@ -164,6 +165,7 @@ public sealed partial class RulePackRowViewModel : ObservableObject
             "monitoring" => Loc.Instance.RulePacksPackMonitoringTip,
             "hooks" => Loc.Instance.RulePacksPackHooksTip,
             "specific" => Loc.Instance.RulePacksPackSpecificTip,
+            "workflows" => Loc.Instance.RulePacksPackWorkflowsTip,
             _ => !string.IsNullOrWhiteSpace(info.Description) ? info.Description : info.Name,
         };
     }
