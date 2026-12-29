@@ -1617,6 +1617,21 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AppsHiddenRestoreAllAction => GetApp("Apps.HiddenRestoreAllAction");
     public string AppsAllHiddenEmptyTitle => GetApp("Apps.AllHiddenEmptyTitle");
     public string AppsToastHiddenBody => GetApp("Apps.ToastHiddenBody");
+    public string SandboxesMenuOpenInInspector => GetApp("Sandboxes.MenuOpenInInspector");
+    public string LibraryMenuManageSoftware => GetApp("Library.MenuManageSoftware");
+    public string ActivityMenuCopyEntry => GetApp("Activity.MenuCopyEntry");
+    public string InspectorMenuCopyPath => GetApp("Inspector.MenuCopyPath");
+    public string InspectorMenuCopyCommandLine => GetApp("Inspector.MenuCopyCommandLine");
+    public string InspectorMenuCopyKeyPath => GetApp("Inspector.MenuCopyKeyPath");
+    public string InspectorMenuCopyDestination => GetApp("Inspector.MenuCopyDestination");
+    public string InspectorMenuCopyApiCall => GetApp("Inspector.MenuCopyApiCall");
+    public string InspectorMenuCopySummary => GetApp("Inspector.MenuCopySummary");
+    public string InspectorMenuCopySha256 => GetApp("Inspector.MenuCopySha256");
+    public string InspectorMenuFilterByProcess => GetApp("Inspector.MenuFilterByProcess");
+    public string InspectorMenuViewProcessFiles => GetApp("Inspector.MenuViewProcessFiles");
+    public string InspectorMenuViewProcessNetwork => GetApp("Inspector.MenuViewProcessNetwork");
+    public string InspectorMenuViewProcessApi => GetApp("Inspector.MenuViewProcessApi");
+    public string InspectorMenuExtractArtifact => GetApp("Inspector.MenuExtractArtifact");
 
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 

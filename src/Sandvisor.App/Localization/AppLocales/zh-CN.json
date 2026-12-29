@@ -1726,5 +1726,20 @@
   "Update.NotesSectionPerformance": "性能",
   "Update.NotesSectionFixed": "修复",
   "Update.NotesSectionSecurity": "安全",
-  "Update.NotesSectionGeneral": "更新内容"
+  "Update.NotesSectionGeneral": "更新内容",
+  "Sandboxes.MenuOpenInInspector": "在行为监视中打开",
+  "Library.MenuManageSoftware": "管理软件…",
+  "Activity.MenuCopyEntry": "复制此记录",
+  "Inspector.MenuCopyPath": "复制路径",
+  "Inspector.MenuCopyCommandLine": "复制命令行",
+  "Inspector.MenuCopyKeyPath": "复制注册表路径",
+  "Inspector.MenuCopyDestination": "复制目标地址",
+  "Inspector.MenuCopyApiCall": "复制 API 调用",
+  "Inspector.MenuCopySummary": "复制摘要",
+  "Inspector.MenuCopySha256": "复制 SHA-256",
+  "Inspector.MenuFilterByProcess": "按此进程筛选",
+  "Inspector.MenuViewProcessFiles": "查看进程文件事件",
+  "Inspector.MenuViewProcessNetwork": "查看进程网络事件",
+  "Inspector.MenuViewProcessApi": "查看进程 API 调用",
+  "Inspector.MenuExtractArtifact": "提取衍生物"
 }

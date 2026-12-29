@@ -6468,7 +6468,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // 1b. Imperative shared ContextMenu on stopped Overview specimen allocates lazily on right-click,
             //     executes Open command cleanly, closes, and releases on detach.
             InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(inspectorView);
-            Assert.Null(overviewView.StoppedContextMenuForTesting);
+            Assert.Null(overviewView.ActiveContextMenuForTesting);
             Button stoppedSpecimenButton = Assert.IsType<Button>(
                 overviewView.GetVisualDescendants()
                     .OfType<Button>()
@@ -6477,7 +6477,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             stoppedSpecimenButton.RaiseEvent(new ContextRequestedEventArgs());
             PumpUi(window);
 
-            ContextMenu openedMenu = Assert.IsType<ContextMenu>(overviewView.StoppedContextMenuForTesting);
+            ContextMenu openedMenu = Assert.IsType<ContextMenu>(overviewView.ActiveContextMenuForTesting);
             Assert.True(openedMenu.IsOpen);
             MenuItem openMenuItem = Assert.IsType<MenuItem>(openedMenu.Items.Cast<object>().First());
             openMenuItem.RaiseEvent(new global::Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
@@ -6648,7 +6648,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             Assert.Empty(window.GetVisualDescendants().OfType<InspectorView>());
             Assert.Empty(window.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
-            Assert.Null(overviewView.StoppedContextMenuForTesting);
+            Assert.Null(overviewView.ActiveContextMenuForTesting);
             Assert.Empty(viewModel.Inspector.PagedFiles);
             Assert.Empty(viewModel.Inspector.PagedRegistry);
             Assert.Empty(viewModel.Inspector.GraphModel.Nodes);

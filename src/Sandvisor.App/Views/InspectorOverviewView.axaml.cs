@@ -6,35 +6,30 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Sandvisor.App.Localization;
 using Sandvisor.App.ViewModels;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Views;
 
 public sealed partial class InspectorOverviewView : UserControl
 {
+    private readonly ContextMenuSession _contextMenuSession;
     private InspectorViewModel? _wiredViewModel;
     private bool _lastPressHadShift;
     private bool _suppressNextStoppedSpecimenClick;
 
-    private ContextMenu? _stoppedContextMenu;
-    private MenuItem? _menuOpenItem;
-    private MenuItem? _menuExtractItem;
-    private MenuItem? _menuExportReportItem;
-    private MenuItem? _menuRenameItem;
-    private MenuItem? _menuDeleteItem;
-    private InspectorSandboxOption? _contextMenuTargetOption;
-
-    internal ContextMenu? StoppedContextMenuForTesting => _stoppedContextMenu;
+    internal ContextMenu? ActiveContextMenuForTesting => _contextMenuSession.ActiveMenu;
 
     public InspectorOverviewView()
     {
         InitializeComponent();
+        _contextMenuSession = new ContextMenuSession(this);
         DataContextChanged += OnDataContextChanged;
         AddHandler(PointerPressedEvent, OnOverviewTunnelPointerPressed, RoutingStrategies.Tunnel);
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        CloseAndReleaseContextMenu();
+        _contextMenuSession.Close();
         if (_wiredViewModel is not null)
         {
             _wiredViewModel.InlineRenameStarted -= OnInlineRenameStarted;
@@ -97,6 +92,72 @@ public sealed partial class InspectorOverviewView : UserControl
         }
     }
 
+    private void OnSpecimenContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        if (ContextMenuFactory.IsInsideTextBox(e.Source))
+        {
+            return;
+        }
+
+        if (sender is not Button { DataContext: InspectorSandboxOption option } button
+            || DataContext is not InspectorViewModel vm)
+        {
+            return;
+        }
+
+        if (option.IsRenaming)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (option.IsRunning && vm.IsOverviewEditMode)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        var items = new List<object>(6)
+        {
+            ContextMenuFactory.CreateItem(
+                Loc.Instance.InspectorMenuOpen,
+                IconKind.ExternalLink,
+                () => vm.OpenSandboxDetailCommand.Execute(option)),
+            ContextMenuFactory.CreateItem(
+                Loc.Instance.InspectorMenuExtractArtifacts,
+                IconKind.Download,
+                () => vm.ExtractSingleOverviewArtifactsCommand.Execute(option),
+                isEnabled: vm.ExtractSingleOverviewArtifactsCommand.CanExecute(option)),
+            ContextMenuFactory.CreateItem(
+                Loc.Instance.InspectorExportReportButton,
+                IconKind.FileText,
+                () => vm.ExportSingleOverviewReportCommand.Execute(option),
+                isEnabled: vm.ExportSingleOverviewReportCommand.CanExecute(option)),
+        };
+
+        if (!option.IsRunning)
+        {
+            if (option.CanRenameArchived)
+            {
+                items.Add(ContextMenuFactory.CreateItem(
+                    Loc.Instance.InspectorMenuRename,
+                    IconKind.Edit,
+                    () => vm.BeginInlineRenameCommand.Execute(option),
+                    isEnabled: !vm.IsBusyHistoryAction));
+            }
+
+            ContextMenuFactory.AddSeparatorIfNeeded(items);
+            items.Add(ContextMenuFactory.CreateItem(
+                option.DeleteMenuLabel,
+                IconKind.Trash,
+                () => vm.RequestDeleteSingleOverviewCommand.Execute(option),
+                isDanger: true,
+                isEnabled: !vm.IsBusyHistoryAction));
+        }
+
+        _contextMenuSession.Show(button, e, items);
+    }
+
     private void OnStoppedSpecimenClick(object? sender, RoutedEventArgs e)
     {
         if (_suppressNextStoppedSpecimenClick)
@@ -113,120 +174,6 @@ public sealed partial class InspectorOverviewView : UserControl
             _lastPressHadShift = false;
             vm.HandleStoppedSpecimenActivated(option, shiftHeld);
         }
-    }
-
-    private void OnStoppedSpecimenContextRequested(object? sender, ContextRequestedEventArgs e)
-    {
-        if (sender is not Button { DataContext: InspectorSandboxOption option } button
-            || DataContext is not InspectorViewModel)
-        {
-            return;
-        }
-
-        EnsureStoppedContextMenu();
-        _contextMenuTargetOption = option;
-
-        Loc loc = Loc.Instance;
-        _menuOpenItem!.Header = loc.InspectorMenuOpen;
-        _menuExtractItem!.Header = loc.InspectorMenuExtractArtifacts;
-        _menuExtractItem.IsEnabled = option.HasExtractableArtifacts;
-        _menuExportReportItem!.Header = loc.InspectorExportReportButton;
-        _menuRenameItem!.Header = loc.InspectorMenuRename;
-        _menuRenameItem.IsVisible = option.CanRenameArchived;
-        _menuDeleteItem!.Header = option.DeleteMenuLabel;
-
-        _stoppedContextMenu!.Open(button);
-        e.Handled = true;
-    }
-
-    private void EnsureStoppedContextMenu()
-    {
-        if (_stoppedContextMenu is not null)
-        {
-            return;
-        }
-
-        _menuOpenItem = new MenuItem();
-        _menuOpenItem.Click += (_, _) =>
-        {
-            if (_contextMenuTargetOption is { } target && DataContext is InspectorViewModel vm)
-            {
-                vm.OpenSandboxDetailCommand.Execute(target);
-            }
-        };
-
-        _menuExtractItem = new MenuItem();
-        _menuExtractItem.Click += (_, _) =>
-        {
-            if (_contextMenuTargetOption is { } target && DataContext is InspectorViewModel vm)
-            {
-                vm.ExtractSingleOverviewArtifactsCommand.Execute(target);
-            }
-        };
-
-        _menuExportReportItem = new MenuItem();
-        _menuExportReportItem.Click += (_, _) =>
-        {
-            if (_contextMenuTargetOption is { } target && DataContext is InspectorViewModel vm)
-            {
-                vm.ExportSingleOverviewReportCommand.Execute(target);
-            }
-        };
-
-        _menuRenameItem = new MenuItem();
-        _menuRenameItem.Click += (_, _) =>
-        {
-            if (_contextMenuTargetOption is { } target && DataContext is InspectorViewModel vm)
-            {
-                vm.BeginInlineRenameCommand.Execute(target);
-            }
-        };
-
-        _menuDeleteItem = new MenuItem();
-        _menuDeleteItem.Classes.Add("DangerMenuItem");
-        _menuDeleteItem.Click += (_, _) =>
-        {
-            if (_contextMenuTargetOption is { } target && DataContext is InspectorViewModel vm)
-            {
-                vm.RequestDeleteSingleOverviewCommand.Execute(target);
-            }
-        };
-
-        _stoppedContextMenu = new ContextMenu
-        {
-            ItemsSource = new object[]
-            {
-                _menuOpenItem,
-                _menuExtractItem,
-                _menuExportReportItem,
-                _menuRenameItem,
-                new Separator(),
-                _menuDeleteItem,
-            },
-        };
-        _stoppedContextMenu.Closed += OnStoppedContextMenuClosed;
-    }
-
-    private void OnStoppedContextMenuClosed(object? sender, RoutedEventArgs e)
-    {
-        _contextMenuTargetOption = null;
-    }
-
-    private void CloseAndReleaseContextMenu()
-    {
-        if (_stoppedContextMenu is not null)
-        {
-            _stoppedContextMenu.Closed -= OnStoppedContextMenuClosed;
-            _stoppedContextMenu.Close();
-            _stoppedContextMenu = null;
-        }
-
-        _menuOpenItem = null;
-        _menuExtractItem = null;
-        _menuExportReportItem = null;
-        _menuRenameItem = null;
-        _menuDeleteItem = null;
-        _contextMenuTargetOption = null;
     }
 
     private void OnInlineRenameStarted(InspectorSandboxOption option)

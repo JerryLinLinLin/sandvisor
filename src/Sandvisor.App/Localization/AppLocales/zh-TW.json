@@ -1726,5 +1726,20 @@
   "Update.NotesSectionPerformance": "效能",
   "Update.NotesSectionFixed": "修正",
   "Update.NotesSectionSecurity": "安全性",
-  "Update.NotesSectionGeneral": "更新內容"
+  "Update.NotesSectionGeneral": "更新內容",
+  "Sandboxes.MenuOpenInInspector": "在行為監視中開啟",
+  "Library.MenuManageSoftware": "管理軟體…",
+  "Activity.MenuCopyEntry": "複製此紀錄",
+  "Inspector.MenuCopyPath": "複製路徑",
+  "Inspector.MenuCopyCommandLine": "複製命令列",
+  "Inspector.MenuCopyKeyPath": "複製登錄路徑",
+  "Inspector.MenuCopyDestination": "複製目標位址",
+  "Inspector.MenuCopyApiCall": "複製 API 呼叫",
+  "Inspector.MenuCopySummary": "複製摘要",
+  "Inspector.MenuCopySha256": "複製 SHA-256",
+  "Inspector.MenuFilterByProcess": "依此處理程序篩選",
+  "Inspector.MenuViewProcessFiles": "檢視處理程序檔案事件",
+  "Inspector.MenuViewProcessNetwork": "檢視處理程序網路事件",
+  "Inspector.MenuViewProcessApi": "檢視處理程序 API 呼叫",
+  "Inspector.MenuExtractArtifact": "擷取衍生物"
 }

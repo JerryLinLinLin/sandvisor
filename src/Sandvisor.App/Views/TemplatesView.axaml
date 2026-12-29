@@ -165,12 +165,13 @@
         </Grid>
       </Border>
 
-      <ItemsControl ItemsSource="{Binding Templates}">
+      <ItemsControl x:Name="TemplatesItemsControl" ItemsSource="{Binding Templates}">
         <ItemsControl.ItemTemplate>
           <DataTemplate x:DataType="vm:TemplateItemViewModel">
             <Border Classes="FlatRow"
                     Classes.Dimmed="{Binding IsDimmed}"
-                    Classes.HighlightBusy="{Binding IsActiveHighlight}">
+                    Classes.HighlightBusy="{Binding IsActiveHighlight}"
+                    ContextRequested="OnTemplateRowContextRequested">
               <Grid ColumnDefinitions="*,16,224,16,206">
                 <!-- Col 0: Dot + Name + Single Clean Subtitle -->
                 <Grid Grid.Column="0" ColumnDefinitions="Auto,*" VerticalAlignment="Center">
