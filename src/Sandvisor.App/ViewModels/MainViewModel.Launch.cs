@@ -336,9 +336,9 @@ public sealed partial class MainViewModel
                     IsOnboardingActive = false;
                 }
 
-                if (HasStatusPopoverUpdateCard)
+                if (HasUpdateModalCandidate)
                 {
-                    IsStatusPopoverOpen = true;
+                    OpenUpdateModal();
                 }
                 else
                 {
@@ -364,7 +364,15 @@ public sealed partial class MainViewModel
                     return;
                 }
 
-                await RequestRestartToUpdateAsync();
+                if (_updateState.Phase == UpdatePhase.ReadyToRestart)
+                {
+                    OpenUpdateModal();
+                }
+                else
+                {
+                    await RequestRestartToUpdateAsync();
+                }
+
                 return;
             }
 

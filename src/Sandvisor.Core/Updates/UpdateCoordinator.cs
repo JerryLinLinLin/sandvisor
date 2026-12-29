@@ -40,6 +40,7 @@ public sealed class UpdateCoordinator : IDisposable
 {
     public const string DevFeedBaseUrlEnvVar = "SANDVISOR_UPDATE_FEED_BASE_URL";
     public const string DevDownloadBaseUrlEnvVar = "SANDVISOR_UPDATE_DOWNLOAD_BASE_URL";
+    public const string DevReleaseApiBaseUrlEnvVar = "SANDVISOR_UPDATE_RELEASE_API_BASE_URL";
     public const string DevAllowUnsignedEnvVar = "SANDVISOR_ALLOW_UNSIGNED_UPDATE_TEST";
 
     private const string UninstallRegistryPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor";
@@ -78,7 +79,9 @@ public sealed class UpdateCoordinator : IDisposable
     private readonly IDiagnosticSink? _diagnosticSink;
 
     private readonly SemaphoreSlim _operationGate = new(1, 1);
+    private readonly SemaphoreSlim _releaseNotesGate = new(1, 1);
     private readonly Lock _stateLock = new();
+    private readonly Dictionary<string, ReleaseNotesFetchResult> _releaseNotesCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _scheduleTimer;
     private readonly CancellationTokenSource _disposeCts = new();
 
@@ -174,7 +177,8 @@ public sealed class UpdateCoordinator : IDisposable
             _feedClient = new UpdateFeedClient(
                 feedBaseUrl: Environment.GetEnvironmentVariable(DevFeedBaseUrlEnvVar),
                 downloadBaseUrl: Environment.GetEnvironmentVariable(DevDownloadBaseUrlEnvVar),
-                allowInsecureLoopbackForTesting: true);
+                allowInsecureLoopbackForTesting: true,
+                releaseApiBaseUrl: Environment.GetEnvironmentVariable(DevReleaseApiBaseUrlEnvVar));
         }
         else
         {
@@ -584,7 +588,13 @@ public sealed class UpdateCoordinator : IDisposable
                 // Already staged & verified on disk (e.g., reused across channel switch or restart).
                 if (stagedMatchesTarget)
                 {
-                    _persistedState = _persistedState with { StagedChannel = channel };
+                    string? effectiveStagedNotes = ResolveCachedOrManifestReleaseNotes(manifest.Version, manifest.ReleaseNotes);
+                    _persistedState = _persistedState with
+                    {
+                        StagedChannel = channel,
+                        StagedPublishedAtUtc = manifest.PublishedAtUtc != default ? manifest.PublishedAtUtc : _persistedState.StagedPublishedAtUtc,
+                        StagedReleaseNotes = effectiveStagedNotes ?? _persistedState.StagedReleaseNotes,
+                    };
                     PersistStateBestEffort(_persistedState);
                     UpdateStateSnapshot readySnap = BuildManifestSnapshot(UpdatePhase.ReadyToRestart, manifest) with
                     {
@@ -850,6 +860,7 @@ public sealed class UpdateCoordinator : IDisposable
                             stageOutcome.ErrorMessage ?? "Update package verification and staging failed.");
                     }
 
+                    string? effectiveNotes = ResolveCachedOrManifestReleaseNotes(manifest.Version, manifest.ReleaseNotes);
                     _persistedState = _persistedState with
                     {
                         StagedVersion = manifest.Version,
@@ -859,6 +870,8 @@ public sealed class UpdateCoordinator : IDisposable
                         StagedSizeBytes = manifest.Asset.SizeBytes,
                         StagedMinBaseImageFormatVersion = manifest.MinimumSupportedBaseImageFormatVersion,
                         StagedMinTemplateEnvironmentVersion = manifest.MinimumSupportedTemplateEnvironmentVersion,
+                        StagedPublishedAtUtc = manifest.PublishedAtUtc != default ? manifest.PublishedAtUtc : _persistedState.StagedPublishedAtUtc,
+                        StagedReleaseNotes = effectiveNotes,
                     };
                     PersistStateBestEffort(_persistedState);
 
@@ -942,6 +955,148 @@ public sealed class UpdateCoordinator : IDisposable
     public void CancelDownload()
     {
         CancelActiveDownloadCore();
+    }
+
+    public async Task<UpdateStateSnapshot> EnsureReleaseNotesLoadedAsync(CancellationToken cancellationToken = default)
+    {
+        if (IsDisposed || !_isSupportedInstall)
+        {
+            return CurrentSnapshot;
+        }
+
+        UpdateStateSnapshot initial = CurrentSnapshot;
+        if (string.IsNullOrWhiteSpace(initial.TargetVersion)
+            || !string.IsNullOrWhiteSpace(initial.ReleaseNotes))
+        {
+            return initial;
+        }
+
+        string targetVersion = initial.TargetVersion;
+
+        CancellationTokenSource? linkedCts = TryCreateLinkedDisposeCts(cancellationToken);
+        if (linkedCts is null)
+        {
+            return CurrentSnapshot;
+        }
+
+        using (linkedCts)
+        {
+            CancellationToken ct = linkedCts.Token;
+            if (!await TryEnterGateAsync(_releaseNotesGate, ct).ConfigureAwait(false))
+            {
+                return CurrentSnapshot;
+            }
+
+            try
+            {
+                UpdateStateSnapshot current = CurrentSnapshot;
+                if (!string.Equals(current.TargetVersion, targetVersion, StringComparison.OrdinalIgnoreCase)
+                    || !string.IsNullOrWhiteSpace(current.ReleaseNotes))
+                {
+                    return current;
+                }
+
+                ReleaseNotesFetchResult? fetched = null;
+                lock (_stateLock)
+                {
+                    _ = _releaseNotesCache.TryGetValue(targetVersion, out fetched);
+                }
+
+                if (fetched is null)
+                {
+                    fetched = await _feedClient.FetchReleaseNotesFallbackAsync(targetVersion, ct)
+                        .ConfigureAwait(false);
+                    if (fetched is not null && !string.IsNullOrWhiteSpace(fetched.ReleaseNotes))
+                    {
+                        lock (_stateLock)
+                        {
+                            _releaseNotesCache[targetVersion] = fetched;
+                        }
+                    }
+                }
+
+                if (fetched is null || string.IsNullOrWhiteSpace(fetched.ReleaseNotes))
+                {
+                    return CurrentSnapshot;
+                }
+
+                UpdateStateSnapshot? updatedSnapshot = null;
+                DateTimeOffset? resolvedPublishedAt = null;
+                lock (_stateLock)
+                {
+                    if (string.Equals(_currentSnapshot.TargetVersion, targetVersion, StringComparison.OrdinalIgnoreCase)
+                        && string.IsNullOrWhiteSpace(_currentSnapshot.ReleaseNotes))
+                    {
+                        resolvedPublishedAt = _currentSnapshot.PublishedAtUtc ?? fetched.PublishedAtUtc;
+                        _currentSnapshot = _currentSnapshot with
+                        {
+                            ReleaseNotes = fetched.ReleaseNotes,
+                            PublishedAtUtc = resolvedPublishedAt,
+                        };
+                        updatedSnapshot = _currentSnapshot;
+                    }
+                }
+
+                // Persist staged release notes only when _operationGate is uncontended so _operationGate
+                // remains the sole writer to _persistedState and updater-state.json. If a download is
+                // currently in flight, it will read _releaseNotesCache when staging completes.
+                if (updatedSnapshot is not null && !IsDisposed)
+                {
+                    bool acquiredOpGate = false;
+                    try
+                    {
+                        acquiredOpGate = await _operationGate.WaitAsync(0, ct).ConfigureAwait(false);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+
+                    if (acquiredOpGate)
+                    {
+                        try
+                        {
+                            if (!IsDisposed
+                                && string.Equals(_persistedState.StagedVersion, targetVersion, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _persistedState = _persistedState with
+                                {
+                                    StagedReleaseNotes = fetched.ReleaseNotes,
+                                    StagedPublishedAtUtc = _persistedState.StagedPublishedAtUtc ?? resolvedPublishedAt,
+                                };
+                                PersistStateBestEffort(_persistedState);
+                            }
+                        }
+                        finally
+                        {
+                            ReleaseOperationGateSafe();
+                        }
+                    }
+
+                    // Only raise StateChanged if _currentSnapshot has not already advanced to a newer
+                    // phase/progress snapshot (which already read _releaseNotesCache and raised StateChanged).
+                    bool stillCurrent;
+                    lock (_stateLock)
+                    {
+                        stillCurrent = ReferenceEquals(_currentSnapshot, updatedSnapshot);
+                    }
+
+                    if (stillCurrent)
+                    {
+                        RaiseStateChanged(updatedSnapshot);
+                    }
+                }
+
+                return CurrentSnapshot;
+            }
+            catch (OperationCanceledException)
+            {
+                return CurrentSnapshot;
+            }
+            finally
+            {
+                ReleaseGateSafe(_releaseNotesGate);
+            }
+        }
     }
 
     public async Task<UpdateStateSnapshot> SkipCurrentUpdateAsync(CancellationToken cancellationToken = default)
@@ -1239,19 +1394,37 @@ public sealed class UpdateCoordinator : IDisposable
         {
         }
 
-        // Wait briefly for any in-flight operation to release the gate before disposing primitives.
-        bool drained = false;
+        // Wait briefly for any in-flight operation to release the gates before disposing primitives.
+        bool opDrained = false;
+        bool notesDrained = false;
         try
         {
-            drained = _operationGate.Wait(TimeSpan.FromMilliseconds(500));
+            opDrained = _operationGate.Wait(TimeSpan.FromMilliseconds(500));
         }
         catch (ObjectDisposedException)
         {
         }
 
-        if (drained)
+        try
+        {
+            notesDrained = _releaseNotesGate.Wait(TimeSpan.FromMilliseconds(500));
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        if (opDrained)
         {
             _operationGate.Dispose();
+        }
+
+        if (notesDrained)
+        {
+            _releaseNotesGate.Dispose();
+        }
+
+        if (opDrained && notesDrained)
+        {
             _disposeCts.Dispose();
         }
     }
@@ -1300,7 +1473,12 @@ public sealed class UpdateCoordinator : IDisposable
         }
     }
 
-    private async Task<bool> TryEnterOperationGateAsync(CancellationToken cancellationToken)
+    private Task<bool> TryEnterOperationGateAsync(CancellationToken cancellationToken)
+    {
+        return TryEnterGateAsync(_operationGate, cancellationToken);
+    }
+
+    private async Task<bool> TryEnterGateAsync(SemaphoreSlim gate, CancellationToken cancellationToken)
     {
         if (IsDisposed)
         {
@@ -1309,10 +1487,10 @@ public sealed class UpdateCoordinator : IDisposable
 
         try
         {
-            await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             if (IsDisposed)
             {
-                ReleaseOperationGateSafe();
+                ReleaseGateSafe(gate);
                 return false;
             }
 
@@ -1326,9 +1504,14 @@ public sealed class UpdateCoordinator : IDisposable
 
     private void ReleaseOperationGateSafe()
     {
+        ReleaseGateSafe(_operationGate);
+    }
+
+    private static void ReleaseGateSafe(SemaphoreSlim gate)
+    {
         try
         {
-            _operationGate.Release();
+            gate.Release();
         }
         catch (ObjectDisposedException)
         {
@@ -1425,6 +1608,8 @@ public sealed class UpdateCoordinator : IDisposable
                 MinimumSupportedBaseImageFormatVersion: _persistedState.StagedMinBaseImageFormatVersion,
                 MinimumSupportedTemplateEnvironmentVersion: _persistedState.StagedMinTemplateEnvironmentVersion,
                 ReleaseNotesUrl: UpdateFeedClient.BuildReleaseNotesUrl(stagedVer.NormalizedString),
+                PublishedAtUtc: _persistedState.StagedPublishedAtUtc,
+                ReleaseNotes: UpdateReleaseNotesParser.SanitizeRawNotes(_persistedState.StagedReleaseNotes),
                 StagedInstallerPath: _persistedState.StagedInstallerPath,
                 StagedSha256: _persistedState.StagedSha256,
                 LastCheckedUtc: _persistedState.LastCheckedUtc,
@@ -1456,6 +1641,10 @@ public sealed class UpdateCoordinator : IDisposable
     private UpdateStateSnapshot BuildManifestSnapshot(UpdatePhase phase, UpdateManifest manifest)
     {
         bool isPre = SemVer2.TryParseStrict(manifest.Version, out SemVer2 parsed) && parsed.IsPrerelease;
+        string? effectiveNotes = ResolveCachedOrManifestReleaseNotes(manifest.Version, manifest.ReleaseNotes);
+        DateTimeOffset? publishedAt = manifest.PublishedAtUtc != default
+            ? manifest.PublishedAtUtc
+            : ResolveCachedPublishedAtUtc(manifest.Version);
         return BuildBaseSnapshot(phase) with
         {
             TargetVersion = manifest.Version,
@@ -1464,7 +1653,53 @@ public sealed class UpdateCoordinator : IDisposable
             MinimumSupportedBaseImageFormatVersion = manifest.MinimumSupportedBaseImageFormatVersion,
             MinimumSupportedTemplateEnvironmentVersion = manifest.MinimumSupportedTemplateEnvironmentVersion,
             ReleaseNotesUrl = UpdateFeedClient.BuildReleaseNotesUrl(manifest.Version),
+            PublishedAtUtc = publishedAt,
+            ReleaseNotes = effectiveNotes,
         };
+    }
+
+    private string? ResolveCachedOrManifestReleaseNotes(string version, string? manifestNotes)
+    {
+        string? sanitizedManifest = UpdateReleaseNotesParser.SanitizeRawNotes(manifestNotes);
+        if (sanitizedManifest is not null)
+        {
+            return sanitizedManifest;
+        }
+
+        lock (_stateLock)
+        {
+            if (_releaseNotesCache.TryGetValue(version, out ReleaseNotesFetchResult? cached)
+                && !string.IsNullOrWhiteSpace(cached.ReleaseNotes))
+            {
+                return cached.ReleaseNotes;
+            }
+
+            if (string.Equals(_persistedState.StagedVersion, version, StringComparison.OrdinalIgnoreCase))
+            {
+                return UpdateReleaseNotesParser.SanitizeRawNotes(_persistedState.StagedReleaseNotes);
+            }
+        }
+
+        return null;
+    }
+
+    private DateTimeOffset? ResolveCachedPublishedAtUtc(string version)
+    {
+        lock (_stateLock)
+        {
+            if (_releaseNotesCache.TryGetValue(version, out ReleaseNotesFetchResult? cached)
+                && cached.PublishedAtUtc.HasValue)
+            {
+                return cached.PublishedAtUtc;
+            }
+
+            if (string.Equals(_persistedState.StagedVersion, version, StringComparison.OrdinalIgnoreCase))
+            {
+                return _persistedState.StagedPublishedAtUtc;
+            }
+        }
+
+        return null;
     }
 
     private void PublishSnapshot(UpdateStateSnapshot snapshot)
@@ -1656,6 +1891,8 @@ public sealed class UpdateCoordinator : IDisposable
             StagedSizeBytes = 0,
             StagedMinBaseImageFormatVersion = GuestEnvironmentCompatibility.MinimumSupportedBaseImageFormatVersion,
             StagedMinTemplateEnvironmentVersion = GuestEnvironmentCompatibility.MinimumSupportedTemplateEnvironmentVersion,
+            StagedPublishedAtUtc = null,
+            StagedReleaseNotes = null,
         };
     }
 

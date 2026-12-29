@@ -38,7 +38,13 @@ public sealed record UpdateManifest(
     int MinWindowsBuild,
     int MinimumSupportedBaseImageFormatVersion,
     int MinimumSupportedTemplateEnvironmentVersion,
-    UpdateAssetInfo Asset);
+    UpdateAssetInfo Asset,
+    string? ReleaseNotes = null);
+
+public sealed record GitHubReleaseDto(
+    [property: JsonPropertyName("tag_name")] string? TagName = null,
+    [property: JsonPropertyName("published_at")] DateTimeOffset? PublishedAt = null,
+    [property: JsonPropertyName("body")] string? Body = null);
 
 public sealed record StageUpdatePackageRequest(
     string SourceFilePath,
@@ -65,6 +71,8 @@ public sealed record UpdateStateSnapshot(
     int MinimumSupportedBaseImageFormatVersion = GuestEnvironmentCompatibility.MinimumSupportedBaseImageFormatVersion,
     int MinimumSupportedTemplateEnvironmentVersion = GuestEnvironmentCompatibility.MinimumSupportedTemplateEnvironmentVersion,
     string? ReleaseNotesUrl = null,
+    DateTimeOffset? PublishedAtUtc = null,
+    string? ReleaseNotes = null,
     string? StagedInstallerPath = null,
     string? StagedSha256 = null,
     DateTimeOffset? LastCheckedUtc = null,
@@ -89,7 +97,9 @@ public sealed record UpdaterLocalState(
     string? StagedSha256 = null,
     long StagedSizeBytes = 0,
     int StagedMinBaseImageFormatVersion = GuestEnvironmentCompatibility.MinimumSupportedBaseImageFormatVersion,
-    int StagedMinTemplateEnvironmentVersion = GuestEnvironmentCompatibility.MinimumSupportedTemplateEnvironmentVersion);
+    int StagedMinTemplateEnvironmentVersion = GuestEnvironmentCompatibility.MinimumSupportedTemplateEnvironmentVersion,
+    DateTimeOffset? StagedPublishedAtUtc = null,
+    string? StagedReleaseNotes = null);
 
 public sealed record ToastActivationPayload(
     string Action,
@@ -103,6 +113,7 @@ public sealed record ToastActivationPayload(
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(UpdateManifest))]
 [JsonSerializable(typeof(UpdateAssetInfo))]
+[JsonSerializable(typeof(GitHubReleaseDto))]
 [JsonSerializable(typeof(UpdateStateSnapshot))]
 [JsonSerializable(typeof(UpdaterLocalState))]
 [JsonSerializable(typeof(StageUpdatePackageRequest))]

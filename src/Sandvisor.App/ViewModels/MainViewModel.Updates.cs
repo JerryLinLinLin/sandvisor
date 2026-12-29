@@ -15,6 +15,8 @@ public sealed partial class MainViewModel
 {
     private IUpdateClientService? _updateService;
     private bool _ownsUpdateService;
+    private CancellationTokenSource? _updateModalNotesCts;
+    private string? _lastModalNotesRequestedVersion;
     private UpdateStateSnapshot _updateState = new(
         Phase: UpdatePhase.Idle,
         Channel: UpdateChannel.Stable,
@@ -53,6 +55,8 @@ public sealed partial class MainViewModel
 
     private void DisposeUpdateService()
     {
+        CancelUpdateModalNotesLoad();
+
         if (_updateService is not null)
         {
             _updateService.StateChanged -= OnUpdateServiceStateChanged;
@@ -98,6 +102,21 @@ public sealed partial class MainViewModel
 
     private void ApplyUpdateSnapshot(UpdateStateSnapshot snapshot)
     {
+        if (!string.IsNullOrWhiteSpace(snapshot.TargetVersion)
+            && string.Equals(_updateState.TargetVersion, snapshot.TargetVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(snapshot.ReleaseNotes)
+                && !string.IsNullOrWhiteSpace(_updateState.ReleaseNotes))
+            {
+                snapshot = snapshot with { ReleaseNotes = _updateState.ReleaseNotes };
+            }
+
+            if (snapshot.PublishedAtUtc is null && _updateState.PublishedAtUtc is not null)
+            {
+                snapshot = snapshot with { PublishedAtUtc = _updateState.PublishedAtUtc };
+            }
+        }
+
         _updateState = snapshot;
         if (!string.IsNullOrWhiteSpace(snapshot.JustUpdatedFromVersion))
         {
@@ -106,6 +125,23 @@ public sealed partial class MainViewModel
 
         Settings.ApplyUpdateSnapshot(snapshot, HasUpdateTierBImpact);
         Onboarding.ApplyUpdateSnapshot(snapshot);
+        SyncUpdateModalState();
+
+        if (IsUpdateModalOpen
+            && !HasUpdateModalCandidate
+            && _updateState.Phase != UpdatePhase.Checking)
+        {
+            IsUpdateModalOpen = false;
+        }
+        else if (IsUpdateModalOpen
+            && HasUpdateModalCandidate
+            && !string.IsNullOrWhiteSpace(_updateState.TargetVersion)
+            && string.IsNullOrWhiteSpace(_updateState.ReleaseNotes)
+            && !string.Equals(_lastModalNotesRequestedVersion, _updateState.TargetVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            EnsureReleaseNotesForOpenModal();
+        }
+
         NotifyUpdatePropertiesChanged();
 
         if (!_shownPostUpdateToast && !string.IsNullOrWhiteSpace(snapshot.JustUpdatedFromVersion))
@@ -247,6 +283,7 @@ public sealed partial class MainViewModel
         return Library.IsBuilding
             || Library.IsTemplateBuilding
             || Library.HasActiveSoftwareJob
+            || Apps.IsBackgroundAppInstallActive
             || Onboarding.IsBuilding
             || Onboarding.IsCreatingTemplate
             || IsHostRemediationInProgress
@@ -268,7 +305,7 @@ public sealed partial class MainViewModel
             return false;
         }
 
-        string versionDisplay = PopoverUpdateVersionText;
+        string versionDisplay = TargetUpdateVersionText;
         string title = hasAnyRunning
             ? Loc.GetApp("Update.ConfirmTitle")
             : Loc.GetApp("Update.ConfirmRestartTitle");
@@ -289,7 +326,7 @@ public sealed partial class MainViewModel
         return true;
     }
 
-    // ---------- Top-Bar Trigger Priority Helpers (P1 Offline > P2 Busy > P3 Warn > P4 Manual DL > P5 Ready > P6 Available > P7 Idle) ----------
+    // ---------- Dedicated Top-Bar Update Trigger (Proposal A — Independent From Activity Status) ----------
 
     public bool IsManualUpdateDownloadOrVerify =>
         (_updateState.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying)
@@ -305,93 +342,213 @@ public sealed partial class MainViewModel
 
     public bool IsUpdateError => _updateState.Phase == UpdatePhase.Error;
 
-    public bool HasUpdateTierBImpact =>
-        _lastState is not null
-        && _updateState.Phase is UpdatePhase.Available or UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.ReadyToRestart
-        && TrayDaemonHost.HasTierBImpactOnInstalledResources(_lastState, _updateState);
-
-    public bool IsTopBarStatusUpdateReadyIcon =>
-        IsServiceConnected
-        && !IsSidebarStatusBusy
-        && !IsStandbyDotWarn
-        && !IsManualUpdateDownloadOrVerify
-        && IsUpdateReadyToRestart;
-
-    public bool IsTopBarStatusIconDotBlue => IsTopBarStatusIconOnly && IsUpdateAvailable;
-
-    public bool IsTopBarStatusIconDotOn => IsTopBarStatusIconOnly && !IsUpdateAvailable && IsStandbyDotOn;
-
-    public bool IsTopBarStatusIconDotOff => IsTopBarStatusIconOnly && !IsUpdateAvailable && !IsStandbyDotOn;
-
-    // ---------- Status Popover Update Card Bindings (Minimal 292px) ----------
-
-    public bool HasStatusPopoverUpdateCard =>
+    public bool HasUpdateModalCandidate =>
         _updateState.Phase is UpdatePhase.Available
             or UpdatePhase.Downloading
             or UpdatePhase.Verifying
             or UpdatePhase.ReadyToRestart
             or UpdatePhase.Error;
 
-    public bool IsPopoverUpdateAvailable => _updateState.Phase == UpdatePhase.Available;
+    public bool HasUpdateTierBImpact =>
+        _lastState is not null
+        && _updateState.Phase is UpdatePhase.Available or UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.ReadyToRestart
+        && TrayDaemonHost.HasTierBImpactOnInstalledResources(_lastState, _updateState);
 
-    public bool IsPopoverUpdateDownloadingOrVerifying => _updateState.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying;
+    public bool IsTopBarUpdateReadyButton => IsUpdateReadyToRestart;
 
-    public bool IsPopoverUpdateReady => _updateState.Phase == UpdatePhase.ReadyToRestart;
+    public bool IsTopBarUpdateDownloadingButton => IsManualUpdateDownloadOrVerify;
 
-    public bool IsPopoverUpdateError => _updateState.Phase == UpdatePhase.Error;
+    public bool IsTopBarUpdateAvailableButton => IsUpdateAvailable;
 
-    public string PopoverUpdateVersionText =>
+    public bool IsTopBarUpdateErrorButton => IsUpdateError;
+
+    public bool ShowTopBarUpdateButton =>
+        IsTopBarUpdateReadyButton
+        || IsTopBarUpdateDownloadingButton
+        || IsTopBarUpdateAvailableButton
+        || IsTopBarUpdateErrorButton;
+
+    public string TargetUpdateVersionText =>
         string.IsNullOrWhiteSpace(_updateState.TargetVersion) ? string.Empty : $"v{_updateState.TargetVersion}";
 
-    public bool PopoverUpdateIsPrerelease => _updateState.TargetIsPrerelease;
+    public string TopBarUpdateReadyText =>
+        string.IsNullOrWhiteSpace(TargetUpdateVersionText)
+            ? Loc.Instance.UpdateReadyTitle
+            : Loc.FormatApp("Update.TopBarReadyFormat", TargetUpdateVersionText);
 
-    public string PopoverUpdateSizeText => FormatUpdateBytes(_updateState.FileSizeBytes);
-
-    public bool HasPopoverUpdatePauseBadge =>
-        IsPopoverUpdateAvailable
-        && (_updateState.PausedForMeteredNetwork || _updateState.PausedForLowDiskSpace || _updateState.PausedForServiceOffline);
-
-    public string PopoverUpdatePauseBadgeText =>
-        _updateState.PausedForServiceOffline
-            ? Loc.GetApp("Update.PausedServiceOffline")
-            : _updateState.PausedForMeteredNetwork
-                ? Loc.GetApp("Update.PausedMetered")
-                : _updateState.PausedForLowDiskSpace
-                    ? Loc.GetApp("Update.PausedLowDisk")
-                    : string.Empty;
-
-    public string PopoverUpdatePauseBadgeTooltip =>
-        _updateState.PausedForServiceOffline
-            ? Loc.GetApp("Update.PausedServiceOfflineTip")
-            : _updateState.PausedForMeteredNetwork
-                ? Loc.GetApp("Update.PausedMeteredTip")
-                : _updateState.PausedForLowDiskSpace
-                    ? Loc.GetApp("Update.PausedLowDiskTip")
-                    : string.Empty;
-
-    public bool CanDownloadUpdateFromUi => IsServiceConnected && IsPopoverUpdateAvailable;
-
-    public string PopoverUpdateDownloadingTitle =>
+    public string TopBarUpdateDownloadingText =>
         IsUpdateVerifying
-            ? Loc.GetApp("Update.VerifyingStatus")
-            : Loc.FormatApp("Update.DownloadingTitleFormat", PopoverUpdateVersionText);
+            ? Loc.GetApp("Update.VerifyingPill")
+            : Loc.FormatApp("Update.DownloadingPillFormat", _updateState.ProgressPercent);
 
-    public string PopoverUpdateProgressPercentText => $"{_updateState.ProgressPercent}%";
+    public string TopBarUpdateTooltipText
+    {
+        get
+        {
+            if (IsTopBarUpdateReadyButton)
+            {
+                return Loc.FormatApp("Update.TooltipReadyFormat", TargetUpdateVersionText);
+            }
 
-    public double PopoverUpdateProgressPercent => _updateState.ProgressPercent;
+            if (IsTopBarUpdateDownloadingButton)
+            {
+                return IsUpdateVerifying
+                    ? Loc.GetApp("Update.VerifyingStatus")
+                    : Loc.FormatApp(
+                        "Update.TooltipDownloadingFormat",
+                        TargetUpdateVersionText,
+                        $"{FormatUpdateBytes(_updateState.DownloadedBytes)} / {FormatUpdateBytes(_updateState.FileSizeBytes)}");
+            }
 
-    public string PopoverUpdateDownloadedText =>
-        $"{FormatUpdateBytes(_updateState.DownloadedBytes)} / {FormatUpdateBytes(_updateState.FileSizeBytes)}";
+            if (IsTopBarUpdateAvailableButton)
+            {
+                return Loc.FormatApp("Update.TooltipAvailableFormat", TargetUpdateVersionText);
+            }
 
-    public bool HasPopoverReadyRunningTip =>
-        IsPopoverUpdateReady && (CountRunningUserSandboxes() > 0 || _hasOtherUsersRunningSandboxes || _hasActiveTemplateMaintenance);
+            if (IsTopBarUpdateErrorButton)
+            {
+                return string.IsNullOrWhiteSpace(_updateState.ErrorMessage)
+                    ? Loc.GetApp("Update.ErrorGeneric")
+                    : _updateState.ErrorMessage;
+            }
 
-    public bool ShowPopoverTierBWarning => IsPopoverUpdateReady && HasUpdateTierBImpact;
+            return string.Empty;
+        }
+    }
 
-    public string PopoverUpdateErrorText =>
-        string.IsNullOrWhiteSpace(_updateState.ErrorMessage)
-            ? Loc.GetApp("Update.ErrorGeneric")
-            : _updateState.ErrorMessage;
+    // ---------- Update Modal Commands & Live Sync ----------
+
+    [RelayCommand]
+    private void OpenUpdateModal()
+    {
+        CloseTransientPopovers();
+        if (!HasUpdateModalCandidate)
+        {
+            return;
+        }
+
+        SyncUpdateModalState();
+        IsUpdateModalOpen = true;
+        EnsureReleaseNotesForOpenModal();
+    }
+
+    [RelayCommand]
+    private void CloseUpdateModal()
+    {
+        IsUpdateModalOpen = false;
+    }
+
+    private void SyncUpdateModalState()
+    {
+        UpdateModal.SyncState(
+            snapshot: _updateState,
+            isServiceConnected: IsServiceConnected,
+            hasTierBImpact: HasUpdateTierBImpact,
+            isBlockedByActiveWork: IsUpdateBlockedByActiveWork(),
+            runningUserSandboxes: CollectVisibleRunningUserSandboxes(),
+            hasOtherUsersRunningSandboxes: _hasOtherUsersRunningSandboxes,
+            hasActiveTemplateMaintenance: _hasActiveTemplateMaintenance);
+    }
+
+    private void EnsureReleaseNotesForOpenModal()
+    {
+        if (_updateService is null
+            || _disposed
+            || !IsUpdateModalOpen
+            || string.IsNullOrWhiteSpace(_updateState.TargetVersion)
+            || !string.IsNullOrWhiteSpace(_updateState.ReleaseNotes))
+        {
+            UpdateModal.IsLoadingReleaseNotes = false;
+            return;
+        }
+
+        CancelUpdateModalNotesLoad();
+        var cts = new CancellationTokenSource();
+        _updateModalNotesCts = cts;
+        string requestedVersion = _updateState.TargetVersion;
+        _lastModalNotesRequestedVersion = requestedVersion;
+        UpdateModal.IsLoadingReleaseNotes = true;
+        _ = LoadReleaseNotesForOpenModalAsync(requestedVersion, cts);
+    }
+
+    private async Task LoadReleaseNotesForOpenModalAsync(string requestedVersion, CancellationTokenSource cts)
+    {
+        try
+        {
+            if (_updateService is null)
+            {
+                return;
+            }
+
+            UpdateStateSnapshot snap = await _updateService.EnsureReleaseNotesLoadedAsync(cts.Token);
+            RunOnUiThread(() =>
+            {
+                if (_disposed || !ReferenceEquals(_updateModalNotesCts, cts))
+                {
+                    return;
+                }
+
+                // Merge only ReleaseNotes / PublishedAtUtc when TargetVersion still matches so an
+                // older async response can never overwrite a newer download/verify/ready snapshot.
+                if (string.Equals(_updateState.TargetVersion, snap.TargetVersion, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? nextNotes = string.IsNullOrWhiteSpace(_updateState.ReleaseNotes)
+                        ? snap.ReleaseNotes
+                        : _updateState.ReleaseNotes;
+                    DateTimeOffset? nextPublishedAt = _updateState.PublishedAtUtc ?? snap.PublishedAtUtc;
+                    if (!string.Equals(nextNotes, _updateState.ReleaseNotes, StringComparison.Ordinal)
+                        || nextPublishedAt != _updateState.PublishedAtUtc)
+                    {
+                        ApplyUpdateSnapshot(_updateState with
+                        {
+                            ReleaseNotes = nextNotes,
+                            PublishedAtUtc = nextPublishedAt,
+                        });
+                    }
+                }
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Debug("Updater", $"Fallback release notes load failed for v{requestedVersion}: {ex.Message}");
+        }
+        finally
+        {
+            RunOnUiThread(() =>
+            {
+                if (ReferenceEquals(_updateModalNotesCts, cts))
+                {
+                    UpdateModal.IsLoadingReleaseNotes = false;
+                    _updateModalNotesCts = null;
+                    cts.Dispose();
+                }
+            });
+        }
+    }
+
+    private void CancelUpdateModalNotesLoad()
+    {
+        CancellationTokenSource? cts = _updateModalNotesCts;
+        _updateModalNotesCts = null;
+        _lastModalNotesRequestedVersion = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        UpdateModal.IsLoadingReleaseNotes = false;
+    }
 
     // ---------- Update Commands ----------
 
@@ -403,6 +560,7 @@ public sealed partial class MainViewModel
             return;
         }
 
+        _lastModalNotesRequestedVersion = null;
         try
         {
             UpdateStateSnapshot snap = await _updateService.CheckForUpdatesAsync();
@@ -470,6 +628,26 @@ public sealed partial class MainViewModel
         }
     }
 
+    private async Task SkipUpdateFromModalAsync()
+    {
+        await SkipUpdateVersionAsync();
+        if (_updateState.Phase != UpdatePhase.Available)
+        {
+            IsUpdateModalOpen = false;
+        }
+    }
+
+    private void OpenUpdateDetailsOrReleaseNotes()
+    {
+        if (HasUpdateModalCandidate)
+        {
+            OpenUpdateModal();
+            return;
+        }
+
+        OpenUpdateReleaseNotes();
+    }
+
     [RelayCommand]
     private void OpenUpdateReleaseNotes()
     {
@@ -483,6 +661,26 @@ public sealed partial class MainViewModel
     private void OpenReleasesPage()
     {
         OpenSafeGitHubReleaseUrl(UpdateFeedClient.DefaultReleasesPageUrl);
+    }
+
+    private async Task ExecuteModalRestartToUpdateAsync()
+    {
+        if (_updateService is null || _updateState.Phase != UpdatePhase.ReadyToRestart)
+        {
+            return;
+        }
+
+        // Re-check active work right before closing the modal in case a build just started.
+        if (IsUpdateBlockedByActiveWork())
+        {
+            SyncUpdateModalState();
+            return;
+        }
+
+        // The Update Modal already displayed running sandboxes, template maintenance, offline notice,
+        // and Tier B impact inline — close the modal and start the installer directly without double-prompting.
+        IsUpdateModalOpen = false;
+        await ExecuteApplyUpdateAsync();
     }
 
     [RelayCommand]
@@ -683,36 +881,17 @@ public sealed partial class MainViewModel
         OnPropertyChanged(nameof(IsUpdateDownloading));
         OnPropertyChanged(nameof(IsUpdateVerifying));
         OnPropertyChanged(nameof(IsUpdateError));
+        OnPropertyChanged(nameof(HasUpdateModalCandidate));
         OnPropertyChanged(nameof(HasUpdateTierBImpact));
-        OnPropertyChanged(nameof(IsTopBarStatusIconOnly));
-        OnPropertyChanged(nameof(IsTopBarStatusUpdateReadyIcon));
-        OnPropertyChanged(nameof(IsTopBarStatusBusyPill));
-        OnPropertyChanged(nameof(IsTopBarStatusWarnPill));
-        OnPropertyChanged(nameof(IsTopBarStatusOfflinePill));
-        OnPropertyChanged(nameof(IsTopBarStatusIconDotBlue));
-        OnPropertyChanged(nameof(IsTopBarStatusIconDotOn));
-        OnPropertyChanged(nameof(IsTopBarStatusIconDotOff));
-        OnPropertyChanged(nameof(StandbyStatusText));
-        OnPropertyChanged(nameof(StandbyTooltipText));
-        OnPropertyChanged(nameof(HasStatusPopoverUpdateCard));
-        OnPropertyChanged(nameof(IsPopoverUpdateAvailable));
-        OnPropertyChanged(nameof(IsPopoverUpdateDownloadingOrVerifying));
-        OnPropertyChanged(nameof(IsPopoverUpdateReady));
-        OnPropertyChanged(nameof(IsPopoverUpdateError));
-        OnPropertyChanged(nameof(PopoverUpdateVersionText));
-        OnPropertyChanged(nameof(PopoverUpdateIsPrerelease));
-        OnPropertyChanged(nameof(PopoverUpdateSizeText));
-        OnPropertyChanged(nameof(HasPopoverUpdatePauseBadge));
-        OnPropertyChanged(nameof(PopoverUpdatePauseBadgeText));
-        OnPropertyChanged(nameof(PopoverUpdatePauseBadgeTooltip));
-        OnPropertyChanged(nameof(CanDownloadUpdateFromUi));
-        OnPropertyChanged(nameof(PopoverUpdateDownloadingTitle));
-        OnPropertyChanged(nameof(PopoverUpdateProgressPercentText));
-        OnPropertyChanged(nameof(PopoverUpdateProgressPercent));
-        OnPropertyChanged(nameof(PopoverUpdateDownloadedText));
-        OnPropertyChanged(nameof(HasPopoverReadyRunningTip));
-        OnPropertyChanged(nameof(ShowPopoverTierBWarning));
-        OnPropertyChanged(nameof(PopoverUpdateErrorText));
+        OnPropertyChanged(nameof(IsTopBarUpdateReadyButton));
+        OnPropertyChanged(nameof(IsTopBarUpdateDownloadingButton));
+        OnPropertyChanged(nameof(IsTopBarUpdateAvailableButton));
+        OnPropertyChanged(nameof(IsTopBarUpdateErrorButton));
+        OnPropertyChanged(nameof(ShowTopBarUpdateButton));
+        OnPropertyChanged(nameof(TargetUpdateVersionText));
+        OnPropertyChanged(nameof(TopBarUpdateReadyText));
+        OnPropertyChanged(nameof(TopBarUpdateDownloadingText));
+        OnPropertyChanged(nameof(TopBarUpdateTooltipText));
     }
 
     internal static void OpenSafeGitHubReleaseUrl(string? candidateUrl)

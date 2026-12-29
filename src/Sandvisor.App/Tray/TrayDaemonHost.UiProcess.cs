@@ -579,6 +579,13 @@ internal sealed partial class TrayDaemonHost
                     Success: true,
                     UpdateState: _updateCoordinator.CurrentSnapshot);
 
+            case TrayBridgeCommands.EnsureReleaseNotesLoaded:
+            {
+                UpdateStateSnapshot snap = await _updateCoordinator.EnsureReleaseNotesLoadedAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                return new TrayBridgeResponse(request.RequestId, Success: true, UpdateState: snap);
+            }
+
             case TrayBridgeCommands.CheckForUpdates:
             {
                 bool isManual = request.IsManualCheck ?? true;

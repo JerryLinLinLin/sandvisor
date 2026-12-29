@@ -13,6 +13,8 @@ public interface IUpdateClientService : IDisposable
 
     Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default);
 
+    Task<UpdateStateSnapshot> EnsureReleaseNotesLoadedAsync(CancellationToken cancellationToken = default);
+
     Task<UpdateStateSnapshot> CheckForUpdatesAsync(
         bool isManual = true,
         bool skipAutoDownload = false,
@@ -82,6 +84,59 @@ internal sealed class TrayBridgeUpdateClientService : IUpdateClientService
             new TrayBridgeRequest(Guid.NewGuid().ToString("N"), TrayBridgeCommands.GetUpdateStatus),
             cancellationToken).ConfigureAwait(false);
         return ApplySnapshotFromResponse(resp);
+    }
+
+    public async Task<UpdateStateSnapshot> EnsureReleaseNotesLoadedAsync(CancellationToken cancellationToken = default)
+    {
+        TrayBridgeResponse resp = await _bridgeClient.SendRequestAsync(
+            new TrayBridgeRequest(Guid.NewGuid().ToString("N"), TrayBridgeCommands.EnsureReleaseNotesLoaded),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!resp.Success || resp.UpdateState is null)
+        {
+            return CurrentSnapshot;
+        }
+
+        UpdateStateSnapshot? mergedToNotify = null;
+        UpdateStateSnapshot result;
+        lock (_lock)
+        {
+            if (!_hasAuthoritativeSnapshot)
+            {
+                _hasAuthoritativeSnapshot = true;
+                _currentSnapshot = resp.UpdateState;
+                mergedToNotify = _currentSnapshot;
+            }
+            else if (!string.IsNullOrWhiteSpace(resp.UpdateState.TargetVersion)
+                && string.Equals(_currentSnapshot.TargetVersion, resp.UpdateState.TargetVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                // Merge only ReleaseNotes / PublishedAtUtc so an older bridge response can never
+                // regress a newer Phase / DownloadedBytes / ProgressPercent push event.
+                string? nextNotes = string.IsNullOrWhiteSpace(_currentSnapshot.ReleaseNotes)
+                    ? resp.UpdateState.ReleaseNotes
+                    : _currentSnapshot.ReleaseNotes;
+                DateTimeOffset? nextPublishedAt = _currentSnapshot.PublishedAtUtc ?? resp.UpdateState.PublishedAtUtc;
+                if (!string.Equals(nextNotes, _currentSnapshot.ReleaseNotes, StringComparison.Ordinal)
+                    || nextPublishedAt != _currentSnapshot.PublishedAtUtc)
+                {
+                    _currentSnapshot = _currentSnapshot with
+                    {
+                        ReleaseNotes = nextNotes,
+                        PublishedAtUtc = nextPublishedAt,
+                    };
+                    mergedToNotify = _currentSnapshot;
+                }
+            }
+
+            result = _currentSnapshot;
+        }
+
+        if (mergedToNotify is not null)
+        {
+            StateChanged?.Invoke(mergedToNotify);
+        }
+
+        return result;
     }
 
     public async Task<UpdateStateSnapshot> CheckForUpdatesAsync(
@@ -284,6 +339,9 @@ public sealed class LocalUpdateClientService : IUpdateClientService
 
     public Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult(_coordinator.CurrentSnapshot);
+
+    public Task<UpdateStateSnapshot> EnsureReleaseNotesLoadedAsync(CancellationToken cancellationToken = default) =>
+        _coordinator.EnsureReleaseNotesLoadedAsync(cancellationToken);
 
     public Task<UpdateStateSnapshot> CheckForUpdatesAsync(
         bool isManual = true,

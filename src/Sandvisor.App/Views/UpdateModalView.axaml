@@ -1,0 +1,618 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Class="Sandvisor.App.Views.UpdateModalView"
+             x:DataType="vm:UpdateModalViewModel"
+             HorizontalAlignment="Stretch"
+             VerticalAlignment="Center">
+
+  <Border x:Name="UpdateModalCard"
+          Classes="ModalCard"
+          Focusable="True"
+          HorizontalAlignment="Stretch"
+          MaxWidth="544"
+          MaxHeight="560"
+          CornerRadius="12"
+          Background="{DynamicResource MainBgBrush}"
+          BorderBrush="{DynamicResource PopBorderBrush}"
+          BorderThickness="1"
+          BoxShadow="0 16 40 -8 #380F172A"
+          ClipToBounds="True">
+    <Grid RowDefinitions="54,Auto,*,Auto,56">
+
+      <!-- HEADER (54px — Exact AgentSkillModal / AiModelsModal Rhythm) -->
+      <Border Grid.Row="0"
+              Height="54"
+              Padding="20,0,14,0"
+              CornerRadius="11,11,0,0"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+          <Panel Grid.Column="0"
+                 Width="17"
+                 Height="17"
+                 Margin="0,0,9,0"
+                 VerticalAlignment="Center">
+            <controls:SvgIcon Kind="CircleArrowUp"
+                              IconSize="17"
+                              StrokeThickness="1.75"
+                              Foreground="{DynamicResource AccentTextBrush}"
+                              IsVisible="{Binding ShowHeaderReadyIcon}" />
+            <controls:SvgIcon Kind="Download"
+                              IconSize="17"
+                              StrokeThickness="1.75"
+                              Foreground="{DynamicResource AccentTextBrush}"
+                              IsVisible="{Binding ShowHeaderDownloadIcon}" />
+            <controls:SvgIcon Kind="AlertTriangle"
+                              IconSize="17"
+                              StrokeThickness="1.75"
+                              Foreground="{DynamicResource DangerBrush}"
+                              IsVisible="{Binding ShowHeaderErrorIcon}" />
+            <Panel Width="15"
+                   Height="15"
+                   IsVisible="{Binding ShowHeaderCheckingSpinner}"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center">
+              <Ellipse Width="15"
+                       Height="15"
+                       Stroke="{DynamicResource LineStrongBrush}"
+                       StrokeThickness="1.75" />
+              <Arc Classes="OnboardingSpinner"
+                   Width="15"
+                   Height="15"
+                   StartAngle="0"
+                   SweepAngle="105"
+                   Stroke="{DynamicResource AccentTextBrush}"
+                   StrokeThickness="1.75"
+                   StrokeLineCap="Round" />
+            </Panel>
+          </Panel>
+
+          <StackPanel Grid.Column="1"
+                      Orientation="Horizontal"
+                      Spacing="8"
+                      VerticalAlignment="Center"
+                      Margin="0,0,8,0">
+            <TextBlock x:Name="UpdateModalTitleText"
+                       Text="{Binding HeaderTitle}"
+                       FontSize="14.5"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+            <Border IsVisible="{Binding IsPrerelease}"
+                    Background="{DynamicResource WarnSoftBrush}"
+                    CornerRadius="4"
+                    Padding="6,1.5"
+                    VerticalAlignment="Center">
+              <TextBlock Text="{Binding UpdatePrereleaseBadge, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="11"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource DotWarnBrush}" />
+            </Border>
+          </StackPanel>
+
+          <Button x:Name="UpdateModalCloseButton"
+                  Grid.Column="2"
+                  Classes="IconBtn"
+                  Command="{Binding CloseCommand}"
+                  ToolTip.Tip="{Binding CommonClose, Source={x:Static loc:Loc.Instance}}">
+            <controls:SvgIcon Kind="Close" IconSize="15" />
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- COMPACT VERSION META STRIP -->
+      <Border x:Name="UpdateModalMetaStrip"
+              Grid.Row="1"
+              IsVisible="{Binding HasTargetVersion}"
+              Padding="20,10"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+          <!-- Version Transition: v1.7.0 -> v1.8.0 -->
+          <StackPanel Grid.Column="0"
+                      Orientation="Horizontal"
+                      Spacing="7"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding CurrentVersionText}"
+                       FontFamily="{StaticResource MonoFontFamily}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="→"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+            <Border Background="{DynamicResource AccentSoftBrush}"
+                    CornerRadius="5"
+                    Padding="7,2"
+                    VerticalAlignment="Center">
+              <TextBlock x:Name="UpdateModalTargetVersionText"
+                         Text="{Binding TargetVersionText}"
+                         FontFamily="{StaticResource MonoFontFamily}"
+                         FontSize="12"
+                         FontWeight="SemiBold"
+                         Foreground="{DynamicResource AccentTextBrush}"
+                         VerticalAlignment="Center" />
+            </Border>
+          </StackPanel>
+
+          <!-- Right Metadata: Published Date, Package Size, Ready / Paused Cue -->
+          <StackPanel Grid.Column="2"
+                      Orientation="Horizontal"
+                      Spacing="12"
+                      VerticalAlignment="Center">
+            <TextBlock Text="{Binding PublishedDateText}"
+                       IsVisible="{Binding HasPublishedDate}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+
+            <TextBlock Text="{Binding FileSizeText}"
+                       IsVisible="{Binding HasFileSize}"
+                       FontFamily="{StaticResource MonoFontFamily}"
+                       FontSize="12"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+
+            <StackPanel Orientation="Horizontal"
+                        Spacing="4"
+                        IsVisible="{Binding IsReady}"
+                        VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Check"
+                                IconSize="13"
+                                StrokeThickness="2.2"
+                                Foreground="{DynamicResource DotOnBrush}"
+                                VerticalAlignment="Center" />
+              <TextBlock Text="{Binding UpdateModalReadyBadge, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12"
+                         FontWeight="Medium"
+                         Foreground="{DynamicResource DotOnBrush}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+
+            <StackPanel Orientation="Horizontal"
+                        Spacing="4"
+                        IsVisible="{Binding HasPauseBadge}"
+                        VerticalAlignment="Center">
+              <TextBlock Text="{Binding PauseBadgeText}"
+                         FontSize="12"
+                         Foreground="{DynamicResource InkSecondaryBrush}"
+                         VerticalAlignment="Center" />
+              <controls:InfoTip Tip="{Binding PauseBadgeTooltip}" />
+            </StackPanel>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- SCROLLABLE BODY: PROGRESS / ERROR / RELEASE NOTES / CONDITIONAL SAFETY CALLOUTS -->
+      <ScrollViewer x:Name="UpdateModalBodyScrollViewer"
+                    Grid.Row="2"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20,16" Spacing="14">
+
+          <!-- Inline Download / Verify Progress Block -->
+          <Border x:Name="UpdateModalProgressCard"
+                  IsVisible="{Binding IsDownloadingOrVerifying}"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="13,10">
+            <StackPanel Spacing="8">
+              <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" VerticalAlignment="Center">
+                <Panel Grid.Column="0" Width="13" Height="13" VerticalAlignment="Center">
+                  <Ellipse Width="13"
+                           Height="13"
+                           Stroke="{DynamicResource LineStrongBrush}"
+                           StrokeThickness="1.7" />
+                  <Arc Classes="OnboardingSpinner"
+                       Width="13"
+                       Height="13"
+                       StartAngle="0"
+                       SweepAngle="105"
+                       Stroke="{DynamicResource AccentTextBrush}"
+                       StrokeThickness="1.7"
+                       StrokeLineCap="Round" />
+                </Panel>
+                <TextBlock Grid.Column="1"
+                           Text="{Binding DownloadingSummaryText}"
+                           FontSize="12.5"
+                           FontWeight="Medium"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Button x:Name="UpdateModalCancelDownloadButton"
+                        Grid.Column="2"
+                        Classes="BtnQuietLink"
+                        Height="22"
+                        Padding="6,0"
+                        IsVisible="{Binding IsDownloading}"
+                        Command="{Binding CancelDownloadCommand}"
+                        Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+              </Grid>
+              <ProgressBar Classes="FlatProgress"
+                           Height="4"
+                           MinHeight="4"
+                           Minimum="0"
+                           Maximum="100"
+                           IsIndeterminate="{Binding IsVerifying}"
+                           Value="{Binding DownloadProgressPercent}" />
+            </StackPanel>
+          </Border>
+
+          <!-- Inline Error Block -->
+          <Border x:Name="UpdateModalErrorCard"
+                  IsVisible="{Binding IsError}"
+                  Background="{DynamicResource DangerSoftBrush}"
+                  BorderBrush="{DynamicResource ToastErrorBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="12,10">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
+              <controls:SvgIcon Grid.Column="0"
+                                Kind="AlertTriangle"
+                                IconSize="14.5"
+                                Foreground="{DynamicResource DangerBrush}"
+                                VerticalAlignment="Top"
+                                Margin="0,2,0,0" />
+              <TextBlock Grid.Column="1"
+                         Text="{Binding ErrorText}"
+                         FontSize="12.5"
+                         LineHeight="18.5"
+                         TextWrapping="Wrap"
+                         VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+
+          <!-- Checking for Updates Spinner (Visible When Retrying From Error State) -->
+          <StackPanel x:Name="UpdateModalCheckingPanel"
+                      Orientation="Horizontal"
+                      Spacing="8"
+                      HorizontalAlignment="Center"
+                      Margin="0,24,0,24"
+                      IsVisible="{Binding IsChecking}">
+            <Panel Width="14" Height="14" VerticalAlignment="Center">
+              <Ellipse Width="14"
+                       Height="14"
+                       Stroke="{DynamicResource LineStrongBrush}"
+                       StrokeThickness="1.7" />
+              <Arc Classes="OnboardingSpinner"
+                   Width="14"
+                   Height="14"
+                   StartAngle="0"
+                   SweepAngle="105"
+                   Stroke="{DynamicResource AccentTextBrush}"
+                   StrokeThickness="1.7"
+                   StrokeLineCap="Round" />
+            </Panel>
+            <TextBlock Text="{Binding CheckingBodyText}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <!-- Release Notes Loading Spinner (GitHub API Fallback Fetch) -->
+          <StackPanel x:Name="UpdateModalLoadingNotesPanel"
+                      Orientation="Horizontal"
+                      Spacing="8"
+                      HorizontalAlignment="Center"
+                      Margin="0,22,0,22"
+                      IsVisible="{Binding ShowLoadingNotesSpinner}">
+            <Panel Width="14" Height="14" VerticalAlignment="Center">
+              <Ellipse Width="14"
+                       Height="14"
+                       Stroke="{DynamicResource LineStrongBrush}"
+                       StrokeThickness="1.7" />
+              <Arc Classes="OnboardingSpinner"
+                   Width="14"
+                   Height="14"
+                   StartAngle="0"
+                   SweepAngle="105"
+                   Stroke="{DynamicResource AccentTextBrush}"
+                   StrokeThickness="1.7"
+                   StrokeLineCap="Round" />
+            </Panel>
+            <TextBlock Text="{Binding UpdateModalLoadingNotes, Source={x:Static loc:Loc.Instance}}"
+                       FontSize="12.5"
+                       Foreground="{DynamicResource InkMutedBrush}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <!-- Structured Release Notes Sections -->
+          <ItemsControl x:Name="UpdateModalReleaseNotesList"
+                        IsVisible="{Binding HasReleaseNotes}"
+                        ItemsSource="{Binding ReleaseNoteSections}">
+            <ItemsControl.ItemsPanel>
+              <ItemsPanelTemplate>
+                <StackPanel Spacing="14" />
+              </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:UpdateReleaseNoteSectionViewModel">
+                <StackPanel Spacing="7">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="{Binding IconKind}"
+                                      IconSize="13.5"
+                                      StrokeThickness="1.75"
+                                      Foreground="{DynamicResource AccentTextBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding Title}"
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+
+                  <ItemsControl ItemsSource="{Binding Items}">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate>
+                        <StackPanel Spacing="6" />
+                      </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:UpdateReleaseNoteItemViewModel">
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9" Margin="3,0,0,0">
+                          <Ellipse Grid.Column="0"
+                                   Width="4"
+                                   Height="4"
+                                   Fill="{DynamicResource InkMutedBrush}"
+                                   VerticalAlignment="Top"
+                                   Margin="0,8,0,0" />
+                          <TextBlock Grid.Column="1"
+                                     FontSize="12.5"
+                                     LineHeight="19.5"
+                                     TextWrapping="Wrap"><Run Text="{Binding Text}" /><Run Text="{Binding PrSuffix}" FontFamily="{StaticResource MonoFontFamily}" FontSize="11.5" Foreground="{DynamicResource InkMutedBrush}" /></TextBlock>
+                        </Grid>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <!-- Graceful Empty Notes Fallback -->
+          <TextBlock x:Name="UpdateModalNoNotesFallbackText"
+                     IsVisible="{Binding ShowNoNotesFallback}"
+                     Text="{Binding UpdateModalNoNotesFallback, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="12.5"
+                     LineHeight="19"
+                     Foreground="{DynamicResource InkMutedBrush}"
+                     TextWrapping="Wrap"
+                     HorizontalAlignment="Center"
+                     TextAlignment="Center"
+                     Margin="12,18,12,18" />
+
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- PINNED PRE-FLIGHT SAFETY CALLOUTS (Always Visible Above Primary CTA, Even With Long Changelogs or Compact Windows) -->
+      <Border x:Name="UpdateModalSafetyStrip"
+              Grid.Row="3"
+              IsVisible="{Binding HasPinnedSafetyCallout}"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <ScrollViewer MaxHeight="148"
+                      HorizontalScrollBarVisibility="Disabled"
+                      VerticalScrollBarVisibility="Auto">
+          <StackPanel Margin="20,10" Spacing="8">
+            <!-- Conditional Callout 1: Active Build Blocker -->
+            <Border x:Name="UpdateModalBuildBlockedCallout"
+                    IsVisible="{Binding ShowBlockedByBuildCallout}"
+                    Background="{DynamicResource WarnSoftBrush}"
+                    BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="11,8">
+              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="AlertTriangle"
+                                  IconSize="14"
+                                  Foreground="{DynamicResource DotWarnBrush}"
+                                  VerticalAlignment="Top"
+                                  Margin="0,2,0,0" />
+                <StackPanel Grid.Column="1" Spacing="2">
+                  <TextBlock Text="{Binding UpdateBlockedByBuildTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource DotWarnBrush}" />
+                  <TextBlock Text="{Binding UpdateBlockedByBuildMessage, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             LineHeight="17"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <!-- Conditional Callout 2: Tier B Template Rebuild Notice -->
+            <Border x:Name="UpdateModalTierBCallout"
+                    IsVisible="{Binding ShowTierBWarningCallout}"
+                    Background="{DynamicResource WarnSoftBrush}"
+                    BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="11,8">
+              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="AlertTriangle"
+                                  IconSize="14"
+                                  Foreground="{DynamicResource DotWarnBrush}"
+                                  VerticalAlignment="Top"
+                                  Margin="0,2,0,0" />
+                <StackPanel Grid.Column="1" Spacing="2">
+                  <TextBlock Text="{Binding UpdateTierBShort, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource DotWarnBrush}" />
+                  <TextBlock Text="{Binding UpdateTierBFullTip, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             LineHeight="17"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <!-- Conditional Callout 3: Inline Running Sandboxes / Maintenance / Offline Impact (Zero Nested Confirm Modal) -->
+            <Border x:Name="UpdateModalRunningImpactCallout"
+                    IsVisible="{Binding ShowRunningImpactCallout}"
+                    Background="{DynamicResource WarnSoftBrush}"
+                    BorderBrush="{DynamicResource ToastWarningBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="11,8">
+              <StackPanel Spacing="6">
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                  <controls:SvgIcon Grid.Column="0"
+                                    Kind="AlertTriangle"
+                                    IconSize="14"
+                                    Foreground="{DynamicResource DotWarnBrush}"
+                                    VerticalAlignment="Top"
+                                    Margin="0,2,0,0" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding RunningImpactTitle}"
+                             FontSize="12"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource DotWarnBrush}"
+                             TextWrapping="Wrap"
+                             VerticalAlignment="Center" />
+                </Grid>
+
+                <ItemsControl x:Name="UpdateModalRunningSandboxesList"
+                              IsVisible="{Binding HasRunningUserSandboxes}"
+                              ItemsSource="{Binding RunningSandboxes}"
+                              Margin="22,0,0,0">
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <StackPanel Spacing="4" />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:UpdateRunningSandboxImpactItem">
+                      <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" VerticalAlignment="Center">
+                        <Ellipse Grid.Column="0"
+                                 Width="4"
+                                 Height="4"
+                                 Fill="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding Name}"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                        <Border Grid.Column="2"
+                                Background="{DynamicResource MainBgBrush}"
+                                BorderBrush="{DynamicResource LineBrush}"
+                                BorderThickness="1"
+                                CornerRadius="5"
+                                Padding="6,1"
+                                VerticalAlignment="Center">
+                          <TextBlock Text="{Binding ModeTagText}"
+                                     FontSize="11.5"
+                                     Foreground="{DynamicResource InkSecondaryBrush}"
+                                     VerticalAlignment="Center" />
+                        </Border>
+                      </Grid>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <TextBlock IsVisible="{Binding ShowOtherUsersLine}"
+                           Margin="22,0,0,0"
+                           Text="{Binding UpdateConfirmOtherUsersLine, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="11.5"
+                           LineHeight="17"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+
+                <TextBlock IsVisible="{Binding ShowMaintenanceLine}"
+                           Margin="22,0,0,0"
+                           Text="{Binding UpdateConfirmMaintenanceLine, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="11.5"
+                           LineHeight="17"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+
+                <TextBlock IsVisible="{Binding ShowOfflineServiceLine}"
+                           Margin="22,0,0,0"
+                           Text="{Binding UpdateConfirmOfflineLine, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="11.5"
+                           LineHeight="17"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </Border>
+
+      <!-- FOOTER (56px) -->
+      <Border Grid.Row="4"
+              Height="56"
+              Padding="16,0,20,0"
+              CornerRadius="0,0,11,11"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0">
+        <Grid ColumnDefinitions="Auto,*,Auto" VerticalAlignment="Center">
+          <!-- Left: External GitHub Release Link + Optional Skip -->
+          <StackPanel Grid.Column="0"
+                      Orientation="Horizontal"
+                      Spacing="4"
+                      VerticalAlignment="Center">
+            <Button x:Name="UpdateModalViewGitHubButton"
+                    Classes="BtnQuietLink"
+                    Height="28"
+                    Padding="8,0"
+                    Command="{Binding OpenGitHubReleaseCommand}">
+              <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                <TextBlock Text="{Binding UpdateModalViewOnGitHub, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           VerticalAlignment="Center" />
+                <controls:SvgIcon Kind="ExternalLink"
+                                  IconSize="12"
+                                  Foreground="{DynamicResource AccentTextBrush}"
+                                  VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="UpdateModalSkipButton"
+                    Classes="BtnQuiet Compact"
+                    IsVisible="{Binding ShowSkipButton}"
+                    Command="{Binding SkipVersionCommand}"
+                    Content="{Binding UpdateModalSkipVersion, Source={x:Static loc:Loc.Instance}}" />
+          </StackPanel>
+
+          <!-- Right: Later / Background Download + Primary CTA -->
+          <StackPanel Grid.Column="2"
+                      Orientation="Horizontal"
+                      Spacing="8"
+                      VerticalAlignment="Center">
+            <Button x:Name="UpdateModalLaterButton"
+                    Classes="BtnQuiet"
+                    Command="{Binding CloseCommand}"
+                    Content="{Binding SecondaryCloseButtonText}" />
+
+            <Button x:Name="UpdateModalPrimaryButton"
+                    Classes="BtnPrimary"
+                    IsVisible="{Binding ShowPrimaryActionButton}"
+                    IsEnabled="{Binding CanExecutePrimaryAction}"
+                    ToolTip.Tip="{Binding PrimaryActionDisabledTooltip}"
+                    ToolTip.ShowOnDisabled="True"
+                    Command="{Binding ExecutePrimaryActionCommand}"
+                    Content="{Binding PrimaryActionButtonText}" />
+          </StackPanel>
+        </Grid>
+      </Border>
+
+    </Grid>
+  </Border>
+</UserControl>

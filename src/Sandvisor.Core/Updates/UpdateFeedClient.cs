@@ -20,6 +20,10 @@ public sealed record DownloadProgressReport(
     long TotalBytes,
     int Percent);
 
+public sealed record ReleaseNotesFetchResult(
+    string? ReleaseNotes,
+    DateTimeOffset? PublishedAtUtc);
+
 /// <summary>
 /// Ephemeral HTTPS feed &amp; installer downloader for Sandvisor auto-updates.
 /// Instantiates and disposes <see cref="SocketsHttpHandler"/> per operation so idle tray memory
@@ -31,6 +35,7 @@ public sealed partial class UpdateFeedClient
     public const string DefaultReleasesPageUrl = "https://github.com/JerryLinLinLin/sandvisor/releases";
     public const string DefaultReleaseDownloadBaseUrl = "https://github.com/JerryLinLinLin/sandvisor/releases/download/";
     public const string DefaultReleaseTagBaseUrl = "https://github.com/JerryLinLinLin/sandvisor/releases/tag/";
+    public const string DefaultReleaseApiBaseUrl = "https://api.github.com/repos/JerryLinLinLin/sandvisor/releases/tags/";
 
     public const long MaxManifestBytes = 256 * 1024;
     public const long MaxInstallerBytes = 512L * 1024 * 1024;
@@ -45,15 +50,18 @@ public sealed partial class UpdateFeedClient
 
     private readonly string _feedBaseUrl;
     private readonly string _downloadBaseUrl;
+    private readonly string _releaseApiBaseUrl;
     private readonly bool _allowInsecureLoopbackForTesting;
 
     public UpdateFeedClient(
         string? feedBaseUrl = null,
         string? downloadBaseUrl = null,
-        bool allowInsecureLoopbackForTesting = false)
+        bool allowInsecureLoopbackForTesting = false,
+        string? releaseApiBaseUrl = null)
     {
         _feedBaseUrl = EnsureTrailingSlash(string.IsNullOrWhiteSpace(feedBaseUrl) ? DefaultFeedBaseUrl : feedBaseUrl.Trim());
         _downloadBaseUrl = EnsureTrailingSlash(string.IsNullOrWhiteSpace(downloadBaseUrl) ? DefaultReleaseDownloadBaseUrl : downloadBaseUrl.Trim());
+        _releaseApiBaseUrl = EnsureTrailingSlash(string.IsNullOrWhiteSpace(releaseApiBaseUrl) ? DefaultReleaseApiBaseUrl : releaseApiBaseUrl.Trim());
         _allowInsecureLoopbackForTesting = allowInsecureLoopbackForTesting;
     }
 
@@ -81,7 +89,7 @@ public sealed partial class UpdateFeedClient
     {
         string fileName = channel == UpdateChannel.Prerelease ? "prerelease.json" : "stable.json";
         var uri = new Uri(_feedBaseUrl + fileName, UriKind.Absolute);
-        ValidateUriAllowed(uri, isManifest: true);
+        ValidateUriAllowed(uri, UriValidationKind.Manifest);
         return uri;
     }
 
@@ -94,7 +102,19 @@ public sealed partial class UpdateFeedClient
 
         string fileName = $"Sandvisor-Setup-{parsed.NormalizedString}-win-x64.exe";
         var uri = new Uri($"{_downloadBaseUrl}v{parsed.NormalizedString}/{fileName}", UriKind.Absolute);
-        ValidateUriAllowed(uri, isManifest: false);
+        ValidateUriAllowed(uri, UriValidationKind.Download);
+        return uri;
+    }
+
+    public Uri BuildReleaseApiUri(string verifiedVersion)
+    {
+        if (!SemVer2.TryParseStrict(verifiedVersion, out SemVer2 parsed))
+        {
+            throw new ArgumentException($"Invalid SemVer 2.0.0 version '{verifiedVersion}'.", nameof(verifiedVersion));
+        }
+
+        var uri = new Uri($"{_releaseApiBaseUrl}v{parsed.NormalizedString}", UriKind.Absolute);
+        ValidateUriAllowed(uri, UriValidationKind.ReleaseApi);
         return uri;
     }
 
@@ -116,7 +136,7 @@ public sealed partial class UpdateFeedClient
         using HttpResponseMessage response = await SendWithValidatedRedirectsAsync(
             client,
             request,
-            isManifest: true,
+            UriValidationKind.Manifest,
             cancellationToken).ConfigureAwait(false);
 
         if (response.StatusCode == HttpStatusCode.NotModified)
@@ -140,9 +160,72 @@ public sealed partial class UpdateFeedClient
             ?? throw new InvalidDataException("Update manifest JSON deserialized to null.");
 
         ValidateManifestStructure(manifest, channel);
+        string? sanitizedNotes = UpdateReleaseNotesParser.SanitizeRawNotes(manifest.ReleaseNotes);
+        if (!string.Equals(sanitizedNotes, manifest.ReleaseNotes, StringComparison.Ordinal))
+        {
+            manifest = manifest with { ReleaseNotes = sanitizedNotes };
+        }
 
         string? newETag = response.Headers.ETag?.ToString();
         return new FeedFetchResult(NotModified: false, Manifest: manifest, ETag: newETag);
+    }
+
+    public async Task<ReleaseNotesFetchResult?> FetchReleaseNotesFallbackAsync(
+        string verifiedVersion,
+        CancellationToken cancellationToken = default)
+    {
+        if (!SemVer2.TryParseStrict(verifiedVersion, out SemVer2 parsed))
+        {
+            return null;
+        }
+
+        Uri apiUri = BuildReleaseApiUri(parsed.NormalizedString);
+
+        try
+        {
+            using HttpClient client = CreateEphemeralHttpClient(TimeSpan.FromSeconds(12));
+            using var request = new HttpRequestMessage(HttpMethod.Get, apiUri);
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+            request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+
+            using HttpResponseMessage response = await SendWithValidatedRedirectsAsync(
+                client,
+                request,
+                UriValidationKind.ReleaseApi,
+                cancellationToken).ConfigureAwait(false);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            if (response.Content.Headers.ContentLength is long declaredLength && declaredLength > MaxManifestBytes)
+            {
+                return null;
+            }
+
+            byte[] payloadBytes = await ReadBoundedBytesAsync(response.Content, MaxManifestBytes, cancellationToken)
+                .ConfigureAwait(false);
+
+            GitHubReleaseDto? dto = JsonSerializer.Deserialize(
+                payloadBytes,
+                SandvisorUpdateJsonContext.Default.GitHubReleaseDto);
+            if (dto is null)
+            {
+                return null;
+            }
+
+            string? sanitized = UpdateReleaseNotesParser.SanitizeRawNotes(dto.Body);
+            return new ReleaseNotesFetchResult(sanitized, dto.PublishedAt);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidDataException or JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     public async Task<string> DownloadInstallerAsync(
@@ -172,7 +255,7 @@ public sealed partial class UpdateFeedClient
         using HttpResponseMessage response = await SendWithValidatedRedirectsAsync(
             client,
             request,
-            isManifest: false,
+            UriValidationKind.Download,
             cancellationToken).ConfigureAwait(false);
 
         response.EnsureSuccessStatusCode();
@@ -346,10 +429,17 @@ public sealed partial class UpdateFeedClient
         return true;
     }
 
+    private enum UriValidationKind
+    {
+        Manifest = 0,
+        Download = 1,
+        ReleaseApi = 2,
+    }
+
     private async Task<HttpResponseMessage> SendWithValidatedRedirectsAsync(
         HttpClient client,
         HttpRequestMessage initialRequest,
-        bool isManifest,
+        UriValidationKind kind,
         CancellationToken cancellationToken)
     {
         HttpRequestMessage currentRequest = initialRequest;
@@ -359,7 +449,7 @@ public sealed partial class UpdateFeedClient
         {
             for (int hop = 0; hop <= MaxRedirects; hop++)
             {
-                ValidateUriAllowed(currentRequest.RequestUri!, isManifest);
+                ValidateUriAllowed(currentRequest.RequestUri!, kind);
 
                 HttpResponseMessage response = await client.SendAsync(
                     currentRequest,
@@ -373,7 +463,7 @@ public sealed partial class UpdateFeedClient
                         : new Uri(currentRequest.RequestUri!, location);
 
                     response.Dispose();
-                    ValidateUriAllowed(nextUri, isManifest);
+                    ValidateUriAllowed(nextUri, kind);
 
                     if (hop == MaxRedirects)
                     {
@@ -386,6 +476,12 @@ public sealed partial class UpdateFeedClient
                     }
 
                     currentRequest = new HttpRequestMessage(HttpMethod.Get, nextUri);
+                    if (kind == UriValidationKind.ReleaseApi)
+                    {
+                        currentRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+                        currentRequest.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
+                    }
+
                     ownsCurrentRequest = true;
                     continue;
                 }
@@ -404,7 +500,7 @@ public sealed partial class UpdateFeedClient
         }
     }
 
-    private void ValidateUriAllowed(Uri uri, bool isManifest)
+    private void ValidateUriAllowed(Uri uri, UriValidationKind kind)
     {
         if (!string.IsNullOrEmpty(uri.UserInfo))
         {
@@ -426,13 +522,25 @@ public sealed partial class UpdateFeedClient
             throw new InvalidOperationException($"Update URI '{uri}' must use the default HTTPS port.");
         }
 
-        if (isManifest)
+        if (kind == UriValidationKind.Manifest)
         {
             Uri expectedFeedBase = new(_feedBaseUrl, UriKind.Absolute);
             if (!string.Equals(uri.Host, expectedFeedBase.Host, StringComparison.OrdinalIgnoreCase)
                 || !uri.AbsolutePath.StartsWith(expectedFeedBase.AbsolutePath, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Manifest URI '{uri}' is outside the allowed update feed host/path.");
+            }
+
+            return;
+        }
+
+        if (kind == UriValidationKind.ReleaseApi)
+        {
+            Uri expectedApiBase = new(_releaseApiBaseUrl, UriKind.Absolute);
+            if (!string.Equals(uri.Host, expectedApiBase.Host, StringComparison.OrdinalIgnoreCase)
+                || !uri.AbsolutePath.StartsWith(expectedApiBase.AbsolutePath, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Release notes API URI '{uri}' is outside the allowed GitHub Releases API path.");
             }
 
             return;
