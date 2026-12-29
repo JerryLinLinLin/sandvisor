@@ -1833,6 +1833,43 @@ internal sealed partial class GuestControlClient
         return response.InstalledSoftwareScan;
     }
 
+    public async Task<ResolveGuestAppLaunchResult?> ResolveAppLaunchTargetAsync(
+        Guid runtimeVmId,
+        ResolveGuestAppLaunchRequest resolveRequest,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(resolveRequest);
+
+        GuestControlResponse response = await SendRequestCoreAsync(
+            runtimeVmId,
+            new GuestControlRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: GuestControlCommands.ResolveAppLaunchTarget,
+                ResolveAppLaunch: resolveRequest),
+            TimeSpan.FromSeconds(25),
+            requireAuthentication: true,
+            cancellationToken).ConfigureAwait(false);
+
+        if (!response.Success || response.ResolvedAppLaunch is null)
+        {
+            return null;
+        }
+
+        ResolveGuestAppLaunchResult raw = response.ResolvedAppLaunch;
+        if (!raw.Found || raw.LaunchTarget is null)
+        {
+            return new ResolveGuestAppLaunchResult(Found: false, LaunchTarget: null);
+        }
+
+        if (!GuestAppLaunchTargetValidator.TrySanitize(raw.LaunchTarget, out GuestAppLaunchTarget? sanitizedTarget, out _)
+            || sanitizedTarget is null)
+        {
+            return new ResolveGuestAppLaunchResult(Found: false, LaunchTarget: null);
+        }
+
+        return new ResolveGuestAppLaunchResult(Found: true, LaunchTarget: sanitizedTarget);
+    }
+
     private Task<Stream> ConnectControlStreamAsync(
         Guid runtimeVmId,
         CancellationToken cancellationToken)

@@ -334,7 +334,8 @@ public sealed record SandboxProfile(
     string? LaunchTargetPath = null,
     bool? LaunchTargetIsDirectory = null,
     bool? EnableApiHooking = null,
-    string? HookStagingDirectory = null);
+    string? HookStagingDirectory = null,
+    string? LaunchedAppId = null);
 
 public sealed record GuestLaunchDescriptor(
     string? ExecutablePath = null,
@@ -381,7 +382,9 @@ public sealed record RunningSandboxInfo(
     bool IsForensicHoldActive = false,
     bool IsOsShutdownPending = false,
     IReadOnlyList<string>? GuestInstalledLanguages = null,
-    string? GuestDefaultKeyboardLayout = null)
+    string? GuestDefaultKeyboardLayout = null,
+    string? LaunchedAppId = null,
+    IReadOnlyList<string>? ActiveAppIds = null)
 {
     [JsonIgnore]
     public bool IsTemplateMaintenance =>
@@ -512,7 +515,8 @@ public sealed record SandvisorStateDocument(
     IReadOnlyList<BaseImageRecord> BaseImages,
     IReadOnlyList<SoftwareTemplateRecord> Templates,
     IReadOnlyList<SandboxProfile> Sandboxes,
-    Dictionary<string, UserSettingsOverride>? UserSettings = null)
+    Dictionary<string, UserSettingsOverride>? UserSettings = null,
+    IReadOnlyList<SandboxAppEntry>? Apps = null)
 {
     public bool TryGetUserSettingsOverride(string? userSid, out UserSettingsOverride? userOverride)
     {
@@ -619,4 +623,10 @@ public sealed record SandvisorStateDocument(
 [JsonSerializable(typeof(TemplateSoftwareSource))]
 [JsonSerializable(typeof(TemplateSoftwareEntry))]
 [JsonSerializable(typeof(IReadOnlyList<TemplateSoftwareEntry>))]
+[JsonSerializable(typeof(GuestAppLaunchKind))]
+[JsonSerializable(typeof(GuestAppLaunchTarget))]
+[JsonSerializable(typeof(AppLaunchModePreference))]
+[JsonSerializable(typeof(AppReclickPreference))]
+[JsonSerializable(typeof(SandboxAppEntry))]
+[JsonSerializable(typeof(IReadOnlyList<SandboxAppEntry>))]
 public sealed partial class SandvisorStateJsonContext : JsonSerializerContext;

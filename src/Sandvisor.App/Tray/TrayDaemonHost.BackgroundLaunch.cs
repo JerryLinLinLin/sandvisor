@@ -20,6 +20,324 @@ namespace Sandvisor.App.Tray;
 
 internal sealed partial class TrayDaemonHost
 {
+    // ---------- Direct Host Shortcut App Launches (--launch-app <appId>) ----------
+
+    private async Task ExecuteBackgroundAppLaunchAsync(string appId)
+    {
+        if (_disposed || _exiting || string.IsNullOrWhiteSpace(appId))
+        {
+            return;
+        }
+
+        string normalizedAppId = appId.Trim();
+        LaunchProgressToastSession? toastSession = null;
+        Interlocked.Increment(ref _activeBackgroundLaunches);
+        UpdateBackgroundWatchdogSchedule();
+        try
+        {
+            CancellationToken ct = _shutdownCts.Token;
+            IpcResponse statusResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                ct).ConfigureAwait(false);
+
+            if (!statusResp.Success || statusResp.State is not SandvisorStateDocument state)
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.FailedTitle"),
+                    statusResp.ErrorMessage ?? AppStrings.Get("Service.OfflineOperationBlocked"),
+                    NativeNotificationSeverity.Error);
+                return;
+            }
+
+            ApplyPreferences(
+                state.Settings.UiTheme,
+                state.Settings.UiLanguage,
+                DiagnosticLogPaths.IsDebugLogLevel(state.Settings.LogLevel),
+                state.Settings.ProcessExitGracePeriodSeconds,
+                state.Settings.EnableSidebarMica,
+                state.Settings.EnableAnimations);
+
+            IReadOnlyList<RunningSandboxInfo> runningList = statusResp.RunningSandboxes ?? [];
+            UpdateCachedServiceSnapshot(
+                connected: true,
+                state: state,
+                running: runningList,
+                standby: statusResp.StandbyStatus,
+                hostEnvironmentReady: statusResp.IsHostEnvironmentReady,
+                hostGpus: statusResp.HostGpus);
+
+            if (!statusResp.IsHostEnvironmentReady
+                || !GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state))
+            {
+                OpenOrActivateUi([AppShortcutManifestStore.LaunchAppFlag, normalizedAppId], openSandboxId: null);
+                return;
+            }
+
+            SandboxAppEntry? app = state.Apps?.FirstOrDefault(
+                a => string.Equals(a.Id, normalizedAppId, StringComparison.OrdinalIgnoreCase));
+            if (app is null || app.IsHidden)
+            {
+                OpenOrActivateUi([AppShortcutManifestStore.LaunchAppFlag, normalizedAppId], openSandboxId: null);
+                return;
+            }
+
+            // Collect currently running instances belonging to this app.
+            List<RunningSandboxInfo> runningForApp = [];
+            for (int i = 0; i < runningList.Count; i++)
+            {
+                RunningSandboxInfo sb = runningList[i];
+                if (sb.IsTemplateMaintenance)
+                {
+                    continue;
+                }
+
+                bool matches = string.Equals(sb.LaunchedAppId, app.Id, StringComparison.OrdinalIgnoreCase)
+                    || (sb.ActiveAppIds is { Count: > 0 } activeIds
+                        && activeIds.Any(id => string.Equals(id, app.Id, StringComparison.OrdinalIgnoreCase)))
+                    || (!string.IsNullOrWhiteSpace(app.BoundPersistentSandboxId)
+                        && string.Equals(sb.SandboxId, app.BoundPersistentSandboxId, StringComparison.OrdinalIgnoreCase));
+                if (matches)
+                {
+                    runningForApp.Add(sb);
+                }
+            }
+
+            LifecycleMode targetLifecycle = LifecycleMode.Ephemeral;
+            string? targetExistingSandboxId = null;
+            bool shouldBindCreatedPersistentSandbox = false;
+
+            if (runningForApp.Count > 0)
+            {
+                switch (app.ReclickMode)
+                {
+                    case AppReclickPreference.FocusExisting:
+                    {
+                        RunningSandboxInfo targetRunning = runningForApp[0];
+                        bool focused = await _railController.FocusSandboxWindowsAsync(targetRunning.SandboxId, ct).ConfigureAwait(false);
+                        if (!focused && targetRunning.LocalRdpTunnelPort > 0)
+                        {
+                            DeviceRedirectionSettings redir = targetRunning.EffectiveRedirection
+                                ?? new DeviceRedirectionSettings(Clipboard: app.Clipboard ?? state.Settings.DefaultClipboardMode);
+                            int grace = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
+                            await _railController.ConnectAndLaunchAsync(
+                                targetRunning,
+                                redir,
+                                guestExecutablePath: null,
+                                guestFilePath: null,
+                                guestWorkingDirectory: null,
+                                arguments: null,
+                                gracePeriodSeconds: grace,
+                                cancellationToken: ct).ConfigureAwait(false);
+                            TrackActiveDisplaySession(targetRunning, redir, grace);
+                            _ = await _railController.FocusSandboxWindowsAsync(targetRunning.SandboxId, ct).ConfigureAwait(false);
+                        }
+
+                        return;
+                    }
+
+                    case AppReclickPreference.LaunchNewInstance:
+                        targetLifecycle = LifecycleMode.Ephemeral;
+                        targetExistingSandboxId = null;
+                        break;
+
+                    case AppReclickPreference.OpenWindowInSameSandbox:
+                        targetLifecycle = LifecycleMode.Persistent;
+                        targetExistingSandboxId = runningForApp[0].SandboxId;
+                        break;
+
+                    default:
+                        // Ask -> escalate cleanly to UI dialog.
+                        OpenOrActivateUi([AppShortcutManifestStore.LaunchAppFlag, normalizedAppId], openSandboxId: null);
+                        return;
+                }
+            }
+            else if (app.LaunchMode == AppLaunchModePreference.Ephemeral)
+            {
+                targetLifecycle = LifecycleMode.Ephemeral;
+                targetExistingSandboxId = null;
+            }
+            else if (app.LaunchMode == AppLaunchModePreference.Persistent)
+            {
+                if (string.IsNullOrWhiteSpace(app.BoundPersistentSandboxId))
+                {
+                    // Pre-configured Persistent default with no bound sandbox yet -> create & bind automatically!
+                    targetLifecycle = LifecycleMode.Persistent;
+                    targetExistingSandboxId = null;
+                    shouldBindCreatedPersistentSandbox = true;
+                }
+                else if (state.Sandboxes.Any(s => string.Equals(s.Id, app.BoundPersistentSandboxId, StringComparison.OrdinalIgnoreCase)
+                    && s.LifecycleMode == LifecycleMode.Persistent
+                    && string.Equals(s.TemplateId, app.TemplateId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    targetLifecycle = LifecycleMode.Persistent;
+                    targetExistingSandboxId = app.BoundPersistentSandboxId;
+                }
+                else
+                {
+                    // Bound persistent sandbox was deleted -> show first-launch choice modal in UI.
+                    OpenOrActivateUi([AppShortcutManifestStore.LaunchAppFlag, normalizedAppId], openSandboxId: null);
+                    return;
+                }
+            }
+            else
+            {
+                // Ask -> show first-launch choice modal in UI.
+                OpenOrActivateUi([AppShortcutManifestStore.LaunchAppFlag, normalizedAppId], openSandboxId: null);
+                return;
+            }
+
+            // Proceed silently in background with WinRT progress toast + RAIL worker!
+            const string ToastGroup = "sandbox-launch";
+            string toastTag = $"launch-{Guid.NewGuid():N}"[..24];
+            NetworkIsolationMode effectiveNetMode = app.Network?.Mode ?? state.Settings.DefaultNetworkMode;
+            bool isVpnNetwork = effectiveNetMode == NetworkIsolationMode.VpnTunnel;
+            bool isTargetAlreadyRunning = !string.IsNullOrWhiteSpace(targetExistingSandboxId)
+                && runningList.Any(r => string.Equals(r.SandboxId, targetExistingSandboxId, StringComparison.OrdinalIgnoreCase));
+
+            toastSession = new LaunchProgressToastSession(
+                _toastNotifications,
+                toastTag,
+                ToastGroup,
+                app.DisplayName,
+                hasFilesToCopy: false,
+                isVpnNetwork: isVpnNetwork,
+                isTargetAlreadyRunning: isTargetAlreadyRunning,
+                cancelOperationId: null,
+                suppressInitialWhenMainWindowFocused: false,
+                usePercentageStyle: true);
+            toastSession.Start();
+
+            GuestLaunchDescriptor? guestLaunch = ViewModels.AppsViewModel.BuildGuestLaunchDescriptor(app.LaunchTarget);
+            NetworkProfileConfig? customNet = app.Network is not null
+                && app.Network.Mode is not (NetworkIsolationMode.AirGapped or NetworkIsolationMode.InternetOnly)
+                ? app.Network
+                : null;
+
+            var launchRequest = new LaunchSandboxRequest(
+                TargetPath: null,
+                Arguments: null,
+                LifecycleMode: targetLifecycle,
+                SandboxId: targetExistingSandboxId,
+                TemplateId: string.IsNullOrWhiteSpace(targetExistingSandboxId) ? app.TemplateId : null,
+                NetworkOverride: app.Network?.Mode,
+                CustomNetworkProfile: customNet,
+                ClipboardOverride: app.Clipboard,
+                BehaviorMonitoringOverride: app.EnableBehaviorMonitoring,
+                GpuModeOverride: app.Gpu?.Mode,
+                GpuDeviceInterfacePathOverride: app.Gpu?.DeviceInterfacePath,
+                AppId: app.Id,
+                GuestAppLaunch: guestLaunch,
+                AppWingetId: app.WingetId,
+                AppDisplayName: app.DisplayName,
+                CustomSandboxName: string.IsNullOrWhiteSpace(targetExistingSandboxId) ? app.DisplayName : null,
+                BorderAccentHexOverride: app.BorderAccentHex);
+
+            DateTimeOffset launchStartedUtc = DateTimeOffset.UtcNow;
+            IpcResponse launchResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchRequest),
+                ct).ConfigureAwait(false);
+
+            if (!launchResp.Success || launchResp.LaunchedSandbox is null)
+            {
+                toastSession.Fail(launchResp.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"));
+                return;
+            }
+
+            RunningSandboxInfo launched = launchResp.LaunchedSandbox;
+            Volatile.Write(ref _lastKnownRunningCount, Math.Max(1, Volatile.Read(ref _lastKnownRunningCount)));
+
+            if (shouldBindCreatedPersistentSandbox && !string.IsNullOrWhiteSpace(launched.SandboxId))
+            {
+                _ = await _backend.SendAsync(
+                    new IpcRequest(
+                        Guid.NewGuid().ToString("N"),
+                        IpcCommands.UpsertSandboxApp,
+                        AppEntry: app with { BoundPersistentSandboxId = launched.SandboxId }),
+                    ct).ConfigureAwait(false);
+            }
+
+            if (launched.LocalRdpTunnelPort > 0)
+            {
+                toastSession.AdvanceToLaunching();
+
+                DeviceRedirectionSettings redirection = launched.EffectiveRedirection
+                    ?? new DeviceRedirectionSettings(Clipboard: app.Clipboard ?? state.Settings.DefaultClipboardMode);
+                GuestLaunchDescriptor? cmd = launched.LaunchCommand;
+                int graceSeconds = Math.Clamp(state.Settings.ProcessExitGracePeriodSeconds, 10, 300);
+                bool shouldWaitForReady = !launched.UseFullDesktopRdp && cmd is not null;
+
+                BeginBackgroundReadinessOwnership(launched.SandboxId);
+                try
+                {
+                    using RailLaunchReadinessScope readinessScope = RailLaunchReadinessWaiter.Begin(
+                        _railController,
+                        launched.SandboxId,
+                        shouldWaitForReady);
+
+                    await _railController.ConnectAndLaunchAsync(
+                        launched,
+                        redirection,
+                        guestExecutablePath: cmd?.ExecutablePath,
+                        guestFilePath: cmd?.FilePath,
+                        guestWorkingDirectory: cmd?.WorkingDirectory,
+                        arguments: cmd?.Arguments,
+                        gracePeriodSeconds: graceSeconds,
+                        cancellationToken: ct).ConfigureAwait(false);
+                    TrackActiveDisplaySession(launched, redirection, graceSeconds);
+                    PushWorkerProcessIdsToUi();
+
+                    RailLaunchReadinessResult readiness = await readinessScope.WaitAsync(
+                        _backend,
+                        launchStartedUtc,
+                        cancellationToken: ct).ConfigureAwait(false);
+
+                    if (readiness.Kind == RailLaunchReadinessKind.SessionFailed)
+                    {
+                        toastSession.Fail(readiness.ErrorMessage ?? SandvisorLocalizer.Get("Common.Error"), sandboxIdToOpen: launched.SandboxId);
+                        return;
+                    }
+
+                    if (readiness.Kind == RailLaunchReadinessKind.Disconnected)
+                    {
+                        toastSession.Cancel();
+                        return;
+                    }
+                }
+                finally
+                {
+                    EndBackgroundReadinessOwnership(launched.SandboxId);
+                }
+            }
+
+            toastSession.Complete(launched.SandboxId, launchResp.WarningMessage);
+        }
+        catch (OperationCanceledException)
+        {
+            toastSession?.Cancel();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Error("TrayHost", $"Background app shortcut launch failed for '{normalizedAppId}'.", ex);
+            if (toastSession is not null)
+            {
+                toastSession.Fail(ex.Message);
+            }
+            else
+            {
+                ShowTrayNotification(
+                    AppStrings.Get("Notify.FailedTitle"),
+                    ex.Message,
+                    NativeNotificationSeverity.Error);
+            }
+        }
+        finally
+        {
+            toastSession?.Dispose();
+            Interlocked.Decrement(ref _activeBackgroundLaunches);
+            UpdateBackgroundWatchdogSchedule();
+        }
+    }
+
     // ---------- Direct Background Context-Menu Launches (--run-ephemeral / --run-persistent / --map-ro / --copy-ephemeral) ----------
 
     private void EnqueueBackgroundRunBatch(LifecycleMode lifecycle, FileDeliveryMode deliveryMode, List<string> rawPaths)

@@ -329,6 +329,14 @@ internal static partial class Advapi32
         uint desiredAccess,
         out nint tokenHandle);
 
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    public static partial int OpenThreadToken(
+        nint threadHandle,
+        uint desiredAccess,
+        int openAsSelf,
+        out nint tokenHandle);
+
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     public static partial int LookupPrivilegeValueW(

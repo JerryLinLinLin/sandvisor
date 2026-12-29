@@ -676,3 +676,25 @@ internal sealed record CliCopyResultDto(
     string? Sha256,
     long DurationMs,
     bool SandboxStarted = false);
+
+internal sealed record CliAppDto(
+    string Id,
+    string DisplayName,
+    string TemplateId,
+    string TemplateName,
+    string AppKey,
+    string? WingetId,
+    AppLaunchModePreference LaunchMode,
+    string? BoundPersistentSandboxId,
+    AppReclickPreference ReclickMode,
+    bool EnableBehaviorMonitoring,
+    int RunningCount,
+    GuestAppLaunchTarget? LaunchTarget = null,
+    NetworkProfileConfig? Network = null,
+    GpuSettings? Gpu = null,
+    ClipboardMode? Clipboard = null,
+    string? BorderAccentHex = null);
+
+internal sealed record CliAppListDto(
+    IReadOnlyList<CliAppDto> Apps,
+    int Count);

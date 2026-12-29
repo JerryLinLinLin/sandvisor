@@ -138,6 +138,23 @@ internal static class HelpCommand
                 stdout.WriteLine("  sandvisor gui uac approve Dev-Box --hwnd 0x1234 --json");
                 return 0;
 
+            case "app":
+                stdout.WriteLine("Usage: sandvisor app <list|run> [options]");
+                stdout.WriteLine("Privilege: [Owner or Admin] (list: [Standard User])");
+                stdout.WriteLine();
+                stdout.WriteLine("List and launch Sandvisor Apps installed inside sealed software templates.");
+                stdout.WriteLine();
+                stdout.WriteLine("Subcommands:");
+                stdout.WriteLine("  list                                          List launcher apps and running instance counts");
+                stdout.WriteLine("  run <id-or-name> [options]                    Launch an app in a temporary or persistent sandbox");
+                stdout.WriteLine();
+                stdout.WriteLine("Run Options:");
+                stdout.WriteLine("  --mode <ephemeral|persistent>                 Override lifecycle mode");
+                stdout.WriteLine("  --sandbox <id-or-name>                        Launch into an existing compatible persistent sandbox");
+                stdout.WriteLine("  --monitoring | --no-monitoring                Override behavior monitoring (default: off for apps)");
+                stdout.WriteLine("  --no-attach                                   Boot VM and launch app without attaching RAIL display");
+                return 0;
+
             case "choose":
                 stdout.WriteLine("Usage: sandvisor choose [--mode ephemeral|persistent] [--delivery auto|copy|map-ro|map-rw] [--paths-file <file>] [path...]");
                 stdout.WriteLine("Privilege: [Standard User]");
@@ -366,6 +383,7 @@ internal static class HelpCommand
         stdout.WriteLine("  exec                   Execute a command headlessly inside a sandbox (no GUI required)");
         stdout.WriteLine("  cp                     Copy files or directories between host and sandbox");
         stdout.WriteLine("  gui                    Inspect and automate GUI applications inside running sandboxes");
+        stdout.WriteLine("  app                    List and launch Sandvisor Apps installed in sealed templates");
         stdout.WriteLine("  choose                 Open target(s) in the desktop Launch Options dialog");
         stdout.WriteLine("  launch                 Manage in-flight launch operations (cancel)");
         stdout.WriteLine();

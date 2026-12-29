@@ -41,6 +41,9 @@ public interface IRailSessionController : IDisposable
 
     void UpdateBorderColor(string sandboxId, string accentColorHex, string? sandboxLabel = null);
 
+    Task<bool> FocusSandboxWindowsAsync(string sandboxId, CancellationToken cancellationToken = default) =>
+        Task.FromResult(false);
+
     int GetTrackedWindowCount(string sandboxId);
 
     void SetDebugLoggingEnabled(bool enabled)

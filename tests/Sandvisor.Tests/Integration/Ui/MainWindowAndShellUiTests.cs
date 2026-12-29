@@ -86,6 +86,7 @@ public sealed class MainWindowAndShellUiTests : AvaloniaUiTestBase
 
             // Startup lazily mounts ONLY HomeView; unvisited views & OnboardingView are absent from the visual tree.
             HomeView homeView = FindSingleDescendant<HomeView>(window);
+            Assert.Empty(window.GetVisualDescendants().OfType<AppsView>());
             Assert.Empty(window.GetVisualDescendants().OfType<SandboxesView>());
             Assert.Empty(window.GetVisualDescendants().OfType<InspectorView>());
             Assert.Empty(window.GetVisualDescendants().OfType<BaseImagesView>());
@@ -124,10 +125,11 @@ public sealed class MainWindowAndShellUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.IsNetworkCustom);
             Assert.Equal(NetworkIsolationMode.Transparent, viewModel.SelectedNetworkMode);
 
-            // Verify all 7 top-level views lazy-mount cleanly, display exclusively, and heavy Inspector/Activity views unmount on leave.
+            // Verify all 8 top-level views lazy-mount cleanly, display exclusively, and heavy Inspector/Activity views unmount on leave.
             (NavigationSection Section, Action Navigate, Func<UserControl> ResolveView)[] transitions =
             [
                 (NavigationSection.Home, () => viewModel.NavigateHomeCommand.Execute(null), () => FindSingleDescendant<HomeView>(window)),
+                (NavigationSection.Apps, () => viewModel.NavigateAppsCommand.Execute(null), () => FindSingleDescendant<AppsView>(window)),
                 (NavigationSection.Sandboxes, () => viewModel.NavigateSandboxesCommand.Execute(null), () => FindSingleDescendant<SandboxesView>(window)),
                 (NavigationSection.Inspector, () => viewModel.NavigateInspectorCommand.Execute(null), () => FindSingleDescendant<InspectorView>(window)),
                 (NavigationSection.BaseImages, () => viewModel.NavigateBaseImagesCommand.Execute(null), () => FindSingleDescendant<BaseImagesView>(window)),

@@ -1028,7 +1028,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                 recentGuestRebootTimestamps: oldSession.GetRecentGuestRebootTimestampsSnapshot(),
                 initialDynamicMountIndex: oldSession.CurrentDynamicMountIndex,
                 guestInstalledLanguages: identity.GuestInstalledLanguages ?? oldSession.GuestInstalledLanguages,
-                guestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout ?? oldSession.GuestDefaultKeyboardLayout);
+                guestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout ?? oldSession.GuestDefaultKeyboardLayout,
+                launchedAppId: oldSession.LaunchedAppId);
+
+            IReadOnlyList<string> preservedAppIds = oldSession.GetActiveAppIdsSnapshot();
+            for (int i = 0; i < preservedAppIds.Count; i++)
+            {
+                newSession.RecordActiveAppId(preservedAppIds[i]);
+            }
 
             newSession.LastKnownAgentInstanceId = initialAgentInstanceId;
             newSession.TrackInteractiveShellChildren = oldSession.TrackInteractiveShellChildren;

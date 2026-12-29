@@ -5,6 +5,7 @@ using System.Security;
 using System.Text;
 using System.Text.Json;
 using Sandvisor.Core.Interop;
+using Sandvisor.Core.Shell;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
@@ -449,12 +450,24 @@ internal sealed partial class InstallerEngine
             && !cleanedSids.Contains(currentSid!.Trim())
             && !string.IsNullOrWhiteSpace(currentLocalAppData))
         {
-            string targetDir = Path.Combine(currentLocalAppData.Trim(), ProductName);
-            if (!isCurrentProcessElevated)
+            string trimmedLocalAppData = Path.TrimEndingDirectorySeparator(currentLocalAppData.Trim());
+            string targetDir = Path.Combine(trimmedLocalAppData, ProductName);
+            string? currentProfileRoot = Path.GetDirectoryName(Path.GetDirectoryName(trimmedLocalAppData));
+            void CleanupCurrentUser()
             {
+                if (!string.IsNullOrWhiteSpace(currentProfileRoot))
+                {
+                    CleanupProfileAppShortcutsUnderCurrentToken(currentProfileRoot);
+                }
+
                 cleanupDirectory(targetDir);
             }
-            else if (!runAsCurrentProcessNonElevatedUser(() => cleanupDirectory(targetDir)))
+
+            if (!isCurrentProcessElevated)
+            {
+                CleanupCurrentUser();
+            }
+            else if (!runAsCurrentProcessNonElevatedUser(CleanupCurrentUser))
             {
                 SetupDiagnosticLog.Warning(
                     $"Skipping '%LOCALAPPDATA%\\{ProductName}' cleanup for elevated user '{currentSid!.Trim()}' because a non-elevated impersonation token could not be acquired.");
@@ -473,6 +486,8 @@ internal sealed partial class InstallerEngine
             return;
         }
 
+        CleanupProfileAppShortcutsUnderCurrentToken(profilePath);
+
         string appDataDir = Path.Combine(profilePath, "AppData");
         string localDir = Path.Combine(appDataDir, "Local");
         if (DirectoryAclHelper.IsDirectoryReparsePoint(appDataDir)
@@ -482,6 +497,92 @@ internal sealed partial class InstallerEngine
         }
 
         cleanupDirectory(Path.Combine(localDir, ProductName));
+    }
+
+    private static void CleanupProfileAppShortcutsUnderCurrentToken(string profilePath)
+    {
+        if (string.IsNullOrWhiteSpace(profilePath)
+            || !Directory.Exists(profilePath)
+            || DirectoryAclHelper.IsDirectoryReparsePoint(profilePath))
+        {
+            return;
+        }
+
+        string appDataDir = Path.Combine(profilePath, "AppData");
+        string localDir = Path.Combine(appDataDir, "Local");
+        string roamingDir = Path.Combine(appDataDir, "Roaming");
+        string desktopDir = Path.Combine(profilePath, "Desktop");
+        if (DirectoryAclHelper.IsDirectoryReparsePoint(appDataDir)
+            || DirectoryAclHelper.IsDirectoryReparsePoint(localDir)
+            || DirectoryAclHelper.IsDirectoryReparsePoint(roamingDir))
+        {
+            return;
+        }
+
+        string shortcutsRoot = Path.Combine(localDir, ProductName, "AppShortcuts");
+        string programsDir = Path.Combine(roamingDir, "Microsoft", "Windows", "Start Menu", "Programs");
+        List<string>? extraDesktopDirs = ResolveKnownDesktopDirectoriesForProfileUnderCurrentToken(profilePath);
+        AppShortcutManifestStore.RemoveAllTrackedAppShortcuts(
+            shortcutsRootOverride: shortcutsRoot,
+            programsDirectoryOverride: programsDir,
+            desktopDirectoryOverride: desktopDir,
+            extraDesktopDirectories: extraDesktopDirs);
+    }
+
+    private static List<string>? ResolveKnownDesktopDirectoriesForProfileUnderCurrentToken(string profilePath)
+    {
+        nint rawThreadToken = nint.Zero;
+        SafeKernelHandle? threadToken = null;
+        try
+        {
+            if (Advapi32.OpenThreadToken(
+                    Kernel32.GetCurrentThread(),
+                    Advapi32.TOKEN_QUERY | Advapi32.TOKEN_IMPERSONATE | Advapi32.TOKEN_DUPLICATE,
+                    openAsSelf: 0,
+                    out rawThreadToken) != 0
+                && rawThreadToken != nint.Zero)
+            {
+                threadToken = new SafeKernelHandle(rawThreadToken, ownsHandle: true);
+            }
+
+            nint queryToken = threadToken?.DangerousGetHandle() ?? nint.Zero;
+            string? knownDesktop = Shell32.TryGetKnownFolderPath(in Shell32.FolderIdDesktop, queryToken);
+            if (string.IsNullOrWhiteSpace(knownDesktop))
+            {
+                return null;
+            }
+
+            string normalizedProfile = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profilePath));
+            string normalizedDesktop = Path.TrimEndingDirectorySeparator(Path.GetFullPath(knownDesktop));
+            string? knownProfile = Shell32.TryGetKnownFolderPath(in Shell32.FolderIdProfile, queryToken);
+            string? normalizedKnownProfile = string.IsNullOrWhiteSpace(knownProfile)
+                ? null
+                : Path.TrimEndingDirectorySeparator(Path.GetFullPath(knownProfile));
+
+            // Only include the Known Folder Desktop when it belongs to this exact target user profile
+            // (handling OneDrive Known Folder Move and Group Policy Desktop redirection while leaving
+            // synthetic test profiles strictly scoped to their own directory).
+            bool matchesProfile = !string.IsNullOrWhiteSpace(normalizedKnownProfile)
+                && string.Equals(normalizedProfile, normalizedKnownProfile, StringComparison.OrdinalIgnoreCase);
+            bool insideProfile = normalizedDesktop.StartsWith(
+                normalizedProfile + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
+
+            if (!matchesProfile && !insideProfile)
+            {
+                return null;
+            }
+
+            return [normalizedDesktop];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+        finally
+        {
+            threadToken?.Dispose();
+        }
     }
 
     private static void DeleteDirectoryTreeRefusingReparsePoints(string rootDir)

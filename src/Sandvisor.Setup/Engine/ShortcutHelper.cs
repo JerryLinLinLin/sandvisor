@@ -1,7 +1,4 @@
-using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.Marshalling;
 using Sandvisor.Core.Shell;
-using Sandvisor.Setup.Interop;
 
 namespace Sandvisor.Setup.Engine;
 
@@ -9,8 +6,6 @@ internal static class ShortcutHelper
 {
     private const string StartMenuFolderName = "Sandvisor";
     private const string ShortcutFileName = "Sandvisor.lnk";
-
-    private static readonly StrategyBasedComWrappers s_comWrappers = new();
 
     public static bool DoesDesktopShortcutExist()
     {
@@ -95,129 +90,22 @@ internal static class ShortcutHelper
         string? appUserModelId = null,
         Guid? toastActivatorClsid = null)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(shortcutPath);
-        ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
-
-        string? parentDir = Path.GetDirectoryName(shortcutPath);
-        if (!string.IsNullOrWhiteSpace(parentDir))
-        {
-            Directory.CreateDirectory(parentDir);
-        }
-
-        int initHr = Ole32.CoInitializeEx(nint.Zero, Ole32.COINIT_APARTMENTTHREADED);
-        bool shouldUninitialize = initHr is Ole32.S_OK or Ole32.S_FALSE;
-        if (!shouldUninitialize && initHr != Ole32.RPC_E_CHANGED_MODE)
-        {
-            Marshal.ThrowExceptionForHR(initHr);
-        }
-
-        nint shellLinkPtr = nint.Zero;
-        ComObject? wrappedComObject = null;
-        try
-        {
-            int createHr = Ole32.CoCreateInstance(
-                in Ole32.CLSID_ShellLink,
-                nint.Zero,
-                Ole32.CLSCTX_INPROC_SERVER,
-                in Ole32.IID_IShellLinkW,
-                out shellLinkPtr);
-
-            if (createHr < 0 || shellLinkPtr == nint.Zero)
-            {
-                Marshal.ThrowExceptionForHR(createHr);
-            }
-
-            object comObject = s_comWrappers.GetOrCreateObjectForComInstance(
-                shellLinkPtr,
-                CreateObjectFlags.UniqueInstance);
-            wrappedComObject = comObject as ComObject;
-
-            var shellLink = (IShellLinkW)comObject;
-            ThrowIfFailed(shellLink.SetPath(targetPath));
-
-            if (!string.IsNullOrWhiteSpace(workingDirectory))
-            {
-                ThrowIfFailed(shellLink.SetWorkingDirectory(workingDirectory));
-            }
-
-            if (!string.IsNullOrWhiteSpace(description))
-            {
-                ThrowIfFailed(shellLink.SetDescription(description));
-            }
-
-            if (!string.IsNullOrWhiteSpace(iconLocation))
-            {
-                ThrowIfFailed(shellLink.SetIconLocation(iconLocation, iconIndex));
-            }
-
-            if (!string.IsNullOrWhiteSpace(appUserModelId) || toastActivatorClsid.HasValue)
-            {
-                ApplyToastProperties((IPropertyStore)comObject, appUserModelId, toastActivatorClsid);
-            }
-
-            var persistFile = (IPersistFile)comObject;
-            ThrowIfFailed(persistFile.Save(shortcutPath, 1));
-        }
-        finally
-        {
-            wrappedComObject?.FinalRelease();
-
-            if (shellLinkPtr != nint.Zero)
-            {
-                Marshal.Release(shellLinkPtr);
-            }
-
-            if (shouldUninitialize)
-            {
-                Ole32.CoUninitialize();
-            }
-        }
-    }
-
-    private static unsafe void ApplyToastProperties(
-        IPropertyStore propertyStore,
-        string? appUserModelId,
-        Guid? toastActivatorClsid)
-    {
-        if (!string.IsNullOrWhiteSpace(appUserModelId))
-        {
-            fixed (char* appIdPtr = appUserModelId)
-            {
-                var appIdVariant = new PropVariant
-                {
-                    VariantType = Ole32.VT_LPWSTR,
-                    PointerValue = (nint)appIdPtr,
-                };
-                ThrowIfFailed(propertyStore.SetValue(in Ole32.PKEY_AppUserModel_ID, in appIdVariant));
-            }
-        }
-
-        if (toastActivatorClsid.HasValue)
-        {
-            Guid clsid = toastActivatorClsid.Value;
-            var clsidVariant = new PropVariant
-            {
-                VariantType = Ole32.VT_CLSID,
-                PointerValue = (nint)(&clsid),
-            };
-            ThrowIfFailed(propertyStore.SetValue(in Ole32.PKEY_AppUserModel_ToastActivatorCLSID, in clsidVariant));
-        }
-
-        ThrowIfFailed(propertyStore.Commit());
+        ShellShortcutWriter.CreateShortcut(
+            shortcutPath: shortcutPath,
+            targetPath: targetPath,
+            arguments: null,
+            workingDirectory: workingDirectory,
+            description: description,
+            iconLocation: iconLocation,
+            iconIndex: iconIndex,
+            appUserModelId: appUserModelId,
+            toastActivatorClsid: toastActivatorClsid);
     }
 
     private static string GetStartMenuFolderPath()
     {
         string commonPrograms = Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms);
         return Path.Combine(commonPrograms, StartMenuFolderName);
-    }
-
-    private static void ThrowIfFailed(int hr)
-    {
-        if (hr < 0)
-        {
-            Marshal.ThrowExceptionForHR(hr);
-        }
     }
 
     private static void TryDeleteFile(string path)

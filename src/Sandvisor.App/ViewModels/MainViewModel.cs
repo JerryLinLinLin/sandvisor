@@ -82,7 +82,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         IShellLanguagePreferenceService? shellLanguageService = null,
         SoftwareCatalogService? softwareCatalog = null,
         Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null,
-        SandboxLaunchIconCache? launchIconCache = null)
+        SandboxLaunchIconCache? launchIconCache = null,
+        AppShortcutService? appShortcutService = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
@@ -174,6 +175,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             uiCallbacks);
 
         SoftwareCatalog = softwareCatalog ?? new SoftwareCatalogService(_backend);
+        AppShortcuts = appShortcutService ?? new AppShortcutService();
+        Apps = new AppsViewModel(
+            _backend,
+            _railController,
+            SoftwareCatalog,
+            AppShortcuts,
+            () => RefreshStateAsync(),
+            AttachRailForLaunchedSandboxAsync,
+            OpenCustomNetworkDialogAsync,
+            uiCallbacks);
+        Apps.PropertyChanged += OnAppsViewModelActivityChanged;
         TemplateSoftwareModal = new TemplateSoftwareModalViewModel(
             _backend,
             SoftwareCatalog,
@@ -291,6 +303,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
 
     public SandboxesViewModel Sandboxes { get; }
+
+    public AppsViewModel Apps { get; }
+
+    public AppShortcutService AppShortcuts { get; }
 
     public InspectorViewModel Inspector { get; }
 
@@ -446,6 +462,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsHomeSelected))]
+    [NotifyPropertyChangedFor(nameof(IsAppsSelected))]
     [NotifyPropertyChangedFor(nameof(IsSandboxesSelected))]
     [NotifyPropertyChangedFor(nameof(IsInspectorSelected))]
     [NotifyPropertyChangedFor(nameof(IsBaseImagesSelected))]
@@ -467,6 +484,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public bool IsHomeSelected => CurrentSection == NavigationSection.Home;
 
+    public bool IsAppsSelected => CurrentSection == NavigationSection.Apps;
+
     public bool IsSandboxesSelected => CurrentSection == NavigationSection.Sandboxes;
 
     public bool IsInspectorSelected => CurrentSection == NavigationSection.Inspector;
@@ -480,7 +499,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public bool IsSettingsSelected => CurrentSection == NavigationSection.Settings;
 
     public bool IsScrollableStageVisible =>
-        !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected && !IsSettingsSelected;
+        !IsAppsSelected && !IsSandboxesSelected && !IsInspectorSelected && !IsActivitySelected && !IsSettingsSelected;
 
     public bool EnableAnimations => Settings.EnableAnimations;
 
@@ -504,6 +523,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public string CurrentPageTitle => CurrentSection switch
     {
+        NavigationSection.Apps => Loc.Instance.NavApps,
         NavigationSection.Sandboxes => Loc.Instance.NavSandboxes,
         NavigationSection.Inspector => Loc.Instance.NavInspector,
         NavigationSection.BaseImages => Loc.Instance.NavBaseImages,
@@ -710,6 +730,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         || IsLaunchOptionsOpen
         || IsTemplateEditPathModalOpen
         || IsTemplateSoftwareModalOpen
+        || Apps.HasAnyModalOpen
         || IsCustomNetworkDialogOpen
         || IsLicensesDialogOpen
         || IsAgentSkillModalOpen
@@ -1296,6 +1317,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
 
             Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
+            Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount);
             ApplyHomeSettingsFromStateCore(state.Settings, markInitialized: false);
@@ -1402,6 +1424,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _lastHostGpus = response.HostGpus ?? [];
             HasHostGpus = _lastHostGpus.Count > 0;
             Sandboxes.UpdateFromState(state, _lastRunning, _lastHostGpus);
+            Apps.UpdateFromState(state, _lastRunning, _lastHostGpus, IsHostEnvironmentReady);
             Inspector.UpdateSandboxes(state, _lastRunning);
             Library.UpdateFromState(state, _lastRunning, _railController.GetTrackedWindowCount);
             Settings.UpdateFromState(state, IsServiceConnected, _lastHostGpus);
@@ -1582,10 +1605,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
         Sandboxes.ActivityStatusChanged -= OnChildActivityStatusChanged;
         Sandboxes.SandboxDeletedWithKeepTelemetry -= Inspector.MarkSandboxArchivedLocally;
+        Apps.PropertyChanged -= OnAppsViewModelActivityChanged;
 
         DisposeUpdateService();
 
         Onboarding.Dispose();
+        Apps.Dispose();
         Sandboxes.Dispose();
         Inspector.Dispose();
         Settings.Dispose();
@@ -1616,6 +1641,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void NavigateHome()
     {
         CurrentSection = NavigationSection.Home;
+    }
+
+    [RelayCommand]
+    private void NavigateApps()
+    {
+        CurrentSection = NavigationSection.Apps;
     }
 
     [RelayCommand]
@@ -1933,7 +1964,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 || string.Equals(arg, "--run-ephemeral", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--run-persistent", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(arg, "--map-ro", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(arg, "--copy-ephemeral", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(arg, "--copy-ephemeral", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(arg, AppShortcutManifestStore.LaunchAppFlag, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }

@@ -78,8 +78,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor 可复用软件模板与快照管理">
       </picture>
-      <p><strong>可定制模板、内置软件商店与快照保存</strong></p>
-      <p>导入一次 Windows 11 ISO 即可基于同一基础磁盘构建可复用软件模板，并通过内置软件商店借助 WinGet 一键安装、查看和更新常用软件。每个沙盒的网络、设备、共享目录及 CPU 与内存均可独立定制，随时保存快照或休眠状态，一键回滚或续接工作。</p>
+      <p><strong>可定制模板、内置软件商店与应用启动台</strong></p>
+      <p>导入一次 Windows 11 ISO 即可基于同一基础磁盘构建可复用软件模板，通过内置软件商店借助 WinGet 一键安装、查看和更新应用，并在应用页或带 Sandvisor 角标的桌面与开始菜单快捷方式中一键以临时或永久沙盒启动，同时随时保存快照或休眠状态。</p>
     </td>
   </tr>
 </table>
@@ -137,7 +137,7 @@
 
 ## 命令行与 AI Agent Skills
 
-`sandvisor` 提供面向脚本与 AI Agent 的 Native AOT 命令行工具，覆盖沙盒、无界面命令执行（`exec`、`sandbox job`）、双向文件传输（`cp`）、多沙盒图形界面与客机 UAC 自动化（`gui`、`gui uac`）、快照、网络策略、行为遥测、模板、基础镜像、系统设置与诊断导出。全部命令支持结构化 `--json` 输出、标准退出码与 Windows UAC 权限对齐，也可以直接在桌面端 **设置 → 集成** 一键安装内置 AI Agent 技能：
+`sandvisor` 提供面向脚本与 AI Agent 的 Native AOT 命令行工具，覆盖沙盒、模板应用启动（`app`）、无界面命令执行（`exec`、`sandbox job`）、双向文件传输（`cp`）、多沙盒图形界面与客机 UAC 自动化（`gui`、`gui uac`）、快照、网络策略、行为遥测、模板、基础镜像、系统设置与诊断导出。全部命令支持结构化 `--json` 输出、标准退出码与 Windows UAC 权限对齐，也可以直接在桌面端 **设置 → 集成** 一键安装内置 AI Agent 技能：
 
 ```powershell
 # 查看服务状态与运行中的沙盒

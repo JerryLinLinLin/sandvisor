@@ -101,6 +101,7 @@ public sealed partial class MainWindow : Window
         SyncOnboardingHost();
         SyncModalHosts();
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _viewModel.Apps.PropertyChanged += OnAppsViewModelPropertyChanged;
         _viewModel.BackgroundWorkStateChanged += OnBackgroundWorkStateChanged;
 
         Opened += OnWindowOpened;
@@ -391,6 +392,7 @@ public sealed partial class MainWindow : Window
         _cleanedUp = true;
         _stateReadyTcs.TrySetResult();
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        _viewModel.Apps.PropertyChanged -= OnAppsViewModelPropertyChanged;
         _viewModel.BackgroundWorkStateChanged -= OnBackgroundWorkStateChanged;
         Activated -= OnWindowActivated;
         Deactivated -= OnWindowDeactivated;
@@ -411,6 +413,7 @@ public sealed partial class MainWindow : Window
 
         UnmountHost(InspectorViewHost);
         UnmountHost(ActivityViewHost);
+        UnmountHost(AppsViewHost);
         UnmountHost(SandboxesViewHost);
         UnmountHost(HomeViewHost);
         UnmountHost(BaseImagesViewHost);
@@ -421,6 +424,10 @@ public sealed partial class MainWindow : Window
         UnmountHost(LaunchOptionsViewHost);
         UnmountHost(TemplateEditPathModalHost);
         UnmountHost(TemplateSoftwareModalHost);
+        UnmountHost(AppLaunchModeHost);
+        UnmountHost(AppRunningChoiceHost);
+        UnmountHost(AppSettingsModalHost);
+        UnmountHost(AddAppWizardModalHost);
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
         UnmountHost(AgentSkillModalHost);
@@ -823,6 +830,34 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.Apps.IsFirstLaunchModalOpen)
+            {
+                _viewModel.Apps.CancelFirstLaunchModalCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.Apps.IsRunningChoiceModalOpen)
+            {
+                _viewModel.Apps.CancelRunningChoiceModalCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.Apps.IsAppSettingsModalOpen)
+            {
+                _viewModel.Apps.CloseAppSettingsModalCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
+            if (_viewModel.Apps.IsAddAppWizardOpen)
+            {
+                _viewModel.Apps.CloseAddAppWizardCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsLaunchOptionsOpen)
             {
                 _viewModel.LaunchOptions.CancelCommand.Execute(null);
@@ -1078,6 +1113,58 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnAppLaunchModeBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, AppLaunchModeBackdrop))
+        {
+            _viewModel.Apps.CancelFirstLaunchModalCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnAppRunningChoiceBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, AppRunningChoiceBackdrop))
+        {
+            _viewModel.Apps.CancelRunningChoiceModalCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnAppSettingsModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, AppSettingsModalBackdrop))
+        {
+            _viewModel.Apps.CloseAppSettingsModalCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnAddAppWizardModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, AddAppWizardModalBackdrop))
+        {
+            _viewModel.Apps.CloseAddAppWizardCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnAppsViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_cleanedUp)
+        {
+            return;
+        }
+
+        if (e.PropertyName is nameof(AppsViewModel.IsFirstLaunchModalOpen)
+            or nameof(AppsViewModel.IsRunningChoiceModalOpen)
+            or nameof(AppsViewModel.IsAppSettingsModalOpen)
+            or nameof(AppsViewModel.IsAddAppWizardOpen))
+        {
+            SyncModalHosts();
+        }
+    }
+
     private void OnTopBarPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
@@ -1212,6 +1299,15 @@ public sealed partial class MainWindow : Window
     {
         switch (section)
         {
+            case NavigationSection.Apps:
+                if (AppsViewHost.Content is not AppsView appsView)
+                {
+                    appsView = new AppsView { DataContext = _viewModel.Apps };
+                    AppsViewHost.Content = appsView;
+                }
+
+                return appsView;
+
             case NavigationSection.Sandboxes:
                 if (SandboxesViewHost.Content is not SandboxesView sandboxesView)
                 {
@@ -1359,6 +1455,68 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(TemplateSoftwareModalHost);
+        }
+
+        if (_viewModel.Apps.IsFirstLaunchModalOpen)
+        {
+            if (AppLaunchModeHost.Content is not AppLaunchModeDialog)
+            {
+                AppLaunchModeHost.Content = new AppLaunchModeDialog
+                {
+                    DataContext = _viewModel.Apps,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(AppLaunchModeHost);
+        }
+
+        if (_viewModel.Apps.IsRunningChoiceModalOpen)
+        {
+            if (AppRunningChoiceHost.Content is not AppRunningChoiceDialog)
+            {
+                AppRunningChoiceHost.Content = new AppRunningChoiceDialog
+                {
+                    DataContext = _viewModel.Apps,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(AppRunningChoiceHost);
+        }
+
+        if (_viewModel.Apps.IsAppSettingsModalOpen)
+        {
+            if (AppSettingsModalHost.Content is not AppSettingsModalView)
+            {
+                AppSettingsModalHost.Content = new AppSettingsModalView
+                {
+                    DataContext = _viewModel.Apps,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(AppSettingsModalHost);
+        }
+
+        if (_viewModel.Apps.IsAddAppWizardOpen)
+        {
+            if (AddAppWizardModalHost.Content is not AddAppWizardModalView)
+            {
+                AddAppWizardModalHost.Content = new AddAppWizardModalView
+                {
+                    DataContext = _viewModel.Apps,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Stretch,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(AddAppWizardModalHost);
         }
 
         if (_viewModel.IsCustomNetworkDialogOpen)

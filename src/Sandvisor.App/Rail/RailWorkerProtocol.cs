@@ -8,6 +8,7 @@ public static class RailWorkerCommandKinds
     public const string Init = "Init";
     public const string Launch = "Launch";
     public const string UpdateBorder = "UpdateBorder";
+    public const string FocusWindows = "FocusWindows";
     public const string SetLogLevel = "SetLogLevel";
     public const string Disconnect = "Disconnect";
 }

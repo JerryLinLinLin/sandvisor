@@ -1,0 +1,361 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="AppsRoot"
+             x:Class="Sandvisor.App.Views.AppsView"
+             x:DataType="vm:AppsViewModel">
+
+  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <ScrollViewer x:Name="AppsStageScrollViewer"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="32,24,32,48" Spacing="20">
+
+        <!-- QUIET TOP TOOLBAR (Option B: SegTrack Filter Left + Responsive Search / Template / Add App Right) -->
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="100*" MaxWidth="204" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+
+          <Border Grid.Column="0"
+                  Classes="SegTrack"
+                  IsVisible="{Binding !ShowEmptyState}"
+                  VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" Spacing="2">
+              <Button x:Name="AppsFilterAllButton"
+                      Classes="SegBtn"
+                      Classes.Active="{Binding IsFilterAllActive}"
+                      Command="{Binding SetFilterAllCommand}"
+                      Content="{Binding FilterAllText}" />
+              <Button x:Name="AppsFilterRunningButton"
+                      Classes="SegBtn"
+                      Classes.Active="{Binding IsFilterRunningActive}"
+                      Command="{Binding SetFilterRunningCommand}"
+                      Content="{Binding FilterRunningText}" />
+            </StackPanel>
+          </Border>
+
+          <Panel Grid.Column="2"
+                 MinWidth="96"
+                 Height="29"
+                 HorizontalAlignment="Stretch"
+                 VerticalAlignment="Center"
+                 IsVisible="{Binding !ShowEmptyState}">
+            <TextBox x:Name="AppsSearchBox"
+                     Classes="OverviewSearchField"
+                     Text="{Binding SearchText}"
+                     PlaceholderText="{Binding AppsSearchPlaceholder, Source={x:Static loc:Loc.Instance}}" />
+            <controls:SvgIcon Kind="Search"
+                              IconSize="13.5"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              HorizontalAlignment="Left"
+                              VerticalAlignment="Center"
+                              Margin="9,0,0,0"
+                              IsHitTestVisible="False" />
+          </Panel>
+
+          <ComboBox x:Name="AppsTemplateFilterComboBox"
+                    Grid.Column="3"
+                    Classes="SelectField"
+                    MinWidth="96"
+                    MaxWidth="168"
+                    VerticalAlignment="Center"
+                    IsVisible="{Binding ShowTemplateFilterDropdown}"
+                    ItemsSource="{Binding TemplateFilterOptions}"
+                    SelectedItem="{Binding SelectedTemplateFilter}">
+            <ComboBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:AppTemplateFilterOption">
+                <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" />
+              </DataTemplate>
+            </ComboBox.ItemTemplate>
+          </ComboBox>
+
+          <Button x:Name="AppsAddButton"
+                  Grid.Column="4"
+                  Classes="BtnPrimary"
+                  VerticalAlignment="Center"
+                  IsEnabled="{Binding CanAddApps}"
+                  ToolTip.ShowOnDisabled="True"
+                  ToolTip.Tip="{Binding AddAppsDisabledTooltip}"
+                  Command="{Binding OpenAddAppWizardCommand}">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Plus" IconSize="14" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding AppsAddAppButton, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+        </Grid>
+
+        <!-- EMPTY STATE WHEN NO APPS EXIST IN TEMPLATES -->
+        <StackPanel x:Name="AppsEmptyState"
+                    IsVisible="{Binding ShowEmptyState}"
+                    HorizontalAlignment="Center"
+                    Margin="0,84,0,0"
+                    Spacing="12"
+                    MaxWidth="420">
+          <Border Width="44"
+                  Height="44"
+                  CornerRadius="22"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  HorizontalAlignment="Center">
+            <controls:SvgIcon Kind="LayoutGrid"
+                              IconSize="20"
+                              Foreground="{DynamicResource InkMutedBrush}"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center" />
+          </Border>
+          <TextBlock Text="{Binding AppsEmptyTitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="15.5"
+                     FontWeight="SemiBold"
+                     Foreground="{DynamicResource InkBrush}"
+                     HorizontalAlignment="Center"
+                     TextAlignment="Center" />
+          <TextBlock Text="{Binding AppsEmptyDesc, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     TextWrapping="Wrap"
+                     HorizontalAlignment="Center"
+                     TextAlignment="Center" />
+          <Button Classes="BtnPrimary"
+                  Margin="0,4,0,0"
+                  HorizontalAlignment="Center"
+                  IsEnabled="{Binding CanAddApps}"
+                  ToolTip.ShowOnDisabled="True"
+                  ToolTip.Tip="{Binding AddAppsDisabledTooltip}"
+                  Command="{Binding OpenAddAppWizardCommand}"
+                  Content="{Binding AppsAddAppButton, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+
+        <!-- SEARCH / FILTER EMPTY STATE -->
+        <StackPanel x:Name="AppsSearchEmptyState"
+                    IsVisible="{Binding ShowSearchEmptyState}"
+                    HorizontalAlignment="Center"
+                    Margin="0,84,0,0"
+                    Spacing="12">
+          <TextBlock Text="{Binding AppsSearchEmptyTitle, Source={x:Static loc:Loc.Instance}}"
+                     FontSize="13.5"
+                     Foreground="{DynamicResource InkSecondaryBrush}"
+                     HorizontalAlignment="Center" />
+          <Button Classes="BtnSecondary"
+                  HorizontalAlignment="Center"
+                  Command="{Binding ClearFiltersCommand}"
+                  Content="{Binding AppsShowAllButton, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
+
+        <!-- OPTION B: SPATIALLY STABLE BORDERLESS C1 APPS GRID -->
+        <ItemsControl x:Name="AppsGridItemsControl"
+                      IsVisible="{Binding ShowAppsGrid}"
+                      ItemsSource="{Binding VisibleApps}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:AppLauncherTileViewModel">
+              <Border Classes="AppTileWrapper"
+                      Background="Transparent">
+                <Panel>
+                  <Button Classes="AppLauncherTile"
+                          Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ClickAppCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding TileTooltip}">
+                    <Button.ContextMenu>
+                      <ContextMenu>
+                        <MenuItem Header="{Binding AppsMenuOpen, Source={x:Static loc:Loc.Instance}}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ClickAppCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding AppsMenuSwitchWindow, Source={x:Static loc:Loc.Instance}}"
+                                  IsVisible="{Binding HasRunningInstances}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).SwitchToRunningWindowCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding AppsMenuOpenNewTemp, Source={x:Static loc:Loc.Instance}}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).LaunchNewTemporaryInstanceCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Classes="DangerMenuItem"
+                                  Header="{Binding StopAllMenuLabel}"
+                                  IsVisible="{Binding HasRunningInstances}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).StopAllInstancesForAppCommand}"
+                                  CommandParameter="{Binding}" />
+                        <Separator />
+                        <MenuItem Header="{Binding AppsMenuSettings, Source={x:Static loc:Loc.Instance}}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).OpenAppSettingsCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding DesktopShortcutMenuLabel}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ToggleDesktopShortcutFromMenuCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding AppsMenuDuplicate, Source={x:Static loc:Loc.Instance}}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).DuplicateProfileCommand}"
+                                  CommandParameter="{Binding}" />
+                        <MenuItem Header="{Binding AppsMenuResetChoice, Source={x:Static loc:Loc.Instance}}"
+                                  IsVisible="{Binding HasRememberedChoice}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).ResetRememberedChoiceCommand}"
+                                  CommandParameter="{Binding}" />
+                        <Separator />
+                        <MenuItem Header="{Binding AppsMenuHide, Source={x:Static loc:Loc.Instance}}"
+                                  Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).HideAppCommand}"
+                                  CommandParameter="{Binding}" />
+                      </ContextMenu>
+                    </Button.ContextMenu>
+
+                    <StackPanel Spacing="0" HorizontalAlignment="Stretch">
+                      <!-- Bare 52x52 Real App Icon + Top-Right Running Count Badge -->
+                      <Panel Width="56"
+                             Height="56"
+                             HorizontalAlignment="Center"
+                             VerticalAlignment="Center">
+                        <Panel HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               Opacity="{Binding IconOpacity}">
+                          <Border Classes="AppLightPlate"
+                                  IsVisible="{Binding ShowLightIconPlate}">
+                            <Image Source="{Binding IconBitmap}"
+                                   Width="44"
+                                   Height="44"
+                                   Stretch="Uniform"
+                                   RenderOptions.BitmapInterpolationMode="HighQuality" />
+                          </Border>
+                          <Image Source="{Binding IconBitmap}"
+                                 Width="52"
+                                 Height="52"
+                                 Stretch="Uniform"
+                                 RenderOptions.BitmapInterpolationMode="HighQuality"
+                                 IsVisible="{Binding ShowBareIconBitmap}" />
+                          <controls:SvgIcon Kind="LayoutGrid"
+                                            IconSize="34"
+                                            StrokeThickness="1.5"
+                                            Foreground="{DynamicResource InkSecondaryBrush}"
+                                            IsVisible="{Binding HasNoIconBitmap}"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center" />
+                        </Panel>
+
+                        <!-- Launching Inline Spinner Overlay -->
+                        <Panel Width="24"
+                               Height="24"
+                               IsVisible="{Binding IsLaunching}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center">
+                          <Ellipse Width="24"
+                                   Height="24"
+                                   Stroke="{DynamicResource LineStrongBrush}"
+                                   StrokeThickness="2" />
+                          <Arc Classes="OnboardingSpinner"
+                               Width="24"
+                               Height="24"
+                               StartAngle="0"
+                               SweepAngle="105"
+                               Stroke="{DynamicResource AccentTextBrush}"
+                               StrokeThickness="2"
+                               StrokeLineCap="Round" />
+                        </Panel>
+
+                        <!-- Top-Right Green Running Instance Count Badge -->
+                        <Border Classes="AppRunningCountBadge"
+                                IsVisible="{Binding HasRunningInstances}"
+                                ToolTip.Tip="{Binding RunningBadgeTooltip}">
+                          <TextBlock Text="{Binding RunningBadgeText}" />
+                        </Border>
+                      </Panel>
+
+                      <!-- App Name (Centered, max 2 lines) -->
+                      <TextBlock Classes="AppTileName"
+                                 Margin="0,10,0,0"
+                                 Text="{Binding DisplayName}" />
+
+                      <!-- Quiet Single-Line Lucide Micro-Cues (18px, Say It Once) -->
+                      <Panel Height="18" Margin="0,4,0,0">
+                        <StackPanel Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    Spacing="7"
+                                    IsVisible="{Binding HasAnyMicroCue}">
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasEphemeralCue}"
+                                  ToolTip.Tip="{Binding AppsTipLifecycleEphemeral, Source={x:Static loc:Loc.Instance}}">
+                            <controls:SvgIcon Kind="Hourglass"
+                                              IconSize="11.5"
+                                              StrokeThickness="1.7"
+                                              Foreground="{DynamicResource InkMutedBrush}" />
+                          </Border>
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasPersistentCue}"
+                                  ToolTip.Tip="{Binding PersistentCueTooltip}">
+                            <controls:SvgIcon Kind="Box"
+                                              IconSize="11.5"
+                                              StrokeThickness="1.7"
+                                              Foreground="{DynamicResource InkMutedBrush}" />
+                          </Border>
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasOfflineCue}"
+                                  ToolTip.Tip="{Binding HomePrefOffline, Source={x:Static loc:Loc.Instance}}">
+                            <controls:SvgIcon Kind="Ban"
+                                              IconSize="11.5"
+                                              StrokeThickness="1.7"
+                                              Foreground="{DynamicResource DotWarnBrush}" />
+                          </Border>
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasVpnCue}"
+                                  ToolTip.Tip="{Binding HomePrefCustomNet, Source={x:Static loc:Loc.Instance}}">
+                            <controls:SvgIcon Kind="Shield"
+                                              IconSize="11.5"
+                                              StrokeThickness="1.7"
+                                              Foreground="{DynamicResource AccentTextBrush}" />
+                          </Border>
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasMonitoringCue}"
+                                  ToolTip.Tip="{Binding AppsTipMonitoringOn, Source={x:Static loc:Loc.Instance}}">
+                            <controls:SvgIcon Kind="Eye"
+                                              IconSize="11.5"
+                                              StrokeThickness="1.7"
+                                              Foreground="{DynamicResource AccentTextBrush}" />
+                          </Border>
+                          <Border Background="Transparent"
+                                  IsVisible="{Binding HasShortcutCue}"
+                                  ToolTip.Tip="{Binding AppsTipDesktopShortcut, Source={x:Static loc:Loc.Instance}}">
+                            <controls:SvgIcon Kind="ExternalLink"
+                                              IconSize="11.5"
+                                              StrokeThickness="1.7"
+                                              Foreground="{DynamicResource InkMutedBrush}" />
+                          </Border>
+                        </StackPanel>
+
+                        <TextBlock Text="{Binding TemplateName}"
+                                   IsVisible="{Binding ShowTemplateSubtitleFallback}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   Opacity="0.72"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                      </Panel>
+                    </StackPanel>
+                  </Button>
+
+                  <!-- Hover-Revealed Settings Icon Button (Top-Right of Tile) -->
+                  <Button Classes="AppTileGearBtn"
+                          HorizontalAlignment="Right"
+                          VerticalAlignment="Top"
+                          Margin="0,6,16,0"
+                          Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).OpenAppSettingsCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding AppsSettingsTooltip, Source={x:Static loc:Loc.Instance}}">
+                    <controls:SvgIcon Kind="Sliders" IconSize="13" />
+                  </Button>
+                </Panel>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </StackPanel>
+    </ScrollViewer>
+  </Panel>
+</UserControl>

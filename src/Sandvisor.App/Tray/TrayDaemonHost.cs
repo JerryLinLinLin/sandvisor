@@ -543,6 +543,13 @@ internal sealed partial class TrayDaemonHost : IDisposable
             return;
         }
 
+        // Host Desktop / Start Menu app shortcut direct launch (--launch-app <appId>).
+        if (TryExtractLaunchAppCommand(expandedArgs, out string launchAppId))
+        {
+            _ = Task.Run(() => ExecuteBackgroundAppLaunchAsync(launchAppId), CancellationToken.None);
+            return;
+        }
+
         // Background Explorer context menu runs (--run-ephemeral / --run-persistent / --map-ro / --copy-ephemeral).
         if (TryExtractBackgroundRunCommand(expandedArgs, out LifecycleMode lifecycle, out FileDeliveryMode deliveryMode, out List<string> paths))
         {
@@ -1002,6 +1009,24 @@ internal sealed partial class TrayDaemonHost : IDisposable
             totalChars += args[i].Length + 3;
             if (totalChars > 24_000)
             {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static bool TryExtractLaunchAppCommand(
+        IReadOnlyList<string> args,
+        out string appId)
+    {
+        appId = string.Empty;
+        for (int i = 0; i < args.Count - 1; i++)
+        {
+            if (string.Equals(args[i], AppShortcutManifestStore.LaunchAppFlag, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(args[i + 1]))
+            {
+                appId = args[i + 1].Trim();
                 return true;
             }
         }

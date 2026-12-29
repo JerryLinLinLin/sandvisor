@@ -1,0 +1,201 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI">
+
+  <!-- Strictly view-scoped styles for Apps Launcher (Option B: Spatially Stable Borderless C1 Grid) -->
+
+  <!-- Sidebar Quiet Section Group Header (Collapses to hairline when rail is collapsed) -->
+  <Style Selector="TextBlock.NavGroupHeader">
+    <Setter Property="FontSize" Value="11" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+    <Setter Property="Margin" Value="10,12,8,4" />
+  </Style>
+  <Style Selector="TextBlock.NavGroupHeader.First">
+    <Setter Property="Margin" Value="10,2,8,4" />
+  </Style>
+
+  <!-- Borderless C1 App Launcher Tile (mirrors InspectorStyles OverviewSpecimen) -->
+  <Style Selector="Button.AppLauncherTile">
+    <Setter Property="Width" Value="148" />
+    <Setter Property="Padding" Value="9,13,9,10" />
+    <Setter Property="Margin" Value="0,0,10,10" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="VerticalContentAlignment" Value="Top" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.AppLauncherTile:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Button.AppLauncherTile:pressed">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+  </Style>
+  <Style Selector="Button.AppLauncherTile:focus-visible">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+
+  <!-- Hover-revealed gear button on top-right of each tile -->
+  <Style Selector="Border.AppTileWrapper Button.AppTileGearBtn">
+    <Setter Property="Opacity" Value="0" />
+    <Setter Property="Width" Value="24" />
+    <Setter Property="Height" Value="24" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="Border.AppTileWrapper:pointerover Button.AppTileGearBtn">
+    <Setter Property="Opacity" Value="1" />
+  </Style>
+  <Style Selector="Border.AppTileWrapper Button.AppTileGearBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Border.AppTileWrapper Button.AppTileGearBtn:focus-visible">
+    <Setter Property="Opacity" Value="1" />
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <!-- Crisp Green Top-Right Running Instance Count Badge -->
+  <Style Selector="Border.AppRunningCountBadge">
+    <Setter Property="MinWidth" Value="20" />
+    <Setter Property="Height" Value="20" />
+    <Setter Property="Padding" Value="5,0" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource DotOnBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderThickness" Value="2" />
+    <Setter Property="HorizontalAlignment" Value="Right" />
+    <Setter Property="VerticalAlignment" Value="Top" />
+    <Setter Property="Margin" Value="0,-2,-4,0" />
+    <Setter Property="IsHitTestVisible" Value="False" />
+  </Style>
+  <Style Selector="Border.AppRunningCountBadge TextBlock">
+    <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
+    <Setter Property="FontSize" Value="10.5" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="#FFFFFF" />
+    <Setter Property="HorizontalAlignment" Value="Center" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+
+  <!-- App Tile Title & Micro-Cue Strip -->
+  <Style Selector="TextBlock.AppTileName">
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="TextAlignment" Value="Center" />
+    <Setter Property="TextWrapping" Value="Wrap" />
+    <Setter Property="MaxLines" Value="2" />
+    <Setter Property="MinHeight" Value="18" />
+    <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+    <Setter Property="LineHeight" Value="17" />
+  </Style>
+
+  <!-- FocusTile Cards shared across App Launch Prompt & Running Re-Click Dialog -->
+  <Style Selector="Button.AppChoiceTile">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Left" />
+    <Setter Property="VerticalContentAlignment" Value="Top" />
+    <Setter Property="Padding" Value="13,12" />
+    <Setter Property="CornerRadius" Value="9" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.AppChoiceTile:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.AppChoiceTile.Active">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.AppChoiceTile:focus-visible">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+  </Style>
+
+  <!-- Add App Wizard Store Selectable Card -->
+  <Style Selector="Button.WizardStoreCard">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Padding" Value="11,9" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.WizardStoreCard:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+  </Style>
+  <Style Selector="Button.WizardStoreCard.Selected">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+  </Style>
+  <Style Selector="Button.WizardStoreCard:focus-visible">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+  </Style>
+
+  <!-- Add App Wizard Step Label -->
+  <Style Selector="TextBlock.WizardStepLabel">
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Normal" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="TextBlock.WizardStepLabel.Active">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+
+  <!-- Add App Wizard Step Circle -->
+  <Style Selector="Border.WizardStepDot">
+    <Setter Property="Width" Value="20" />
+    <Setter Property="Height" Value="20" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource StepPendingBgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepPendingFgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Active">
+    <Setter Property="Background" Value="{DynamicResource StepActiveBgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepActiveFgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Done">
+    <Setter Property="Background" Value="{DynamicResource StepDoneBgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Done TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource StepDoneFgBrush}" />
+  </Style>
+  <Style Selector="Border.WizardStepDot.Done controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource StepDoneFgBrush}" />
+  </Style>
+
+  <!-- Icon Light Backdrop Plate in Dark Mode (only when NeedsLightBackdrop is true) -->
+  <Style Selector="Border.AppLightPlate">
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Padding" Value="4" />
+    <Setter Property="Background" Value="{DynamicResource AppIconLightPlateBgBrush}" />
+  </Style>
+</Styles>

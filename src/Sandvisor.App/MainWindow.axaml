@@ -73,8 +73,13 @@
           </Button>
         </Grid>
 
-        <!-- Primary Workspace Navigation: Home, Sandboxes, Templates, Base Images, Inspector, Activity -->
+        <!-- Grouped Workspace Navigation: Workspace (Home, Apps, Sandboxes) / Environment (Templates, Base Images) / Records (Inspector, Activity) -->
         <StackPanel Grid.Row="1" Spacing="2">
+          <!-- Group 1: Workspace -->
+          <TextBlock Classes="NavGroupHeader First"
+                     Text="{Binding NavGroupWorkspace, Source={x:Static loc:Loc.Instance}}"
+                     IsVisible="{Binding IsSidebarExpanded}" />
+
           <Button Classes="NavBtn"
                   Classes.Active="{Binding IsHomeSelected}"
                   Classes.Collapsed="{Binding IsSidebarCollapsed}"
@@ -83,6 +88,20 @@
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
               <controls:SvgIcon Kind="Home" IconSize="17" />
               <TextBlock Text="{Binding NavHome, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+
+          <Button x:Name="NavAppsButton"
+                  Classes="NavBtn"
+                  Classes.Active="{Binding IsAppsSelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateAppsCommand}"
+                  ToolTip.Tip="{Binding NavApps, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="LayoutGrid" IconSize="17" />
+              <TextBlock Text="{Binding NavApps, Source={x:Static loc:Loc.Instance}}"
                          VerticalAlignment="Center"
                          IsVisible="{Binding IsSidebarExpanded}" />
             </StackPanel>
@@ -100,6 +119,15 @@
                          IsVisible="{Binding IsSidebarExpanded}" />
             </StackPanel>
           </Button>
+
+          <!-- Group 2: Environment -->
+          <TextBlock Classes="NavGroupHeader"
+                     Text="{Binding NavGroupEnvironment, Source={x:Static loc:Loc.Instance}}"
+                     IsVisible="{Binding IsSidebarExpanded}" />
+          <Border Height="1"
+                  Margin="6,6"
+                  Background="{DynamicResource LineBrush}"
+                  IsVisible="{Binding IsSidebarCollapsed}" />
 
           <Button Classes="NavBtn"
                   Classes.Active="{Binding IsTemplatesSelected}"
@@ -126,6 +154,15 @@
                          IsVisible="{Binding IsSidebarExpanded}" />
             </StackPanel>
           </Button>
+
+          <!-- Group 3: Records -->
+          <TextBlock Classes="NavGroupHeader"
+                     Text="{Binding NavGroupRecords, Source={x:Static loc:Loc.Instance}}"
+                     IsVisible="{Binding IsSidebarExpanded}" />
+          <Border Height="1"
+                  Margin="6,6"
+                  Background="{DynamicResource LineBrush}"
+                  IsVisible="{Binding IsSidebarCollapsed}" />
 
           <Button Classes="NavBtn"
                   Classes.Active="{Binding IsInspectorSelected}"
@@ -371,6 +408,10 @@
 
         <!-- RESPONSIVE FULL-VIEWPORT VIEW STAGE (Lazy-Mounted; Heavy Inspector & Activity Views Unmount On Leave) -->
         <Panel Grid.Row="1">
+          <!-- Apps Launcher Open-Canvas Grid -->
+          <ContentControl x:Name="AppsViewHost"
+                          IsVisible="{Binding IsAppsSelected}" />
+
           <!-- Sandboxes Master-Detail Split Fills 100% Width & Height with Independent Panes -->
           <ContentControl x:Name="SandboxesViewHost"
                           IsVisible="{Binding IsSandboxesSelected}" />
@@ -683,6 +724,60 @@
                       VerticalAlignment="Stretch"
                       MaxWidth="1000"
                       MaxHeight="660" />
+    </Border>
+
+    <!-- OVERLAY 2C-C: APPS LAUNCHER MODALS (ZIndex=84 Strictly Below CustomNetworkBackdrop ZIndex=85) -->
+    <Border x:Name="AppLaunchModeBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsFirstLaunchModalOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnAppLaunchModeBackdropPointerPressed">
+      <ContentControl x:Name="AppLaunchModeHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="472"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <Border x:Name="AppRunningChoiceBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsRunningChoiceModalOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnAppRunningChoiceBackdropPointerPressed">
+      <ContentControl x:Name="AppRunningChoiceHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="444"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <Border x:Name="AppSettingsModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsAppSettingsModalOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnAppSettingsModalBackdropPointerPressed">
+      <ContentControl x:Name="AppSettingsModalHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="560"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <Border x:Name="AddAppWizardModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsAddAppWizardOpen}"
+            ZIndex="84"
+            Padding="20"
+            PointerPressed="OnAddAppWizardModalBackdropPointerPressed">
+      <ContentControl x:Name="AddAppWizardModalHost"
+                      HorizontalAlignment="Stretch"
+                      VerticalAlignment="Stretch"
+                      MaxWidth="820"
+                      MaxHeight="610" />
     </Border>
 
     <!-- OVERLAY 2D: IMPORT ISO BASE IMAGE MODAL -->

@@ -24,6 +24,7 @@ internal static class TrayBridgeCommands
     public const string ConnectAndLaunch = "ConnectAndLaunch";
     public const string DisconnectSandbox = "DisconnectSandbox";
     public const string UpdateBorderColor = "UpdateBorderColor";
+    public const string FocusSandboxWindows = "FocusSandboxWindows";
     public const string ReconcileRunningSandboxes = "ReconcileRunningSandboxes";
     public const string SetDebugLogging = "SetDebugLogging";
     public const string GetTrackedWindowCounts = "GetTrackedWindowCounts";
@@ -1105,6 +1106,23 @@ internal sealed class TrayBridgeRailController : IRailSessionController
             SandboxId: sandboxId,
             AccentColorHex: accentColorHex,
             SandboxLabel: sandboxLabel));
+    }
+
+    public async Task<bool> FocusSandboxWindowsAsync(string sandboxId, CancellationToken cancellationToken = default)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return false;
+        }
+
+        _ = _bridge.TryAllowSetForegroundWindowForServer();
+        TrayBridgeResponse response = await _bridge.SendRequestAsync(
+            new TrayBridgeRequest(
+                RequestId: Guid.NewGuid().ToString("N"),
+                Command: TrayBridgeCommands.FocusSandboxWindows,
+                SandboxId: sandboxId),
+            cancellationToken).ConfigureAwait(false);
+        return response.Success;
     }
 
     public int GetTrackedWindowCount(string sandboxId)

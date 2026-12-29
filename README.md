@@ -78,8 +78,8 @@
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-templates-dark.png">
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor reusable software templates and snapshot management">
       </picture>
-      <p><strong>Customizable Templates, Software Store &amp; Snapshots</strong></p>
-      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Use the built-in Software Store to install, track, and update common apps via WinGet in one click. Customize each sandbox's network, devices, shared folders, CPU, and memory independently, and save snapshots or hibernation states anytime.</p>
+      <p><strong>Customizable Templates, Software Store &amp; Apps Launcher</strong></p>
+      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Use the built-in Software Store to install, track, and update apps via WinGet, then launch them in one click from the Apps page or badged Windows Desktop and Start Menu shortcuts in temporary or persistent sandboxes. Save snapshots or hibernation states anytime.</p>
     </td>
   </tr>
 </table>
@@ -137,7 +137,7 @@
 
 ## CLI & AI Agent Skills
 
-`sandvisor` provides scriptable Native AOT control over sandboxes, headless execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI and guest UAC automation (`gui`, `gui uac`), snapshots, networking, telemetry, templates, base images, settings, and diagnostics. Every command supports structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment, and you can also install the built-in AI agent skill in one click from **Settings → Integrations**:
+`sandvisor` provides scriptable Native AOT control over sandboxes, template apps (`app`), headless execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI and guest UAC automation (`gui`, `gui uac`), snapshots, networking, telemetry, templates, base images, settings, and diagnostics. Every command supports structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment, and you can also install the built-in AI agent skill in one click from **Settings → Integrations**:
 
 ```powershell
 # Inspect service health and running sandboxes

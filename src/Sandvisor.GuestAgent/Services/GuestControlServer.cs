@@ -925,7 +925,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
                 bool isCancelableOneShotSoftwareOp =
                     incomingCommand.Equals(GuestControlCommands.EnsureWinGetReady, StringComparison.OrdinalIgnoreCase)
                     || incomingCommand.Equals(GuestControlCommands.RunWinGetPackageOp, StringComparison.OrdinalIgnoreCase)
-                    || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase);
+                    || incomingCommand.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase)
+                    || incomingCommand.Equals(GuestControlCommands.ResolveAppLaunchTarget, StringComparison.OrdinalIgnoreCase);
 
                 GuestControlResponse response;
                 if (isCancelableOneShotSoftwareOp)
@@ -1105,6 +1106,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
                     await HandleRunWinGetPackageOpAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.ScanInstalledSoftware, StringComparison.OrdinalIgnoreCase) =>
                     await HandleScanInstalledSoftwareAsync(request, cancellationToken).ConfigureAwait(false),
+                string c when c.Equals(GuestControlCommands.ResolveAppLaunchTarget, StringComparison.OrdinalIgnoreCase) =>
+                    await HandleResolveAppLaunchTargetAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.GuiCommand, StringComparison.OrdinalIgnoreCase) =>
                     await HandleGuiCommandAsync(request, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.PrepareForSaveState, StringComparison.OrdinalIgnoreCase) =>

@@ -15,8 +15,8 @@ internal sealed class TemplateSoftwareIconStore
 {
     public const string IconsRootFolderName = "template-icons";
     private const int MaxIconsPerTemplate = 64;
-    private const int MaxSingleIconPngBytes = 16 * 1024;
-    private const int MaxSingleIconDimension = 64;
+    private const int MaxSingleIconPngBytes = 32 * 1024;
+    private const int MaxSingleIconDimension = 128;
     private const string IndexFileName = "icons.json";
 
     private readonly string _iconsRootDirectory;

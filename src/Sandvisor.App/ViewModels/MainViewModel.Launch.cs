@@ -402,6 +402,14 @@ public sealed partial class MainViewModel
                 return;
             }
 
+            if (string.Equals(expandedArgs[i], AppShortcutManifestStore.LaunchAppFlag, StringComparison.OrdinalIgnoreCase) && i + 1 < expandedArgs.Count)
+            {
+                string targetAppId = expandedArgs[++i];
+                CurrentSection = NavigationSection.Apps;
+                await Apps.HandleExternalAppLaunchAsync(targetAppId);
+                return;
+            }
+
             if (string.Equals(expandedArgs[i], "--maintenance-closed", StringComparison.OrdinalIgnoreCase) && i + 1 < expandedArgs.Count)
             {
                 string maintenanceSandboxId = expandedArgs[++i];
