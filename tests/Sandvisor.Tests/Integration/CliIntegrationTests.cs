@@ -2385,4 +2385,229 @@ public sealed class CliIntegrationTests : IAsyncDisposable
             }
         }
     }
+
+    [Fact]
+    public async Task BackgroundFlagForwardsStartInBackgroundToServiceAndSilentAttachToDesktopApp()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var currentUserSid = new SecurityIdentifier(ProcessTokenHelper.GetCurrentUserSid());
+        string workspace = Path.Combine(Path.GetTempPath(), $"sv-cli-bg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string targetFile = Path.Combine(workspace, "demo.txt");
+        await File.WriteAllTextAsync(targetFile, "hello", ct);
+
+        try
+        {
+            var runningInfo = new RunningSandboxInfo(
+                SandboxId: "sbx-bg-01",
+                ComputeSystemId: "vm-bg-01",
+                Name: "BgBox",
+                LifecycleMode: LifecycleMode.Persistent,
+                State: SandboxInstanceState.Running,
+                ActiveWindowCount: 0,
+                ActiveProcessCount: 1,
+                LocalRdpTunnelPort: 51234,
+                BorderAccentHex: "#0066CC",
+                GuestUsername: "admin",
+                ProtectedPasswordBase64: null,
+                StartedAtUtc: DateTimeOffset.UtcNow);
+
+            var recordedActivations = new List<string[]>();
+            var recordedRequests = new List<IpcRequest>();
+
+            CliRuntimeEnvironment MakeEnv(string pipeName, StringWriter stdout, StringWriter stderr) => new(
+                pipeName: pipeName,
+                stdout: stdout,
+                stderr: stderr,
+                isInteractiveOverride: false,
+                isElevatedOverride: false,
+                sessionIdOverride: 1,
+                userProfileDirectory: workspace,
+                currentDirectory: workspace,
+                getEnvironmentVariable: static _ => null,
+                desktopActivator: (args, _) =>
+                {
+                    recordedActivations.Add(args);
+                    return Task.FromResult<(bool, string?)>((true, null));
+                });
+
+            var persistedProfile = new SandboxProfile(
+                Id: "sbx-bg-01",
+                Name: "BgBox",
+                TemplateId: "tpl-bg-01",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: Path.Combine(workspace, "sbx-bg-01.vhdx"),
+                SavedStateFilePath: null,
+                Resources: new ResourceQuotaSettings(),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                LastUsedAtUtc: DateTimeOffset.UtcNow);
+
+            var statusState = new SandvisorStateDocument(
+                SchemaVersion: 4,
+                Settings: new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot),
+                BaseImages: [],
+                Templates: [],
+                Sandboxes: [persistedProfile]);
+
+            // 1. sandvisor run --mode ephemeral --background <file>
+            string pipeRun = $"sv-cli-bg-run-{Guid.NewGuid():N}";
+            (int runExit, _, string runErr) = await InvokeCliWithScriptedPipeAsync(
+                pipeRun,
+                currentUserSid,
+                expectedRequests: 1,
+                handler: (req, _) =>
+                {
+                    recordedRequests.Add(req);
+                    return new IpcResponse(req.RequestId, Success: true, LaunchedSandbox: runningInfo);
+                },
+                args: ["run", "--mode", "ephemeral", "--background", "--json", targetFile],
+                envFactory: (o, e) => MakeEnv(pipeRun, o, e),
+                cancellationToken: ct);
+            Assert.Equal(CliExitCodes.Success, runExit);
+            Assert.True(string.IsNullOrWhiteSpace(runErr), runErr);
+            Assert.True(recordedRequests[^1].Launch?.StartInBackground);
+            Assert.Equal(["--attach", "sbx-bg-01", "--background"], recordedActivations[^1]);
+            Assert.True(DesktopAppActivator.IsBackgroundActivation(recordedActivations[^1]));
+
+            // 2. sandvisor sandbox start <id> --background (GetStatus resolve + LaunchSandbox)
+            string pipeStart = $"sv-cli-bg-start-{Guid.NewGuid():N}";
+            (int startExit, _, string startErr) = await InvokeCliWithScriptedPipeAsync(
+                pipeStart,
+                currentUserSid,
+                expectedRequests: 2,
+                handler: (req, _) =>
+                {
+                    recordedRequests.Add(req);
+                    return string.Equals(req.Command, IpcCommandNames.GetStatus, StringComparison.OrdinalIgnoreCase)
+                        ? new IpcResponse(req.RequestId, Success: true, State: statusState, RunningSandboxes: [])
+                        : new IpcResponse(req.RequestId, Success: true, LaunchedSandbox: runningInfo);
+                },
+                args: ["sandbox", "start", "sbx-bg-01", "--background", "--json"],
+                envFactory: (o, e) => MakeEnv(pipeStart, o, e),
+                cancellationToken: ct);
+            Assert.Equal(CliExitCodes.Success, startExit);
+            Assert.True(string.IsNullOrWhiteSpace(startErr), startErr);
+            Assert.True(recordedRequests[^1].Launch?.StartInBackground);
+            Assert.Equal(["--attach", "sbx-bg-01", "--background"], recordedActivations[^1]);
+
+            // 3. sandvisor restart <id> --background (GetStatus resolve + RestartSandbox)
+            string pipeRestart = $"sv-cli-bg-restart-{Guid.NewGuid():N}";
+            (int restartExit, _, string restartErr) = await InvokeCliWithScriptedPipeAsync(
+                pipeRestart,
+                currentUserSid,
+                expectedRequests: 2,
+                handler: (req, _) =>
+                {
+                    recordedRequests.Add(req);
+                    return string.Equals(req.Command, IpcCommandNames.GetStatus, StringComparison.OrdinalIgnoreCase)
+                        ? new IpcResponse(req.RequestId, Success: true, State: statusState, RunningSandboxes: [runningInfo])
+                        : new IpcResponse(req.RequestId, Success: true, LaunchedSandbox: runningInfo);
+                },
+                args: ["restart", "sbx-bg-01", "--background", "--json"],
+                envFactory: (o, e) => MakeEnv(pipeRestart, o, e),
+                cancellationToken: ct);
+            Assert.Equal(CliExitCodes.Success, restartExit);
+            Assert.True(string.IsNullOrWhiteSpace(restartErr), restartErr);
+            Assert.Equal(IpcCommandNames.RestartSandbox, recordedRequests[^1].Command);
+            Assert.True(recordedRequests[^1].StartInBackground);
+            Assert.Equal(["--attach", "sbx-bg-01", "--background"], recordedActivations[^1]);
+
+            // 4. sandvisor sandbox attach <id> --background
+            string pipeAttach = $"sv-cli-bg-attach-{Guid.NewGuid():N}";
+            (int attachExit, _, string attachErr) = await InvokeCliWithScriptedPipeAsync(
+                pipeAttach,
+                currentUserSid,
+                expectedRequests: 1,
+                handler: (req, _) => new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: statusState,
+                    RunningSandboxes: [runningInfo]),
+                args: ["sandbox", "attach", "sbx-bg-01", "--background", "--json"],
+                envFactory: (o, e) => MakeEnv(pipeAttach, o, e),
+                cancellationToken: ct);
+            Assert.Equal(CliExitCodes.Success, attachExit);
+            Assert.True(string.IsNullOrWhiteSpace(attachErr), attachErr);
+            Assert.Equal(["--attach", "sbx-bg-01", "--background"], recordedActivations[^1]);
+
+            // 5. Round 3 regression guard: sandbox attach --background must fail explicitly on full-desktop
+            //    template maintenance sessions and other-user sandboxes rather than exiting 0 silently.
+            int activationsBeforeReject = recordedActivations.Count;
+            var maintRunning = runningInfo with
+            {
+                SandboxId = "maint-tpl-01",
+                Name = "Template Maintenance",
+                State = SandboxInstanceState.Maintenance,
+                UseFullDesktopRdp = true,
+                MaintenanceTemplateId = "tpl-01",
+            };
+            string pipeMaint = $"sv-cli-bg-maint-{Guid.NewGuid():N}";
+            (int maintExit, _, string maintErr) = await InvokeCliWithScriptedPipeAsync(
+                pipeMaint,
+                currentUserSid,
+                expectedRequests: 1,
+                handler: (req, _) => new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: statusState,
+                    RunningSandboxes: [maintRunning]),
+                args: ["sandbox", "attach", "maint-tpl-01", "--background", "--json"],
+                envFactory: (o, e) => MakeEnv(pipeMaint, o, e),
+                cancellationToken: ct);
+            Assert.Equal(CliExitCodes.PreconditionFailed, maintExit);
+            Assert.Contains("RAIL sandbox sessions", maintErr, StringComparison.OrdinalIgnoreCase);
+
+            var otherUserProfile = persistedProfile with
+            {
+                Id = "sbx-other-01",
+                Name = "Other User Box",
+                OwnerSid = "S-1-5-21-111111111-222222222-333333333-1099",
+            };
+            var otherUserRunning = runningInfo with
+            {
+                SandboxId = "sbx-other-01",
+                Name = "Other User Box",
+            };
+            var otherUserState = statusState with { Sandboxes = [persistedProfile, otherUserProfile] };
+            string pipeOther = $"sv-cli-bg-other-{Guid.NewGuid():N}";
+            (int otherExit, _, string otherErr) = await InvokeCliWithScriptedPipeAsync(
+                pipeOther,
+                currentUserSid,
+                expectedRequests: 1,
+                handler: (req, _) => new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: otherUserState,
+                    RunningSandboxes: [otherUserRunning]),
+                args: ["sandbox", "attach", "sbx-other-01", "--background", "--json"],
+                envFactory: (o, e) => MakeEnv(pipeOther, o, e),
+                cancellationToken: ct);
+            Assert.Equal(CliExitCodes.PreconditionFailed, otherExit);
+            Assert.Contains("your own RAIL sandbox sessions", otherErr, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(activationsBeforeReject, recordedActivations.Count);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                try
+                {
+                    Directory.Delete(workspace, recursive: true);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+    }
 }

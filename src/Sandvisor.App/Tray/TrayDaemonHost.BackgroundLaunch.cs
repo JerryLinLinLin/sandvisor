@@ -20,6 +20,91 @@ namespace Sandvisor.App.Tray;
 
 internal sealed partial class TrayDaemonHost
 {
+    // ---------- Direct Silent Background RAIL Attach (--attach <sandbox-id> --background) ----------
+
+    private async Task ExecuteBackgroundAttachAsync(string sandboxId)
+    {
+        if (_disposed || _exiting || string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        try
+        {
+            CancellationToken ct = _shutdownCts.Token;
+            IpcResponse statusResp = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetStatus),
+                ct).ConfigureAwait(false);
+
+            if (!statusResp.Success || statusResp.RunningSandboxes is null)
+            {
+                AppDiagnostics.Warning(
+                    "TrayHost",
+                    $"Background attach failed querying status for sandbox='{sandboxId}': {statusResp.ErrorMessage}");
+                return;
+            }
+
+            RunningSandboxInfo? target = null;
+            for (int i = 0; i < statusResp.RunningSandboxes.Count; i++)
+            {
+                if (string.Equals(statusResp.RunningSandboxes[i].SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = statusResp.RunningSandboxes[i];
+                    break;
+                }
+            }
+
+            if (target is null)
+            {
+                AppDiagnostics.Warning("TrayHost", $"Background attach skipped: sandbox='{sandboxId}' is no longer running.");
+                return;
+            }
+
+            int graceSeconds = statusResp.State?.Settings.ProcessExitGracePeriodSeconds ?? Volatile.Read(ref _gracePeriodSeconds);
+            DeviceRedirectionSettings redirection = target.EffectiveRedirection ?? new DeviceRedirectionSettings();
+
+            if (target.State == SandboxInstanceState.Restarting)
+            {
+                TrackActiveDisplaySession(target, redirection, graceSeconds);
+                MarkDisplaySessionPendingReconnect(target.SandboxId, startInBackground: true);
+                Volatile.Write(ref _lastKnownRunningCount, Math.Max(1, statusResp.RunningSandboxes.Count));
+                UpdateBackgroundWatchdogSchedule();
+                AppDiagnostics.Info("TrayHost", $"Sandbox='{target.SandboxId}' is restarting; armed silent post-reboot reconnect.");
+                return;
+            }
+
+            if (target.LocalRdpTunnelPort <= 0)
+            {
+                AppDiagnostics.Warning("TrayHost", $"Background attach skipped: sandbox='{target.SandboxId}' has no active RDP tunnel port.");
+                return;
+            }
+
+            await _railController.ConnectAndLaunchAsync(
+                target,
+                redirection,
+                target.LaunchCommand?.ExecutablePath,
+                target.LaunchCommand?.FilePath,
+                target.LaunchCommand?.WorkingDirectory,
+                target.LaunchCommand?.Arguments,
+                graceSeconds,
+                startInBackground: true,
+                ct).ConfigureAwait(false);
+
+            TrackActiveDisplaySession(target, redirection, graceSeconds);
+            PushWorkerProcessIdsToUi();
+            Volatile.Write(ref _lastKnownRunningCount, Math.Max(1, statusResp.RunningSandboxes.Count));
+            UpdateBackgroundWatchdogSchedule();
+            AppDiagnostics.Info("TrayHost", $"Silently attached background RAIL worker for sandbox='{target.SandboxId}'.");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("TrayHost", $"Silent background RAIL attach failed for sandbox='{sandboxId}': {ex.Message}", ex);
+        }
+    }
+
     // ---------- Direct Host Shortcut App Launches (--launch-app <appId>) ----------
 
     private async Task ExecuteBackgroundAppLaunchAsync(string appId)
@@ -976,6 +1061,7 @@ internal sealed partial class TrayDaemonHost
         public required DeviceRedirectionSettings Redirection { get; set; }
         public required int GracePeriodSeconds { get; set; }
         public bool PendingReconnect { get; set; }
+        public bool PendingBackgroundAttach { get; set; }
         public string? ReconnectTargetComputeSystemId { get; set; }
         public int ReconnectAttempts { get; set; }
         public bool ReconnectInFlight { get; set; }
@@ -999,6 +1085,7 @@ internal sealed partial class TrayDaemonHost
                 existing.Redirection = sandbox.EffectiveRedirection ?? redirection;
                 existing.GracePeriodSeconds = gracePeriodSeconds;
                 existing.PendingReconnect = false;
+                existing.PendingBackgroundAttach = false;
                 existing.ReconnectTargetComputeSystemId = null;
                 existing.ReconnectAttempts = 0;
             }
@@ -1029,7 +1116,7 @@ internal sealed partial class TrayDaemonHost
         }
     }
 
-    private void MarkDisplaySessionPendingReconnect(string sandboxId)
+    private void MarkDisplaySessionPendingReconnect(string sandboxId, bool startInBackground = false)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
         {
@@ -1041,6 +1128,10 @@ internal sealed partial class TrayDaemonHost
             if (_activeDisplaySessions.TryGetValue(sandboxId, out TrackedDisplaySession? existing))
             {
                 existing.PendingReconnect = true;
+                if (startInBackground)
+                {
+                    existing.PendingBackgroundAttach = true;
+                }
             }
         }
     }
@@ -1097,7 +1188,7 @@ internal sealed partial class TrayDaemonHost
             byId[running[i].SandboxId] = running[i];
         }
 
-        List<(RunningSandboxInfo Sandbox, DeviceRedirectionSettings Redirection, int GraceSeconds)>? reconnectTargets = null;
+        List<(RunningSandboxInfo Sandbox, DeviceRedirectionSettings Redirection, int GraceSeconds, bool StartInBackground)>? reconnectTargets = null;
         lock (_displaySessionsLock)
         {
             List<string>? toRemove = null;
@@ -1157,6 +1248,7 @@ internal sealed partial class TrayDaemonHost
                     if (tracked.ReconnectAttempts >= MaxPostRebootReconnectAttempts)
                     {
                         tracked.PendingReconnect = false;
+                        tracked.PendingBackgroundAttach = false;
                         continue;
                     }
 
@@ -1167,7 +1259,8 @@ internal sealed partial class TrayDaemonHost
                     reconnectTargets.Add((
                         current,
                         current.EffectiveRedirection ?? tracked.Redirection,
-                        tracked.GracePeriodSeconds));
+                        tracked.GracePeriodSeconds,
+                        tracked.PendingBackgroundAttach));
                 }
             }
 
@@ -1187,9 +1280,9 @@ internal sealed partial class TrayDaemonHost
 
         for (int i = 0; i < reconnectTargets.Count; i++)
         {
-            (RunningSandboxInfo targetSandbox, DeviceRedirectionSettings redirection, int graceSeconds) = reconnectTargets[i];
+            (RunningSandboxInfo targetSandbox, DeviceRedirectionSettings redirection, int graceSeconds, bool startInBackground) = reconnectTargets[i];
             _ = Task.Run(
-                () => ReconnectAfterGuestRebootAsync(targetSandbox, redirection, graceSeconds),
+                () => ReconnectAfterGuestRebootAsync(targetSandbox, redirection, graceSeconds, startInBackground),
                 CancellationToken.None);
         }
     }
@@ -1197,7 +1290,8 @@ internal sealed partial class TrayDaemonHost
     private async Task ReconnectAfterGuestRebootAsync(
         RunningSandboxInfo sandbox,
         DeviceRedirectionSettings redirection,
-        int gracePeriodSeconds)
+        int gracePeriodSeconds,
+        bool startInBackground)
     {
         if (_disposed || _exiting)
         {
@@ -1229,6 +1323,7 @@ internal sealed partial class TrayDaemonHost
                 guestWorkingDirectory: null,
                 arguments: null,
                 gracePeriodSeconds: gracePeriodSeconds,
+                startInBackground: startInBackground,
                 cancellationToken: _shutdownCts.Token).ConfigureAwait(false);
             succeeded = true;
             PushWorkerProcessIdsToUi();
@@ -1255,6 +1350,7 @@ internal sealed partial class TrayDaemonHost
                         tracked.LastComputeSystemId = sandbox.ComputeSystemId;
                         tracked.Redirection = sandbox.EffectiveRedirection ?? redirection;
                         tracked.PendingReconnect = false;
+                        tracked.PendingBackgroundAttach = false;
                         tracked.ReconnectTargetComputeSystemId = null;
                         tracked.ReconnectAttempts = 0;
                     }

@@ -3431,4 +3431,512 @@ public sealed partial class RailHostAndDiagnosticsIntegrationTests : IAsyncDispo
             SandvisorLocalizer.SetLanguage(previousLanguage);
         }
     }
+
+    [Fact]
+    public async Task FocusGateSharedSectionEnforcesReadOnlyClientMappingMonotonicLeaseAndDisposeSafety()
+    {
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
+        using FocusGateSharedSection server = FocusGateSharedSection.CreateServer(
+            ownerSid,
+            initialAlwaysKeepInBackground: false,
+            initialLeaseExpiryTickCount64: 0,
+            forceLocalNamespace: true);
+        using FocusGateSharedSection client = FocusGateSharedSection.OpenReadOnly(
+            server.SectionName,
+            requirePrivilegedOwner: false);
+
+        Assert.False(client.IsFocusGateActive());
+        Assert.Equal(FocusGatePolicyFlags.None, client.ReadPolicyFlags());
+        Assert.Equal(0L, client.ReadLeaseExpiryTickCount64());
+
+        // Sliding lease activates immediately and monotonically refuses shorter durations.
+        server.RefreshLease(TimeSpan.FromSeconds(60));
+        Assert.True(client.IsFocusGateActive());
+        long expiry60 = client.ReadLeaseExpiryTickCount64();
+        Assert.True(unchecked(expiry60 - Environment.TickCount64) > 30_000L);
+
+        server.RefreshLease(TimeSpan.FromSeconds(5));
+        Assert.Equal(expiry60, client.ReadLeaseExpiryTickCount64());
+
+        // AlwaysKeepInBackground toggles live across shared memory views.
+        server.SetAlwaysKeepInBackground(true);
+        Assert.True((client.ReadPolicyFlags() & FocusGatePolicyFlags.AlwaysKeepInBackground) != 0);
+        Assert.True(client.IsFocusGateActive());
+
+        server.SetAlwaysKeepInBackground(false);
+        Assert.Equal(FocusGatePolicyFlags.None, client.ReadPolicyFlags());
+
+        // Untrusted / malformed section names are rejected before OpenFileMappingW.
+        Assert.Throws<ArgumentException>(() => FocusGateSharedSection.OpenReadOnly(@"Global\NotASandvisorSection"));
+        Assert.Throws<ArgumentException>(() => FocusGateSharedSection.OpenReadOnly(@"Local\Sandvisor.FocusGate.bad/name"));
+        Assert.Throws<ArgumentException>(() => FocusGateSharedSection.OpenReadOnly(@"..\Sandvisor.FocusGate.0123456789abcdef"));
+
+        // Concurrent read + Dispose must never AV or throw ObjectDisposedException from IsFocusGateActive.
+        using FocusGateSharedSection raceServer = FocusGateSharedSection.CreateServer(
+            ownerSid,
+            initialAlwaysKeepInBackground: true,
+            initialLeaseExpiryTickCount64: Environment.TickCount64 + 30_000L,
+            forceLocalNamespace: true);
+        FocusGateSharedSection raceClient = FocusGateSharedSection.OpenReadOnly(
+            raceServer.SectionName,
+            requirePrivilegedOwner: false);
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var stopCts = new CancellationTokenSource();
+        Task readerTask = Task.Run(() =>
+        {
+            while (!stopCts.IsCancellationRequested)
+            {
+                _ = raceClient.IsFocusGateActive();
+            }
+        }, ct);
+
+        await Task.Delay(25, ct);
+        raceClient.Dispose();
+        await Task.Delay(25, ct);
+        await stopCts.CancelAsync();
+        await readerTask;
+        Assert.False(raceClient.IsFocusGateActive());
+    }
+
+    [Fact]
+    public async Task RailFocusGatePatchesMstscaxImportsRestoresPageProtectionAndBlocksStealOnRealHwnds()
+    {
+        string logDir = Path.Combine(_tempRoot, "focus-gate-logs");
+        using var logger = new RollingDiagnosticLogger(logDir, "rail-focus-gate-test", debugEnabled: true);
+
+        Exception? staException = null;
+        RailFocusGateInstallResult? firstInstall = null;
+        RailFocusGateInstallResult? secondInstall = null;
+        bool hasAnyRwxPageInMstscax = false;
+        bool foregroundUnchangedOnSetForeground = false;
+        bool topmostRejectedAndForegroundUnchanged = false;
+        bool maximizedFromHiddenNoSteal = false;
+        bool maximizedFromNormalNoSteal = false;
+        bool maximizedFromNormalMinimizedNoSteal = false;
+        bool maximizedFromMaxMinimizedNoSteal = false;
+        bool subclassAttached = false;
+        bool humanIntentArmedAndCleared = false;
+        bool wantsTopmostSyncedWhileInactive = false;
+        bool wantsTopmostKeptBehindSuppressedSibling = false;
+        string minToMaxDiag = string.Empty;
+
+        string comCtlManifestPath = Path.Combine(_tempRoot, "comctl6-test.manifest");
+        await File.WriteAllTextAsync(
+            comCtlManifestPath,
+            """
+            <?xml version="1.0" encoding="utf-8"?>
+            <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+              <dependency>
+                <dependentAssembly>
+                  <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+                </dependentAssembly>
+              </dependency>
+            </assembly>
+            """,
+            TestContext.Current.CancellationToken);
+
+        var staThread = new Thread(() =>
+        {
+            nint targetHwnd = nint.Zero;
+            nint siblingTopmostHwnd = nint.Zero;
+            nint hActCtx = new(-1);
+            nint actCookie = nint.Zero;
+            bool actCtxActivated = false;
+            try
+            {
+                // Activate ComCtl32 v6 SxS context on the test STA thread (matching Sandvisor.App/app.manifest)
+                // so real SetWindowSubclass + RailWindowSubclassProc + WM_WINDOWPOSCHANGING execute end-to-end.
+                unsafe
+                {
+                    fixed (char* manifestPtr = comCtlManifestPath)
+                    {
+                        var actCtx = new FocusGateTestNative.ActCtxW
+                        {
+                            CbSize = sizeof(FocusGateTestNative.ActCtxW),
+                            LpSource = manifestPtr,
+                        };
+                        hActCtx = FocusGateTestNative.CreateActCtxW(ref actCtx);
+                        if (hActCtx != new nint(-1))
+                        {
+                            actCtxActivated = FocusGateTestNative.ActivateActCtx(hActCtx, out actCookie);
+                        }
+                    }
+                }
+                // 1. Load real inbox Windows 11 mstscax.dll via NativeHiddenRailHost and verify IAT patching + page protection.
+                using (var host = new NativeHiddenRailHost(logger, "test-focus-gate"))
+                {
+                    host.Start();
+                    firstInstall = RailFocusGate.InstallOnce(logger);
+                    secondInstall = RailFocusGate.InstallOnce(logger);
+
+                    nint mstscaxBase = FocusGateTestNative.GetModuleHandleW("mstscax.dll");
+                    Assert.NotEqual(nint.Zero, mstscaxBase);
+
+                    nuint cursor = (nuint)mstscaxBase;
+                    for (int region = 0; region < 512; region++)
+                    {
+                        if (FocusGateTestNative.VirtualQuery(
+                                (nint)cursor,
+                                out FocusGateTestNative.MemoryBasicInformation mbi,
+                                (nuint)Marshal.SizeOf<FocusGateTestNative.MemoryBasicInformation>()) == 0)
+                        {
+                            break;
+                        }
+
+                        if (mbi.AllocationBase != mstscaxBase)
+                        {
+                            break;
+                        }
+
+                        if ((mbi.Protect & 0xFFu) == FocusGateTestNative.PageExecuteReadWrite)
+                        {
+                            hasAnyRwxPageInMstscax = true;
+                            break;
+                        }
+
+                        if (mbi.RegionSize == 0)
+                        {
+                            break;
+                        }
+
+                        cursor += mbi.RegionSize;
+                    }
+                }
+
+                // 2. Drive real Win32 HWND gating operations while Focus Gate is armed.
+                RailFocusGate.ClearIntentForTests();
+                RailFocusGate.SetTestOverrideForTests(true);
+
+                targetHwnd = FocusGateTestNative.CreateWindowExW(
+                    dwExStyle: 0x0800_0000u, // WS_EX_NOACTIVATE initially so creating it never steals user focus
+                    lpClassName: "STATIC",
+                    lpWindowName: "SandvisorFocusGateTestWindow",
+                    dwStyle: 0x00CF_0000u, // WS_OVERLAPPEDWINDOW (initially hidden)
+                    x: 40,
+                    y: 40,
+                    nWidth: 420,
+                    nHeight: 300,
+                    hWndParent: nint.Zero,
+                    hMenu: nint.Zero,
+                    hInstance: nint.Zero,
+                    lpParam: nint.Zero);
+                Assert.NotEqual(nint.Zero, targetHwnd);
+
+                // Remove initial WS_EX_NOACTIVATE so the window behaves like a real RAIL_WINDOW.
+                _ = FocusGateTestNative.SetWindowLongPtrW(targetHwnd, GwlExStyle, nint.Zero);
+                subclassAttached = RailFocusGate.AttachSubclassForTest(targetHwnd);
+
+                // Verify subclass origin-verified human takeover arming (WM_MOUSEACTIVATE LBUTTONDOWN)
+                // and instant clearing on WM_ACTIVATEAPP(FALSE).
+                Assert.True(RailFocusGate.ShouldBlockActivation(targetHwnd));
+                _ = FocusGateTestNative.SendMessageW(targetHwnd, 0x0021u, nint.Zero, new nint((0x0201 << 16) | 1)); // WM_MOUSEACTIVATE + WM_LBUTTONDOWN
+                bool allowedAfterClick = !RailFocusGate.ShouldBlockActivation(targetHwnd);
+                _ = FocusGateTestNative.SendMessageW(targetHwnd, 0x001Cu, nint.Zero, nint.Zero); // WM_ACTIVATEAPP(FALSE)
+                bool blockedAfterAppDeactivate = RailFocusGate.ShouldBlockActivation(targetHwnd);
+                humanIntentArmedAndCleared = allowedAfterClick && blockedAfterAppDeactivate;
+
+                // SetForegroundWindow must be blocked cleanly without changing host foreground.
+                nint fgBefore = FocusGateTestNative.GetForegroundWindow();
+                int setFgRet = RailFocusGate.ApplyGatedSetForegroundWindowForTest(targetHwnd);
+                nint fgAfter = FocusGateTestNative.GetForegroundWindow();
+                foregroundUnchangedOnSetForeground = setFgRet != 0 && fgAfter != targetHwnd && fgAfter == fgBefore;
+
+                // SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW) must strip TOPMOST, inject SWP_NOACTIVATE, and never steal focus.
+                _ = RailFocusGate.ApplyGatedSetWindowPosForTest(
+                    targetHwnd,
+                    insertAfter: new nint(-1), // HWND_TOPMOST
+                    x: 50,
+                    y: 50,
+                    cx: 420,
+                    cy: 300,
+                    flags: 0x0040u); // SWP_SHOWWINDOW
+                uint exAfterTopmost = unchecked((uint)FocusGateTestNative.GetWindowLongPtrW(targetHwnd, GwlExStyle).ToInt64());
+                topmostRejectedAndForegroundUnchanged =
+                    (exAfterTopmost & WsExTopmost) == 0
+                    && FocusGateTestNative.GetForegroundWindow() != targetHwnd;
+
+                // Round 1 regression guard: WantsTopmost set while gated must clear when demoted while Focus Gate is OFF.
+                bool wantedTopmostWhileGated = RailFocusGate.GetWantsTopmostForTest(targetHwnd);
+                RailFocusGate.SetTestOverrideForTests(false);
+                _ = RailFocusGate.ApplyGatedSetWindowPosForTest(
+                    targetHwnd,
+                    insertAfter: new nint(-2), // HWND_NOTOPMOST
+                    x: 50,
+                    y: 50,
+                    cx: 420,
+                    cy: 300,
+                    flags: 0x0013u); // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+                bool clearedWhileInactive = !RailFocusGate.GetWantsTopmostForTest(targetHwnd);
+                RailFocusGate.SetTestOverrideForTests(true);
+                wantsTopmostSyncedWhileInactive = wantedTopmostWhileGated && clearedWhileInactive;
+
+                // Round 2 regression guard: Ordering a topmost RAIL window behind another Focus-Gate-suppressed
+                // topmost RAIL sibling must NOT clear WantsTopmost even though the sibling's WS_EX_TOPMOST was stripped.
+                siblingTopmostHwnd = FocusGateTestNative.CreateWindowExW(
+                    dwExStyle: 0x0800_0000u,
+                    lpClassName: "STATIC",
+                    lpWindowName: "SandvisorFocusGateSiblingTopmost",
+                    dwStyle: 0x00CF_0000u,
+                    x: 60,
+                    y: 60,
+                    nWidth: 200,
+                    nHeight: 150,
+                    hWndParent: nint.Zero,
+                    hMenu: nint.Zero,
+                    hInstance: nint.Zero,
+                    lpParam: nint.Zero);
+                Assert.NotEqual(nint.Zero, siblingTopmostHwnd);
+                _ = FocusGateTestNative.SetWindowLongPtrW(siblingTopmostHwnd, GwlExStyle, nint.Zero);
+                Assert.True(RailFocusGate.AttachSubclassForTest(siblingTopmostHwnd));
+                _ = RailFocusGate.ApplyGatedSetWindowPosForTest(
+                    siblingTopmostHwnd,
+                    insertAfter: new nint(-1), // HWND_TOPMOST
+                    x: 60,
+                    y: 60,
+                    cx: 200,
+                    cy: 150,
+                    flags: 0x0013u);
+                _ = RailFocusGate.ApplyGatedSetWindowPosForTest(
+                    targetHwnd,
+                    insertAfter: new nint(-1), // HWND_TOPMOST
+                    x: 50,
+                    y: 50,
+                    cx: 420,
+                    cy: 300,
+                    flags: 0x0013u);
+                _ = RailFocusGate.ApplyGatedSetWindowPosForTest(
+                    targetHwnd,
+                    insertAfter: siblingTopmostHwnd,
+                    x: 50,
+                    y: 50,
+                    cx: 420,
+                    cy: 300,
+                    flags: 0x0013u);
+                wantsTopmostKeptBehindSuppressedSibling =
+                    RailFocusGate.GetWantsTopmostForTest(siblingTopmostHwnd)
+                    && RailFocusGate.GetWantsTopmostForTest(targetHwnd);
+                _ = RailFocusGate.ApplyGatedSetWindowPosForTest(
+                    targetHwnd,
+                    insertAfter: new nint(-2), // restore non-topmost for subsequent maximize tests
+                    x: 50,
+                    y: 50,
+                    cx: 420,
+                    cy: 300,
+                    flags: 0x0013u);
+
+                // 4-transition non-activating SW_SHOWMAXIMIZED verification:
+                // Hidden -> Max, Normal -> Max, Normal -> Min -> Max, and Max -> Min (WPF_RESTORETOMAXIMIZED) -> Max.
+                _ = FocusGateTestNative.ShowWindow(targetHwnd, 0); // SW_HIDE
+                _ = RailFocusGate.ApplyGatedShowWindowForTest(targetHwnd, 3); // SW_SHOWMAXIMIZED
+                maximizedFromHiddenNoSteal =
+                    FocusGateTestNative.IsZoomed(targetHwnd)
+                    && FocusGateTestNative.GetForegroundWindow() != targetHwnd;
+
+                _ = FocusGateTestNative.ShowWindow(targetHwnd, 4); // SW_SHOWNOACTIVATE (normal)
+                _ = RailFocusGate.ApplyGatedShowWindowForTest(targetHwnd, 6); // SW_MINIMIZE from Normal (wp.flags=0)
+                Assert.True(FocusGateTestNative.IsIconic(targetHwnd));
+                _ = RailFocusGate.ApplyGatedShowWindowForTest(targetHwnd, 3); // SW_SHOWMAXIMIZED
+                maximizedFromNormalMinimizedNoSteal =
+                    FocusGateTestNative.IsZoomed(targetHwnd)
+                    && FocusGateTestNative.GetForegroundWindow() != targetHwnd;
+
+                _ = FocusGateTestNative.ShowWindow(targetHwnd, 4); // SW_SHOWNOACTIVATE (normal)
+                _ = RailFocusGate.ApplyGatedShowWindowForTest(targetHwnd, 3); // SW_SHOWMAXIMIZED
+                maximizedFromNormalNoSteal =
+                    FocusGateTestNative.IsZoomed(targetHwnd)
+                    && FocusGateTestNative.GetForegroundWindow() != targetHwnd;
+
+                _ = RailFocusGate.ApplyGatedShowWindowForTest(targetHwnd, 6); // SW_MINIMIZE from Maximized (WPF_RESTORETOMAXIMIZED)
+                Assert.True(FocusGateTestNative.IsIconic(targetHwnd));
+                _ = RailFocusGate.ApplyGatedShowWindowForTest(targetHwnd, 3); // SW_SHOWMAXIMIZED
+                bool minMaxZoomed = FocusGateTestNative.IsZoomed(targetHwnd);
+                bool minMaxIconic = FocusGateTestNative.IsIconic(targetHwnd);
+                nint minMaxFg = FocusGateTestNative.GetForegroundWindow();
+                minToMaxDiag = $"zoomed={minMaxZoomed} iconic={minMaxIconic} fgSameAsTarget={minMaxFg == targetHwnd} target=0x{targetHwnd:X} fg=0x{minMaxFg:X}";
+                maximizedFromMaxMinimizedNoSteal = minMaxZoomed && minMaxFg != targetHwnd;
+            }
+            catch (Exception ex)
+            {
+                staException = ex;
+            }
+            finally
+            {
+                RailFocusGate.SetTestOverrideForTests(null);
+                RailFocusGate.ClearIntentForTests();
+                if (siblingTopmostHwnd != nint.Zero)
+                {
+                    _ = FocusGateTestNative.DestroyWindow(siblingTopmostHwnd);
+                }
+
+                if (targetHwnd != nint.Zero)
+                {
+                    _ = FocusGateTestNative.DestroyWindow(targetHwnd);
+                }
+
+                if (actCtxActivated)
+                {
+                    _ = FocusGateTestNative.DeactivateActCtx(0u, actCookie);
+                }
+
+                if (hActCtx != new nint(-1))
+                {
+                    FocusGateTestNative.ReleaseActCtx(hActCtx);
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Sandvisor.RailFocusGate.TestSta",
+        };
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+
+        bool exited = await Task.Run(() => staThread.Join(TimeSpan.FromSeconds(15)), TestContext.Current.CancellationToken);
+        Assert.True(exited, "STA thread running RailFocusGate integration test did not finish within timeout.");
+        Assert.Null(staException);
+
+        Assert.NotNull(firstInstall);
+        Assert.True(firstInstall.Value.ModuleFound, "mstscax.dll must be loaded after NativeHiddenRailHost.Start().");
+        Assert.Empty(firstInstall.Value.MissingCoreSymbols);
+        Assert.True(firstInstall.Value.PatchedSlotCount >= 6);
+        Assert.Equal(firstInstall.Value.PatchedSlotCount, secondInstall?.PatchedSlotCount);
+        Assert.False(hasAnyRwxPageInMstscax, "IAT patching must never leave PAGE_EXECUTE_READWRITE pages in mstscax.dll.");
+        Assert.True(subclassAttached, "ComCtl32 v6 SetWindowSubclass must attach RailWindowSubclassProc cleanly.");
+        Assert.True(humanIntentArmedAndCleared, "WM_MOUSEACTIVATE button-down must arm human takeover intent and WM_ACTIVATEAPP(FALSE) must clear it immediately.");
+        Assert.True(foregroundUnchangedOnSetForeground, "Gated SetForegroundWindow must not steal host foreground.");
+        Assert.True(topmostRejectedAndForegroundUnchanged, "Gated SetWindowPos(HWND_TOPMOST) must reject TOPMOST promotion and preserve foreground.");
+        Assert.True(wantsTopmostSyncedWhileInactive, "WantsTopmost must track HWND_NOTOPMOST demotions even while Focus Gate is inactive.");
+        Assert.True(wantsTopmostKeptBehindSuppressedSibling, "Ordering a topmost RAIL window behind another Focus-Gate-suppressed topmost RAIL sibling must retain WantsTopmost.");
+        Assert.True(maximizedFromHiddenNoSteal, "Hidden -> SW_SHOWMAXIMIZED must set IsZoomed without stealing foreground.");
+        Assert.True(maximizedFromNormalNoSteal, "Normal -> SW_SHOWMAXIMIZED must set IsZoomed without stealing foreground.");
+        Assert.True(maximizedFromNormalMinimizedNoSteal, "Normal -> Minimized -> SW_SHOWMAXIMIZED must set IsZoomed without stealing foreground.");
+        Assert.True(maximizedFromMaxMinimizedNoSteal, $"Maximized -> Minimized -> SW_SHOWMAXIMIZED must set IsZoomed without stealing foreground ({minToMaxDiag}).");
+    }
+
+    [Fact]
+    public void TrayDaemonHostBackgroundAttachParserHandlesSilentAttachWithoutUiEscalation()
+    {
+        Assert.True(TrayDaemonHost.TryExtractBackgroundAttachCommand(["--attach", "sbx-bg-1", "--background"], out string? parsed1));
+        Assert.Equal("sbx-bg-1", parsed1);
+
+        Assert.True(TrayDaemonHost.TryExtractBackgroundAttachCommand(["--background", "--attach", "eph-99"], out string? parsed2));
+        Assert.Equal("eph-99", parsed2);
+
+        // Regular --attach without --background still escalates to UI.
+        Assert.False(TrayDaemonHost.TryExtractBackgroundAttachCommand(["--attach", "sbx-bg-1"], out _));
+        // Unexpected extra arguments or missing ID must not be misrouted.
+        Assert.False(TrayDaemonHost.TryExtractBackgroundAttachCommand(["--attach", "--background"], out _));
+        Assert.False(TrayDaemonHost.TryExtractBackgroundAttachCommand(["--attach", "sbx-bg-1", "--background", "--choose"], out _));
+        Assert.False(TrayDaemonHost.TryExtractBackgroundAttachCommand(["--background"], out _));
+    }
+
+    private static partial class FocusGateTestNative
+    {
+        public const uint PageExecuteReadWrite = 0x40u;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MemoryBasicInformation
+        {
+            public nint BaseAddress;
+            public nint AllocationBase;
+            public uint AllocationProtect;
+            public ushort PartitionId;
+            public nuint RegionSize;
+            public uint State;
+            public uint Protect;
+            public uint Type;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public unsafe struct ActCtxW
+        {
+            public int CbSize;
+            public uint DwFlags;
+            public char* LpSource;
+            public ushort WProcessorArchitecture;
+            public ushort WLangId;
+            public char* LpAssemblyDirectory;
+            public char* LpResourceName;
+            public char* LpApplicationName;
+            public nint HModule;
+        }
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nint CreateActCtxW(ref ActCtxW pActCtx);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static partial bool ActivateActCtx(nint hActCtx, out nint lpCookie);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static partial bool DeactivateActCtx(uint dwFlags, nint ulCookie);
+
+        [LibraryImport("kernel32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial void ReleaseActCtx(nint hActCtx);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nint SendMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
+
+        [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nint GetModuleHandleW(string lpModuleName);
+
+        [LibraryImport("kernel32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nuint VirtualQuery(nint lpAddress, out MemoryBasicInformation lpBuffer, nuint dwLength);
+
+        [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nint CreateWindowExW(
+            uint dwExStyle,
+            string lpClassName,
+            string lpWindowName,
+            uint dwStyle,
+            int x,
+            int y,
+            int nWidth,
+            int nHeight,
+            nint hWndParent,
+            nint hMenu,
+            nint hInstance,
+            nint lpParam);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static partial bool DestroyWindow(nint hWnd);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nint GetForegroundWindow();
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static partial bool ShowWindow(nint hWnd, int nCmdShow);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static partial bool IsZoomed(nint hWnd);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static partial bool IsIconic(nint hWnd);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nint GetWindowLongPtrW(nint hWnd, int nIndex);
+
+        [LibraryImport("user32.dll")]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        public static partial nint SetWindowLongPtrW(nint hWnd, int nIndex, nint dwNewLong);
+    }
 }

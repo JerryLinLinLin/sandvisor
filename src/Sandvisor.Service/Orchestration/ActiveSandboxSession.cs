@@ -200,6 +200,10 @@ internal sealed class ActiveSandboxSession
     private string? _launchedAppId;
     private readonly List<string> _activeAppIds = [];
     private readonly HashSet<string> _activeAppIdSet = new(StringComparer.OrdinalIgnoreCase);
+    private FocusGateSharedSection? _focusGateSection;
+    private long _lastFocusGateLeaseExpiryTickCount64;
+    private int _lastAlwaysKeepInBackground;
+    private int _focusGateLeaseWasActiveAtDispose;
 
     public ActiveSandboxSession(
         string sandboxId,
@@ -252,6 +256,8 @@ internal sealed class ActiveSandboxSession
         int initialDynamicMountIndex = 0,
         IReadOnlyList<string>? guestInstalledLanguages = null,
         string? guestDefaultKeyboardLayout = null,
+        bool initialAlwaysKeepInBackground = false,
+        long initialFocusGateLeaseExpiryTickCount64 = 0,
         string? launchedAppId = null)
     {
         SandboxId = sandboxId;
@@ -348,6 +354,24 @@ internal sealed class ActiveSandboxSession
         }
 
         _nextDynamicMountIndex = Math.Max(initialExtraShares?.Count ?? 0, Math.Max(0, initialDynamicMountIndex));
+
+        _lastFocusGateLeaseExpiryTickCount64 = initialFocusGateLeaseExpiryTickCount64;
+        _lastAlwaysKeepInBackground = initialAlwaysKeepInBackground ? 1 : 0;
+
+        if (!isTemplateMaintenance)
+        {
+            try
+            {
+                _focusGateSection = FocusGateSharedSection.CreateServer(
+                    RdpAuthorizedUserSid,
+                    initialAlwaysKeepInBackground: initialAlwaysKeepInBackground,
+                    initialLeaseExpiryTickCount64: initialFocusGateLeaseExpiryTickCount64);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException)
+            {
+                _focusGateSection = null;
+            }
+        }
     }
 
     public string SandboxId { get; }
@@ -1976,6 +2000,56 @@ internal sealed class ActiveSandboxSession
         }
     }
 
+    public string? FocusGateSectionName => Volatile.Read(ref _focusGateSection)?.SectionName;
+
+    public void RefreshFocusGateLease(TimeSpan duration)
+    {
+        FocusGateSharedSection? section = Volatile.Read(ref _focusGateSection);
+        if (section is not null)
+        {
+            section.RefreshLease(duration);
+            Volatile.Write(ref _lastFocusGateLeaseExpiryTickCount64, section.ReadLeaseExpiryTickCount64());
+        }
+    }
+
+    public void SetAlwaysKeepInBackground(bool enabled)
+    {
+        Volatile.Write(ref _lastAlwaysKeepInBackground, enabled ? 1 : 0);
+        Volatile.Read(ref _focusGateSection)?.SetAlwaysKeepInBackground(enabled);
+    }
+
+    public (long LeaseExpiryTickCount64, bool AlwaysKeepInBackground, bool LeaseWasActive) CaptureFocusGateState()
+    {
+        FocusGateSharedSection? section = Volatile.Read(ref _focusGateSection);
+        if (section is null)
+        {
+            return (
+                Volatile.Read(ref _lastFocusGateLeaseExpiryTickCount64),
+                Volatile.Read(ref _lastAlwaysKeepInBackground) != 0,
+                Volatile.Read(ref _focusGateLeaseWasActiveAtDispose) != 0);
+        }
+
+        long expiry = section.ReadLeaseExpiryTickCount64();
+        bool alwaysBg = (section.ReadPolicyFlags() & FocusGatePolicyFlags.AlwaysKeepInBackground) != 0;
+        bool leaseActive = expiry != 0 && unchecked(expiry - Environment.TickCount64) > 0;
+        return (expiry, alwaysBg, leaseActive);
+    }
+
+    public void DisposeFocusGateSection()
+    {
+        FocusGateSharedSection? section = Interlocked.Exchange(ref _focusGateSection, null);
+        if (section is not null)
+        {
+            long expiry = section.ReadLeaseExpiryTickCount64();
+            bool alwaysBg = (section.ReadPolicyFlags() & FocusGatePolicyFlags.AlwaysKeepInBackground) != 0;
+            bool leaseActive = expiry != 0 && unchecked(expiry - Environment.TickCount64) > 0;
+            Volatile.Write(ref _lastFocusGateLeaseExpiryTickCount64, expiry);
+            Volatile.Write(ref _lastAlwaysKeepInBackground, alwaysBg ? 1 : 0);
+            Volatile.Write(ref _focusGateLeaseWasActiveAtDispose, leaseActive ? 1 : 0);
+            section.Dispose();
+        }
+    }
+
     public RunningSandboxInfo ToRunningInfo(GuestLaunchDescriptor? launchCommandOverride = null)
     {
         lock (_stateLock)
@@ -2078,6 +2152,7 @@ internal sealed class ActiveSandboxSession
                 IsOsShutdownPending: IsOsShutdownGraceActive,
                 GuestInstalledLanguages: GuestInstalledLanguages,
                 GuestDefaultKeyboardLayout: GuestDefaultKeyboardLayout,
+                FocusGateSectionName: FocusGateSectionName,
                 LaunchedAppId: _launchedAppId,
                 ActiveAppIds: _activeAppIds.Count > 0 ? [.. _activeAppIds] : null);
         }

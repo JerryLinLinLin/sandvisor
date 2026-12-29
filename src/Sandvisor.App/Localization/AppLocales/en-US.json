@@ -1690,5 +1690,7 @@
   "Apps.MenuCancelInstall": "Cancel installation",
   "Apps.WizardTemplateInstallingTag": "Installing",
   "Apps.WizardAppendToActiveHint": "Will be queued into this template's active installation.",
-  "Apps.WizardQueuedTag": "Installing"
+  "Apps.WizardQueuedTag": "Installing",
+  "Settings.KeepWindowsInBackgroundLabel": "Keep sandbox windows in background",
+  "Tip.SettingsKeepWindowsInBackground": "Prevents sandbox app windows from taking focus or jumping in front of your current work. Sandvisor also turns this on automatically during CLI GUI automation."
 }

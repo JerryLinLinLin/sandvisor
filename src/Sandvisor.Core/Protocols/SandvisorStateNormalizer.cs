@@ -744,6 +744,9 @@ public static class SandvisorStateNormalizer
                 : null,
             DefaultDisableWindowsSecurity: incoming.DefaultDisableWindowsSecurity != machineBase.DefaultDisableWindowsSecurity
                 ? incoming.DefaultDisableWindowsSecurity
+                : null,
+            KeepSandboxWindowsInBackground: incoming.KeepSandboxWindowsInBackground != machineBase.KeepSandboxWindowsInBackground
+                ? incoming.KeepSandboxWindowsInBackground
                 : null);
     }
 

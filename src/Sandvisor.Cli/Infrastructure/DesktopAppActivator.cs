@@ -42,11 +42,16 @@ internal static partial class DesktopAppActivator
         }
 
         string[] startArgs = PrepareProcessStartArguments(arguments);
+        bool backgroundActivation = IsBackgroundActivation(arguments);
 
-        logger?.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {startArgs.Length} argument(s).");
+        logger?.Debug(CliLogCategory, $"Starting desktop app '{appPath}' with {startArgs.Length} argument(s) (background={backgroundActivation}).");
         try
         {
-            _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
+            if (!backgroundActivation)
+            {
+                _ = ForegroundWindowHelper.TryAllowAnySetForegroundWindow();
+            }
+
             StartDetachedProcessWithoutInheritedHandles(appPath, startArgs);
             return (true, null);
         }
@@ -348,7 +353,11 @@ internal static partial class DesktopAppActivator
         {
             await pipe.ConnectAsync(AppActivationConnectTimeoutMs, linkedCts.Token).ConfigureAwait(false);
             PipeSecurityHelper.VerifyServerPipeOwnedByCurrentUser(pipe, activationPipeName, currentUserSid);
-            _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(pipe.SafePipeHandle);
+            if (!IsBackgroundActivation(arguments))
+            {
+                _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(pipe.SafePipeHandle);
+            }
+
             await IpcFraming.SendAsync(
                 pipe,
                 new AppActivationMessage(arguments),
@@ -375,6 +384,19 @@ internal static partial class DesktopAppActivator
             logger?.Warning(CliLogCategory, $"Access denied connecting to activation pipe '{activationPipeName}'.", ex);
             return false;
         }
+    }
+
+    internal static bool IsBackgroundActivation(IReadOnlyList<string> arguments)
+    {
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            if (string.Equals(arguments[i], "--background", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string? FindSiblingDesktopAppPath()

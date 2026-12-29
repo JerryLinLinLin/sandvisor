@@ -550,6 +550,14 @@ internal sealed partial class TrayDaemonHost : IDisposable
             return;
         }
 
+        // Silent background RAIL attach (--attach <sandbox-id> --background): attach the RAIL worker
+        // directly from the tray daemon with zero Avalonia --ui dashboard activation or focus steal.
+        if (TryExtractBackgroundAttachCommand(expandedArgs, out string backgroundAttachSandboxId))
+        {
+            _ = Task.Run(() => ExecuteBackgroundAttachAsync(backgroundAttachSandboxId), CancellationToken.None);
+            return;
+        }
+
         // Background Explorer context menu runs (--run-ephemeral / --run-persistent / --map-ro / --copy-ephemeral).
         if (TryExtractBackgroundRunCommand(expandedArgs, out LifecycleMode lifecycle, out FileDeliveryMode deliveryMode, out List<string> paths))
         {
@@ -1032,6 +1040,49 @@ internal sealed partial class TrayDaemonHost : IDisposable
         }
 
         return false;
+    }
+
+    internal static bool TryExtractBackgroundAttachCommand(
+        IReadOnlyList<string> args,
+        out string sandboxId)
+    {
+        sandboxId = string.Empty;
+        if (args.Count < 3)
+        {
+            return false;
+        }
+
+        bool hasBackground = false;
+        string? candidateId = null;
+
+        for (int i = 0; i < args.Count; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--background", StringComparison.OrdinalIgnoreCase))
+            {
+                hasBackground = true;
+            }
+            else if (string.Equals(arg, "--attach", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Count)
+            {
+                candidateId = args[++i]?.Trim();
+            }
+            else if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        if (!hasBackground || string.IsNullOrWhiteSpace(candidateId))
+        {
+            return false;
+        }
+
+        sandboxId = candidateId;
+        return true;
     }
 
     internal static bool TryExtractBackgroundRunCommand(

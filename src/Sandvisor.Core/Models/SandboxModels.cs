@@ -383,6 +383,7 @@ public sealed record RunningSandboxInfo(
     bool IsOsShutdownPending = false,
     IReadOnlyList<string>? GuestInstalledLanguages = null,
     string? GuestDefaultKeyboardLayout = null,
+    string? FocusGateSectionName = null,
     string? LaunchedAppId = null,
     IReadOnlyList<string>? ActiveAppIds = null)
 {
@@ -454,7 +455,8 @@ public sealed record SandvisorGlobalSettings(
     bool DefaultDisableWindowsSecurity = true,
     bool TemplateTrimBackgroundServices = true,
     bool TemplateDisableSmartAppControl = true,
-    int MaxRetainedEphemeralTelemetryCount = 50);
+    int MaxRetainedEphemeralTelemetryCount = 50,
+    bool KeepSandboxWindowsInBackground = false);
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,
@@ -480,7 +482,8 @@ public sealed record UserSettingsOverride(
     string? HomeSelectedSandboxId = null,
     bool? EnableSidebarMica = null,
     FileDeliveryMode? HomeFileDeliveryMode = null,
-    bool? DefaultDisableWindowsSecurity = null)
+    bool? DefaultDisableWindowsSecurity = null,
+    bool? KeepSandboxWindowsInBackground = null)
 {
     public bool IsEmpty() =>
         DefaultTemplateId is null
@@ -506,7 +509,8 @@ public sealed record UserSettingsOverride(
         && HomeSelectedSandboxId is null
         && EnableSidebarMica is null
         && HomeFileDeliveryMode is null
-        && DefaultDisableWindowsSecurity is null;
+        && DefaultDisableWindowsSecurity is null
+        && KeepSandboxWindowsInBackground is null;
 }
 
 public sealed record SandvisorStateDocument(
@@ -583,6 +587,7 @@ public sealed record SandvisorStateDocument(
             EnableSidebarMica = ov.EnableSidebarMica ?? Settings.EnableSidebarMica,
             HomeFileDeliveryMode = ov.HomeFileDeliveryMode ?? Settings.HomeFileDeliveryMode,
             DefaultDisableWindowsSecurity = ov.DefaultDisableWindowsSecurity ?? Settings.DefaultDisableWindowsSecurity,
+            KeepSandboxWindowsInBackground = ov.KeepSandboxWindowsInBackground ?? Settings.KeepSandboxWindowsInBackground,
         };
     }
 }

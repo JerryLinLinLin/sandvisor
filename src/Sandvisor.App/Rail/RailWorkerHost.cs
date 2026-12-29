@@ -538,6 +538,7 @@ public static class RailWorkerHost
                     command.Launch?.WorkingDirectory,
                     command.Launch?.Arguments,
                     command.GracePeriodSeconds,
+                    startInBackground: command.StartInBackground,
                     _sessionCts.Token).ConfigureAwait(false);
 
                 Volatile.Write(ref _initSucceeded, 1);
@@ -610,6 +611,7 @@ public static class RailWorkerHost
                         command.Launch?.WorkingDirectory,
                         command.Launch?.Arguments,
                         command.GracePeriodSeconds,
+                        startInBackground: command.StartInBackground,
                         _sessionCts.Token).ConfigureAwait(false);
                 }
                 finally

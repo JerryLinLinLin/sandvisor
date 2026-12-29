@@ -240,6 +240,25 @@
                                   IsChecked="{Binding EnableAutoStart}" />
                   </Grid>
                 </Border>
+
+                <!-- Keep Sandbox Windows in Background (Per-user, Default OFF) -->
+                <Border x:Name="KeepSandboxWindowsInBackgroundSettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowKeepWindowsInBackground}">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
+                      <TextBlock Classes="PropKey"
+                                 Text="{Binding SettingsKeepWindowsInBackgroundLabel, Source={x:Static loc:Loc.Instance}}"
+                                 VerticalAlignment="Center" />
+                      <controls:InfoTip x:Name="KeepSandboxWindowsInBackgroundInfoTip"
+                                        Tip="{Binding TipSettingsKeepWindowsInBackground, Source={x:Static loc:Loc.Instance}}" />
+                    </StackPanel>
+                    <ToggleButton x:Name="KeepSandboxWindowsInBackgroundToggle"
+                                  Grid.Column="1"
+                                  Classes="FlatToggle"
+                                  IsChecked="{Binding KeepSandboxWindowsInBackground}" />
+                  </Grid>
+                </Border>
               </StackPanel>
             </Border>
 

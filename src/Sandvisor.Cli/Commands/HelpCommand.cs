@@ -42,6 +42,7 @@ internal static class HelpCommand
                 stdout.WriteLine("  --paths-file <file>                           Read and consume UTF-8 target paths file");
                 stdout.WriteLine("  --operation-id <id>                           Operation ID for cancellation tracking");
                 stdout.WriteLine("  --no-attach                                   Boot VM & stage files without attaching RAIL display (allows empty targets)");
+                stdout.WriteLine("  --background                                  Attach RAIL display silently in background without taking host focus");
                 stdout.WriteLine("  --open-ui-on-warning                          Open desktop Launch Options on host-installed warning");
                 stdout.WriteLine();
                 stdout.WriteLine("Examples:");
@@ -111,7 +112,7 @@ internal static class HelpCommand
                 stdout.WriteLine("Privilege: [Owner or Admin] (maint-* sessions: [Admin / UAC])");
                 stdout.WriteLine();
                 stdout.WriteLine("Inspect and automate GUI applications running inside one or more interactive Windows 11 sandboxes.");
-                stdout.WriteLine("Works simultaneously across multiple sandboxes while the user watches live in RAIL windows.");
+                stdout.WriteLine("Works simultaneously across multiple sandboxes in the background without stealing host foreground focus.");
                 stdout.WriteLine();
                 stdout.WriteLine("Subcommands:");
                 stdout.WriteLine("  status <sandbox>                              Inspect interactive GUI session state, DPI, and foreground window");
@@ -180,13 +181,13 @@ internal static class HelpCommand
                 stdout.WriteLine("  create --name <name> [--template <id-or-name>] [config flags]");
                 stdout.WriteLine("  update <id-or-name> [config flags] [--remove-share <id-or-path>]");
                 stdout.WriteLine("  delete <id-or-name> [--keep-telemetry] [--yes]");
-                stdout.WriteLine("  start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]");
-                stdout.WriteLine("  launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [path...]");
+                stdout.WriteLine("  start <id-or-name> [--no-attach] [--background] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]");
+                stdout.WriteLine("  launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [--background] [path...]");
                 stdout.WriteLine("  stop <id-or-name>                             (alias: sandvisor stop)");
-                stdout.WriteLine("  restart <id-or-name> [--no-attach]            (alias: sandvisor restart)");
+                stdout.WriteLine("  restart <id-or-name> [--no-attach] [--background]  (alias: sandvisor restart)");
                 stdout.WriteLine("  save-state <id-or-name>                       (alias: sandvisor save-state)");
                 stdout.WriteLine("  compact <id-or-name>");
-                stdout.WriteLine("  attach <id-or-name>");
+                stdout.WriteLine("  attach <id-or-name> [--background]");
                 stdout.WriteLine("  share list|add|remove|unmount <id-or-name> ...");
                 stdout.WriteLine("  exec <id-or-name> [options] -- <command> ...  (alias: sandvisor exec)");
                 stdout.WriteLine("  cp <src> <dst> [options]                      (alias: sandvisor cp)");

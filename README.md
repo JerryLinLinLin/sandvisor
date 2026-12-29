@@ -146,7 +146,8 @@ sandvisor status --json
 # Run a command headlessly inside an auto-cleaned ephemeral sandbox (no GUI/RDP required)
 sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
-# Inspect and automate GUI apps inside a running sandbox while watching live in RAIL windows
+# Start a sandbox in the background and automate GUI apps without stealing host focus or cursor
+sandvisor sandbox start Dev-Box --background --json
 sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
 sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
 

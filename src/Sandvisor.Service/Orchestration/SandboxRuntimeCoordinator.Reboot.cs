@@ -304,6 +304,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     replacementSession.AdoptPlan9AuthorizerTokens(oldSession.DetachPlan9AuthorizerTokens());
                     _runningSessions[oldSession.SandboxId] = replacementSession;
+                    if (!replacementSession.IsTemplateMaintenance)
+                    {
+                        replacementSession.SetAlwaysKeepInBackground(oldSession.CaptureFocusGateState().AlwaysKeepInBackground);
+                    }
                     replacementSession.WatcherTask = Task.Run(
                         () => WatchSessionLifecycleAsync(replacementSession),
                         CancellationToken.None);
@@ -453,6 +457,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         Guid newVmGuid = Guid.NewGuid();
         string newComputeSystemId = newVmGuid.ToString("D");
         SafeHcsSystemHandle? newSystemHandle = null;
+        ActiveSandboxSession? newSession = null;
         HcnEndpointAllocation? newEndpoint = null;
         string? newGpuDriverDiffVhdxPath = null;
         LoopbackHvSocketTunnel? newRdpTunnel = null;
@@ -977,7 +982,35 @@ internal sealed partial class SandboxRuntimeCoordinator
                 && reattachedVirtualMounts.Count == 0
                 && HcsComputeManager.CanSaveVmState(bootProfile, nextExtraShares, hasActiveVirtualPlan9Mounts: false);
 
-            var newSession = new ActiveSandboxSession(
+            (long priorFocusGateLeaseExpiry, bool priorAlwaysKeepInBackground, bool priorFocusGateLeaseWasActive) =
+                oldSession.CaptureFocusGateState();
+            bool effectiveAlwaysKeepInBackground = !oldSession.IsTemplateMaintenance && priorAlwaysKeepInBackground;
+            long postRebootFocusGateLeaseExpiry = 0L;
+            if (!oldSession.IsTemplateMaintenance)
+            {
+                long nowTick = Environment.TickCount64;
+                bool leaseArmed = false;
+                if (priorFocusGateLeaseExpiry != 0 && unchecked(priorFocusGateLeaseExpiry - nowTick) > 0)
+                {
+                    long renewed = unchecked(nowTick + (FocusGateSharedSection.DefaultLeaseSeconds * 1000L));
+                    postRebootFocusGateLeaseExpiry = unchecked(renewed - priorFocusGateLeaseExpiry) > 0
+                        ? renewed
+                        : priorFocusGateLeaseExpiry;
+                    leaseArmed = true;
+                }
+                else if (priorFocusGateLeaseWasActive)
+                {
+                    postRebootFocusGateLeaseExpiry = unchecked(nowTick + (FocusGateSharedSection.DefaultLeaseSeconds * 1000L));
+                    leaseArmed = true;
+                }
+
+                if (leaseArmed && postRebootFocusGateLeaseExpiry == 0L)
+                {
+                    postRebootFocusGateLeaseExpiry = 1L;
+                }
+            }
+
+            newSession = new ActiveSandboxSession(
                 sandboxId: oldSession.SandboxId,
                 computeSystemId: newComputeSystemId,
                 runtimeVmId: newVmGuid,
@@ -1029,6 +1062,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 initialDynamicMountIndex: oldSession.CurrentDynamicMountIndex,
                 guestInstalledLanguages: identity.GuestInstalledLanguages ?? oldSession.GuestInstalledLanguages,
                 guestDefaultKeyboardLayout: identity.GuestDefaultKeyboardLayout ?? oldSession.GuestDefaultKeyboardLayout,
+                initialAlwaysKeepInBackground: effectiveAlwaysKeepInBackground,
+                initialFocusGateLeaseExpiryTickCount64: postRebootFocusGateLeaseExpiry,
                 launchedAppId: oldSession.LaunchedAppId);
 
             IReadOnlyList<string> preservedAppIds = oldSession.GetActiveAppIdsSnapshot();
@@ -1091,6 +1126,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             if (!committed)
             {
+                newSession?.DisposeFocusGateSection();
+
                 if (newVirtualPlan9Server is not null)
                 {
                     try

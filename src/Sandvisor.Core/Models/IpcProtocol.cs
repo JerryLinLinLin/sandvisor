@@ -316,6 +316,7 @@ public sealed record IpcRequest(
     ExportBehaviorReportRequest? ExportBehaviorReport = null,
     UnifiedBehaviorPageRequest? UnifiedBehaviorPageQuery = null,
     UnifiedBehaviorEvidenceRequest? UnifiedBehaviorEvidenceQuery = null,
+    bool? StartInBackground = null,
     SandboxAppEntry? AppEntry = null,
     string? AppId = null);
 
@@ -473,6 +474,7 @@ public sealed record LaunchSandboxRequest(
     string? OperationId = null,
     string? GpuDeviceInterfacePathOverride = null,
     bool? ApiHookingOverride = null,
+    bool StartInBackground = false,
     string? AppId = null,
     GuestLaunchDescriptor? GuestAppLaunch = null,
     string? AppWingetId = null,

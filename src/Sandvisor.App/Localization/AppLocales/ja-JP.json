@@ -1690,5 +1690,7 @@
   "Apps.MenuCancelInstall": "インストールをキャンセル",
   "Apps.WizardTemplateInstallingTag": "インストール中",
   "Apps.WizardAppendToActiveHint": "このテンプレートで実行中のインストールキューに追加されます。",
-  "Apps.WizardQueuedTag": "インストール中"
+  "Apps.WizardQueuedTag": "インストール中",
+  "Settings.KeepWindowsInBackgroundLabel": "サンドボックスウィンドウを背面に保持",
+  "Tip.SettingsKeepWindowsInBackground": "サンドボックスのアプリウィンドウがフォーカスを奪ったり作業中の画面の前面に出たりするのを防ぎます。CLI からの GUI 自動操作時にも自動的に有効になります。"
 }

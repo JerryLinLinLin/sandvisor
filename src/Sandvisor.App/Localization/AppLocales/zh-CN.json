@@ -1690,5 +1690,7 @@
   "Apps.MenuCancelInstall": "取消安装",
   "Apps.WizardTemplateInstallingTag": "安装中",
   "Apps.WizardAppendToActiveHint": "将追加到该模板当前正在进行的安装队列中。",
-  "Apps.WizardQueuedTag": "安装中"
+  "Apps.WizardQueuedTag": "安装中",
+  "Settings.KeepWindowsInBackgroundLabel": "保持沙盒窗口在后台",
+  "Tip.SettingsKeepWindowsInBackground": "防止沙盒应用窗口抢占当前焦点或弹出遮挡正在使用的窗口。通过 CLI 自动操作沙盒界面时也会自动启用此保护。"
 }

@@ -25,6 +25,7 @@ internal sealed class SandboxGuiCoordinator
 
     private static readonly TimeSpan s_waitPollInterval = TimeSpan.FromMilliseconds(300);
     private static readonly TimeSpan s_waitProbeRpcTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_focusGateLeaseDuration = TimeSpan.FromSeconds(FocusGateSharedSection.DefaultLeaseSeconds);
 
     private readonly SandvisorConfigStore _configStore;
     private readonly GuestControlClient _guestControlClient;
@@ -146,6 +147,10 @@ internal sealed class SandboxGuiCoordinator
 
         using (execScope)
         {
+            // Synchronously arm the per-sandbox read-only Focus Gate shared section BEFORE sending
+            // any HvSocket GUI RPC into the guest so host RAIL windows never steal foreground focus.
+            session.RefreshFocusGateLease(s_focusGateLeaseDuration);
+
             IReadOnlyList<string> excludedPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
                 session.Template,
                 session.BaseImage,
@@ -186,6 +191,12 @@ internal sealed class SandboxGuiCoordinator
                     enriched.TimeoutSeconds ?? DefaultActionTimeoutSeconds,
                     5,
                     MaxActionTimeoutSeconds);
+
+                // Re-arm after acquiring GuiActionGate for at least timeoutSec + 15s so queued or
+                // long-running GUI actions never let the 60s Focus Gate lease lapse mid-execution.
+                TimeSpan actionLease = TimeSpan.FromSeconds(
+                    Math.Max(FocusGateSharedSection.DefaultLeaseSeconds, timeoutSec + 15));
+                session.RefreshFocusGateLease(actionLease);
 
                 GuestControlResponse guestResp = await _guestControlClient
                     .SendGuiCommandAsync(
@@ -229,6 +240,12 @@ internal sealed class SandboxGuiCoordinator
             }
             finally
             {
+                if (!execScope.Token.IsCancellationRequested)
+                {
+                    // Refresh after action completion/timeout so delayed guest window paints stay in background.
+                    session.RefreshFocusGateLease(s_focusGateLeaseDuration);
+                }
+
                 if (gateAcquired)
                 {
                     session.GuiActionGate.Release();
@@ -270,6 +287,9 @@ internal sealed class SandboxGuiCoordinator
 
         while (!scopeToken.IsCancellationRequested)
         {
+            // Keep the sliding Focus Gate lease alive across long gui wait loops (up to 300s).
+            session.RefreshFocusGateLease(s_focusGateLeaseDuration);
+
             TimeSpan elapsed = Stopwatch.GetElapsedTime(startedAt);
             TimeSpan remaining = totalTimeout - elapsed;
             if (remaining <= TimeSpan.Zero)

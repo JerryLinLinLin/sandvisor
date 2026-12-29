@@ -261,9 +261,23 @@ internal static class GuestGuiHelperHost
                 ErrorMessage: "WindowOperation is required for 'gui window'.");
         }
 
-        nint targetHwnd = cmd.Hwnd is long raw && raw != 0
-            ? (nint)raw
-            : (nint)(GuestGuiWindowManager.GetForegroundWindowInfo()?.Hwnd ?? 0);
+        nint targetHwnd;
+        if (cmd.Hwnd is long raw && raw != 0)
+        {
+            targetHwnd = (nint)raw;
+        }
+        else
+        {
+            targetHwnd = (nint)(GuestGuiWindowManager.GetForegroundWindowInfo()?.Hwnd ?? 0);
+            bool isDestructiveClose = string.Equals(
+                cmd.WindowOperation.Trim(),
+                GuiWindowOperations.Close,
+                StringComparison.OrdinalIgnoreCase);
+            if (targetHwnd == nint.Zero && !isDestructiveClose)
+            {
+                targetHwnd = GuestGuiWindowManager.ResolveTopmostVisibleAppWindowHandle();
+            }
+        }
 
         if (targetHwnd == nint.Zero || !GuestGuiWindowManager.IsValidWindow(targetHwnd))
         {
@@ -785,6 +799,20 @@ internal static class GuestGuiHelperHost
 
             Thread.Sleep(30);
         }
+        else if (GuestGuiWindowManager.IsRawForegroundIgnoredShellOrRailMarker())
+        {
+            nint fallbackHwnd = GuestGuiWindowManager.ResolveTopmostVisibleAppWindowHandle();
+            if (fallbackHwnd == nint.Zero || !GuestGuiWindowManager.TryBringWindowToForeground(fallbackHwnd))
+            {
+                return new GuiHelperResponse(
+                    req.RequestId,
+                    Success: false,
+                    ErrorCode: IpcErrorCodes.FocusFailed,
+                    ErrorMessage: "No active application window is focused for typing (foreground is a hidden RAIL/shell window). Specify --hwnd or open an application window first.");
+            }
+
+            Thread.Sleep(30);
+        }
 
         string appliedMethod;
         if (method == GuiInputMethods.Paste)
@@ -839,6 +867,20 @@ internal static class GuestGuiHelperHost
                     Success: false,
                     ErrorCode: IpcErrorCodes.FocusFailed,
                     ErrorMessage: $"Unable to bring window 0x{targetHwnd:X} to foreground before sending keys.");
+            }
+
+            Thread.Sleep(30);
+        }
+        else if (GuestGuiWindowManager.IsRawForegroundIgnoredShellOrRailMarker())
+        {
+            nint fallbackHwnd = GuestGuiWindowManager.ResolveTopmostVisibleAppWindowHandle();
+            if (fallbackHwnd == nint.Zero || !GuestGuiWindowManager.TryBringWindowToForeground(fallbackHwnd))
+            {
+                return new GuiHelperResponse(
+                    req.RequestId,
+                    Success: false,
+                    ErrorCode: IpcErrorCodes.FocusFailed,
+                    ErrorMessage: "No active application window is focused for key input (foreground is a hidden RAIL/shell window). Specify --hwnd or open an application window first.");
             }
 
             Thread.Sleep(30);

@@ -1479,6 +1479,8 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorTimelineRetryButton => GetApp("Inspector.TimelineRetryButton");
     public string InspectorReportTelemetryComplete => GetApp("Inspector.ReportTelemetryComplete");
     public string InspectorReportTelemetryPartial => GetApp("Inspector.ReportTelemetryPartial");
+    public string SettingsKeepWindowsInBackgroundLabel => GetApp("Settings.KeepWindowsInBackgroundLabel");
+    public string TipSettingsKeepWindowsInBackground => GetApp("Tip.SettingsKeepWindowsInBackground");
 
     // ---------- Apps Launcher Catalog Properties ----------
 

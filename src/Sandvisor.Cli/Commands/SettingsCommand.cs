@@ -47,6 +47,7 @@ internal static class SettingsCommand
         "toast-position",
         "animations",
         "sidebar-mica",
+        "keep-windows-in-background",
         "home-file-delivery",
         "context-menu-installed",
     ];
@@ -525,6 +526,10 @@ internal static class SettingsCommand
                 scope = "user";
                 return current with { EnableSidebarMica = CliValueParsers.ParseBool(rawValue, key, "settings set") };
 
+            case "keep-windows-in-background":
+                scope = "user";
+                return current with { KeepSandboxWindowsInBackground = CliValueParsers.ParseBool(rawValue, key, "settings set") };
+
             case "home-file-delivery":
             {
                 scope = "user";
@@ -581,6 +586,7 @@ internal static class SettingsCommand
         new("toast-position", s.ToastPosition, "user", true),
         new("animations", s.EnableAnimations ? "true" : "false", "user", true),
         new("sidebar-mica", s.EnableSidebarMica ? "true" : "false", "user", true),
+        new("keep-windows-in-background", s.KeepSandboxWindowsInBackground ? "true" : "false", "user", true),
         new("home-file-delivery", DesktopAppActivator.FormatDeliveryModeCliValue(s.HomeFileDeliveryMode), "user", true),
         new("context-menu-installed", s.ModernContextMenuInstalled ? "true" : "false", "readonly", false),
     ];

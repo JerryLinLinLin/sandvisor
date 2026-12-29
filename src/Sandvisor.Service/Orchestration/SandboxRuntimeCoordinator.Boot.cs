@@ -584,7 +584,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         string requestId,
         string? sandboxId,
         CallerIdentityInfo caller,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool startInBackground = false)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))
         {
@@ -794,6 +795,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                             defaultBehaviorMonitoring: state.Settings.EnableBehaviorMonitoring,
                             defaultApiHooking: state.Settings.EnableApiHooking,
                             disableWindowsSecurity: restartCallerSettings.DefaultDisableWindowsSecurity,
+                            keepWindowsInBackground: restartCallerSettings.KeepSandboxWindowsInBackground,
+                            startInBackground: startInBackground,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
                     catch (SandboxAdmissionException ex)
@@ -1240,6 +1243,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                             launchRequest.Arguments,
                             trackedCopyOp,
                             caller,
+                            launchRequest.StartInBackground,
                             launchRequest.AppId,
                             launchRequest.GuestAppLaunch,
                             launchRequest.AppWingetId,
@@ -1340,6 +1344,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 launchRequest.Arguments,
                                 trackedCopyOp,
                                 caller,
+                                launchRequest.StartInBackground,
                                 launchRequest.AppId,
                                 launchRequest.GuestAppLaunch,
                                 launchRequest.AppWingetId,
@@ -1572,6 +1577,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                         defaultApiHooking: state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking,
                         allowSavedStateRestore: allowSavedStateRestore,
                         disableWindowsSecurity: existingCallerSettings.DefaultDisableWindowsSecurity,
+                        keepWindowsInBackground: existingCallerSettings.KeepSandboxWindowsInBackground,
+                        startInBackground: launchRequest.StartInBackground,
                         guestAppLaunch: launchRequest.GuestAppLaunch,
                         appId: launchRequest.AppId,
                         appWingetId: launchRequest.AppWingetId,
@@ -1610,6 +1617,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool defaultBehaviorMonitoring = Volatile.Read(ref _defaultBehaviorMonitoringEnabled);
         bool defaultApiHooking = Volatile.Read(ref _defaultApiHookingEnabled);
         bool defaultDisableWindowsSecurity = false;
+        bool defaultKeepWindowsInBackground = false;
         bool allowStandbyAttempt = true;
 
         try
@@ -1699,6 +1707,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         && (launchRequest.ApiHookingOverride ?? state.Settings.EnableApiHooking);
                     defaultApiHooking = effectiveApiHooking;
                     defaultDisableWindowsSecurity = callerSettings.DefaultDisableWindowsSecurity;
+                    defaultKeepWindowsInBackground = callerSettings.KeepSandboxWindowsInBackground;
                     ClipboardMode effectiveClipboard = launchRequest.ClipboardOverride
                         ?? callerSettings.DefaultClipboardMode;
                     GpuMode effectiveGpuMode = launchRequest.GpuModeOverride
@@ -2077,6 +2086,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 defaultBehaviorMonitoring: defaultBehaviorMonitoring,
                 defaultApiHooking: defaultApiHooking,
                 disableWindowsSecurity: defaultDisableWindowsSecurity,
+                keepWindowsInBackground: defaultKeepWindowsInBackground,
+                startInBackground: launchRequest.StartInBackground,
                 guestAppLaunch: launchRequest.GuestAppLaunch,
                 appId: launchRequest.AppId,
                 appWingetId: launchRequest.AppWingetId,
@@ -2113,6 +2124,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool defaultApiHooking = false,
         bool allowSavedStateRestore = true,
         bool disableWindowsSecurity = false,
+        bool keepWindowsInBackground = false,
+        bool startInBackground = false,
         GuestLaunchDescriptor? guestAppLaunch = null,
         string? appId = null,
         string? appWingetId = null,
@@ -2171,6 +2184,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 resolvedTargets: resolvedTargets,
                 trackedCopyOp: trackedCopyOp,
                 disableWindowsSecurity: disableWindowsSecurity,
+                keepWindowsInBackground: keepWindowsInBackground,
+                startInBackground: startInBackground,
                 guestAppLaunch: guestAppLaunch,
                 appId: appId,
                 appWingetId: appWingetId,
@@ -2255,6 +2270,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         TrackedCopyOperation? trackedCopyOp = null,
         bool stopOnReset = true,
         bool disableWindowsSecurity = false,
+        bool keepWindowsInBackground = false,
+        bool startInBackground = false,
         GuestLaunchDescriptor? guestAppLaunch = null,
         string? appId = null,
         string? appWingetId = null,
@@ -2299,6 +2316,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         LoopbackHvSocketTunnel? rdpTunnel = null;
         HostVpnTunnelBridge? vpnTunnelBridge = null;
         VirtualReadOnlyPlan9Server? virtualPlan9Server = null;
+        ActiveSandboxSession? session = null;
         var bootPlan9AuthorizerTokens = new Dictionary<string, CachedPlan9AuthorizerToken>(StringComparer.OrdinalIgnoreCase);
 
         void CacheBootPlan9AuthorizerToken(string sid, SafeKernelHandle restrictedToken, string? profilePath)
@@ -3365,7 +3383,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 effectiveProfile.LaunchTargetPath,
                 effectiveProfile.LaunchTargetIsDirectory);
 
-            var session = new ActiveSandboxSession(
+            session = new ActiveSandboxSession(
                 sandboxId: profile.Id,
                 computeSystemId: computeSystemId,
                 runtimeVmId: vmGuid,
@@ -3414,6 +3432,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 initialPlan9AuthorizerTokens: bootPlan9AuthorizerTokens,
                 guestInstalledLanguages: guestInstalledLanguages,
                 guestDefaultKeyboardLayout: guestDefaultKeyboardLayout,
+                initialAlwaysKeepInBackground: keepWindowsInBackground,
+                initialFocusGateLeaseExpiryTickCount64: startInBackground
+                    ? unchecked(Environment.TickCount64 + (FocusGateSharedSection.DefaultLeaseSeconds * 1000L))
+                    : 0L,
                 launchedAppId: !string.IsNullOrWhiteSpace(appId) ? appId : effectiveProfile.LaunchedAppId);
 
             session.LastKnownAgentInstanceId = initialAgentInstanceId;
@@ -3450,6 +3472,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             if (!_runningSessions.TryAdd(profile.Id, session))
             {
+                session.DisposeFocusGateSection();
                 throw new InvalidOperationException($"Sandbox '{profile.Id}' is already running.");
             }
 
@@ -3520,6 +3543,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             if (!committed)
             {
+                session?.DisposeFocusGateSection();
+
                 if (guestAgentReached
                     && vmGuid != Guid.Empty
                     && systemHandle is not null
@@ -3639,6 +3664,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         string? arguments,
         TrackedCopyOperation? trackedCopyOp,
         CallerIdentityInfo caller,
+        bool startInBackground = false,
         string? appId = null,
         GuestLaunchDescriptor? guestAppLaunch = null,
         string? appWingetId = null,
@@ -3654,6 +3680,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 throw new InvalidOperationException(
                     $"Sandbox '{session.SandboxId}' is in state '{session.State}' and cannot accept new launches.");
+            }
+
+            if (startInBackground)
+            {
+                session.RefreshFocusGateLease(TimeSpan.FromSeconds(FocusGateSharedSection.DefaultLeaseSeconds));
             }
 
             if (session.AgentHealth != GuestAgentHealth.Healthy)

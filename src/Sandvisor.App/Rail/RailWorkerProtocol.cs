@@ -31,7 +31,8 @@ public sealed record RailWorkerCommand(
     string? SandboxLabel = null,
     int GracePeriodSeconds = 30,
     string? UiLanguage = null,
-    bool? DebugLoggingEnabled = null);
+    bool? DebugLoggingEnabled = null,
+    bool StartInBackground = false);
 
 public sealed record RailWorkerEvent(
     string Kind,
