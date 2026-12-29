@@ -146,7 +146,8 @@ sandvisor status --json
 # 在自動清除的暫時沙盒中無介面直接執行命令（無需 GUI/RDP）
 sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
-# 在執行中的沙盒內檢查並操作圖形介面應用程式（原生 RAIL 視窗同步可見，不干擾本機鍵盤與滑鼠）
+# 於背景靜默啟動沙盒並自動化操作圖形介面應用程式（原生無縫視窗即時可見，不搶占本機焦點與滑鼠）
+sandvisor sandbox start Dev-Box --background --json
 sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
 sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
 

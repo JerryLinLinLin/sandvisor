@@ -1546,5 +1546,7 @@
   "Inspector.TimelineLoadFailedFallback": "无法加载时间线记录。",
   "Inspector.TimelineRetryButton": "重试",
   "Inspector.ReportTelemetryComplete": "遥测完整性：完整",
-  "Inspector.ReportTelemetryPartial": "遥测完整性：部分采样"
+  "Inspector.ReportTelemetryPartial": "遥测完整性：部分采样",
+  "Settings.KeepWindowsInBackgroundLabel": "保持沙盒窗口在后台",
+  "Tip.SettingsKeepWindowsInBackground": "防止沙盒应用窗口抢占当前焦点或弹出遮挡正在使用的窗口。通过 CLI 自动操作沙盒界面时也会自动启用此保护。"
 }

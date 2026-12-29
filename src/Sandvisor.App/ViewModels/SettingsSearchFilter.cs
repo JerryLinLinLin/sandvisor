@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 42;
+    private const int TotalSettingsRowCount = 43;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -19,6 +19,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowToastPosition { get; set; } = true;
     [ObservableProperty] public partial bool ShowAnimations { get; set; } = true;
     [ObservableProperty] public partial bool ShowAutoStart { get; set; } = true;
+    [ObservableProperty] public partial bool ShowKeepWindowsInBackground { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionGeneral { get; set; } = true;
 
     // Section 1B: Integrations
@@ -119,7 +120,8 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowToastPosition = Matches(terms, secGeneral, loc.SettingsToastPositionLabel, $"{loc.SettingsToastPosBottomRight} {loc.SettingsToastPosTopRight} {loc.SettingsToastPosBottomLeft} {loc.SettingsToastPosTopLeft} toast notification position corner 通知 弹窗 位置");
         ShowAnimations = Matches(terms, secGeneral, loc.SettingsAnimationsLabel, $"{loc.TipSettingsAnimations} animation transition motion 界面动画 过渡");
         ShowAutoStart = Matches(terms, secGeneral, loc.SettingsAutoStartLabel, $"{loc.TipSettingsAutoStart} startup autostart auto-start auto start sign in login tray boot 开机 自启 启动 托盘 登录 スタートアップ 自動起動 サインイン");
-        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart;
+        ShowKeepWindowsInBackground = Matches(terms, secGeneral, loc.SettingsKeepWindowsInBackgroundLabel, $"{loc.TipSettingsKeepWindowsInBackground} background focus steal foreground window automation 后台 焦点 抢焦 窗口 背景 焦點 視窗 バックグラウンド フォーカス 背面");
+        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart || ShowKeepWindowsInBackground;
 
         // Section 1B: Integrations
         string secIntegrations = $"{loc.SettingsSectionIntegrations} integrations integration 集成 整合 連携";
@@ -271,6 +273,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowToastPosition) { matches++; }
         if (ShowAnimations) { matches++; }
         if (ShowAutoStart) { matches++; }
+        if (ShowKeepWindowsInBackground) { matches++; }
         if (ShowAgentSkills) { matches++; }
         if (ShowExplorerMenu) { matches++; }
         if (ShowDefaultLifecycle) { matches++; }
@@ -325,6 +328,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowToastPosition = true;
         ShowAnimations = true;
         ShowAutoStart = true;
+        ShowKeepWindowsInBackground = true;
         ShowSectionGeneral = true;
 
         ShowAgentSkills = true;

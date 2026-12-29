@@ -653,7 +653,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "STOPSANDBOX" =>
                     await _runtimeCoordinator.HandleStopSandboxAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "RESTARTSANDBOX" =>
-                    await _runtimeCoordinator.HandleRestartSandboxAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
+                    await _runtimeCoordinator.HandleRestartSandboxAsync(
+                        requestId,
+                        request.SandboxId,
+                        caller,
+                        cancellationToken,
+                        startInBackground: request.StartInBackground == true).ConfigureAwait(false),
                 "SAVESANDBOXSTATE" =>
                     await _runtimeCoordinator.HandleSaveSandboxStateAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "CREATESNAPSHOT" =>
@@ -1473,6 +1478,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 .ConfigureAwait(false);
 
             SandvisorStateDocument userState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+            _runtimeCoordinator.SyncRunningSessionsBackgroundFocusPolicy(userState);
             if ((HasStandbyTargetSettingChanged(previousUserSettings, updatedUserSettings)
                     || _warmStandbyPool.NeedsTargetReconcileForSettings(userState, updatedUserSettings))
                 && userState.Settings.EnableWarmStandby
@@ -1566,6 +1572,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         }
 
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        _runtimeCoordinator.SyncRunningSessionsBackgroundFocusPolicy(state);
         WarmStandbyStatus standby = await _warmStandbyPool.GetStatusAsync(cancellationToken).ConfigureAwait(false);
 
         _activityLog.RecordDebug(

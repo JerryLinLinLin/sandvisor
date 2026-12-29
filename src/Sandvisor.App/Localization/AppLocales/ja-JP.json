@@ -1546,5 +1546,7 @@
   "Inspector.TimelineLoadFailedFallback": "タイムライン記録を読み込めませんでした。",
   "Inspector.TimelineRetryButton": "再試行",
   "Inspector.ReportTelemetryComplete": "テレメトリ整合性：完全",
-  "Inspector.ReportTelemetryPartial": "テレメトリ整合性：一部欠損"
+  "Inspector.ReportTelemetryPartial": "テレメトリ整合性：一部欠損",
+  "Settings.KeepWindowsInBackgroundLabel": "サンドボックスウィンドウを背面に保持",
+  "Tip.SettingsKeepWindowsInBackground": "サンドボックスのアプリウィンドウがフォーカスを奪ったり作業中の画面の前面に出たりするのを防ぎます。CLI からの GUI 自動操作時にも自動的に有効になります。"
 }

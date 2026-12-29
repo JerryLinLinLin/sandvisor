@@ -1546,5 +1546,7 @@
   "Inspector.TimelineLoadFailedFallback": "無法載入時間軸紀錄。",
   "Inspector.TimelineRetryButton": "重試",
   "Inspector.ReportTelemetryComplete": "遙測完整性：完整",
-  "Inspector.ReportTelemetryPartial": "遙測完整性：部分取樣"
+  "Inspector.ReportTelemetryPartial": "遙測完整性：部分取樣",
+  "Settings.KeepWindowsInBackgroundLabel": "將沙盒視窗保持在背景",
+  "Tip.SettingsKeepWindowsInBackground": "防止沙盒應用程式視窗搶佔目前焦點或彈出遮擋正在使用的視窗。透過 CLI 自動操作沙盒介面時也會自動啟用此保護。"
 }

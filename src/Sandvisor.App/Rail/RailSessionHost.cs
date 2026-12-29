@@ -149,7 +149,7 @@ public sealed partial class RailSessionManager : IDisposable
         WindowCountChanged?.Invoke(sandboxId, count);
     }
 
-    public async Task ConnectAndLaunchAsync(
+    public Task ConnectAndLaunchAsync(
         RunningSandboxInfo sandbox,
         DeviceRedirectionSettings redirection,
         string? guestExecutablePath,
@@ -157,6 +157,29 @@ public sealed partial class RailSessionManager : IDisposable
         string? guestWorkingDirectory,
         string? arguments,
         int gracePeriodSeconds = 30,
+        CancellationToken cancellationToken = default)
+    {
+        return ConnectAndLaunchAsync(
+            sandbox,
+            redirection,
+            guestExecutablePath,
+            guestFilePath,
+            guestWorkingDirectory,
+            arguments,
+            gracePeriodSeconds,
+            startInBackground: false,
+            cancellationToken);
+    }
+
+    public async Task ConnectAndLaunchAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        string? guestExecutablePath,
+        string? guestFilePath,
+        string? guestWorkingDirectory,
+        string? arguments,
+        int gracePeriodSeconds,
+        bool startInBackground,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -167,6 +190,11 @@ public sealed partial class RailSessionManager : IDisposable
 
         if (_sessions.TryGetValue(sandbox.SandboxId, out RailSessionInstance? existing) && existing.IsConnected)
         {
+            if (startInBackground && !sandbox.UseFullDesktopRdp)
+            {
+                RailFocusGate.ArmLocalStartupLease(TimeSpan.FromSeconds(FocusGateSharedSection.DefaultLeaseSeconds));
+            }
+
             if (!string.IsNullOrWhiteSpace(guestExecutablePath) || !string.IsNullOrWhiteSpace(guestFilePath))
             {
                 await existing.LaunchRemoteProgramAsync(
@@ -200,6 +228,7 @@ public sealed partial class RailSessionManager : IDisposable
                 _borderManager,
                 _diagnosticLogger,
                 _workerStartTimestamp,
+                startInBackground,
                 count => WindowCountChanged?.Invoke(sandbox.SandboxId, count),
                 err => SessionError?.Invoke(sandbox.SandboxId, err),
                 (reason, extendedReason) =>
@@ -952,6 +981,7 @@ public sealed partial class RailSessionManager : IDisposable
         private readonly SandboxBorderManager _borderManager;
         private readonly RollingDiagnosticLogger? _diagnosticLogger;
         private readonly long _workerStartTimestamp;
+        private readonly bool _startInBackground;
         private readonly Action<int> _onWindowCountChanged;
         private readonly Action<string> _onError;
         private readonly Action<int, int> _onDisconnected;
@@ -989,6 +1019,7 @@ public sealed partial class RailSessionManager : IDisposable
             SandboxBorderManager borderManager,
             RollingDiagnosticLogger? diagnosticLogger,
             long workerStartTimestamp,
+            bool startInBackground,
             Action<int> onWindowCountChanged,
             Action<string> onError,
             Action<int, int> onDisconnected,
@@ -1001,6 +1032,7 @@ public sealed partial class RailSessionManager : IDisposable
             _borderManager = borderManager;
             _diagnosticLogger = diagnosticLogger;
             _workerStartTimestamp = workerStartTimestamp;
+            _startInBackground = startInBackground;
             _onWindowCountChanged = onWindowCountChanged;
             _onError = onError;
             _onDisconnected = onDisconnected;
@@ -1175,6 +1207,11 @@ public sealed partial class RailSessionManager : IDisposable
             _client = null;
             _nativeHost?.Dispose();
             _nativeHost = null;
+            if (!IsFullDesktopMode)
+            {
+                RailFocusGate.DetachSession();
+            }
+
             _loginCompletedTcs.TrySetCanceled();
             _onDisposed(this);
         }
@@ -1234,6 +1271,14 @@ public sealed partial class RailSessionManager : IDisposable
 
                 _nativeHost = new NativeHiddenRailHost(_diagnosticLogger, _sandbox.SandboxId);
                 _nativeHost.Start();
+
+                // Configure and install the mstscax.dll IAT Focus Gate strictly AFTER NativeHiddenRailHost.Start()
+                // (so MsRdpEx has loaded mstscax.dll) and strictly BEFORE Connect() (zero RDP worker threads yet).
+                RailFocusGate.ConfigureSession(
+                    _sandbox.FocusGateSectionName,
+                    _startInBackground,
+                    _diagnosticLogger);
+                _ = RailFocusGate.InstallOnce(_diagnosticLogger);
 
                 _client = _nativeHost.Client
                     ?? throw new InvalidOperationException(SandvisorLocalizer.Get("RailErr.SessionNotActive"));

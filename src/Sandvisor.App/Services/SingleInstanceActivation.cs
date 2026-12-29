@@ -108,7 +108,8 @@ public sealed class SingleInstanceActivationServer : IDisposable
 
             pipe.Connect(ForwardConnectTimeoutMs);
             PipeSecurityHelper.VerifyServerPipeOwnedByCurrentUser(pipe, pipeName);
-            if (!TrayDaemonHost.IsPureTrayFlagOnly(args))
+            if (!TrayDaemonHost.IsPureTrayFlagOnly(args)
+                && !TrayDaemonHost.TryExtractBackgroundAttachCommand(args, out _))
             {
                 _ = ForegroundWindowHelper.TryAllowSetForegroundWindowForPipeServer(pipe.SafePipeHandle);
             }

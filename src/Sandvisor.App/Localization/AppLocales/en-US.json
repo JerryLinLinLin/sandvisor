@@ -1546,5 +1546,7 @@
   "Inspector.TimelineLoadFailedFallback": "Unable to load timeline records.",
   "Inspector.TimelineRetryButton": "Retry",
   "Inspector.ReportTelemetryComplete": "Telemetry integrity: complete",
-  "Inspector.ReportTelemetryPartial": "Telemetry integrity: partial sample"
+  "Inspector.ReportTelemetryPartial": "Telemetry integrity: partial sample",
+  "Settings.KeepWindowsInBackgroundLabel": "Keep sandbox windows in background",
+  "Tip.SettingsKeepWindowsInBackground": "Prevents sandbox app windows from taking focus or jumping in front of your current work. Sandvisor also turns this on automatically during CLI GUI automation."
 }

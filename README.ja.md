@@ -146,7 +146,8 @@ sandvisor status --json
 # 自動クリーンアップされる一時サンドボックス内でヘッドレスコマンドを実行（GUI/RDP 不要）
 sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
-# 実行中サンドボックス内の GUI アプリを検査・操作（ホストのカーソルを奪わず RAIL ウィンドウで同時確認可能）
+# バックグラウンドでサンドボックスを起動し、ホストのフォーカスやカーソルを奪わずに GUI アプリを自動操作
+sandvisor sandbox start Dev-Box --background --json
 sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
 sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
 

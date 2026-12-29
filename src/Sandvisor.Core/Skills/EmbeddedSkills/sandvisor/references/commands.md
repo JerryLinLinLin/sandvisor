@@ -19,7 +19,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
   - `--clipboard disabled|host-to-guest|bidirectional`
   - `--monitoring` / `--no-monitoring`, `--api-hook` / `--no-api-hook`
   - `--gpu disabled|default|specific`, `--gpu-device <device-interface-path>` (required iff `--gpu specific`)
-  - `--args <string>`, `--force`, `--confirm-drive-root-rw`, `--restart-for-plan9`, `--paths-file <file>`, `--operation-id <id>`, `--no-attach`, `--open-ui-on-warning`
+  - `--args <string>`, `--force`, `--confirm-drive-root-rw`, `--restart-for-plan9`, `--paths-file <file>`, `--operation-id <id>`, `--no-attach`, `--background`, `--open-ui-on-warning`
 - `sandvisor exec [options] <sandbox-id-or-name> -- <command> [args...]` *(alias: `sandbox exec`)* `[Owner or Admin | maint-* Admin]`
 - `sandvisor exec --ephemeral [launch & exec options] -- <command> [args...]` `[Owner or Admin]`
   - Headless command execution over authenticated HvSocket (no GUI/RDP required; works in `air-gapped` and `vpn-tunnel`). Always place `--` before the guest command so guest flags are not parsed by `sandvisor`.
@@ -43,7 +43,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
   - `--max-mb <1..2048>` (total transfer limit in MiB; default `256`)
   - `--start` (headlessly start a stopped or saved persistent sandbox before copying)
 - `sandvisor gui <subcommand> <sandbox-id-or-name> [options]` *(alias: `sandbox gui`)* `[Owner or Admin | maint-* Admin]`
-  - GuestAgent-native multi-sandbox GUI inspection and automation over authenticated HvSocket while the user watches live in RAIL windows (zero host cursor hijacking, zero RDP disconnect, zero host UAC for own sandboxes).
+  - GuestAgent-native multi-sandbox GUI inspection and automation over authenticated HvSocket while the user keeps working uninterrupted in host apps (zero host focus stealing, zero host cursor hijacking, zero RDP disconnect, zero host UAC for own sandboxes). Automatically arms a sliding 60-second background focus lease on every `gui` command; pass `--background` on launch/start/attach for Frame-0 silent startup.
   - `gui status <sandbox>`: interactive session state (`active`/`locked`/`none`), session ID/type (`rail`/`desktop`/`console`), elevated helper status, DPI scale, virtual screen bounds, foreground window.
   - `gui windows <sandbox> [--all]`: list visible GUI windows (`hwnd`, `pid`, `processName`, `title`, `className`, `rect`, `minimized`, `foreground`, `zIndex`).
   - `gui window <focus|move|resize|minimize|maximize|restore|close> <sandbox> [--hwnd <hex-or-dec>] [--x N] [--y N] [--width N] [--height N]`: manage window state and geometry.
@@ -69,13 +69,13 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
 - `sandvisor sandbox update <id-or-name> [config flags + --remove-share <id-or-path>]` `[Owner or Admin]`
   - Live-only subset applies to running ephemeral (`eph-*`) sandboxes; non-live changes exit `6`.
 - `sandvisor sandbox delete <id-or-name> [--keep-telemetry] [--yes]` `[Owner or Admin]`
-- `sandvisor sandbox start <id-or-name> [--no-attach] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]` `[Owner or Admin]`
-- `sandvisor sandbox launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [path...]` `[Owner or Admin]`
+- `sandvisor sandbox start <id-or-name> [--no-attach] [--background] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]` `[Owner or Admin]`
+- `sandvisor sandbox launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [--background] [path...]` `[Owner or Admin]`
 - `sandvisor sandbox stop <id-or-name>` *(alias: `stop`)* `[Owner or Admin]`
-- `sandvisor sandbox restart <id-or-name> [--no-attach]` *(alias: `restart`)* `[Owner or Admin]`
+- `sandvisor sandbox restart <id-or-name> [--no-attach] [--background]` *(alias: `restart`)* `[Owner or Admin]`
 - `sandvisor sandbox save-state <id-or-name>` *(alias: `save-state`)* `[Owner or Admin]`
 - `sandvisor sandbox compact <id-or-name>` `[Owner or Admin]`
-- `sandvisor sandbox attach <id-or-name>` `[Owner or Admin]`
+- `sandvisor sandbox attach <id-or-name> [--background]` `[Owner or Admin]`
 - `sandvisor sandbox share list <id-or-name>` `[Owner or Admin]`
 - `sandvisor sandbox share add <id-or-name> --host <path> --mode ro|rw|copy [--guest <guest-path>] [--confirm-drive-root-rw]` `[Owner or Admin]`
 - `sandvisor sandbox share remove <id-or-name> <share-id-or-host-path>` `[Owner or Admin]`
