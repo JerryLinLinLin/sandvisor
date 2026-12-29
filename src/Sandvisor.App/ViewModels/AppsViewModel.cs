@@ -1046,7 +1046,18 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task LaunchNewTemporaryInstanceAsync(AppLauncherTileViewModel? tile)
     {
-        return tile is null ? Task.CompletedTask : LaunchAppEphemeralAsync(tile);
+        if (tile is null || tile.IsLaunching || tile.IsInstalling)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (!IsHostEnvironmentReady)
+        {
+            _ui.ShowToast(Loc.Instance.CommonError, Loc.Instance.HomeEnvBlockedTooltip, ToastSeverity.Warning);
+            return Task.CompletedTask;
+        }
+
+        return LaunchAppEphemeralAsync(tile);
     }
 
     [RelayCommand]

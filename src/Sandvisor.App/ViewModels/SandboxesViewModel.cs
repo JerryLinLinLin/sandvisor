@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using Avalonia;
-using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -14,56 +13,6 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 
 namespace Sandvisor.App.ViewModels;
-
-public sealed class StatusProcessTreeRowItem
-{
-    public StatusProcessTreeRowItem(TelemetryProcessRecord record, int depth, Bitmap? iconBitmap = null)
-    {
-        ProcessId = record.ProcessId;
-        ParentProcessId = record.ParentProcessId;
-        ImageName = record.ImageName;
-        IsAlive = record.IsAlive;
-        Depth = depth;
-        IconBitmap = iconBitmap;
-        CommandLineDisplay = NormalizeSingleLine(record.CommandLine);
-    }
-
-    public int ProcessId { get; }
-
-    public int ParentProcessId { get; }
-
-    public string ImageName { get; }
-
-    public bool IsAlive { get; }
-
-    public bool IsExited => !IsAlive;
-
-    public int Depth { get; }
-
-    public Bitmap? IconBitmap { get; }
-
-    public bool HasIcon => IconBitmap is not null;
-
-    public bool HasNoIcon => IconBitmap is null;
-
-    public Thickness IndentMargin => new(Math.Min(Depth, 6) * 16.0, 0, 0, 0);
-
-    public string PidText => $"PID {ProcessId}";
-
-    public string CommandLineDisplay { get; }
-
-    public bool HasCommandLine => !string.IsNullOrEmpty(CommandLineDisplay);
-
-    private static string NormalizeSingleLine(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return string.Empty;
-        }
-
-        return value.Replace('\r', ' ').Replace('\n', ' ').Trim();
-    }
-}
 
 public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 {
@@ -99,13 +48,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     private IReadOnlyList<string> _cachedPhysicalAdapters = [];
     private IReadOnlyList<HostVpnAdapterInfo> _cachedVpnAdapters = [];
     private volatile bool _disposed;
-    private TelemetrySummaryResponse? _lastStatusSummary;
-    private readonly ProcessIconCache _iconCache = new();
-    private readonly DelayedSkeletonGate _statusTelemetrySkeletonGate;
     private readonly Dictionary<string, SandboxBusyAction> _busyBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, RunningSandboxInfo> _runningById = new(StringComparer.OrdinalIgnoreCase);
-    private CancellationTokenSource? _statusTelemetryCts;
-    private string? _loadedStatusSandboxId;
     private double _expandedSandboxListWidth = DefaultSandboxListWidth;
 
     public event Action? ActivityStatusChanged;
@@ -135,7 +79,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         _openNewSandboxWizard = openNewSandboxWizard;
         _openInInspector = openInInspector;
         _requestAdminViewAsync = requestAdminViewAsync;
-        _statusTelemetrySkeletonGate = new DelayedSkeletonGate(NotifyStatusTelemetrySkeletonChanged);
         _autoSaver = new CoalescedAutoSaver(
             persistAsync: context => PersistSandboxSnapshotAsync(
                 string.IsNullOrWhiteSpace(context) ? Loc.Instance.SandboxesApplyingSettings : context),
@@ -223,40 +166,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     public double SessionMountsOpacity => (IsSelectedSandboxAgentUnresponsive || IsSelectedSandboxRestarting) ? 0.46 : 1.0;
 
     public ObservableCollection<SnapshotItemViewModel> EditSnapshots { get; } = [];
-
-    public ObservableCollection<StatusProcessTreeRowItem> StatusProcessTree { get; } = [];
-
-    public bool HasStatusProcessTree => StatusProcessTree.Count > 0;
-
-    public bool HasNoStatusProcessTree => StatusProcessTree.Count == 0;
-
-    public bool IsStatusTelemetryPending => _statusTelemetrySkeletonGate.IsPending;
-
-    public bool ShowStatusTelemetrySkeleton => _statusTelemetrySkeletonGate.IsSkeletonVisible;
-
-    public bool ShowStatusKpiValues => !IsStatusTelemetryPending;
-
-    public bool ShowStatusProcessTreeList => HasStatusProcessTree && !ShowStatusTelemetrySkeleton;
-
-    public bool ShowStatusProcessTreeEmpty => HasNoStatusProcessTree && !IsStatusTelemetryPending;
-
-    internal void SetSkeletonTimingsForTesting(TimeSpan showDelay, TimeSpan minHoldDuration)
-    {
-        _statusTelemetrySkeletonGate.ShowDelay = showDelay;
-        _statusTelemetrySkeletonGate.MinHoldDuration = minHoldDuration;
-    }
-
-    [ObservableProperty]
-    public partial int StatusProcessCount { get; set; }
-
-    [ObservableProperty]
-    public partial int StatusFileCount { get; set; }
-
-    [ObservableProperty]
-    public partial int StatusRegistryCount { get; set; }
-
-    [ObservableProperty]
-    public partial int StatusNetworkCount { get; set; }
 
     public IReadOnlyList<ClipboardOptionItem> ClipboardOptions { get; }
 
@@ -612,8 +521,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
 
     public string SelectedBusyStatusText => SelectedSandboxItem?.BusyStatusText ?? string.Empty;
 
-    public bool CanLaunchSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanLaunch(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsBusy: false,
             IsOutdated: false,
@@ -621,20 +530,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             IsAgentUnresponsive: false,
         };
 
-    public bool CanStopSelected => SelectedSandboxItem is { IsRunning: true, IsBusy: false, IsOutdated: false };
+    public bool CanStop(SandboxListItemViewModel? item) => item is { IsRunning: true, IsBusy: false, IsOutdated: false };
 
-    public bool CanCompactSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanCompact(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsRunning: false,
             IsPersistentProfile: true,
             LifecycleMode: LifecycleMode.Persistent,
             IsBusy: false,
             IsOutdated: false,
-        } && !string.IsNullOrWhiteSpace(SelectedSandboxItem.Profile.ActiveVhdxPath);
+        } && !string.IsNullOrWhiteSpace(item.Profile.ActiveVhdxPath);
 
-    public bool CanHibernateSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanHibernate(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsRunning: true,
             IsPersistentProfile: true,
@@ -646,8 +555,8 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             IsAgentUnresponsive: false,
         };
 
-    public bool CanSnapshotSelected => IsHostEnvironmentReady
-        && SelectedSandboxItem is
+    public bool CanSnapshot(SandboxListItemViewModel? item) => IsHostEnvironmentReady
+        && item is
         {
             IsRunning: false,
             IsPersistentProfile: true,
@@ -656,10 +565,24 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
             IsOutdated: false,
         };
 
-    public bool CanDeleteSelected => SelectedSandboxItem is { IsBusy: false } item
+    public bool CanDelete(SandboxListItemViewModel? item) => item is { IsBusy: false }
         && (item.IsPersistentProfile || item.IsOutdated);
 
-    public bool CanRenameSelected => SelectedSandboxItem is { IsBusy: false, IsOutdated: false, IsRestarting: false };
+    public bool CanRename(SandboxListItemViewModel? item) => item is { IsBusy: false, IsOutdated: false, IsRestarting: false };
+
+    public bool CanLaunchSelected => CanLaunch(SelectedSandboxItem);
+
+    public bool CanStopSelected => CanStop(SelectedSandboxItem);
+
+    public bool CanCompactSelected => CanCompact(SelectedSandboxItem);
+
+    public bool CanHibernateSelected => CanHibernate(SelectedSandboxItem);
+
+    public bool CanSnapshotSelected => CanSnapshot(SelectedSandboxItem);
+
+    public bool CanDeleteSelected => CanDelete(SelectedSandboxItem);
+
+    public bool CanRenameSelected => CanRename(SelectedSandboxItem);
 
     public string LaunchTooltip => !IsHostEnvironmentReady
         ? Loc.Instance.HomeEnvBlockedTooltip
@@ -940,10 +863,18 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         _defaultApiHooking = state.Settings.EnableBehaviorMonitoring && state.Settings.EnableApiHooking;
 
         _runningById.Clear();
+        HashSet<string> activeRunningIds = new(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < runningSandboxes.Count; i++)
         {
             _runningById[runningSandboxes[i].SandboxId] = runningSandboxes[i];
+            if (runningSandboxes[i].State != SandboxInstanceState.Restarting)
+            {
+                activeRunningIds.Add(runningSandboxes[i].SandboxId);
+            }
         }
+
+        IndexBaseImageVirtualSizes(state);
+        PruneStaleMetricHistories(activeRunningIds);
 
         HasCompatibleSealedTemplates = GuestEnvironmentCompatibility.HasAnyCompatibleSealedTemplate(state);
         SyncTemplateOptionsInPlace(GuestEnvironmentCompatibility.GetCompatibleSealedTemplates(state));
@@ -1112,6 +1043,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 LoadEditorFromProfile(nextSelection.Profile);
             }
 
+            if (selectedFinishedRestarting)
+            {
+                RemoveMetricsHistory(nextSelection.Id);
+                _latestSelectedMetrics = null;
+            }
+
             if ((!nextSelection.IsRunning || selectedFinishedRestarting) && HasPendingRestartNotice)
             {
                 ClearPendingRestartNotice();
@@ -1171,61 +1108,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     {
         SelectSandboxById(sandboxId);
         SelectedDetailTab = SandboxDetailTab.General;
-    }
-
-    public async Task RefreshSelectedTelemetryAsync(CancellationToken cancellationToken = default)
-    {
-        if (_disposed)
-        {
-            return;
-        }
-
-        string? sandboxId = SelectedSandboxItem?.Id;
-        if (string.IsNullOrWhiteSpace(sandboxId))
-        {
-            CancelStatusTelemetryQuery();
-            _loadedStatusSandboxId = null;
-            _statusTelemetrySkeletonGate.Reset();
-            ApplyStatusTelemetry(null);
-            return;
-        }
-
-        CancellationTokenSource linkedCts = ReplaceStatusTelemetryCts(cancellationToken);
-        CancellationToken ct = linkedCts.Token;
-        bool isColdSandboxLoad = !string.Equals(_loadedStatusSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase);
-        long skeletonToken = isColdSandboxLoad ? _statusTelemetrySkeletonGate.BeginLoad() : 0;
-        bool allowMinHold = false;
-
-        try
-        {
-            IpcResponse response = await _backend.SendAsync(
-                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.GetSandboxTelemetrySummary, SandboxId: sandboxId),
-                ct);
-
-            if (_disposed
-                || ct.IsCancellationRequested
-                || !ReferenceEquals(Volatile.Read(ref _statusTelemetryCts), linkedCts)
-                || !string.Equals(SelectedSandboxItem?.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-
-            _loadedStatusSandboxId = sandboxId;
-            allowMinHold = response.Success;
-            ApplyStatusTelemetry(response.Success ? response.TelemetrySummary : null);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            if (skeletonToken > 0)
-            {
-                _statusTelemetrySkeletonGate.EndLoad(skeletonToken, allowMinHold: allowMinHold);
-            }
-
-            ReleaseStatusTelemetryCts(linkedCts);
-        }
     }
 
     public void RefreshLocalizedText()
@@ -1291,6 +1173,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(EditProcessorCountDisplay));
         OnPropertyChanged(nameof(EditMemoryLimitDisplay));
         OnPropertyChanged(nameof(SnapshotNamePlaceholder));
+        RefreshLocalizedStatusMetricsText();
     }
 
     public Task WaitForPendingSaveAsync() => _autoSaver.WaitForPendingSaveAsync();
@@ -1303,20 +1186,16 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         }
 
         _disposed = true;
-        CancelStatusTelemetryQuery();
-        _statusTelemetrySkeletonGate.Dispose();
+        CancelRuntimeMetricsPolling();
         _autoSaver.Dispose();
         NetworkEditor.ConfigurationChanged -= OnNetworkEditorConfigurationChanged;
-        _iconCache.Dispose();
     }
 
     partial void OnSelectedSandboxItemChanged(SandboxListItemViewModel? value)
     {
         CancelPendingDebounce();
-        CancelStatusTelemetryQuery();
+        CancelRuntimeMetricsPolling();
         ClearPendingRestartNotice();
-        _loadedStatusSandboxId = null;
-        _statusTelemetrySkeletonGate.Reset();
 
         for (int i = 0; i < Sandboxes.Count; i++)
         {
@@ -1326,12 +1205,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         LoadEditorFromProfile(value?.Profile);
         SyncActiveSessionMounts(value?.Id);
         NotifySelectionRuntimeProperties();
-
-        ApplyStatusTelemetry(null);
-        if (value is not null)
-        {
-            _ = RefreshSelectedTelemetryAsync();
-        }
     }
 
     partial void OnSelectedDetailTabChanged(SandboxDetailTab value)
@@ -1348,13 +1221,18 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 _ = RefreshHostVpnAdaptersAsync();
             }
         }
-        else if (value == SandboxDetailTab.Status && SelectedSandboxItem is not null)
+        else if (value == SandboxDetailTab.Status)
         {
-            _ = RefreshSelectedTelemetryAsync();
+            SyncStatusDashboardForSelection();
         }
         else if (value == SandboxDetailTab.Snapshots)
         {
             OnPropertyChanged(nameof(SnapshotNamePlaceholder));
+        }
+
+        if (value != SandboxDetailTab.Status)
+        {
+            CancelRuntimeMetricsPolling();
         }
     }
 
@@ -1644,9 +1522,14 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenSelectedInInspector()
     {
-        if (SelectedSandboxItem is not null)
+        OpenSandboxItemInInspector(SelectedSandboxItem);
+    }
+
+    public void OpenSandboxItemInInspector(SandboxListItemViewModel? item)
+    {
+        if (item is not null)
         {
-            _openInInspector(SelectedSandboxItem.Id);
+            _openInInspector(item.Id);
         }
     }
 
@@ -2080,18 +1963,19 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task LaunchSelectedAsync()
+    private Task LaunchSelectedAsync()
     {
-        if (SelectedSandboxItem is null
-            || SelectedSandboxItem.IsBusy
-            || SelectedSandboxItem.IsOutdated
-            || SelectedSandboxItem.IsRestarting
-            || SelectedSandboxItem.IsAgentUnresponsive)
+        return LaunchSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task LaunchSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanLaunch(item))
         {
             return;
         }
 
-        SandboxProfile profile = SelectedSandboxItem.Profile;
+        SandboxProfile profile = item.Profile;
         SetSandboxBusy(profile.Id, SandboxBusyAction.Starting);
         try
         {
@@ -2103,7 +1987,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 TemplateId: string.IsNullOrWhiteSpace(profile.TemplateId) ? null : profile.TemplateId,
                 NetworkOverride: null);
 
-            AppDiagnostics.Debug("Sandboxes", $"Launching selected sandbox '{profile.Id}' ({profile.Name}).");
+            AppDiagnostics.Debug("Sandboxes", $"Launching sandbox '{profile.Id}' ({profile.Name}).");
             IpcResponse response = await _backend.SendAsync(
                 new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.LaunchSandbox, Launch: launchReq));
 
@@ -2138,15 +2022,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task StopSelectedAsync()
+    private Task StopSelectedAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsBusy || SelectedSandboxItem.IsOutdated)
+        return StopSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task StopSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanStop(item))
         {
             return;
         }
 
-        string id = SelectedSandboxItem.Id;
-        string name = SelectedSandboxItem.Name;
+        string id = item.Id;
+        string name = item.Name;
 
         SetSandboxBusy(id, SandboxBusyAction.Stopping);
         try
@@ -2163,7 +2052,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            ClearPendingRestartNotice();
+            if (string.Equals(SelectedSandboxItem?.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                ClearPendingRestartNotice();
+            }
+
             ShowToast(Loc.Instance.SandboxesStop, Loc.FormatApp("Sandboxes.StoppedStatus", name));
             await _refreshStateAsync();
         }
@@ -2174,15 +2067,20 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task HibernateSelectedAsync()
+    private Task HibernateSelectedAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsOutdated || !CanHibernateSelected)
+        return HibernateSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task HibernateSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanHibernate(item))
         {
             return;
         }
 
-        string id = SelectedSandboxItem.Id;
-        string name = SelectedSandboxItem.Name;
+        string id = item.Id;
+        string name = item.Name;
 
         SetSandboxBusy(id, SandboxBusyAction.SavingState);
         try
@@ -2199,7 +2097,11 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            ClearPendingRestartNotice();
+            if (string.Equals(SelectedSandboxItem?.Id, id, StringComparison.OrdinalIgnoreCase))
+            {
+                ClearPendingRestartNotice();
+            }
+
             ShowToast(name, Loc.FormatApp("Sandboxes.HibernatedStatus", name));
             await _refreshStateAsync();
         }
@@ -2210,17 +2112,25 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task CreateSnapshotAsync()
+    private Task CreateSnapshotAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsOutdated || !CanSnapshotSelected)
+        return CreateSnapshotForSandboxItemAsync(SelectedSandboxItem, useSelectedDraftName: true);
+    }
+
+    public async Task CreateSnapshotForSandboxItemAsync(
+        SandboxListItemViewModel? item,
+        bool useSelectedDraftName = false)
+    {
+        if (item is null || !CanSnapshot(item))
         {
             return;
         }
 
-        string sandboxId = SelectedSandboxItem.Id;
-        string snapshotName = string.IsNullOrWhiteSpace(NewSnapshotName)
+        string sandboxId = item.Id;
+        string? draftName = useSelectedDraftName ? NewSnapshotName : null;
+        string snapshotName = string.IsNullOrWhiteSpace(draftName)
             ? Loc.FormatApp("Sandboxes.DefaultSnapshotNameFormat", DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.CurrentCulture))
-            : NewSnapshotName.Trim();
+            : draftName.Trim();
 
         SetSandboxBusy(sandboxId, SandboxBusyAction.CreatingSnapshot);
         try
@@ -2239,8 +2149,12 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            NewSnapshotName = string.Empty;
-            OnPropertyChanged(nameof(SnapshotNamePlaceholder));
+            if (useSelectedDraftName && string.Equals(SelectedSandboxItem?.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                NewSnapshotName = string.Empty;
+                OnPropertyChanged(nameof(SnapshotNamePlaceholder));
+            }
+
             ShowToast(Loc.Instance.SandboxesSnapshot, Loc.FormatApp("Sandboxes.SnapshotCreatedStatus", snapshotName));
             await _refreshStateAsync();
         }
@@ -2295,14 +2209,19 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    private async Task CompactSelectedAsync()
+    private Task CompactSelectedAsync()
     {
-        if (SelectedSandboxItem is null || SelectedSandboxItem.IsOutdated || !CanCompactSelected)
+        return CompactSandboxItemAsync(SelectedSandboxItem);
+    }
+
+    public async Task CompactSandboxItemAsync(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanCompact(item))
         {
             return;
         }
 
-        string sandboxId = SelectedSandboxItem.Id;
+        string sandboxId = item.Id;
         SetSandboxBusy(sandboxId, SandboxBusyAction.Compacting);
         try
         {
@@ -2332,12 +2251,17 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void RequestDeleteSelected()
     {
-        if (SelectedSandboxItem is null || !CanDeleteSelected)
+        RequestDeleteSandboxItem(SelectedSandboxItem);
+    }
+
+    public void RequestDeleteSandboxItem(SandboxListItemViewModel? item)
+    {
+        if (item is null || !CanDelete(item))
         {
             return;
         }
 
-        RequestDeleteSandboxById(SelectedSandboxItem.Id, SelectedSandboxItem.Name);
+        RequestDeleteSandboxById(item.Id, item.Name);
     }
 
     public void RequestDeleteSandboxById(string id, string name)
@@ -2875,187 +2799,6 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         return Loc.Instance.SandboxesRestartRequiredBannerFallback;
     }
 
-    private void ApplyStatusTelemetry(TelemetrySummaryResponse? summary)
-    {
-        if (InspectorViewModel.AreSummariesEquivalent(_lastStatusSummary, summary))
-        {
-            return;
-        }
-
-        _lastStatusSummary = summary;
-        if (summary?.ProcessIconsBase64 is { Count: > 0 } icons)
-        {
-            _iconCache.IngestIcons(icons);
-        }
-
-        RunOnUiThread(() =>
-        {
-            if (summary is null)
-            {
-                StatusProcessCount = 0;
-                StatusFileCount = 0;
-                StatusRegistryCount = 0;
-                StatusNetworkCount = 0;
-                StatusProcessTree.Clear();
-                OnPropertyChanged(nameof(HasStatusProcessTree));
-                OnPropertyChanged(nameof(HasNoStatusProcessTree));
-                OnPropertyChanged(nameof(ShowStatusProcessTreeList));
-                OnPropertyChanged(nameof(ShowStatusProcessTreeEmpty));
-                return;
-            }
-
-            StatusProcessCount = summary.ProcessCount;
-            StatusFileCount = summary.FileCount;
-            StatusRegistryCount = summary.RegistryCount;
-            StatusNetworkCount = summary.NetworkCount;
-
-            List<StatusProcessTreeRowItem> rows = BuildStatusProcessTreeRows(summary.GraphProcesses, _iconCache);
-            StatusProcessTree.Clear();
-            for (int i = 0; i < rows.Count; i++)
-            {
-                StatusProcessTree.Add(rows[i]);
-            }
-
-            OnPropertyChanged(nameof(HasStatusProcessTree));
-            OnPropertyChanged(nameof(HasNoStatusProcessTree));
-            OnPropertyChanged(nameof(ShowStatusProcessTreeList));
-            OnPropertyChanged(nameof(ShowStatusProcessTreeEmpty));
-        });
-    }
-
-    private void NotifyStatusTelemetrySkeletonChanged()
-    {
-        OnPropertyChanged(nameof(IsStatusTelemetryPending));
-        OnPropertyChanged(nameof(ShowStatusTelemetrySkeleton));
-        OnPropertyChanged(nameof(ShowStatusKpiValues));
-        OnPropertyChanged(nameof(ShowStatusProcessTreeList));
-        OnPropertyChanged(nameof(ShowStatusProcessTreeEmpty));
-    }
-
-    private CancellationTokenSource ReplaceStatusTelemetryCts(CancellationToken externalToken)
-    {
-        CancellationTokenSource next = CancellationTokenSource.CreateLinkedTokenSource(externalToken);
-        CancellationTokenSource? previous = Interlocked.Exchange(ref _statusTelemetryCts, next);
-        if (previous is not null)
-        {
-            previous.Cancel();
-            previous.Dispose();
-        }
-
-        return next;
-    }
-
-    private void CancelStatusTelemetryQuery()
-    {
-        CancellationTokenSource? cts = Interlocked.Exchange(ref _statusTelemetryCts, null);
-        if (cts is not null)
-        {
-            cts.Cancel();
-            cts.Dispose();
-        }
-    }
-
-    private void ReleaseStatusTelemetryCts(CancellationTokenSource cts)
-    {
-        if (ReferenceEquals(Interlocked.CompareExchange(ref _statusTelemetryCts, null, cts), cts))
-        {
-            cts.Dispose();
-        }
-    }
-
-    private static List<StatusProcessTreeRowItem> BuildStatusProcessTreeRows(
-        IReadOnlyList<TelemetryProcessRecord> processes,
-        ProcessIconCache iconCache)
-    {
-        if (processes.Count == 0)
-        {
-            return [];
-        }
-
-        Dictionary<int, TelemetryProcessRecord> byPid = new(processes.Count);
-        Dictionary<int, List<TelemetryProcessRecord>> childrenByParent = [];
-
-        for (int i = 0; i < processes.Count; i++)
-        {
-            byPid[processes[i].ProcessId] = processes[i];
-        }
-
-        List<TelemetryProcessRecord> roots = [];
-        for (int i = 0; i < processes.Count; i++)
-        {
-            TelemetryProcessRecord p = processes[i];
-            if (p.ParentProcessId > 0
-                && p.ParentProcessId != p.ProcessId
-                && byPid.ContainsKey(p.ParentProcessId))
-            {
-                if (!childrenByParent.TryGetValue(p.ParentProcessId, out List<TelemetryProcessRecord>? kids))
-                {
-                    kids = [];
-                    childrenByParent[p.ParentProcessId] = kids;
-                }
-
-                kids.Add(p);
-            }
-            else
-            {
-                roots.Add(p);
-            }
-        }
-
-        static int CompareOrder(TelemetryProcessRecord a, TelemetryProcessRecord b)
-        {
-            int rootCmp = b.IsTrackedRoot.CompareTo(a.IsTrackedRoot);
-            if (rootCmp != 0)
-            {
-                return rootCmp;
-            }
-
-            int timeCmp = a.StartedAtUtc.CompareTo(b.StartedAtUtc);
-            return timeCmp != 0 ? timeCmp : a.ProcessId.CompareTo(b.ProcessId);
-        }
-
-        roots.Sort(CompareOrder);
-        foreach (List<TelemetryProcessRecord> kids in childrenByParent.Values)
-        {
-            kids.Sort(CompareOrder);
-        }
-
-        List<StatusProcessTreeRowItem> result = new(processes.Count);
-        HashSet<int> visited = [];
-
-        void Visit(TelemetryProcessRecord node, int depth)
-        {
-            if (!visited.Add(node.ProcessId))
-            {
-                return;
-            }
-
-            result.Add(new StatusProcessTreeRowItem(node, depth, iconCache.TryGet(node.ImagePath)));
-            if (childrenByParent.TryGetValue(node.ProcessId, out List<TelemetryProcessRecord>? kids))
-            {
-                for (int i = 0; i < kids.Count; i++)
-                {
-                    Visit(kids[i], depth + 1);
-                }
-            }
-        }
-
-        for (int i = 0; i < roots.Count; i++)
-        {
-            Visit(roots[i], 0);
-        }
-
-        for (int i = 0; i < processes.Count; i++)
-        {
-            if (!visited.Contains(processes[i].ProcessId))
-            {
-                Visit(processes[i], 0);
-            }
-        }
-
-        return result;
-    }
-
     private void ClearPendingRestartNotice()
     {
         HasPendingRestartNotice = false;
@@ -3337,6 +3080,7 @@ public sealed partial class SandboxesViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SessionMountsOpacity));
         OnPropertyChanged(nameof(HasActiveSessionMounts));
         OnPropertyChanged(nameof(HasNoActiveSessionMounts));
+        SyncStatusDashboardForSelection();
     }
 
     private void SyncTemplateOptionsInPlace(IReadOnlyList<SoftwareTemplateRecord> templates)

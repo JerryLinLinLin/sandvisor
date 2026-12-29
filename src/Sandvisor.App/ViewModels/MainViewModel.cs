@@ -1566,11 +1566,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             await Activity.RefreshFromServiceAsync(cancellationToken);
         }
 
-        if (IsSandboxesSelected && Sandboxes.SelectedSandboxItem is not null && Sandboxes.IsTabStatus)
-        {
-            await Sandboxes.RefreshSelectedTelemetryAsync(cancellationToken);
-        }
-
         if (IsSandboxesSelected && Sandboxes.IsTabNetwork && Sandboxes.NetworkEditor.IsVpnTunnelSelected)
         {
             await Sandboxes.RefreshHostVpnAdaptersAsync(cancellationToken);
@@ -1684,10 +1679,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void NavigateSandboxes()
     {
         CurrentSection = NavigationSection.Sandboxes;
-        if (Sandboxes.SelectedSandboxItem is not null)
-        {
-            _ = Sandboxes.RefreshSelectedTelemetryAsync();
-        }
     }
 
     [RelayCommand]

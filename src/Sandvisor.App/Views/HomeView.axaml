@@ -671,7 +671,8 @@
                    Padding="6,18"
                    IsVisible="{Binding HasNoHomeSandboxes}" />
 
-        <ItemsControl ItemsSource="{Binding HomeSandboxes}"
+        <ItemsControl x:Name="HomeSandboxesItemsControl"
+                      ItemsSource="{Binding HomeSandboxes}"
                       IsVisible="{Binding HasHomeSandboxes}">
           <ItemsControl.ItemTemplate>
             <DataTemplate x:DataType="vm:HomeSandboxRowViewModel">
@@ -681,7 +682,8 @@
                       DragDrop.AllowDrop="True"
                       AttachedToVisualTree="OnSandboxRowAttached"
                       DetachedFromVisualTree="OnSandboxRowDetached"
-                      PointerPressed="OnSandboxRowPointerPressed">
+                      PointerPressed="OnSandboxRowPointerPressed"
+                      ContextRequested="OnSandboxRowContextRequested">
                 <Grid ColumnDefinitions="*,Auto">
                   <!-- Left: Tiny 7px Status Dot (with Pulse Halo When Busy) + Name -->
                   <Grid Grid.Column="0"

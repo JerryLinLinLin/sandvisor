@@ -37,6 +37,8 @@ public sealed partial class InspectorViewModel
     [NotifyPropertyChangedFor(nameof(CanExportSelectedEditReports))]
     [NotifyPropertyChangedFor(nameof(CanRenameSingleSelectedEditItem))]
     [NotifyPropertyChangedFor(nameof(CanDeleteSelectedEditItems))]
+    [NotifyCanExecuteChangedFor(nameof(ExtractSingleOverviewArtifactsCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ExportSingleOverviewReportCommand))]
     public partial bool IsBusyHistoryAction { get; set; }
 
     public bool ShowOverviewEditEnterButton => HasStoppedOverviewSandboxes && !IsOverviewEditMode;
@@ -643,15 +645,20 @@ public sealed partial class InspectorViewModel
         await ExtractArtifactsForOptionsCoreAsync(extractable);
     }
 
-    [RelayCommand]
+    private bool CanExecuteExtractSingleOverviewArtifacts(InspectorSandboxOption? option) =>
+        option is { CanExtractOverviewArtifacts: true }
+        && !IsExtracting
+        && !IsBusyHistoryAction;
+
+    [RelayCommand(CanExecute = nameof(CanExecuteExtractSingleOverviewArtifacts))]
     private async Task ExtractSingleOverviewArtifactsAsync(InspectorSandboxOption? option)
     {
-        if (option is null || option.ExtractableArtifactCount <= 0 || IsExtracting || IsBusyHistoryAction)
+        if (!CanExecuteExtractSingleOverviewArtifacts(option))
         {
             return;
         }
 
-        await ExtractArtifactsForOptionsCoreAsync([option]);
+        await ExtractArtifactsForOptionsCoreAsync([option!]);
     }
 
     private async Task ExtractArtifactsForOptionsCoreAsync(List<InspectorSandboxOption> targets)
@@ -729,15 +736,18 @@ public sealed partial class InspectorViewModel
         await ExportBehaviorReportsCoreAsync(selected);
     }
 
-    [RelayCommand]
+    private bool CanExecuteExportSingleOverviewReport(InspectorSandboxOption? option) =>
+        option is not null && !IsBusyHistoryAction;
+
+    [RelayCommand(CanExecute = nameof(CanExecuteExportSingleOverviewReport))]
     private async Task ExportSingleOverviewReportAsync(InspectorSandboxOption? option)
     {
-        if (option is null || IsBusyHistoryAction)
+        if (!CanExecuteExportSingleOverviewReport(option))
         {
             return;
         }
 
-        await ExportBehaviorReportsCoreAsync([option]);
+        await ExportBehaviorReportsCoreAsync([option!]);
     }
 
     [RelayCommand]

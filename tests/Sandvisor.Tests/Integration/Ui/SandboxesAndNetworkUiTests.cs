@@ -2380,91 +2380,337 @@ public sealed class SandboxesAndNetworkUiTests : AvaloniaUiTestBase
     }
 
     [AvaloniaFact]
-    public async Task SandboxesStatusSkeletonAndTabTransitionsSuppressFalseEmptyAndIgnorePollingAsync()
+    public async Task SandboxStatusDashboardProposalALiveSparklinesStoppedHibernatedTimerGatingAndScreenshots()
     {
-        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
         string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
 
-        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
-        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
-        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true));
-
-        TaskCompletionSource? telemetryGate = null;
-        backend.CustomHandler = async (req, ct) =>
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        SandboxProfile runningProfile = seed.Sandboxes[0] with
         {
-            if (req.Command == IpcCommands.GetSandboxTelemetrySummary && telemetryGate is not null)
-            {
-                await telemetryGate.Task.WaitAsync(ct);
-            }
+            FileSizeBytes = 1_420_000_000L,
+            Gpu = new GpuSettings(GpuMode.Default),
+            SharedFolders =
+            [
+                new SharedFolderRule("sf-1", @"D:\Work", @"C:\Shared\Work", ReadOnly: true),
+                new SharedFolderRule("sf-2", @"D:\Docs", @"C:\Shared\Docs", ReadOnly: true),
+            ],
+        };
+        SandboxProfile stoppedProfile = seed.Sandboxes[1] with
+        {
+            FileSizeBytes = 1_420_000_000L,
+            SavedStateFilePath = null,
+            SavedStateFileSizeBytes = null,
+            LastUsedAtUtc = now.AddMinutes(-14),
+            Snapshots =
+            [
+                new SnapshotRecord("snap-1", "Clean", @"C:\ProgramData\Sandvisor\snapshots\snap-1.vhdx", now.AddDays(-2), 520_000_000L),
+                new SnapshotRecord("snap-2", "With SDK", @"C:\ProgramData\Sandvisor\snapshots\snap-2.vhdx", now.AddHours(-6), 340_000_000L),
+            ],
+        };
+        SandboxProfile hibernatedProfile = new(
+            Id: "sb-hibernated-proposal-a",
+            Name: "休眠工作区",
+            TemplateId: seed.Templates[0].Id,
+            LifecycleMode: LifecycleMode.Persistent,
+            ActiveVhdxPath: @"C:\ProgramData\Sandvisor\sandboxes\sb-hibernated.vhdx",
+            SavedStateFilePath: @"C:\ProgramData\Sandvisor\sandboxes\sb-hibernated.vmrs",
+            Resources: new ResourceQuotaSettings(ProcessorCount: 4, MemoryLimitMb: 4096, AllowMemoryOvercommit: true),
+            Gpu: new GpuSettings(GpuMode.Disabled),
+            Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+            Redirection: new DeviceRedirectionSettings(),
+            SharedFolders: [],
+            Snapshots:
+            [
+                new SnapshotRecord("snap-h1", "Base", @"C:\ProgramData\Sandvisor\snapshots\snap-h1.vhdx", now.AddDays(-1), 860_000_000L),
+            ],
+            BorderAccentHex: "#0066CC",
+            PinnedOnHome: false,
+            CreatedAtUtc: now.AddDays(-5),
+            LastUsedAtUtc: now.AddMinutes(-22),
+            FileSizeBytes: 1_420_000_000L,
+            SavedStateFileSizeBytes: 1_940_000_000L);
 
-            return null;
+        SandvisorStateDocument state = seed with
+        {
+            Sandboxes = [runningProfile, stoppedProfile, hibernatedProfile],
         };
 
+        RunningSandboxInfo runningInfo = CreateSeedRunning()[0] with
+        {
+            SandboxId = runningProfile.Id,
+            Name = runningProfile.Name,
+            StartedAtUtc = now.AddMinutes(-84),
+            HasGpuPv = true,
+            ActiveWindowCount = 0,
+            ActiveSharedFolders = runningProfile.SharedFolders,
+        };
+
+        var backend = new RecordingBackendClient(state, [runningInfo]);
         using var rail = new RecordingRailSessionController();
         using var viewModel = new MainViewModel(backend, rail);
-        viewModel.Sandboxes.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(35), TimeSpan.FromMilliseconds(70));
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: true);
 
-        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
-        window.Show();
         try
         {
+            window.Width = 1160;
+            window.Height = 700;
+            window.Show();
             await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Timer MUST remain stopped on Home (zero overhead when not on Sandboxes -> Status).
+            Assert.False(window.IsStatusMetricsTimerEnabled);
+
+            // Navigate to Sandboxes -> Status for running sandbox: timer turns ON at 2s foreground interval!
             viewModel.NavigateSandboxesCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(runningProfile.Id);
+            window.UpdateStatusMetricsSchedule();
             PumpUi(window);
 
-            // Switch to DevSandbox first, then gate telemetry and switch back to ReviewSandbox to verify cold skeleton.
-            viewModel.Sandboxes.SelectSandboxById(DevSandboxId);
-            PumpUi(window);
+            Assert.True(window.IsStatusMetricsTimerEnabled);
+            Assert.Equal(TimeSpan.FromSeconds(2), window.CurrentStatusMetricsInterval);
 
-            telemetryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
-            PumpUi(window);
+            // Feed 16 realistic runtime samples so sparklines render rich curves.
+            double[] cpuSamples = [14, 18, 25, 22, 19, 28, 33, 27, 21, 18, 22, 26, 20, 17, 21, 18];
+            double[] rxSamples = [420_000, 780_000, 1_900_000, 2_400_000, 1_600_000, 920_000, 640_000, 1_200_000, 1_650_000, 2_100_000, 1_850_000, 1_300_000, 880_000, 1_100_000, 1_450_000, 1_280_000];
+            double[] txSamples = [62_000, 88_000, 145_000, 190_000, 120_000, 74_000, 56_000, 92_000, 118_000, 155_000, 132_000, 98_000, 72_000, 84_000, 110_000, 86_000];
+            double[] ioSamples = [1_200_000, 2_800_000, 4_100_000, 2_000_000, 1_400_000, 800_000, 650_000, 1_900_000, 3_200_000, 2_500_000, 1_100_000, 900_000, 1_500_000, 2_400_000, 3_100_000, 1_750_000];
 
-            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
-            Assert.True(viewModel.Sandboxes.IsStatusTelemetryPending);
-            Assert.False(viewModel.Sandboxes.ShowStatusKpiValues);
-            Assert.False(viewModel.Sandboxes.ShowStatusProcessTreeEmpty);
-            Assert.False(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
-
-            await Task.Delay(75);
-            PumpUi(window);
-            Assert.True(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
-            Assert.False(viewModel.Sandboxes.ShowStatusKpiValues);
-            Assert.True(sandboxesView.FindControl<StackPanel>("StatusProcessTreeSkeleton")!.IsVisible);
-
-            CaptureIfRequested(window, screenshotDir, "skeleton-sandboxes-status-light.png");
-            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
-            PumpUi(window);
-            CaptureIfRequested(window, screenshotDir, "skeleton-sandboxes-status-dark.png");
-            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
-            PumpUi(window);
-
-            telemetryGate.TrySetResult();
-            telemetryGate = null;
-            for (int i = 0; i < 60 && (viewModel.Sandboxes.ShowStatusTelemetrySkeleton || !viewModel.Sandboxes.ShowStatusProcessTreeList); i++)
+            for (int i = 0; i < cpuSamples.Length; i++)
             {
-                await Task.Delay(20);
-                PumpUi(window);
+                backend.SetRuntimeMetrics(
+                    runningProfile.Id,
+                    new SandboxRuntimeMetrics(
+                        SandboxId: runningProfile.Id,
+                        IsRunning: true,
+                        SampledAtUtc: now.AddSeconds(i * 2),
+                        StartedAtUtc: runningInfo.StartedAtUtc,
+                        ProcessorCount: 4,
+                        MemoryLimitMb: 4096,
+                        CpuPercent: cpuSamples[i],
+                        MemoryUsedBytes: (ulong)((1.62 + (i * 0.014)) * 1024.0 * 1024.0 * 1024.0),
+                        MemoryTotalBytes: 4UL * 1024 * 1024 * 1024,
+                        ActiveProcessCount: 12,
+                        TotalOsProcessCount: 78,
+                        ActiveWindowCount: 0,
+                        ActiveNetworkConnections: 14,
+                        NetworkRxBytesPerSec: rxSamples[i],
+                        NetworkTxBytesPerSec: txSamples[i],
+                        NetworkTotalRxBytes: 184_000_000UL,
+                        NetworkTotalTxBytes: 16_000_000UL,
+                        DiskReadBytesPerSec: ioSamples[i] * 0.72,
+                        DiskWriteBytesPerSec: ioSamples[i] * 0.28,
+                        ActiveVhdxBytes: 1_420_000_000L,
+                        SnapshotsTotalBytes: 0L,
+                        SavedStateBytes: 0L,
+                        GuestDiskFreeBytes: 41_200_000_000UL,
+                        GuestDiskTotalBytes: 64_000_000_000UL,
+                        HasGuestMetrics: true,
+                        IsGuestMetricsSupported: true));
+                await viewModel.Sandboxes.RefreshSelectedRuntimeMetricsAsync();
             }
 
-            Assert.False(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
-            Assert.True(viewModel.Sandboxes.ShowStatusKpiValues);
-            Assert.True(viewModel.Sandboxes.ShowStatusProcessTreeList);
-            Assert.Equal(6, viewModel.Sandboxes.StatusProcessCount);
-
-            // 4s background polling on already-loaded sandbox MUST NOT re-trigger skeleton!
-            telemetryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            Task pollTask = viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
-            await Task.Delay(75);
-            PumpUi(window);
-            Assert.False(viewModel.Sandboxes.ShowStatusTelemetrySkeleton);
-            Assert.True(viewModel.Sandboxes.ShowStatusKpiValues);
-            telemetryGate.TrySetResult();
-            telemetryGate = null;
-            await pollTask;
+            // Live RAIL window count update propagates immediately to StatusWindowsDisplay.
+            rail.EmitWindowCount(runningProfile.Id, 3);
             PumpUi(window);
 
-            // Verify all 6 primary underline tabs transition cleanly with settled Opacity == 1.0 (ON and OFF).
+            Assert.True(viewModel.Sandboxes.ShowStatusLiveDashboard);
+            Assert.False(viewModel.Sandboxes.ShowStatusStaticSummary);
+            Assert.Equal("78", viewModel.Sandboxes.StatusProcessesDisplay);
+            Assert.Equal("3", viewModel.Sandboxes.StatusWindowsDisplay);
+            Assert.Equal("14", viewModel.Sandboxes.StatusConnectionsDisplay);
+            Assert.Equal("18%", viewModel.Sandboxes.StatusCpuPrimaryText);
+            Assert.InRange(viewModel.Sandboxes.StatusCpuSeries.Count, cpuSamples.Length, 30);
+
+            // 4s GetState poll with no new metrics sample must NOT bump StatusSparklineDataVersion
+            // (preserves active hover state and avoids unnecessary SparklineChart geometry rebuilds).
+            long versionBeforeStatePoll = viewModel.Sandboxes.StatusSparklineDataVersion;
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.Equal(versionBeforeStatePoll, viewModel.Sandboxes.StatusSparklineDataVersion);
+
+            // Hover formatter must never emit middot characters.
+            string cpuHover = viewModel.Sandboxes.CpuHoverFormatter(24.0, null, 8);
+            Assert.DoesNotContain('·', cpuHover);
+            string netHover = viewModel.Sandboxes.NetworkHoverFormatter(1_250_000.0, 84_000.0, 4);
+            Assert.DoesNotContain('·', netHover);
+
+            SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
+            AssertNoJargonInVisibleText(sandboxesView);
+            viewModel.Notifications.Clear();
+
+            // Screenshots: Running Light + Dark at default 1160x700
+            CaptureIfRequested(window, screenshotDir, "proposal-a-running-light-1160.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "proposal-a-running-dark-1160.png");
+
+            // Compact 820x560 layout check (Light & Dark)
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "proposal-a-running-light-820.png", minWidth: 800, minHeight: 540);
+
+            // Wide 1920x1080 layout check
+            window.Width = 1920;
+            window.Height = 1080;
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "proposal-a-running-light-1920.png");
+
+            window.Width = 1160;
+            window.Height = 700;
+            PumpUi(window);
+
+            // 2. Switching to General tab MUST stop the 2s metrics timer immediately.
+            viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(window.IsStatusMetricsTimerEnabled);
+
+            // Back to Status, then select Stopped sandbox -> timer stays OFF and static summary renders cleanly.
+            viewModel.Sandboxes.SelectTabStatusCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(window.IsStatusMetricsTimerEnabled);
+
+            viewModel.Sandboxes.SelectSandboxById(stoppedProfile.Id);
+            PumpUi(window);
+            Assert.False(window.IsStatusMetricsTimerEnabled);
+            Assert.False(viewModel.Sandboxes.ShowStatusLiveDashboard);
+            Assert.True(viewModel.Sandboxes.ShowStatusStaticSummary);
+            Assert.True(viewModel.Sandboxes.HasStaticSnapshotsStorage);
+            Assert.False(viewModel.Sandboxes.HasStaticSavedStateStorage);
+            AssertNoJargonInVisibleText(sandboxesView);
+            CaptureIfRequested(window, screenshotDir, "proposal-a-stopped-light-1160.png");
+
+            // 3. Hibernated sandbox renders Saved State summary + 3-segment breakdown bar (Light & Dark).
+            viewModel.Sandboxes.SelectSandboxById(hibernatedProfile.Id);
+            PumpUi(window);
+            Assert.False(window.IsStatusMetricsTimerEnabled);
+            Assert.True(viewModel.Sandboxes.ShowStatusStaticSummary);
+            Assert.True(viewModel.Sandboxes.HasStaticSavedStateStorage);
+            Assert.Equal(Loc.Instance.SandboxesStatusHibernatedTitle, viewModel.Sandboxes.StatusSectionTitle);
+            AssertNoJargonInVisibleText(sandboxesView);
+            CaptureIfRequested(window, screenshotDir, "proposal-a-hibernated-light-1160.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "proposal-a-hibernated-dark-1160.png");
+
+            // 4. Service disconnect stops metrics timer immediately even on running sandbox.
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            viewModel.Sandboxes.SelectSandboxById(runningProfile.Id);
+            PumpUi(window);
+            Assert.True(window.IsStatusMetricsTimerEnabled);
+
+            backend.IsServiceConnected = false;
+            PumpUi(window);
+            Assert.False(window.IsStatusMetricsTimerEnabled);
+
+            // 5. Rapid switching between two running sandboxes while A's poll is in flight
+            //    must NOT drop B's immediate poll, and live env strip must reflect runtime GPU/Network (not pending profile edits).
+            backend.IsServiceConnected = true;
+            SandboxProfile secondRunningProfile = stoppedProfile with
+            {
+                Gpu = new GpuSettings(GpuMode.Default), // Saved profile wants GPU, but live VM has HasGpuPv = false
+                Network = new NetworkProfileConfig(NetworkIsolationMode.Transparent), // Saved profile wants Transparent, live is AirGapped
+            };
+            RunningSandboxInfo secondRunningInfo = CreateSeedRunning()[0] with
+            {
+                SandboxId = secondRunningProfile.Id,
+                Name = secondRunningProfile.Name,
+                StartedAtUtc = now.AddMinutes(-10),
+                HasGpuPv = false,
+                NetworkMode = NetworkIsolationMode.AirGapped,
+                ActiveWindowCount = 0,
+            };
+            var backend2 = new RecordingBackendClient(
+                state with { Sandboxes = [runningProfile, secondRunningProfile] },
+                [runningInfo, secondRunningInfo]);
+            backend2.SetRuntimeMetrics(
+                secondRunningProfile.Id,
+                new SandboxRuntimeMetrics(
+                    SandboxId: secondRunningProfile.Id,
+                    IsRunning: true,
+                    SampledAtUtc: now,
+                    StartedAtUtc: secondRunningInfo.StartedAtUtc,
+                    ProcessorCount: 2,
+                    MemoryLimitMb: 2048,
+                    CpuPercent: 9.0,
+                    MemoryUsedBytes: 1_024_000_000UL,
+                    MemoryTotalBytes: 2_048_000_000UL,
+                    ActiveProcessCount: 4,
+                    TotalOsProcessCount: 41,
+                    ActiveWindowCount: 0,
+                    ActiveNetworkConnections: 0,
+                    NetworkRxBytesPerSec: 0,
+                    NetworkTxBytesPerSec: 0,
+                    NetworkTotalRxBytes: 0,
+                    NetworkTotalTxBytes: 0,
+                    DiskReadBytesPerSec: 0,
+                    DiskWriteBytesPerSec: 0,
+                    ActiveVhdxBytes: 1_420_000_000L,
+                    SnapshotsTotalBytes: 0L,
+                    SavedStateBytes: 0L,
+                    GuestDiskFreeBytes: 30_000_000_000UL,
+                    GuestDiskTotalBytes: 64_000_000_000UL,
+                    HasGuestMetrics: true,
+                    IsGuestMetricsSupported: true));
+
+            var gateA = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var aEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int bRequests = 0;
+            backend2.CustomHandler = async (req, token) =>
+            {
+                if (req.Command == IpcCommands.GetSandboxRuntimeMetrics)
+                {
+                    if (string.Equals(req.SandboxId, runningProfile.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        aEntered.TrySetResult(true);
+                        await gateA.Task.WaitAsync(token);
+                    }
+                    else if (string.Equals(req.SandboxId, secondRunningProfile.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Interlocked.Increment(ref bRequests);
+                    }
+                }
+
+                return null;
+            };
+
+            using var rail2 = new RecordingRailSessionController();
+            using var vm2 = new MainViewModel(backend2, rail2);
+            var window2 = new MainWindow(vm2, ownsViewModel: false, enableBackgroundPolling: true);
+            try
+            {
+                window2.Show();
+                await vm2.RefreshStateAsync();
+                vm2.NavigateSandboxesCommand.Execute(null);
+                vm2.Sandboxes.SelectSandboxById(runningProfile.Id);
+                PumpUi(window2);
+
+                await aEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+                // Switch to running Sandbox B while A's RPC is still in flight.
+                vm2.Sandboxes.SelectSandboxById(secondRunningProfile.Id);
+                PumpUi(window2);
+                await Task.Delay(50);
+                PumpUi(window2);
+
+                Assert.True(Volatile.Read(ref bRequests) >= 1, "Immediate metrics request for newly selected running sandbox B must not be dropped.");
+                Assert.Equal("41", vm2.Sandboxes.StatusProcessesDisplay);
+                Assert.Equal(Loc.Instance.SandboxesMetricGpuDisabled, vm2.Sandboxes.StatusGpuEnvText);
+                Assert.Equal(IconKind.Ban, vm2.Sandboxes.StatusNetworkEnvIcon);
+                Assert.Equal(Loc.Instance.NetworkModeAirGappedShort, vm2.Sandboxes.StatusNetworkEnvText);
+            }
+            finally
+            {
+                gateA.TrySetResult(true);
+                window2.AllowExit = true;
+                window2.Close();
+            }
+
+            // 6. Verify all 6 primary underline tabs transition cleanly with settled Opacity == 1.0 on TabStatusPanel (#137 motion compatibility).
             foreach (Action selectTab in new Action[]
             {
                 () => viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null),
@@ -2487,7 +2733,6 @@ public sealed class SandboxesAndNetworkUiTests : AvaloniaUiTestBase
         }
         finally
         {
-            telemetryGate?.TrySetCanceled();
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.AllowExit = true;

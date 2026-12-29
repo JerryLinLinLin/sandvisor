@@ -151,6 +151,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
+    [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
     [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
     [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
@@ -160,6 +161,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
+    [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
     [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
     [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
@@ -172,6 +174,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsAgentUnresponsive))]
     [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
+    [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
     [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
     [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
@@ -215,6 +218,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasExtractableArtifacts))]
+    [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
     [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
     [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
     [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
@@ -340,6 +344,11 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     public bool HasProcesses => ProcessCount > 0;
 
     public bool HasExtractableArtifacts => ExtractableArtifactCount > 0;
+
+    public bool CanExtractOverviewArtifacts => HasExtractableArtifacts
+        && !IsRestarting
+        && !IsAgentUnresponsive
+        && !IsAgentTampered;
 
     public bool HasPersistenceAlerts => PersistenceCount > 0;
 

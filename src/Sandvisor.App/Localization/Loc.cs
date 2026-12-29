@@ -549,14 +549,32 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string TipSettingsTemplateDefaults => GetApp("Tip.SettingsTemplateDefaults");
 
     public string SandboxesTabStatus => GetApp("Sandboxes.TabStatus");
-    public string SandboxesStatusOverviewTitle => GetApp("Sandboxes.StatusOverviewTitle");
+    public string SandboxesStatusLiveTitle => GetApp("Sandboxes.StatusLiveTitle");
+    public string SandboxesStatusStaticTitle => GetApp("Sandboxes.StatusStaticTitle");
+    public string SandboxesStatusHibernatedTitle => GetApp("Sandboxes.StatusHibernatedTitle");
     public string SandboxesOpenInInspector => GetApp("Sandboxes.OpenInInspector");
-    public string SandboxesKpiProcesses => GetApp("Sandboxes.KpiProcesses");
-    public string SandboxesKpiFiles => GetApp("Sandboxes.KpiFiles");
-    public string SandboxesKpiRegistry => GetApp("Sandboxes.KpiRegistry");
-    public string SandboxesKpiNetwork => GetApp("Sandboxes.KpiNetwork");
-    public string SandboxesProcessTreeTitle => GetApp("Sandboxes.ProcessTreeTitle");
-    public string SandboxesProcessTreeEmpty => GetApp("Sandboxes.ProcessTreeEmpty");
+    public string SandboxesMetricProcesses => GetApp("Sandboxes.MetricProcesses");
+    public string SandboxesMetricWindows => GetApp("Sandboxes.MetricWindows");
+    public string SandboxesMetricConnections => GetApp("Sandboxes.MetricConnections");
+    public string SandboxesMetricUptime => GetApp("Sandboxes.MetricUptime");
+    public string SandboxesMetricCpu => GetApp("Sandboxes.MetricCpu");
+    public string SandboxesMetricMemory => GetApp("Sandboxes.MetricMemory");
+    public string SandboxesMetricNetwork => GetApp("Sandboxes.MetricNetwork");
+    public string SandboxesMetricDisk => GetApp("Sandboxes.MetricDisk");
+    public string SandboxesStaticDiskTitle => GetApp("Sandboxes.StaticDiskTitle");
+    public string SandboxesStaticQuotaTitle => GetApp("Sandboxes.StaticQuotaTitle");
+    public string SandboxesStaticLastActiveTitle => GetApp("Sandboxes.StaticLastActiveTitle");
+    public string SandboxesStaticStorageBreakdownTitle => GetApp("Sandboxes.StaticStorageBreakdownTitle");
+    public string SandboxesStaticSandboxDiskLabel => GetApp("Sandboxes.StaticSandboxDiskLabel");
+    public string SandboxesStaticSavedStateLabel => GetApp("Sandboxes.StaticSavedStateLabel");
+    public string SandboxesStaticDynamicMemoryOn => GetApp("Sandboxes.StaticDynamicMemoryOn");
+    public string SandboxesStaticFixedMemory => GetApp("Sandboxes.StaticFixedMemory");
+    public string SandboxesStaticNeverUsed => GetApp("Sandboxes.StaticNeverUsed");
+    public string SandboxesStaticIncludesSavedState => GetApp("Sandboxes.StaticIncludesSavedState");
+    public string SandboxesMetricGpuEnabled => GetApp("Sandboxes.MetricGpuEnabled");
+    public string SandboxesMetricGpuDisabled => GetApp("Sandboxes.MetricGpuDisabled");
+    public string SandboxesMetricNoSharedFolders => GetApp("Sandboxes.MetricNoSharedFolders");
+    public string SandboxesHoverJustNow => GetApp("Sandboxes.HoverJustNow");
 
     public string InspectorSandboxPlaceholder => GetApp("Inspector.SandboxPlaceholder");
     public string InspectorOfflineScan => GetApp("Inspector.OfflineScan");
@@ -1617,6 +1635,21 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AppsHiddenRestoreAllAction => GetApp("Apps.HiddenRestoreAllAction");
     public string AppsAllHiddenEmptyTitle => GetApp("Apps.AllHiddenEmptyTitle");
     public string AppsToastHiddenBody => GetApp("Apps.ToastHiddenBody");
+    public string SandboxesMenuOpenInInspector => GetApp("Sandboxes.MenuOpenInInspector");
+    public string LibraryMenuManageSoftware => GetApp("Library.MenuManageSoftware");
+    public string ActivityMenuCopyEntry => GetApp("Activity.MenuCopyEntry");
+    public string InspectorMenuCopyPath => GetApp("Inspector.MenuCopyPath");
+    public string InspectorMenuCopyCommandLine => GetApp("Inspector.MenuCopyCommandLine");
+    public string InspectorMenuCopyKeyPath => GetApp("Inspector.MenuCopyKeyPath");
+    public string InspectorMenuCopyDestination => GetApp("Inspector.MenuCopyDestination");
+    public string InspectorMenuCopyApiCall => GetApp("Inspector.MenuCopyApiCall");
+    public string InspectorMenuCopySummary => GetApp("Inspector.MenuCopySummary");
+    public string InspectorMenuCopySha256 => GetApp("Inspector.MenuCopySha256");
+    public string InspectorMenuFilterByProcess => GetApp("Inspector.MenuFilterByProcess");
+    public string InspectorMenuViewProcessFiles => GetApp("Inspector.MenuViewProcessFiles");
+    public string InspectorMenuViewProcessNetwork => GetApp("Inspector.MenuViewProcessNetwork");
+    public string InspectorMenuViewProcessApi => GetApp("Inspector.MenuViewProcessApi");
+    public string InspectorMenuExtractArtifact => GetApp("Inspector.MenuExtractArtifact");
 
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 

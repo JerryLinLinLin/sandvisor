@@ -147,36 +147,24 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "v140-settings-tpl-defaults.png");
 
-            // 2. Sandboxes -> FIRST Tab Status (KPIs, indented Process Tree, OpenSelectedInInspectorCommand) + screenshot.
+            // 2. Sandboxes -> FIRST Tab Status (Proposal A Live Sparkline Metrics + OpenSelectedInInspectorCommand) + screenshot.
             viewModel.NavigateSandboxesCommand.Execute(null);
             viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
-            await viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
+            await viewModel.Sandboxes.RefreshSelectedRuntimeMetricsAsync();
             PumpUi(window);
 
             Assert.Equal(SandboxDetailTab.Status, viewModel.Sandboxes.SelectedDetailTab);
             Assert.True(viewModel.Sandboxes.IsTabStatus);
-            Assert.Equal(6, viewModel.Sandboxes.StatusProcessCount);
-            Assert.Equal(62, viewModel.Sandboxes.StatusFileCount);
-            Assert.Equal(12, viewModel.Sandboxes.StatusRegistryCount);
-            Assert.Equal(10, viewModel.Sandboxes.StatusNetworkCount);
-            Assert.Equal(6, viewModel.Sandboxes.StatusProcessTree.Count);
-            Assert.Equal(0, viewModel.Sandboxes.StatusProcessTree[0].Depth);
-            Assert.Contains(viewModel.Sandboxes.StatusProcessTree, r => r.Depth >= 2);
+            Assert.True(viewModel.Sandboxes.ShowStatusLiveDashboard);
+            Assert.Equal("74", viewModel.Sandboxes.StatusProcessesDisplay);
+            Assert.Equal("12", viewModel.Sandboxes.StatusConnectionsDisplay);
+            Assert.Equal("18%", viewModel.Sandboxes.StatusCpuPrimaryText);
+            Assert.Single(viewModel.Sandboxes.StatusCpuSeries);
 
-            // Identical freshly-allocated telemetry poll must not clear/rebuild StatusProcessTree.
-            StatusProcessTreeRowItem statusRootBeforePoll = viewModel.Sandboxes.StatusProcessTree[0];
-            backend.SetTelemetry(
-                ReviewSandboxId,
-                reviewSnapshot with
-                {
-                    Processes = [.. reviewSnapshot.Processes],
-                    Files = [.. reviewSnapshot.Files],
-                    Registry = [.. reviewSnapshot.Registry],
-                    Network = [.. reviewSnapshot.Network],
-                });
-            await viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
+            // Second sample appends cleanly to bounded sparkline history.
+            await viewModel.Sandboxes.RefreshSelectedRuntimeMetricsAsync();
             PumpUi(window);
-            Assert.Same(statusRootBeforePoll, viewModel.Sandboxes.StatusProcessTree[0]);
+            Assert.Equal(2, viewModel.Sandboxes.StatusCpuSeries.Count);
 
             SandboxesView sandboxesView = FindSingleDescendant<SandboxesView>(window);
             List<string> sandboxTabLabels = sandboxesView
@@ -1822,12 +1810,13 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             Assert.Empty(viewModel.Inspector.PagedRegistry);
 
-            // 5. Sandboxes -> General tab real-time Behavior Monitoring toggle + Status Process Tree icons!
+            // 5. Sandboxes -> General tab real-time Behavior Monitoring toggle + Status Live Metrics!
             viewModel.NavigateSandboxesCommand.Execute(null);
             viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
-            await viewModel.Sandboxes.RefreshSelectedTelemetryAsync();
+            await viewModel.Sandboxes.RefreshSelectedRuntimeMetricsAsync();
             PumpUi(window);
-            Assert.True(viewModel.Sandboxes.StatusProcessTree[0].HasIcon);
+            Assert.True(viewModel.Sandboxes.ShowStatusLiveDashboard);
+            Assert.NotEmpty(viewModel.Sandboxes.StatusCpuSeries);
 
             viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null);
             PumpUi(window);
@@ -6468,7 +6457,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // 1b. Imperative shared ContextMenu on stopped Overview specimen allocates lazily on right-click,
             //     executes Open command cleanly, closes, and releases on detach.
             InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(inspectorView);
-            Assert.Null(overviewView.StoppedContextMenuForTesting);
+            Assert.Null(overviewView.ActiveContextMenuForTesting);
             Button stoppedSpecimenButton = Assert.IsType<Button>(
                 overviewView.GetVisualDescendants()
                     .OfType<Button>()
@@ -6477,7 +6466,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             stoppedSpecimenButton.RaiseEvent(new ContextRequestedEventArgs());
             PumpUi(window);
 
-            ContextMenu openedMenu = Assert.IsType<ContextMenu>(overviewView.StoppedContextMenuForTesting);
+            ContextMenu openedMenu = Assert.IsType<ContextMenu>(overviewView.ActiveContextMenuForTesting);
             Assert.True(openedMenu.IsOpen);
             MenuItem openMenuItem = Assert.IsType<MenuItem>(openedMenu.Items.Cast<object>().First());
             openMenuItem.RaiseEvent(new global::Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
@@ -6648,7 +6637,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             Assert.Empty(window.GetVisualDescendants().OfType<InspectorView>());
             Assert.Empty(window.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
-            Assert.Null(overviewView.StoppedContextMenuForTesting);
+            Assert.Null(overviewView.ActiveContextMenuForTesting);
             Assert.Empty(viewModel.Inspector.PagedFiles);
             Assert.Empty(viewModel.Inspector.PagedRegistry);
             Assert.Empty(viewModel.Inspector.GraphModel.Nodes);

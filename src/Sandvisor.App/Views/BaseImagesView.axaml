@@ -143,11 +143,12 @@
         </Grid>
       </Border>
 
-      <ItemsControl ItemsSource="{Binding BaseImages}">
+      <ItemsControl x:Name="BaseImagesItemsControl" ItemsSource="{Binding BaseImages}">
         <ItemsControl.ItemTemplate>
           <DataTemplate x:DataType="vm:BaseImageItemViewModel">
             <Border Classes="FlatRow"
-                    Classes.Dimmed="{Binding IsDeleting}">
+                    Classes.Dimmed="{Binding IsDeleting}"
+                    ContextRequested="OnBaseImageRowContextRequested">
               <Grid ColumnDefinitions="*,16,224,16,96">
                 <!-- Col 0: Dot + Name + Clean Edition or Outdated Subtitle -->
                 <Grid Grid.Column="0" ColumnDefinitions="Auto,*" VerticalAlignment="Center">

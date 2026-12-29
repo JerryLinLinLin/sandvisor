@@ -646,7 +646,4 @@
     <Setter Property="MinWidth" Value="30" />
     <Setter Property="Padding" Value="0" />
   </Style>
-  <Style Selector="MenuItem.DangerMenuItem">
-    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-  </Style>
 </Styles>
