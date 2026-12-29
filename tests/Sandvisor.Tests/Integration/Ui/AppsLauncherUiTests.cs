@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Styling;
@@ -435,7 +437,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
                     icoBytes.AsSpan(firstPngOffset, firstPngSize).ToArray());
             }
 
-            // 2. Open Add App Wizard -> verify Step 1 "Next" button, read-only clone notice, and Step 2 setup!
+            // 2. Open Add App Wizard -> verify clean Step 1 (no premature clone banner), "Next" button, Proposal B blocking dialog, and Step 2 setup!
             viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
             PumpUi(window);
 
@@ -446,8 +448,10 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.NotNull(nextButton);
             Assert.Equal("Next", nextButton!.Content?.ToString());
             Assert.False(nextButton.IsEnabled);
+            Assert.Null(wizardView.FindControl<Border>("WizardCloneNoticeBanner"));
+            Assert.Equal("Daily Browsers", viewModel.Apps.WizardSelectedTemplate?.DisplayLabel);
 
-            // Select an uninstalled app from the embedded store on a template with dependent persistent sandboxes -> triggers clone hint!
+            // Select an uninstalled app from the embedded store on a template with a running ephemeral sandbox.
             AddAppStoreCardViewModel? cardToPick = viewModel.Apps.WizardStoreCards.FirstOrDefault(c => !c.IsAlreadyInstalled)
                 ?? (viewModel.Apps.WizardStoreCards.Count > 0 ? viewModel.Apps.WizardStoreCards[0] : null);
             Assert.NotNull(cardToPick);
@@ -456,7 +460,6 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
 
             Assert.True(viewModel.Apps.CanWizardAdvanceFromStep1);
             Assert.True(nextButton.IsEnabled);
-            Assert.True(viewModel.Apps.ShowWizardReadOnlyCloneHint);
 
             // Verify toggling Existing <-> New template updates Next button enabled state reactively.
             viewModel.Apps.SelectWizardTemplateNewCommand.Execute(null);
@@ -470,10 +473,20 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
 
             CaptureIfRequested(window, screenshotDir, "apps_add_wizard_step1_light.png");
 
-            // Advance to Step 2 -> verify Monitoring defaults OFF, Shortcuts default ON!
+            // Clicking Next on a template with both running ephemeral and persistent sandboxes opens Proposal B blocking dialog!
             viewModel.Apps.WizardGoNextCommand.Execute(null);
             PumpUi(window);
+            Assert.Equal(1, viewModel.Apps.WizardStep);
+            Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(TemplateBlockingKind.Mixed, viewModel.Apps.TemplateBlockingDialog.BlockingKind);
+            Assert.True(viewModel.Apps.TemplateBlockingDialog.IsCloneSelected);
+
+            // Confirm recommended Clone -> advances to Step 2 with deferred clone intent (zero eager CloneTemplate IPC).
+            await viewModel.Apps.TemplateBlockingDialog.ConfirmCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
             Assert.Equal(2, viewModel.Apps.WizardStep);
+            Assert.True(viewModel.Apps.HasWizardStep2TargetSummary);
             Assert.False(viewModel.Apps.WizardBehaviorMonitoring);
             Assert.True(viewModel.Apps.WizardCreateDesktopShortcut);
             Assert.True(viewModel.Apps.WizardCreateStartMenuShortcut);
@@ -546,6 +559,7 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
         SandvisorStateDocument emptyState = emptyBase with
         {
             Templates = [cleanTpl, devTpl],
+            Sandboxes = [],
             Apps = [],
         };
 
@@ -1190,6 +1204,520 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.False(viewModel.Apps.IsHiddenAppsPopoverOpen);
             Assert.False(hiddenBtn.IsVisible);
             Assert.True(viewModel.Apps.ShowAppsGrid);
+        }
+        finally
+        {
+            window.Close();
+            TestFsHelpers.CleanupDirectory(_tempRoot);
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task AddAppWizardProposalBTemplateBlockingHandlesAllScenariosCustomCloneLiveReleaseAndRaceRecheck()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        if (Application.Current is not null)
+        {
+            Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+        }
+
+        const string currentSid = "S-1-5-21-1000-2000-3000-1001";
+        const string otherSid = "S-1-5-21-1000-2000-3000-1002";
+
+        (SandvisorStateDocument seed, List<RunningSandboxInfo> seedRunning) = CreateAppsSeedState("zh-CN");
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        SoftwareTemplateRecord tplEph = seed.Templates[0] with { Name = "日常浏览模板" };
+        SoftwareTemplateRecord tplPersist = seed.Templates[1] with { Name = "开发办公模板" };
+        SoftwareTemplateRecord tplMixed = seed.Templates[0] with
+        {
+            Id = "tpl-mixed-01",
+            Name = "混合场景模板",
+            InstalledSoftware = ["Google Chrome"],
+        };
+        SoftwareTemplateRecord tplProtected = seed.Templates[0] with
+        {
+            Id = "tpl-protected-01",
+            Name = "受保护模板",
+            InstalledSoftware = ["Google Chrome"],
+        };
+
+        SandboxProfile stoppedPersist = seed.Sandboxes.Single(s => s.Id == DevSandboxId) with
+        {
+            Name = "工作 Chrome",
+            TemplateId = tplPersist.Id,
+            OwnerSid = currentSid,
+            FileSizeBytes = 1_932_735_283L,
+            SavedStateFilePath = null,
+            Snapshots =
+            [
+                new SnapshotRecord("snap-01", "初始配置", @"C:\ProgramData\Sandvisor\snap-01.vhdx", now.AddHours(-4)),
+                new SnapshotRecord("snap-02", "扩展就绪", @"C:\ProgramData\Sandvisor\snap-02.vhdx", now.AddHours(-1)),
+            ],
+        };
+        SandboxProfile savedPersist = stoppedPersist with
+        {
+            Id = "sb-saved-01",
+            Name = "财务环境",
+            SavedStateFilePath = @"C:\ProgramData\Sandvisor\saved\sb-saved-01.vmrs",
+            FileSizeBytes = 2_000_000_000L,
+            SavedStateFileSizeBytes = 576_980_377L,
+            Snapshots = [],
+        };
+        SandboxProfile mixedPersist = stoppedPersist with
+        {
+            Id = "sb-mixed-persist-01",
+            Name = "日常办公沙盒",
+            TemplateId = tplMixed.Id,
+            FileSizeBytes = 3_328_599_654L,
+            SavedStateFilePath = null,
+            Snapshots = [new SnapshotRecord("snap-m1", "干净状态", @"C:\ProgramData\Sandvisor\snap-m1.vhdx", now.AddHours(-2))],
+        };
+        SandboxProfile otherUserPersist = stoppedPersist with
+        {
+            Id = "sb-other-user-01",
+            Name = "其他用户的沙盒",
+            TemplateId = tplProtected.Id,
+            OwnerSid = otherSid,
+            SavedStateFilePath = null,
+            Snapshots = [],
+        };
+
+        SandvisorStateDocument state = seed with
+        {
+            Templates = [tplEph, tplPersist, tplMixed, tplProtected],
+            Sandboxes = [stoppedPersist, savedPersist, mixedPersist, otherUserPersist],
+            Settings = seed.Settings with { DefaultTemplateId = tplEph.Id },
+        };
+
+        var running = new List<RunningSandboxInfo>
+        {
+            seedRunning[0] with { SandboxId = "eph-run-01", Name = "Google Chrome", TemplateId = tplEph.Id, State = SandboxInstanceState.Running },
+            seedRunning[0] with { SandboxId = "eph-drain-01", Name = "Notepad++ (临时)", TemplateId = tplEph.Id, State = SandboxInstanceState.Draining },
+            seedRunning[0] with { SandboxId = "eph-mixed-01", Name = "Google Chrome", TemplateId = tplMixed.Id, State = SandboxInstanceState.Running },
+            seedRunning[0] with { SandboxId = "eph-forensic-01", Name = "可疑样本分析", TemplateId = tplProtected.Id, State = SandboxInstanceState.Running, IsForensicHoldActive = true },
+        };
+
+        AppShortcutService shortcutService = CreateIsolatedShortcutService();
+        SandvisorStateDocument currentState = state;
+        var backend = new RecordingBackendClient(currentState, running);
+        List<string> stoppedIds = [];
+        List<string> deletedIds = [];
+        string? capturedCloneName = null;
+        string? capturedCloneSourceId = null;
+
+        backend.CustomHandler = (req, _) =>
+        {
+            if (req.Command == IpcCommands.GetStatus)
+            {
+                return Task.FromResult<IpcResponse?>(new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: currentState,
+                    RunningSandboxes: [.. running],
+                    StandbyStatus: new WarmStandbyStatus(true, true, tplEph.Id, tplEph.Name, "standby-test", 128),
+                    HostGpus: backend.HostGpus,
+                    IsHostEnvironmentReady: true,
+                    IsHostOsSupported: true));
+            }
+
+            if (req.Command == IpcCommands.StopSandbox && !string.IsNullOrWhiteSpace(req.SandboxId))
+            {
+                stoppedIds.Add(req.SandboxId!);
+                running.RemoveAll(r => string.Equals(r.SandboxId, req.SandboxId, StringComparison.OrdinalIgnoreCase));
+                return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true));
+            }
+
+            if (req.Command == IpcCommands.DeleteSandbox && !string.IsNullOrWhiteSpace(req.SandboxId))
+            {
+                deletedIds.Add(req.SandboxId!);
+                running.RemoveAll(r => string.Equals(r.SandboxId, req.SandboxId, StringComparison.OrdinalIgnoreCase));
+                currentState = currentState with
+                {
+                    Sandboxes = currentState.Sandboxes
+                        .Where(s => !string.Equals(s.Id, req.SandboxId, StringComparison.OrdinalIgnoreCase))
+                        .ToList(),
+                };
+                return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, State: currentState));
+            }
+
+            if (req.Command == IpcCommands.CloneTemplate && !string.IsNullOrWhiteSpace(req.TemplateId))
+            {
+                capturedCloneSourceId = req.TemplateId;
+                capturedCloneName = req.Name;
+                var cloned = tplPersist with
+                {
+                    Id = "tpl-cloned-custom-01",
+                    Name = req.Name ?? "Cloned",
+                    IsSealedReadOnly = true,
+                };
+                currentState = currentState with
+                {
+                    Templates = [.. currentState.Templates, cloned],
+                };
+                return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, Template: cloned));
+            }
+
+            if (req.Command == IpcCommands.StartTemplateSoftwareJob && req.StartTemplateSoftwareJob is { } startReq)
+            {
+                var doneJob = new TemplateSoftwareJobState(
+                    OperationId: "swjob-clone-done",
+                    TemplateId: startReq.TemplateId,
+                    TemplateName: capturedCloneName ?? tplPersist.Name,
+                    Phase: TemplateSoftwareJobPhase.Completed,
+                    IsRunning: false,
+                    IsCompleted: true,
+                    AutoSeal: true,
+                    OpenRdpAfter: false,
+                    PendingReboot: false,
+                    WinGetReady: true,
+                    Items: [],
+                    LogTail: null,
+                    StartedAtUtc: now,
+                    CompletedAtUtc: now,
+                    ErrorMessage: null);
+                return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, TemplateSoftwareJob: doneJob));
+            }
+
+            if (req.Command == IpcCommands.GetTemplateSoftwareJobProgress && !string.IsNullOrWhiteSpace(req.TemplateId))
+            {
+                var doneJob = new TemplateSoftwareJobState(
+                    OperationId: "swjob-clone-done",
+                    TemplateId: req.TemplateId!,
+                    TemplateName: capturedCloneName ?? tplPersist.Name,
+                    Phase: TemplateSoftwareJobPhase.Completed,
+                    IsRunning: false,
+                    IsCompleted: true,
+                    AutoSeal: true,
+                    OpenRdpAfter: false,
+                    PendingReboot: false,
+                    WinGetReady: true,
+                    Items: [],
+                    LogTail: null,
+                    StartedAtUtc: now,
+                    CompletedAtUtc: now,
+                    ErrorMessage: null);
+                return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: true, TemplateSoftwareJob: doneJob));
+            }
+
+            return Task.FromResult<IpcResponse?>(null);
+        };
+
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail, appShortcutService: shortcutService);
+        viewModel.Apps.SetBlockingCurrentUserSidProviderForTesting(() => currentSid);
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+            AssignTestIcons(viewModel.Apps.AllApps);
+
+            // 1. Already-installed-only selection on a blocked template MUST skip the blocking dialog completely!
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            AddAppStoreCardViewModel? installedChromeCard = viewModel.Apps.WizardStoreCards.FirstOrDefault(
+                c => string.Equals(c.WingetId, "Google.Chrome", StringComparison.OrdinalIgnoreCase));
+            Assert.NotNull(installedChromeCard);
+            Assert.True(installedChromeCard!.IsAlreadyInstalled);
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(installedChromeCard);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(2, viewModel.Apps.WizardStep);
+
+            // Go back to Step 1 and pick an uninstalled app (e.g. Firefox or first uninstalled card).
+            viewModel.Apps.WizardGoBackCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(installedChromeCard);
+            AddAppStoreCardViewModel uninstalledCard = viewModel.Apps.WizardStoreCards.First(c => !c.IsAlreadyInstalled);
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(uninstalledCard);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "blocking_step1_clean_zh_light.png");
+
+            // 2. Scenario A (Ephemeral Only): Clean card is recommended & selected by default -> Close & Next stops both ephemeral sandboxes and advances to Step 2!
+            // Also pick a 2nd uninstalled app temporarily to verify multi-app CloneCardDescription refreshes cleanly on live locale switch!
+            AddAppStoreCardViewModel secondUninstalledCard = viewModel.Apps.WizardStoreCards.Where(c => !c.IsAlreadyInstalled).Skip(1).First();
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(secondUninstalledCard);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            TemplateBlockingDialog dialogView = FindSingleDescendant<TemplateBlockingDialog>(window);
+            Assert.NotNull(dialogView);
+
+            TemplateBlockingDialogViewModel dlg = viewModel.Apps.TemplateBlockingDialog;
+            Assert.Contains("等 2 款应用", dlg.CloneCardDescription, StringComparison.Ordinal);
+
+            // Live language switch refreshes dialog titles, multi-app action subject, & status labels immediately!
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            Assert.Contains("Can't modify", dlg.HeaderTitle, StringComparison.Ordinal);
+            Assert.Contains("2 apps total", dlg.CloneCardDescription, StringComparison.Ordinal);
+            Assert.Equal("Close & Next", dlg.PrimaryActionLabel);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            Assert.Equal("关闭并下一步", dlg.PrimaryActionLabel);
+            Assert.Contains("等 2 款应用", dlg.CloneCardDescription, StringComparison.Ordinal);
+
+            // Pressing Escape dismisses ONLY TemplateBlockingDialog and keeps AddAppWizardModalView open on Step 1!
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.True(viewModel.Apps.IsAddAppWizardOpen);
+            Assert.Equal(1, viewModel.Apps.WizardStep);
+
+            // Deselect 2nd card and reopen Scenario A for single-app clean screenshots & confirmation!
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(secondUninstalledCard);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(TemplateBlockingKind.EphemeralOnly, dlg.BlockingKind);
+            Assert.True(dlg.IsCleanSelected);
+            Assert.True(dlg.IsCleanRecommended);
+            Assert.False(dlg.ShowDangerAckPanel);
+            Assert.False(dlg.ShowCloneNamePanel);
+            Assert.True(dlg.CanConfirm);
+            Assert.Equal(2, dlg.BlockingSandboxes.Count);
+
+            CaptureIfRequested(window, screenshotDir, "blocking_ephemeral_zh_light.png");
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Dark;
+            }
+
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "blocking_ephemeral_zh_dark.png");
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+            }
+
+            PumpUi(window);
+
+            await dlg.ConfirmCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(2, viewModel.Apps.WizardStep);
+            Assert.Equal(2, stoppedIds.Count);
+            Assert.Empty(deletedIds);
+            Assert.Contains("日常浏览模板", viewModel.Apps.WizardStep2TargetSummaryText, StringComparison.Ordinal);
+
+            // 3. Mid-Step-2 race re-check: if a new ephemeral sandbox starts while user sits on Step 2, clicking Install intercepts cleanly!
+            running.Add(seedRunning[0] with
+            {
+                SandboxId = "eph-race-01",
+                Name = "新启动的临时沙盒",
+                TemplateId = tplEph.Id,
+                State = SandboxInstanceState.Running,
+            });
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            await viewModel.Apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(2, viewModel.Apps.WizardStep);
+            Assert.Equal(TemplateBlockingKind.EphemeralOnly, dlg.BlockingKind);
+            Assert.Single(dlg.BlockingSandboxes);
+
+            // Simulate external live auto-release while the dialog stays open!
+            running.RemoveAll(r => r.SandboxId == "eph-race-01");
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.True(dlg.HasNoRemainingBlockers);
+            Assert.Equal("继续下一步", dlg.PrimaryActionLabel);
+
+            // Confirming from Step 2 race-recheck MUST complete ConfirmCommand immediately (never trapping ConfirmCommand while Step 3 runs).
+            await dlg.ConfirmCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.False(dlg.ConfirmCommand.IsRunning);
+            Assert.Equal(3, viewModel.Apps.WizardStep);
+            viewModel.Apps.CloseAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+
+            // 4. Scenario B (Persistent Only): Clone card is recommended & selected by default with editable name; expanded details show size/bound app/snapshots!
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            WizardTemplateOption persistOpt = viewModel.Apps.WizardTemplateOptions.Single(t => t.TemplateId == tplPersist.Id);
+            Assert.Equal("开发办公模板", persistOpt.DisplayLabel);
+            Assert.True(persistOpt.HasDependentSandboxes);
+            viewModel.Apps.WizardSelectedTemplate = persistOpt;
+            AddAppStoreCardViewModel persistAppCard = viewModel.Apps.WizardStoreCards.First(c => !c.IsAlreadyInstalled);
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(persistAppCard);
+            PumpUi(window);
+
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(TemplateBlockingKind.PersistentOnly, dlg.BlockingKind);
+            Assert.True(dlg.IsCloneSelected);
+            Assert.True(dlg.IsCloneRecommended);
+            Assert.True(dlg.ShowCloneNamePanel);
+            Assert.True(dlg.ShowCleanIrreversibleBadge);
+            Assert.False(dlg.ShowDangerAckPanel);
+
+            // Expand details to inspect disk size, bound app, and snapshot count.
+            dlg.ToggleDetailsCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(dlg.IsDetailsExpanded);
+            Assert.Contains(dlg.BlockingSandboxes, s => s.Name == "工作 Chrome" && s.DetailText.Contains("Visual Studio Code", StringComparison.Ordinal));
+            Assert.Contains(dlg.BlockingSandboxes, s => s.Name == "财务环境" && s.Status == TemplateBlockingSandboxStatus.SavedState);
+            CaptureIfRequested(window, screenshotDir, "blocking_persistent_clone_zh_light.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Dark;
+            }
+
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "blocking_persistent_clone_zh_dark.png");
+
+            // Switch to Clean (Destroy) card -> red danger panel appears and Destroy & Next stays disabled until acknowledged!
+            dlg.SelectCleanChoiceCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(dlg.IsCleanDangerSelected);
+            Assert.True(dlg.ShowDangerAckPanel);
+            Assert.True(dlg.ShowPrimaryDangerButton);
+            Assert.False(dlg.CanConfirm);
+            CaptureIfRequested(window, screenshotDir, "blocking_persistent_destroy_zh_dark.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+            }
+
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "blocking_persistent_destroy_zh_light.png");
+
+            // Verify English danger-acknowledgment checkbox wraps cleanly inside the modal with zero clipping!
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "blocking_persistent_destroy_en_light.png");
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+
+            // Safety regression: acknowledging persistent destruction must immediately reset if another persistent sandbox appears live!
+            dlg.DangerAcknowledged = true;
+            Assert.True(dlg.CanConfirm);
+            SandboxProfile suddenPersist = stoppedPersist with
+            {
+                Id = "sb-sudden-persist-01",
+                Name = "新创建的永久沙盒",
+            };
+            currentState = currentState with { Sandboxes = [.. currentState.Sandboxes, suddenPersist] };
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.Equal(3, dlg.BlockingSandboxes.Count);
+            Assert.False(dlg.DangerAcknowledged);
+            Assert.False(dlg.CanConfirm);
+            currentState = currentState with
+            {
+                Sandboxes = currentState.Sandboxes.Where(s => s.Id != "sb-sudden-persist-01").ToList(),
+            };
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // Compact viewport check (820x560) in BOTH English & Chinese with details expanded and danger panel visible -> Footer button stays strictly inside modal bounds!
+            window.Width = 820;
+            window.Height = 560;
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            PumpUi(window);
+            TemplateBlockingDialog compactDialog = FindSingleDescendant<TemplateBlockingDialog>(window);
+            Border? compactCard = compactDialog.FindControl<Border>("TemplateBlockingCard");
+            Button? compactDangerBtn = compactDialog.FindControl<Button>("BlockingConfirmDangerButton");
+            Assert.NotNull(compactCard);
+            Assert.NotNull(compactDangerBtn);
+            Point? dangerBottomRight = compactDangerBtn!.TranslatePoint(
+                new Point(compactDangerBtn.Bounds.Width, compactDangerBtn.Bounds.Height),
+                compactCard!);
+            Assert.NotNull(dangerBottomRight);
+            Assert.True(
+                dangerBottomRight!.Value.Y <= compactCard!.Bounds.Height + 0.5,
+                $"Expected footer button bottom ({dangerBottomRight.Value.Y:F1}) to stay inside card height ({compactCard.Bounds.Height:F1}) at 820x560.");
+            CaptureIfRequested(window, screenshotDir, "blocking_persistent_destroy_compact_en_light.png", minWidth: 800, minHeight: 540);
+
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "blocking_persistent_destroy_compact_light.png", minWidth: 800, minHeight: 540);
+            window.Width = 1160;
+            window.Height = 700;
+            PumpUi(window);
+
+            // Switch back to Clone, type a custom template name, confirm -> deferred clone flows into Step 2 & Step 3 CloneTemplate IPC!
+            dlg.SelectCloneChoiceCommand.Execute(null);
+            dlg.CloneTemplateName = "   ";
+            Assert.False(dlg.CanConfirm);
+            dlg.CloneTemplateName = "我的自定义克隆模板";
+            Assert.True(dlg.CanConfirm);
+            await dlg.ConfirmCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(2, viewModel.Apps.WizardStep);
+            Assert.Null(capturedCloneSourceId); // Must NOT eagerly clone before Step 3!
+            Assert.Contains("我的自定义克隆模板", viewModel.Apps.WizardStep2TargetSummaryText, StringComparison.Ordinal);
+            CaptureIfRequested(window, screenshotDir, "blocking_step2_clone_summary_zh_light.png");
+
+            await viewModel.Apps.StartWizardInstallCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Equal(tplPersist.Id, capturedCloneSourceId);
+            Assert.Equal("我的自定义克隆模板", capturedCloneName);
+            Assert.Equal(3, viewModel.Apps.WizardStep);
+            Assert.True(viewModel.Apps.IsWizardInstallCompleted);
+            viewModel.Apps.CloseAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+
+            // 5. Scenario C (Mixed: Ephemeral + Persistent): Clone is default; switching to Clean + acknowledging danger stops ephemeral AND deletes persistent!
+            viewModel.Apps.OpenAddAppWizardCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Apps.WizardSelectedTemplate = viewModel.Apps.WizardTemplateOptions.Single(t => t.TemplateId == tplMixed.Id);
+            AddAppStoreCardViewModel mixedCard = viewModel.Apps.WizardStoreCards.First(c => !c.IsAlreadyInstalled);
+            viewModel.Apps.ToggleWizardStoreCardCommand.Execute(mixedCard);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(TemplateBlockingKind.Mixed, dlg.BlockingKind);
+            Assert.True(dlg.IsCloneSelected);
+            dlg.SelectCleanChoiceCommand.Execute(null);
+            Assert.False(dlg.CanConfirm);
+            dlg.DangerAcknowledged = true;
+            Assert.True(dlg.CanConfirm);
+            CaptureIfRequested(window, screenshotDir, "blocking_mixed_zh_light.png");
+
+            await dlg.ConfirmCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(2, viewModel.Apps.WizardStep);
+            Assert.Contains("eph-mixed-01", stoppedIds);
+            Assert.Contains("sb-mixed-persist-01", deletedIds);
+
+            // 6. Scenario D (Protected: Forensic Hold + Other Windows User): Clean card is disabled; Clone is forced!
+            viewModel.Apps.WizardGoBackCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Apps.WizardSelectedTemplate = viewModel.Apps.WizardTemplateOptions.Single(t => t.TemplateId == tplProtected.Id);
+            viewModel.Apps.WizardGoNextCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.True(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.Equal(TemplateBlockingKind.Protected, dlg.BlockingKind);
+            Assert.False(dlg.CanSelectClean);
+            Assert.True(dlg.IsCloneSelected);
+            Assert.False(string.IsNullOrWhiteSpace(dlg.CleanDisabledTooltip));
+            dlg.ToggleDetailsCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "blocking_protected_zh_light.png");
+
+            // 7. Regression: deleting all templates while blocking dialog is open closes dialog AND switches Step 1 cleanly to New Template tab!
+            currentState = currentState with { Templates = [] };
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.False(viewModel.Apps.IsTemplateBlockingDialogOpen);
+            Assert.True(viewModel.Apps.WizardCreateNewTemplate);
         }
         finally
         {

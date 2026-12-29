@@ -7,6 +7,7 @@ using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Software;
 using Sandvisor.UI.Controls;
 
@@ -18,11 +19,19 @@ public sealed record WizardTemplateOption(
     int DependentSandboxCount,
     bool IsInstallingAppendable = false)
 {
+    public bool HasDependentSandboxes => !IsInstallingAppendable && DependentSandboxCount > 0;
+
+    public bool ShowStatusTag => IsInstallingAppendable || DependentSandboxCount > 0;
+
+    public string StatusTagText => IsInstallingAppendable
+        ? Loc.Instance.AppsWizardTemplateInstallingTag
+        : DependentSandboxCount > 0
+            ? Loc.FormatApp("Apps.WizardTemplateDependentBadgeFormat", DependentSandboxCount)
+            : string.Empty;
+
     public string DisplayLabel => IsInstallingAppendable
         ? $"{Name} ({Loc.Instance.AppsWizardTemplateInstallingTag})"
-        : DependentSandboxCount > 0
-            ? $"{Name} ({DependentSandboxCount})"
-            : Name;
+        : Name;
 }
 
 public sealed record WizardBaseImageOption(string BaseImageId, string Name);
@@ -183,11 +192,13 @@ public sealed partial class AppsViewModel
     private bool _step2PinnedCreateNewTemplate;
     private string? _step2PinnedTemplateId;
     private string _step2PinnedTemplateName = string.Empty;
-    private int _step2PinnedDependentSandboxCount;
+    private bool _step2PinnedCloneTemplate;
+    private string _step2PinnedCloneName = string.Empty;
     private bool _step2PinnedWasAppendable;
     private string _step2PinnedNewTemplateName = string.Empty;
     private string? _step2PinnedBaseImageId;
     private bool _isWizardStep2Submitting;
+    private Func<string?>? _blockingCurrentUserSidProvider;
 
     public ObservableCollection<WizardTemplateOption> WizardTemplateOptions { get; } = [];
 
@@ -230,9 +241,7 @@ public sealed partial class AppsViewModel
     [NotifyPropertyChangedFor(nameof(IsWizardTemplateExisting))]
     [NotifyPropertyChangedFor(nameof(IsWizardTemplateNew))]
     [NotifyPropertyChangedFor(nameof(CanWizardAdvanceFromStep1))]
-    [NotifyPropertyChangedFor(nameof(ShowWizardReadOnlyCloneHint))]
     [NotifyPropertyChangedFor(nameof(ShowWizardAppendToActiveHint))]
-    [NotifyPropertyChangedFor(nameof(WizardReadOnlyCloneHint))]
     [NotifyPropertyChangedFor(nameof(WizardStep1FooterHint))]
     [NotifyPropertyChangedFor(nameof(WizardStep2PrimaryLabel))]
     public partial bool WizardCreateNewTemplate { get; set; }
@@ -249,9 +258,7 @@ public sealed partial class AppsViewModel
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanWizardAdvanceFromStep1))]
-    [NotifyPropertyChangedFor(nameof(ShowWizardReadOnlyCloneHint))]
     [NotifyPropertyChangedFor(nameof(ShowWizardAppendToActiveHint))]
-    [NotifyPropertyChangedFor(nameof(WizardReadOnlyCloneHint))]
     [NotifyPropertyChangedFor(nameof(WizardStep1FooterHint))]
     [NotifyPropertyChangedFor(nameof(WizardStep2PrimaryLabel))]
     public partial WizardTemplateOption? WizardSelectedTemplate { get; set; }
@@ -272,7 +279,6 @@ public sealed partial class AppsViewModel
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanWizardAdvanceFromStep1))]
     [NotifyPropertyChangedFor(nameof(WizardSelectedCountText))]
-    [NotifyPropertyChangedFor(nameof(ShowWizardReadOnlyCloneHint))]
     [NotifyPropertyChangedFor(nameof(ShowWizardAppendToActiveHint))]
     [NotifyPropertyChangedFor(nameof(WizardStep1FooterHint))]
     [NotifyPropertyChangedFor(nameof(WizardStep2PrimaryLabel))]
@@ -285,17 +291,9 @@ public sealed partial class AppsViewModel
 
     public string WizardSelectedCountText => Loc.FormatApp("Apps.WizardSelectedCountFormat", WizardSelectedCount);
 
-    public bool ShowWizardReadOnlyCloneHint => !WizardCreateNewTemplate
-        && WizardSelectedTemplate is { IsInstallingAppendable: false, DependentSandboxCount: > 0 }
-        && !AreAllWizardSelectionsAlreadyInstalled();
-
     public bool ShowWizardAppendToActiveHint => !WizardCreateNewTemplate
         && WizardSelectedTemplate is { IsInstallingAppendable: true }
         && !AreAllWizardSelectionsAlreadyInstalled();
-
-    public string WizardReadOnlyCloneHint => WizardSelectedTemplate is { DependentSandboxCount: > 0 }
-        ? Loc.FormatApp("Apps.WizardTemplateReadOnlyHintFormat", WizardSelectedTemplate.DependentSandboxCount)
-        : string.Empty;
 
     public string WizardStep1FooterHint => AreAllWizardSelectionsAlreadyInstalled()
         ? Loc.Instance.AppsWizardAlreadyInstalledFooter
@@ -304,6 +302,16 @@ public sealed partial class AppsViewModel
     public string WizardStep2PrimaryLabel => AreAllWizardSelectionsAlreadyInstalled()
         ? Loc.Instance.AppsWizardAddButton
         : Loc.Instance.AppsWizardInstallButton;
+
+    public string WizardStep2TargetSummaryText => !_step2PinnedTargetCaptured
+        ? string.Empty
+        : _step2PinnedCreateNewTemplate
+            ? Loc.FormatApp("Apps.WizardStep2TargetNewFormat", _step2PinnedNewTemplateName)
+            : _step2PinnedCloneTemplate
+                ? Loc.FormatApp("Apps.WizardStep2TargetCloneFormat", _step2PinnedTemplateName, _step2PinnedCloneName)
+                : Loc.FormatApp("Apps.WizardStep2TargetExistingFormat", _step2PinnedTemplateName);
+
+    public bool HasWizardStep2TargetSummary => !string.IsNullOrWhiteSpace(WizardStep2TargetSummaryText);
 
     // Step 2 setup options
     [ObservableProperty]
@@ -556,17 +564,20 @@ public sealed partial class AppsViewModel
                     t => string.Equals(t.TemplateId, state.Settings.DefaultTemplateId, StringComparison.OrdinalIgnoreCase))
                 ?? WizardTemplateOptions.FirstOrDefault();
 
-            if (WizardTemplateOptions.Count == 0 && !WizardCreateNewTemplate && !(IsAddAppWizardOpen && WizardStep == 2))
-            {
-                WizardCreateNewTemplate = true;
-            }
-
             OnPropertyChanged(nameof(HasWizardExistingTemplates));
             OnPropertyChanged(nameof(WizardExistingTemplateDisabledTooltip));
             OnPropertyChanged(nameof(CanWizardAdvanceFromStep1));
-            OnPropertyChanged(nameof(ShowWizardReadOnlyCloneHint));
             OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
             OnPropertyChanged(nameof(WizardStep1FooterHint));
+        }
+
+        if (WizardTemplateOptions.Count == 0
+            && !WizardCreateNewTemplate
+            && !(IsAddAppWizardOpen && WizardStep == 2)
+            && !TemplateBlockingDialog.IsOpen)
+        {
+            WizardCreateNewTemplate = true;
+            RefreshWizardInstalledFlagsInPlace();
         }
 
         string? prevBaseId = WizardSelectedBaseImage?.BaseImageId;
@@ -631,6 +642,9 @@ public sealed partial class AppsViewModel
 
         WizardStep = 1;
         _step2PinnedTargetCaptured = false;
+        _step2PinnedCloneTemplate = false;
+        _step2PinnedCloneName = string.Empty;
+        TemplateBlockingDialog.Close();
         _wizardSelectedWingetIds.Clear();
         WizardSelectedCount = 0;
         WizardStoreSearch = string.Empty;
@@ -699,6 +713,9 @@ public sealed partial class AppsViewModel
         }
 
         _step2PinnedTargetCaptured = false;
+        _step2PinnedCloneTemplate = false;
+        _step2PinnedCloneName = string.Empty;
+        TemplateBlockingDialog.Close();
         IsAddAppWizardOpen = false;
     }
 
@@ -711,6 +728,9 @@ public sealed partial class AppsViewModel
         _wizardInstallCts = null;
         _wizardActiveSoftwareJobTemplateId = null;
         _step2PinnedTargetCaptured = false;
+        _step2PinnedCloneTemplate = false;
+        _step2PinnedCloneName = string.Empty;
+        TemplateBlockingDialog.Close();
         IsWizardInstallInFlight = false;
         IsBackgroundAppInstallActive = false;
         BackgroundAppInstallLabel = string.Empty;
@@ -848,9 +868,7 @@ public sealed partial class AppsViewModel
         }
 
         WizardSelectedCount = _wizardSelectedWingetIds.Count;
-        OnPropertyChanged(nameof(ShowWizardReadOnlyCloneHint));
         OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
-        OnPropertyChanged(nameof(WizardReadOnlyCloneHint));
     }
 
     partial void OnWizardStoreSearchChanged(string value)
@@ -871,6 +889,11 @@ public sealed partial class AppsViewModel
 
     partial void OnWizardNewTemplateNameChanged(string value) => OnPropertyChanged(nameof(CanWizardAdvanceFromStep1));
 
+    internal void SetBlockingCurrentUserSidProviderForTesting(Func<string?>? sidProvider)
+    {
+        _blockingCurrentUserSidProvider = sidProvider;
+    }
+
     [RelayCommand]
     private void WizardGoNext()
     {
@@ -879,17 +902,91 @@ public sealed partial class AppsViewModel
             return;
         }
 
+        List<SoftwareCatalogEntry> picked = GetPickedCatalogEntries();
+        if (picked.Count == 0)
+        {
+            return;
+        }
+
+        bool createNewTpl = WizardCreateNewTemplate;
+        WizardTemplateOption? selectedTemplate = WizardSelectedTemplate;
+        string? sourceTemplateId = selectedTemplate?.TemplateId;
+        string sourceTemplateName = selectedTemplate?.Name ?? string.Empty;
+        bool sourceWasAppendable = selectedTemplate?.IsInstallingAppendable ?? false;
+
+        bool requiresTemplateModification = !createNewTpl
+            && !sourceWasAppendable
+            && !string.IsNullOrWhiteSpace(sourceTemplateId)
+            && !AreAllPickedAlreadyInstalledOnSealedTemplate(sourceTemplateId, picked);
+
+        if (requiresTemplateModification && _lastState is not null)
+        {
+            IReadOnlyList<TemplateBlockingSandboxItem> blockers = TemplateBlockingDialogViewModel.CollectBlockingSandboxes(
+                _lastState,
+                _lastRunning,
+                sourceTemplateId!,
+                _blockingCurrentUserSidProvider?.Invoke());
+            if (blockers.Count > 0)
+            {
+                string defaultCloneName = BuildDefaultCloneTemplateName(sourceTemplateName, picked);
+                TemplateBlockingDialog.Open(
+                    templateId: sourceTemplateId!,
+                    templateName: sourceTemplateName,
+                    defaultCloneName: defaultCloneName,
+                    actionSubjectProvider: () => BuildWizardActionSubject(picked),
+                    blockingSandboxes: blockers,
+                    onResolvedAsync: resolution =>
+                    {
+                        AdvanceToWizardStep2(
+                            picked,
+                            cloneTemplate: resolution.CloneTemplate,
+                            cloneTemplateName: resolution.CloneTemplateName,
+                            explicitCreateNewTemplate: createNewTpl,
+                            explicitSourceTemplateId: sourceTemplateId,
+                            explicitSourceTemplateName: sourceTemplateName,
+                            explicitSourceWasAppendable: sourceWasAppendable);
+                        return Task.CompletedTask;
+                    });
+                return;
+            }
+        }
+
+        AdvanceToWizardStep2(
+            picked,
+            cloneTemplate: false,
+            cloneTemplateName: null,
+            explicitCreateNewTemplate: createNewTpl,
+            explicitSourceTemplateId: sourceTemplateId,
+            explicitSourceTemplateName: sourceTemplateName,
+            explicitSourceWasAppendable: sourceWasAppendable);
+    }
+
+    private void AdvanceToWizardStep2(
+        List<SoftwareCatalogEntry> picked,
+        bool cloneTemplate,
+        string? cloneTemplateName,
+        bool? explicitCreateNewTemplate = null,
+        string? explicitSourceTemplateId = null,
+        string? explicitSourceTemplateName = null,
+        bool? explicitSourceWasAppendable = null)
+    {
         // Pin Step 1 target template selection so background polling transitions while on Step 2 cannot silently retarget Install!
         _step2PinnedTargetCaptured = true;
-        _step2PinnedCreateNewTemplate = WizardCreateNewTemplate;
-        _step2PinnedTemplateId = WizardSelectedTemplate?.TemplateId;
-        _step2PinnedTemplateName = WizardSelectedTemplate?.Name ?? string.Empty;
-        _step2PinnedDependentSandboxCount = WizardSelectedTemplate?.DependentSandboxCount ?? 0;
-        _step2PinnedWasAppendable = WizardSelectedTemplate?.IsInstallingAppendable ?? false;
+        _step2PinnedCreateNewTemplate = explicitCreateNewTemplate ?? WizardCreateNewTemplate;
+        _step2PinnedTemplateId = explicitSourceTemplateId ?? WizardSelectedTemplate?.TemplateId;
+        _step2PinnedTemplateName = !string.IsNullOrWhiteSpace(explicitSourceTemplateName)
+            ? explicitSourceTemplateName
+            : (WizardSelectedTemplate?.Name ?? string.Empty);
+        _step2PinnedCloneTemplate = !_step2PinnedCreateNewTemplate && cloneTemplate;
+        _step2PinnedCloneName = _step2PinnedCloneTemplate
+            ? (!string.IsNullOrWhiteSpace(cloneTemplateName)
+                ? cloneTemplateName.Trim()
+                : BuildDefaultCloneTemplateName(_step2PinnedTemplateName, picked))
+            : string.Empty;
+        _step2PinnedWasAppendable = explicitSourceWasAppendable ?? (WizardSelectedTemplate?.IsInstallingAppendable ?? false);
         _step2PinnedNewTemplateName = WizardNewTemplateName.Trim();
         _step2PinnedBaseImageId = WizardSelectedBaseImage?.BaseImageId;
 
-        List<SoftwareCatalogEntry> picked = GetPickedCatalogEntries();
         if (picked.Count > 0)
         {
             WizardPreviewAppIcon = _catalog.TryGetLoadedStoreIcon(picked[0].IconKey);
@@ -897,7 +994,32 @@ public sealed partial class AppsViewModel
             WizardSelectedSummaryText = string.Join(", ", picked.Select(static p => p.DisplayName));
         }
 
+        OnPropertyChanged(nameof(WizardStep2TargetSummaryText));
+        OnPropertyChanged(nameof(HasWizardStep2TargetSummary));
         WizardStep = 2;
+    }
+
+    private static string BuildDefaultCloneTemplateName(string sourceTemplateName, List<SoftwareCatalogEntry> picked)
+    {
+        string suffix = picked.Count > 0 ? picked[0].DisplayName : string.Empty;
+        string candidate = string.IsNullOrWhiteSpace(suffix)
+            ? sourceTemplateName
+            : $"{sourceTemplateName} ({suffix})";
+        return candidate.Length > ResourceNameValidator.MaxLength
+            ? candidate[..ResourceNameValidator.MaxLength].TrimEnd()
+            : candidate;
+    }
+
+    private static string BuildWizardActionSubject(List<SoftwareCatalogEntry> picked)
+    {
+        if (picked.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        return picked.Count == 1
+            ? picked[0].DisplayName
+            : Loc.FormatApp("TemplateBlocking.MultiAppSubjectFormat", picked[0].DisplayName, picked.Count);
     }
 
     [RelayCommand]
@@ -912,6 +1034,11 @@ public sealed partial class AppsViewModel
     private void ReturnToWizardStep1()
     {
         _step2PinnedTargetCaptured = false;
+        _step2PinnedCloneTemplate = false;
+        _step2PinnedCloneName = string.Empty;
+        TemplateBlockingDialog.Close();
+        OnPropertyChanged(nameof(WizardStep2TargetSummaryText));
+        OnPropertyChanged(nameof(HasWizardStep2TargetSummary));
         WizardStep = 1;
         if (_lastState is not null)
         {
@@ -977,7 +1104,8 @@ public sealed partial class AppsViewModel
         bool createNewTpl = _step2PinnedTargetCaptured ? _step2PinnedCreateNewTemplate : WizardCreateNewTemplate;
         string? sourceTemplateId = _step2PinnedTargetCaptured ? _step2PinnedTemplateId : WizardSelectedTemplate?.TemplateId;
         string sourceTemplateName = _step2PinnedTargetCaptured ? _step2PinnedTemplateName : (WizardSelectedTemplate?.Name ?? string.Empty);
-        int sourceDependentCount = _step2PinnedTargetCaptured ? _step2PinnedDependentSandboxCount : (WizardSelectedTemplate?.DependentSandboxCount ?? 0);
+        bool sourceCloneChosen = _step2PinnedTargetCaptured && _step2PinnedCloneTemplate;
+        string sourceCloneName = _step2PinnedTargetCaptured ? _step2PinnedCloneName : string.Empty;
         bool sourceWasAppendable = _step2PinnedTargetCaptured ? _step2PinnedWasAppendable : (WizardSelectedTemplate?.IsInstallingAppendable ?? false);
         string newTemplateName = _step2PinnedTargetCaptured ? _step2PinnedNewTemplateName : WizardNewTemplateName.Trim();
         string? selectedBaseImageId = _step2PinnedTargetCaptured ? _step2PinnedBaseImageId : WizardSelectedBaseImage?.BaseImageId;
@@ -1008,14 +1136,21 @@ public sealed partial class AppsViewModel
         bool needsClone = !createNewTpl
             && !alreadyInstalled
             && !appendToActive
-            && sourceDependentCount > 0;
+            && sourceCloneChosen;
 
         NetworkProfileConfig? configuredNetwork = _wizardCustomNetwork ?? new NetworkProfileConfig(WizardNetworkMode);
         AppLaunchModePreference launchMode = WizardDefaultLaunchMode;
         bool behaviorMonitoring = WizardBehaviorMonitoring;
         bool createDesktopShortcut = WizardCreateDesktopShortcut;
         bool createStartMenuShortcut = WizardCreateStartMenuShortcut;
-        string displayTemplateName = createNewTpl ? newTemplateName : sourceTemplateName;
+        string effectiveCloneName = !string.IsNullOrWhiteSpace(sourceCloneName)
+            ? sourceCloneName
+            : BuildDefaultCloneTemplateName(sourceTemplateName, picked);
+        string displayTemplateName = createNewTpl
+            ? newTemplateName
+            : needsClone
+                ? effectiveCloneName
+                : sourceTemplateName;
 
         // Fast path 1: Already-installed direct registration on a sealed template (never disturbs an in-flight background install on another template).
         if (alreadyInstalled && !string.IsNullOrWhiteSpace(sourceTemplateId))
@@ -1178,6 +1313,48 @@ public sealed partial class AppsViewModel
             return;
         }
 
+        // Mid-Step-2 safety re-check (strictly after the active-job guard so we never prompt to destroy sandboxes before rejecting install):
+        // if the user planned to install in-place on an existing template and a new dependent sandbox started while configuring Step 2,
+        // intercept cleanly with the same Proposal B blocking dialog.
+        if (!createNewTpl
+            && !alreadyInstalled
+            && !appendToActive
+            && !needsClone
+            && !string.IsNullOrWhiteSpace(sourceTemplateId)
+            && _lastState is not null
+            && TemplateBlockingDialogViewModel.FindActiveCompatibleTemplate(_lastState, sourceTemplateId) is not null)
+        {
+            IReadOnlyList<TemplateBlockingSandboxItem> liveBlockers = TemplateBlockingDialogViewModel.CollectBlockingSandboxes(
+                _lastState,
+                _lastRunning,
+                sourceTemplateId,
+                _blockingCurrentUserSidProvider?.Invoke());
+            if (liveBlockers.Count > 0)
+            {
+                string defaultCloneName = BuildDefaultCloneTemplateName(sourceTemplateName, picked);
+                TemplateBlockingDialog.Open(
+                    templateId: sourceTemplateId,
+                    templateName: sourceTemplateName,
+                    defaultCloneName: defaultCloneName,
+                    actionSubjectProvider: () => BuildWizardActionSubject(picked),
+                    blockingSandboxes: liveBlockers,
+                    onResolvedAsync: resolution =>
+                    {
+                        _step2PinnedCloneTemplate = resolution.CloneTemplate;
+                        _step2PinnedCloneName = resolution.CloneTemplate
+                            ? (resolution.CloneTemplateName ?? defaultCloneName)
+                            : string.Empty;
+                        OnPropertyChanged(nameof(WizardStep2TargetSummaryText));
+                        OnPropertyChanged(nameof(HasWizardStep2TargetSummary));
+                        // Dispatch install via StartWizardInstallCommand instead of awaiting it inside
+                        // TemplateBlockingDialog.ConfirmCommand so ConfirmCommand finishes immediately on close.
+                        StartWizardInstallCommand.Execute(null);
+                        return Task.CompletedTask;
+                    });
+                return;
+            }
+        }
+
         // Standard path: New install / clone / new template.
         _step2PinnedTargetCaptured = false;
         WizardInstallError = null;
@@ -1261,13 +1438,12 @@ public sealed partial class AppsViewModel
             }
             else if (needsClone && !string.IsNullOrWhiteSpace(resolvedTemplateId))
             {
-                string cloneName = $"{sourceTemplateName} ({picked[0].DisplayName})";
                 IpcResponse cloneResp = await _backend.SendAsync(
                     new IpcRequest(
                         Guid.NewGuid().ToString("N"),
                         IpcCommands.CloneTemplate,
                         TemplateId: resolvedTemplateId,
-                        Name: cloneName),
+                        Name: effectiveCloneName),
                     ct);
                 if (!cloneResp.Success || cloneResp.Template is null)
                 {
@@ -2086,9 +2262,7 @@ public sealed partial class AppsViewModel
             card.IsQueuedInActiveJob = queued.Contains(card.WingetId);
         }
 
-        OnPropertyChanged(nameof(ShowWizardReadOnlyCloneHint));
         OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
-        OnPropertyChanged(nameof(WizardReadOnlyCloneHint));
         OnPropertyChanged(nameof(WizardStep1FooterHint));
         OnPropertyChanged(nameof(WizardStep2PrimaryLabel));
     }
@@ -2151,9 +2325,7 @@ public sealed partial class AppsViewModel
         _lastBuiltWizardLanguage = lang;
         _lastBuiltManifestCount = manifest.Entries.Count;
 
-        OnPropertyChanged(nameof(ShowWizardReadOnlyCloneHint));
         OnPropertyChanged(nameof(ShowWizardAppendToActiveHint));
-        OnPropertyChanged(nameof(WizardReadOnlyCloneHint));
         OnPropertyChanged(nameof(WizardStep1FooterHint));
         OnPropertyChanged(nameof(WizardStep2PrimaryLabel));
     }
@@ -2194,10 +2366,12 @@ public sealed partial class AppsViewModel
             WizardProgressSteps[i].RefreshLocalizedText();
         }
 
+        TemplateBlockingDialog.RefreshLocalizedText();
+
         OnPropertyChanged(nameof(WizardSelectedCountText));
-        OnPropertyChanged(nameof(WizardReadOnlyCloneHint));
         OnPropertyChanged(nameof(WizardStep1FooterHint));
         OnPropertyChanged(nameof(WizardStep2PrimaryLabel));
+        OnPropertyChanged(nameof(WizardStep2TargetSummaryText));
         OnPropertyChanged(nameof(WizardLaunchNowLabel));
         OnPropertyChanged(nameof(WizardExistingTemplateDisabledTooltip));
     }

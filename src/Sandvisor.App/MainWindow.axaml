@@ -914,6 +914,20 @@
                       MaxHeight="610" />
     </Border>
 
+    <!-- OVERLAY 2C-D: TEMPLATE SANDBOX BLOCKING RESOLUTION DIALOG (Above AddAppWizard ZIndex=84 & CustomNetwork ZIndex=85, Below DialogBackdrop ZIndex=90) -->
+    <Border x:Name="TemplateBlockingBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding Apps.IsTemplateBlockingDialogOpen}"
+            ZIndex="86"
+            Padding="20"
+            PointerPressed="OnTemplateBlockingBackdropPointerPressed">
+      <ContentControl x:Name="TemplateBlockingHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="544"
+                      VerticalAlignment="Center" />
+    </Border>
+
     <!-- OVERLAY 2D: IMPORT ISO BASE IMAGE MODAL -->
     <Border x:Name="ImportIsoBackdrop"
             Classes="ModalBackdrop"

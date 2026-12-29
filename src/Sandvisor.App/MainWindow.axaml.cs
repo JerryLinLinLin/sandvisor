@@ -410,6 +410,7 @@ public sealed partial class MainWindow : Window
         UnmountHost(AppRunningChoiceHost);
         UnmountHost(AppSettingsModalHost);
         UnmountHost(AddAppWizardModalHost);
+        UnmountHost(TemplateBlockingHost);
         UnmountHost(CustomNetworkEditorHost);
         UnmountHost(LicensesContentHost);
         UnmountHost(AgentSkillModalHost);
@@ -936,6 +937,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.Apps.IsTemplateBlockingDialogOpen)
+            {
+                _viewModel.Apps.TemplateBlockingDialog.CancelCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsCustomNetworkDialogOpen)
             {
                 _viewModel.CustomNetworkDialog.CancelCommand.Execute(null);
@@ -1278,6 +1286,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnTemplateBlockingBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, TemplateBlockingBackdrop))
+        {
+            _viewModel.Apps.TemplateBlockingDialog.CancelCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
     private void OnAppsViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (_cleanedUp)
@@ -1288,7 +1305,8 @@ public sealed partial class MainWindow : Window
         if (e.PropertyName is nameof(AppsViewModel.IsFirstLaunchModalOpen)
             or nameof(AppsViewModel.IsRunningChoiceModalOpen)
             or nameof(AppsViewModel.IsAppSettingsModalOpen)
-            or nameof(AppsViewModel.IsAddAppWizardOpen))
+            or nameof(AppsViewModel.IsAddAppWizardOpen)
+            or nameof(AppsViewModel.IsTemplateBlockingDialogOpen))
         {
             SyncModalHosts();
         }
@@ -1674,6 +1692,21 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(AddAppWizardModalHost);
+        }
+
+        if (_viewModel.Apps.IsTemplateBlockingDialogOpen)
+        {
+            if (TemplateBlockingHost.Content is not TemplateBlockingDialog)
+            {
+                TemplateBlockingHost.Content = new TemplateBlockingDialog
+                {
+                    DataContext = _viewModel.Apps.TemplateBlockingDialog,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(TemplateBlockingHost);
         }
 
         if (_viewModel.IsCustomNetworkDialogOpen)
