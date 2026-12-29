@@ -1692,5 +1692,16 @@
   "Apps.WizardAppendToActiveHint": "將加入此範本目前進行中的安裝佇列。",
   "Apps.WizardQueuedTag": "安裝中",
   "Settings.KeepWindowsInBackgroundLabel": "將沙盒視窗保持在背景",
-  "Tip.SettingsKeepWindowsInBackground": "防止沙盒應用程式視窗搶佔目前焦點或彈出遮擋正在使用的視窗。透過 CLI 自動操作沙盒介面時也會自動啟用此保護。"
+  "Tip.SettingsKeepWindowsInBackground": "防止沙盒應用程式視窗搶佔目前焦點或彈出遮擋正在使用的視窗。透過 CLI 自動操作沙盒介面時也會自動啟用此保護。",
+  "Apps.HiddenButtonTooltipFormat": "已隱藏 {0} 款應用程式",
+  "Apps.HiddenPopoverTitle": "已隱藏的應用程式",
+  "Apps.HiddenRestoreAction": "還原",
+  "Apps.HiddenRestoreAllAction": "全部還原",
+  "Apps.AllHiddenEmptyTitle": "所有應用程式皆已隱藏",
+  "Apps.AllHiddenEmptyDescFormat": "已隱藏 {0} 款範本應用程式，軟體本體仍保留在範本中，可隨時還原顯示。",
+  "Apps.AllHiddenViewButtonFormat": "檢視已隱藏的應用程式 ({0})",
+  "Apps.ToastHiddenTitleFormat": "已隱藏「{0}」",
+  "Apps.ToastHiddenBody": "可隨時從右上角已隱藏清單中還原顯示。",
+  "Apps.ToastRestoredTitleFormat": "已還原顯示「{0}」",
+  "Apps.ToastRestoredAllFormat": "已還原全部 {0} 款隱藏應用程式"
 }

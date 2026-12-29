@@ -7,21 +7,23 @@
              x:Class="Sandvisor.App.Views.AppsView"
              x:DataType="vm:AppsViewModel">
 
-  <Grid RowDefinitions="Auto,*" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <Grid RowDefinitions="Auto,*" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
 
-    <!-- QUIET TOP TOOLBAR (Option B: SegTrack Filter Left + Responsive Search / Template / Add App Right) -->
-    <Grid Grid.Row="0" Margin="32,24,32,0" ColumnSpacing="8">
+    <!-- QUIET TOP TOOLBAR (Option B: SegTrack Filter Left + Responsive Search / Template / Conditional Hidden / Add App Right) -->
+    <Grid Grid.Row="0" Margin="32,24,32,0" ColumnSpacing="6">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="*" />
         <ColumnDefinition Width="100*" MaxWidth="204" />
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="Auto" />
       </Grid.ColumnDefinitions>
 
       <Border Grid.Column="0"
               Classes="SegTrack"
-              IsVisible="{Binding !ShowEmptyState}"
+              IsVisible="{Binding ShowToolbarFilters}"
               VerticalAlignment="Center">
         <StackPanel Orientation="Horizontal" Spacing="2">
           <Button x:Name="AppsFilterAllButton"
@@ -38,11 +40,11 @@
       </Border>
 
       <Panel Grid.Column="2"
-             MinWidth="96"
+             MinWidth="84"
              Height="29"
              HorizontalAlignment="Stretch"
              VerticalAlignment="Center"
-             IsVisible="{Binding !ShowEmptyState}">
+             IsVisible="{Binding ShowToolbarFilters}">
         <TextBox x:Name="AppsSearchBox"
                  Classes="OverviewSearchField"
                  Text="{Binding SearchText}"
@@ -59,8 +61,8 @@
       <ComboBox x:Name="AppsTemplateFilterComboBox"
                 Grid.Column="3"
                 Classes="SelectField"
-                MinWidth="96"
-                MaxWidth="168"
+                MinWidth="76"
+                MaxWidth="120"
                 VerticalAlignment="Center"
                 IsVisible="{Binding ShowTemplateFilterDropdown}"
                 ItemsSource="{Binding TemplateFilterOptions}"
@@ -72,8 +74,30 @@
         </ComboBox.ItemTemplate>
       </ComboBox>
 
-      <Button x:Name="AppsAddButton"
+      <!-- Option B: Conditional Hidden Apps Trigger (Zero Chrome When 0 Apps Are Hidden) -->
+      <Button x:Name="AppsHiddenButton"
               Grid.Column="4"
+              Classes="AppsHiddenBtn"
+              Classes.Active="{Binding IsHiddenAppsPopoverOpen}"
+              VerticalAlignment="Center"
+              IsVisible="{Binding HasHiddenApps}"
+              ToolTip.Tip="{Binding HiddenAppsButtonTooltip}"
+              Command="{Binding ToggleHiddenAppsPopoverCommand}">
+        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+          <controls:SvgIcon Kind="EyeOff"
+                            IconSize="13.5"
+                            StrokeThickness="1.7"
+                            VerticalAlignment="Center" />
+          <TextBlock Text="{Binding HiddenAppsCount}"
+                     FontFamily="{StaticResource MonoFontFamily}"
+                     FontSize="12"
+                     FontWeight="Medium"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+
+      <Button x:Name="AppsAddButton"
+              Grid.Column="5"
               Classes="BtnPrimary"
               VerticalAlignment="Center"
               IsEnabled="{Binding CanAddApps}"
@@ -125,6 +149,55 @@
                    TextWrapping="Wrap"
                    HorizontalAlignment="Center"
                    TextAlignment="Center" />
+      </StackPanel>
+
+      <!-- ALL APPS HIDDEN EMPTY STATE (Distinct From "No Apps Installed") -->
+      <StackPanel x:Name="AppsAllHiddenEmptyState"
+                  Classes="AppsStageReveal"
+                  IsVisible="{Binding ShowAllHiddenEmptyState}"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  Margin="32,0,32,48"
+                  Spacing="12"
+                  MaxWidth="420">
+        <Border Width="44"
+                Height="44"
+                CornerRadius="22"
+                Background="{DynamicResource SubtleBgBrush}"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="1"
+                HorizontalAlignment="Center">
+          <controls:SvgIcon Kind="EyeOff"
+                            IconSize="20"
+                            Foreground="{DynamicResource InkMutedBrush}"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+        </Border>
+        <TextBlock Text="{Binding AppsAllHiddenEmptyTitle, Source={x:Static loc:Loc.Instance}}"
+                   FontSize="15.5"
+                   FontWeight="SemiBold"
+                   Foreground="{DynamicResource InkBrush}"
+                   HorizontalAlignment="Center"
+                   TextAlignment="Center" />
+        <TextBlock Text="{Binding AllHiddenEmptyDesc}"
+                   FontSize="13"
+                   Foreground="{DynamicResource InkSecondaryBrush}"
+                   TextWrapping="Wrap"
+                   HorizontalAlignment="Center"
+                   TextAlignment="Center" />
+        <StackPanel Orientation="Horizontal"
+                    HorizontalAlignment="Center"
+                    Spacing="10"
+                    Margin="0,4,0,0">
+          <Button x:Name="AppsAllHiddenViewButton"
+                  Classes="BtnSecondary"
+                  Command="{Binding OpenHiddenAppsPopoverCommand}"
+                  Content="{Binding AllHiddenViewButtonText}" />
+          <Button x:Name="AppsAllHiddenRestoreAllButton"
+                  Classes="BtnQuietLink"
+                  Command="{Binding RestoreAllHiddenAppsCommand}"
+                  Content="{Binding AppsHiddenRestoreAllAction, Source={x:Static loc:Loc.Instance}}" />
+        </StackPanel>
       </StackPanel>
 
       <!-- SEARCH / FILTER EMPTY STATE -->
@@ -401,5 +474,121 @@
         </ItemsControl>
       </ScrollViewer>
     </Panel>
-  </Grid>
+    </Grid>
+
+    <!-- OPTION B: FLOATING HIDDEN APPS POPOVER (Click-Outside Scrim + Compact Restore Card) -->
+    <Panel x:Name="AppsHiddenPopoverOverlay"
+           Classes="AppsHiddenPopoverOverlay"
+           IsVisible="{Binding IsHiddenAppsPopoverOpen}"
+           ZIndex="40">
+      <Border Background="Transparent"
+              PointerPressed="OnHiddenPopoverBackdropPointerPressed" />
+
+      <Border x:Name="AppsHiddenPopoverCard"
+              Classes="AppsHiddenPopoverCard"
+              Width="304"
+              HorizontalAlignment="Right"
+              VerticalAlignment="Top"
+              Margin="0,62,32,0">
+        <Grid RowDefinitions="Auto,*">
+          <Border Grid.Row="0"
+                  Padding="14,10,10,10"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,0,0,1">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Grid.Column="0"
+                         Text="{Binding AppsHiddenPopoverTitle, Source={x:Static loc:Loc.Instance}}"
+                         FontSize="12.5"
+                         FontWeight="SemiBold"
+                         VerticalAlignment="Center" />
+              <Button x:Name="AppsHiddenRestoreAllButton"
+                      Grid.Column="1"
+                      Classes="BtnQuietLink"
+                      Height="24"
+                      Padding="6,0"
+                      Command="{Binding RestoreAllHiddenAppsCommand}"
+                      Content="{Binding AppsHiddenRestoreAllAction, Source={x:Static loc:Loc.Instance}}" />
+            </Grid>
+          </Border>
+
+          <ScrollViewer Grid.Row="1"
+                        MaxHeight="288"
+                        HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+            <ItemsControl x:Name="AppsHiddenItemsControl"
+                          ItemsSource="{Binding HiddenApps}"
+                          Margin="0,4">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:HiddenAppItemViewModel">
+                  <Border Classes="AppsHiddenRow" Padding="8,7" Margin="4,1" CornerRadius="6">
+                    <Grid ColumnDefinitions="Auto,10,*,Auto">
+                      <Panel Grid.Column="0"
+                             Width="28"
+                             Height="28"
+                             Opacity="0.80"
+                             VerticalAlignment="Center">
+                        <Border Width="28"
+                                Height="28"
+                                CornerRadius="6"
+                                Padding="3"
+                                Background="{DynamicResource AppIconLightPlateBgBrush}"
+                                IsVisible="{Binding ShowLightIconPlate}">
+                          <Image Source="{Binding IconBitmap}"
+                                 Width="22"
+                                 Height="22"
+                                 Stretch="Uniform"
+                                 RenderOptions.BitmapInterpolationMode="HighQuality" />
+                        </Border>
+                        <Image Source="{Binding IconBitmap}"
+                               Width="26"
+                               Height="26"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding ShowBareIconBitmap}" />
+                        <Border Width="28"
+                                Height="28"
+                                CornerRadius="6"
+                                Background="{DynamicResource SubtleBgBrush}"
+                                BorderBrush="{DynamicResource LineBrush}"
+                                BorderThickness="1"
+                                IsVisible="{Binding HasNoIconBitmap}">
+                          <controls:SvgIcon Kind="LayoutGrid"
+                                            IconSize="14"
+                                            Foreground="{DynamicResource InkMutedBrush}"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center" />
+                        </Border>
+                      </Panel>
+
+                      <StackPanel Grid.Column="2" Spacing="1" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding DisplayName}"
+                                   FontSize="12.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding TemplateName}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+
+                      <Button Grid.Column="3"
+                              Classes="BtnSecondary Compact"
+                              Height="26"
+                              Padding="10,0"
+                              Margin="8,0,0,0"
+                              VerticalAlignment="Center"
+                              Command="{Binding #AppsRoot.((vm:AppsViewModel)DataContext).RestoreHiddenAppCommand}"
+                              CommandParameter="{Binding}"
+                              Content="{Binding AppsHiddenRestoreAction, Source={x:Static loc:Loc.Instance}}" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+        </Grid>
+      </Border>
+    </Panel>
+  </Panel>
 </UserControl>

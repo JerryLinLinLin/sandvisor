@@ -456,7 +456,13 @@ public sealed partial class MainViewModel
     [RelayCommand]
     private void ToggleStatusPopover()
     {
-        IsStatusPopoverOpen = !IsStatusPopoverOpen;
+        bool next = !IsStatusPopoverOpen;
+        if (next)
+        {
+            Apps.CloseHiddenAppsPopoverCommand.Execute(null);
+        }
+
+        IsStatusPopoverOpen = next;
     }
 
     [RelayCommand]
@@ -575,6 +581,16 @@ public sealed partial class MainViewModel
 
     private void OnAppsViewModelActivityChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(AppsViewModel.IsHiddenAppsPopoverOpen))
+        {
+            if (Apps.IsHiddenAppsPopoverOpen)
+            {
+                IsStatusPopoverOpen = false;
+            }
+
+            return;
+        }
+
         if (e.PropertyName is nameof(AppsViewModel.IsBackgroundAppInstallActive)
             or nameof(AppsViewModel.BackgroundAppInstallLabel))
         {

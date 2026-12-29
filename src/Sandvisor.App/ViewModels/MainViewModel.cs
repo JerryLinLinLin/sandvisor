@@ -999,11 +999,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void CloseTransientPopovers()
+    {
+        IsStatusPopoverOpen = false;
+        Apps.CloseHiddenAppsPopoverCommand.Execute(null);
+    }
+
     partial void OnIsOnboardingActiveChanged(bool value)
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
         else
         {
@@ -1015,7 +1021,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
     }
 
@@ -1023,7 +1029,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
     }
 
@@ -1031,7 +1037,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
         else
         {
@@ -1043,7 +1049,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
         else
         {
@@ -1159,7 +1165,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
     }
 
@@ -1167,7 +1173,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
     }
 
@@ -1175,7 +1181,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
     }
 
@@ -1183,7 +1189,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
     }
 
@@ -1191,13 +1197,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (value)
         {
-            IsStatusPopoverOpen = false;
+            CloseTransientPopovers();
         }
     }
 
     partial void OnCurrentSectionChanged(NavigationSection oldValue, NavigationSection newValue)
     {
-        IsStatusPopoverOpen = false;
+        CloseTransientPopovers();
 
         if (oldValue == NavigationSection.Inspector && newValue != NavigationSection.Inspector)
         {

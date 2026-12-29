@@ -42,6 +42,63 @@ public sealed record AppRunningInstanceOption(
     LifecycleMode LifecycleMode,
     string BorderAccentHex);
 
+public sealed partial class HiddenAppItemViewModel : ObservableObject
+{
+    public HiddenAppItemViewModel(
+        SandboxAppEntry sourceEntry,
+        string displayName,
+        string templateName,
+        string? wingetId,
+        string? iconKey,
+        bool needsLightBackdrop)
+    {
+        SourceEntry = sourceEntry;
+        Id = sourceEntry.Id;
+        TemplateId = sourceEntry.TemplateId;
+        DisplayName = displayName;
+        TemplateName = templateName;
+        WingetId = wingetId;
+        IconKey = iconKey;
+        NeedsLightBackdrop = needsLightBackdrop;
+    }
+
+    public string Id { get; }
+
+    public string TemplateId { get; }
+
+    public SandboxAppEntry SourceEntry { get; set; }
+
+    public string? WingetId { get; set; }
+
+    public string? IconKey { get; set; }
+
+    [ObservableProperty]
+    public partial string DisplayName { get; set; }
+
+    [ObservableProperty]
+    public partial string TemplateName { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowLightIconPlate))]
+    [NotifyPropertyChangedFor(nameof(ShowBareIconBitmap))]
+    public partial bool NeedsLightBackdrop { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasIconBitmap))]
+    [NotifyPropertyChangedFor(nameof(HasNoIconBitmap))]
+    [NotifyPropertyChangedFor(nameof(ShowLightIconPlate))]
+    [NotifyPropertyChangedFor(nameof(ShowBareIconBitmap))]
+    public partial Bitmap? IconBitmap { get; set; }
+
+    public bool HasIconBitmap => IconBitmap is not null;
+
+    public bool HasNoIconBitmap => IconBitmap is null;
+
+    public bool ShowLightIconPlate => HasIconBitmap && NeedsLightBackdrop;
+
+    public bool ShowBareIconBitmap => HasIconBitmap && !NeedsLightBackdrop;
+}
+
 public sealed partial class AppLauncherTileViewModel : ObservableObject
 {
     public AppLauncherTileViewModel(
@@ -405,6 +462,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     public ObservableCollection<AppLauncherTileViewModel> VisibleApps { get; } = [];
 
+    public ObservableCollection<HiddenAppItemViewModel> HiddenApps { get; } = [];
+
     public ObservableCollection<AppTemplateFilterOption> TemplateFilterOptions { get; } = [];
 
     public ObservableCollection<CompatiblePersistentSandboxOption> CompatibleSandboxes { get; } = [];
@@ -435,10 +494,31 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowAllHiddenEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarFilters))]
     [NotifyPropertyChangedFor(nameof(ShowSearchEmptyState))]
     [NotifyPropertyChangedFor(nameof(ShowAppsGrid))]
     [NotifyPropertyChangedFor(nameof(FilterAllText))]
     public partial int TotalAppsCount { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasHiddenApps))]
+    [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
+    [NotifyPropertyChangedFor(nameof(ShowAllHiddenEmptyState))]
+    [NotifyPropertyChangedFor(nameof(HiddenAppsButtonTooltip))]
+    [NotifyPropertyChangedFor(nameof(AllHiddenEmptyDesc))]
+    [NotifyPropertyChangedFor(nameof(AllHiddenViewButtonText))]
+    public partial int HiddenAppsCount { get; set; }
+
+    [ObservableProperty]
+    public partial bool IsHiddenAppsPopoverOpen { get; set; }
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(RestoreHiddenAppCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RestoreAllHiddenAppsCommand))]
+    public partial bool IsRestoringHiddenApps { get; set; }
+
+    private bool CanRestoreHiddenApps() => !IsRestoringHiddenApps;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(FilterRunningText))]
@@ -453,11 +533,23 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     public string FilterRunningText => Loc.FormatApp("Apps.FilterRunningFormat", RunningAppsCount);
 
-    public bool ShowEmptyState => TotalAppsCount == 0;
+    public bool HasHiddenApps => HiddenAppsCount > 0;
+
+    public bool ShowToolbarFilters => TotalAppsCount > 0;
+
+    public bool ShowEmptyState => TotalAppsCount == 0 && HiddenAppsCount == 0;
+
+    public bool ShowAllHiddenEmptyState => TotalAppsCount == 0 && HiddenAppsCount > 0;
 
     public bool ShowSearchEmptyState => TotalAppsCount > 0 && VisibleAppsCount == 0;
 
     public bool ShowAppsGrid => VisibleAppsCount > 0;
+
+    public string HiddenAppsButtonTooltip => Loc.FormatApp("Apps.HiddenButtonTooltipFormat", HiddenAppsCount);
+
+    public string AllHiddenEmptyDesc => Loc.FormatApp("Apps.AllHiddenEmptyDescFormat", HiddenAppsCount);
+
+    public string AllHiddenViewButtonText => Loc.FormatApp("Apps.AllHiddenViewButtonFormat", HiddenAppsCount);
 
     [ObservableProperty]
     public partial bool IsHostEnvironmentReady { get; set; } = true;
@@ -732,6 +824,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     public void OpenActiveInstallProgress(string? templateId = null)
     {
+        IsHiddenAppsPopoverOpen = false;
         if (IsWizardInstallInFlight
             && (string.IsNullOrWhiteSpace(templateId)
                 || string.IsNullOrWhiteSpace(_wizardActiveSoftwareJobTemplateId)
@@ -1090,12 +1183,122 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
         IsAppSettingsModalOpen = false;
         await _refreshStateAsync();
+        _ui.ShowInfoToast(
+            Loc.FormatApp("Apps.ToastHiddenTitleFormat", tile.DisplayName),
+            Loc.Instance.AppsToastHiddenBody);
+    }
+
+    [RelayCommand]
+    private void ToggleHiddenAppsPopover()
+    {
+        if (!HasHiddenApps)
+        {
+            IsHiddenAppsPopoverOpen = false;
+            return;
+        }
+
+        IsHiddenAppsPopoverOpen = !IsHiddenAppsPopoverOpen;
+    }
+
+    [RelayCommand]
+    private void OpenHiddenAppsPopover()
+    {
+        if (HasHiddenApps)
+        {
+            IsHiddenAppsPopoverOpen = true;
+        }
+    }
+
+    [RelayCommand]
+    private void CloseHiddenAppsPopover()
+    {
+        IsHiddenAppsPopoverOpen = false;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRestoreHiddenApps))]
+    private async Task RestoreHiddenAppAsync(HiddenAppItemViewModel? item)
+    {
+        if (item is null || IsRestoringHiddenApps)
+        {
+            return;
+        }
+
+        IsRestoringHiddenApps = true;
+        try
+        {
+            IpcResponse resp = await _backend.UpsertSandboxAppAsync(item.SourceEntry with { IsHidden = false });
+            if (!resp.Success)
+            {
+                _ui.ShowErrorDialog(resp.ErrorMessage ?? Loc.Instance.CommonError);
+                return;
+            }
+
+            string restoredName = item.DisplayName;
+            await _refreshStateAsync();
+            if (HiddenAppsCount == 0)
+            {
+                IsHiddenAppsPopoverOpen = false;
+            }
+
+            _ui.ShowInfoToast(Loc.FormatApp("Apps.ToastRestoredTitleFormat", restoredName), string.Empty);
+        }
+        finally
+        {
+            IsRestoringHiddenApps = false;
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRestoreHiddenApps))]
+    private async Task RestoreAllHiddenAppsAsync()
+    {
+        if (IsRestoringHiddenApps)
+        {
+            return;
+        }
+
+        if (HiddenApps.Count == 0)
+        {
+            IsHiddenAppsPopoverOpen = false;
+            return;
+        }
+
+        IsRestoringHiddenApps = true;
+        try
+        {
+            List<HiddenAppItemViewModel> snapshot = [.. HiddenApps];
+            int restoredCount = 0;
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                IpcResponse resp = await _backend.UpsertSandboxAppAsync(snapshot[i].SourceEntry with { IsHidden = false });
+                if (!resp.Success)
+                {
+                    if (restoredCount > 0)
+                    {
+                        await _refreshStateAsync();
+                    }
+
+                    _ui.ShowErrorDialog(resp.ErrorMessage ?? Loc.Instance.CommonError);
+                    return;
+                }
+
+                restoredCount++;
+            }
+
+            IsHiddenAppsPopoverOpen = false;
+            await _refreshStateAsync();
+            _ui.ShowInfoToast(Loc.FormatApp("Apps.ToastRestoredAllFormat", restoredCount), string.Empty);
+        }
+        finally
+        {
+            IsRestoringHiddenApps = false;
+        }
     }
 
     // ---------- First-Launch Modal Commands ----------
 
     private void OpenFirstLaunchModal(AppLauncherTileViewModel tile, bool defaultPersistent = false)
     {
+        IsHiddenAppsPopoverOpen = false;
         FirstLaunchTargetApp = tile;
         FirstLaunchUsePersistent = defaultPersistent;
         FirstLaunchUseExistingSandbox = false;
@@ -1208,6 +1411,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     private void OpenRunningChoiceModal(AppLauncherTileViewModel tile)
     {
+        IsHiddenAppsPopoverOpen = false;
         RunningChoiceTargetApp = tile;
         bool isPersistentBound = tile.LaunchMode == AppLaunchModePreference.Persistent
             && tile.RunningInstances.Any(static i => i.LifecycleMode == LifecycleMode.Persistent);
@@ -1296,6 +1500,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
         {
             return;
         }
+
+        IsHiddenAppsPopoverOpen = false;
 
         SettingsTargetApp = tile;
         SettingsDisplayName = tile.DisplayName;
@@ -1787,6 +1993,22 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 }
 
                 bucket.Add(saved);
+
+                if (!string.IsNullOrWhiteSpace(saved.WingetId))
+                {
+                    string canonicalKey = GuestAppLaunchTargetValidator.ResolveCanonicalAppKey(saved.WingetId, saved.DisplayName);
+                    string canonicalComposite = BuildTemplateAppCompositeKey(saved.TemplateId, canonicalKey);
+                    if (!string.Equals(canonicalComposite, composite, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!savedByTemplateAndKey.TryGetValue(canonicalComposite, out List<SandboxAppEntry>? canonicalBucket))
+                        {
+                            canonicalBucket = [];
+                            savedByTemplateAndKey[canonicalComposite] = canonicalBucket;
+                        }
+
+                        canonicalBucket.Add(saved);
+                    }
+                }
             }
         }
 
@@ -2005,8 +2227,122 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
         TotalAppsCount = AllApps.Count;
         RunningAppsCount = runningAppTiles;
+        if (TotalAppsCount == 0)
+        {
+            if (!string.IsNullOrEmpty(SearchText))
+            {
+                SearchText = string.Empty;
+            }
+
+            if (FilterRunningOnly)
+            {
+                FilterRunningOnly = false;
+            }
+        }
+
+        ReconcileHiddenAppsFromState(state, templatesById, savedById);
         ReconcileTemplateFilterOptions(sealedTemplates, templateIdsWithApps);
         RebuildVisibleApps();
+    }
+
+    private void ReconcileHiddenAppsFromState(
+        SandvisorStateDocument state,
+        Dictionary<string, SoftwareTemplateRecord> templatesById,
+        Dictionary<string, SandboxAppEntry> savedById)
+    {
+        var desiredHidden = new List<(SandboxAppEntry Entry, string TemplateName, string? WingetId, string? IconKey, bool NeedsLightBackdrop)>();
+        var desiredHiddenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (state.Apps is { Count: > 0 })
+        {
+            for (int i = 0; i < state.Apps.Count; i++)
+            {
+                SandboxAppEntry saved = state.Apps[i];
+                if (!saved.IsHidden || !savedById.ContainsKey(saved.Id))
+                {
+                    continue;
+                }
+
+                if (!desiredHiddenIds.Add(saved.Id))
+                {
+                    continue;
+                }
+
+                SoftwareTemplateRecord tpl = templatesById[saved.TemplateId];
+                TemplateSoftwareEntry? matchedInv = FindInventoryMatch(tpl, saved.WingetId, saved.AppKey, saved.DisplayName);
+                string? effectiveIconKey = saved.IconKey ?? matchedInv?.IconKey;
+                bool effectiveLightBackdrop = saved.NeedsLightBackdrop || (matchedInv?.NeedsLightBackdrop ?? false);
+
+                desiredHidden.Add((
+                    saved,
+                    tpl.Name,
+                    saved.WingetId ?? matchedInv?.WingetId,
+                    effectiveIconKey,
+                    effectiveLightBackdrop));
+            }
+        }
+
+        var existingById = new Dictionary<string, HiddenAppItemViewModel>(HiddenApps.Count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < HiddenApps.Count; i++)
+        {
+            existingById[HiddenApps[i].Id] = HiddenApps[i];
+        }
+
+        for (int i = HiddenApps.Count - 1; i >= 0; i--)
+        {
+            if (!desiredHiddenIds.Contains(HiddenApps[i].Id))
+            {
+                HiddenApps.RemoveAt(i);
+            }
+        }
+
+        for (int i = 0; i < desiredHidden.Count; i++)
+        {
+            var d = desiredHidden[i];
+            if (existingById.TryGetValue(d.Entry.Id, out HiddenAppItemViewModel? item))
+            {
+                item.SourceEntry = d.Entry;
+                item.DisplayName = d.Entry.DisplayName;
+                item.TemplateName = d.TemplateName;
+                item.WingetId = d.WingetId;
+                item.IconKey = d.IconKey;
+                item.NeedsLightBackdrop = d.NeedsLightBackdrop;
+            }
+            else
+            {
+                item = new HiddenAppItemViewModel(
+                    d.Entry,
+                    d.Entry.DisplayName,
+                    d.TemplateName,
+                    d.WingetId,
+                    d.IconKey,
+                    d.NeedsLightBackdrop);
+                HiddenApps.Add(item);
+            }
+
+            RefreshHiddenItemIconBitmap(item);
+        }
+
+        HiddenAppsCount = HiddenApps.Count;
+        if (HiddenAppsCount == 0 && IsHiddenAppsPopoverOpen)
+        {
+            IsHiddenAppsPopoverOpen = false;
+        }
+    }
+
+    private void RefreshHiddenItemIconBitmap(HiddenAppItemViewModel item)
+    {
+        var probeEntry = new TemplateSoftwareEntry(
+            DisplayName: item.DisplayName,
+            WingetId: item.WingetId,
+            IconKey: item.IconKey,
+            NeedsLightBackdrop: item.NeedsLightBackdrop);
+        Bitmap? icon = _catalog.TryGetTemplateEntryIcon(item.TemplateId, probeEntry, out bool needsLight);
+        if (icon is not null)
+        {
+            item.IconBitmap = icon;
+            item.NeedsLightBackdrop = needsLight;
+        }
     }
 
     private void ReconcileTemplateFilterOptions(
@@ -2169,6 +2505,11 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
                 RefreshTileIconBitmap(AllApps[i]);
             }
 
+            for (int i = 0; i < HiddenApps.Count; i++)
+            {
+                RefreshHiddenItemIconBitmap(HiddenApps[i]);
+            }
+
             RefreshWizardIcons();
         }
 
@@ -2230,6 +2571,9 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
             OnPropertyChanged(nameof(FilterAllText));
             OnPropertyChanged(nameof(FilterRunningText));
+            OnPropertyChanged(nameof(HiddenAppsButtonTooltip));
+            OnPropertyChanged(nameof(AllHiddenEmptyDesc));
+            OnPropertyChanged(nameof(AllHiddenViewButtonText));
             OnPropertyChanged(nameof(AddAppsDisabledTooltip));
             OnPropertyChanged(nameof(FirstLaunchSubtitle));
             OnPropertyChanged(nameof(FirstLaunchCompatibleHint));

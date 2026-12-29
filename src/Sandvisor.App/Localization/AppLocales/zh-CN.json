@@ -1692,5 +1692,16 @@
   "Apps.WizardAppendToActiveHint": "将追加到该模板当前正在进行的安装队列中。",
   "Apps.WizardQueuedTag": "安装中",
   "Settings.KeepWindowsInBackgroundLabel": "保持沙盒窗口在后台",
-  "Tip.SettingsKeepWindowsInBackground": "防止沙盒应用窗口抢占当前焦点或弹出遮挡正在使用的窗口。通过 CLI 自动操作沙盒界面时也会自动启用此保护。"
+  "Tip.SettingsKeepWindowsInBackground": "防止沙盒应用窗口抢占当前焦点或弹出遮挡正在使用的窗口。通过 CLI 自动操作沙盒界面时也会自动启用此保护。",
+  "Apps.HiddenButtonTooltipFormat": "已隐藏 {0} 款应用",
+  "Apps.HiddenPopoverTitle": "已隐藏的应用",
+  "Apps.HiddenRestoreAction": "恢复",
+  "Apps.HiddenRestoreAllAction": "全部恢复",
+  "Apps.AllHiddenEmptyTitle": "所有应用均已隐藏",
+  "Apps.AllHiddenEmptyDescFormat": "已隐藏 {0} 款模板应用，软件本体仍保留在模板中，可随时恢复显示。",
+  "Apps.AllHiddenViewButtonFormat": "查看已隐藏的应用 ({0})",
+  "Apps.ToastHiddenTitleFormat": "已隐藏“{0}”",
+  "Apps.ToastHiddenBody": "可随时从右上角已隐藏列表中恢复显示。",
+  "Apps.ToastRestoredTitleFormat": "已恢复显示“{0}”",
+  "Apps.ToastRestoredAllFormat": "已恢复全部 {0} 款隐藏应用"
 }

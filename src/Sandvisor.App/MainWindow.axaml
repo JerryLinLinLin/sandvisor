@@ -73,14 +73,15 @@
           </Button>
         </Grid>
 
-        <!-- Grouped Workspace Navigation: Workspace (Home, Apps, Sandboxes) / Environment (Templates, Base Images) / Records (Inspector, Activity) -->
+        <!-- Grouped Workspace Navigation: Workspace (Home, Sandboxes, Apps) / Environment (Templates, Base Images) / Records (Inspector, Activity) -->
         <StackPanel Grid.Row="1" Spacing="2">
           <!-- Group 1: Workspace -->
           <TextBlock Classes="NavGroupHeader First"
                      Text="{Binding NavGroupWorkspace, Source={x:Static loc:Loc.Instance}}"
                      IsVisible="{Binding IsSidebarExpanded}" />
 
-          <Button Classes="NavBtn"
+          <Button x:Name="NavHomeButton"
+                  Classes="NavBtn"
                   Classes.Active="{Binding IsHomeSelected}"
                   Classes.Collapsed="{Binding IsSidebarCollapsed}"
                   Command="{Binding NavigateHomeCommand}"
@@ -88,6 +89,20 @@
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
               <controls:SvgIcon Kind="Home" IconSize="17" />
               <TextBlock Text="{Binding NavHome, Source={x:Static loc:Loc.Instance}}"
+                         VerticalAlignment="Center"
+                         IsVisible="{Binding IsSidebarExpanded}" />
+            </StackPanel>
+          </Button>
+
+          <Button x:Name="NavSandboxesButton"
+                  Classes="NavBtn"
+                  Classes.Active="{Binding IsSandboxesSelected}"
+                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
+                  Command="{Binding NavigateSandboxesCommand}"
+                  ToolTip.Tip="{Binding NavSandboxes, Source={x:Static loc:Loc.Instance}}">
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <controls:SvgIcon Kind="Box" IconSize="17" />
+              <TextBlock Text="{Binding NavSandboxes, Source={x:Static loc:Loc.Instance}}"
                          VerticalAlignment="Center"
                          IsVisible="{Binding IsSidebarExpanded}" />
             </StackPanel>
@@ -102,19 +117,6 @@
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
               <controls:SvgIcon Kind="LayoutGrid" IconSize="17" />
               <TextBlock Text="{Binding NavApps, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center"
-                         IsVisible="{Binding IsSidebarExpanded}" />
-            </StackPanel>
-          </Button>
-
-          <Button Classes="NavBtn"
-                  Classes.Active="{Binding IsSandboxesSelected}"
-                  Classes.Collapsed="{Binding IsSidebarCollapsed}"
-                  Command="{Binding NavigateSandboxesCommand}"
-                  ToolTip.Tip="{Binding NavSandboxes, Source={x:Static loc:Loc.Instance}}">
-            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Box" IconSize="17" />
-              <TextBlock Text="{Binding NavSandboxes, Source={x:Static loc:Loc.Instance}}"
                          VerticalAlignment="Center"
                          IsVisible="{Binding IsSidebarExpanded}" />
             </StackPanel>
