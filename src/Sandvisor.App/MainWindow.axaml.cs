@@ -915,6 +915,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsAppsSelected && _viewModel.Apps.IsHiddenAppsPopoverOpen)
+            {
+                _viewModel.Apps.CloseHiddenAppsPopoverCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsActivitySelected && _viewModel.Activity.HasSelectedEntry)
             {
                 _viewModel.Activity.CloseDetailDrawerCommand.Execute(null);

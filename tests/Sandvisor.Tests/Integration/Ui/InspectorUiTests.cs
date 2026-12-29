@@ -1397,8 +1397,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             string[] expectedNavOrder =
             [
                 Loc.Instance.NavHome,
-                Loc.Instance.NavApps,
                 Loc.Instance.NavSandboxes,
+                Loc.Instance.NavApps,
                 Loc.Instance.NavTemplates,
                 Loc.Instance.NavBaseImages,
                 Loc.Instance.NavInspector,

@@ -418,4 +418,80 @@
     <Setter Property="Padding" Value="4" />
     <Setter Property="Background" Value="{DynamicResource AppIconLightPlateBgBrush}" />
   </Style>
+
+  <!-- Option B: Conditional Top-Toolbar Hidden Apps Pill Button & Floating Popover Card -->
+  <Style Selector="Button.AppsHiddenBtn">
+    <Setter Property="Height" Value="29" />
+    <Setter Property="Padding" Value="8,0" />
+    <Setter Property="CornerRadius" Value="7" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.AppsHiddenBtn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="Button.AppsHiddenBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.AppsHiddenBtn:pointerover TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.AppsHiddenBtn.Active">
+    <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Button.AppsHiddenBtn.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Button.AppsHiddenBtn[IsVisible=true]">
+    <Style.Animations>
+      <Animation Duration="0:0:0.15" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="0.92" />
+          <Setter Property="ScaleTransform.ScaleY" Value="0.92" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="ScaleTransform.ScaleX" Value="1.0" />
+          <Setter Property="ScaleTransform.ScaleY" Value="1.0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <Style Selector="Border.AppsHiddenPopoverCard">
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Background" Value="{DynamicResource ToastBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="BoxShadow" Value="{DynamicResource ToastShadow}" />
+  </Style>
+  <Style Selector="Window:not(.NoAnimations) Panel.AppsHiddenPopoverOverlay[IsVisible=true] Border.AppsHiddenPopoverCard">
+    <Style.Animations>
+      <Animation Duration="0:0:0.13" Easing="CubicEaseOut">
+        <KeyFrame Cue="0%">
+          <Setter Property="Opacity" Value="0.0" />
+          <Setter Property="TranslateTransform.Y" Value="-4" />
+        </KeyFrame>
+        <KeyFrame Cue="100%">
+          <Setter Property="Opacity" Value="1.0" />
+          <Setter Property="TranslateTransform.Y" Value="0" />
+        </KeyFrame>
+      </Animation>
+    </Style.Animations>
+  </Style>
+
+  <Style Selector="Border.AppsHiddenRow">
+    <Setter Property="Background" Value="{DynamicResource ClearBgBrush}" />
+  </Style>
+  <Style Selector="Border.AppsHiddenRow:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
 </Styles>

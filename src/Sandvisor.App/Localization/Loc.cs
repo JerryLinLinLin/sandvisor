@@ -1592,6 +1592,11 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string AppsWizardTemplateInstallingTag => GetApp("Apps.WizardTemplateInstallingTag");
     public string AppsWizardAppendToActiveHint => GetApp("Apps.WizardAppendToActiveHint");
     public string AppsWizardQueuedTag => GetApp("Apps.WizardQueuedTag");
+    public string AppsHiddenPopoverTitle => GetApp("Apps.HiddenPopoverTitle");
+    public string AppsHiddenRestoreAction => GetApp("Apps.HiddenRestoreAction");
+    public string AppsHiddenRestoreAllAction => GetApp("Apps.HiddenRestoreAllAction");
+    public string AppsAllHiddenEmptyTitle => GetApp("Apps.AllHiddenEmptyTitle");
+    public string AppsToastHiddenBody => GetApp("Apps.ToastHiddenBody");
 
     public static bool HasAppKey(string? key) => AppStrings.HasKey(key);
 
