@@ -70,7 +70,8 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
         if (!response.Success
             && string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(localizedRequest.Command, IpcCommands.GrantAdminSession, StringComparison.Ordinal)
-            && !string.Equals(localizedRequest.Command, IpcCommands.RevokeAdminSession, StringComparison.Ordinal))
+            && !string.Equals(localizedRequest.Command, IpcCommands.RevokeAdminSession, StringComparison.Ordinal)
+            && !string.Equals(localizedRequest.Command, IpcCommands.GetSandboxRuntimeMetrics, StringComparison.OrdinalIgnoreCase))
         {
             bool elevated = await EnsureAdminSessionForRetryAsync(elevationEpochBeforeSend, cancellationToken);
             if (elevated)
@@ -728,6 +729,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             || string.Equals(command, IpcCommands.GetTemplateBuildProgress, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetSandboxTelemetry, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetSandboxTelemetrySummary, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetSandboxRuntimeMetrics, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetTelemetryOverview, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.QuerySandboxTelemetryPage, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.QueryUnifiedBehaviorPage, StringComparison.OrdinalIgnoreCase)

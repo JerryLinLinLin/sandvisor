@@ -22,6 +22,8 @@ public sealed partial class MainWindow : Window
     private static readonly TimeSpan s_foregroundPollInterval = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan s_unfocusedPollInterval = TimeSpan.FromSeconds(12);
     private static readonly TimeSpan s_backgroundPollInterval = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan s_statusMetricsForegroundInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_statusMetricsUnfocusedInterval = TimeSpan.FromSeconds(4);
 
     private readonly MainViewModel _viewModel;
     private readonly IReadOnlyList<string> _startupArgs;
@@ -30,6 +32,9 @@ public sealed partial class MainWindow : Window
     private readonly TaskCompletionSource _stateReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly EntranceTransitionRunner _pageTransitionRunner = new();
     private DispatcherTimer? _pollTimer;
+    private DispatcherTimer? _statusMetricsTimer;
+    private string? _lastMetricsPollingSandboxId;
+    private bool _wasStatusMetricsPollingActive;
     private IDisposable? _licensesForegroundBinding;
     private Task? _preloadTask;
     private Task? _postOpenInitTask;
@@ -72,6 +77,7 @@ public sealed partial class MainWindow : Window
         SyncModalHosts();
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         _viewModel.Apps.PropertyChanged += OnAppsViewModelPropertyChanged;
+        _viewModel.Sandboxes.PropertyChanged += OnSandboxesViewModelPropertyChanged;
         _viewModel.BackgroundWorkStateChanged += OnBackgroundWorkStateChanged;
 
         Opened += OnWindowOpened;
@@ -99,6 +105,10 @@ public sealed partial class MainWindow : Window
     internal bool IsPollingTimerEnabled => _pollTimer is { IsEnabled: true };
 
     internal TimeSpan? CurrentPollingInterval => _pollTimer is { IsEnabled: true } ? _pollTimer.Interval : null;
+
+    internal bool IsStatusMetricsTimerEnabled => _statusMetricsTimer is { IsEnabled: true };
+
+    internal TimeSpan? CurrentStatusMetricsInterval => _statusMetricsTimer is { IsEnabled: true } ? _statusMetricsTimer.Interval : null;
 
     internal void ApplySavedWindowState(
         TrayUiWindowState saved,
@@ -363,6 +373,7 @@ public sealed partial class MainWindow : Window
         _stateReadyTcs.TrySetResult();
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _viewModel.Apps.PropertyChanged -= OnAppsViewModelPropertyChanged;
+        _viewModel.Sandboxes.PropertyChanged -= OnSandboxesViewModelPropertyChanged;
         _viewModel.BackgroundWorkStateChanged -= OnBackgroundWorkStateChanged;
         Activated -= OnWindowActivated;
         Deactivated -= OnWindowDeactivated;
@@ -378,6 +389,9 @@ public sealed partial class MainWindow : Window
             _pollTimer.Tick -= OnPollTimerTick;
             _pollTimer = null;
         }
+
+        StopStatusMetricsTimer();
+        _viewModel.Sandboxes.CancelRuntimeMetricsPolling();
 
         UnmountHost(InspectorViewHost);
         UnmountHost(ActivityViewHost);
@@ -599,6 +613,7 @@ public sealed partial class MainWindow : Window
                 _pollTimer.Stop();
             }
 
+            UpdateStatusMetricsSchedule();
             _viewModel.CloseIdleBackendConnections();
             return;
         }
@@ -619,6 +634,123 @@ public sealed partial class MainWindow : Window
         if (!_pollTimer.IsEnabled)
         {
             _pollTimer.Start();
+        }
+
+        UpdateStatusMetricsSchedule();
+    }
+
+    internal void UpdateStatusMetricsSchedule()
+    {
+        if (!_enableBackgroundPolling || !_postOpenInitialized || _cleanedUp)
+        {
+            StopStatusMetricsTimer();
+            return;
+        }
+
+        bool visibleToUser = IsWindowVisibleToUser();
+        bool eligible = visibleToUser
+            && _viewModel.IsServiceConnected
+            && !_viewModel.IsOnboardingActive
+            && _viewModel.CurrentSection == NavigationSection.Sandboxes
+            && _viewModel.Sandboxes.IsTabStatus
+            && _viewModel.Sandboxes.IsSelectedSandboxLiveMetricsEligible;
+
+        if (!eligible)
+        {
+            bool wasActive = _wasStatusMetricsPollingActive;
+            _wasStatusMetricsPollingActive = false;
+            _lastMetricsPollingSandboxId = null;
+            StopStatusMetricsTimer();
+            if (wasActive)
+            {
+                _viewModel.Sandboxes.CancelRuntimeMetricsPolling();
+            }
+
+            return;
+        }
+
+        TimeSpan desiredInterval = _isWindowDeactivated
+            ? s_statusMetricsUnfocusedInterval
+            : s_statusMetricsForegroundInterval;
+
+        if (_statusMetricsTimer is null)
+        {
+            _statusMetricsTimer = new DispatcherTimer
+            {
+                Interval = desiredInterval,
+            };
+            _statusMetricsTimer.Tick += OnStatusMetricsTimerTick;
+        }
+        else if (_statusMetricsTimer.Interval != desiredInterval)
+        {
+            _statusMetricsTimer.Interval = desiredInterval;
+        }
+
+        if (!_statusMetricsTimer.IsEnabled)
+        {
+            _statusMetricsTimer.Start();
+        }
+
+        string? selectedId = _viewModel.Sandboxes.SelectedSandboxItem?.Id;
+        bool shouldSampleImmediately = !_wasStatusMetricsPollingActive
+            || !string.Equals(_lastMetricsPollingSandboxId, selectedId, StringComparison.OrdinalIgnoreCase);
+
+        _wasStatusMetricsPollingActive = true;
+        _lastMetricsPollingSandboxId = selectedId;
+
+        if (shouldSampleImmediately)
+        {
+            _ = RefreshSelectedStatusMetricsSafeAsync();
+        }
+    }
+
+    private void StopStatusMetricsTimer()
+    {
+        if (_statusMetricsTimer is not null)
+        {
+            _statusMetricsTimer.Stop();
+            _statusMetricsTimer.Tick -= OnStatusMetricsTimerTick;
+            _statusMetricsTimer = null;
+        }
+    }
+
+    private void OnStatusMetricsTimerTick(object? sender, EventArgs e)
+    {
+        if (_cleanedUp)
+        {
+            return;
+        }
+
+        _ = RefreshSelectedStatusMetricsSafeAsync();
+    }
+
+    private async Task RefreshSelectedStatusMetricsSafeAsync()
+    {
+        try
+        {
+            await _viewModel.Sandboxes.RefreshSelectedRuntimeMetricsAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("Polling", "Sandbox runtime metrics poll tick failed.", ex);
+        }
+    }
+
+    private void OnSandboxesViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_cleanedUp)
+        {
+            return;
+        }
+
+        if (e.PropertyName is nameof(SandboxesViewModel.SelectedDetailTab)
+            or nameof(SandboxesViewModel.SelectedSandboxItem)
+            or nameof(SandboxesViewModel.IsSelectedSandboxLiveMetricsEligible))
+        {
+            UpdateStatusMetricsSchedule();
         }
     }
 
@@ -1245,6 +1377,13 @@ public sealed partial class MainWindow : Window
             }
 
             SyncOnboardingHost();
+            UpdateStatusMetricsSchedule();
+            return;
+        }
+
+        if (e.PropertyName == nameof(MainViewModel.IsServiceConnected))
+        {
+            UpdateStatusMetricsSchedule();
             return;
         }
 
@@ -1270,6 +1409,7 @@ public sealed partial class MainWindow : Window
 
         _pageTransitionRunner.Cancel();
         Control? activeControl = SyncActiveSectionView();
+        UpdateStatusMetricsSchedule();
 
         if (_viewModel.IsScrollableStageVisible)
         {

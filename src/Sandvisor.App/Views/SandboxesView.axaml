@@ -616,245 +616,616 @@
                  Classes.Applying="{Binding IsApplyingSettings}"
                  ClipToBounds="True"
                  IsHitTestVisible="{Binding IsNotApplyingSettings}">
-        <!-- TAB 0: STATUS (KPIs + COMPACT PROCESS TREE + OPEN IN INSPECTOR) -->
-        <StackPanel x:Name="TabStatusPanel" IsVisible="{Binding IsTabStatus}" Spacing="0" Margin="0,10,0,0">
-          <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+        <!-- TAB 0: STATUS (PROPOSAL A: MINIMAL SPARKLINE TELEMETRY + STATIC SUMMARY) -->
+        <StackPanel x:Name="TabStatusPanel" IsVisible="{Binding IsTabStatus}" Spacing="14" Margin="0,10,0,0">
+          <!-- Header Row (Live / Static / Hibernated Title + Quiet Inspector Link) -->
+          <Grid ColumnDefinitions="*,Auto">
             <TextBlock Grid.Column="0"
                        Classes="SecTitle"
-                       Text="{Binding SandboxesStatusOverviewTitle, Source={x:Static loc:Loc.Instance}}"
+                       Text="{Binding StatusSectionTitle}"
+                       TextTrimming="CharacterEllipsis"
                        VerticalAlignment="Center" />
             <Button x:Name="OpenInInspectorButton"
                     Grid.Column="1"
                     Classes="BtnQuietLink"
+                    Margin="8,0,0,0"
                     Command="{Binding OpenSelectedInInspectorCommand}"
                     Content="{Binding SandboxesOpenInInspector, Source={x:Static loc:Loc.Instance}}" />
           </Grid>
 
-          <!-- 4-Column Flat Hairline KPI Strip -->
-          <Border Background="{DynamicResource MainBgBrush}"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="1"
-                  CornerRadius="9"
-                  Margin="0,0,0,16">
-            <Grid ColumnDefinitions="*,1,*,1,*,1,*">
-              <StackPanel Grid.Column="0" Spacing="4" Margin="16,13">
-                <TextBlock Text="{Binding SandboxesKpiProcesses, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12"
-                           Foreground="{DynamicResource InkSecondaryBrush}" />
-                <Panel MinHeight="28">
-                  <Border Classes="SkeletonBlock Pulse"
-                          Width="44"
-                          Height="22"
-                          Margin="0,3,0,2"
-                          HorizontalAlignment="Left"
-                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
-                  <TextBlock Text="{Binding StatusProcessCount}"
+          <!-- RUNNING STATE: 4-SLOT VITAL STRIP + 2x2 SPARKLINE CARDS + QUIET ENV STRIP -->
+          <StackPanel x:Name="StatusLiveDashboardPanel"
+                      IsVisible="{Binding ShowStatusLiveDashboard}"
+                      Spacing="12">
+            <!-- Compact 4-Slot Hairline Vital Strip -->
+            <Border Background="{DynamicResource MainBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="9">
+              <Grid ColumnDefinitions="*,1,*,1,*,1,1.2*">
+                <StackPanel Grid.Column="0" Spacing="3" Margin="10,10">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Activity"
+                                      IconSize="12.5"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesMetricProcesses, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock x:Name="StatusVitalProcessesValue"
+                             Text="{Binding StatusProcessesDisplay}"
+                             ToolTip.Tip="{Binding StatusProcessesDisplay}"
                              FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="22"
+                             FontSize="17"
                              FontWeight="SemiBold"
                              Foreground="{DynamicResource InkBrush}"
-                             IsVisible="{Binding ShowStatusKpiValues}" />
-                </Panel>
-              </StackPanel>
-              <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
 
-              <StackPanel Grid.Column="2" Spacing="4" Margin="16,13">
-                <TextBlock Text="{Binding SandboxesKpiFiles, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12"
-                           Foreground="{DynamicResource InkSecondaryBrush}" />
-                <Panel MinHeight="28">
-                  <Border Classes="SkeletonBlock Pulse"
-                          Width="48"
-                          Height="22"
-                          Margin="0,3,0,2"
-                          HorizontalAlignment="Left"
-                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
-                  <TextBlock Text="{Binding StatusFileCount}"
+                <StackPanel Grid.Column="2" Spacing="3" Margin="10,10">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Monitor"
+                                      IconSize="12.5"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesMetricWindows, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock x:Name="StatusVitalWindowsValue"
+                             Text="{Binding StatusWindowsDisplay}"
+                             ToolTip.Tip="{Binding StatusWindowsDisplay}"
                              FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="22"
+                             FontSize="17"
                              FontWeight="SemiBold"
                              Foreground="{DynamicResource InkBrush}"
-                             IsVisible="{Binding ShowStatusKpiValues}" />
-                </Panel>
-              </StackPanel>
-              <Border Grid.Column="3" Background="{DynamicResource LineBrush}" />
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <Border Grid.Column="3" Background="{DynamicResource LineBrush}" />
 
-              <StackPanel Grid.Column="4" Spacing="4" Margin="16,13">
-                <TextBlock Text="{Binding SandboxesKpiRegistry, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12"
-                           Foreground="{DynamicResource InkSecondaryBrush}" />
-                <Panel MinHeight="28">
-                  <Border Classes="SkeletonBlock Pulse"
-                          Width="44"
-                          Height="22"
-                          Margin="0,3,0,2"
-                          HorizontalAlignment="Left"
-                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
-                  <TextBlock Text="{Binding StatusRegistryCount}"
+                <StackPanel Grid.Column="4" Spacing="3" Margin="10,10">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Globe"
+                                      IconSize="12.5"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesMetricConnections, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock x:Name="StatusVitalConnectionsValue"
+                             Text="{Binding StatusConnectionsDisplay}"
+                             ToolTip.Tip="{Binding StatusConnectionsDisplay}"
                              FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="22"
+                             FontSize="17"
                              FontWeight="SemiBold"
                              Foreground="{DynamicResource InkBrush}"
-                             IsVisible="{Binding ShowStatusKpiValues}" />
-                </Panel>
-              </StackPanel>
-              <Border Grid.Column="5" Background="{DynamicResource LineBrush}" />
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <Border Grid.Column="5" Background="{DynamicResource LineBrush}" />
 
-              <StackPanel Grid.Column="6" Spacing="4" Margin="16,13">
-                <TextBlock Text="{Binding SandboxesKpiNetwork, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12"
-                           Foreground="{DynamicResource InkSecondaryBrush}" />
-                <Panel MinHeight="28">
-                  <Border Classes="SkeletonBlock Pulse"
-                          Width="40"
-                          Height="22"
-                          Margin="0,3,0,2"
-                          HorizontalAlignment="Left"
-                          IsVisible="{Binding ShowStatusTelemetrySkeleton}" />
-                  <TextBlock Text="{Binding StatusNetworkCount}"
+                <StackPanel Grid.Column="6" Spacing="3" Margin="10,10">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Clock"
+                                      IconSize="12.5"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesMetricUptime, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                  <TextBlock x:Name="StatusVitalUptimeValue"
+                             Text="{Binding StatusUptimeDisplay}"
+                             ToolTip.Tip="{Binding StatusUptimeDisplay}"
                              FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="22"
+                             FontSize="15"
                              FontWeight="SemiBold"
                              Foreground="{DynamicResource InkBrush}"
-                             IsVisible="{Binding ShowStatusKpiValues}" />
-                </Panel>
-              </StackPanel>
-            </Grid>
-          </Border>
+                             TextTrimming="CharacterEllipsis"
+                             Margin="0,1.5,0,0" />
+                </StackPanel>
+              </Grid>
+            </Border>
 
-          <!-- Compact Process Tree Card -->
-          <Border Background="{DynamicResource MainBgBrush}"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="1"
-                  CornerRadius="9">
-            <StackPanel Spacing="0">
-              <Border Background="{DynamicResource SubtleBgBrush}"
+            <!-- 2x2 Minimal Sparkline Cards -->
+            <Grid ColumnDefinitions="*,12,*" RowDefinitions="Auto,12,Auto">
+              <!-- CPU Card -->
+              <Border Grid.Row="0"
+                      Grid.Column="0"
+                      Background="{DynamicResource MainBgBrush}"
                       BorderBrush="{DynamicResource LineBrush}"
-                      BorderThickness="0,0,0,1"
-                      CornerRadius="8,8,0,0"
-                      Padding="14,10">
-                <TextBlock Text="{Binding SandboxesProcessTreeTitle, Source={x:Static loc:Loc.Instance}}"
-                           FontSize="12.5"
-                           FontWeight="SemiBold"
-                           Foreground="{DynamicResource InkSecondaryBrush}" />
+                      BorderThickness="1"
+                      CornerRadius="9"
+                      Padding="13,11">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Cpu"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding SandboxesMetricCpu, Source={x:Static loc:Loc.Instance}}"
+                                 FontSize="12"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding StatusCpuSecondaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               HorizontalAlignment="Right"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="4,0,0,0"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding StatusCpuPrimaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="19"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding #CpuSparkline.HoverReadout}"
+                               IsVisible="{Binding #CpuSparkline.HasHoverReadout}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               VerticalAlignment="Bottom"
+                               Margin="6,0,0,2" />
+                  </Grid>
+                  <controls:SparklineChart x:Name="CpuSparkline"
+                                           Height="52"
+                                           Values="{Binding StatusCpuSeries}"
+                                           DataVersion="{Binding StatusSparklineDataVersion}"
+                                           MaxValue="100"
+                                           StrokeBrush="{DynamicResource AccentTextBrush}"
+                                           SecondaryStrokeBrush="{DynamicResource InkMutedBrush}"
+                                           GuideBrush="{DynamicResource LineBrush}"
+                                           CursorBrush="{DynamicResource LineStrongBrush}"
+                                           PointFillBrush="{DynamicResource MainBgBrush}"
+                                           HoverFormatter="{Binding CpuHoverFormatter}" />
+                </StackPanel>
               </Border>
 
-              <!-- 4-Row Indented Process Tree Skeleton (Fluid Grid Matches Real Rows Down to 820x560) -->
-              <StackPanel x:Name="StatusProcessTreeSkeleton"
-                          Classes="SkeletonGroup"
-                          ClipToBounds="True"
-                          IsVisible="{Binding ShowStatusTelemetrySkeleton}">
-                <Border Padding="14,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" VerticalAlignment="Center">
-                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
-                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="108" Height="11" />
-                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="42" Height="10" />
-                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
-                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,36,0" />
-                    </Border>
+              <!-- Memory Card -->
+              <Border Grid.Row="0"
+                      Grid.Column="2"
+                      Background="{DynamicResource MainBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1"
+                      CornerRadius="9"
+                      Padding="13,11">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="Layers"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding SandboxesMetricMemory, Source={x:Static loc:Loc.Instance}}"
+                                 FontSize="12"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding StatusMemorySecondaryText}"
+                               ToolTip.Tip="{Binding StatusMemorySecondaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               HorizontalAlignment="Right"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="4,0,0,0"
+                               VerticalAlignment="Center" />
                   </Grid>
-                </Border>
-                <Border Padding="14,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" Margin="18,0,0,0" VerticalAlignment="Center">
-                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
-                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="96" Height="11" />
-                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="38" Height="10" />
-                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
-                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,64,0" />
-                    </Border>
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding StatusMemoryPrimaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="19"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding #MemorySparkline.HoverReadout}"
+                               IsVisible="{Binding #MemorySparkline.HasHoverReadout}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               VerticalAlignment="Bottom"
+                               Margin="6,0,0,2" />
                   </Grid>
-                </Border>
-                <Border Padding="14,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
-                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" Margin="36,0,0,0" VerticalAlignment="Center">
-                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
-                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="116" Height="11" />
-                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="44" Height="10" />
-                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
-                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,48,0" />
-                    </Border>
+                  <controls:SparklineChart x:Name="MemorySparkline"
+                                           Height="52"
+                                           Values="{Binding StatusMemoryPercentSeries}"
+                                           DataVersion="{Binding StatusSparklineDataVersion}"
+                                           MaxValue="100"
+                                           StrokeBrush="{DynamicResource AccentTextBrush}"
+                                           SecondaryStrokeBrush="{DynamicResource InkMutedBrush}"
+                                           GuideBrush="{DynamicResource LineBrush}"
+                                           CursorBrush="{DynamicResource LineStrongBrush}"
+                                           PointFillBrush="{DynamicResource MainBgBrush}"
+                                           HoverFormatter="{Binding MemoryHoverFormatter}" />
+                </StackPanel>
+              </Border>
+
+              <!-- Network Card -->
+              <Border Grid.Row="2"
+                      Grid.Column="0"
+                      Background="{DynamicResource MainBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1"
+                      CornerRadius="9"
+                      Padding="13,11">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="ArrowUpDown"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding SandboxesMetricNetwork, Source={x:Static loc:Loc.Instance}}"
+                                 FontSize="12"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding StatusNetworkSecondaryText}"
+                               ToolTip.Tip="{Binding StatusNetworkSecondaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               HorizontalAlignment="Right"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="4,0,0,0"
+                               VerticalAlignment="Center" />
                   </Grid>
-                </Border>
-                <Border Padding="14,10">
-                  <Grid ColumnDefinitions="Auto,Auto,Auto,*" ColumnSpacing="8" Margin="18,0,0,0" VerticalAlignment="Center">
-                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" />
-                    <Border Grid.Column="1" Classes="SkeletonBlock" Width="88" Height="11" />
-                    <Border Grid.Column="2" Classes="SkeletonBlock" Width="40" Height="10" />
-                    <Border Grid.Column="3" ClipToBounds="True" Margin="4,0,0,0">
-                      <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,28,0" />
-                    </Border>
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding StatusNetworkPrimaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,2,0,1" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding #NetworkSparkline.HoverReadout}"
+                               IsVisible="{Binding #NetworkSparkline.HasHoverReadout}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               VerticalAlignment="Bottom"
+                               Margin="6,0,0,2" />
                   </Grid>
-                </Border>
+                  <controls:SparklineChart x:Name="NetworkSparkline"
+                                           Height="52"
+                                           Values="{Binding StatusNetworkRxSeries}"
+                                           SecondaryValues="{Binding StatusNetworkTxSeries}"
+                                           DataVersion="{Binding StatusSparklineDataVersion}"
+                                           MaxValue="0"
+                                           MinAutoScale="16384"
+                                           StrokeBrush="{DynamicResource AccentTextBrush}"
+                                           SecondaryStrokeBrush="{DynamicResource InkMutedBrush}"
+                                           GuideBrush="{DynamicResource LineBrush}"
+                                           CursorBrush="{DynamicResource LineStrongBrush}"
+                                           PointFillBrush="{DynamicResource MainBgBrush}"
+                                           HoverFormatter="{Binding NetworkHoverFormatter}" />
+                </StackPanel>
+              </Border>
+
+              <!-- Disk Card -->
+              <Border Grid.Row="2"
+                      Grid.Column="2"
+                      Background="{DynamicResource MainBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1"
+                      CornerRadius="9"
+                      Padding="13,11">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="Auto,*">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <controls:SvgIcon Kind="HardDrive"
+                                        IconSize="13.5"
+                                        Foreground="{DynamicResource InkSecondaryBrush}"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding SandboxesMetricDisk, Source={x:Static loc:Loc.Instance}}"
+                                 FontSize="12"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding StatusDiskSecondaryText}"
+                               ToolTip.Tip="{Binding StatusDiskSecondaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               HorizontalAlignment="Right"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="4,0,0,0"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding StatusDiskPrimaryText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,2,0,1" />
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding #DiskSparkline.HoverReadout}"
+                               IsVisible="{Binding #DiskSparkline.HasHoverReadout}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource AccentTextBrush}"
+                               VerticalAlignment="Bottom"
+                               Margin="6,0,0,2" />
+                  </Grid>
+                  <controls:SparklineChart x:Name="DiskSparkline"
+                                           Height="52"
+                                           Values="{Binding StatusDiskIoSeries}"
+                                           DataVersion="{Binding StatusSparklineDataVersion}"
+                                           MaxValue="0"
+                                           MinAutoScale="65536"
+                                           StrokeBrush="{DynamicResource AccentTextBrush}"
+                                           SecondaryStrokeBrush="{DynamicResource InkMutedBrush}"
+                                           GuideBrush="{DynamicResource LineBrush}"
+                                           CursorBrush="{DynamicResource LineStrongBrush}"
+                                           PointFillBrush="{DynamicResource MainBgBrush}"
+                                           HoverFormatter="{Binding DiskHoverFormatter}" />
+                </StackPanel>
+              </Border>
+            </Grid>
+
+            <!-- Quiet Responsive Environment Strip -->
+            <WrapPanel Orientation="Horizontal" Margin="2,2,0,0">
+              <StackPanel Orientation="Horizontal"
+                          Spacing="5"
+                          Margin="0,0,16,6"
+                          VerticalAlignment="Center"
+                          IsVisible="{Binding HasStatusGuestDiskFree}">
+                <controls:SvgIcon Kind="HardDrive"
+                                  IconSize="12.5"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  VerticalAlignment="Center" />
+                <TextBlock Text="{Binding StatusGuestDiskFreeText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
               </StackPanel>
 
-              <TextBlock Text="{Binding SandboxesProcessTreeEmpty, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13"
-                         Foreground="{DynamicResource InkMutedBrush}"
-                         Padding="14,22"
-                         IsVisible="{Binding ShowStatusProcessTreeEmpty}" />
+              <StackPanel Orientation="Horizontal"
+                          Spacing="5"
+                          Margin="0,0,16,6"
+                          VerticalAlignment="Center">
+                <controls:SvgIcon Kind="{Binding StatusNetworkEnvIcon}"
+                                  IconSize="12.5"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  VerticalAlignment="Center" />
+                <TextBlock Text="{Binding StatusNetworkEnvText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
 
-              <ItemsControl ItemsSource="{Binding StatusProcessTree}"
-                            IsVisible="{Binding ShowStatusProcessTreeList}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:StatusProcessTreeRowItem">
-                    <Border Padding="14,9"
-                            BorderBrush="{DynamicResource LineBrush}"
-                            BorderThickness="0,0,0,1">
-                      <Grid ColumnDefinitions="Auto,Auto,Auto,*" Margin="{Binding IndentMargin}">
-                        <Ellipse Grid.Column="0"
-                                 Classes="StatusDot"
-                                 Classes.On="{Binding IsAlive}"
-                                 Classes.Off="{Binding IsExited}"
-                                 Margin="0,0,7,0"
-                                 VerticalAlignment="Center" />
-                        <Panel Grid.Column="1"
-                               Width="16"
-                               Height="16"
-                               Margin="0,0,7,0"
-                               VerticalAlignment="Center">
-                          <Image Source="{Binding IconBitmap}"
-                                 Width="16"
-                                 Height="16"
-                                 Stretch="Uniform"
-                                 RenderOptions.BitmapInterpolationMode="HighQuality"
-                                 IsVisible="{Binding HasIcon}" />
-                          <controls:SvgIcon Kind="Box"
-                                            IconSize="14"
-                                            Foreground="{DynamicResource InkMutedBrush}"
-                                            HorizontalAlignment="Center"
-                                            VerticalAlignment="Center"
-                                            IsVisible="{Binding HasNoIcon}" />
-                        </Panel>
-                        <StackPanel Grid.Column="2"
-                                    Orientation="Horizontal"
-                                    Spacing="8"
-                                    Margin="0,0,12,0"
-                                    VerticalAlignment="Center">
-                          <TextBlock Text="{Binding ImageName}"
-                                     FontSize="13"
-                                     FontWeight="Medium"
-                                     Foreground="{DynamicResource InkBrush}"
-                                     VerticalAlignment="Center" />
-                          <TextBlock Text="{Binding PidText}"
-                                     FontFamily="{StaticResource MonoFontFamily}"
-                                     FontSize="11.5"
-                                     Foreground="{DynamicResource InkMutedBrush}"
-                                     VerticalAlignment="Center" />
-                        </StackPanel>
-                        <TextBlock Grid.Column="3"
-                                   Text="{Binding CommandLineDisplay}"
-                                   FontFamily="{StaticResource MonoFontFamily}"
-                                   FontSize="11.5"
-                                   Foreground="{DynamicResource InkSecondaryBrush}"
-                                   TextTrimming="CharacterEllipsis"
-                                   VerticalAlignment="Center"
-                                   IsVisible="{Binding HasCommandLine}" />
-                      </Grid>
-                    </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-            </StackPanel>
-          </Border>
+              <StackPanel Orientation="Horizontal"
+                          Spacing="5"
+                          Margin="0,0,16,6"
+                          VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Zap"
+                                  IconSize="12.5"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  VerticalAlignment="Center" />
+                <TextBlock Text="{Binding StatusGpuEnvText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+
+              <StackPanel Orientation="Horizontal"
+                          Spacing="5"
+                          Margin="0,0,0,6"
+                          VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Folder"
+                                  IconSize="12.5"
+                                  Foreground="{DynamicResource InkMutedBrush}"
+                                  VerticalAlignment="Center" />
+                <TextBlock Text="{Binding StatusSharesEnvText}"
+                           FontSize="12"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </WrapPanel>
+          </StackPanel>
+
+          <!-- STOPPED / HIBERNATED STATE: 3-COLUMN STATIC SUMMARY + STORAGE BREAKDOWN -->
+          <StackPanel x:Name="StatusStaticSummaryPanel"
+                      IsVisible="{Binding ShowStatusStaticSummary}"
+                      Spacing="12">
+            <Border Background="{DynamicResource MainBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="9">
+              <Grid ColumnDefinitions="*,1,*,1,*">
+                <StackPanel Grid.Column="0" Spacing="4" Margin="14,12">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="HardDrive"
+                                      IconSize="12.5"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesStaticDiskTitle, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <TextBlock Text="{Binding StaticDiskTotalText}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="17"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding StaticDiskSubtitleText}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <Border Grid.Column="1" Background="{DynamicResource LineBrush}" />
+
+                <StackPanel Grid.Column="2" Spacing="4" Margin="14,12">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Cpu"
+                                      IconSize="12.5"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesStaticQuotaTitle, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <TextBlock Text="{Binding StaticQuotaPrimaryText}"
+                             ToolTip.Tip="{Binding StaticQuotaPrimaryText}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="15.5"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             Margin="0,1,0,0" />
+                  <TextBlock Text="{Binding StaticQuotaSubtitleText}"
+                             ToolTip.Tip="{Binding StaticQuotaSubtitleText}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <Border Grid.Column="3" Background="{DynamicResource LineBrush}" />
+
+                <StackPanel Grid.Column="4" Spacing="4" Margin="14,12">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Clock"
+                                      IconSize="12.5"
+                                      Foreground="{DynamicResource InkMutedBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesStaticLastActiveTitle, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <TextBlock Text="{Binding StaticLastActivePrimaryText}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="16"
+                             FontWeight="SemiBold"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             Margin="0,1,0,0" />
+                  <TextBlock Text="{Binding StaticLastActiveSubtitleText}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+              </Grid>
+            </Border>
+
+            <!-- Storage Breakdown Card -->
+            <Border Background="{DynamicResource MainBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="9"
+                    Padding="14,12">
+              <StackPanel Spacing="9">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding SandboxesStaticStorageBreakdownTitle, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding StaticDiskCapacityText}"
+                             IsVisible="{Binding HasStaticDiskCapacity}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkMutedBrush}"
+                             VerticalAlignment="Center" />
+                </Grid>
+
+                <controls:SegmentedBar Height="6"
+                                       PrimaryRatio="{Binding StaticDiskDiffRatio}"
+                                       SecondaryRatio="{Binding StaticDiskSnapshotsRatio}"
+                                       TertiaryRatio="{Binding StaticDiskSavedStateRatio}"
+                                       TrackBrush="{DynamicResource HoverBgBrush}"
+                                       PrimaryBrush="{DynamicResource AccentTextBrush}"
+                                       SecondaryBrush="{DynamicResource InkMutedBrush}"
+                                       TertiaryBrush="{DynamicResource DotWarnBrush}" />
+
+                <WrapPanel Orientation="Horizontal">
+                  <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,16,2" VerticalAlignment="Center">
+                    <Ellipse Width="7" Height="7" Fill="{DynamicResource AccentTextBrush}" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesStaticSandboxDiskLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding StaticSandboxDiskSizeText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkBrush}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+
+                  <StackPanel Orientation="Horizontal"
+                              Spacing="6"
+                              Margin="0,0,16,2"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding HasStaticSnapshotsStorage}">
+                    <Ellipse Width="7" Height="7" Fill="{DynamicResource InkMutedBrush}" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding StaticSnapshotsStorageLabel}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding StaticSnapshotsSizeText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkBrush}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+
+                  <StackPanel Orientation="Horizontal"
+                              Spacing="6"
+                              Margin="0,0,0,2"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding HasStaticSavedStateStorage}">
+                    <Ellipse Width="7" Height="7" Fill="{DynamicResource DotWarnBrush}" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding SandboxesStaticSavedStateLabel, Source={x:Static loc:Loc.Instance}}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding StaticSavedStateSizeText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkBrush}"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </WrapPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
         </StackPanel>
 
         <!-- TAB 1: GENERAL -->

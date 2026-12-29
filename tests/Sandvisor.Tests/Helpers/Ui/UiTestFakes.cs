@@ -21,6 +21,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     private SandvisorStateDocument _state;
     private readonly List<RunningSandboxInfo> _running = [];
     private readonly Dictionary<string, SandboxTelemetrySnapshot> _telemetryBySandboxId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SandboxRuntimeMetrics> _runtimeMetricsBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DetectionAnalysisResponse> _analysisBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DetectionReportResponse> _reportBySandboxId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SandboxTimelineResponse> _timelineBySandboxId = new(StringComparer.OrdinalIgnoreCase);
@@ -72,6 +73,11 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     public void SetTelemetry(string sandboxId, SandboxTelemetrySnapshot snapshot)
     {
         _telemetryBySandboxId[sandboxId] = snapshot;
+    }
+
+    public void SetRuntimeMetrics(string sandboxId, SandboxRuntimeMetrics metrics)
+    {
+        _runtimeMetricsBySandboxId[sandboxId] = metrics;
     }
 
     public void SetDetectionAnalysis(string sandboxId, DetectionAnalysisResponse analysis)
@@ -293,6 +299,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             IpcCommands.GetSandboxTelemetry => HandleGetSandboxTelemetry(request),
 
             IpcCommands.GetSandboxTelemetrySummary => HandleGetSandboxTelemetrySummary(request),
+
+            IpcCommands.GetSandboxRuntimeMetrics => HandleGetSandboxRuntimeMetrics(request),
 
             IpcCommands.GetTelemetryOverview => HandleGetTelemetryOverview(request),
 
@@ -866,6 +874,57 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     {
         SandboxTelemetrySnapshot snap = ResolveSnapshot(request.SandboxId ?? string.Empty);
         return new IpcResponse(request.RequestId, Success: true, TelemetrySummary: BuildSummary(snap));
+    }
+
+    private IpcResponse HandleGetSandboxRuntimeMetrics(IpcRequest request)
+    {
+        string sandboxId = request.SandboxId ?? string.Empty;
+        if (_runtimeMetricsBySandboxId.TryGetValue(sandboxId, out SandboxRuntimeMetrics? configured))
+        {
+            return new IpcResponse(request.RequestId, Success: true, RuntimeMetrics: configured);
+        }
+
+        RunningSandboxInfo? running = _running.FirstOrDefault(r =>
+            string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+        SandboxProfile? profile = _state.Sandboxes.FirstOrDefault(s =>
+            string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase));
+
+        int cores = profile?.Resources.ProcessorCount ?? _state.Settings.DefaultProcessorCount;
+        int memMb = profile?.Resources.MemoryLimitMb ?? _state.Settings.DefaultMemoryLimitMb;
+        long activeDisk = profile?.FileSizeBytes ?? (running is not null ? 1_480_000_000L : 0L);
+        long snapshotsBytes = profile?.Snapshots.Sum(s => s.FileSizeBytes ?? 0L) ?? 0L;
+        long savedStateBytes = profile?.SavedStateFileSizeBytes ?? 0L;
+
+        bool isRunning = running is not null;
+        var metrics = new SandboxRuntimeMetrics(
+            SandboxId: sandboxId,
+            IsRunning: isRunning,
+            SampledAtUtc: DateTimeOffset.UtcNow,
+            StartedAtUtc: running?.StartedAtUtc,
+            ProcessorCount: Math.Max(1, cores),
+            MemoryLimitMb: Math.Max(512, memMb),
+            CpuPercent: isRunning ? 18.0 : null,
+            MemoryUsedBytes: isRunning ? (ulong)Math.Max(512, memMb) * 1024UL * 1024UL * 45UL / 100UL : null,
+            MemoryTotalBytes: isRunning ? (ulong)Math.Max(512, memMb) * 1024UL * 1024UL : null,
+            ActiveProcessCount: running?.ActiveProcessCount ?? 0,
+            TotalOsProcessCount: isRunning ? 74 : null,
+            ActiveWindowCount: running?.ActiveWindowCount ?? 0,
+            ActiveNetworkConnections: isRunning ? (running!.NetworkMode == NetworkIsolationMode.AirGapped ? 0 : 12) : null,
+            NetworkRxBytesPerSec: isRunning ? (running!.NetworkMode == NetworkIsolationMode.AirGapped ? 0.0 : 1_250_000.0) : null,
+            NetworkTxBytesPerSec: isRunning ? (running!.NetworkMode == NetworkIsolationMode.AirGapped ? 0.0 : 86_000.0) : null,
+            NetworkTotalRxBytes: isRunning ? 128_000_000UL : null,
+            NetworkTotalTxBytes: isRunning ? 14_000_000UL : null,
+            DiskReadBytesPerSec: isRunning ? 1_800_000.0 : null,
+            DiskWriteBytesPerSec: isRunning ? 620_000.0 : null,
+            ActiveVhdxBytes: activeDisk,
+            SnapshotsTotalBytes: snapshotsBytes,
+            SavedStateBytes: savedStateBytes,
+            GuestDiskFreeBytes: isRunning ? 41_200_000_000UL : null,
+            GuestDiskTotalBytes: isRunning ? 64_000_000_000UL : null,
+            HasGuestMetrics: isRunning,
+            IsGuestMetricsSupported: true);
+
+        return new IpcResponse(request.RequestId, Success: true, RuntimeMetrics: metrics);
     }
 
     private IpcResponse HandleGetTelemetryOverview(IpcRequest request)

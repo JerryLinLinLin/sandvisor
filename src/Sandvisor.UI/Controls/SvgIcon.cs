@@ -80,6 +80,9 @@ public enum IconKind
     History,
     Move,
     Scan,
+    Cpu,
+    HardDrive,
+    ArrowUpDown,
 }
 
 /// <summary>
@@ -708,6 +711,40 @@ public sealed class SvgIcon : Control
                     "M17 3H19A2 2 0 0 1 21 5V7",
                     "M21 17V19A2 2 0 0 1 19 21H17",
                     "M7 21H5A2 2 0 0 1 3 19V17",
+                ],
+                [],
+                []),
+
+            IconKind.Cpu => new(
+                [
+                    "M15 2V4",
+                    "M15 20V22",
+                    "M2 15H4",
+                    "M2 9H4",
+                    "M20 15H22",
+                    "M20 9H22",
+                    "M9 2V4",
+                    "M9 20V22",
+                ],
+                [],
+                [new(4, 4, 16, 16, 2), new(9, 9, 6, 6, 1)]),
+
+            IconKind.HardDrive => new(
+                [
+                    "M22 12H2",
+                    "M5.45 5.11L2 12V18A2 2 0 0 0 4 20H20A2 2 0 0 0 22 18V12L18.55 5.11A2 2 0 0 0 16.76 4H7.24A2 2 0 0 0 5.45 5.11Z",
+                    "M6 16H6.01",
+                    "M10 16H10.01",
+                ],
+                [],
+                []),
+
+            IconKind.ArrowUpDown => new(
+                [
+                    "M21 16L17 20L13 16",
+                    "M17 20V4",
+                    "M3 8L7 4L11 8",
+                    "M7 4V20",
                 ],
                 [],
                 []),

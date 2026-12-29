@@ -2425,4 +2425,438 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         Assert.Equal(0, Orchestrator.RuntimeCoordinator.ActiveSandboxLockEntryCount);
         Assert.Equal(0, Orchestrator.RuntimeCoordinator.ActiveVmAdmissionCount);
     }
+
+    [Fact]
+    public async Task GetSandboxRuntimeMetricsMultiSandboxIsolationSingleFlightDeltaMathAuthAndLegacyFallback()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string localRoot = Path.Combine(TempRoot, $"metrics-orch-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(localRoot);
+
+        using var store = new SandvisorConfigStore(localRoot);
+        var hcs = new HcsComputeManager();
+        using var hcn = new HcnNetworkManager();
+        var vhdx = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdx);
+        var adminLeases = new AdminSessionLeaseManager();
+        await using var standby = new WarmStandbyPool(store, hcs, hcn, vhdx);
+
+        Guid vmA = Guid.NewGuid();
+        Guid vmB = Guid.NewGuid();
+        Guid vmLegacy = Guid.NewGuid();
+        int callsVmA = 0;
+        int callsVmB = 0;
+        int callsVmLegacy = 0;
+        var vmASampleGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool gateVmASample = false;
+
+        int vmASampleSequence = 0;
+        GuestRuntimeMetricsSnapshot BuildVmASnapshot()
+        {
+            int seq = Interlocked.Increment(ref vmASampleSequence);
+            return seq switch
+            {
+                // Baseline sample
+                1 => new GuestRuntimeMetricsSnapshot(
+                    CpuIdleTicks: 1000,
+                    CpuKernelTicks: 2000,
+                    CpuUserTicks: 500,
+                    MemoryUsedBytes: 2UL * 1024 * 1024 * 1024,
+                    MemoryTotalBytes: 4UL * 1024 * 1024 * 1024,
+                    TotalOsProcessCount: 82,
+                    ActiveNetworkConnections: 9,
+                    GuestDiskFreeBytes: 40UL * 1024 * 1024 * 1024,
+                    GuestDiskTotalBytes: 64UL * 1024 * 1024 * 1024,
+                    DiskReadBytesTotal: 10_000_000,
+                    DiskWriteBytesTotal: 2_000_000),
+                // Kernel delta = 1000 (includes idle delta = 750 -> busy kernel = 250) + user delta = 250 => 500 / 1250 = 40.0%
+                2 => new GuestRuntimeMetricsSnapshot(
+                    CpuIdleTicks: 1750,
+                    CpuKernelTicks: 3000,
+                    CpuUserTicks: 750,
+                    MemoryUsedBytes: 2_200_000_000UL,
+                    MemoryTotalBytes: 4UL * 1024 * 1024 * 1024,
+                    TotalOsProcessCount: 85,
+                    ActiveNetworkConnections: 11,
+                    GuestDiskFreeBytes: 39UL * 1024 * 1024 * 1024,
+                    GuestDiskTotalBytes: 64UL * 1024 * 1024 * 1024,
+                    DiskReadBytesTotal: 15_000_000,
+                    DiskWriteBytesTotal: 4_000_000),
+                // Hostile / buggy guest sample: idleDelta > kernelDelta, used > total, huge process count
+                _ => new GuestRuntimeMetricsSnapshot(
+                    CpuIdleTicks: 5000,
+                    CpuKernelTicks: 3100,
+                    CpuUserTicks: 800,
+                    MemoryUsedBytes: 99UL * 1024 * 1024 * 1024,
+                    MemoryTotalBytes: 4UL * 1024 * 1024 * 1024,
+                    TotalOsProcessCount: 500_000,
+                    ActiveNetworkConnections: 500_000,
+                    GuestDiskFreeBytes: 999UL * 1024 * 1024 * 1024,
+                    GuestDiskTotalBytes: 64UL * 1024 * 1024 * 1024,
+                    DiskReadBytesTotal: 1,
+                    DiskWriteBytesTotal: 1),
+            };
+        }
+
+        byte[] keyA = HvSocketChannelAuth.CreateSessionKey();
+        byte[] keyB = HvSocketChannelAuth.CreateSessionKey();
+        byte[] keyLegacy = HvSocketChannelAuth.CreateSessionKey();
+
+        async Task<Stream> ConnectSyntheticGuestAsync(Guid vmGuid, CancellationToken token)
+        {
+            byte[] key = vmGuid == vmA ? keyA : (vmGuid == vmB ? keyB : keyLegacy);
+            (Stream clientStream, Stream serverStream) = CreateInMemoryBidirectionalStreamPair();
+
+            _ = Task.Run(async () =>
+            {
+                await using Stream s = serverStream;
+                bool authed = await HvSocketChannelAuth.AuthenticateServerAsync(
+                    s, key, HvSocketAuthChannel.Control, cancellationToken: token);
+                if (!authed)
+                {
+                    return;
+                }
+
+                GuestControlRequest? req = await IpcFraming.ReceiveAsync(
+                    s, SandvisorIpcJsonContext.Default.GuestControlRequest, token);
+                if (req is null)
+                {
+                    return;
+                }
+
+                GuestControlResponse reply;
+                if (vmGuid == vmA)
+                {
+                    Interlocked.Increment(ref callsVmA);
+                    if (Volatile.Read(ref gateVmASample))
+                    {
+                        await vmASampleGate.Task.WaitAsync(token);
+                    }
+
+                    reply = new GuestControlResponse(
+                        req.RequestId,
+                        Success: true,
+                        AgentInstanceId: "agent-a-v1",
+                        SupportsRuntimeMetrics: true,
+                        RuntimeMetrics: BuildVmASnapshot());
+                }
+                else if (vmGuid == vmB)
+                {
+                    Interlocked.Increment(ref callsVmB);
+                    reply = new GuestControlResponse(
+                        req.RequestId,
+                        Success: true,
+                        AgentInstanceId: "agent-b-v1",
+                        SupportsRuntimeMetrics: true,
+                        RuntimeMetrics: BuildVmASnapshot());
+                }
+                else
+                {
+                    Interlocked.Increment(ref callsVmLegacy);
+                    reply = new GuestControlResponse(
+                        req.RequestId,
+                        Success: false,
+                        ErrorMessage: "Unsupported guest control command 'GetRuntimeMetrics'.");
+                }
+
+                await IpcFraming.SendAsync(s, reply, SandvisorIpcJsonContext.Default.GuestControlResponse, token);
+            }, CancellationToken.None);
+
+            return clientStream;
+        }
+
+        var guestClient = new GuestControlClient(logger: null, customStreamConnector: ConnectSyntheticGuestAsync);
+        guestClient.RegisterVmSessionKey(vmA, keyA);
+        guestClient.RegisterVmSessionKey(vmB, keyB);
+        guestClient.RegisterVmSessionKey(vmLegacy, keyLegacy);
+
+        await using var orchestrator = new SandboxOrchestrator(
+            store,
+            hcs,
+            hcn,
+            vhdx,
+            baseImageBuilder,
+            standby,
+            templateProvisioningHook: null,
+            adminSessionLeaseManager: adminLeases,
+            guestControlClient: guestClient);
+
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
+        var ownerCaller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: false);
+        var otherUserCaller = new CallerIdentityInfo(Environment.ProcessId + 99, "S-1-5-21-1000-2000-3000-9999", IsElevatedAdmin: false);
+        var adminCaller = new CallerIdentityInfo(Environment.ProcessId, ownerSid, IsElevatedAdmin: true);
+
+        string vhdxA = Path.Combine(localRoot, "sb-a.vhdx");
+        await File.WriteAllBytesAsync(vhdxA, new byte[4096], ct);
+        string stoppedVhdx = Path.Combine(localRoot, "sb-stopped.vhdx");
+        string stoppedVmrs = Path.Combine(localRoot, "sb-stopped.vmrs");
+        await File.WriteAllBytesAsync(stoppedVhdx, new byte[8192], ct);
+        await File.WriteAllBytesAsync(stoppedVmrs, new byte[16384], ct);
+
+        await store.UpsertSandboxAsync(
+            new SandboxProfile(
+                Id: "sb-stopped",
+                Name: "Stopped Hibernated Box",
+                TemplateId: "tpl-1",
+                LifecycleMode: LifecycleMode.Persistent,
+                ActiveVhdxPath: stoppedVhdx,
+                SavedStateFilePath: stoppedVmrs,
+                Resources: new ResourceQuotaSettings(ProcessorCount: 6, MemoryLimitMb: 6144),
+                Gpu: new GpuSettings(GpuMode.Disabled),
+                Network: new NetworkProfileConfig(NetworkIsolationMode.InternetOnly),
+                Redirection: new DeviceRedirectionSettings(),
+                SharedFolders: [],
+                Snapshots: [],
+                BorderAccentHex: "#0066CC",
+                PinnedOnHome: false,
+                CreatedAtUtc: DateTimeOffset.UtcNow,
+                LastUsedAtUtc: DateTimeOffset.UtcNow,
+                OwnerSid: ownerSid),
+            ct);
+
+        using var hA = new SafeHcsSystemHandle();
+        using var hB = new SafeHcsSystemHandle();
+        using var hLegacy = new SafeHcsSystemHandle();
+        using var hMaint = new SafeHcsSystemHandle();
+        await using var tA = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(Stream.Null), [Environment.ProcessId]);
+        await using var tB = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(Stream.Null), [Environment.ProcessId]);
+        await using var tL = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(Stream.Null), [Environment.ProcessId]);
+        await using var tM = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(Stream.Null), [Environment.ProcessId]);
+
+        DateTimeOffset initialBootUtc = DateTimeOffset.UtcNow.AddMinutes(-30);
+        DateTimeOffset currentBootUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        ActiveSandboxSession CreateSession(string id, Guid vmId, SafeHcsSystemHandle h, LoopbackHvSocketTunnel t, NetworkIsolationMode netMode, string agentId, bool isMaint = false)
+        {
+            var s = new ActiveSandboxSession(
+                sandboxId: id,
+                computeSystemId: vmId.ToString("D"),
+                runtimeVmId: vmId,
+                name: id,
+                templateId: "tpl-1",
+                lifecycleMode: LifecycleMode.Ephemeral,
+                vhdxPath: vhdxA,
+                vmgsPath: Path.Combine(localRoot, $"{id}.vmgs"),
+                systemHandle: h,
+                rdpTunnel: t,
+                networkEndpoint: null,
+                effectiveNetwork: new NetworkProfileConfig(netMode),
+                borderAccentHex: "#0066CC",
+                guestUsername: "admin",
+                protectedPasswordBase64: string.Empty,
+                ownerSid: ownerSid,
+                isTemplateMaintenance: isMaint,
+                maintenanceTemplateId: isMaint ? "tpl-1" : null,
+                hasPlan9Device: false,
+                canSaveVmState: false,
+                initialProfileMounts: null,
+                initialExtraShares: null,
+                initialState: SandboxInstanceState.Running,
+                startedAtUtc: currentBootUtc,
+                initialSessionStartedAtUtc: initialBootUtc);
+            s.LastKnownAgentInstanceId = agentId;
+            return s;
+        }
+
+        ActiveSandboxSession sessionA = CreateSession("sb-a", vmA, hA, tA, NetworkIsolationMode.AirGapped, "agent-a-v1");
+        ActiveSandboxSession sessionB = CreateSession("sb-b", vmB, hB, tB, NetworkIsolationMode.InternetOnly, "agent-b-v1");
+        ActiveSandboxSession sessionLegacy = CreateSession("sb-legacy", vmLegacy, hLegacy, tL, NetworkIsolationMode.AirGapped, "agent-old-v1");
+        ActiveSandboxSession sessionMaint = CreateSession("maint-tpl-1", Guid.NewGuid(), hMaint, tM, NetworkIsolationMode.InternetOnly, "agent-maint-v1", isMaint: true);
+
+        orchestrator.RuntimeCoordinator.RegisterRunningSessionInternal(sessionA);
+        orchestrator.RuntimeCoordinator.RegisterRunningSessionInternal(sessionB);
+        orchestrator.RuntimeCoordinator.RegisterRunningSessionInternal(sessionLegacy);
+        orchestrator.RuntimeCoordinator.RegisterRunningSessionInternal(sessionMaint);
+
+        // 1. Multi-sandbox isolation + single-flight deduplication + caller cancellation isolation.
+        Volatile.Write(ref gateVmASample, true);
+        using var caller1Cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task<IpcResponse> req1 = orchestrator.HandleRequestAsync(
+            new IpcRequest("m-1", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-a"),
+            ownerCaller,
+            caller1Cts.Token);
+        Task<IpcResponse> req2 = orchestrator.HandleRequestAsync(
+            new IpcRequest("m-2", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-a"),
+            ownerCaller,
+            ct);
+
+        await Task.Delay(60, ct);
+        caller1Cts.Cancel();
+        vmASampleGate.TrySetResult(true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => req1);
+        IpcResponse baselineResp = await req2;
+
+        Assert.True(baselineResp.Success, baselineResp.ErrorMessage);
+        Assert.NotNull(baselineResp.RuntimeMetrics);
+        Assert.Equal(1, Volatile.Read(ref callsVmA));
+        Assert.Equal(0, Volatile.Read(ref callsVmB));      // Multi-sandbox O(1): sb-b untouched!
+        Assert.Equal(0, Volatile.Read(ref callsVmLegacy)); // Multi-sandbox O(1): sb-legacy untouched!
+        Assert.Null(baselineResp.RuntimeMetrics.CpuPercent); // Baseline sample 0
+        Assert.Equal(currentBootUtc, baselineResp.RuntimeMetrics.StartedAtUtc); // CurrentBootStartedAtUtc, not pre-reboot InitialSessionStartedAtUtc
+        Assert.Equal(82, baselineResp.RuntimeMetrics.TotalOsProcessCount);
+        Assert.Equal(0, baselineResp.RuntimeMetrics.ActiveNetworkConnections); // AirGapped forced to 0
+        Assert.Equal(4096L, baselineResp.RuntimeMetrics.ActiveVhdxBytes);
+
+        // 2. Second sample (after > 500ms initial-delta bypass) verifies exact kernel-includes-idle CPU formula (40.0%).
+        Volatile.Write(ref gateVmASample, false);
+        await Task.Delay(550, ct);
+        IpcResponse secondResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-3", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-a"),
+            ownerCaller,
+            ct);
+        Assert.True(secondResp.Success);
+        Assert.NotNull(secondResp.RuntimeMetrics?.CpuPercent);
+        Assert.InRange(secondResp.RuntimeMetrics.CpuPercent.Value, 39.5, 40.5);
+        Assert.True(secondResp.RuntimeMetrics.DiskReadBytesPerSec > 0);
+
+        // 3. Cached within 1000ms -> zero extra HvSocket RPCs.
+        IpcResponse cachedResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-4", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-a"),
+            ownerCaller,
+            ct);
+        Assert.True(cachedResp.Success);
+        Assert.Equal(2, Volatile.Read(ref callsVmA));
+
+        // 4. Hostile guest values clamped safely (after 1050ms cache expiry).
+        await Task.Delay(1050, ct);
+        IpcResponse hostileResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-5", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-a"),
+            ownerCaller,
+            ct);
+        Assert.True(hostileResp.Success);
+        Assert.NotNull(hostileResp.RuntimeMetrics);
+        Assert.Equal(0.0, hostileResp.RuntimeMetrics.CpuPercent);
+        Assert.Equal(hostileResp.RuntimeMetrics.MemoryTotalBytes, hostileResp.RuntimeMetrics.MemoryUsedBytes);
+        Assert.Equal(100_000, hostileResp.RuntimeMetrics.TotalOsProcessCount);
+        Assert.Equal(0, hostileResp.RuntimeMetrics.ActiveNetworkConnections);
+        Assert.Equal(hostileResp.RuntimeMetrics.GuestDiskTotalBytes, hostileResp.RuntimeMetrics.GuestDiskFreeBytes);
+
+        // 5. Legacy GuestAgent unsupported-command latch skips subsequent HvSocket RPCs until AgentInstanceId changes.
+        IpcResponse legacy1 = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-6", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-legacy"),
+            ownerCaller,
+            ct);
+        Assert.True(legacy1.Success);
+        Assert.NotNull(legacy1.RuntimeMetrics);
+        Assert.False(legacy1.RuntimeMetrics.HasGuestMetrics);
+        Assert.False(legacy1.RuntimeMetrics.IsGuestMetricsSupported);
+        Assert.Equal(1, Volatile.Read(ref callsVmLegacy));
+
+        await Task.Delay(1050, ct);
+        IpcResponse legacy2 = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-7", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-legacy"),
+            ownerCaller,
+            ct);
+        Assert.True(legacy2.Success);
+        Assert.False(legacy2.RuntimeMetrics!.IsGuestMetricsSupported);
+        Assert.Equal(1, Volatile.Read(ref callsVmLegacy)); // Latched — zero extra RPC!
+
+        // Changing AgentInstanceId (hot-update/restart) resets capability latch.
+        sessionLegacy.LastKnownAgentInstanceId = "agent-new-v2";
+        Assert.Null(sessionLegacy.TryGetCachedSupportsRuntimeMetrics());
+
+        // 6. Owner-SID & Template Maintenance authorization enforcement.
+        IpcResponse unauthorizedRunning = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-8", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-a"),
+            otherUserCaller,
+            ct);
+        Assert.False(unauthorizedRunning.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, unauthorizedRunning.ErrorCode);
+
+        IpcResponse unauthorizedMaint = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-9", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "maint-tpl-1"),
+            ownerCaller,
+            ct);
+        Assert.False(unauthorizedMaint.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, unauthorizedMaint.ErrorCode);
+
+        IpcResponse unauthorizedStopped = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-10", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-stopped"),
+            otherUserCaller,
+            ct);
+        Assert.False(unauthorizedStopped.Success);
+        Assert.Equal(IpcErrorCodes.ElevationRequired, unauthorizedStopped.ErrorCode);
+
+        // 7. Stopped/hibernated sandbox returns real disk + saved state bytes with zero HvSocket RPCs.
+        IpcResponse stoppedResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-11", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-stopped"),
+            ownerCaller,
+            ct);
+        Assert.True(stoppedResp.Success);
+        Assert.NotNull(stoppedResp.RuntimeMetrics);
+        Assert.False(stoppedResp.RuntimeMetrics.IsRunning);
+        Assert.Equal(8192L, stoppedResp.RuntimeMetrics.ActiveVhdxBytes);
+        Assert.Equal(16384L, stoppedResp.RuntimeMetrics.SavedStateBytes);
+
+        // GetStatus populates SavedStateFileSizeBytes on SandboxProfile.
+        IpcResponse statusResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-12", IpcCommandNames.GetStatus),
+            adminCaller,
+            ct);
+        Assert.True(statusResp.Success);
+        SandboxProfile stoppedFromStatus = Assert.Single(statusResp.State!.Sandboxes, s => s.Id == "sb-stopped");
+        Assert.Equal(8192L, stoppedFromStatus.FileSizeBytes);
+        Assert.Equal(16384L, stoppedFromStatus.SavedStateFileSizeBytes);
+
+        // 8. Slow guest probe exceeding the 1500ms sample budget degrades cleanly to host-only metrics
+        //    without throwing OperationCanceledException or logging ActivitySeverity.Error spam.
+        vmASampleGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref gateVmASample, true);
+        await Task.Delay(1050, ct);
+        IpcResponse degradedResp = await orchestrator.HandleRequestAsync(
+            new IpcRequest("m-13", IpcCommandNames.GetSandboxRuntimeMetrics, SandboxId: "sb-a"),
+            ownerCaller,
+            ct);
+        Volatile.Write(ref gateVmASample, false);
+        vmASampleGate.TrySetResult(true);
+
+        Assert.True(degradedResp.Success, degradedResp.ErrorMessage);
+        Assert.NotNull(degradedResp.RuntimeMetrics);
+        Assert.True(degradedResp.RuntimeMetrics.IsRunning);
+        Assert.False(degradedResp.RuntimeMetrics.HasGuestMetrics);
+        Assert.Equal(4096L, degradedResp.RuntimeMetrics.ActiveVhdxBytes);
+    }
+
+    private static (Stream ClientStream, Stream ServerStream) CreateInMemoryBidirectionalStreamPair()
+    {
+        var c2s = new System.IO.Pipelines.Pipe();
+        var s2c = new System.IO.Pipelines.Pipe();
+        return (
+            new DuplexPipeStream(s2c.Reader.AsStream(), c2s.Writer.AsStream()),
+            new DuplexPipeStream(c2s.Reader.AsStream(), s2c.Writer.AsStream()));
+    }
+
+    private sealed class DuplexPipeStream(Stream readStream, Stream writeStream) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => writeStream.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => writeStream.FlushAsync(cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) => readStream.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => readStream.ReadAsync(buffer, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => writeStream.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => writeStream.WriteAsync(buffer, cancellationToken);
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                writeStream.Dispose();
+                readStream.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            await writeStream.DisposeAsync().ConfigureAwait(false);
+            await readStream.DisposeAsync().ConfigureAwait(false);
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
 }
