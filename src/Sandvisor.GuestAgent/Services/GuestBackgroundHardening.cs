@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Security;
 using System.Security.Cryptography;
@@ -33,6 +34,7 @@ internal static class GuestBackgroundHardening
     private const string FirewallServiceName = "MpsSvc";
     private const string SeBackupPrivilegeName = "SeBackupPrivilege";
     private const string SeRestorePrivilegeName = "SeRestorePrivilege";
+    private const string ShellAppRuntimeProcessName = "ShellAppRuntime";
 
     private static readonly Lock s_offlineHiveLock = new();
 
@@ -440,11 +442,18 @@ internal static class GuestBackgroundHardening
 
     internal static bool ApplyUserHiveHardening(
         RegistryKey userHive,
-        bool trimBackgroundServices = true)
+        bool trimBackgroundServices = true) =>
+        ApplyUserHiveHardening(userHive, trimBackgroundServices, out _);
+
+    internal static bool ApplyUserHiveHardening(
+        RegistryKey userHive,
+        bool trimBackgroundServices,
+        out bool railSnapOverlaysModified)
     {
         ArgumentNullException.ThrowIfNull(userHive);
 
         bool modified = false;
+        railSnapOverlaysModified = false;
 
         IReadOnlyList<GuestRegistryDwordPolicy> userPolicies = trimBackgroundServices
             ? GuestBackgroundOptimizationPolicy.UserProfilePolicyDwords
@@ -455,6 +464,10 @@ internal static class GuestBackgroundHardening
             if (EnsureRegistryDwordBestEffort(userHive, policy.SubKeyPath, policy.ValueName, policy.Value))
             {
                 modified = true;
+                if (IsRailSnapOverlayPolicy(policy))
+                {
+                    railSnapOverlaysModified = true;
+                }
             }
         }
 
@@ -469,6 +482,22 @@ internal static class GuestBackgroundHardening
         }
 
         return modified;
+    }
+
+    private static bool IsRailSnapOverlayPolicy(GuestRegistryDwordPolicy policy)
+    {
+        IReadOnlyList<GuestRegistryDwordPolicy> snapPolicies =
+            GuestBackgroundOptimizationPolicy.RailSnapOverlayUserPolicyDwords;
+        for (int i = 0; i < snapPolicies.Count; i++)
+        {
+            if (string.Equals(policy.SubKeyPath, snapPolicies[i].SubKeyPath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(policy.ValueName, snapPolicies[i].ValueName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static bool IsTamperProtectionActive(RegistryKey machineHive)
@@ -1447,7 +1476,13 @@ internal static class GuestBackgroundHardening
                 return false;
             }
 
-            _ = ApplyUserHiveHardening(loadedUserHive, trimBackgroundServices);
+            if (ApplyUserHiveHardening(loadedUserHive, trimBackgroundServices, out bool railSnapOverlaysModified)
+                && railSnapOverlaysModified)
+            {
+                loadedUserHive.Flush();
+                RestartInteractiveShellAppRuntimeBestEffort();
+            }
+
             return true;
         }
         catch (UnauthorizedAccessException)
@@ -1461,6 +1496,52 @@ internal static class GuestBackgroundHardening
         catch (IOException)
         {
             return false;
+        }
+    }
+
+    private static void RestartInteractiveShellAppRuntimeBestEffort()
+    {
+        // ShellAppRuntime.exe caches Explorer\Advanced Snap flags on process startup and ignores
+        // live registry writes or WM_SETTINGCHANGE broadcasts. On one-time upgrades of an already
+        // logged-in session (such as resumed hibernated .vmrs sandboxes), terminating the interactive
+        // ShellAppRuntime.exe lets Windows respawn it cleanly with EnableSnapBar=0 without closing
+        // any user application windows.
+        Process[] processes;
+        try
+        {
+            processes = Process.GetProcessesByName(ShellAppRuntimeProcessName);
+        }
+        catch (InvalidOperationException)
+        {
+            return;
+        }
+        catch (Win32Exception)
+        {
+            return;
+        }
+
+        for (int i = 0; i < processes.Length; i++)
+        {
+            using Process process = processes[i];
+            try
+            {
+                if (process.SessionId > 0)
+                {
+                    process.Kill(entireProcessTree: false);
+                }
+            }
+            catch (Win32Exception)
+            {
+                // Best-effort shell runtime refresh.
+            }
+            catch (InvalidOperationException)
+            {
+                // Process already exited.
+            }
+            catch (NotSupportedException)
+            {
+                // Best-effort shell runtime refresh.
+            }
         }
     }
 

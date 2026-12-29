@@ -1784,7 +1784,31 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             // Legacy disabled DoSvc (Start=4) must be restored to Manual (Start=3) while DODownloadMode=99 stays intact.
             Assert.DoesNotContain("DoSvc", GuestBackgroundOptimizationPolicy.DisabledStandardServices, StringComparer.OrdinalIgnoreCase);
             Assert.Contains("DoSvc", GuestBackgroundOptimizationPolicy.RestoredManualServices, StringComparer.OrdinalIgnoreCase);
-            Assert.True(GuestBackgroundOptimizationPolicy.CurrentBaselineRevision >= 5);
+            Assert.True(GuestBackgroundOptimizationPolicy.CurrentBaselineRevision >= 6);
+            var defaultUserHiveLines = new List<string>();
+            GuestBackgroundOptimizationPolicy.AppendDefaultUserHiveCommands(
+                defaultUserHiveLines,
+                @"HKU\DefaultUserTmp",
+                trimBackgroundServices: false);
+            Assert.Contains(
+                defaultUserHiveLines,
+                line => line.Contains(GuestBackgroundOptimizationPolicy.UserExplorerAdvancedSubKey, StringComparison.OrdinalIgnoreCase)
+                    && line.Contains(GuestBackgroundOptimizationPolicy.EnableSnapBarValueName, StringComparison.Ordinal));
+            Assert.Contains(
+                defaultUserHiveLines,
+                line => line.Contains(GuestBackgroundOptimizationPolicy.UserExplorerAdvancedSubKey, StringComparison.OrdinalIgnoreCase)
+                    && line.Contains(GuestBackgroundOptimizationPolicy.SnapAssistValueName, StringComparison.Ordinal));
+            Assert.Contains(
+                defaultUserHiveLines,
+                line => line.Contains(GuestBackgroundOptimizationPolicy.UserExplorerAdvancedSubKey, StringComparison.OrdinalIgnoreCase)
+                    && line.Contains(GuestBackgroundOptimizationPolicy.EnableSnapAssistFlyoutValueName, StringComparison.Ordinal));
+            Assert.Contains(
+                defaultUserHiveLines,
+                line => line.Contains(GuestBackgroundOptimizationPolicy.UserCdpSubKey, StringComparison.OrdinalIgnoreCase)
+                    && line.Contains(GuestBackgroundOptimizationPolicy.DragTrayEnabledValueName, StringComparison.Ordinal));
+            Assert.DoesNotContain(
+                defaultUserHiveLines,
+                line => line.Contains("WindowArrangementActive", StringComparison.OrdinalIgnoreCase));
             Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-run", GuestBackgroundOptimizationPolicy.PreOobeScheduledTasks, StringComparer.OrdinalIgnoreCase);
             Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-cleanup", GuestBackgroundOptimizationPolicy.PreOobeScheduledTasks, StringComparer.OrdinalIgnoreCase);
             Assert.Contains(@"\Microsoft\Windows\Registry\rgnupdt-run", GuestBackgroundOptimizationPolicy.DisabledScheduledTasks, StringComparer.OrdinalIgnoreCase);
@@ -1846,7 +1870,20 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 userRun.SetValue("UserKeepApp", @"C:\Users\App\keep.exe", RegistryValueKind.String);
             }
 
-            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(userHive));
+            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: true, out bool railSnapOverlaysModified));
+            Assert.True(railSnapOverlaysModified);
+
+            using (RegistryKey advKey = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserExplorerAdvancedSubKey)!)
+            {
+                Assert.Equal(0, advKey.GetValue(GuestBackgroundOptimizationPolicy.EnableSnapBarValueName));
+                Assert.Equal(0, advKey.GetValue(GuestBackgroundOptimizationPolicy.SnapAssistValueName));
+                Assert.Equal(0, advKey.GetValue(GuestBackgroundOptimizationPolicy.EnableSnapAssistFlyoutValueName));
+            }
+
+            using (RegistryKey cdpKey = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserCdpSubKey)!)
+            {
+                Assert.Equal(0, cdpKey.GetValue(GuestBackgroundOptimizationPolicy.DragTrayEnabledValueName));
+            }
 
             using (RegistryKey cdmKey = userHive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager")!)
             {
@@ -1875,7 +1912,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 Assert.Equal(@"C:\Users\App\keep.exe", userRun.GetValue("UserKeepApp"));
             }
 
-            Assert.False(GuestBackgroundHardening.ApplyUserHiveHardening(userHive));
+            Assert.False(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: true, out bool snapModifiedSecondPass));
+            Assert.False(snapModifiedSecondPass);
 
             // TaskCache\Tree discovery for both static catalog tasks and dynamic root prefix tasks
             using (RegistryKey tree = machineHive.CreateSubKey(GuestBackgroundOptimizationPolicy.TaskCacheTreeSubKey, writable: true)!)
@@ -2058,8 +2096,30 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Assert.True(treeReadable);
             Assert.Equal([@"\Microsoft\Windows\Registry\rgnupdt-run"], coreOnlyTasks);
 
-            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: false));
-            Assert.False(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: false));
+            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: false, out bool coreSnapOverlaysModified));
+            Assert.True(coreSnapOverlaysModified);
+            Assert.False(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: false, out bool coreSnapOverlaysSecondPass));
+            Assert.False(coreSnapOverlaysSecondPass);
+            using (RegistryKey advKey = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserExplorerAdvancedSubKey)!)
+            {
+                Assert.Equal(0, advKey.GetValue(GuestBackgroundOptimizationPolicy.EnableSnapBarValueName));
+                Assert.Equal(0, advKey.GetValue(GuestBackgroundOptimizationPolicy.SnapAssistValueName));
+                Assert.Equal(0, advKey.GetValue(GuestBackgroundOptimizationPolicy.EnableSnapAssistFlyoutValueName));
+            }
+
+            using (RegistryKey cdpKey = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserCdpSubKey)!)
+            {
+                Assert.Equal(0, cdpKey.GetValue(GuestBackgroundOptimizationPolicy.DragTrayEnabledValueName));
+            }
+
+            // Updating only DragTrayEnabled does not signal a ShellAppRuntime Snap-flag restart.
+            using (RegistryKey cdpWriteKey = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserCdpSubKey, writable: true)!)
+            {
+                cdpWriteKey.SetValue(GuestBackgroundOptimizationPolicy.DragTrayEnabledValueName, 1, RegistryValueKind.DWord);
+            }
+
+            Assert.True(GuestBackgroundHardening.ApplyUserHiveHardening(userHive, trimBackgroundServices: false, out bool snapChangedOnDragTrayOnly));
+            Assert.False(snapChangedOnDragTrayOnly);
             using (RegistryKey userRunAfter = userHive.OpenSubKey(GuestBackgroundOptimizationPolicy.UserRunSubKey)!)
             {
                 Assert.NotNull(userRunAfter.GetValue("OneDrive"));
@@ -5437,5 +5497,32 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             height: 600,
             currentProcessId: 100,
             windowProcessId: 400));
+
+        // ShellAppRuntime.exe XAML Snap Bar / Snap Assist overlays must never count as user app windows.
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "XamlExplorerHostIslandWindow",
+            title: string.Empty,
+            processFileName: "ShellAppRuntime.exe",
+            exStyle: 0x002800A8u,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 3840,
+            height: 540,
+            currentProcessId: 100,
+            windowProcessId: 500));
+
+        Assert.False(Sandvisor.GuestAgent.Services.GuestInteractiveWindowMonitor.EvaluateUserApplicationWindow(
+            className: "XamlExplorerHostIslandWindow",
+            title: "Snap Assist",
+            processFileName: "ShellAppRuntime.exe",
+            exStyle: 0x00200088u,
+            isVisible: true,
+            isMinimized: false,
+            isCloaked: false,
+            width: 1920,
+            height: 2088,
+            currentProcessId: 100,
+            windowProcessId: 500));
     }
 }
