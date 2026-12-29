@@ -107,6 +107,27 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             // Multi-template dropdown appears automatically because apps span 2 templates.
             Assert.True(viewModel.Apps.ShowTemplateFilterDropdown);
 
+            // Verify header subtitle + compact "+ Add app" button in top header row and toolbar row below.
+            TextBlock? headerSubtitle = appsView.FindControl<TextBlock>("AppsHeaderSubtitle");
+            Grid? headerRow = appsView.FindControl<Grid>("AppsHeaderRow");
+            Grid? toolbarRow = appsView.FindControl<Grid>("AppsToolbarRow");
+            Button? addBtnInitial = appsView.FindControl<Button>("AppsAddButton");
+            Assert.NotNull(headerSubtitle);
+            Assert.NotNull(headerRow);
+            Assert.NotNull(toolbarRow);
+            Assert.NotNull(addBtnInitial);
+            Assert.True(headerSubtitle!.IsVisible);
+            Assert.Equal(Loc.Instance.AppsHeaderDesc, headerSubtitle.Text);
+            Assert.True(addBtnInitial!.Bounds.Height <= 28.5, $"Expected compact AppsAddButton height <= 28.5px, got {addBtnInitial.Bounds.Height:F1}px.");
+            Assert.True(toolbarRow!.IsVisible);
+            Point? headerBottomInitial = headerRow!.TranslatePoint(new Point(0, headerRow.Bounds.Height), appsView);
+            Point? toolbarTopInitial = toolbarRow.TranslatePoint(default, appsView);
+            Assert.NotNull(headerBottomInitial);
+            Assert.NotNull(toolbarTopInitial);
+            Assert.True(
+                toolbarTopInitial!.Value.Y >= headerBottomInitial!.Value.Y - 0.5,
+                $"AppsToolbarRow top ({toolbarTopInitial.Value.Y:F1}) overlapped AppsHeaderRow bottom ({headerBottomInitial.Value.Y:F1}).");
+
             // Capture Light 1160x700 screenshot of Apps grid.
             CaptureIfRequested(window, screenshotDir, "apps_grid_light_1160x700.png");
 
@@ -162,20 +183,28 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             Assert.True(nppTileCheck.ShowMicroCueStrip);
             nppTileCheck.HasDesktopShortcut = false;
 
-            // Verify compact 820x560 viewport does NOT overflow/clip "+ Add app" in en-US or ja-JP!
+            // Verify compact 820x560 viewport does NOT overflow/clip "+ Add app" or overlap subtitle in en-US or ja-JP!
             window.Width = 820;
             window.Height = 560;
             PumpUi(window);
             Button? addBtn = appsView.FindControl<Button>("AppsAddButton");
             Assert.NotNull(addBtn);
-            Point? addBtnTopRightEn = addBtn!.TranslatePoint(new Point(addBtn.Bounds.Width, 0), appsView);
+            Point? subtitleRightEn = headerSubtitle.TranslatePoint(new Point(headerSubtitle.Bounds.Width, 0), appsView);
+            Point? addBtnLeftEn = addBtn!.TranslatePoint(default, appsView);
+            Point? addBtnTopRightEn = addBtn.TranslatePoint(new Point(addBtn.Bounds.Width, 0), appsView);
+            Assert.NotNull(subtitleRightEn);
+            Assert.NotNull(addBtnLeftEn);
             Assert.NotNull(addBtnTopRightEn);
+            Assert.True(
+                subtitleRightEn!.Value.X <= addBtnLeftEn!.Value.X + 0.5,
+                $"en-US AppsHeaderSubtitle right ({subtitleRightEn.Value.X:F1}) overlapped AppsAddButton left ({addBtnLeftEn.Value.X:F1}).");
             Assert.True(
                 addBtnTopRightEn!.Value.X <= appsView.Bounds.Width + 1.0,
                 $"en-US AppsAddButton right edge ({addBtnTopRightEn.Value.X:F1}) clipped past AppsView width ({appsView.Bounds.Width:F1}).");
 
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
             PumpUi(window);
+            Assert.Equal(Loc.Instance.AppsHeaderDesc, headerSubtitle.Text);
             Point? addBtnTopRightJa = addBtn.TranslatePoint(new Point(addBtn.Bounds.Width, 0), appsView);
             Assert.NotNull(addBtnTopRightJa);
             Assert.True(
@@ -183,16 +212,25 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
                 $"ja-JP AppsAddButton right edge ({addBtnTopRightJa.Value.X:F1}) clipped past AppsView width ({appsView.Bounds.Width:F1}).");
             CaptureIfRequested(window, screenshotDir, "apps_grid_compact_820x560_ja.png", minWidth: 800, minHeight: 540);
 
-            // Test zh-CN localization parity for sidebar groups & Apps page.
+            // Test zh-CN localization parity for sidebar groups & Apps page (and capture zh-CN Light 1160x700 screenshot).
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            window.Width = 1160;
+            window.Height = 700;
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+            }
+
             PumpUi(window);
             Assert.Equal("工作区", Loc.Instance.NavGroupWorkspace);
             Assert.Equal("环境", Loc.Instance.NavGroupEnvironment);
             Assert.Equal("记录", Loc.Instance.NavGroupRecords);
             Assert.Equal("下一步", Loc.Instance.AppsWizardNext);
+            Assert.Equal(Loc.Instance.AppsHeaderDesc, headerSubtitle.Text);
             Assert.DoesNotContain("与", Loc.Instance.NavGroupWorkspace, StringComparison.Ordinal);
             Assert.DoesNotContain("与", Loc.Instance.NavGroupEnvironment, StringComparison.Ordinal);
             Assert.DoesNotContain("与", Loc.Instance.NavGroupRecords, StringComparison.Ordinal);
+            CaptureIfRequested(window, screenshotDir, "apps_grid_zh_light_1160x700.png");
         }
         finally
         {
@@ -585,13 +623,35 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             Assert.True(viewModel.Apps.ShowEmptyState);
+            Assert.False(viewModel.Apps.ShowToolbarRow);
             Assert.False(viewModel.Apps.ShowAppsGrid);
             AppsView appsView = FindSingleDescendant<AppsView>(window);
+            TextBlock? emptyHeaderSubtitle = appsView.FindControl<TextBlock>("AppsHeaderSubtitle");
+            Grid? emptyToolbarRow = appsView.FindControl<Grid>("AppsToolbarRow");
             StackPanel? emptyPanel = appsView.FindControl<StackPanel>("AppsEmptyState");
+            Assert.NotNull(emptyHeaderSubtitle);
+            Assert.NotNull(emptyToolbarRow);
             Assert.NotNull(emptyPanel);
+            Assert.True(emptyHeaderSubtitle!.IsVisible);
+            Assert.False(emptyToolbarRow!.IsVisible);
             Assert.True(emptyPanel!.IsVisible);
             Assert.Empty(Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(emptyPanel).OfType<Button>());
             CaptureIfRequested(window, screenshotDir, "apps_empty_state_zh_light.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Dark;
+            }
+
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "apps_empty_state_zh_dark.png");
+
+            if (Application.Current is not null)
+            {
+                Application.Current.RequestedThemeVariant = ThemeVariant.Light;
+            }
+
+            PumpUi(window);
 
             // 3. Active background install -> installing tiles appear on AppsView AND TemplatesView reflects busy state!
             activeJob = new TemplateSoftwareJobState(
@@ -1007,38 +1067,66 @@ public sealed class AppsLauncherUiTests : AvaloniaUiTestBase
 
             PumpUi(window);
 
-            // Compact 820x560 layout check in ja-JP with BOTH multi-template dropdown AND hidden-apps button visible!
+            // Compact 820x560 layout check in ja-JP with header subtitle + BOTH multi-template dropdown AND hidden-apps button visible!
             window.Width = 820;
             window.Height = 560;
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.JapaneseLanguageCode);
             PumpUi(window);
+            Grid? headerRow = appsView.FindControl<Grid>("AppsHeaderRow");
+            Grid? toolbarRow = appsView.FindControl<Grid>("AppsToolbarRow");
+            TextBlock? headerSubtitle = appsView.FindControl<TextBlock>("AppsHeaderSubtitle");
             TextBox? searchBox = appsView.FindControl<TextBox>("AppsSearchBox");
             ComboBox? templateCombo = appsView.FindControl<ComboBox>("AppsTemplateFilterComboBox");
             Button? addBtn = appsView.FindControl<Button>("AppsAddButton");
+            Border? popoverCard = appsView.FindControl<Border>("AppsHiddenPopoverCard");
+            Assert.NotNull(headerRow);
+            Assert.NotNull(toolbarRow);
+            Assert.NotNull(headerSubtitle);
             Assert.NotNull(searchBox);
             Assert.NotNull(templateCombo);
             Assert.NotNull(addBtn);
+            Assert.NotNull(popoverCard);
+            Point? headerBottom = headerRow!.TranslatePoint(new Point(0, headerRow.Bounds.Height), appsView);
+            Point? toolbarTop = toolbarRow!.TranslatePoint(default, appsView);
+            Point? subtitleRight = headerSubtitle!.TranslatePoint(new Point(headerSubtitle.Bounds.Width, 0), appsView);
             Point? searchRight = searchBox!.TranslatePoint(new Point(searchBox.Bounds.Width, 0), appsView);
             Point? comboLeft = templateCombo!.TranslatePoint(default, appsView);
             Point? comboRight = templateCombo.TranslatePoint(new Point(templateCombo.Bounds.Width, 0), appsView);
             Point? hiddenLeft = hiddenBtn.TranslatePoint(default, appsView);
             Point? hiddenRight = hiddenBtn.TranslatePoint(new Point(hiddenBtn.Bounds.Width, 0), appsView);
+            Point? hiddenBottom = hiddenBtn.TranslatePoint(new Point(0, hiddenBtn.Bounds.Height), appsView);
             Point? addLeft = addBtn!.TranslatePoint(default, appsView);
             Point? addBtnTopRightJa = addBtn.TranslatePoint(new Point(addBtn.Bounds.Width, 0), appsView);
+            Point? popoverTop = popoverCard!.TranslatePoint(default, appsView);
+            Assert.NotNull(headerBottom);
+            Assert.NotNull(toolbarTop);
+            Assert.NotNull(subtitleRight);
             Assert.NotNull(searchRight);
             Assert.NotNull(comboLeft);
             Assert.NotNull(comboRight);
             Assert.NotNull(hiddenLeft);
             Assert.NotNull(hiddenRight);
+            Assert.NotNull(hiddenBottom);
             Assert.NotNull(addLeft);
             Assert.NotNull(addBtnTopRightJa);
+            Assert.NotNull(popoverTop);
+            Assert.True(toolbarTop!.Value.Y >= headerBottom!.Value.Y - 0.5, $"AppsToolbarRow ({toolbarTop.Value.Y:F1}) overlapped AppsHeaderRow ({headerBottom.Value.Y:F1}).");
+            Assert.True(subtitleRight!.Value.X <= addLeft!.Value.X + 0.5, $"AppsHeaderSubtitle ({subtitleRight.Value.X:F1}) overlapped AppsAddButton ({addLeft.Value.X:F1}).");
             Assert.True(searchBox.Bounds.Width >= 80.0, $"ja-JP AppsSearchBox squeezed to {searchBox.Bounds.Width:F1}px.");
             Assert.True(searchRight!.Value.X <= comboLeft!.Value.X + 0.5, $"AppsSearchBox ({searchRight.Value.X:F1}) overlapped AppsTemplateFilterComboBox ({comboLeft.Value.X:F1}).");
             Assert.True(comboRight!.Value.X <= hiddenLeft!.Value.X + 0.5, $"AppsTemplateFilterComboBox ({comboRight.Value.X:F1}) overlapped AppsHiddenButton ({hiddenLeft.Value.X:F1}).");
-            Assert.True(hiddenRight!.Value.X <= addLeft!.Value.X + 0.5, $"AppsHiddenButton ({hiddenRight.Value.X:F1}) overlapped AppsAddButton ({addLeft.Value.X:F1}).");
             Assert.True(
-                addBtnTopRightJa!.Value.X <= appsView.Bounds.Width + 1.0,
+                hiddenRight!.Value.X <= appsView.Bounds.Width + 1.0,
+                $"ja-JP AppsHiddenButton right edge ({hiddenRight.Value.X:F1}) clipped past AppsView width ({appsView.Bounds.Width:F1}).");
+            Assert.True(
+                Math.Abs(hiddenRight.Value.X - addBtnTopRightJa!.Value.X) <= 1.0,
+                $"AppsHiddenButton right edge ({hiddenRight.Value.X:F1}) did not align with AppsAddButton right edge ({addBtnTopRightJa.Value.X:F1}).");
+            Assert.True(
+                addBtnTopRightJa.Value.X <= appsView.Bounds.Width + 1.0,
                 $"ja-JP AppsAddButton right edge ({addBtnTopRightJa.Value.X:F1}) clipped past AppsView width ({appsView.Bounds.Width:F1}) when AppsHiddenButton is visible.");
+            Assert.True(
+                popoverTop!.Value.Y >= hiddenBottom!.Value.Y - 0.5,
+                $"AppsHiddenPopoverCard top ({popoverTop.Value.Y:F1}) overlapped AppsHiddenButton bottom ({hiddenBottom.Value.Y:F1}) at compact ja-JP width.");
 
             window.Width = 1160;
             window.Height = 700;
