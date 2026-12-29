@@ -476,6 +476,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     private readonly List<StoreAppCardViewModel> _allCuratedCards = [];
     private readonly Dictionary<string, TemplateSoftwareOperationRequest> _selectedPendingOps = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _availableUpdatesByWingetId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly DelayedSkeletonGate _communitySkeletonGate;
+    private readonly DelayedSkeletonGate _inventorySkeletonGate;
 
     private CancellationTokenSource? _communitySearchCts;
     private CancellationTokenSource? _updateCheckCts;
@@ -512,6 +514,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _showToast = ui.ShowToast;
         _showErrorDialog = ui.ShowErrorDialog;
         _closeModal = closeModal;
+        _communitySkeletonGate = new DelayedSkeletonGate(NotifyCommunitySkeletonChanged);
+        _inventorySkeletonGate = new DelayedSkeletonGate(NotifyInventorySkeletonChanged);
 
         CategoryTabs =
         [
@@ -532,6 +536,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _catalog.CatalogUpdated += OnCatalogUpdated;
         _catalog.IconsUpdated += OnCatalogOrIconsUpdated;
         CommunityResults.CollectionChanged += OnCommunityResultsCollectionChanged;
+        DetailDrawer.PropertyChanged += OnDetailDrawerPropertyChanged;
         RebuildCatalogCards();
     }
 
@@ -555,9 +560,19 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     {
         OnPropertyChanged(nameof(HasCommunityResults));
         OnPropertyChanged(nameof(ShowCommunitySection));
+        OnPropertyChanged(nameof(ShowCommunitySearchSkeleton));
         NotifyDirectWingetIdProperties();
         OnPropertyChanged(nameof(ShowStoreEmptyState));
         RebuildStoreFeedRows();
+    }
+
+    internal void SetSkeletonTimingsForTesting(TimeSpan showDelay, TimeSpan minHoldDuration)
+    {
+        _communitySkeletonGate.ShowDelay = showDelay;
+        _communitySkeletonGate.MinHoldDuration = minHoldDuration;
+        _inventorySkeletonGate.ShowDelay = showDelay;
+        _inventorySkeletonGate.MinHoldDuration = minHoldDuration;
+        DetailDrawer.SetSkeletonTimingsForTesting(showDelay, minHoldDuration);
     }
 
     public StoreDetailDrawerViewModel DetailDrawer { get; } = new();
@@ -832,7 +847,9 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public bool HasCommunityResults => CommunityResults.Count > 0;
 
-    public bool ShowCommunitySection => IsSearchingCommunity || CommunityResults.Count > 0;
+    public bool ShowCommunitySection => IsSearchingCommunity || CommunityResults.Count > 0 || ShowCommunitySearchSkeleton;
+
+    public bool ShowCommunitySearchSkeleton => _communitySkeletonGate.IsSkeletonVisible && CommunityResults.Count == 0;
 
     public bool CanDirectInstallWingetId
     {
@@ -881,6 +898,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
     public bool ShowStoreEmptyState =>
         FilteredCuratedApps.Count == 0
         && !IsSearchingCommunity
+        && !_communitySkeletonGate.IsPending
+        && !ShowCommunitySearchSkeleton
         && CommunityResults.Count == 0
         && !CanDirectInstallWingetId;
 
@@ -920,7 +939,13 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     public bool HasFilteredInventoryApps => FilteredInventoryApps.Count > 0;
 
-    public bool ShowInventoryEmptyState => FilteredInventoryApps.Count == 0;
+    public bool IsInventoryRefreshPending => _inventorySkeletonGate.IsPending;
+
+    public bool ShowInventorySkeleton => _inventorySkeletonGate.IsSkeletonVisible && FilteredInventoryApps.Count == 0;
+
+    public bool ShowInventoryAppsList => HasFilteredInventoryApps && !ShowInventorySkeleton;
+
+    public bool ShowInventoryEmptyState => FilteredInventoryApps.Count == 0 && !IsInventoryRefreshPending;
 
     public bool HasBuiltInApps => BuiltInInventoryApps.Count > 0;
 
@@ -975,6 +1000,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         CancelCommunitySearch();
         CancelUpdateCheck();
         CloseDetailDrawer();
+        _inventorySkeletonGate.Reset();
 
         _template = template;
         _globalSettings = settings;
@@ -1197,6 +1223,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         CancelCommunitySearch();
         CancelUpdateCheck();
         CloseDetailDrawer();
+        _inventorySkeletonGate.Reset();
     }
 
     public void Dispose()
@@ -1211,10 +1238,14 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         _catalog.CatalogUpdated -= OnCatalogUpdated;
         _catalog.IconsUpdated -= OnCatalogOrIconsUpdated;
         CommunityResults.CollectionChanged -= OnCommunityResultsCollectionChanged;
+        DetailDrawer.PropertyChanged -= OnDetailDrawerPropertyChanged;
         StopJobPolling();
         CancelCommunitySearch();
         CancelUpdateCheck();
         CancelDetailFetch();
+        _communitySkeletonGate.Dispose();
+        _inventorySkeletonGate.Dispose();
+        DetailDrawer.Dispose();
     }
 
     [RelayCommand]
@@ -1833,6 +1864,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         string targetTemplateId = _template.Id;
         int generation = _openGeneration;
         IsRefreshingInventory = true;
+        long skeletonToken = FilteredInventoryApps.Count == 0 ? _inventorySkeletonGate.BeginLoad() : 0;
+        bool completed = false;
         try
         {
             IpcResponse response = await _backend.SendAsync(
@@ -1853,9 +1886,15 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
             _catalog.InvalidateTemplateIconStamp(targetTemplateId);
             await _refreshStateAsync();
+            completed = true;
         }
         finally
         {
+            if (skeletonToken > 0)
+            {
+                _inventorySkeletonGate.EndLoad(skeletonToken, allowMinHold: completed);
+            }
+
             if (generation == _openGeneration)
             {
                 IsRefreshingInventory = false;
@@ -2946,10 +2985,17 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
 
     private async Task RunDebouncedCommunitySearchAsync(string query, CancellationToken token)
     {
+        long skeletonToken = 0;
+        bool completed = false;
         try
         {
             await Task.Delay(250, token).ConfigureAwait(true);
             IsSearchingCommunity = true;
+            if (CommunityResults.Count == 0)
+            {
+                skeletonToken = _communitySkeletonGate.BeginLoad();
+            }
+
             IReadOnlyList<WingetCommunityPackage> results = await _catalog
                 .SearchCommunityPackagesAsync(query, maxResults: 20, token)
                 .ConfigureAwait(true);
@@ -2992,6 +3038,7 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
                 _suppressCommunityFeedRebuild = false;
             }
 
+            completed = true;
             NotifyCommunityCollectionChanged();
         }
         catch (OperationCanceledException)
@@ -3003,11 +3050,17 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         }
         finally
         {
+            if (skeletonToken > 0)
+            {
+                _communitySkeletonGate.EndLoad(skeletonToken, allowMinHold: completed && !token.IsCancellationRequested);
+            }
+
             if (!token.IsCancellationRequested)
             {
                 IsSearchingCommunity = false;
                 OnPropertyChanged(nameof(HasCommunityResults));
                 OnPropertyChanged(nameof(ShowCommunitySection));
+                OnPropertyChanged(nameof(ShowCommunitySearchSkeleton));
                 OnPropertyChanged(nameof(ShowStoreEmptyState));
             }
         }
@@ -3021,6 +3074,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
             cts.Cancel();
             cts.Dispose();
         }
+
+        _communitySkeletonGate.Reset();
     }
 
     private void CancelUpdateCheck()
@@ -3595,6 +3650,8 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(HasInstalledUserApps));
         OnPropertyChanged(nameof(InstalledUserAppCountText));
         OnPropertyChanged(nameof(HasFilteredInventoryApps));
+        OnPropertyChanged(nameof(ShowInventorySkeleton));
+        OnPropertyChanged(nameof(ShowInventoryAppsList));
         OnPropertyChanged(nameof(ShowInventoryEmptyState));
         OnPropertyChanged(nameof(HasBuiltInApps));
         OnPropertyChanged(nameof(BuiltInDisclosureLabel));
@@ -3602,6 +3659,43 @@ public sealed partial class TemplateSoftwareModalViewModel : ObservableObject, I
         OnPropertyChanged(nameof(HasUpdatableApps));
         OnPropertyChanged(nameof(ShowAllUpToDateNotice));
         OnPropertyChanged(nameof(UpdateAllButtonText));
+    }
+
+    private void NotifyCommunitySkeletonChanged()
+    {
+        OnPropertyChanged(nameof(ShowCommunitySearchSkeleton));
+        OnPropertyChanged(nameof(ShowCommunitySection));
+        OnPropertyChanged(nameof(ShowStoreEmptyState));
+        bool hasHeaderRow = false;
+        for (int i = 0; i < StoreFeedRows.Count; i++)
+        {
+            if (StoreFeedRows[i] is StoreCommunityHeaderRow)
+            {
+                hasHeaderRow = true;
+                break;
+            }
+        }
+
+        if (hasHeaderRow != ShowCommunitySection)
+        {
+            RebuildStoreFeedRows();
+        }
+    }
+
+    private void NotifyInventorySkeletonChanged()
+    {
+        OnPropertyChanged(nameof(IsInventoryRefreshPending));
+        OnPropertyChanged(nameof(ShowInventorySkeleton));
+        OnPropertyChanged(nameof(ShowInventoryAppsList));
+        OnPropertyChanged(nameof(ShowInventoryEmptyState));
+    }
+
+    private void OnDetailDrawerPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(StoreDetailDrawerViewModel.IsOpen))
+        {
+            OnPropertyChanged(nameof(IsDetailDrawerOpen));
+        }
     }
 
     private void NotifyAllComputedProperties()

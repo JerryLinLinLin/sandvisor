@@ -78,11 +78,13 @@ public sealed partial class InspectorViewModel
 
     public bool ShowReportWaitingInterim => HasSelectedSandbox
         && !HasReadyReport
+        && !IsReportPending
         && IsSelectedRunning
         && (_reportResponse?.CanGenerateInterim ?? false);
 
     public bool ShowReportWaitingPersistent => HasSelectedSandbox
         && !HasReadyReport
+        && !IsReportPending
         && !ShowReportWaitingInterim;
 
     public bool CanTriggerGenerateReport => HasSelectedSandbox
@@ -301,6 +303,9 @@ public sealed partial class InspectorViewModel
             return;
         }
 
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
+        long? gateToken = !HasReadyReport ? _reportSkeletonGate.BeginLoad() : null;
+        bool handedOffToUiEnd = false;
         IsGeneratingReport = true;
         try
         {
@@ -318,7 +323,9 @@ public sealed partial class InspectorViewModel
 
             IpcResponse response = await _backend.GenerateReportAsync(req);
 
-            if (_disposed || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            if (_disposed
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
+                || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
@@ -331,15 +338,37 @@ public sealed partial class InspectorViewModel
 
             if (response.DetectionReport is DetectionReportResponse report)
             {
-                await LoadAnalysisAsync(forceRefresh: true);
-                if (_disposed || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                await LoadAnalysisAsync(forceRefresh: true, isBackgroundPrefetch: true);
+                if (_disposed
+                    || sessionGen != Volatile.Read(ref _sessionGeneration)
+                    || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
                 {
                     return;
                 }
 
                 _loadedReportSandboxId = sandboxId;
                 _loadedReportRevision = report.ReportRevision;
-                RunOnUiThread(() => ApplyReportResponse(report));
+                handedOffToUiEnd = true;
+                RunOnUiThread(() =>
+                {
+                    if (_disposed
+                        || sessionGen != Volatile.Read(ref _sessionGeneration)
+                        || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (gateToken is long staleToken)
+                        {
+                            _reportSkeletonGate.EndLoad(staleToken, allowMinHold: false);
+                        }
+
+                        return;
+                    }
+
+                    ApplyReportResponse(report);
+                    if (gateToken is long t)
+                    {
+                        _reportSkeletonGate.EndLoad(t, allowMinHold: true);
+                    }
+                });
             }
             else
             {
@@ -348,7 +377,17 @@ public sealed partial class InspectorViewModel
         }
         finally
         {
-            IsGeneratingReport = false;
+            if (!_disposed
+                && sessionGen == Volatile.Read(ref _sessionGeneration)
+                && string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            {
+                RunOnUiThread(() => IsGeneratingReport = false);
+            }
+
+            if (!handedOffToUiEnd && gateToken is long t)
+            {
+                _reportSkeletonGate.EndLoad(t, allowMinHold: false);
+            }
         }
     }
 
@@ -388,11 +427,17 @@ public sealed partial class InspectorViewModel
             return;
         }
 
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
         CancellationTokenSource linkedCts = externalToken.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
             : new CancellationTokenSource();
         ReplaceReportQueryCts(linkedCts);
         CancellationToken ct = linkedCts.Token;
+
+        bool isCold = _reportResponse is null
+            || !string.Equals(_loadedReportSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase);
+        long? gateToken = isCold ? _reportSkeletonGate.BeginLoad() : null;
+        bool handedOffToUiEnd = false;
 
         try
         {
@@ -404,7 +449,7 @@ public sealed partial class InspectorViewModel
                 || !string.Equals(_loadedAnalysisSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
                 || (_summary?.AnalysisRevision is >= 0 and var rev && _loadedAnalysisRevision != rev);
             Task? analysisTask = analysisStale
-                ? LoadAnalysisAsync(forceRefresh: false, ct)
+                ? LoadAnalysisAsync(forceRefresh: false, isBackgroundPrefetch: true, externalToken: ct)
                 : null;
 
             if (analysisTask is not null)
@@ -415,6 +460,7 @@ public sealed partial class InspectorViewModel
             IpcResponse response = await reportTask;
             if (_disposed
                 || ct.IsCancellationRequested
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
                 || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
                 return;
@@ -424,7 +470,28 @@ public sealed partial class InspectorViewModel
             {
                 _loadedReportSandboxId = sandboxId;
                 _loadedReportRevision = report.ReportRevision;
-                RunOnUiThread(() => ApplyReportResponse(report));
+                handedOffToUiEnd = true;
+                RunOnUiThread(() =>
+                {
+                    if (_disposed
+                        || ct.IsCancellationRequested
+                        || sessionGen != Volatile.Read(ref _sessionGeneration)
+                        || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (gateToken is long staleToken)
+                        {
+                            _reportSkeletonGate.EndLoad(staleToken, allowMinHold: false);
+                        }
+
+                        return;
+                    }
+
+                    ApplyReportResponse(report);
+                    if (gateToken is long t)
+                    {
+                        _reportSkeletonGate.EndLoad(t, allowMinHold: true);
+                    }
+                });
             }
             else if (!response.Success)
             {
@@ -437,6 +504,13 @@ public sealed partial class InspectorViewModel
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppDiagnostics.Warning("Inspector", $"Failed to load detection report for '{sandboxId}': {ex.Message}");
+        }
+        finally
+        {
+            if (!handedOffToUiEnd && gateToken is long t)
+            {
+                _reportSkeletonGate.EndLoad(t, allowMinHold: false);
+            }
         }
     }
 
@@ -587,6 +661,7 @@ public sealed partial class InspectorViewModel
     private void ClearReportState()
     {
         CancelPendingReportQuery();
+        _reportSkeletonGate.Reset();
         _reportResponse = null;
         _loadedReportSandboxId = null;
         _loadedReportRevision = -1;
@@ -705,6 +780,7 @@ public sealed partial class InspectorViewModel
     {
         OnPropertyChanged(nameof(HasReadyReport));
         OnPropertyChanged(nameof(ShowReportReady));
+        OnPropertyChanged(nameof(ShowReportSkeleton));
         OnPropertyChanged(nameof(ShowReportWaitingInterim));
         OnPropertyChanged(nameof(ShowReportWaitingPersistent));
         OnPropertyChanged(nameof(CanTriggerGenerateReport));

@@ -682,27 +682,67 @@
 
                   <!-- Community Catalog Header Row -->
                   <DataTemplate DataType="vm:StoreCommunityHeaderRow">
-                    <Grid ColumnDefinitions="Auto,8,*"
-                          Margin="0,8,0,6">
-                      <TextBlock Grid.Column="0"
-                                 Text="{Binding SoftwareStoreCommunityHeader, Source={x:Static loc:Loc.Instance}}"
-                                 FontSize="12"
-                                 FontWeight="SemiBold"
-                                 Foreground="{DynamicResource InkSecondaryBrush}"
-                                 VerticalAlignment="Center" />
-                      <Panel Grid.Column="2"
-                             Width="13"
-                             Height="13"
-                             HorizontalAlignment="Left"
-                             VerticalAlignment="Center"
-                             IsVisible="{Binding Owner.IsSearchingCommunity}">
-                        <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.6" />
-                        <Arc Classes="OnboardingSpinner"
-                             Width="13" Height="13"
-                             StartAngle="0" SweepAngle="100"
-                             Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.6" StrokeLineCap="Round" />
-                      </Panel>
-                    </Grid>
+                    <StackPanel Spacing="4">
+                      <Grid ColumnDefinitions="Auto,8,*"
+                            Margin="0,8,0,6">
+                        <TextBlock Grid.Column="0"
+                                   Text="{Binding SoftwareStoreCommunityHeader, Source={x:Static loc:Loc.Instance}}"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                        <Panel Grid.Column="2"
+                               Width="13"
+                               Height="13"
+                               HorizontalAlignment="Left"
+                               VerticalAlignment="Center"
+                               IsVisible="{Binding Owner.IsSearchingCommunity}">
+                          <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.6" />
+                          <Arc Classes="OnboardingSpinner"
+                               Width="13" Height="13"
+                               StartAngle="0" SweepAngle="100"
+                               Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.6" StrokeLineCap="Round" />
+                        </Panel>
+                      </Grid>
+
+                      <!-- 3-Row Calm Skeleton When Searching Community With Zero Existing Results -->
+                      <StackPanel x:Name="CommunitySearchSkeleton"
+                                  Classes="SkeletonGroup"
+                                  IsVisible="{Binding Owner.ShowCommunitySearchSkeleton}"
+                                  Spacing="0"
+                                  Margin="0,0,0,4">
+                        <Border Classes="FlatRow Compact">
+                          <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="6" />
+                            <StackPanel Grid.Column="2" Spacing="5" VerticalAlignment="Center">
+                              <Border Classes="SkeletonBlock" Width="136" Height="11" HorizontalAlignment="Left" />
+                              <Border Classes="SkeletonBlock" Width="196" Height="9" HorizontalAlignment="Left" />
+                            </StackPanel>
+                            <Border Grid.Column="3" Classes="SkeletonBlock" Width="60" Height="24" CornerRadius="6" VerticalAlignment="Center" />
+                          </Grid>
+                        </Border>
+                        <Border Classes="FlatRow Compact">
+                          <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="6" />
+                            <StackPanel Grid.Column="2" Spacing="5" VerticalAlignment="Center">
+                              <Border Classes="SkeletonBlock" Width="118" Height="11" HorizontalAlignment="Left" />
+                              <Border Classes="SkeletonBlock" Width="164" Height="9" HorizontalAlignment="Left" />
+                            </StackPanel>
+                            <Border Grid.Column="3" Classes="SkeletonBlock" Width="60" Height="24" CornerRadius="6" VerticalAlignment="Center" />
+                          </Grid>
+                        </Border>
+                        <Border Classes="FlatRow Compact">
+                          <Grid ColumnDefinitions="Auto,10,*,Auto" VerticalAlignment="Center">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="6" />
+                            <StackPanel Grid.Column="2" Spacing="5" VerticalAlignment="Center">
+                              <Border Classes="SkeletonBlock" Width="154" Height="11" HorizontalAlignment="Left" />
+                              <Border Classes="SkeletonBlock" Width="182" Height="9" HorizontalAlignment="Left" />
+                            </StackPanel>
+                            <Border Grid.Column="3" Classes="SkeletonBlock" Width="60" Height="24" CornerRadius="6" VerticalAlignment="Center" />
+                          </Grid>
+                        </Border>
+                      </StackPanel>
+                    </StackPanel>
                   </DataTemplate>
 
                   <!-- Community Catalog Package Row (Clickable for WinGet Details) -->
@@ -976,9 +1016,60 @@
                         HorizontalScrollBarVisibility="Disabled"
                         VerticalScrollBarVisibility="Auto">
             <StackPanel Margin="18,8,18,16" Spacing="4">
+              <!-- 4-Row Calm Skeleton When Refreshing Empty Inventory -->
+              <StackPanel x:Name="InventoryRefreshSkeleton"
+                          Classes="SkeletonGroup"
+                          IsVisible="{Binding ShowInventorySkeleton}"
+                          Spacing="0">
+                <Border Classes="FlatRow Compact">
+                  <Grid ColumnDefinitions="Auto,10,*,12,Auto,12,Auto" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="6" />
+                    <StackPanel Grid.Column="2" Spacing="5" VerticalAlignment="Center">
+                      <Border Classes="SkeletonBlock" Width="148" Height="11" HorizontalAlignment="Left" />
+                      <Border Classes="SkeletonBlock" Width="108" Height="9" HorizontalAlignment="Left" />
+                    </StackPanel>
+                    <Border Grid.Column="4" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
+                    <Border Grid.Column="6" Classes="SkeletonBlock" Width="28" Height="24" CornerRadius="6" VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+                <Border Classes="FlatRow Compact">
+                  <Grid ColumnDefinitions="Auto,10,*,12,Auto,12,Auto" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="6" />
+                    <StackPanel Grid.Column="2" Spacing="5" VerticalAlignment="Center">
+                      <Border Classes="SkeletonBlock" Width="122" Height="11" HorizontalAlignment="Left" />
+                      <Border Classes="SkeletonBlock" Width="132" Height="9" HorizontalAlignment="Left" />
+                    </StackPanel>
+                    <Border Grid.Column="4" Classes="SkeletonBlock" Width="52" Height="10" VerticalAlignment="Center" />
+                    <Border Grid.Column="6" Classes="SkeletonBlock" Width="28" Height="24" CornerRadius="6" VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+                <Border Classes="FlatRow Compact">
+                  <Grid ColumnDefinitions="Auto,10,*,12,Auto,12,Auto" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="6" />
+                    <StackPanel Grid.Column="2" Spacing="5" VerticalAlignment="Center">
+                      <Border Classes="SkeletonBlock" Width="168" Height="11" HorizontalAlignment="Left" />
+                      <Border Classes="SkeletonBlock" Width="96" Height="9" HorizontalAlignment="Left" />
+                    </StackPanel>
+                    <Border Grid.Column="4" Classes="SkeletonBlock" Width="60" Height="10" VerticalAlignment="Center" />
+                    <Border Grid.Column="6" Classes="SkeletonBlock" Width="28" Height="24" CornerRadius="6" VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+                <Border Classes="FlatRow Compact">
+                  <Grid ColumnDefinitions="Auto,10,*,12,Auto,12,Auto" VerticalAlignment="Center">
+                    <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="6" />
+                    <StackPanel Grid.Column="2" Spacing="5" VerticalAlignment="Center">
+                      <Border Classes="SkeletonBlock" Width="136" Height="11" HorizontalAlignment="Left" />
+                      <Border Classes="SkeletonBlock" Width="118" Height="9" HorizontalAlignment="Left" />
+                    </StackPanel>
+                    <Border Grid.Column="4" Classes="SkeletonBlock" Width="48" Height="10" VerticalAlignment="Center" />
+                    <Border Grid.Column="6" Classes="SkeletonBlock" Width="28" Height="24" CornerRadius="6" VerticalAlignment="Center" />
+                  </Grid>
+                </Border>
+              </StackPanel>
+
               <ItemsControl x:Name="InventoryAppsList"
                             ItemsSource="{Binding FilteredInventoryApps}"
-                            IsVisible="{Binding HasFilteredInventoryApps}">
+                            IsVisible="{Binding ShowInventoryAppsList}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate x:DataType="vm:InventoryAppItemViewModel">
                     <Border Classes="FlatRow Compact Clickable"
@@ -1639,25 +1730,53 @@
                     </Grid>
                   </Border>
 
-                  <!-- Async Manifest Loading Indicator -->
-                  <StackPanel IsVisible="{Binding IsLoading}"
-                              Orientation="Horizontal"
-                              Spacing="8"
-                              VerticalAlignment="Center">
-                    <Panel Width="13" Height="13">
-                      <Ellipse Width="13" Height="13" Stroke="{DynamicResource LineStrongBrush}" StrokeThickness="1.7" />
-                      <Arc Classes="OnboardingSpinner"
-                           Width="13" Height="13"
-                           StartAngle="0" SweepAngle="100"
-                           Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.7" StrokeLineCap="Round" />
-                    </Panel>
-                    <TextBlock Text="{Binding SoftwareStoreDetailLoading, Source={x:Static loc:Loc.Instance}}"
-                               FontSize="12"
-                               Foreground="{DynamicResource InkMutedBrush}" />
+                  <!-- Async Manifest Structured Skeleton Placeholder (Delayed Anti-Flash Gate) -->
+                  <StackPanel x:Name="DetailDrawerSkeleton"
+                              Classes="SkeletonGroup"
+                              IsVisible="{Binding ShowLoadingSkeleton}"
+                              Spacing="14">
+                    <StackPanel Spacing="7">
+                      <Border Classes="SkeletonBlock" Width="88" Height="10" HorizontalAlignment="Left" />
+                      <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,2,18,0" />
+                      <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,8,0" />
+                      <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,74,0" />
+                    </StackPanel>
+
+                    <StackPanel Spacing="6">
+                      <Border Classes="SkeletonBlock" Width="76" Height="10" HorizontalAlignment="Left" />
+                      <Border Background="{DynamicResource SubtleBgBrush}"
+                              BorderBrush="{DynamicResource LineBrush}"
+                              BorderThickness="1"
+                              CornerRadius="9"
+                              Padding="12,10">
+                        <StackPanel Spacing="12">
+                          <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="64" Height="10" />
+                            <Border Grid.Column="2" Classes="SkeletonBlock" Width="118" Height="10" />
+                          </Grid>
+                          <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="10" />
+                            <Border Grid.Column="2" Classes="SkeletonBlock" Width="96" Height="10" />
+                          </Grid>
+                          <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="52" Height="10" />
+                            <Border Grid.Column="2" Classes="SkeletonBlock" Width="84" Height="10" />
+                          </Grid>
+                          <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="72" Height="10" />
+                            <Border Grid.Column="2" Classes="SkeletonBlock" Width="64" Height="10" />
+                          </Grid>
+                          <Grid ColumnDefinitions="Auto,*,Auto">
+                            <Border Grid.Column="0" Classes="SkeletonBlock" Width="62" Height="10" />
+                            <Border Grid.Column="2" Classes="SkeletonBlock" Width="108" Height="10" />
+                          </Grid>
+                        </StackPanel>
+                      </Border>
+                    </StackPanel>
                   </StackPanel>
 
                   <!-- Official WinGet Description -->
-                  <StackPanel IsVisible="{Binding HasAnyDescription}" Spacing="5">
+                  <StackPanel IsVisible="{Binding ShowDescriptionSection}" Spacing="5">
                     <TextBlock Text="{Binding SoftwareStoreDetailDescriptionHeading, Source={x:Static loc:Loc.Instance}}"
                                FontSize="11.5"
                                FontWeight="SemiBold"
@@ -1675,7 +1794,7 @@
                   </StackPanel>
 
                   <!-- Structured UniGetUI-Style WinGet Metadata Table -->
-                  <StackPanel IsVisible="{Binding HasAnyMetadata}" Spacing="6">
+                  <StackPanel IsVisible="{Binding ShowMetadataSection}" Spacing="6">
                     <TextBlock Text="{Binding SoftwareStoreDetailMetadataHeading, Source={x:Static loc:Loc.Instance}}"
                                FontSize="11.5"
                                FontWeight="SemiBold"
@@ -1934,7 +2053,7 @@
                              TextWrapping="Wrap" />
 
                   <!-- Release Notes -->
-                  <StackPanel IsVisible="{Binding HasReleaseNotes}" Spacing="6">
+                  <StackPanel IsVisible="{Binding ShowReleaseNotesSection}" Spacing="6">
                     <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
                       <TextBlock Grid.Column="0"
                                  Text="{Binding SoftwareStoreDetailReleaseNotesHeading, Source={x:Static loc:Loc.Instance}}"
@@ -1969,7 +2088,7 @@
                   </StackPanel>
 
                   <!-- Tags -->
-                  <StackPanel IsVisible="{Binding HasTags}" Spacing="6">
+                  <StackPanel IsVisible="{Binding ShowTagsSection}" Spacing="6">
                     <TextBlock Text="{Binding SoftwareStoreDetailTagsHeading, Source={x:Static loc:Loc.Instance}}"
                                FontSize="11.5"
                                FontWeight="SemiBold"

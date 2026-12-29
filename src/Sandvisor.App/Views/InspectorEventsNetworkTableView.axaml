@@ -1,0 +1,285 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="NetworkTableRoot"
+             x:Class="Sandvisor.App.Views.InspectorEventsNetworkTableView"
+             x:DataType="vm:InspectorViewModel">
+  <Grid x:Name="NetworkTableHost" RowDefinitions="Auto,*">
+    <ScrollViewer x:Name="NetworkHeaderScroller"
+                  Grid.Row="0"
+                  HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollBarVisibility="Disabled">
+      <Border Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,1"
+              Padding="10,2,24,2"
+              MinWidth="{Binding #NetworkTableHost.Bounds.Width}">
+        <StackPanel Orientation="Horizontal">
+          <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col0}"
+                                             Title="{Binding NetHeaderSeq}"
+                                             IsSortActive="{Binding IsNetSortSeq}"
+                                             SortCommand="{Binding SortNetworkByCommand}"
+                                             SortCommandParameter="Sequence"
+                                             ResizeTag="Network:0" />
+          <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col1}"
+                                             Title="{Binding NetHeaderTime}"
+                                             IsSortActive="{Binding IsNetSortTime}"
+                                             SortCommand="{Binding SortNetworkByCommand}"
+                                             SortCommandParameter="Timestamp"
+                                             ResizeTag="Network:1" />
+          <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col2}"
+                                             Title="{Binding NetHeaderProtocol}"
+                                             IsSortActive="{Binding IsNetSortProtocol}"
+                                             SortCommand="{Binding SortNetworkByCommand}"
+                                             SortCommandParameter="Protocol"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsNetColProtocolFiltered}"
+                                             FilterTag="Network:Protocol"
+                                             ResizeTag="Network:2" />
+          <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col3}"
+                                             Title="{Binding NetHeaderDestination}"
+                                             IsSortActive="{Binding IsNetSortDestination}"
+                                             SortCommand="{Binding SortNetworkByCommand}"
+                                             SortCommandParameter="Destination"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsNetColDestFiltered}"
+                                             FilterTag="Network:Destination"
+                                             ResizeTag="Network:3" />
+          <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col4}"
+                                             Title="{Binding NetHeaderProcess}"
+                                             IsSortActive="{Binding IsNetSortProcess}"
+                                             SortCommand="{Binding SortNetworkByCommand}"
+                                             SortCommandParameter="Process"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsNetColProcessFiltered}"
+                                             FilterTag="Network:Process"
+                                             ResizeTag="Network:4" />
+          <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col5}"
+                                             Title="{Binding NetHeaderStatus}"
+                                             IsSortActive="{Binding IsNetSortStatus}"
+                                             SortCommand="{Binding SortNetworkByCommand}"
+                                             SortCommandParameter="Status"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsNetColStatusFiltered}"
+                                             FilterTag="Network:Status"
+                                             ResizeTag="Network:5" />
+          <appControls:InspectorColumnHeader Width="{Binding NetworkColumns.Col6}"
+                                             Title="{Binding NetHeaderSource}"
+                                             IsSortActive="{Binding IsNetSortSource}"
+                                             SortCommand="{Binding SortNetworkByCommand}"
+                                             SortCommandParameter="Source"
+                                             ResizeTag="Network:6" />
+        </StackPanel>
+      </Border>
+    </ScrollViewer>
+
+    <Panel Grid.Row="1">
+      <StackPanel x:Name="NetworkTableSkeleton"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowActiveTableSkeleton}"
+                  ClipToBounds="True">
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="40" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="186" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="36" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="154" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="108" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="62" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="44" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="204" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="40" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="172" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="102" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="58" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="194" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="92" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="148" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="112" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="60" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="40" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="180" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="94" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding NetworkColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="38" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="36" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="166" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="100" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="58" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding NetworkColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkMutedBrush}"
+                 Padding="8,24"
+                 IsVisible="{Binding ShowNoPagedNetwork}" />
+      <ListBox x:Name="NetworkItemsList"
+               Classes="VirtualizedFlatList InspectorTableList"
+               ItemsSource="{Binding PagedNetwork}"
+               SelectedItem="{Binding SelectedNetworkRow, Mode=TwoWay}"
+               IsVisible="{Binding ShowPagedNetworkList}"
+               ScrollViewer.HorizontalScrollBarVisibility="Auto"
+               ScrollViewer.VerticalScrollBarVisibility="Auto">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate>
+            <VirtualizingStackPanel CacheLength="1.0" />
+          </ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="vm:InspectorNetworkRow">
+            <Border Classes="InspectorRow"
+                    Classes.Selected="{Binding IsSelected}"
+                    Height="38"
+                    Padding="10,0"
+                    MinWidth="{Binding #NetworkTableHost.Bounds.Width}">
+              <StackPanel Orientation="Horizontal">
+                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col0}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding SequenceText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col1}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding TimeText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col2}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding Protocol}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col3}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Text="{Binding DestinationDisplay}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col4}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <TextBlock Text="{Binding ProcessDisplay}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                </Border>
+                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col5}"
+                        Padding="0,0,10,0"
+                        ClipToBounds="True">
+                  <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                    <Ellipse Grid.Column="0"
+                             Classes="StatusDot Danger"
+                             Margin="0,0,6,0"
+                             IsVisible="{Binding IsBlocked}"
+                             VerticalAlignment="Center" />
+                    <Panel Grid.Column="1" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding StatusText}"
+                                 FontSize="12.5"
+                                 FontWeight="Medium"
+                                 Foreground="{DynamicResource DangerBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 IsVisible="{Binding IsBlocked}" />
+                      <TextBlock Text="{Binding StatusText}"
+                                 FontSize="12.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 IsVisible="{Binding IsAllowed}" />
+                    </Panel>
+                  </Grid>
+                </Border>
+                <Border Width="{Binding #NetworkTableRoot.((vm:InspectorViewModel)DataContext).NetworkColumns.Col6}"
+                        Padding="0,0,6,0"
+                        ClipToBounds="True">
+                  <Border Classes="SourceTag"
+                          Classes.Accent="{Binding IsDualSource}"
+                          Padding="5,1"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Center">
+                    <TextBlock Text="{Binding SourceBadgeText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="10" />
+                  </Border>
+                </Border>
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Panel>
+  </Grid>
+</UserControl>

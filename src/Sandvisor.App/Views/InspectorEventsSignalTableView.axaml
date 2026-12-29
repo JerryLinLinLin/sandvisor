@@ -1,0 +1,321 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="SignalTableRoot"
+             x:Class="Sandvisor.App.Views.InspectorEventsSignalTableView"
+             x:DataType="vm:InspectorViewModel">
+  <Grid x:Name="SignalTableHost" RowDefinitions="Auto,*">
+    <ScrollViewer x:Name="SignalHeaderScroller"
+                  Grid.Row="0"
+                  HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollBarVisibility="Disabled">
+      <Border Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,1"
+              Padding="10,2,24,2"
+              MinWidth="{Binding #SignalTableHost.Bounds.Width}">
+        <StackPanel Orientation="Horizontal">
+          <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col0}"
+                                             Title="{Binding SigHeaderTime}"
+                                             IsSortActive="{Binding IsSigSortTime}"
+                                             SortCommand="{Binding SortSignalsByCommand}"
+                                             SortCommandParameter="Timestamp"
+                                             ResizeTag="Signal:0" />
+          <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col1}"
+                                             Title="{Binding SigHeaderSeverity}"
+                                             IsSortActive="{Binding IsSigSortSeverity}"
+                                             SortCommand="{Binding SortSignalsByCommand}"
+                                             SortCommandParameter="Severity"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsSigColSeverityFiltered}"
+                                             FilterTag="Signal:Severity"
+                                             ResizeTag="Signal:1" />
+          <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col2}"
+                                             Title="{Binding SigHeaderCode}"
+                                             IsSortActive="{Binding IsSigSortCode}"
+                                             SortCommand="{Binding SortSignalsByCommand}"
+                                             SortCommandParameter="SignalCode"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsSigColCodeFiltered}"
+                                             FilterTag="Signal:SignalCode"
+                                             ResizeTag="Signal:2" />
+          <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col3}"
+                                             Title="{Binding SigHeaderCategory}"
+                                             IsSortActive="{Binding IsSigSortCategory}"
+                                             SortCommand="{Binding SortSignalsByCommand}"
+                                             SortCommandParameter="Category"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsSigColCategoryFiltered}"
+                                             FilterTag="Signal:Category"
+                                             ResizeTag="Signal:3" />
+          <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col4}"
+                                             Title="{Binding SigHeaderSummary}"
+                                             IsSortActive="{Binding IsSigSortSummary}"
+                                             SortCommand="{Binding SortSignalsByCommand}"
+                                             SortCommandParameter="Summary"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsSigColSummaryFiltered}"
+                                             FilterTag="Signal:Summary"
+                                             ResizeTag="Signal:4" />
+          <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col5}"
+                                             Title="{Binding SigHeaderProcess}"
+                                             IsSortActive="{Binding IsSigSortProcess}"
+                                             SortCommand="{Binding SortSignalsByCommand}"
+                                             SortCommandParameter="Process"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsSigColProcessFiltered}"
+                                             FilterTag="Signal:Process"
+                                             ResizeTag="Signal:5" />
+          <appControls:InspectorColumnHeader Width="{Binding SignalColumns.Col6}"
+                                             Title="{Binding SigHeaderTrust}"
+                                             IsSortActive="{Binding IsSigSortTrust}"
+                                             SortCommand="{Binding SortSignalsByCommand}"
+                                             SortCommandParameter="TrustLevel"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsSigColTrustFiltered}"
+                                             FilterTag="Signal:TrustLevel"
+                                             ResizeTag="Signal:6" />
+        </StackPanel>
+      </Border>
+    </ScrollViewer>
+
+    <Panel Grid.Row="1">
+      <StackPanel x:Name="SignalTableSkeleton"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowActiveTableSkeleton}"
+                  ClipToBounds="True">
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="118" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="78" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="196" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="88" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="102" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="68" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="164" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="98" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="58" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="134" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="84" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="216" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="82" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="52" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="110" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="182" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="92" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="126" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="76" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="204" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="86" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="98" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="70" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="156" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="102" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="122" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="80" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="190" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="90" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding SignalColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="50" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="114" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="72" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col4}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="174" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding SignalColumns.Col5}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="94" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding SignalColumns.Col6}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="16" CornerRadius="4" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkMutedBrush}"
+                 Padding="8,24"
+                 IsVisible="{Binding ShowNoPagedSignals}" />
+      <ListBox x:Name="SignalItemsList"
+               Classes="VirtualizedFlatList InspectorTableList"
+               ItemsSource="{Binding PagedSignals}"
+               SelectedItem="{Binding SelectedSignalRow, Mode=TwoWay}"
+               IsVisible="{Binding ShowPagedSignalsList}"
+               ScrollViewer.HorizontalScrollBarVisibility="Auto"
+               ScrollViewer.VerticalScrollBarVisibility="Auto">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate>
+            <VirtualizingStackPanel CacheLength="1.0" />
+          </ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="vm:InspectorSignalRow">
+            <Border Classes="InspectorRow"
+                    Classes.Selected="{Binding IsSelected}"
+                    Height="38"
+                    Padding="0"
+                    MinWidth="{Binding #SignalTableHost.Bounds.Width}">
+              <Panel>
+                <Border Classes="RowSeverityBar Danger" IsVisible="{Binding IsDangerRow}" />
+                <Border Classes="RowSeverityBar Warn" IsVisible="{Binding IsWarnRow}" />
+                <StackPanel Orientation="Horizontal" Margin="10,0">
+                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col0}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Classes="MonoMeta"
+                               Text="{Binding TimestampDisplay}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col1}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center" ClipToBounds="True">
+                      <Ellipse Grid.Column="0"
+                               Classes="StatusDot"
+                               Classes.Danger="{Binding IsDangerRow}"
+                               Classes.Warn="{Binding IsWarnRow}"
+                               Classes.Off="{Binding IsNeutralRow}"
+                               Margin="0,0,6,0"
+                               VerticalAlignment="Center" />
+                      <Panel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding SeverityDisplay}"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource DangerBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding IsDangerRow}" />
+                        <TextBlock Text="{Binding SeverityDisplay}"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource DotWarnBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding IsWarnRow}" />
+                        <TextBlock Text="{Binding SeverityDisplay}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource InkSecondaryBrush}"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsVisible="{Binding IsNeutralRow}" />
+                      </Panel>
+                    </Grid>
+                  </Border>
+                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col2}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Text="{Binding SignalDisplay}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding SignalCode}"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col3}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Text="{Binding CategoryDisplay}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col4}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Text="{Binding Summary}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col5}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                      <Panel Grid.Column="0" Width="16" Height="16" Margin="0,0,7,0" VerticalAlignment="Center">
+                        <Image Source="{Binding IconBitmap}"
+                               Width="16"
+                               Height="16"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding HasIcon}" />
+                        <controls:SvgIcon Kind="Box"
+                                          IconSize="14"
+                                          Foreground="{DynamicResource InkMutedBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          IsVisible="{Binding HasNoIcon}" />
+                      </Panel>
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding ProcessDisplay}"
+                                 FontSize="12.5"
+                                 Foreground="{DynamicResource InkSecondaryBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col6}"
+                          Padding="0,0,6,0"
+                          ClipToBounds="True">
+                    <Border Classes="SourceTag"
+                            Classes.Accent="{Binding IsHostVerified}"
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Center">
+                      <TextBlock Text="{Binding TrustDisplay}" />
+                    </Border>
+                  </Border>
+                </StackPanel>
+              </Panel>
+            </Border>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Panel>
+  </Grid>
+</UserControl>

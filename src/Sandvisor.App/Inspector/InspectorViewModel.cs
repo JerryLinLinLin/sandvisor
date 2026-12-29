@@ -69,9 +69,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     private bool _disposed;
     private int _inFlightLocateQueries;
 
+    private CancellationTokenSource? _summaryQueryCts;
     private CancellationTokenSource? _pageQueryCts;
     private CancellationTokenSource? _searchDebounceCts;
     private CancellationTokenSource? _drawerEvidenceCts;
+    private long _sessionGeneration;
     private string? _loadedEvidenceDetailKey;
     private Task _activePageQueryTask = Task.CompletedTask;
 
@@ -218,6 +220,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         AnalysisVerdictLabel = Loc.Instance.InspectorVerdictUnknown;
         ActiveDecisionModelDisplayName = Loc.Instance.SettingsBuiltinOfflineModel;
 
+        InitializeSkeletonGates();
         InitializeReportModelDefaults();
         InitializeFilteringMetadata();
     }
@@ -304,7 +307,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
     public bool HasDrawerEvidenceItems => DrawerEvidenceItems.Count > 0;
 
-    public bool ShowDrawerEvidenceEmpty => !IsLoadingDrawerEvidence && DrawerEvidenceItems.Count == 0;
+    public bool ShowDrawerEvidenceEmpty => !IsLoadingDrawerEvidence && !IsDrawerEvidencePending && DrawerEvidenceItems.Count == 0;
 
     public bool ShowDrawerTabs => SelectedDetail is { HasRawRecordsTab: true };
 
@@ -589,6 +592,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ShowAnalysisWaitingData))]
     [NotifyPropertyChangedFor(nameof(ShowAnalysisLegacyUnscored))]
     [NotifyPropertyChangedFor(nameof(ShowAnalysisActive))]
+    [NotifyPropertyChangedFor(nameof(ShowAnalysisSkeleton))]
     public partial bool IsMonitoringEnabled { get; set; }
 
     public bool IsMonitoringDisabled => !IsMonitoringEnabled;
@@ -750,6 +754,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasGraphNodes))]
     [NotifyPropertyChangedFor(nameof(HasNoGraphNodes))]
+    [NotifyPropertyChangedFor(nameof(ShowGraphSkeleton))]
+    [NotifyPropertyChangedFor(nameof(ShowGraphEmptyState))]
     public partial BehaviorGraphModel GraphModel { get; set; }
 
     public bool HasGraphNodes => GraphModel.Nodes.Count > 0;
@@ -1249,12 +1255,13 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     partial void OnSelectedDetailChanged(InspectorDetailViewModel? value)
     {
         CancelPendingDrawerEvidenceQuery();
+        _drawerEvidenceSkeletonGate.Reset();
         _loadedEvidenceDetailKey = null;
         IsDrawerRawRecordsTab = false;
         IsLoadingDrawerEvidence = false;
         DrawerEvidenceItems.Clear();
         OnPropertyChanged(nameof(HasDrawerEvidenceItems));
-        OnPropertyChanged(nameof(ShowDrawerEvidenceEmpty));
+        NotifyDrawerEvidenceSkeletonChanged();
     }
 
     partial void OnSelectedEventsSourceFilterChanged(UnifiedSourceFilterOption? value)
@@ -1324,14 +1331,17 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
         var cts = new CancellationTokenSource();
         ReplaceDrawerEvidenceCts(cts);
         CancellationToken ct = cts.Token;
+        long gateToken = _drawerEvidenceSkeletonGate.BeginLoad();
+        bool completedNormally = false;
 
         IsLoadingDrawerEvidence = true;
         DrawerEvidenceItems.Clear();
         OnPropertyChanged(nameof(HasDrawerEvidenceItems));
-        OnPropertyChanged(nameof(ShowDrawerEvidenceEmpty));
+        NotifyDrawerEvidenceSkeletonChanged();
 
         try
         {
@@ -1345,15 +1355,21 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
             if (_disposed
                 || ct.IsCancellationRequested
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
                 || !ReferenceEquals(SelectedDetail, detail))
             {
                 return;
             }
 
+            completedNormally = true;
             RunOnUiThread(() =>
             {
-                if (_disposed || ct.IsCancellationRequested || !ReferenceEquals(SelectedDetail, detail))
+                if (_disposed
+                    || ct.IsCancellationRequested
+                    || sessionGen != Volatile.Read(ref _sessionGeneration)
+                    || !ReferenceEquals(SelectedDetail, detail))
                 {
+                    _drawerEvidenceSkeletonGate.EndLoad(gateToken, allowMinHold: false);
                     return;
                 }
 
@@ -1378,8 +1394,10 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     _loadedEvidenceDetailKey = detail.ItemKey;
                 }
 
+                IsLoadingDrawerEvidence = false;
                 OnPropertyChanged(nameof(HasDrawerEvidenceItems));
-                OnPropertyChanged(nameof(ShowDrawerEvidenceEmpty));
+                _drawerEvidenceSkeletonGate.EndLoad(gateToken, allowMinHold: true);
+                NotifyDrawerEvidenceSkeletonChanged();
             });
         }
         catch (OperationCanceledException)
@@ -1393,7 +1411,18 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         {
             if (ReferenceEquals(_drawerEvidenceCts, cts) && ReferenceEquals(SelectedDetail, detail))
             {
-                IsLoadingDrawerEvidence = false;
+                RunOnUiThread(() =>
+                {
+                    if (ReferenceEquals(_drawerEvidenceCts, cts) && ReferenceEquals(SelectedDetail, detail))
+                    {
+                        IsLoadingDrawerEvidence = false;
+                    }
+                });
+            }
+
+            if (!completedNormally)
+            {
+                _drawerEvidenceSkeletonGate.EndLoad(gateToken, allowMinHold: false);
             }
         }
     }
@@ -1804,70 +1833,118 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         string? sandboxId = SelectedSandbox?.SandboxId;
         if (string.IsNullOrWhiteSpace(sandboxId))
         {
+            ResetDetailSkeletonGates();
             ClearTelemetryViews();
             return;
         }
 
-        IpcResponse response = await _backend.GetSandboxTelemetrySummaryAsync(
-            sandboxId,
-            ifNoneMatchEtag: _lastSummaryEtag,
-            cancellationToken);
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
+        CancellationTokenSource linkedCts = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : new CancellationTokenSource();
+        ReplaceSummaryQueryCts(linkedCts);
+        CancellationToken ct = linkedCts.Token;
 
-        if (_disposed || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+        bool isColdSummary = _summary is null
+            || !string.Equals(_summary.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase);
+        long? summaryGateToken = isColdSummary ? _summarySkeletonGate.BeginLoad() : null;
+        bool completedNormally = false;
+
+        try
         {
-            return;
-        }
+            IpcResponse response = await _backend.GetSandboxTelemetrySummaryAsync(
+                sandboxId,
+                ifNoneMatchEtag: _lastSummaryEtag,
+                ct);
 
-        if (response.Success && response.TelemetrySummary is TelemetrySummaryResponse summary)
-        {
-            if (!string.IsNullOrWhiteSpace(summary.Etag))
+            if (_disposed
+                || ct.IsCancellationRequested
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
+                || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
             {
-                _lastSummaryEtag = summary.Etag;
-            }
-
-            if (summary.NotModified)
-            {
-                await EnsureActiveTabLoadedForCurrentSandboxAsync(sandboxId, cancellationToken);
                 return;
             }
 
-            await ApplySummaryAsync(summary, forcePageRefresh: false, cancellationToken);
-        }
-        else if (!response.Success)
-        {
-            AppDiagnostics.Debug("Inspector", $"GetSandboxTelemetrySummary failed for '{sandboxId}': {response.ErrorMessage}");
-            if (string.Equals(response.ErrorCode, IpcErrorCodes.NotFound, StringComparison.OrdinalIgnoreCase)
-                && SelectedSandbox is { IsArchived: true } missingArchived
-                && string.Equals(missingArchived.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+            if (response.Success && response.TelemetrySummary is TelemetrySummaryResponse summary)
             {
-                _suppressSelectionFetch = true;
-                try
+                if (!string.IsNullOrWhiteSpace(summary.Etag))
                 {
-                    Sandboxes.Remove(missingArchived);
-                    SelectedSandbox = Sandboxes.Count > 0 ? Sandboxes[0] : null;
-                    ResetDetailOverlaysAndSelection();
-                    ClearTelemetryViews();
-                    if (!IsOverviewMode)
+                    _lastSummaryEtag = summary.Etag;
+                }
+
+                if (summary.NotModified)
+                {
+                    await EnsureActiveTabLoadedForCurrentSandboxAsync(sandboxId, ct);
+                    completedNormally = true;
+                    return;
+                }
+
+                await ApplySummaryAsync(summary, forcePageRefresh: false, ct);
+                completedNormally = true;
+            }
+            else if (!response.Success)
+            {
+                AppDiagnostics.Debug("Inspector", $"GetSandboxTelemetrySummary failed for '{sandboxId}': {response.ErrorMessage}");
+                if (string.Equals(response.ErrorCode, IpcErrorCodes.NotFound, StringComparison.OrdinalIgnoreCase)
+                    && SelectedSandbox is { IsArchived: true } missingArchived
+                    && string.Equals(missingArchived.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    _suppressSelectionFetch = true;
+                    try
                     {
-                        IsOverviewMode = true;
+                        Sandboxes.Remove(missingArchived);
+                        SelectedSandbox = Sandboxes.Count > 0 ? Sandboxes[0] : null;
+                        ResetDetailOverlaysAndSelection();
+                        ClearTelemetryViews();
+                        if (!IsOverviewMode)
+                        {
+                            IsOverviewMode = true;
+                        }
                     }
+                    finally
+                    {
+                        _suppressSelectionFetch = false;
+                    }
+
+                    RebuildOverviewGroups();
+                    NotifySelectedSandboxRuntimeProperties();
+                    NotifyOverviewEditStateChanged();
+                    return;
                 }
-                finally
+
+                if (_summary is not null
+                    && !string.Equals(_summary.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
                 {
-                    _suppressSelectionFetch = false;
+                    ClearTelemetryViews();
                 }
-
-                RebuildOverviewGroups();
-                NotifySelectedSandboxRuntimeProperties();
-                NotifyOverviewEditStateChanged();
-                return;
             }
-
-            if (_summary is not null
-                && !string.Equals(_summary.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (summaryGateToken is long gateToken)
             {
-                ClearTelemetryViews();
+                _summarySkeletonGate.EndLoad(gateToken, allowMinHold: completedNormally);
             }
+        }
+    }
+
+    private void ReplaceSummaryQueryCts(CancellationTokenSource? next)
+    {
+        CancellationTokenSource? prev = Interlocked.Exchange(ref _summaryQueryCts, next);
+        if (prev is not null)
+        {
+            try
+            {
+                prev.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prev.Dispose();
         }
     }
 
@@ -1966,16 +2043,27 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
+        Interlocked.Increment(ref _sessionGeneration);
+        Interlocked.Increment(ref _overviewRequestVersion);
+        _hasAttemptedOverviewLoad = false;
+        ReplaceSummaryQueryCts(null);
         CancelPendingPageQuery();
         CancelPendingSearchDebounce();
+        CancelPendingDrawerEvidenceQuery();
+        CancelInlineRename();
+        CancelDetailArchivedRename();
         CloseColumnFilterPopover();
         CloseGlobalFilterDialog();
+        DraftFilterRules.Clear();
+        ActiveTabPresets.Clear();
+        ColumnFilterEnumItems.Clear();
         SelectedDetail = null;
         _selectedDetailSourceRecord = null;
         SelectedGraphNodeId = null;
         _lastSummaryEtag = null;
         _lastOverviewEtag = null;
         _missingIconPaths.Clear();
+        ResetAllSkeletonGates();
         ClearTelemetryViews();
         _iconCache.Clear();
     }
@@ -1988,6 +2076,9 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
 
         _disposed = true;
+        Interlocked.Increment(ref _sessionGeneration);
+        Interlocked.Increment(ref _overviewRequestVersion);
+        ReplaceSummaryQueryCts(null);
         CancelPendingPageQuery();
         CancelPendingSearchDebounce();
         CancelPendingDrawerEvidenceQuery();
@@ -1996,6 +2087,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         CancelPendingTimelineDebounce();
         CancelPendingReportQuery();
         DisposeReportCooldownTimer();
+        DisposeSkeletonGates();
         _iconCache.Dispose();
         if (_ownsLaunchIconCache)
         {
@@ -2014,8 +2106,11 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     {
         if (!string.Equals(oldValue?.SandboxId, newValue?.SandboxId, StringComparison.OrdinalIgnoreCase))
         {
+            Interlocked.Increment(ref _sessionGeneration);
+            ReplaceSummaryQueryCts(null);
             CancelPendingPageQuery();
             CancelPendingSearchDebounce();
+            ResetDetailSkeletonGates();
             foreach (TablePaginationState state in _paginationByTab.Values)
             {
                 state.Page = 1;
@@ -2031,7 +2126,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             SelectedGraphNodeId = null;
             PendingLiveTailNewCount = 0;
             _isTableAtTop = true;
-            IsMonitoringEnabled = true;
+            IsMonitoringEnabled = newValue?.IsMonitoringEnabled ?? true;
             IsProcessSignalsOnly = false;
             IsApiFlaggedOnly = false;
             SetActiveApiCategorySilent(InspectorSignalTaxonomy.CategoryAll);
@@ -2075,6 +2170,23 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         ClearTableRowSelectionsSilent();
         CloseColumnFilterPopover();
         CloseGlobalFilterDialog();
+
+        if (_summary is not null
+            && string.Equals(_summary.SandboxId, SelectedSandbox?.SandboxId, StringComparison.OrdinalIgnoreCase))
+        {
+            _summarySkeletonGate.Reset();
+        }
+
+        if (newValue is not (InspectorTab.Artifacts or InspectorTab.Events))
+        {
+            _tableSkeletonGate.Reset();
+        }
+
+        if (newValue != InspectorTab.Timeline)
+        {
+            _timelineFullSkeletonGate.Reset();
+            _timelineEventsSkeletonGate.Reset();
+        }
 
         if (!_preserveHighlightOnTabChange)
         {
@@ -3687,7 +3799,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             case InspectorTab.Analysis:
                 if (!string.Equals(_loadedAnalysisSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase))
                 {
-                    await LoadAnalysisAsync(forceRefresh: false, cancellationToken);
+                    await LoadAnalysisAsync(forceRefresh: false, externalToken: cancellationToken);
                 }
 
                 break;
@@ -3772,14 +3884,15 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         switch (SelectedTab)
         {
             case InspectorTab.Analysis:
-                await LoadAnalysisAsync(forceRefresh: forcePageRefresh, cancellationToken);
+                await LoadAnalysisAsync(forceRefresh: forcePageRefresh, externalToken: cancellationToken);
                 break;
 
             case InspectorTab.Timeline:
                 await LoadTimelineAsync(
                     forceRefresh: forcePageRefresh,
                     seekTimestampUtc: _activeTimelineSeekUtc,
-                    externalToken: cancellationToken);
+                    externalToken: cancellationToken,
+                    isBackgroundRefresh: true);
                 break;
 
             case InspectorTab.Report:
@@ -3908,6 +4021,21 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             _syncingListSelection = true;
             try
             {
+                for (int i = 0; i < PagedProcesses.Count; i++)
+                {
+                    PagedProcesses[i].IconBitmap = null;
+                }
+
+                for (int i = 0; i < PagedApiEvents.Count; i++)
+                {
+                    PagedApiEvents[i].IconBitmap = null;
+                }
+
+                for (int i = 0; i < PagedSignals.Count; i++)
+                {
+                    PagedSignals[i].IconBitmap = null;
+                }
+
                 PagedProcesses.Clear();
                 PagedArtifacts.Clear();
                 PagedFiles.Clear();
@@ -4028,110 +4156,143 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
         var linkedCts = externalToken.CanBeCanceled
             ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
             : new CancellationTokenSource();
         ReplacePendingPageQueryCts(linkedCts);
         CancellationToken ct = linkedCts.Token;
 
-        if (TryMapUnifiedDomain(tab, out UnifiedBehaviorDomain unifiedDomain))
+        bool isCold = !string.Equals(_loadedPageSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+            || _loadedPageTab != tab;
+        bool shouldGate = isCold || !isBackgroundRefresh;
+        long? gateToken = shouldGate ? _tableSkeletonGate.BeginLoad() : null;
+        bool handedOffToUiEnd = false;
+
+        try
         {
-            await QueryUnifiedBehaviorPageCoreAsync(
+            if (TryMapUnifiedDomain(tab, out UnifiedBehaviorDomain unifiedDomain))
+            {
+                handedOffToUiEnd = await QueryUnifiedBehaviorPageCoreAsync(
+                    sandboxId,
+                    tab,
+                    unifiedDomain,
+                    pageOverride,
+                    locateItemKey,
+                    cursorSequence,
+                    cursorDirection,
+                    sessionGen,
+                    gateToken,
+                    ct);
+                return;
+            }
+
+            TelemetryPageQueryRequest query = BuildPageQueryRequest(
                 sandboxId,
                 tab,
-                unifiedDomain,
                 pageOverride,
                 locateItemKey,
                 cursorSequence,
-                cursorDirection,
-                ct);
-            return;
-        }
+                cursorDirection);
 
-        TelemetryPageQueryRequest query = BuildPageQueryRequest(
-            sandboxId,
-            tab,
-            pageOverride,
-            locateItemKey,
-            cursorSequence,
-            cursorDirection);
-
-        IpcResponse response;
-        try
-        {
-            response = await _backend.SendAsync(
-                new IpcRequest(
-                    Guid.NewGuid().ToString("N"),
-                    IpcCommands.QuerySandboxTelemetryPage,
-                    SandboxId: sandboxId,
-                    TelemetryPageQuery: query),
-                ct);
-        }
-        catch (OperationCanceledException)
-        {
-            return;
-        }
-
-        if (_disposed
-            || ct.IsCancellationRequested
-            || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
-            || ActiveTableTab != tab)
-        {
-            return;
-        }
-
-        if (!response.Success || response.TelemetryPage is not TelemetryPageResponse page)
-        {
-            if (!response.Success)
+            IpcResponse response;
+            try
             {
-                AppDiagnostics.Debug("Inspector", $"QuerySandboxTelemetryPage failed for '{sandboxId}' tab={tab}: {response.ErrorMessage}");
+                response = await _backend.SendAsync(
+                    new IpcRequest(
+                        Guid.NewGuid().ToString("N"),
+                        IpcCommands.QuerySandboxTelemetryPage,
+                        SandboxId: sandboxId,
+                        TelemetryPageQuery: query),
+                    ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
 
-            return;
-        }
-
-        if (page.ProcessIconsBase64 is { Count: > 0 } pageIcons)
-        {
-            _iconCache.IngestIcons(pageIcons);
-        }
-
-        _loadedPageSandboxId = sandboxId;
-        _loadedPageTab = tab;
-        _loadedPageSequence = page.LastSequence;
-        if (tab == TelemetryPageTab.ProcessTree && _summary is not null)
-        {
-            _loadedProcessRevision = _summary.ProcessRevision;
-        }
-
-        if (_summary is not null)
-        {
-            _loadedSummaryTabCount = GetSummaryCountForTab(_summary, tab);
-        }
-
-        RunOnUiThread(() =>
-        {
             if (_disposed
+                || ct.IsCancellationRequested
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
                 || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
                 || ActiveTableTab != tab)
             {
                 return;
             }
 
-            PendingLiveTailNewCount = 0;
-            MergeProcessImagePaths(page.ProcessImagePathsByPid, page.Processes);
-            int? scrollIndex = ApplyPageResponseOnUiThread(tab, page, locateItemKey);
-            List<string>? missingIconPaths = CollectMissingIconPathsForPage(tab, page);
-
-            if (!string.IsNullOrWhiteSpace(locateItemKey) && scrollIndex is int rowIdx)
+            if (!response.Success || response.TelemetryPage is not TelemetryPageResponse page)
             {
-                ScrollToTableRowRequested?.Invoke(tab, rowIdx);
+                if (!response.Success)
+                {
+                    AppDiagnostics.Debug("Inspector", $"QuerySandboxTelemetryPage failed for '{sandboxId}' tab={tab}: {response.ErrorMessage}");
+                }
+
+                return;
             }
 
-            if (missingIconPaths is { Count: > 0 })
+            if (page.ProcessIconsBase64 is { Count: > 0 } pageIcons)
             {
-                _ = FetchMissingProcessIconsAsync(sandboxId, missingIconPaths, ct);
+                _iconCache.IngestIcons(pageIcons);
             }
-        });
+
+            _loadedPageSandboxId = sandboxId;
+            _loadedPageTab = tab;
+            _loadedPageSequence = page.LastSequence;
+            if (tab == TelemetryPageTab.ProcessTree && _summary is not null)
+            {
+                _loadedProcessRevision = _summary.ProcessRevision;
+            }
+
+            if (_summary is not null)
+            {
+                _loadedSummaryTabCount = GetSummaryCountForTab(_summary, tab);
+            }
+
+            handedOffToUiEnd = true;
+            RunOnUiThread(() =>
+            {
+                if (_disposed
+                    || ct.IsCancellationRequested
+                    || sessionGen != Volatile.Read(ref _sessionGeneration)
+                    || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+                    || ActiveTableTab != tab)
+                {
+                    if (gateToken is long staleToken)
+                    {
+                        _tableSkeletonGate.EndLoad(staleToken, allowMinHold: false);
+                    }
+
+                    return;
+                }
+
+                PendingLiveTailNewCount = 0;
+                MergeProcessImagePaths(page.ProcessImagePathsByPid, page.Processes);
+                int? scrollIndex = ApplyPageResponseOnUiThread(tab, page, locateItemKey);
+                if (gateToken is long t)
+                {
+                    _tableSkeletonGate.EndLoad(t, allowMinHold: true);
+                }
+
+                List<string>? missingIconPaths = CollectMissingIconPathsForPage(tab, page);
+
+                if (!string.IsNullOrWhiteSpace(locateItemKey) && scrollIndex is int rowIdx)
+                {
+                    ScrollToTableRowRequested?.Invoke(tab, rowIdx);
+                }
+
+                if (missingIconPaths is { Count: > 0 })
+                {
+                    _ = FetchMissingProcessIconsAsync(sandboxId, missingIconPaths, ct);
+                }
+            });
+        }
+        finally
+        {
+            if (!handedOffToUiEnd && gateToken is long t)
+            {
+                _tableSkeletonGate.EndLoad(t, allowMinHold: false);
+            }
+        }
     }
 
     private List<string>? CollectMissingIconPathsForPage(TelemetryPageTab tab, TelemetryPageResponse page)
@@ -4497,6 +4658,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
 
                     OnPropertyChanged(nameof(HasPagedArtifacts));
                     OnPropertyChanged(nameof(HasNoPagedArtifacts));
+                    OnPropertyChanged(nameof(ShowPagedArtifactsList));
+                    OnPropertyChanged(nameof(ShowNoPagedArtifacts));
                     break;
                 }
 
@@ -4529,6 +4692,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedFileRow = selected;
                     OnPropertyChanged(nameof(HasPagedFiles));
                     OnPropertyChanged(nameof(HasNoPagedFiles));
+                    OnPropertyChanged(nameof(ShowPagedFilesList));
+                    OnPropertyChanged(nameof(ShowNoPagedFiles));
                     break;
                 }
 
@@ -4561,6 +4726,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedRegistryRow = selected;
                     OnPropertyChanged(nameof(HasPagedRegistry));
                     OnPropertyChanged(nameof(HasNoPagedRegistry));
+                    OnPropertyChanged(nameof(ShowPagedRegistryList));
+                    OnPropertyChanged(nameof(ShowNoPagedRegistry));
                     break;
                 }
 
@@ -4593,6 +4760,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedNetworkRow = selected;
                     OnPropertyChanged(nameof(HasPagedNetwork));
                     OnPropertyChanged(nameof(HasNoPagedNetwork));
+                    OnPropertyChanged(nameof(ShowPagedNetworkList));
+                    OnPropertyChanged(nameof(ShowNoPagedNetwork));
                     break;
                 }
 
@@ -4627,6 +4796,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedApiRow = selected;
                     OnPropertyChanged(nameof(HasPagedApiEvents));
                     OnPropertyChanged(nameof(HasNoPagedApiEvents));
+                    OnPropertyChanged(nameof(ShowPagedApiEventsList));
+                    OnPropertyChanged(nameof(ShowNoPagedApiEvents));
                     break;
                 }
 
@@ -4661,6 +4832,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedSignalRow = selected;
                     OnPropertyChanged(nameof(HasPagedSignals));
                     OnPropertyChanged(nameof(HasNoPagedSignals));
+                    OnPropertyChanged(nameof(ShowPagedSignalsList));
+                    OnPropertyChanged(nameof(ShowNoPagedSignals));
                     break;
                 }
             }
@@ -4700,7 +4873,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task QueryUnifiedBehaviorPageCoreAsync(
+    private async Task<bool> QueryUnifiedBehaviorPageCoreAsync(
         string sandboxId,
         TelemetryPageTab tab,
         UnifiedBehaviorDomain domain,
@@ -4708,6 +4881,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         string? locateItemKey,
         long? cursorSequence,
         string? cursorDirection,
+        long sessionGen,
+        long? gateToken,
         CancellationToken ct)
     {
         int requestedPage = Math.Max(
@@ -4773,15 +4948,16 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
         catch (OperationCanceledException)
         {
-            return;
+            return false;
         }
 
         if (_disposed
             || ct.IsCancellationRequested
+            || sessionGen != Volatile.Read(ref _sessionGeneration)
             || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
             || ActiveTableTab != tab)
         {
-            return;
+            return false;
         }
 
         if (!response.Success || response.UnifiedBehaviorPage is not UnifiedBehaviorPageResponse page)
@@ -4791,7 +4967,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 AppDiagnostics.Debug("Inspector", $"QueryUnifiedBehaviorPage failed for '{sandboxId}' domain={domain}: {response.ErrorMessage}");
             }
 
-            return;
+            return false;
         }
 
         _loadedPageSandboxId = sandboxId;
@@ -4805,15 +4981,27 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         RunOnUiThread(() =>
         {
             if (_disposed
+                || ct.IsCancellationRequested
+                || sessionGen != Volatile.Read(ref _sessionGeneration)
                 || !string.Equals(SelectedSandbox?.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
                 || ActiveTableTab != tab)
             {
+                if (gateToken is long staleToken)
+                {
+                    _tableSkeletonGate.EndLoad(staleToken, allowMinHold: false);
+                }
+
                 return;
             }
 
             PendingLiveTailNewCount = 0;
             MergeProcessImagePaths(page.ProcessImagePathsByPid, processes: null);
             int? scrollIndex = ApplyUnifiedPageResponseOnUiThread(tab, page);
+            if (gateToken is long t)
+            {
+                _tableSkeletonGate.EndLoad(t, allowMinHold: true);
+            }
+
             List<string>? missingIconPaths = tab == TelemetryPageTab.Api
                 ? CollectMissingIconPathsForUnifiedApiPage(page)
                 : null;
@@ -4828,6 +5016,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                 _ = FetchMissingProcessIconsAsync(sandboxId, missingIconPaths, ct);
             }
         });
+        return true;
     }
 
     private int? ApplyUnifiedPageResponseOnUiThread(
@@ -4881,6 +5070,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedFileRow = selected;
                     OnPropertyChanged(nameof(HasPagedFiles));
                     OnPropertyChanged(nameof(HasNoPagedFiles));
+                    OnPropertyChanged(nameof(ShowPagedFilesList));
+                    OnPropertyChanged(nameof(ShowNoPagedFiles));
                     break;
                 }
 
@@ -4904,6 +5095,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedRegistryRow = selected;
                     OnPropertyChanged(nameof(HasPagedRegistry));
                     OnPropertyChanged(nameof(HasNoPagedRegistry));
+                    OnPropertyChanged(nameof(ShowPagedRegistryList));
+                    OnPropertyChanged(nameof(ShowNoPagedRegistry));
                     break;
                 }
 
@@ -4927,6 +5120,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedNetworkRow = selected;
                     OnPropertyChanged(nameof(HasPagedNetwork));
                     OnPropertyChanged(nameof(HasNoPagedNetwork));
+                    OnPropertyChanged(nameof(ShowPagedNetworkList));
+                    OnPropertyChanged(nameof(ShowNoPagedNetwork));
                     break;
                 }
 
@@ -4952,6 +5147,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
                     SelectedApiRow = selected;
                     OnPropertyChanged(nameof(HasPagedApiEvents));
                     OnPropertyChanged(nameof(HasNoPagedApiEvents));
+                    OnPropertyChanged(nameof(ShowPagedApiEventsList));
+                    OnPropertyChanged(nameof(ShowNoPagedApiEvents));
                     break;
                 }
             }
@@ -5285,6 +5482,8 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(HasSandboxes));
         OnPropertyChanged(nameof(HasNoSandboxes));
+        OnPropertyChanged(nameof(ShowOverviewSkeleton));
+        OnPropertyChanged(nameof(ShowEmptySandboxesState));
         OnPropertyChanged(nameof(HasSelectedSandbox));
         OnPropertyChanged(nameof(IsForensicHoldActive));
         OnPropertyChanged(nameof(ShowForensicHoldBanner));
@@ -5347,6 +5546,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasNoPagedApiEvents));
         OnPropertyChanged(nameof(HasPagedSignals));
         OnPropertyChanged(nameof(HasNoPagedSignals));
+        NotifyTableSkeletonChanged();
     }
 
     private void NotifyProcessSortHeaders()

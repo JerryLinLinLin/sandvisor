@@ -8,7 +8,141 @@
              x:Class="Sandvisor.App.Views.InspectorTimelineView"
              x:DataType="vm:InspectorViewModel">
 
-  <Grid RowDefinitions="Auto,Auto,*,Auto" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <!-- FULL-STAGE COLD TIMELINE SKELETON -->
+    <Grid x:Name="TimelineFullSkeleton"
+          Classes="SkeletonGroup"
+          IsVisible="{Binding ShowTimelineFullSkeleton}"
+          RowDefinitions="Auto,Auto,*,Auto"
+          VerticalAlignment="Stretch"
+          HorizontalAlignment="Stretch">
+      <Border Grid.Row="0"
+              Padding="20,8,20,6"
+              Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <StackPanel Spacing="6">
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="88" Height="24" CornerRadius="6" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="26" Height="26" CornerRadius="6" />
+          </Grid>
+
+          <Border CornerRadius="8"
+                  Background="{DynamicResource MainBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  Padding="8,8">
+            <StackPanel Spacing="8">
+              <Border Classes="SkeletonBlock" Height="18" CornerRadius="4" HorizontalAlignment="Stretch" />
+              <Border Height="1" Background="{DynamicResource LineBrush}" />
+              <Border Classes="SkeletonBlock" Height="34" CornerRadius="4" HorizontalAlignment="Stretch" />
+              <Grid ColumnDefinitions="172,10,*" Height="22">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Width="118" Height="10" HorizontalAlignment="Left" VerticalAlignment="Center" />
+                <Border Grid.Column="2" Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="0,0,48,0" VerticalAlignment="Center" />
+              </Grid>
+              <Grid ColumnDefinitions="172,10,*" Height="22">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Width="96" Height="10" HorizontalAlignment="Left" Margin="14,0,0,0" VerticalAlignment="Center" />
+                <Border Grid.Column="2" Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="56,0,124,0" VerticalAlignment="Center" />
+              </Grid>
+              <Grid ColumnDefinitions="172,10,*" Height="22">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Width="110" Height="10" HorizontalAlignment="Left" Margin="14,0,0,0" VerticalAlignment="Center" />
+                <Border Grid.Column="2" Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="92,0,36,0" VerticalAlignment="Center" />
+              </Grid>
+              <Grid ColumnDefinitions="172,10,*" Height="22">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Width="86" Height="10" HorizontalAlignment="Left" Margin="28,0,0,0" VerticalAlignment="Center" />
+                <Border Grid.Column="2" Classes="SkeletonBlock" Height="12" HorizontalAlignment="Stretch" Margin="148,0,84,0" VerticalAlignment="Center" />
+              </Grid>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Border>
+
+      <Border Grid.Row="1"
+              Padding="20,8"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,0,0,1">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Border Classes="SkeletonBlock" Width="128" Height="28" CornerRadius="6" />
+            <Border Classes="SkeletonBlock" Width="200" Height="28" CornerRadius="6" />
+          </StackPanel>
+          <Border Grid.Column="2" Classes="SkeletonBlock" Width="76" Height="12" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+
+      <StackPanel Grid.Row="2" ClipToBounds="True">
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,140" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="82" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,48,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,140" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="94" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,92,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="84" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,140" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="76" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,32,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="108" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,140" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,68,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="92" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,140" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="72" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,112,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,140" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="90" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,44,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="102" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+      </StackPanel>
+
+      <Border Grid.Row="3"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,0"
+              Padding="20,10">
+        <Grid ColumnDefinitions="*,Auto">
+          <Border Grid.Column="0" Classes="SkeletonBlock" Width="96" Height="12" HorizontalAlignment="Left" VerticalAlignment="Center" />
+          <Border Grid.Column="1" Classes="SkeletonBlock" Width="108" Height="22" CornerRadius="6" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+    </Grid>
+
+    <Grid x:Name="TimelineWorkspaceGrid"
+          IsVisible="{Binding ShowTimelineWorkspace}"
+          RowDefinitions="Auto,Auto,*,Auto"
+          VerticalAlignment="Stretch"
+          HorizontalAlignment="Stretch">
     <!-- TOP DUAL-LAYER VIDEO-EDITOR TIMELINE: MINIMAL BAR + OVERVIEW MINIMAP + PLAYHEAD TRACK + VIRTUALIZED GANTT -->
     <Border Grid.Row="0"
             Padding="20,8,20,6"
@@ -267,16 +401,77 @@
 
     <!-- VIRTUALIZED 5-WAY K-MERGE EVENT STREAM -->
     <Panel Grid.Row="2">
+      <!-- Event-Stream-Only Skeleton (Preserves Gantt & Minimap During User Filter/Zoom/Page Queries) -->
+      <StackPanel x:Name="TimelineEventsSkeleton"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowTimelineEventsSkeleton}"
+                  ClipToBounds="True">
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,160" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="84" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,52,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,160" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="96" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,96,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,160" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,36,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="112" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,160" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="90" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,72,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="92" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,160" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="78" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,116,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="84" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+        <Border Height="38" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="72,16,116,*,160" ColumnSpacing="10" Margin="20,0" VerticalAlignment="Center">
+            <Border Grid.Column="0" Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="1" Classes="SkeletonBlock" Width="14" Height="14" CornerRadius="4" />
+            <Border Grid.Column="2" Classes="SkeletonBlock" Width="88" Height="11" HorizontalAlignment="Left" />
+            <Border Grid.Column="3" Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,48,0" />
+            <Border Grid.Column="4" Classes="SkeletonBlock" Width="104" Height="11" HorizontalAlignment="Right" />
+          </Grid>
+        </Border>
+      </StackPanel>
+
       <TextBlock Text="{Binding InspectorTimelineEmpty, Source={x:Static loc:Loc.Instance}}"
                  FontSize="13"
                  Foreground="{DynamicResource InkMutedBrush}"
                  HorizontalAlignment="Center"
                  VerticalAlignment="Center"
-                 IsVisible="{Binding HasNoTimelineEvents}" />
+                 IsVisible="{Binding ShowTimelineEmptyState}" />
 
       <ListBox x:Name="TimelineEventsListBox"
                Classes="VirtualizedFlatList InspectorTableList"
-               IsVisible="{Binding HasTimelineEvents}"
+               IsVisible="{Binding ShowTimelineEventsList}"
                ItemsSource="{Binding TimelineEvents}"
                SelectedItem="{Binding SelectedTimelineEventRow, Mode=TwoWay}"
                ScrollViewer.HorizontalScrollBarVisibility="Disabled"
@@ -378,4 +573,5 @@
       </Grid>
     </Border>
   </Grid>
+  </Panel>
 </UserControl>

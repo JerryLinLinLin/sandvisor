@@ -1,6 +1,8 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Models;
@@ -14,6 +16,8 @@ public sealed partial class InspectorTimelineView : UserControl
     private InspectorViewModel? _wiredViewModel;
     private ScrollViewer? _ganttScrollViewer;
     private double _lastTrackRightInset = BaseTrackRightMargin;
+    private bool _isLayoutUpdatedSubscribed;
+    private int? _pendingScrollEventRowIndex;
 
     public InspectorTimelineView()
     {
@@ -32,11 +36,36 @@ public sealed partial class InspectorTimelineView : UserControl
         TimelineDensityStrip.OverviewResetRequested += OnOverviewResetRequested;
 
         TimelineProcessListBox.TemplateApplied += OnGanttListTemplateApplied;
-        TimelineProcessListBox.LayoutUpdated += OnGanttListLayoutUpdated;
+        TimelineWorkspaceGrid.PropertyChanged += OnTimelineEventsListPropertyChanged;
+        TimelineEventsListBox.PropertyChanged += OnTimelineEventsListPropertyChanged;
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (!_isLayoutUpdatedSubscribed)
+        {
+            TimelineProcessListBox.LayoutUpdated += OnGanttListLayoutUpdated;
+            _isLayoutUpdatedSubscribed = true;
+        }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        if (_isLayoutUpdatedSubscribed)
+        {
+            TimelineProcessListBox.LayoutUpdated -= OnGanttListLayoutUpdated;
+            _isLayoutUpdatedSubscribed = false;
+        }
+
+        _pendingScrollEventRowIndex = null;
+        _ganttScrollViewer = null;
+        base.OnDetachedFromVisualTree(e);
     }
 
     private void OnDataContextChanged(object? sender, EventArgs e)
     {
+        _pendingScrollEventRowIndex = null;
         if (_wiredViewModel is not null)
         {
             _wiredViewModel.ScrollTimelineEventRowRequested -= OnScrollTimelineEventRowRequested;
@@ -204,11 +233,40 @@ public sealed partial class InspectorTimelineView : UserControl
 
     private void OnScrollTimelineEventRowRequested(int rowIndex)
     {
-        if (rowIndex >= 0
-            && DataContext is InspectorViewModel vm
-            && rowIndex < vm.TimelineEvents.Count)
+        _pendingScrollEventRowIndex = rowIndex;
+        if (!TryFlushPendingTimelineEventScroll())
+        {
+            Dispatcher.UIThread.Post(() => TryFlushPendingTimelineEventScroll(), DispatcherPriority.Background);
+        }
+    }
+
+    private void OnTimelineEventsListPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Visual.IsVisibleProperty
+            && _pendingScrollEventRowIndex.HasValue
+            && TimelineWorkspaceGrid.IsVisible
+            && TimelineEventsListBox.IsVisible)
+        {
+            Dispatcher.UIThread.Post(() => TryFlushPendingTimelineEventScroll(), DispatcherPriority.Background);
+        }
+    }
+
+    private bool TryFlushPendingTimelineEventScroll()
+    {
+        if (_pendingScrollEventRowIndex is not int rowIndex
+            || !this.IsAttachedToVisualTree()
+            || !TimelineEventsListBox.IsEffectivelyVisible
+            || DataContext is not InspectorViewModel vm)
+        {
+            return false;
+        }
+
+        _pendingScrollEventRowIndex = null;
+        if (rowIndex >= 0 && rowIndex < vm.TimelineEvents.Count)
         {
             TimelineEventsListBox.ScrollIntoView(vm.TimelineEvents[rowIndex]);
         }
+
+        return true;
     }
 }

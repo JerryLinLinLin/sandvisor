@@ -251,8 +251,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             // BehaviorGraphCanvas physics timer MUST stay false at rest (0% idle CPU even when EnableAnimations == true),
             // start during active node drag/collision physics, and stop immediately when leaving Graph tab.
-            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
-            Assert.NotNull(graphCanvas);
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
             Assert.True(viewModel.Inspector.IsAnimationEnabled);
             Assert.False(graphCanvas.IsAnimationTimerRunning);
 
@@ -326,9 +325,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             Button? offlineScanBtn = inspectorView.FindControl<Button>("OfflineScanButton");
             Assert.NotNull(offlineScanBtn);
-            InspectorArtifactsView artifactsView = FindSingleDescendant<InspectorArtifactsView>(inspectorView);
-            Button? exportAllBtn = artifactsView.FindControl<Button>("ExportAllArtifactsButton");
-            Assert.NotNull(exportAllBtn);
 
             Point? scanRight1160 = offlineScanBtn.TranslatePoint(new Point(offlineScanBtn.Bounds.Width, 0), inspectorView);
             Assert.NotNull(scanRight1160);
@@ -688,8 +684,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
-            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
-            Assert.NotNull(graphCanvas);
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
 
             // 1. Capture Light & Dark Graph screenshots (showing zoom chip + infinite dot-grid canvas).
             viewModel.Notifications.Clear();
@@ -991,8 +986,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
-            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
-            Assert.NotNull(graphCanvas);
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
 
             // --- Finding 6: Opening & closing Detail Drawer while zoomed/panned must NOT re-layout or shift BasePositions ---
             Point? canvasOrigin = graphCanvas.TranslatePoint(new Point(0, 0), window);
@@ -2841,8 +2835,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
-            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
-            Assert.NotNull(graphCanvas);
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
             Assert.True(graphCanvas.IsEffectivelyVisible);
             Assert.NotNull(graphCanvas.Graph);
             Assert.True(graphCanvas.Graph.Nodes.Count >= 4);
@@ -3342,8 +3335,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
-            BehaviorGraphCanvas? graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl");
-            Assert.NotNull(graphCanvas);
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
             Assert.NotNull(graphCanvas.Graph);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
             Assert.Null(viewModel.Inspector.SelectedDetail);
@@ -3803,7 +3795,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
-            ListBox apiItemsControl = Assert.IsType<ListBox>(eventsView.FindControl<ListBox>("ApiItemsList"));
+            InspectorEventsApiTableView apiTableView = FindSingleDescendant<InspectorEventsApiTableView>(eventsView);
+            ListBox apiItemsControl = Assert.IsType<ListBox>(apiTableView.FindControl<ListBox>("ApiItemsList"));
             Assert.True(apiItemsControl.IsVisible);
             List<Border> renderedRows = apiItemsControl
                 .GetVisualDescendants()
@@ -4637,9 +4630,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.True(txtOpt.ShowIdleTimeMetric);
 
                 InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
-                BehaviorGraphCanvas graphCanvas = Assert.IsType<BehaviorGraphCanvas>(
-                    inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl"));
-                Assert.False(graphCanvas.IsAnimationTimerRunning);
+                Assert.Empty(inspectorView.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
 
                 // Verify strictly zero nested icon borders, zero resting background washes on any status,
                 // transparent resting border (reserved 1px for jitter-free keyboard focus), 10px radius, and zero bottom bar.
@@ -4756,10 +4747,11 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.True(viewModel.Inspector.ShowDetailStage);
                 Assert.Equal(pPdf.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
                 Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
-                Assert.False(graphCanvas.IsAnimationTimerRunning);
+                Assert.Empty(inspectorView.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
 
                 viewModel.Inspector.SelectTabGraphCommand.Execute(null);
                 PumpUi(window);
+                BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
                 Assert.False(graphCanvas.IsAnimationTimerRunning);
 
                 BehaviorGraphNode dragNode = viewModel.Inspector.GraphModel.Nodes.First(n => n.Kind == BehaviorGraphNodeKind.Process);
@@ -4970,10 +4962,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
-            InspectorReportView reportView = FindSingleDescendant<InspectorReportView>(inspectorView);
-            InspectorTimelineView timelineView = FindSingleDescendant<InspectorTimelineView>(inspectorView);
-            InspectorArtifactsView artifactsView = FindSingleDescendant<InspectorArtifactsView>(inspectorView);
-            InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
 
             // 1. Analysis Neutral State 2: Monitored with 0 events -> Waiting for data (NEVER false-safe Green 100).
             Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
@@ -5116,7 +5104,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // 5. Graph tab: GraphRenderCache rebuilds cleanly across Light -> Dark -> Light, 0 idle timer, active drag timer.
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
-            BehaviorGraphCanvas graphCanvas = Assert.IsType<BehaviorGraphCanvas>(inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl"));
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
             Assert.False(graphCanvas.IsAnimationTimerRunning);
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
             PumpUi(window);
@@ -5127,6 +5115,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // 6. Timeline tab: Gantt spans, density buckets, event stream & notable-only filter.
             viewModel.Inspector.SelectTabTimelineCommand.Execute(null);
             PumpUi(window);
+            InspectorTimelineView timelineView = FindSingleDescendant<InspectorTimelineView>(inspectorView);
             Assert.True(timelineView.IsVisible);
             Assert.True(viewModel.Inspector.HasTimelineProcessSpans);
             Assert.True(viewModel.Inspector.HasTimelineEvents);
@@ -5136,6 +5125,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
+            InspectorArtifactsView artifactsView = FindSingleDescendant<InspectorArtifactsView>(inspectorView);
             Assert.True(artifactsView.IsVisible);
             Assert.NotEmpty(viewModel.Inspector.PagedArtifacts);
 
@@ -5146,6 +5136,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 new DetectionReportResponse(ReviewSandboxId, 1, HasReport: false, CanGenerateInterim: false, CooldownRemainingSeconds: 0, IsGenerationInProgress: false, LatestReport: null));
             viewModel.Inspector.SelectTabReportCommand.Execute(null);
             PumpUi(window);
+            InspectorReportView reportView = FindSingleDescendant<InspectorReportView>(inspectorView);
             Assert.True(viewModel.Inspector.ShowReportWaitingPersistent);
             Assert.True(reportView.FindControl<StackPanel>("ReportWaitingPersistentState")!.IsVisible);
 
@@ -5193,6 +5184,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Inspector.SelectTabEventsCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
+            InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
             Assert.True(eventsView.IsVisible);
             Assert.Equal(InspectorEventsSubTab.Processes, viewModel.Inspector.SelectedEventsSubTab);
             Assert.Single(viewModel.Inspector.PagedProcesses);
@@ -5202,7 +5194,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.Equal(500, viewModel.Inspector.PagedFiles.Count);
             Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
-            ListBox fileList = Assert.IsType<ListBox>(eventsView.FindControl<ListBox>("FileItemsList"));
+            InspectorEventsFileTableView fileTableView = FindSingleDescendant<InspectorEventsFileTableView>(eventsView);
+            ListBox fileList = Assert.IsType<ListBox>(fileTableView.FindControl<ListBox>("FileItemsList"));
             Assert.True(fileList.IsVisible);
 
             viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
@@ -5225,7 +5218,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.Equal(InspectorEventsSubTab.Signals, viewModel.Inspector.SelectedEventsSubTab);
             Assert.Equal(2, viewModel.Inspector.PagedSignals.Count);
-            ListBox signalList = Assert.IsType<ListBox>(eventsView.FindControl<ListBox>("SignalItemsList"));
+            InspectorEventsSignalTableView signalTableView = FindSingleDescendant<InspectorEventsSignalTableView>(eventsView);
+            ListBox signalList = Assert.IsType<ListBox>(signalTableView.FindControl<ListBox>("SignalItemsList"));
             Assert.True(signalList.IsVisible);
         }
         finally
@@ -6035,7 +6029,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             // 3. G2 Causal Swimlane Graph: 26 nodes zero pairwise AABB overlap + zero-jump live arrival + 20fps ambient float auto-pause!
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
-            BehaviorGraphCanvas graphCanvas = inspectorView.FindControl<BehaviorGraphCanvas>("BehaviorGraphControl")!;
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
             IReadOnlyList<BehaviorGraphNode> initialNodes = viewModel.Inspector.GraphModel.Nodes;
             Assert.Equal(26, initialNodes.Count);
             AssertZeroGraphOverlaps(graphCanvas, initialNodes);
@@ -6288,6 +6282,439 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             window.AllowExit = true;
             window.Close();
         }
+    }
+
+    [AvaloniaFact]
+    public async Task InspectorLazyMountingTeardownAndDelayedSkeletonsWorkAcrossLightAndDarkAsync()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        List<RunningSandboxInfo> running = CreateSeedRunning();
+        var backend = new RecordingBackendClient(seed, running);
+
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddSeconds(-60);
+        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", isRunning: true));
+
+        backend.SetUnifiedEvents(
+            ReviewSandboxId,
+            [
+                new UnifiedBehaviorEventDto(1001, UnifiedBehaviorDomain.Files, null, "file_events", 101, t0.AddSeconds(4), UnifiedSourceMask.EtwAndApi, "Created", @"C:\Users\admin\AppData\Local\Temp\stage2.dll", "NtCreateFile + ETW", true, 2048, 10002, "7z2409-x64.exe", "NtCreateFile", "0x0", 1, 2, SizeOrBytes: 65536, CanExtract: true),
+            ]);
+        backend.SetUnifiedEvidence(
+            ReviewSandboxId,
+            1001,
+            [
+                new UnifiedBehaviorEvidenceRef("file_events", 101, "ETW", t0.AddSeconds(4), @"Created: C:\Users\admin\AppData\Local\Temp\stage2.dll", "Size: 65536 B"),
+                new UnifiedBehaviorEvidenceRef("api_events", 500, "API", t0.AddSeconds(4).AddMilliseconds(40), "ntdll.dll!NtCreateFile -> 0x0", @"path=\??\C:\Users\admin\AppData\Local\Temp\stage2.dll"),
+            ]);
+
+        List<DetectionFindingDto> findings =
+        [
+            new("f-gen-1", 1, AstaRuleLayer.Generic, "System.Persistence.RunKey", "g-run", "t-1", TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, "Run key persistence", "HKCU Run", ["T1547.001"], 1, t0.AddSeconds(29), t0.AddSeconds(29), "powershell.exe", 3180),
+        ];
+
+        backend.SetDetectionAnalysis(
+            ReviewSandboxId,
+            new DetectionAnalysisResponse(
+                SandboxId: ReviewSandboxId,
+                BootSeq: 1,
+                AnalysisRevision: 1,
+                HasData: true,
+                IsLegacyUnscored: false,
+                CurrentSafetyScore: 76,
+                LowestSafetyScore: 72,
+                LowestSafetyScoreElapsedSec: 25.0,
+                Verdict: DetectionVerdict.Suspicious,
+                HardCeiling: 100,
+                HasCoverageGap: false,
+                CoverageGapReason: null,
+                ActiveElapsedSec: 30.0,
+                BenignRadarAxes: DetectionRadarAxes.BenignKeys.Select(static k => new DetectionRadarAxisDto(k, 20)).ToList(),
+                MaliciousRadarAxes: DetectionRadarAxes.MaliciousKeys.Select(k => new DetectionRadarAxisDto(k, k == DetectionRadarAxes.Ransomware ? 60 : 5)).ToList(),
+                AttckHits: [new DetectionAttckHitDto("T1547.001", "Persistence", TelemetrySignalSeverity.Medium, 1, ["f-gen-1"])],
+                Slices:
+                [
+                    new(0, t0, t0.AddSeconds(15), 15.0, 100, 0, false, null, "Asta", []),
+                    new(1, t0.AddSeconds(15), t0.AddSeconds(30), 30.0, 76, -24, false, null, "Asta", [new("System.Persistence.RunKey", AstaRuleLayer.Generic, TelemetrySignalSeverity.Medium, 24.0, "Run key persistence")]),
+                ],
+                Findings: findings,
+                ActiveDecisionModelName: "Built-in Offline Baseline",
+                IsUsingOfflineBaseline: true));
+
+        backend.SetDetectionReport(
+            ReviewSandboxId,
+            new DetectionReportResponse(
+                SandboxId: ReviewSandboxId,
+                ReportRevision: 1,
+                HasReport: true,
+                CanGenerateInterim: true,
+                CooldownRemainingSeconds: 0,
+                IsGenerationInProgress: false,
+                LatestReport: new DetectionReportDto(
+                    ReportId: 1,
+                    BootSeq: 1,
+                    GeneratedUtc: t0.AddSeconds(45),
+                    ReportKind: DetectionReportKind.Final,
+                    IsInterim: false,
+                    IsStaleAfterOfflineScan: false,
+                    ModelProfileId: null,
+                    ModelDisplayName: "Built-in Deterministic Summary",
+                    IsDeterministicFallback: true,
+                    FallbackReason: null,
+                    FinalSafetyScore: 76,
+                    LowestSafetyScore: 72,
+                    Verdict: DetectionVerdict.Suspicious,
+                    Kpi: new DetectionReportKpiDto(76, 72, 30.0, 30.0, 6, 4, 1, 1, 1, 2, 1, false, false),
+                    ExecutiveSummary: "Sandbox exhibited one persistence registry modification.",
+                    Sections: [new DetectionReportSectionDto("Execution Chain", "PowerShell added a Run key entry.")],
+                    SummaryParagraphs: ["Sandbox exhibited one persistence registry modification."],
+                    CitedFindingIds: ["f-gen-1"],
+                    RecommendedActions: ["Inspect startup entry."])));
+
+        bool hideInitialSandboxesForColdOverview = true;
+        TaskCompletionSource? overviewGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource? summaryGate = null;
+        TaskCompletionSource? analysisGate = null;
+        TaskCompletionSource? reportGate = null;
+        TaskCompletionSource? timelineGate = null;
+        TaskCompletionSource? pageGate = null;
+        TaskCompletionSource? evidenceGate = null;
+
+        backend.CustomHandler = async (req, ct) =>
+        {
+            if (req.Command == IpcCommands.GetStatus && hideInitialSandboxesForColdOverview)
+            {
+                return new IpcResponse(
+                    req.RequestId,
+                    Success: true,
+                    State: seed with { Sandboxes = [] },
+                    RunningSandboxes: [],
+                    HostGpus: []);
+            }
+
+            TaskCompletionSource? activeGate = req.Command switch
+            {
+                IpcCommands.GetTelemetryOverview => overviewGate,
+                IpcCommands.GetSandboxTelemetrySummary => summaryGate,
+                IpcCommands.GetDetectionAnalysis => analysisGate,
+                IpcCommands.GetDetectionReport => reportGate,
+                IpcCommands.QuerySandboxTimeline => timelineGate,
+                IpcCommands.QuerySandboxTelemetryPage or IpcCommands.QueryUnifiedBehaviorPage => pageGate,
+                IpcCommands.GetUnifiedBehaviorEvidence => evidenceGate,
+                _ => null,
+            };
+
+            if (activeGate is not null)
+            {
+                await activeGate.Task.WaitAsync(ct);
+            }
+
+            return null;
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        viewModel.Inspector.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(120), TimeSpan.FromMilliseconds(80));
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Cold Overview load (0 live sandboxes while GetTelemetryOverview is in flight):
+            //    suppresses empty state immediately, does not flash skeleton before 120ms, then reveals skeleton.
+            viewModel.NavigateInspectorCommand.Execute(null);
+            Assert.True(viewModel.Inspector.IsOverviewPending);
+            Assert.False(viewModel.Inspector.ShowEmptySandboxesState);
+            Assert.False(viewModel.Inspector.ShowOverviewSkeleton);
+            PumpUi(window);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowOverviewSkeleton, window);
+            ScrollViewer overviewSkeleton = Assert.IsType<ScrollViewer>(inspectorView.FindControl<ScrollViewer>("InspectorOverviewSkeleton"));
+            Assert.True(overviewSkeleton.IsVisible);
+            Assert.False(inspectorView.FindControl<StackPanel>("InspectorEmptySandboxesState")!.IsVisible);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-overview-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-overview-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // Complete Overview load + hydrate sandboxes -> ONLY InspectorOverviewView mounts; all 6 detail tabs, graph, drawer, filter stay 0!
+            hideInitialSandboxesForColdOverview = false;
+            overviewGate.TrySetResult();
+            overviewGate = null;
+            await viewModel.RefreshStateAsync();
+            await WaitUntilAsync(() => !viewModel.Inspector.ShowOverviewSkeleton && viewModel.Inspector.ShowOverviewStage, window);
+
+            Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorOverviewView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorAnalysisView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorReportView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorGraphView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorTimelineView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorArtifactsView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorEventsView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorDetailDrawerView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorFilterDialogView>());
+
+            // 1b. Imperative shared ContextMenu on stopped Overview specimen allocates lazily on right-click,
+            //     executes Open command cleanly, closes, and releases on detach.
+            InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(inspectorView);
+            Assert.Null(overviewView.StoppedContextMenuForTesting);
+            Button stoppedSpecimenButton = Assert.IsType<Button>(
+                overviewView.GetVisualDescendants()
+                    .OfType<Button>()
+                    .First(static b => b.Classes.Contains("OverviewSpecimen") && b.Classes.Contains("Stopped") && b.DataContext is InspectorSandboxOption));
+            InspectorSandboxOption stoppedOpt = Assert.IsType<InspectorSandboxOption>(stoppedSpecimenButton.DataContext);
+            stoppedSpecimenButton.RaiseEvent(new ContextRequestedEventArgs());
+            PumpUi(window);
+
+            ContextMenu openedMenu = Assert.IsType<ContextMenu>(overviewView.StoppedContextMenuForTesting);
+            Assert.True(openedMenu.IsOpen);
+            MenuItem openMenuItem = Assert.IsType<MenuItem>(openedMenu.Items.Cast<object>().First());
+            openMenuItem.RaiseEvent(new global::Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsDetailMode);
+            Assert.Equal(stoppedOpt.SandboxId, viewModel.Inspector.SelectedSandbox?.SandboxId);
+            viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsOverviewMode);
+
+            // 2. Drill into sandbox while Summary + Analysis are slow -> mounts ONLY Analysis tab and shows Analysis skeleton.
+            summaryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            analysisGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            InspectorSandboxOption reviewOpt = Assert.Single(viewModel.Inspector.Sandboxes, s => s.SandboxId == ReviewSandboxId);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(reviewOpt);
+            PumpUi(window);
+
+            Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorAnalysisView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorReportView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorGraphView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorTimelineView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorArtifactsView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorEventsView>());
+
+            await WaitUntilAsync(() => viewModel.Inspector.ShowAnalysisSkeleton, window);
+            InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
+            Assert.True(analysisView.FindControl<Grid>("AnalysisSkeletonPlaceholder")!.IsVisible);
+            Assert.False(viewModel.Inspector.ShowAnalysisWaitingData);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-analysis-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-analysis-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            summaryGate.TrySetResult();
+            summaryGate = null;
+            analysisGate.TrySetResult();
+            analysisGate = null;
+            await WaitUntilAsync(() => !viewModel.Inspector.ShowAnalysisSkeleton && viewModel.Inspector.ShowAnalysisActive, window);
+            Assert.False(analysisView.FindControl<Grid>("AnalysisSkeletonPlaceholder")!.IsVisible);
+
+            // 3. Report tab: lazy mount + cold Report skeleton.
+            reportGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Inspector.SelectTabReportCommand.Execute(null);
+            PumpUi(window);
+            InspectorReportView reportView = FindSingleDescendant<InspectorReportView>(inspectorView);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowReportSkeleton, window);
+            Assert.True(reportView.FindControl<ScrollViewer>("ReportSkeletonPlaceholder")!.IsVisible);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-report-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-report-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            reportGate.TrySetResult();
+            reportGate = null;
+            await WaitUntilAsync(() => !viewModel.Inspector.ShowReportSkeleton && viewModel.Inspector.ShowReportReady, window);
+
+            // 4. Graph tab: lazy mount into InspectorGraphView + BehaviorGraphCanvas renders.
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+            Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorGraphView>());
+            BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
+            Assert.True(graphCanvas.IsEffectivelyVisible);
+
+            // 5. Timeline tab: full cold skeleton, then user filter triggers event-stream-only skeleton.
+            timelineGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Inspector.SelectTabTimelineCommand.Execute(null);
+            PumpUi(window);
+            InspectorTimelineView timelineView = FindSingleDescendant<InspectorTimelineView>(inspectorView);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowTimelineFullSkeleton, window);
+            Assert.True(timelineView.FindControl<Grid>("TimelineFullSkeleton")!.IsVisible);
+            Assert.False(timelineView.FindControl<Grid>("TimelineWorkspaceGrid")!.IsVisible);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-timeline-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-timeline-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            timelineGate.TrySetResult();
+            timelineGate = null;
+            await WaitUntilAsync(() => !viewModel.Inspector.ShowTimelineFullSkeleton && viewModel.Inspector.HasTimelineEvents, window);
+
+            // User filter -> event-stream-only skeleton (Gantt & minimap stay mounted and visible!).
+            timelineGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Inspector.SetTimelineNotableOnlyCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowTimelineEventsSkeleton, window);
+            Assert.False(viewModel.Inspector.ShowTimelineFullSkeleton);
+            Assert.True(timelineView.FindControl<Grid>("TimelineWorkspaceGrid")!.IsVisible);
+            Assert.True(timelineView.FindControl<StackPanel>("TimelineEventsSkeleton")!.IsVisible);
+            timelineGate.TrySetResult();
+            timelineGate = null;
+            await WaitUntilAsync(() => !viewModel.Inspector.ShowTimelineEventsSkeleton, window);
+
+            // 6. Events tab: lazy-mounts ONLY active sub-table (Process), then Files mounts FileTableView + table skeleton!
+            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
+            Assert.Single(eventsView.GetVisualDescendants().OfType<InspectorEventsProcessTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsFileTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsRegistryTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsNetworkTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsApiTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsSignalTableView>());
+
+            pageGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Inspector.SelectEventsSubFilesCommand.Execute(null);
+            PumpUi(window);
+            InspectorEventsFileTableView fileTableView = FindSingleDescendant<InspectorEventsFileTableView>(eventsView);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowActiveTableSkeleton, window);
+            Assert.True(fileTableView.FindControl<StackPanel>("FileTableSkeleton")!.IsVisible);
+            Assert.False(viewModel.Inspector.ShowNoPagedFiles);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-events-table-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-events-table-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            pageGate.TrySetResult();
+            pageGate = null;
+            await WaitUntilAsync(() => !viewModel.Inspector.ShowActiveTableSkeleton && viewModel.Inspector.HasPagedFiles, window);
+
+            // 7. Detail Drawer lazy mount + Raw Records structured skeleton.
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorDetailDrawerView>());
+            viewModel.Inspector.SelectFileRowCommand.Execute(viewModel.Inspector.PagedFiles[0]);
+            PumpUi(window);
+            InspectorDetailDrawerView drawerView = FindSingleDescendant<InspectorDetailDrawerView>(inspectorView);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+
+            evidenceGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Inspector.SelectDrawerRawRecordsTabCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowDrawerEvidenceSkeleton, window);
+            Assert.True(drawerView.FindControl<StackPanel>("DrawerEvidenceSkeleton")!.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-drawer-evidence-light.png");
+
+            evidenceGate.TrySetResult();
+            evidenceGate = null;
+            await WaitUntilAsync(() => !viewModel.Inspector.ShowDrawerEvidenceSkeleton && viewModel.Inspector.HasDrawerEvidenceItems, window);
+
+            // 8. Filter Dialog lazy-mounted ONLY while open and unmounted immediately on close.
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorFilterDialogView>());
+            viewModel.Inspector.OpenGlobalFilterDialogCommand.Execute(null);
+            PumpUi(window);
+            Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorFilterDialogView>());
+            Assert.True(inspectorView.FindControl<Border>("InspectorFilterDialogBackdrop")!.IsVisible);
+
+            viewModel.Inspector.CloseGlobalFilterDialogCommand.Execute(null);
+            PumpUi(window);
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorFilterDialogView>());
+
+            // 9. Zero-leak teardown on leave + late in-flight IPC rejection via _sessionGeneration!
+            pageGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.Inspector.SelectEventsSubRegistryCommand.Execute(null);
+            PumpUi(window);
+
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+
+            Assert.Empty(window.GetVisualDescendants().OfType<InspectorView>());
+            Assert.Empty(window.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
+            Assert.Null(overviewView.StoppedContextMenuForTesting);
+            Assert.Empty(viewModel.Inspector.PagedFiles);
+            Assert.Empty(viewModel.Inspector.PagedRegistry);
+            Assert.Empty(viewModel.Inspector.GraphModel.Nodes);
+            Assert.False(viewModel.Inspector.ShowActiveTableSkeleton);
+            Assert.False(viewModel.Inspector.IsSummaryPending);
+
+            // Complete late IPC after leave -> MUST NOT repopulate Inspector telemetry or re-arm skeletons!
+            pageGate.TrySetResult();
+            pageGate = null;
+            await Task.Delay(50);
+            PumpUi(window);
+            Assert.Empty(viewModel.Inspector.PagedRegistry);
+            Assert.False(viewModel.Inspector.ShowActiveTableSkeleton);
+
+            // 10. Deep-link OpenSelectedInInspector from outside Inspector pre-selects detail mode BEFORE mounting InspectorView
+            //     so InspectorOverviewView is NEVER unnecessarily mounted; and settled Opacity == 1.0 with Animations ON and OFF.
+            viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+            viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
+            viewModel.Sandboxes.OpenSelectedInInspectorCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowDetailStage, window);
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(1);
+            await Task.Delay(200);
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
+            PumpUi(window);
+            InspectorView reenteredView = FindSingleDescendant<InspectorView>(window);
+            Assert.Empty(reenteredView.GetVisualDescendants().OfType<InspectorOverviewView>());
+            Assert.Single(reenteredView.GetVisualDescendants().OfType<InspectorEventsView>());
+            Assert.Equal(1.0, reenteredView.Opacity, precision: 2);
+
+            viewModel.Settings.EnableAnimations = false;
+            PumpUi(window);
+            Assert.Contains("NoAnimations", window.Classes);
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+            viewModel.NavigateInspectorCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowDetailStage, window);
+            InspectorView noAnimView = FindSingleDescendant<InspectorView>(window);
+            Assert.Equal(1.0, noAnimView.Opacity, precision: 2);
+        }
+        finally
+        {
+            overviewGate?.TrySetCanceled();
+            summaryGate?.TrySetCanceled();
+            analysisGate?.TrySetCanceled();
+            reportGate?.TrySetCanceled();
+            timelineGate?.TrySetCanceled();
+            pageGate?.TrySetCanceled();
+            evidenceGate?.TrySetCanceled();
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, Window window, int timeoutMs = 4000)
+    {
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
+        while (!predicate() && DateTimeOffset.UtcNow < deadline)
+        {
+            PumpUi(window);
+            await Task.Delay(20);
+        }
+
+        PumpUi(window);
+        Assert.True(predicate(), $"Condition did not become true within {timeoutMs}ms.");
     }
 
     private static void AssertZeroGraphOverlaps(BehaviorGraphCanvas canvas, IReadOnlyList<BehaviorGraphNode> nodes)

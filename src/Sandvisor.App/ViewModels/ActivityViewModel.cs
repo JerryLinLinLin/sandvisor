@@ -248,7 +248,7 @@ public sealed partial class ActivityTimelineItemViewModel : ObservableObject
     }
 }
 
-public sealed partial class ActivityViewModel : ObservableObject
+public sealed partial class ActivityViewModel : ObservableObject, IDisposable
 {
     public const int PageSize = 100;
     private const int MaxClientEntries = 150;
@@ -264,6 +264,7 @@ public sealed partial class ActivityViewModel : ObservableObject
     private readonly Action<string, string> _showToast;
     private readonly List<ActivityLogEntry> _serviceEntries = [];
     private readonly List<ActivityLogEntry> _clientEntries = [];
+    private readonly DelayedSkeletonGate _initialLoadSkeletonGate;
     private Task? _activeRefreshTask;
     private bool _rerunRefreshAfterActive;
 
@@ -274,6 +275,9 @@ public sealed partial class ActivityViewModel : ObservableObject
     private long? _oldestCompletedId;
     private bool _forceFullRefresh = true;
     private bool _viewItemsReleased;
+    private bool _hasLoadedCurrentFilterOnce;
+    private long _pendingFilterSwitchSkeletonToken;
+    private bool _disposed;
     private DateOnly _lastDayHeaderLocalDate = DateOnly.FromDateTime(DateTime.Now);
 
     public ActivityViewModel(
@@ -284,6 +288,7 @@ public sealed partial class ActivityViewModel : ObservableObject
 
         _backend = backend;
         _showToast = ui.ShowInfoToast;
+        _initialLoadSkeletonGate = new DelayedSkeletonGate(NotifyInitialLoadSkeletonChanged);
         SelectedFilter = ActivityFilterMode.All;
     }
 
@@ -336,7 +341,33 @@ public sealed partial class ActivityViewModel : ObservableObject
 
     public bool HasNoEntries => VisibleEntries.Count == 0;
 
+    public bool IsInitialLoadPending => _initialLoadSkeletonGate.IsPending;
+
+    public bool ShowInitialLoadingSkeleton => _initialLoadSkeletonGate.IsSkeletonVisible;
+
+    public bool ShowActivityEmptyState => HasNoEntries && !IsInitialLoadPending;
+
+    public bool ShowActivityList => HasEntries && !ShowInitialLoadingSkeleton;
+
     public bool ShowFooterBar => IsLoadingMoreOlder || LoadMoreFailed;
+
+    internal void SetSkeletonTimingsForTesting(TimeSpan showDelay, TimeSpan minHoldDuration)
+    {
+        _initialLoadSkeletonGate.ShowDelay = showDelay;
+        _initialLoadSkeletonGate.MinHoldDuration = minHoldDuration;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _pendingFilterSwitchSkeletonToken = 0;
+        _initialLoadSkeletonGate.Dispose();
+    }
 
     public bool CanLoadMoreOlder => HasMoreOlder
         && !IsLoadingMoreOlder
@@ -434,13 +465,25 @@ public sealed partial class ActivityViewModel : ObservableObject
 
     private async Task RunCoalescedRefreshAsync(CancellationToken cancellationToken)
     {
-        while (true)
+        try
         {
-            _rerunRefreshAfterActive = false;
-            await RefreshFromServiceCoreAsync(cancellationToken).ConfigureAwait(true);
-            if (!_rerunRefreshAfterActive || cancellationToken.IsCancellationRequested)
+            while (true)
             {
-                break;
+                _rerunRefreshAfterActive = false;
+                await RefreshFromServiceCoreAsync(cancellationToken).ConfigureAwait(true);
+                if (!_rerunRefreshAfterActive || cancellationToken.IsCancellationRequested)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            long orphanedSwitchToken = _pendingFilterSwitchSkeletonToken;
+            _pendingFilterSwitchSkeletonToken = 0;
+            if (orphanedSwitchToken > 0)
+            {
+                _initialLoadSkeletonGate.EndLoad(orphanedSwitchToken, allowMinHold: false);
             }
         }
     }
@@ -455,48 +498,41 @@ public sealed partial class ActivityViewModel : ObservableObject
             && !_viewItemsReleased
             && _lastServiceRevision.HasValue;
 
-        IpcRequest request = useRevisionDelta
-            ? new IpcRequest(
-                Guid.NewGuid().ToString("N"),
-                IpcCommands.GetActivityLog,
-                AfterActivityRevision: _lastServiceRevision,
-                ActivityLimit: PageSize,
-                ActivityFilter: filter)
-            : new IpcRequest(
-                Guid.NewGuid().ToString("N"),
-                IpcCommands.GetActivityLog,
-                ActivityLimit: PageSize,
-                ActivityFilter: filter);
-
-        IpcResponse response = await _backend.SendAsync(request, cancellationToken).ConfigureAwait(true);
-        if (generation != _queryGeneration || filter != SelectedFilter)
+        long pendingSwitchToken = _pendingFilterSwitchSkeletonToken;
+        _pendingFilterSwitchSkeletonToken = 0;
+        bool shouldGateSkeleton = !_hasLoadedCurrentFilterOnce && VisibleEntries.Count == 0;
+        long skeletonToken = shouldGateSkeleton ? _initialLoadSkeletonGate.BeginLoad() : 0;
+        if (!shouldGateSkeleton && pendingSwitchToken > 0)
         {
-            return;
+            _initialLoadSkeletonGate.EndLoad(pendingSwitchToken, allowMinHold: false);
         }
 
-        if (!response.Success || response.ActivityEntries is null)
+        bool allowMinHoldOnComplete = false;
+
+        try
         {
-            if (_viewItemsReleased)
+            IpcRequest request = useRevisionDelta
+                ? new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.GetActivityLog,
+                    AfterActivityRevision: _lastServiceRevision,
+                    ActivityLimit: PageSize,
+                    ActivityFilter: filter)
+                : new IpcRequest(
+                    Guid.NewGuid().ToString("N"),
+                    IpcCommands.GetActivityLog,
+                    ActivityLimit: PageSize,
+                    ActivityFilter: filter);
+
+            IpcResponse response = await _backend.SendAsync(request, cancellationToken).ConfigureAwait(true);
+            if (generation != _queryGeneration || filter != SelectedFilter)
             {
-                RebuildVisibleTimeline();
-            }
-            else
-            {
-                RefreshDayHeadersIfDateRolledOver();
+                return;
             }
 
-            return;
-        }
+            _hasLoadedCurrentFilterOnce = true;
 
-        IReadOnlyList<ActivityLogEntry> incoming = response.ActivityEntries;
-        bool isDeltaResponse = useRevisionDelta
-            && !response.ActivityResetRequired
-            && response.LatestActivityRevision.HasValue;
-
-        if (isDeltaResponse)
-        {
-            _lastServiceRevision = response.LatestActivityRevision;
-            if (incoming.Count == 0)
+            if (!response.Success || response.ActivityEntries is null)
             {
                 if (_viewItemsReleased)
                 {
@@ -510,69 +546,101 @@ public sealed partial class ActivityViewModel : ObservableObject
                 return;
             }
 
-            bool headChanged = UpsertDeltaEntries(incoming);
-            RecomputeOldestCompletedCursor();
-            if (headChanged)
+            allowMinHoldOnComplete = true;
+
+            IReadOnlyList<ActivityLogEntry> incoming = response.ActivityEntries;
+            bool isDeltaResponse = useRevisionDelta
+                && !response.ActivityResetRequired
+                && response.LatestActivityRevision.HasValue;
+
+            if (isDeltaResponse)
             {
-                HeadPrependStarting?.Invoke();
-                try
+                _lastServiceRevision = response.LatestActivityRevision;
+                if (incoming.Count == 0)
+                {
+                    if (_viewItemsReleased)
+                    {
+                        RebuildVisibleTimeline();
+                    }
+                    else
+                    {
+                        RefreshDayHeadersIfDateRolledOver();
+                    }
+
+                    return;
+                }
+
+                bool headChanged = UpsertDeltaEntries(incoming);
+                RecomputeOldestCompletedCursor();
+                if (headChanged)
+                {
+                    HeadPrependStarting?.Invoke();
+                    try
+                    {
+                        RebuildVisibleTimeline();
+                    }
+                    finally
+                    {
+                        HeadPrependCompleted?.Invoke();
+                    }
+                }
+                else
                 {
                     RebuildVisibleTimeline();
                 }
-                finally
-                {
-                    HeadPrependCompleted?.Invoke();
-                }
+
+                return;
             }
-            else
+
+            // Full page replacement (initial load, InProgress tab, ActivityResetRequired, manual refresh, or legacy mock).
+            bool wasForcedFullRefresh = _forceFullRefresh;
+            _forceFullRefresh = false;
+            LoadMoreFailed = false;
+            bool changed = _viewItemsReleased
+                || response.ActivityResetRequired
+                || !AreServiceEntriesEquivalent(_serviceEntries, incoming);
+
+            if (!isInProgressTab && (changed || wasForcedFullRefresh || response.ActivityResetRequired))
+            {
+                // Invalidate any in-flight LoadMoreOlderAsync started before this full-page replacement
+                // so stale tail pages cannot resurrect cleared rows or create permanent timeline gaps.
+                _queryGeneration++;
+                IsLoadingMoreOlder = false;
+            }
+
+            if (changed)
+            {
+                _serviceEntries.Clear();
+                _serviceEntries.AddRange(incoming);
+            }
+
+            _lastServiceRevision = response.LatestActivityRevision;
+            HasMoreOlder = !isInProgressTab && response.HasMoreActivityEntries;
+            RecomputeOldestCompletedCursor();
+
+            if (changed)
             {
                 RebuildVisibleTimeline();
             }
+            else
+            {
+                RefreshDayHeadersIfDateRolledOver();
+            }
 
-            return;
+            if (!isInProgressTab && (wasForcedFullRefresh || response.ActivityResetRequired))
+            {
+                ScrollToTopRequested?.Invoke();
+            }
+
+            PageLoaded?.Invoke();
         }
-
-        // Full page replacement (initial load, InProgress tab, ActivityResetRequired, manual refresh, or legacy mock).
-        bool wasForcedFullRefresh = _forceFullRefresh;
-        _forceFullRefresh = false;
-        LoadMoreFailed = false;
-        bool changed = _viewItemsReleased
-            || response.ActivityResetRequired
-            || !AreServiceEntriesEquivalent(_serviceEntries, incoming);
-
-        if (!isInProgressTab && (changed || wasForcedFullRefresh || response.ActivityResetRequired))
+        finally
         {
-            // Invalidate any in-flight LoadMoreOlderAsync started before this full-page replacement
-            // so stale tail pages cannot resurrect cleared rows or create permanent timeline gaps.
-            _queryGeneration++;
-            IsLoadingMoreOlder = false;
+            if (skeletonToken > 0)
+            {
+                _initialLoadSkeletonGate.EndLoad(skeletonToken, allowMinHold: allowMinHoldOnComplete);
+            }
         }
-
-        if (changed)
-        {
-            _serviceEntries.Clear();
-            _serviceEntries.AddRange(incoming);
-        }
-
-        _lastServiceRevision = response.LatestActivityRevision;
-        HasMoreOlder = !isInProgressTab && response.HasMoreActivityEntries;
-        RecomputeOldestCompletedCursor();
-
-        if (changed)
-        {
-            RebuildVisibleTimeline();
-        }
-        else
-        {
-            RefreshDayHeadersIfDateRolledOver();
-        }
-
-        if (!isInProgressTab && (wasForcedFullRefresh || response.ActivityResetRequired))
-        {
-            ScrollToTopRequested?.Invoke();
-        }
-
-        PageLoaded?.Invoke();
     }
 
     public async Task LoadMoreOlderAsync(CancellationToken cancellationToken = default)
@@ -683,6 +751,9 @@ public sealed partial class ActivityViewModel : ObservableObject
     {
         _queryGeneration++;
         _forceFullRefresh = true;
+        _hasLoadedCurrentFilterOnce = false;
+        _pendingFilterSwitchSkeletonToken = 0;
+        _initialLoadSkeletonGate.Reset();
         _lastServiceRevision = null;
         _oldestCompletedTsMs = null;
         _oldestCompletedId = null;
@@ -711,6 +782,9 @@ public sealed partial class ActivityViewModel : ObservableObject
         _queryGeneration++;
         _viewItemsReleased = true;
         _forceFullRefresh = true;
+        _hasLoadedCurrentFilterOnce = false;
+        _pendingFilterSwitchSkeletonToken = 0;
+        _initialLoadSkeletonGate.Reset();
         _lastServiceRevision = null;
         _oldestCompletedTsMs = null;
         _oldestCompletedId = null;
@@ -728,6 +802,8 @@ public sealed partial class ActivityViewModel : ObservableObject
         VisibleEntries.Clear();
         OnPropertyChanged(nameof(HasEntries));
         OnPropertyChanged(nameof(HasNoEntries));
+        OnPropertyChanged(nameof(ShowActivityEmptyState));
+        OnPropertyChanged(nameof(ShowActivityList));
         OnPropertyChanged(nameof(CanLoadMoreOlder));
     }
 
@@ -945,6 +1021,9 @@ public sealed partial class ActivityViewModel : ObservableObject
         SelectedFilter = nextFilter;
         _queryGeneration++;
         _forceFullRefresh = true;
+        _hasLoadedCurrentFilterOnce = false;
+        _pendingFilterSwitchSkeletonToken = 0;
+        _initialLoadSkeletonGate.Reset();
         _lastServiceRevision = null;
         _oldestCompletedTsMs = null;
         _oldestCompletedId = null;
@@ -957,6 +1036,11 @@ public sealed partial class ActivityViewModel : ObservableObject
 
         if (!_viewItemsReleased)
         {
+            if (VisibleEntries.Count == 0)
+            {
+                _pendingFilterSwitchSkeletonToken = _initialLoadSkeletonGate.BeginLoad();
+            }
+
             _ = RefreshFromServiceAsync();
         }
     }
@@ -1333,7 +1417,17 @@ public sealed partial class ActivityViewModel : ObservableObject
 
         OnPropertyChanged(nameof(HasEntries));
         OnPropertyChanged(nameof(HasNoEntries));
+        OnPropertyChanged(nameof(ShowActivityEmptyState));
+        OnPropertyChanged(nameof(ShowActivityList));
         OnPropertyChanged(nameof(CanLoadMoreOlder));
+    }
+
+    private void NotifyInitialLoadSkeletonChanged()
+    {
+        OnPropertyChanged(nameof(IsInitialLoadPending));
+        OnPropertyChanged(nameof(ShowInitialLoadingSkeleton));
+        OnPropertyChanged(nameof(ShowActivityEmptyState));
+        OnPropertyChanged(nameof(ShowActivityList));
     }
 
     private void ApplyDayHeaders(DateOnly today)

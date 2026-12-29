@@ -522,6 +522,8 @@ internal sealed class LoopbackHttpFileServer : IAsyncDisposable
 
     public string BaseUrl { get; private set; } = string.Empty;
 
+    public Func<string, CancellationToken, Task>? OnRequestAsync { get; set; }
+
     public void SetRoute(string path, (byte[] Body, string ContentType, string? ETag) route) => _routes[path] = route;
 
     public void Start()
@@ -602,6 +604,19 @@ internal sealed class LoopbackHttpFileServer : IAsyncDisposable
                 if (header.StartsWith("If-None-Match:", StringComparison.OrdinalIgnoreCase))
                 {
                     ifNoneMatch = header["If-None-Match:".Length..].Trim();
+                }
+            }
+
+            Func<string, CancellationToken, Task>? onRequestAsync = OnRequestAsync;
+            if (onRequestAsync is not null)
+            {
+                try
+                {
+                    await onRequestAsync(path, _cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
                 }
             }
 

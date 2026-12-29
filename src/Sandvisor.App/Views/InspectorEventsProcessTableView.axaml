@@ -1,0 +1,348 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
+             xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
+             xmlns:loc="clr-namespace:Sandvisor.App.Localization"
+             xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
+             x:Name="ProcessTableRoot"
+             x:Class="Sandvisor.App.Views.InspectorEventsProcessTableView"
+             x:DataType="vm:InspectorViewModel">
+  <Grid x:Name="ProcessTableHost" RowDefinitions="Auto,*">
+    <ScrollViewer x:Name="ProcessHeaderScroller"
+                  Grid.Row="0"
+                  HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollBarVisibility="Disabled">
+      <Border Background="{DynamicResource SubtleBgBrush}"
+              BorderBrush="{DynamicResource LineBrush}"
+              BorderThickness="0,1,0,1"
+              Padding="10,2,24,2"
+              MinWidth="{Binding #ProcessTableHost.Bounds.Width}">
+        <StackPanel Orientation="Horizontal">
+          <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col0}"
+                                             Title="{Binding ProcHeaderPid}"
+                                             IsSortActive="{Binding IsProcSortPid}"
+                                             SortCommand="{Binding SortProcessesByCommand}"
+                                             SortCommandParameter="Pid"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsProcColPidFiltered}"
+                                             FilterTag="Process:Pid"
+                                             ResizeTag="Process:0" />
+          <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col1}"
+                                             Title="{Binding ProcHeaderName}"
+                                             IsSortActive="{Binding IsProcSortName}"
+                                             SortCommand="{Binding SortProcessesByCommand}"
+                                             SortCommandParameter="ImageName"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsProcColNameFiltered}"
+                                             FilterTag="Process:ImageName"
+                                             ResizeTag="Process:1" />
+          <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col2}"
+                                             Title="{Binding ProcHeaderParent}"
+                                             IsSortActive="{Binding IsProcSortParent}"
+                                             SortCommand="{Binding SortProcessesByCommand}"
+                                             SortCommandParameter="ParentPid"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsProcColParentFiltered}"
+                                             FilterTag="Process:Ppid"
+                                             ResizeTag="Process:2" />
+          <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col3}"
+                                             Title="{Binding ProcHeaderStatus}"
+                                             IsSortActive="{Binding IsProcSortStatus}"
+                                             SortCommand="{Binding SortProcessesByCommand}"
+                                             SortCommandParameter="Status"
+                                             ShowFilterButton="True"
+                                             IsFilterActive="{Binding IsProcColStatusFiltered}"
+                                             FilterTag="Process:Status"
+                                             ResizeTag="Process:3" />
+          <appControls:InspectorColumnHeader Width="{Binding ProcessColumns.Col4}"
+                                             Title="{Binding ProcHeaderStarted}"
+                                             IsSortActive="{Binding IsProcSortStarted}"
+                                             SortCommand="{Binding SortProcessesByCommand}"
+                                             SortCommandParameter="StartedAt"
+                                             ResizeTag="Process:4" />
+        </StackPanel>
+      </Border>
+    </ScrollViewer>
+
+    <Panel Grid.Row="1">
+      <StackPanel x:Name="ProcessTableSkeleton"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowActiveTableSkeleton}"
+                  ClipToBounds="True">
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="46" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="136" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="44" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="64" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="50" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" Margin="18,0,0,0" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="118" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="46" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="56" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" Margin="36,0,0,0" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="148" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="50" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="60" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="44" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" Margin="18,0,0,0" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="104" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="46" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="52" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="52" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="128" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="42" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="66" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="46" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" Margin="18,0,0,0" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="162" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="52" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="58" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" Margin="36,0,0,0" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="112" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="46" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="54" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+        <Border Height="38" Padding="10,0" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,0,0,1">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="{Binding ProcessColumns.Col0}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="44" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col1}" Padding="0,0,10,0" ClipToBounds="True"><StackPanel Orientation="Horizontal" Spacing="8" Margin="18,0,0,0" VerticalAlignment="Center"><Border Classes="SkeletonBlock" Width="16" Height="16" CornerRadius="4" /><Border Classes="SkeletonBlock" Width="134" Height="11" /></StackPanel></Border>
+            <Border Width="{Binding ProcessColumns.Col2}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="48" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col3}" Padding="0,0,10,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="62" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+            <Border Width="{Binding ProcessColumns.Col4}" Padding="0,0,6,0" ClipToBounds="True"><Border Classes="SkeletonBlock" Width="74" Height="11" HorizontalAlignment="Left" VerticalAlignment="Center" /></Border>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <TextBlock Text="{Binding InspectorTableEmpty, Source={x:Static loc:Loc.Instance}}"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkMutedBrush}"
+                 Padding="8,24"
+                 IsVisible="{Binding ShowNoPagedProcesses}" />
+      <ListBox x:Name="ProcessItemsList"
+               Classes="VirtualizedFlatList InspectorTableList"
+               ItemsSource="{Binding PagedProcesses}"
+               SelectedItem="{Binding SelectedProcessRow, Mode=TwoWay}"
+               IsVisible="{Binding ShowPagedProcessesList}"
+               ScrollViewer.HorizontalScrollBarVisibility="Auto"
+               ScrollViewer.VerticalScrollBarVisibility="Auto">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate>
+            <VirtualizingStackPanel CacheLength="1.0" />
+          </ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="vm:InspectorProcessRow">
+            <Border Classes="InspectorRow"
+                    Classes.Selected="{Binding IsSelected}"
+                    Height="38"
+                    Padding="0"
+                    MinWidth="{Binding #ProcessTableHost.Bounds.Width}">
+              <Panel>
+                <Border Classes="RowSeverityBar Danger" IsVisible="{Binding HasCriticalSignal}" />
+                <Border Classes="RowSeverityBar Warn" IsVisible="{Binding HasWarnSignal}" />
+                <StackPanel Orientation="Horizontal" Margin="10,0">
+                  <Border Width="{Binding #ProcessTableRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col0}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Classes="MonoMeta"
+                               Text="{Binding PidText}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #ProcessTableRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col1}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto"
+                          ClipToBounds="True"
+                          VerticalAlignment="Stretch">
+                      <appControls:ProcessTreeGuideControl Grid.Column="0"
+                                                           Depth="{Binding Depth}"
+                                                           IsLastSibling="{Binding IsLastSibling}"
+                                                           AncestorContinuesMask="{Binding AncestorContinuesMask}"
+                                                           IndentStep="18"
+                                                           LineBrush="{DynamicResource LineStrongBrush}"
+                                                           VerticalAlignment="Stretch" />
+
+                      <Panel Grid.Column="1"
+                             Width="18"
+                             Height="18"
+                             Margin="0,0,4,0"
+                             VerticalAlignment="Center"
+                             IsVisible="{Binding ShowTreeToggleSlot}">
+                        <Button Classes="TreeToggleBtn"
+                                IsVisible="{Binding HasChildren}"
+                                Command="{Binding #ProcessTableRoot.((vm:InspectorViewModel)DataContext).ToggleProcessNodeExpandCommand}"
+                                CommandParameter="{Binding}"
+                                ToolTip.Tip="{Binding TreeToggleTooltip}">
+                          <Panel>
+                            <controls:SvgIcon Kind="ChevronRight" IconSize="12" IsVisible="{Binding IsCollapsed}" />
+                            <controls:SvgIcon Kind="ChevronDown" IconSize="12" IsVisible="{Binding IsExpanded}" />
+                          </Panel>
+                        </Button>
+                      </Panel>
+
+                      <Ellipse Grid.Column="2"
+                               Classes="StatusDot"
+                               Classes.On="{Binding IsAlive}"
+                               Classes.Off="{Binding IsExited}"
+                               Margin="0,0,7,0"
+                               VerticalAlignment="Center" />
+
+                      <Panel Grid.Column="3"
+                             Width="16"
+                             Height="16"
+                             Margin="0,0,7,0"
+                             VerticalAlignment="Center">
+                        <Image Source="{Binding IconBitmap}"
+                               Width="16"
+                               Height="16"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapInterpolationMode="HighQuality"
+                               IsVisible="{Binding HasIcon}" />
+                        <controls:SvgIcon Kind="Box"
+                                          IconSize="14"
+                                          Foreground="{DynamicResource InkMutedBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          IsVisible="{Binding HasNoIcon}" />
+                      </Panel>
+
+                      <TextBlock Grid.Column="4"
+                                 Text="{Binding ImageName}"
+                                 MinWidth="96"
+                                 FontSize="13"
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+
+                      <Border Grid.Column="5"
+                              Classes="TreeCountBadge"
+                              Margin="6,0,0,0"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding HasCollapsedDescendants}"
+                              ToolTip.Tip="{Binding CollapsedDescendantsTooltip}">
+                        <TextBlock Text="{Binding CollapsedCountBadgeText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="10.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource InkSecondaryBrush}" />
+                      </Border>
+
+                      <Border Grid.Column="6"
+                              Classes="ProvenanceBadge"
+                              Classes.Danger="{Binding IsProvenanceDanger}"
+                              Classes.Warn="{Binding IsProvenanceWarn}"
+                              Classes.Info="{Binding IsProvenanceInfo}"
+                              Margin="6,0,0,0"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding HasProvenance}"
+                              ToolTip.Tip="{Binding ProvenanceTooltip}">
+                        <TextBlock Text="{Binding ProvenanceLabel}"
+                                   FontSize="10.5"
+                                   FontWeight="Medium" />
+                      </Border>
+
+                      <Border Grid.Column="7"
+                              Classes="ProvenanceBadge"
+                              Classes.Danger="{Binding SignalBadge1.IsDanger, FallbackValue=False}"
+                              Classes.Warn="{Binding SignalBadge1.IsWarn, FallbackValue=False}"
+                              Margin="5,0,0,0"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding HasSignalBadge1}"
+                              ToolTip.Tip="{Binding SignalBadge1.Tooltip, FallbackValue=''}">
+                        <TextBlock Text="{Binding SignalBadge1.Label, FallbackValue=''}"
+                                   FontSize="10.5"
+                                   FontWeight="Medium" />
+                      </Border>
+
+                      <Border Grid.Column="8"
+                              Classes="ProvenanceBadge"
+                              Classes.Danger="{Binding SignalBadge2.IsDanger, FallbackValue=False}"
+                              Classes.Warn="{Binding SignalBadge2.IsWarn, FallbackValue=False}"
+                              Margin="4,0,0,0"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding HasSignalBadge2}"
+                              ToolTip.Tip="{Binding SignalBadge2.Tooltip, FallbackValue=''}">
+                        <TextBlock Text="{Binding SignalBadge2.Label, FallbackValue=''}"
+                                   FontSize="10.5"
+                                   FontWeight="Medium" />
+                      </Border>
+
+                      <Border Grid.Column="9"
+                              Classes="TreeCountBadge"
+                              Margin="4,0,0,0"
+                              VerticalAlignment="Center"
+                              IsVisible="{Binding HasOverflowSignals}"
+                              ToolTip.Tip="{Binding OverflowSignalTooltip}">
+                        <TextBlock Text="{Binding OverflowSignalCountText}"
+                                   FontFamily="{StaticResource MonoFontFamily}"
+                                   FontSize="10.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource InkSecondaryBrush}" />
+                      </Border>
+                    </Grid>
+                  </Border>
+                  <Border Width="{Binding #ProcessTableRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col2}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Classes="MonoMeta"
+                               Text="{Binding ParentPidText}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #ProcessTableRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col3}"
+                          Padding="0,0,10,0"
+                          ClipToBounds="True">
+                    <TextBlock Text="{Binding StatusText}"
+                               FontSize="12.5"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                  <Border Width="{Binding #ProcessTableRoot.((vm:InspectorViewModel)DataContext).ProcessColumns.Col4}"
+                          Padding="0,0,6,0"
+                          ClipToBounds="True">
+                    <TextBlock Classes="MonoMeta"
+                               Text="{Binding StartedAtText}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </Border>
+                </StackPanel>
+              </Panel>
+            </Border>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+    </Panel>
+  </Grid>
+</UserControl>

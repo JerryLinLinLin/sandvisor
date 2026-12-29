@@ -9,10 +9,81 @@
              x:Class="Sandvisor.App.Views.InspectorView"
              x:DataType="vm:InspectorViewModel">
 
-  <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+  <Panel ClipToBounds="True" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <!-- COLD OVERVIEW SKELETON (Matches Borderless C1 Showcase; Delayed Anti-Flash Gate) -->
+    <ScrollViewer x:Name="InspectorOverviewSkeleton"
+                  Classes="SkeletonGroup"
+                  IsVisible="{Binding ShowOverviewSkeleton}"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Disabled">
+      <Panel Margin="32,24,32,84">
+        <StackPanel HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    Orientation="Horizontal"
+                    Spacing="6">
+          <Border Classes="SkeletonBlock" Width="204" Height="29" CornerRadius="6" />
+          <Border Classes="SkeletonBlock" Width="29" Height="29" CornerRadius="6" />
+        </StackPanel>
+
+        <StackPanel Spacing="24">
+          <!-- Running Section Skeleton (Matches Button.OverviewSpecimen: Width=152, Padding=9,13,9,10, Margin=0,0,12,10) -->
+          <StackPanel Spacing="16">
+            <StackPanel Orientation="Horizontal" Spacing="8" MinHeight="29" VerticalAlignment="Center">
+              <Border Classes="SkeletonBlock" Width="10" Height="10" CornerRadius="5" VerticalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="88" Height="13" VerticalAlignment="Center" />
+            </StackPanel>
+            <WrapPanel Orientation="Horizontal">
+              <Border Width="152" Padding="9,13,9,10" Margin="0,0,12,10">
+                <StackPanel Spacing="0">
+                  <Border Classes="SkeletonBlock" Width="52" Height="52" CornerRadius="12" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="76" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="52" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+              <Border Width="152" Padding="9,13,9,10" Margin="0,0,12,10">
+                <StackPanel Spacing="0">
+                  <Border Classes="SkeletonBlock" Width="52" Height="52" CornerRadius="12" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="86" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="46" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+              <Border Width="152" Padding="9,13,9,10" Margin="0,0,12,10">
+                <StackPanel Spacing="0">
+                  <Border Classes="SkeletonBlock" Width="52" Height="52" CornerRadius="12" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="68" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="58" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+            </WrapPanel>
+          </StackPanel>
+
+          <!-- Stopped Section Skeleton (Matches Button.OverviewSpecimen.Stopped: Width=144, Padding=8,11,8,9, Margin=0,0,10,10) -->
+          <StackPanel Spacing="14">
+            <Border Classes="SkeletonBlock" Width="80" Height="13" HorizontalAlignment="Left" />
+            <WrapPanel Orientation="Horizontal">
+              <Border Width="144" Padding="8,11,8,9" Margin="0,0,10,10">
+                <StackPanel Spacing="0">
+                  <Border Classes="SkeletonBlock" Width="42" Height="42" CornerRadius="10" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="74" Height="11" Margin="0,11,0,0" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="48" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+              <Border Width="144" Padding="8,11,8,9" Margin="0,0,10,10">
+                <StackPanel Spacing="0">
+                  <Border Classes="SkeletonBlock" Width="42" Height="42" CornerRadius="10" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="64" Height="11" Margin="0,11,0,0" HorizontalAlignment="Center" />
+                  <Border Classes="SkeletonBlock" Width="44" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+            </WrapPanel>
+          </StackPanel>
+        </StackPanel>
+      </Panel>
+    </ScrollViewer>
+
     <!-- EMPTY STATE WHEN NO SANDBOXES EXIST -->
     <StackPanel x:Name="InspectorEmptySandboxesState"
-                IsVisible="{Binding HasNoSandboxes}"
+                IsVisible="{Binding ShowEmptySandboxesState}"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
                 Spacing="12"
@@ -51,8 +122,11 @@
               Content="{Binding InspectorEmptySandboxesAction, Source={x:Static loc:Loc.Instance}}" />
     </StackPanel>
 
-    <!-- LEVEL 1: SANDBOX SHOWCASE OVERVIEW (Borderless C1) -->
-    <views:InspectorOverviewView IsVisible="{Binding ShowOverviewStage}" />
+    <!-- LEVEL 1: LAZY-MOUNTED SANDBOX SHOWCASE OVERVIEW (Borderless C1) -->
+    <ContentControl x:Name="OverviewViewHost"
+                    IsVisible="{Binding ShowOverviewStage}"
+                    HorizontalContentAlignment="Stretch"
+                    VerticalContentAlignment="Stretch" />
 
     <!-- LEVEL 2: SINGLE-SANDBOX 6-TAB INSPECTOR WORKSPACE -->
     <Grid x:Name="InspectorDetailStage"
@@ -462,100 +536,43 @@
             </ScrollViewer>
           </Border>
 
-          <!-- WORKSPACE STAGE (6 MODULAR VIEWS) -->
-          <Panel Grid.Row="1">
+          <!-- WORKSPACE STAGE (6 LAZY-MOUNTED MODULAR VIEWS) -->
+          <Panel Grid.Row="1" ClipToBounds="True">
             <!-- TAB 0: ANALYSIS -->
-            <views:InspectorAnalysisView IsVisible="{Binding IsTabAnalysis}" />
+            <ContentControl x:Name="AnalysisTabHost"
+                            IsVisible="{Binding IsTabAnalysis}"
+                            HorizontalContentAlignment="Stretch"
+                            VerticalContentAlignment="Stretch" />
 
             <!-- TAB 1: BEHAVIOR GRAPH -->
-            <Panel IsVisible="{Binding IsTabGraph}">
-              <appControls:BehaviorGraphCanvas x:Name="BehaviorGraphControl"
-                                               IsVisible="{Binding IsGraphCanvasVisible}"
-                                               Graph="{Binding GraphModel}"
-                                               SelectedNodeId="{Binding SelectedGraphNodeId}"
-                                               EnableAnimations="{Binding IsAnimationEnabled}"
-                                               LayoutResetVersion="{Binding GraphLayoutResetVersion}" />
-
-              <TextBlock Text="{Binding InspectorGraphEmpty, Source={x:Static loc:Loc.Instance}}"
-                         FontSize="13.5"
-                         Foreground="{DynamicResource InkMutedBrush}"
-                         HorizontalAlignment="Center"
-                         VerticalAlignment="Center"
-                         IsVisible="{Binding HasNoGraphNodes}" />
-
-              <!-- Top-Left Filter Chips Overlay -->
-              <Border HorizontalAlignment="Left"
-                      VerticalAlignment="Top"
-                      Margin="16,14"
-                      Padding="6,5"
-                      CornerRadius="8"
-                      Background="{DynamicResource MainBgBrush}"
-                      BorderBrush="{DynamicResource LineBrush}"
-                      BorderThickness="1">
-                <StackPanel Orientation="Horizontal" Spacing="5">
-                  <Button Classes="FilterChip"
-                          Classes.Active="{Binding ShowGraphProcesses}"
-                          Command="{Binding ToggleGraphProcessesCommand}"
-                          Content="{Binding InspectorGraphFilterProcesses, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="FilterChip"
-                          Classes.Active="{Binding ShowGraphFiles}"
-                          Command="{Binding ToggleGraphFilesCommand}"
-                          Content="{Binding InspectorGraphFilterFiles, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="FilterChip"
-                          Classes.Active="{Binding ShowGraphRegistry}"
-                          Command="{Binding ToggleGraphRegistryCommand}"
-                          Content="{Binding InspectorGraphFilterRegistry, Source={x:Static loc:Loc.Instance}}" />
-                  <Button Classes="FilterChip"
-                          Classes.Active="{Binding ShowGraphNetwork}"
-                          Command="{Binding ToggleGraphNetworkCommand}"
-                          Content="{Binding InspectorGraphFilterNetwork, Source={x:Static loc:Loc.Instance}}" />
-                </StackPanel>
-              </Border>
-
-              <!-- Top-Right InfoTip + Zoom Chip + Reset Icon Overlay -->
-              <StackPanel HorizontalAlignment="Right"
-                          VerticalAlignment="Top"
-                          Margin="16,14"
-                          Orientation="Horizontal"
-                          Spacing="6">
-                <controls:InfoTip Tip="{Binding InspectorGraphShortcutsTip, Source={x:Static loc:Loc.Instance}}"
-                                  VerticalAlignment="Center" />
-
-                <Button x:Name="GraphZoomChipButton"
-                        Classes="BtnSecondary Compact"
-                        MinWidth="52"
-                        Command="{Binding ResetGraphLayoutCommand}"
-                        ToolTip.Tip="{Binding InspectorGraphResetZoomTooltip, Source={x:Static loc:Loc.Instance}}">
-                  <TextBlock Text="{Binding ZoomDisplayText}"
-                             FontFamily="{StaticResource MonoFontFamily}"
-                             FontSize="12"
-                             VerticalAlignment="Center" />
-                </Button>
-
-                <Button x:Name="GraphResetLayoutButton"
-                        Classes="IconBtn Bordered"
-                        Width="29"
-                        Height="29"
-                        Command="{Binding ResetGraphLayoutCommand}"
-                        ToolTip.Tip="{Binding InspectorGraphResetLayout, Source={x:Static loc:Loc.Instance}}">
-                  <controls:SvgIcon Kind="Restore" IconSize="13.5" />
-                </Button>
-              </StackPanel>
-            </Panel>
+            <ContentControl x:Name="GraphTabHost"
+                            IsVisible="{Binding IsTabGraph}"
+                            HorizontalContentAlignment="Stretch"
+                            VerticalContentAlignment="Stretch" />
 
             <!-- TAB 2: TIMELINE -->
-            <views:InspectorTimelineView IsVisible="{Binding IsTabTimeline}" />
+            <ContentControl x:Name="TimelineTabHost"
+                            IsVisible="{Binding IsTabTimeline}"
+                            HorizontalContentAlignment="Stretch"
+                            VerticalContentAlignment="Stretch" />
 
             <!-- TAB 3: ARTIFACTS -->
-            <views:InspectorArtifactsView x:Name="ArtifactsTabView"
-                                          IsVisible="{Binding IsTabArtifacts}" />
+            <ContentControl x:Name="ArtifactsTabHost"
+                            IsVisible="{Binding IsTabArtifacts}"
+                            HorizontalContentAlignment="Stretch"
+                            VerticalContentAlignment="Stretch" />
 
             <!-- TAB 4: REPORT -->
-            <views:InspectorReportView IsVisible="{Binding IsTabReport}" />
+            <ContentControl x:Name="ReportTabHost"
+                            IsVisible="{Binding IsTabReport}"
+                            HorizontalContentAlignment="Stretch"
+                            VerticalContentAlignment="Stretch" />
 
-            <!-- TAB 5: EVENTS (6 SUB-TABS) -->
-            <views:InspectorEventsView x:Name="EventsTabView"
-                                       IsVisible="{Binding IsTabEvents}" />
+            <!-- TAB 5: EVENTS (6 LAZY SUB-TABS) -->
+            <ContentControl x:Name="EventsTabHost"
+                            IsVisible="{Binding IsTabEvents}"
+                            HorizontalContentAlignment="Stretch"
+                            VerticalContentAlignment="Stretch" />
           </Panel>
 
           <!-- SHARED TABLE PAGINATION BAR (First / Prev / Next / Last + Page Jump + Sequence Jump) -->
@@ -632,7 +649,7 @@
           </Border>
         </Grid>
 
-        <!-- RIGHT: SHARED 348px DETAIL DRAWER -->
+        <!-- RIGHT: SHARED 348px LAZY-MOUNTED DETAIL DRAWER -->
         <Border x:Name="InspectorDetailDrawer"
                 Grid.Column="1"
                 Width="348"
@@ -643,7 +660,9 @@
                 BorderThickness="1,0,0,0"
                 BoxShadow="{DynamicResource DrawerShadow}"
                 VerticalAlignment="Stretch">
-          <views:InspectorDetailDrawerView />
+          <ContentControl x:Name="DetailDrawerHost"
+                          HorizontalContentAlignment="Stretch"
+                          VerticalContentAlignment="Stretch" />
         </Border>
       </Grid>
     </Grid>
@@ -653,7 +672,8 @@
            IsOpen="{Binding IsColumnFilterPopoverOpen, Mode=TwoWay}"
            Placement="BottomEdgeAlignedRight"
            VerticalOffset="4"
-           IsLightDismissEnabled="True">
+           IsLightDismissEnabled="True"
+           Closed="OnColumnFilterPopoverClosed">
       <Border Width="248"
               CornerRadius="10"
               Background="{DynamicResource MainBgBrush}"
@@ -734,8 +754,19 @@
       </Border>
     </Popup>
 
-    <!-- COMPACT GLOBAL MULTI-CONDITION FILTER DIALOG -->
-    <views:InspectorFilterDialogView IsVisible="{Binding IsFilterDialogOpen}"
-                                     ZIndex="60" />
+    <!-- COMPACT GLOBAL MULTI-CONDITION FILTER DIALOG (Lazy-Mounted Only While Open) -->
+    <Border x:Name="InspectorFilterDialogBackdrop"
+            Classes="ModalBackdrop"
+            IsVisible="{Binding IsFilterDialogOpen}"
+            Background="{DynamicResource MaskBgBrush}"
+            Padding="20"
+            ZIndex="60"
+            PointerPressed="OnFilterDialogBackdropPointerPressed">
+      <ContentControl x:Name="FilterDialogHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="544"
+                      VerticalAlignment="Center"
+                      HorizontalContentAlignment="Stretch" />
+    </Border>
   </Panel>
 </UserControl>

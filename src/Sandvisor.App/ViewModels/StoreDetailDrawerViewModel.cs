@@ -12,9 +12,17 @@ namespace Sandvisor.App.ViewModels;
 /// Template Software Store modal. Supports curated catalog apps, WinGet community search results,
 /// and installed inventory apps (including manual and Windows built-in entries).
 /// </summary>
-public sealed partial class StoreDetailDrawerViewModel : ObservableObject
+public sealed partial class StoreDetailDrawerViewModel : ObservableObject, IDisposable
 {
+    private readonly DelayedSkeletonGate _loadingSkeletonGate;
     private SoftwareCatalogEntry? _curatedEntry;
+    private long _loadingSkeletonToken;
+    private bool _disposed;
+
+    public StoreDetailDrawerViewModel()
+    {
+        _loadingSkeletonGate = new DelayedSkeletonGate(NotifyLoadingSkeletonChanged);
+    }
 
     public ObservableCollection<string> Tags { get; } = [];
 
@@ -24,6 +32,7 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasWingetId))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? WingetId { get; set; }
 
     [ObservableProperty]
@@ -34,11 +43,13 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasPublisher))]
     [NotifyPropertyChangedFor(nameof(HasAuthor))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? Publisher { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasAuthor))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? Author { get; set; }
 
     [ObservableProperty]
@@ -63,17 +74,20 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasShortDescription))]
     [NotifyPropertyChangedFor(nameof(HasAnyDescription))]
+    [NotifyPropertyChangedFor(nameof(ShowDescriptionSection))]
     [NotifyPropertyChangedFor(nameof(HasDistinctDescription))]
     public partial string? ShortDescription { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasDistinctDescription))]
     [NotifyPropertyChangedFor(nameof(HasAnyDescription))]
+    [NotifyPropertyChangedFor(nameof(ShowDescriptionSection))]
     public partial string? Description { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasLicense))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? License { get; set; }
 
     [ObservableProperty]
@@ -84,46 +98,55 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasHomepageUrl))]
     [NotifyPropertyChangedFor(nameof(HomepageDisplayText))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? HomepageUrl { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasInstallerType))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? InstallerType { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasArchitecture))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? Architecture { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasScope))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? Scope { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasReleaseDate))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? ReleaseDate { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasInstallerSha256))]
     [NotifyPropertyChangedFor(nameof(InstallerSha256Short))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? InstallerSha256 { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasInstallerUrl))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? InstallerUrl { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasManifestWebUrl))]
     [NotifyPropertyChangedFor(nameof(HasAnyMetadata))]
+    [NotifyPropertyChangedFor(nameof(ShowMetadataSection))]
     public partial string? ManifestWebUrl { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasReleaseNotes))]
+    [NotifyPropertyChangedFor(nameof(ShowReleaseNotesSection))]
     public partial string? ReleaseNotes { get; set; }
 
     [ObservableProperty]
@@ -190,6 +213,36 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
         && !string.Equals(Description.Trim(), ShortDescription?.Trim(), StringComparison.OrdinalIgnoreCase);
 
     public bool HasAnyDescription => HasShortDescription || HasDistinctDescription;
+
+    public bool IsLoadingPending => _loadingSkeletonGate.IsPending;
+
+    public bool ShowLoadingSkeleton => _loadingSkeletonGate.IsSkeletonVisible;
+
+    public bool ShowDescriptionSection => HasAnyDescription && !IsLoadingPending;
+
+    public bool ShowMetadataSection => HasAnyMetadata && !IsLoadingPending;
+
+    public bool ShowReleaseNotesSection => HasReleaseNotes && !IsLoadingPending;
+
+    public bool ShowTagsSection => HasTags && !IsLoadingPending;
+
+    internal void SetSkeletonTimingsForTesting(TimeSpan showDelay, TimeSpan minHoldDuration)
+    {
+        _loadingSkeletonGate.ShowDelay = showDelay;
+        _loadingSkeletonGate.MinHoldDuration = minHoldDuration;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _loadingSkeletonToken = 0;
+        _loadingSkeletonGate.Dispose();
+    }
 
     public bool HasLicense => !string.IsNullOrWhiteSpace(License);
 
@@ -283,6 +336,8 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
         IsLoading = willFetchManifest;
         LoadFailed = false;
         CopiedFieldKey = null;
+        _loadingSkeletonGate.Reset();
+        _loadingSkeletonToken = willFetchManifest ? _loadingSkeletonGate.BeginLoad() : 0;
 
         SourceLabel = isBuiltInApp
             ? Loc.Instance.SoftwareStoreDetailSourceBuiltIn
@@ -310,6 +365,7 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
         NoteTipText = curatedEntry?.NoteTip?.Resolve(lang);
         Tags.Clear();
         OnPropertyChanged(nameof(HasTags));
+        OnPropertyChanged(nameof(ShowTagsSection));
         IsOpen = true;
     }
 
@@ -376,12 +432,25 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
         }
 
         OnPropertyChanged(nameof(HasTags));
+        OnPropertyChanged(nameof(ShowTagsSection));
+        long completedToken = _loadingSkeletonToken;
+        _loadingSkeletonToken = 0;
+        if (completedToken > 0)
+        {
+            _loadingSkeletonGate.EndLoad(completedToken, allowMinHold: true);
+        }
     }
 
     public void MarkLoadFailed()
     {
         IsLoading = false;
         LoadFailed = true;
+        long completedToken = _loadingSkeletonToken;
+        _loadingSkeletonToken = 0;
+        if (completedToken > 0)
+        {
+            _loadingSkeletonGate.EndLoad(completedToken, allowMinHold: false);
+        }
     }
 
     public void Close()
@@ -390,6 +459,18 @@ public sealed partial class StoreDetailDrawerViewModel : ObservableObject
         IsLoading = false;
         LoadFailed = false;
         CopiedFieldKey = null;
+        _loadingSkeletonToken = 0;
+        _loadingSkeletonGate.Reset();
+    }
+
+    private void NotifyLoadingSkeletonChanged()
+    {
+        OnPropertyChanged(nameof(IsLoadingPending));
+        OnPropertyChanged(nameof(ShowLoadingSkeleton));
+        OnPropertyChanged(nameof(ShowDescriptionSection));
+        OnPropertyChanged(nameof(ShowMetadataSection));
+        OnPropertyChanged(nameof(ShowReleaseNotesSection));
+        OnPropertyChanged(nameof(ShowTagsSection));
     }
 
     public void RefreshLocalizedText()

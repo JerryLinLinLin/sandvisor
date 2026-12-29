@@ -2541,4 +2541,121 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             window.Close();
         }
     }
+
+    [AvaloniaFact]
+    public async Task ActivityInitialLoadSkeletonSuppressesEmptyFlashAndIgnoresPollingAsync()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
+        TaskCompletionSource? activityGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        backend.CustomHandler = async (req, ct) =>
+        {
+            if (req.Command == IpcCommands.GetActivityLog && activityGate is not null)
+            {
+                await activityGate.Task.WaitAsync(ct);
+            }
+
+            return null;
+        };
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Activity.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(120), TimeSpan.FromMilliseconds(80));
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
+        window.Show();
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Slow cold entry into Activity: suppresses empty state before 120ms, then renders 7-row skeleton.
+            viewModel.NavigateActivityCommand.Execute(null);
+            Assert.True(viewModel.Activity.IsInitialLoadPending);
+            Assert.False(viewModel.Activity.ShowActivityEmptyState);
+            Assert.False(viewModel.Activity.ShowInitialLoadingSkeleton);
+            PumpUi(window);
+
+            ActivityView activityView = FindSingleDescendant<ActivityView>(window);
+
+            for (int i = 0; i < 40 && !viewModel.Activity.ShowInitialLoadingSkeleton; i++)
+            {
+                await Task.Delay(20);
+                PumpUi(window);
+            }
+
+            Assert.True(viewModel.Activity.ShowInitialLoadingSkeleton);
+            Assert.True(activityView.FindControl<StackPanel>("ActivityInitialSkeleton")!.IsVisible);
+            Assert.False(viewModel.Activity.ShowActivityEmptyState);
+
+            CaptureIfRequested(window, screenshotDir, "skeleton-activity-light.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "skeleton-activity-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // Resolve cold load -> skeleton clears after min-hold and real entries render.
+            activityGate.TrySetResult();
+            activityGate = null;
+            for (int i = 0; i < 60 && (viewModel.Activity.ShowInitialLoadingSkeleton || !viewModel.Activity.ShowActivityList); i++)
+            {
+                await Task.Delay(20);
+                PumpUi(window);
+            }
+
+            Assert.False(viewModel.Activity.ShowInitialLoadingSkeleton);
+            Assert.True(viewModel.Activity.ShowActivityList);
+            Assert.NotEmpty(viewModel.Activity.VisibleEntries);
+
+            // 2. Empty InProgress filter: fast load (<120ms) never flashes skeleton, AND repeated 4s polling never triggers skeleton!
+            backend.CustomActivityEntries = [];
+            viewModel.Activity.SetFilterInProgressCommand.Execute(null);
+            await Task.Delay(20);
+            PumpUi(window);
+            Assert.False(viewModel.Activity.ShowInitialLoadingSkeleton);
+            Assert.True(viewModel.Activity.ShowActivityEmptyState);
+
+            // Simulate slow 4s background poll on empty InProgress tab -> MUST NOT show skeleton again!
+            activityGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task pollTask = viewModel.Activity.RefreshFromServiceAsync();
+            await Task.Delay(170);
+            PumpUi(window);
+            Assert.False(viewModel.Activity.ShowInitialLoadingSkeleton);
+            Assert.True(viewModel.Activity.ShowActivityEmptyState);
+            activityGate.TrySetResult();
+            activityGate = null;
+            await pollTask;
+            PumpUi(window);
+
+            // 3. Filter switch while an active refresh is in flight + local event arrival must NEVER stick the skeleton!
+            activityGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task inFlightRefresh = viewModel.Activity.RefreshFromServiceAsync();
+            viewModel.Activity.SetFilterIssuesCommand.Execute(null);
+            viewModel.Activity.RecordClientEvent(
+                ActivityCategory.System,
+                ActivitySeverity.Warning,
+                "Transient local warning");
+            PumpUi(window);
+            activityGate.TrySetResult();
+            activityGate = null;
+            await inFlightRefresh;
+            await Task.Delay(170);
+            PumpUi(window);
+            Assert.False(viewModel.Activity.ShowInitialLoadingSkeleton);
+            Assert.True(viewModel.Activity.ShowActivityList);
+        }
+        finally
+        {
+            activityGate?.TrySetCanceled();
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
 }

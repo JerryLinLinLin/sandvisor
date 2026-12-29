@@ -1,35 +1,49 @@
+using System.ComponentModel;
 using System.Globalization;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Sandvisor.App.Controls;
 using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Models;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.Views;
 
 public sealed partial class InspectorView : UserControl
 {
+    private readonly EntranceTransitionRunner _stageTransitionRunner = new();
+    private readonly EntranceTransitionRunner _tabTransitionRunner = new();
+
     private InspectorViewModel? _wiredViewModel;
+    private bool _hasSyncedInitialState;
+    private bool _lastShowOverviewStage;
+    private bool _lastShowDetailStage;
+    private InspectorTab _lastSelectedTab;
+    private bool _suppressTabAnimationThisTurn;
 
     public InspectorView()
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
 
-        BehaviorGraphControl.NodeSelected += OnGraphNodeSelected;
-        BehaviorGraphControl.ZoomChanged += OnGraphZoomChanged;
-        BehaviorGraphControl.NodeLocateRequested += OnGraphNodeLocateRequested;
-        BehaviorGraphControl.NodeCopyRequested += OnGraphNodeCopyRequested;
-        BehaviorGraphControl.LayoutResetRequested += OnGraphLayoutResetRequested;
         SizeChanged += (_, e) => UpdateCompactTopBar(e.NewSize.Width);
 
         AddHandler(PointerPressedEvent, OnInspectorPointerPressed, RoutingStrategies.Tunnel);
         AddHandler(InspectorColumnHeader.FilterClickEvent, OnColumnHeaderFilterClick);
         AddHandler(InspectorColumnHeader.ResizeDeltaEvent, OnColumnHeaderResizeDelta);
         AddHandler(InspectorColumnHeader.ResizeResetEvent, OnColumnHeaderResizeReset);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        ReleaseHostedViews();
+        UnwireViewModel();
+        base.OnDetachedFromVisualTree(e);
     }
 
     private void OnInspectorPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -49,14 +63,7 @@ public sealed partial class InspectorView : UserControl
 
     private void OnDataContextChanged(object? sender, EventArgs e)
     {
-        if (_wiredViewModel is not null)
-        {
-            _wiredViewModel.CopyTextToClipboardAsync = null;
-            _wiredViewModel.ScrollToTableRowRequested -= OnScrollToTableRowRequested;
-            _wiredViewModel.ScrollTableToTopRequested -= OnScrollTableToTopRequested;
-            _wiredViewModel.DetailInlineRenameStarted -= OnDetailInlineRenameStarted;
-            _wiredViewModel = null;
-        }
+        UnwireViewModel();
 
         if (DataContext is InspectorViewModel vm)
         {
@@ -65,9 +72,249 @@ public sealed partial class InspectorView : UserControl
             vm.ScrollToTableRowRequested += OnScrollToTableRowRequested;
             vm.ScrollTableToTopRequested += OnScrollTableToTopRequested;
             vm.DetailInlineRenameStarted += OnDetailInlineRenameStarted;
-            vm.UpdateGraphZoom(BehaviorGraphControl.ZoomScale);
+            vm.PropertyChanged += OnViewModelPropertyChanged;
             UpdateCompactTopBar(Bounds.Width);
+
+            SyncMountedHosts(vm, allowStageAnimation: false, allowTabAnimation: false);
+            _lastShowOverviewStage = vm.ShowOverviewStage;
+            _lastShowDetailStage = vm.ShowDetailStage;
+            _lastSelectedTab = vm.SelectedTab;
+            _hasSyncedInitialState = true;
         }
+        else
+        {
+            ReleaseHostedViews();
+        }
+    }
+
+    private void UnwireViewModel()
+    {
+        if (_wiredViewModel is not null)
+        {
+            _wiredViewModel.CopyTextToClipboardAsync = null;
+            _wiredViewModel.ScrollToTableRowRequested -= OnScrollToTableRowRequested;
+            _wiredViewModel.ScrollTableToTopRequested -= OnScrollTableToTopRequested;
+            _wiredViewModel.DetailInlineRenameStarted -= OnDetailInlineRenameStarted;
+            _wiredViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            _wiredViewModel = null;
+        }
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_wiredViewModel is not InspectorViewModel vm)
+        {
+            return;
+        }
+
+        switch (e.PropertyName)
+        {
+            case nameof(InspectorViewModel.ShowOverviewStage):
+            case nameof(InspectorViewModel.ShowDetailStage):
+            case nameof(InspectorViewModel.IsOverviewMode):
+                SyncMountedHosts(vm, allowStageAnimation: _hasSyncedInitialState, allowTabAnimation: false);
+                break;
+
+            case nameof(InspectorViewModel.SelectedTab):
+                SyncMountedHosts(vm, allowStageAnimation: false, allowTabAnimation: _hasSyncedInitialState);
+                break;
+
+            case nameof(InspectorViewModel.HasDetailDrawer):
+                SyncDetailDrawerHost(vm);
+                break;
+
+            case nameof(InspectorViewModel.IsFilterDialogOpen):
+                SyncFilterDialogHost(vm);
+                break;
+
+            case nameof(InspectorViewModel.IsAnimationEnabled):
+                if (!vm.IsAnimationEnabled)
+                {
+                    _stageTransitionRunner.Cancel();
+                    _tabTransitionRunner.Cancel();
+                }
+
+                break;
+        }
+    }
+
+    private void SyncMountedHosts(
+        InspectorViewModel vm,
+        bool allowStageAnimation,
+        bool allowTabAnimation)
+    {
+        bool showOverview = vm.ShowOverviewStage;
+        bool showDetail = vm.ShowDetailStage;
+        InspectorTab selectedTab = vm.SelectedTab;
+
+        bool enteredOverview = showOverview && !_lastShowOverviewStage;
+        bool enteredDetail = showDetail && !_lastShowDetailStage;
+        bool returnedFromDetail = enteredOverview && _lastShowDetailStage;
+        bool tabChanged = selectedTab != _lastSelectedTab;
+
+        if (showOverview && OverviewViewHost.Content is null)
+        {
+            OverviewViewHost.Content = new InspectorOverviewView();
+        }
+
+        ContentControl? activeTabHost = null;
+        if (showDetail)
+        {
+            activeTabHost = EnsureTabHostMounted(selectedTab);
+        }
+
+        SyncDetailDrawerHost(vm);
+        SyncFilterDialogHost(vm);
+
+        _lastShowOverviewStage = showOverview;
+        _lastShowDetailStage = showDetail;
+        _lastSelectedTab = selectedTab;
+
+        if (!showOverview && !showDetail)
+        {
+            _stageTransitionRunner.Cancel();
+            _tabTransitionRunner.Cancel();
+            return;
+        }
+
+        if (!allowStageAnimation && !allowTabAnimation)
+        {
+            return;
+        }
+
+        if (enteredDetail && allowStageAnimation)
+        {
+            _tabTransitionRunner.Cancel();
+            SuppressTabAnimationForCurrentTurn();
+            _stageTransitionRunner.Run(
+                InspectorDetailStage,
+                EntranceTransitionKind.PageEntrance,
+                () => vm.IsAnimationEnabled);
+            return;
+        }
+
+        if (enteredOverview && allowStageAnimation)
+        {
+            _tabTransitionRunner.Cancel();
+            EntranceTransitionKind kind = returnedFromDetail
+                ? EntranceTransitionKind.StageReturn
+                : EntranceTransitionKind.PageEntrance;
+            _stageTransitionRunner.Run(OverviewViewHost, kind, () => vm.IsAnimationEnabled);
+            return;
+        }
+
+        if (showDetail && tabChanged && allowTabAnimation && !_suppressTabAnimationThisTurn && activeTabHost is not null)
+        {
+            _tabTransitionRunner.Run(
+                activeTabHost,
+                EntranceTransitionKind.PrimaryTabReveal,
+                () => vm.IsAnimationEnabled);
+        }
+    }
+
+    private void SuppressTabAnimationForCurrentTurn()
+    {
+        if (_suppressTabAnimationThisTurn)
+        {
+            return;
+        }
+
+        _suppressTabAnimationThisTurn = true;
+        Dispatcher.UIThread.Post(
+            () => _suppressTabAnimationThisTurn = false,
+            DispatcherPriority.Loaded);
+    }
+
+    private ContentControl EnsureTabHostMounted(InspectorTab tab)
+    {
+        ContentControl host = tab switch
+        {
+            InspectorTab.Analysis => AnalysisTabHost,
+            InspectorTab.Graph => GraphTabHost,
+            InspectorTab.Timeline => TimelineTabHost,
+            InspectorTab.Artifacts => ArtifactsTabHost,
+            InspectorTab.Report => ReportTabHost,
+            InspectorTab.Events => EventsTabHost,
+            _ => AnalysisTabHost,
+        };
+
+        if (host.Content is null)
+        {
+            host.Content = tab switch
+            {
+                InspectorTab.Analysis => new InspectorAnalysisView(),
+                InspectorTab.Graph => new InspectorGraphView(),
+                InspectorTab.Timeline => new InspectorTimelineView(),
+                InspectorTab.Artifacts => new InspectorArtifactsView(),
+                InspectorTab.Report => new InspectorReportView(),
+                InspectorTab.Events => new InspectorEventsView(),
+                _ => new InspectorAnalysisView(),
+            };
+        }
+
+        return host;
+    }
+
+    private void SyncDetailDrawerHost(InspectorViewModel vm)
+    {
+        if (vm.HasDetailDrawer && DetailDrawerHost.Content is null)
+        {
+            DetailDrawerHost.Content = new InspectorDetailDrawerView();
+        }
+    }
+
+    private void SyncFilterDialogHost(InspectorViewModel vm)
+    {
+        if (vm.IsFilterDialogOpen)
+        {
+            if (FilterDialogHost.Content is null)
+            {
+                FilterDialogHost.Content = new InspectorFilterDialogView();
+            }
+        }
+        else if (FilterDialogHost.Content is not null)
+        {
+            ReleaseHost(FilterDialogHost);
+        }
+    }
+
+    private void ReleaseHostedViews()
+    {
+        _stageTransitionRunner.Cancel();
+        _tabTransitionRunner.Cancel();
+
+        ColumnFilterPopover.IsOpen = false;
+        ColumnFilterPopover.PlacementTarget = null;
+
+        if (EventsTabHost.Content is InspectorEventsView eventsView)
+        {
+            eventsView.ReleaseHostedTables();
+        }
+
+        ReleaseHost(OverviewViewHost);
+        ReleaseHost(AnalysisTabHost);
+        ReleaseHost(GraphTabHost);
+        ReleaseHost(TimelineTabHost);
+        ReleaseHost(ArtifactsTabHost);
+        ReleaseHost(ReportTabHost);
+        ReleaseHost(EventsTabHost);
+        ReleaseHost(DetailDrawerHost);
+        ReleaseHost(FilterDialogHost);
+
+        _hasSyncedInitialState = false;
+        _lastShowOverviewStage = false;
+        _lastShowDetailStage = false;
+        _suppressTabAnimationThisTurn = false;
+    }
+
+    private static void ReleaseHost(ContentControl host)
+    {
+        if (host.Content is Control child)
+        {
+            child.DataContext = null;
+        }
+
+        host.Content = null;
     }
 
     private void UpdateCompactTopBar(double width)
@@ -118,12 +365,32 @@ public sealed partial class InspectorView : UserControl
         {
             Dispatcher.UIThread.Post(() =>
             {
+                if (!this.IsAttachedToVisualTree() || !ColumnFilterPopover.IsOpen)
+                {
+                    return;
+                }
+
                 ColumnFilterValueTextBox.Focus();
                 ColumnFilterValueTextBox.SelectAll();
             }, DispatcherPriority.Input);
         }
 
         e.Handled = true;
+    }
+
+    private void OnColumnFilterPopoverClosed(object? sender, EventArgs e)
+    {
+        ColumnFilterPopover.PlacementTarget = null;
+    }
+
+    private void OnFilterDialogBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, InspectorFilterDialogBackdrop)
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.CloseGlobalFilterDialogCommand.Execute(null);
+            e.Handled = true;
+        }
     }
 
     private void OnColumnFilterValueKeyDown(object? sender, KeyEventArgs e)
@@ -167,6 +434,11 @@ public sealed partial class InspectorView : UserControl
     {
         Dispatcher.UIThread.Post(() =>
         {
+            if (!this.IsAttachedToVisualTree())
+            {
+                return;
+            }
+
             InspectorDetailRenameBox.Focus();
             InspectorDetailRenameBox.SelectAll();
         }, DispatcherPriority.Input);
@@ -273,11 +545,19 @@ public sealed partial class InspectorView : UserControl
     {
         if (tab == TelemetryPageTab.Artifacts)
         {
-            ArtifactsTabView.ScrollToRow(rowIndexOnPage);
+            ContentControl host = EnsureTabHostMounted(InspectorTab.Artifacts);
+            if (host.Content is InspectorArtifactsView artifactsView)
+            {
+                artifactsView.ScrollToRow(rowIndexOnPage);
+            }
         }
         else
         {
-            EventsTabView.ScrollToRow(tab, rowIndexOnPage);
+            ContentControl host = EnsureTabHostMounted(InspectorTab.Events);
+            if (host.Content is InspectorEventsView eventsView)
+            {
+                eventsView.ScrollToRow(tab, rowIndexOnPage);
+            }
         }
     }
 
@@ -285,51 +565,14 @@ public sealed partial class InspectorView : UserControl
     {
         if (tab == TelemetryPageTab.Artifacts)
         {
-            ArtifactsTabView.ScrollToTop();
+            if (ArtifactsTabHost.Content is InspectorArtifactsView artifactsView)
+            {
+                artifactsView.ScrollToTop();
+            }
         }
-        else
+        else if (EventsTabHost.Content is InspectorEventsView eventsView)
         {
-            EventsTabView.ScrollToTop(tab);
-        }
-    }
-
-    private void OnGraphNodeSelected(BehaviorGraphNode? node)
-    {
-        if (DataContext is InspectorViewModel vm)
-        {
-            vm.SelectGraphNode(node);
-        }
-    }
-
-    private void OnGraphZoomChanged(double zoomScale)
-    {
-        if (DataContext is InspectorViewModel vm)
-        {
-            vm.UpdateGraphZoom(zoomScale);
-        }
-    }
-
-    private void OnGraphNodeLocateRequested(BehaviorGraphNode node)
-    {
-        if (DataContext is InspectorViewModel vm)
-        {
-            _ = vm.LocateGraphNodeInEventsAsync(node);
-        }
-    }
-
-    private void OnGraphNodeCopyRequested(BehaviorGraphNode node)
-    {
-        if (DataContext is InspectorViewModel vm)
-        {
-            _ = vm.CopyGraphNodeDetailAsync(node);
-        }
-    }
-
-    private void OnGraphLayoutResetRequested()
-    {
-        if (DataContext is InspectorViewModel vm)
-        {
-            vm.UpdateGraphZoom(1.0);
+            eventsView.ScrollToTop(tab);
         }
     }
 

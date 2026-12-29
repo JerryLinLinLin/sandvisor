@@ -96,6 +96,15 @@ public sealed partial class InspectorAnalysisView : UserControl
             Grid.SetRow(AnalysisRightScrollViewer, 1);
             AnalysisRightScrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
             AnalysisRightContentStack.Margin = new Thickness(16, 14);
+
+            AnalysisSkeletonSplitGrid.ColumnDefinitions = new ColumnDefinitions("*");
+            AnalysisSkeletonSplitGrid.RowDefinitions = new RowDefinitions("Auto,Auto");
+            Grid.SetColumn(AnalysisSkeletonLeftBorder, 0);
+            Grid.SetRow(AnalysisSkeletonLeftBorder, 0);
+            AnalysisSkeletonLeftBorder.BorderThickness = new Thickness(0, 0, 0, 1);
+            Grid.SetColumn(AnalysisSkeletonRightPanel, 0);
+            Grid.SetRow(AnalysisSkeletonRightPanel, 1);
+            AnalysisSkeletonRightPanel.Margin = new Thickness(16, 14);
         }
         else
         {
@@ -112,6 +121,15 @@ public sealed partial class InspectorAnalysisView : UserControl
             Grid.SetRow(AnalysisRightScrollViewer, 0);
             AnalysisRightScrollViewer.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             AnalysisRightContentStack.Margin = new Thickness(22, 16);
+
+            AnalysisSkeletonSplitGrid.ColumnDefinitions = new ColumnDefinitions("396,*");
+            AnalysisSkeletonSplitGrid.RowDefinitions = new RowDefinitions("*");
+            Grid.SetColumn(AnalysisSkeletonLeftBorder, 0);
+            Grid.SetRow(AnalysisSkeletonLeftBorder, 0);
+            AnalysisSkeletonLeftBorder.BorderThickness = new Thickness(0, 0, 1, 0);
+            Grid.SetColumn(AnalysisSkeletonRightPanel, 1);
+            Grid.SetRow(AnalysisSkeletonRightPanel, 0);
+            AnalysisSkeletonRightPanel.Margin = new Thickness(22, 16);
         }
     }
 }

@@ -19,14 +19,4 @@ public sealed partial class InspectorFilterDialogView : UserControl
             e.Handled = true;
         }
     }
-
-    private void OnFilterDialogBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (ReferenceEquals(e.Source, InspectorFilterDialogBackdrop)
-            && DataContext is InspectorViewModel vm)
-        {
-            vm.CloseGlobalFilterDialogCommand.Execute(null);
-            e.Handled = true;
-        }
-    }
 }

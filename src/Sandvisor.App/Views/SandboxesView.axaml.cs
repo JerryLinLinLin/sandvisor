@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -14,11 +15,66 @@ public sealed partial class SandboxesView : UserControl
 {
     private const double NarrowHeaderActionsCollapseThreshold = 420.0;
 
+    private readonly EntranceTransitionRunner _tabTransitionRunner = new();
+    private SandboxesViewModel? _wiredViewModel;
+
     public SandboxesView()
     {
         InitializeComponent();
+        DataContextChanged += OnDataContextChanged;
         SelectedSandboxHeaderTitle.PropertyChanged += OnHeaderTitlePropertyChanged;
         SelectedSandboxHeaderGrid.SizeChanged += OnHeaderGridSizeChanged;
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _tabTransitionRunner.Cancel();
+        UnwireViewModel();
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private void OnDataContextChanged(object? sender, EventArgs e)
+    {
+        UnwireViewModel();
+
+        if (DataContext is SandboxesViewModel vm)
+        {
+            _wiredViewModel = vm;
+            vm.PropertyChanged += OnViewModelPropertyChanged;
+        }
+    }
+
+    private void UnwireViewModel()
+    {
+        if (_wiredViewModel is not null)
+        {
+            _wiredViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+            _wiredViewModel = null;
+        }
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_wiredViewModel is not SandboxesViewModel vm)
+        {
+            return;
+        }
+
+        if (e.PropertyName == nameof(SandboxesViewModel.SelectedDetailTab) && IsEffectivelyVisible)
+        {
+            Control activePanel = vm.SelectedDetailTab switch
+            {
+                SandboxDetailTab.Status => TabStatusPanel,
+                SandboxDetailTab.General => TabGeneralPanel,
+                SandboxDetailTab.Network => TabNetworkPanel,
+                SandboxDetailTab.FoldersAndDevices => TabFoldersPanel,
+                SandboxDetailTab.Compute => TabComputePanel,
+                SandboxDetailTab.Snapshots => TabSnapshotsPanel,
+                _ => TabStatusPanel,
+            };
+
+            _tabTransitionRunner.Run(activePanel, EntranceTransitionKind.PrimaryTabReveal);
+        }
     }
 
     private void OnHeaderTitlePropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)

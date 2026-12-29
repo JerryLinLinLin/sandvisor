@@ -16,6 +16,7 @@ public sealed partial class InspectorViewModel
     private string? _lastOverviewEtag;
     private HashSet<string>? _lastPrunedSandboxIds;
     private bool _hasLoadedOverviewOnce;
+    private bool _hasAttemptedOverviewLoad;
 
     public ObservableCollection<InspectorSandboxOption> RunningOverviewSandboxes { get; } = [];
 
@@ -157,36 +158,59 @@ public sealed partial class InspectorViewModel
             return;
         }
 
-        long requestVersion = ++_overviewRequestVersion;
-        IpcResponse response = await _backend.GetTelemetryOverviewAsync(
-            ifNoneMatchEtag: _lastOverviewEtag,
-            cancellationToken);
+        long requestVersion = Interlocked.Increment(ref _overviewRequestVersion);
+        long sessionGen = Volatile.Read(ref _sessionGeneration);
+        bool shouldGate = !_hasAttemptedOverviewLoad && Sandboxes.Count == 0;
+        long? gateToken = shouldGate ? _overviewSkeletonGate.BeginLoad() : null;
+        bool completedNormally = false;
 
-        if (_disposed || requestVersion != _overviewRequestVersion)
+        try
         {
-            return;
-        }
+            IpcResponse response = await _backend.GetTelemetryOverviewAsync(
+                ifNoneMatchEtag: _lastOverviewEtag,
+                cancellationToken);
 
-        if (response.Success && response.TelemetryOverview is TelemetryOverviewResponse overview)
-        {
-            if (!string.IsNullOrWhiteSpace(overview.Etag))
+            if (_disposed
+                || requestVersion != Volatile.Read(ref _overviewRequestVersion)
+                || sessionGen != Volatile.Read(ref _sessionGeneration))
             {
-                _lastOverviewEtag = overview.Etag;
+                return;
             }
 
-            if (!overview.NotModified)
+            _hasAttemptedOverviewLoad = true;
+            if (response.Success && response.TelemetryOverview is TelemetryOverviewResponse overview)
             {
-                ApplyOverviewResponse(overview);
+                if (!string.IsNullOrWhiteSpace(overview.Etag))
+                {
+                    _lastOverviewEtag = overview.Etag;
+                }
+
+                if (!overview.NotModified)
+                {
+                    ApplyOverviewResponse(overview);
+                }
+
+                completedNormally = true;
+            }
+            else if (!response.Success)
+            {
+                AppDiagnostics.Debug("Inspector", $"GetTelemetryOverview failed: {response.ErrorMessage}");
+            }
+
+            for (int i = 0; i < Sandboxes.Count; i++)
+            {
+                Sandboxes[i].RefreshRelativeTimeIfChanged();
             }
         }
-        else if (!response.Success)
+        catch (OperationCanceledException)
         {
-            AppDiagnostics.Debug("Inspector", $"GetTelemetryOverview failed: {response.ErrorMessage}");
         }
-
-        for (int i = 0; i < Sandboxes.Count; i++)
+        finally
         {
-            Sandboxes[i].RefreshRelativeTimeIfChanged();
+            if (gateToken is long t)
+            {
+                _overviewSkeletonGate.EndLoad(t, allowMinHold: completedNormally);
+            }
         }
     }
 
@@ -577,6 +601,8 @@ public sealed partial class InspectorViewModel
     {
         OnPropertyChanged(nameof(HasSandboxes));
         OnPropertyChanged(nameof(HasNoSandboxes));
+        OnPropertyChanged(nameof(ShowOverviewSkeleton));
+        OnPropertyChanged(nameof(ShowEmptySandboxesState));
         OnPropertyChanged(nameof(ShowOverviewStage));
         OnPropertyChanged(nameof(ShowDetailStage));
         OnPropertyChanged(nameof(IsGraphCanvasVisible));

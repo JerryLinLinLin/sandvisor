@@ -62,8 +62,86 @@
         </StackPanel>
       </Grid>
 
-      <!-- CONTENT: EMPTY STATE OR VIRTUALIZED TIMELINE + TAIL LOADER -->
+      <!-- CONTENT: SKELETON, EMPTY STATE, OR VIRTUALIZED TIMELINE + TAIL LOADER -->
       <Panel Grid.Row="1">
+        <!-- CALM 7-ROW INITIAL LOAD SKELETON (Delayed Anti-Flash Gate) -->
+        <StackPanel x:Name="ActivityInitialSkeleton"
+                    Classes="SkeletonGroup"
+                    IsVisible="{Binding ShowInitialLoadingSkeleton}"
+                    ClipToBounds="True">
+          <Border Classes="SkeletonBlock" Width="64" Height="11" Margin="8,14,0,8" HorizontalAlignment="Left" />
+          <Border MinHeight="50" Padding="4,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="36,*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6" Margin="2,0,24,0" VerticalAlignment="Center">
+                <Border Classes="SkeletonBlock" Width="216" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Width="312" Height="10" HorizontalAlignment="Left" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="54" Height="10" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border MinHeight="50" Padding="4,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="36,*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6" Margin="2,0,24,0" VerticalAlignment="Center">
+                <Border Classes="SkeletonBlock" Width="178" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Width="264" Height="10" HorizontalAlignment="Left" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="54" Height="10" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border MinHeight="50" Padding="4,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="36,*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6" Margin="2,0,24,0" VerticalAlignment="Center">
+                <Border Classes="SkeletonBlock" Width="244" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Width="196" Height="10" HorizontalAlignment="Left" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="54" Height="10" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border MinHeight="50" Padding="4,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="36,*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6" Margin="2,0,24,0" VerticalAlignment="Center">
+                <Border Classes="SkeletonBlock" Width="192" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Width="290" Height="10" HorizontalAlignment="Left" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="54" Height="10" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border MinHeight="50" Padding="4,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="36,*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6" Margin="2,0,24,0" VerticalAlignment="Center">
+                <Border Classes="SkeletonBlock" Width="228" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Width="242" Height="10" HorizontalAlignment="Left" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="54" Height="10" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border MinHeight="50" Padding="4,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="36,*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6" Margin="2,0,24,0" VerticalAlignment="Center">
+                <Border Classes="SkeletonBlock" Width="168" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Width="278" Height="10" HorizontalAlignment="Left" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="54" Height="10" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+          <Border MinHeight="50" Padding="4,10" BorderBrush="{DynamicResource LineBrush}" BorderThickness="0,1,0,0">
+            <Grid ColumnDefinitions="36,*,Auto">
+              <Border Grid.Column="0" Classes="SkeletonBlock" Width="28" Height="28" CornerRadius="14" HorizontalAlignment="Left" VerticalAlignment="Center" />
+              <StackPanel Grid.Column="1" Spacing="6" Margin="2,0,24,0" VerticalAlignment="Center">
+                <Border Classes="SkeletonBlock" Width="206" Height="12" HorizontalAlignment="Left" />
+                <Border Classes="SkeletonBlock" Width="224" Height="10" HorizontalAlignment="Left" />
+              </StackPanel>
+              <Border Grid.Column="2" Classes="SkeletonBlock" Width="54" Height="10" VerticalAlignment="Center" />
+            </Grid>
+          </Border>
+        </StackPanel>
+
         <!-- EMPTY STATE -->
         <TextBlock Text="{Binding ActivityEmpty, Source={x:Static loc:Loc.Instance}}"
                    FontSize="13"
@@ -71,11 +149,11 @@
                    TextWrapping="Wrap"
                    Padding="4,24"
                    VerticalAlignment="Top"
-                   IsVisible="{Binding HasNoEntries}" />
+                   IsVisible="{Binding ShowActivityEmptyState}" />
 
         <!-- ICON-LED VIRTUALIZED ACTIVITY FEED -->
         <Grid RowDefinitions="*,Auto"
-              IsVisible="{Binding HasEntries}"
+              IsVisible="{Binding ShowActivityList}"
               VerticalAlignment="Stretch">
           <ListBox x:Name="ActivityListBox"
                    Grid.Row="0"
