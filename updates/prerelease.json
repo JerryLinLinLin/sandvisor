@@ -1,14 +1,15 @@
 {
   "schemaVersion": 1,
   "channel": "prerelease",
-  "version": "1.7.0",
-  "publishedAtUtc": "2026-12-27T22:14:17Z",
+  "version": "1.8.0-rc.1",
+  "publishedAtUtc": "2026-12-29T07:32:22Z",
   "minWindowsBuild": 22000,
   "minimumSupportedBaseImageFormatVersion": 2,
   "minimumSupportedTemplateEnvironmentVersion": 2,
   "asset": {
-    "fileName": "Sandvisor-Setup-1.7.0-win-x64.exe",
-    "sizeBytes": 78876600,
-    "sha256": "c30898718363455f5b20afb01c5196f5a10f61f41172617c40755b2cfbc6179a"
-  }
+    "fileName": "Sandvisor-Setup-1.8.0-rc.1-win-x64.exe",
+    "sizeBytes": 87567296,
+    "sha256": "4359d8afe007c43aaf40d9dc6f1c6a4b4a19d2bef173b36edbedbd859d25b068"
+  },
+  "releaseNotes": "## What's Changed\n* chore(setup,service,cli): remove legacy sandvisor-cli.exe compatibility binary by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/126\n* feat(inspector,service,cli): retain stopped sandbox history with edit mode and report export by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/127\n* feat(detection,inspector,service,cli,hook): integrate multi-layer behavior detection pipeline and 6-tab Inspector UI by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/128\n* chore(ci): Bump actions/setup-python from 5 to 7 in the github-actions group by @dependabot[bot] in https://github.com/JerryLinLinLin/sandvisor/pull/129\n* feat(inspector,service,matcher): redesign behavior monitoring UI and unify ETW+API correlation by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/130\n* feat(rail,service,guest,cli,ui): keep RDP RAIL windows in background during GUI automation without stealing host focus by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/132\n* docs(readme): highlight background AI UI automation and tighten feature cards by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/133\n* feat(apps,service,guest,cli,setup): add Apps Launcher page, host badged shortcuts, Add App wizard, and sandvisor app CLI by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/131\n* feat(app,ui): add hidden apps restore popover and reorder Workspace sidebar by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/134\n* fix(catalog,ci): remove deleted IDM package and tolerate transient WinGet removals by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/135\n* feat(app,updater): add App Update Modal with manifest release notes and GitHub API fallback by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/136\n* feat(app,ui): lazy-mount Inspector views, unify entrance/tab motion, and add delayed skeletons by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/137\n\n\n**Full Changelog**: https://github.com/JerryLinLinLin/sandvisor/compare/v1.7.0...v1.8.0-rc.1"
 }
