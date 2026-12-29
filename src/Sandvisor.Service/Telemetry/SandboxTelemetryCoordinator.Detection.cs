@@ -1163,10 +1163,30 @@ internal sealed partial class SandboxTelemetryCoordinator
         string sandboxName,
         string? ownerSid,
         int processId,
+        uint reason,
         string hostFilePath,
         MemoryArtifactIngestResult result)
     {
         if (!result.IsPe)
+        {
+            return;
+        }
+
+        SvMemoryPayloadReason payloadReason = (SvMemoryPayloadReason)reason;
+        bool isAnomalousPeCapture = payloadReason switch
+        {
+            SvMemoryPayloadReason.RemotePeWrite => true,
+            SvMemoryPayloadReason.HollowedImage => true,
+            SvMemoryPayloadReason.HollowResumeDiff => true,
+            SvMemoryPayloadReason.GhostingImage => true,
+            SvMemoryPayloadReason.EarlyCascade => true,
+            SvMemoryPayloadReason.RwToRxUnpack => !result.IsDotNet,
+            SvMemoryPayloadReason.DotNetAssembly => false,
+            SvMemoryPayloadReason.AmsiFullScript => false,
+            _ => false,
+        };
+
+        if (!isAnomalousPeCapture)
         {
             return;
         }
@@ -1182,7 +1202,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             Summary: "Host memory inspection reconstructed an unbacked PE image from guest memory",
             Detail: string.Create(
                 CultureInfo.InvariantCulture,
-                $"pid={processId}, sections={result.SectionCount}, is64={result.Is64Bit}, isDotNet={result.IsDotNet}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"),
+                $"pid={processId}, reason={payloadReason}, sections={result.SectionCount}, is64={result.Is64Bit}, isDotNet={result.IsDotNet}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"),
             ProcessName: null,
             ProcessId: 0,
             ProcessStartKey: 0,

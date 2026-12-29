@@ -1439,12 +1439,12 @@ _Use_decl_annotations_ void SvHooksClrInvalidateCodeHeapCache(const void* alloc_
   SvAtomicStoreU32(&g_clr_code_heap_lock, 0u);
 }
 
-// Registers the JIT-compiled method's MEM_PRIVATE / MEM_MAPPED AllocationBase with Syscall IC
-// unconditionally (before the 64-method sampling cap) so later-allocated JIT CodeHeaps remain
-// recognized while the fast range cache avoids repeated NtQueryVirtualMemory syscalls.
+// Registers the JIT-compiled method's MEM_PRIVATE / MEM_MAPPED AllocationBase cross-architecture
+// unconditionally (before the 64-method sampling cap) so managed JIT frames classify as App
+// (never UnbackedExec) and x64 Syscall IC Layer 2 recognizes managed P/Invoke stubs.
 __declspec(noinline) static void RegisterCompiledMethodCodeHeap(
     _In_opt_ uint8_t* const* entry_address) {
-  if (!SvSyscallIcIsEnabled() || entry_address == NULL) {
+  if (entry_address == NULL) {
     return;
   }
   PVOID code_ptr = NULL;
@@ -1461,7 +1461,7 @@ __declspec(noinline) static void RegisterCompiledMethodCodeHeap(
                                       &code_mbi, sizeof(code_mbi), &ret_len)) &&
       (code_mbi.Type == MEM_PRIVATE || code_mbi.Type == MEM_MAPPED) &&
       code_mbi.AllocationBase != NULL) {
-    SvSyscallIcRegisterClrJitAllocBase(code_mbi.AllocationBase);
+    SvCallerRegisterClrJitAllocBase(code_mbi.AllocationBase);
     const uintptr_t reg_start = (uintptr_t)code_mbi.BaseAddress;
     const uintptr_t reg_end = reg_start + (uintptr_t)code_mbi.RegionSize;
     if (reg_end > reg_start) {
@@ -2991,8 +2991,14 @@ static BOOL WINAPI HookMiniDumpWriteDump(_In_ HANDLE process, _In_ DWORD process
     (void)SvTlvAddPtr(&tlv, 2u, file);
     SvHookPublishTlvWithCaller(kSvApiMiniDumpWriteDump, kSvApiCatComWmi, 0u, ok ? 1 : 0, &caller,
                                aux, &tlv);
-    (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
+    const uint32_t current_pid = SvGetCurrentProcessId();
+    const uint32_t handle_pid = (process != NULL) ? SvHookQueryPidFromProcessHandle(process) : 0u;
+    const bool is_non_self = ((uint32_t)process_id != 0u && (uint32_t)process_id != current_pid) ||
+                             (handle_pid != 0u && handle_pid != current_pid);
+    if (is_non_self) {
+      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 95u,
+                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
+    }
     SvReentrancyLeave(slot);
   }
   return ok;

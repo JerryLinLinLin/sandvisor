@@ -49,7 +49,6 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private const uint StatusAccessViolation = 0xC0000005u;
     private const uint StatusStackBufferOverrun = 0xC0000409u;
     private const uint StatusHeapCorruption = 0xC0000374u;
-    private const uint StatusAccessDenied = 0xC0000022u;
 
     private const uint HookOpenProcessDangerousAccessMask =
         0x0001u // PROCESS_TERMINATE
@@ -1004,10 +1003,9 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             return;
         }
 
-        bool isAccessDenied = unchecked((uint)rec.NtStatusOrRet) == StatusAccessDenied;
         bool hasDangerousAccess = (desiredAccess & HookOpenProcessDangerousAccessMask) != 0u
             || (desiredAccess == 0u && !string.IsNullOrWhiteSpace(argsSummary) && HasDangerousProcessAccessText(argsSummary));
-        if (!hasDangerousAccess && !isAccessDenied)
+        if (!hasDangerousAccess)
         {
             return;
         }
@@ -1214,6 +1212,28 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         return value.Length <= maxLength ? value : value[..maxLength];
     }
 
+    internal bool IsProtectedEtwSessionTamperTarget(string? rawSessionName)
+    {
+        if (string.IsNullOrWhiteSpace(rawSessionName))
+        {
+            return false;
+        }
+
+        string trimmed = rawSessionName.Trim();
+        if (_telemetryCollector.IsOwnedEtwSessionName(trimmed))
+        {
+            return true;
+        }
+
+        return string.Equals(trimmed, "EventLog-Security", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Defender", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "NT Kernel Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Microsoft-Windows-Threat-Intelligence", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "EventLog-System", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "EventLog-Application", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "DiagLog", StringComparison.OrdinalIgnoreCase);
+    }
+
     private bool ParseAndDispatchSecuritySignal(HookedProcessSession session, ReadOnlySpan<byte> frame)
     {
         int headerBytes = sizeof(SvRingRecordHeader);
@@ -1228,6 +1248,12 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         string? rawDetail = DecodeBoundedUtf8(frame.Slice(headerBytes + bodyBytes, sig.DetailLen));
+        if ((SvSignalCode)sig.SignalCodeId == SvSignalCode.EtwSessionTamper
+            && !IsProtectedEtwSessionTamperTarget(rawDetail))
+        {
+            return true;
+        }
+
         (string signalCode, string category, string defaultSummary) =
             HookAbiMetadata.ResolveSignalMetadata((SvSignalCode)sig.SignalCodeId);
         TelemetrySignalSeverity severity = HookAbiMetadata.MapSignalSeverity((SvSignalSeverity)sig.Severity);

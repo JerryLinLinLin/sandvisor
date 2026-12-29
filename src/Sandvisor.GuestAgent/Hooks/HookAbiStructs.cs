@@ -35,6 +35,9 @@ internal static class HookAbiConstants
     public const uint SnapFlagSyncWait = 1u;
     public const uint SnapFlagResolveHandlePid = 2u;
     public const uint SnapFlagCheckBackingFile = 4u;
+    public const uint SnapFlagLowConfidenceCheck = 8u;
+    public const uint SnapFlagAuxIsSetPc = 16u;
+    public const uint SnapFlagBaseIsSetRcx = 32u;
 
     public const uint CategoryMaskAll = 0x7FFFFFFFu;
 
@@ -85,18 +88,6 @@ internal enum SvRecordKind : ushort
     ApiEvent = 2,
     MemoryPayload = 3,
     SecuritySignal = 4,
-}
-
-internal enum SvMemoryPayloadReason : uint
-{
-    RwToRxUnpack = 1u,
-    RemotePeWrite = 2u,
-    HollowedImage = 3u,
-    HollowResumeDiff = 4u,
-    GhostingImage = 5u,
-    DotNetAssembly = 6u,
-    AmsiFullScript = 7u,
-    EarlyCascade = 8u,
 }
 
 internal enum SvSignalSeverity : ushort

@@ -1712,6 +1712,270 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
     }
 
     [Fact]
+    public async Task HookFpEliminationGuardsLocalPoolPartySelfMiniDumpVaultAndWindowBitBltOnX64AndWow64()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string hookReleaseDir = LocateHookReleaseDirectory();
+        string hookX64Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX64DllFileName);
+        string hookX86Src = Path.Combine(hookReleaseDir, SandvisorConstants.HookX86DllFileName);
+        string targetX64Src = Path.Combine(hookReleaseDir, "sv_test_option_a_x64.exe");
+        string targetX86Src = Path.Combine(hookReleaseDir, "sv_test_option_a_x86.exe");
+
+        foreach (string binary in new[] { hookX64Src, hookX86Src, targetX64Src, targetX86Src })
+        {
+            Assert.True(File.Exists(binary), $"Required compiled Option A binary not found: '{binary}'.");
+        }
+
+        string workspace = CreateTempWorkspace("SandvisorHookNegFp");
+        string workDir = Path.Combine(workspace, "targets");
+        Directory.CreateDirectory(workDir);
+
+        string targetX64Path = CopyInto(targetX64Src, workDir);
+        string targetX86Path = CopyInto(targetX86Src, workDir);
+
+        byte[] hookX64Bytes = await File.ReadAllBytesAsync(hookX64Src, ct);
+        byte[] hookX86Bytes = await File.ReadAllBytesAsync(hookX86Src, ct);
+        string hookX64Sha = Convert.ToHexStringLower(SHA256.HashData(hookX64Bytes));
+        string hookX86Sha = Convert.ToHexStringLower(SHA256.HashData(hookX86Bytes));
+
+        (string Arch, string TargetExe)[] matrix =
+        [
+            ("x64", targetX64Path),
+            ("x86", targetX86Path),
+        ];
+
+        foreach ((string arch, string targetExe) in matrix)
+        {
+            string sandboxId = $"sbx-neg-fp-{arch}";
+            string sandboxName = $"Hook Negative FP ({arch})";
+            string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, sandboxId);
+            _tempDbPaths.Add(dbPath);
+
+            using var collector = new KernelTelemetryCollector(
+                sessionName: $"SandvisorNegFp_{arch}_{Guid.NewGuid():N}",
+                enableEtwSession: false);
+            collector.SetTelemetryEnabled(true);
+
+            using var hookManager = new GuestApiHookManager(
+                collector,
+                logger: null,
+                hookStagingDirectory: Path.Combine(workspace, $"staging-{arch}"),
+                localFallbackDirectory: null,
+                memoryCaptureDirectory: Path.Combine(workspace, $"memcap-{arch}"));
+            _ = StageIn128KiBChunks(hookManager, "x64", hookX64Bytes, hookX64Sha);
+            _ = StageIn128KiBChunks(hookManager, "x86", hookX86Bytes, hookX86Sha);
+            hookManager.SetEnabled(true);
+
+            string cmdLine = $"\"{targetExe}\" --negative-fp-only";
+            StartupInfoW si = new() { Cb = (uint)Marshal.SizeOf<StartupInfoW>() };
+            bool created = CreateProcessW(
+                applicationName: targetExe,
+                commandLine: cmdLine,
+                processAttributes: nint.Zero,
+                threadAttributes: nint.Zero,
+                inheritHandles: false,
+                creationFlags: CreateSuspendedFlag | CreateNoWindowFlag,
+                environment: nint.Zero,
+                currentDirectory: workDir,
+                startupInfo: ref si,
+                out ProcessInformation pi);
+            Assert.True(created, $"[{arch}] CreateProcessW(--negative-fp-only) failed: {Marshal.GetLastPInvokeError()}");
+
+            using var procHandle = new SafeKernelHandle(pi.ProcessHandle, ownsHandle: true);
+            using var threadHandle = new SafeKernelHandle(pi.ThreadHandle, ownsHandle: true);
+            int targetPid = unchecked((int)pi.ProcessId);
+            collector.RegisterTrackedRootProcess(targetPid, targetExe, cmdLine);
+
+            List<GuestTelemetryBatch> batches = [];
+            List<TelemetryMemoryArtifactChunk> chunks = [];
+            long drainCursor = 0;
+            long? drainProcRev = null;
+
+            bool resumed = false;
+            try
+            {
+                HookInjectionResult inj = hookManager.TryInjectSuspendedProcess(targetPid, pi.ProcessHandle, pi.ThreadHandle);
+                Assert.Equal(HookInjectionStatus.Injected, inj.Status);
+                Assert.NotEqual(0xFFFF_FFFFu, ResumeThread(pi.ThreadHandle));
+                resumed = true;
+
+                DateTimeOffset exitDeadline = DateTimeOffset.UtcNow.AddSeconds(25);
+                bool exited = false;
+                while (DateTimeOffset.UtcNow < exitDeadline)
+                {
+                    DrainCollectorBatchesAndArtifactChunks(collector, $"neg-fp-{arch}", batches, chunks, ref drainCursor, ref drainProcRev);
+                    if (WaitForSingleObject(pi.ProcessHandle, 40u) == WaitObject0)
+                    {
+                        exited = true;
+                        break;
+                    }
+                }
+
+                Assert.True(exited, $"[{arch}] --negative-fp-only target did not exit within 25s.");
+                Assert.True(GetExitCodeProcess(pi.ProcessHandle, out uint exitCode));
+                Assert.Equal(0u, exitCode);
+            }
+            finally
+            {
+                if (!resumed)
+                {
+                    _ = TerminateProcess(pi.ProcessHandle, 1u);
+                }
+            }
+
+            DateTimeOffset drainDeadline = DateTimeOffset.UtcNow.AddSeconds(8);
+            while (hookManager.ActiveSessionCount > 0 && DateTimeOffset.UtcNow < drainDeadline)
+            {
+                DrainCollectorBatchesAndArtifactChunks(collector, $"neg-fp-{arch}", batches, chunks, ref drainCursor, ref drainProcRev);
+                await Task.Delay(25, ct);
+            }
+
+            DrainCollectorBatchesAndArtifactChunks(collector, $"neg-fp-{arch}", batches, chunks, ref drainCursor, ref drainProcRev);
+            Assert.Equal(0, hookManager.ActiveSessionCount);
+            Assert.False(hookManager.IsCircuitBreakerTripped);
+
+            using (var db = new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, NullLogger.Instance))
+            {
+                MergeBatchesThroughWireProtocol(db, sandboxName, batches);
+            }
+
+            HashSet<string> signals = ReadAllSignalCodesFromSqlite(dbPath);
+            Assert.DoesNotContain("PoolPartyInjection", signals);
+            Assert.DoesNotContain("CredentialDump", signals);
+            Assert.DoesNotContain("ScreenCapture", signals);
+
+            // Prove hooks actually executed for all local/negative APIs (no silent hook miss).
+            using var verifyDb = new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, NullLogger.Instance);
+            foreach (string apiName in new[]
+            {
+                "NtQueryInformationWorkerFactory",
+                "NtSetIoCompletion",
+                "MiniDumpWriteDump",
+                "VaultEnumerateVaults",
+                "CredEnumerateW",
+                "BitBlt",
+            })
+            {
+                TelemetryPageResponse page = verifyDb.QueryPage(new TelemetryPageQueryRequest(
+                    SandboxId: sandboxId,
+                    Tab: TelemetryPageTab.Api,
+                    Page: 1,
+                    PageSize: 10,
+                    FilterGroup: new TelemetryFilterGroup(
+                        TelemetryFilterLogic.And,
+                        [new TelemetryFilterCondition("Api", TelemetryFilterOperator.Equals, apiName)])));
+                Assert.True(page.TotalCount > 0, $"[{arch}] Expected {apiName} API event in --negative-fp-only run.");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HostUnmappedPeReasonGatingAndEtwSessionTamperFilterEliminateBenignFalsePositives()
+    {
+        string workspace = CreateTempWorkspace("SandvisorHostPeAndEtwFilter");
+
+        // 1. HostUnmappedPeDetected MUST fire ONLY on anomalous PE capture reasons and exclude
+        //    DotNetAssembly, AmsiFullScript, and managed .NET RwToRxUnpack captures.
+        using (var configStore = new SandvisorConfigStore(workspace))
+        {
+            configStore.EnsureDirectoryStructure();
+            var hcs = new HcsComputeManager();
+            using var hcn = new HcnNetworkManager();
+            var vhdx = new VhdxManager();
+            await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+            var guestClient = new GuestControlClient();
+            var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, guestClient, NullLogger.Instance);
+            using var coordinator = new SandboxTelemetryCoordinator(configStore, guestClient, runtime);
+
+            byte[] nativePe = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: true, isDotNet: false, totalImageSize: 0x3000, wipeDos: 0);
+            byte[] dotNetPe = HookTestPayloads.BuildSyntheticVirtualPe(is64Bit: true, isDotNet: true, totalImageSize: 0x3000, wipeDos: 0);
+
+            (string SandboxId, byte[] PeBytes, SvMemoryPayloadReason Reason, bool ExpectSignal)[] cases =
+            [
+                ("sbx-pe-dotnet-asm", dotNetPe, SvMemoryPayloadReason.DotNetAssembly, false),
+                ("sbx-pe-amsi", nativePe, SvMemoryPayloadReason.AmsiFullScript, false),
+                ("sbx-pe-managed-rwrx", dotNetPe, SvMemoryPayloadReason.RwToRxUnpack, false),
+                ("sbx-pe-native-rwrx", nativePe, SvMemoryPayloadReason.RwToRxUnpack, true),
+                ("sbx-pe-remote-write", nativePe, SvMemoryPayloadReason.RemotePeWrite, true),
+                ("sbx-pe-hollow-diff", nativePe, SvMemoryPayloadReason.HollowResumeDiff, true),
+                ("sbx-pe-ghosting", nativePe, SvMemoryPayloadReason.GhostingImage, true),
+                ("sbx-pe-early-cascade", nativePe, SvMemoryPayloadReason.EarlyCascade, true),
+            ];
+
+            foreach ((string sbId, byte[] peBytes, SvMemoryPayloadReason reason, bool expectSignal) in cases)
+            {
+                string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, sbId);
+                _tempDbPaths.Add(dbPath);
+                SandboxTelemetryCoordinator.MemoryArtifactIngestResult? res = coordinator.IngestMemoryArtifactChunk(
+                    sbId,
+                    sbId,
+                    new TelemetryMemoryArtifactChunk(
+                        ArtifactId: Guid.NewGuid().ToString("N"),
+                        ProcessId: 4242,
+                        ProcessStartKey: 1ul,
+                        BaseAddress: 0x100000ul,
+                        Reason: (uint)reason,
+                        Sha256Hex: Convert.ToHexStringLower(SHA256.HashData(peBytes)),
+                        TotalLength: peBytes.Length,
+                        ChunkOffset: 0,
+                        ChunkBytes: peBytes,
+                        ProcessName: "probe.exe"));
+                Assert.NotNull(res);
+                Assert.True(res.IsPe);
+            }
+
+            // Wait briefly for the 100 ms host signal coalescer to flush into SQLite.
+            await Task.Delay(350, TestContext.Current.CancellationToken);
+
+            foreach ((string sbId, _, SvMemoryPayloadReason reason, bool expectSignal) in cases)
+            {
+                string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, sbId);
+                HashSet<string> signals = ReadAllSignalCodesFromSqlite(dbPath);
+                if (expectSignal)
+                {
+                    Assert.True(
+                        signals.Contains("HostUnmappedPeDetected"),
+                        $"Expected HostUnmappedPeDetected for reason={reason} ({sbId}).");
+                }
+                else
+                {
+                    Assert.False(
+                        signals.Contains("HostUnmappedPeDetected"),
+                        $"Did NOT expect HostUnmappedPeDetected for reason={reason} ({sbId}).");
+                }
+            }
+        }
+
+        // 2. HookRingConsumer ETW session tamper filter matches owned sessions + OS security sessions
+        //    and suppresses arbitrary private application sessions.
+        string ownedSession = $"SandvisorOwnedEtw_{Guid.NewGuid():N}";
+        using var collector = new KernelTelemetryCollector(sessionName: ownedSession, enableEtwSession: false);
+        var stager = new HookBinaryStager(
+            stagingDirectoryOverride: Path.Combine(workspace, "etw-filter-staging"),
+            localFallbackDirectory: null,
+            logger: NullLogger.Instance);
+        using var consumer = new HookRingConsumer(
+            collector,
+            new ApiHookInjector(stager, NullLogger.Instance),
+            canInjectNewProcesses: () => false,
+            onCircuitBreakerTripped: static _ => { });
+
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget(ownedSession));
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("EventLog-Security"));
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("DefenderApiLogger"));
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("NT Kernel Logger"));
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("Microsoft-Windows-Threat-Intelligence"));
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("EventLog-System"));
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("EventLog-Application"));
+        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("DiagLog"));
+
+        Assert.False(consumer.IsProtectedEtwSessionTamperTarget(null));
+        Assert.False(consumer.IsProtectedEtwSessionTamperTarget(string.Empty));
+        Assert.False(consumer.IsProtectedEtwSessionTamperTarget("MyAppPrivateDiagnosticSession"));
+        Assert.False(consumer.IsProtectedEtwSessionTamperTarget("ElectronPerfTrace"));
+    }
+
+    [Fact]
     public async Task DotNetInMemoryAssemblyLoadExtractsPeAndDetectsEtwTamper()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -2389,13 +2653,14 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             "TpAllocWork",
             "TpPostWork",
             "TpAllocIoCompletion",
-            // Fibers & Callbacks
+            // Fibers & Callbacks & GDI
             "ConvertThreadToFiber",
             "CreateFiber",
             "SwitchToFiber",
             "EnumWindows",
             "CertEnumSystemStore",
             "CopyFile2",
+            "BitBlt",
             // Ransomware precursors & FSCTL
             "RmStartSession",
             "RmRegisterResources",
@@ -2406,6 +2671,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             "NtCreateTransaction",
             "NtRollbackTransaction",
             // Credentials, Schannel & WinHTTP
+            "MiniDumpWriteDump",
             "VaultEnumerateVaults",
             "CredReadW",
             "NCryptProtectSecret",
@@ -2474,7 +2740,8 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         AssertApiContainsArgs(verifyDb, sandboxId, architecture, "AmsiScanBuffer", "SANDVISOR_AMSI_FULL_48K_TEST");
         AssertApiContainsArgs(verifyDb, sandboxId, architecture, "NtQueryLicenseValue", "Kernel-VMDetection-Private");
 
-        // 2. Assert ALL required security signals fired!
+        // 2. Assert ALL required security signals fired, and double-buffered window BitBlt did NOT FP!
+        Assert.DoesNotContain("ScreenCapture", allSignals);
         string[] requiredSignals =
         [
             "PoolPartyInjection",

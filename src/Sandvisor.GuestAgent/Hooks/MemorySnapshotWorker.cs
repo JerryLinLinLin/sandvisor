@@ -67,6 +67,7 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
     private const int MaxSnapshotBytes = HookAbiConstants.MaxMemorySnapshotBytes; // 16 MiB
     private const int MaxAttemptsPerSession = 64;
     private const int MaxAttemptsPerSandbox = 256;
+    private const int MaxCleanBackingChecksPerSandbox = 512;
     private const int MaxDumpsPerProcess = 8;
     private const long MaxBytesPerProcess = 32L * 1024 * 1024;
     private const int MaxDumpsPerSandbox = 64;
@@ -78,6 +79,11 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
     private const int ErrorPathNotFound = 3;
     private const int ErrorInsufficientBuffer = 122;
     private const long MaxValidFileTimeTicks = 2_650_467_743_999_999_999L;
+    private const uint MemPrivate = 0x00020000u;
+    private const uint MemMapped = 0x00040000u;
+    private const uint PageExecute = 0x10u;
+    private const uint PageExecuteReadWrite = 0x40u;
+    private const uint PageExecuteWriteCopy = 0x80u;
 
     private readonly KernelTelemetryCollector _telemetryCollector;
     private readonly Action<List<HookedProcessSession>> _copyActiveSessionsWithRef;
@@ -94,6 +100,7 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
     private int _wakePending;
     private int _disposed;
     private int _totalSandboxAttempts;
+    private int _cleanBackingChecks;
     private int _totalSandboxDumps;
     private long _totalSandboxBytes;
 
@@ -346,8 +353,16 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
 
         uint targetPid = req.TargetPid;
         bool resolvedViaHandle = false;
+        bool lowConfidenceCheck = (req.Flags & HookAbiConstants.SnapFlagLowConfidenceCheck) != 0u;
+        bool resolveHandlePidFlag = (req.Flags & HookAbiConstants.SnapFlagResolveHandlePid) != 0u;
+        ulong setPcRip = !resolveHandlePidFlag && (req.Flags & HookAbiConstants.SnapFlagAuxIsSetPc) != 0u
+            ? req.AuxHandle
+            : 0ul;
+        ulong setPcRcx = (req.Flags & HookAbiConstants.SnapFlagBaseIsSetRcx) != 0u
+            ? req.BaseAddress
+            : 0ul;
 
-        if ((req.Flags & HookAbiConstants.SnapFlagResolveHandlePid) != 0u
+        if (resolveHandlePidFlag
             && targetPid == 0u
             && req.AuxHandle != 0ul)
         {
@@ -372,9 +387,12 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
 
         bool reuseSessionHandle = targetPid == unchecked((uint)session.Pid);
         int targetPidInt = unchecked((int)targetPid);
-        if (!reuseSessionHandle
-            && !resolvedViaHandle
-            && !_telemetryCollector.IsPidTracked(targetPidInt))
+        bool isGhostingReason = req.Reason == (uint)SvMemoryPayloadReason.GhostingImage;
+        bool isHollowResumeDiff = req.Reason == (uint)SvMemoryPayloadReason.HollowResumeDiff;
+        bool isTargetTracked = reuseSessionHandle
+            || resolvedViaHandle
+            || _telemetryCollector.IsPidTracked(targetPidInt);
+        if (!isTargetTracked && !isGhostingReason && !isHollowResumeDiff)
         {
             return;
         }
@@ -408,11 +426,24 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
                 targetProcHandle = rawProc;
             }
 
-            ulong baseAddress = req.BaseAddress;
+            // Defer untracked-PID check for HollowResumeDiff until immediately after NtOpenProcess
+            // so newly created suspended direct children (not yet reported by ETW) still qualify.
+            if (!isTargetTracked
+                && isHollowResumeDiff
+                && !IsDirectChildOfSession(targetProcHandle, session.Pid))
+            {
+                return;
+            }
+
+            // When SnapFlagBaseIsSetRcx is set, req.BaseAddress carries set_pc_rcx rather than
+            // the target image base, so treat baseAddress as 0 and resolve PEB->ImageBaseAddress.
+            ulong baseAddress = (req.Flags & HookAbiConstants.SnapFlagBaseIsSetRcx) != 0u
+                ? 0ul
+                : req.BaseAddress;
             if (baseAddress == 0ul)
             {
                 baseAddress = TryReadRemotePebImageBase(targetProcHandle);
-                if (baseAddress == 0ul)
+                if (baseAddress == 0ul && setPcRip == 0ul && setPcRcx == 0ul)
                 {
                     return;
                 }
@@ -425,7 +456,7 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
                 : null;
 
             BackingFileDiffKind diffKind = BackingFileDiffKind.Skipped;
-            if ((req.Flags & HookAbiConstants.SnapFlagCheckBackingFile) != 0u)
+            if ((req.Flags & HookAbiConstants.SnapFlagCheckBackingFile) != 0u && baseAddress != 0ul)
             {
                 diffKind = InspectBackingFileAndEmitSignals(
                     session,
@@ -437,13 +468,58 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
                     targetProcName,
                     req.Reason,
                     timestampUtc);
+            }
 
-                // When triggered purely via THREAD_SUSPEND_RESUME handle resolution on an unflagged
-                // remote process whose live image matches its on-disk executable, skip dumping.
-                if (resolvedViaHandle && diffKind == BackingFileDiffKind.Match)
+            bool backingDiverged = diffKind is BackingFileDiffKind.FileDeletedOrMissing
+                or BackingFileDiffKind.DiskHeaderCorrupted
+                or BackingFileDiffKind.HeaderOrEntryPointDiverged;
+
+            bool setPcSuspicious = false;
+            ulong dumpBaseAddress = baseAddress;
+            if (setPcRip != 0ul || setPcRcx != 0ul)
+            {
+                setPcSuspicious = TryInspectSetContextTargets(
+                    session,
+                    targetPidInt,
+                    targetProcHandle,
+                    baseAddress,
+                    targetProcName,
+                    setPcRip,
+                    setPcRcx,
+                    alreadyEmittedDivergenceSignal: backingDiverged,
+                    timestampUtc,
+                    out ulong suspiciousTargetBase);
+                if (setPcSuspicious && suspiciousTargetBase != 0ul)
+                {
+                    dumpBaseAddress = suspiciousTargetBase;
+                }
+            }
+
+            if (isHollowResumeDiff && !setPcSuspicious)
+            {
+                if (diffKind == BackingFileDiffKind.Match)
+                {
+                    RefundCleanBackingCheckAttempt(session);
+                    return;
+                }
+
+                // Skip dumping on Skipped (e.g., locked file) ONLY for low-confidence or
+                // handle-resolved probes; never let exclusive file locks bypass high-confidence
+                // hollowing dumps.
+                if (diffKind == BackingFileDiffKind.Skipped && (lowConfidenceCheck || resolvedViaHandle))
                 {
                     return;
                 }
+            }
+            else if (isGhostingReason && diffKind == BackingFileDiffKind.Match)
+            {
+                RefundCleanBackingCheckAttempt(session);
+                return;
+            }
+
+            if (dumpBaseAddress == 0ul)
+            {
+                return;
             }
 
             int remainingSandboxBytes = (int)Math.Min(MaxSnapshotBytes, MaxBytesPerSandbox - _totalSandboxBytes);
@@ -467,17 +543,17 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
             int hardCapBytes = Math.Min(remainingSandboxBytes, remainingPidBytes);
             int captureSize = DetermineCaptureSize(
                 targetProcHandle,
-                baseAddress,
+                dumpBaseAddress,
                 req.RegionSize,
                 req.Reason,
                 hardCapBytes);
-            if (captureSize <= 0 || !HasAnyCommittedReadablePage(targetProcHandle, baseAddress, captureSize))
+            if (captureSize <= 0 || !HasAnyCommittedReadablePage(targetProcHandle, dumpBaseAddress, captureSize))
             {
                 return;
             }
 
             byte[] captured = new byte[captureSize];
-            int totalBytesRead = ReadVirtualMemorySpan(targetProcHandle, baseAddress, captured);
+            int totalBytesRead = ReadVirtualMemorySpan(targetProcHandle, dumpBaseAddress, captured);
             if (totalBytesRead <= 0)
             {
                 return;
@@ -514,7 +590,7 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
 
             string argsSummary = string.Create(
                 CultureInfo.InvariantCulture,
-                $"{reasonDisplay} @ 0x{baseAddress:X} (captured={captured.Length} B, readable={totalBytesRead} B, targetPid={targetPidInt})");
+                $"{reasonDisplay} @ 0x{dumpBaseAddress:X} (captured={captured.Length} B, readable={totalBytesRead} B, targetPid={targetPidInt})");
             string detail = string.Create(
                 CultureInfo.InvariantCulture,
                 $"ArtifactId={artifactId}; SHA-256={sha256Hex}; BackingCheck={diffKind}");
@@ -551,7 +627,7 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
                 ProcessId: targetPidInt,
                 ProcessStartKey: resolvedStartKey,
                 ProcessName: resolvedProcName,
-                BaseAddress: baseAddress,
+                BaseAddress: dumpBaseAddress,
                 Reason: req.Reason,
                 Sha256Hex: sha256Hex,
                 Bytes: captured,
@@ -564,6 +640,197 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
             {
                 session.ProcessHandle.DangerousRelease();
             }
+        }
+    }
+
+    private void RefundCleanBackingCheckAttempt(HookedProcessSession session)
+    {
+        if (_cleanBackingChecks >= MaxCleanBackingChecksPerSandbox)
+        {
+            return;
+        }
+
+        _cleanBackingChecks++;
+        if (_totalSandboxAttempts > 0)
+        {
+            _totalSandboxAttempts--;
+        }
+
+        if (session.SnapshotAttemptCount > 0)
+        {
+            session.SnapshotAttemptCount--;
+        }
+    }
+
+    private bool TryInspectSetContextTargets(
+        HookedProcessSession callerSession,
+        int targetPid,
+        nint targetProcHandle,
+        ulong mainImageBase,
+        string? targetProcName,
+        ulong setPcRip,
+        ulong setPcRcx,
+        bool alreadyEmittedDivergenceSignal,
+        DateTimeOffset timestampUtc,
+        out ulong suspiciousDumpBase)
+    {
+        suspiciousDumpBase = 0ul;
+        bool ripIsInTargetNtdll = false;
+
+        if (setPcRip != 0ul)
+        {
+            nuint qRip = HookNative.VirtualQueryEx(
+                targetProcHandle,
+                unchecked((nint)(long)setPcRip),
+                out HookNative.MemoryBasicInformation ripMbi,
+                (nuint)sizeof(HookNative.MemoryBasicInformation));
+            if (qRip != nuint.Zero
+                && ripMbi.State == HookNative.MemCommit
+                && IsExecutableProtection(ripMbi.Protect))
+            {
+                ulong ripAllocBase = unchecked((ulong)(long)ripMbi.AllocationBase);
+                bool ripIsImage = ripMbi.Type == HookNative.MemImage;
+                bool ripInMainImage = ripIsImage && mainImageBase != 0ul && ripAllocBase == mainImageBase;
+                if (ripIsImage && !ripInMainImage)
+                {
+                    ripIsInTargetNtdll = IsMappedImageNtdll(targetProcHandle, ripMbi.AllocationBase);
+                }
+
+                if (!ripIsImage || (!ripInMainImage && !ripIsInTargetNtdll))
+                {
+                    suspiciousDumpBase = ripAllocBase != 0ul ? ripAllocBase : mainImageBase;
+                    if (!alreadyEmittedDivergenceSignal)
+                    {
+                        EmitCriticalIntegritySignal(
+                            callerSession,
+                            targetPid,
+                            targetProcHandle,
+                            targetProcName,
+                            SvSignalCode.ProcessHollowing,
+                            score: 95,
+                            summary: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"Process Hollowing detected: remote SetThreadContext redirected RIP/EIP of PID {targetPid} to unbacked or foreign executable memory."),
+                            detail: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"targetPid={targetPid}, setPcRip=0x{setPcRip:X}, allocBase=0x{ripAllocBase:X}, mainBase=0x{mainImageBase:X}, type=0x{ripMbi.Type:X}, protect=0x{ripMbi.Protect:X}"),
+                            timestampUtc);
+                    }
+
+                    return true;
+                }
+            }
+        }
+
+        if (setPcRcx != 0ul && (setPcRip == 0ul || ripIsInTargetNtdll))
+        {
+            nuint qRcx = HookNative.VirtualQueryEx(
+                targetProcHandle,
+                unchecked((nint)(long)setPcRcx),
+                out HookNative.MemoryBasicInformation rcxMbi,
+                (nuint)sizeof(HookNative.MemoryBasicInformation));
+            if (qRcx != nuint.Zero
+                && rcxMbi.State == HookNative.MemCommit
+                && IsExecutableProtection(rcxMbi.Protect))
+            {
+                ulong rcxAllocBase = unchecked((ulong)(long)rcxMbi.AllocationBase);
+                bool rcxIsPrivateOrMapped = rcxMbi.Type is MemPrivate or MemMapped;
+                bool rcxOutsideMainImage = rcxMbi.Type == HookNative.MemImage
+                    && rcxAllocBase != 0ul
+                    && rcxAllocBase != mainImageBase
+                    && !IsMappedImageNtdll(targetProcHandle, rcxMbi.AllocationBase);
+                if (rcxIsPrivateOrMapped || rcxOutsideMainImage)
+                {
+                    suspiciousDumpBase = rcxAllocBase != 0ul ? rcxAllocBase : mainImageBase;
+                    if (!alreadyEmittedDivergenceSignal)
+                    {
+                        EmitCriticalIntegritySignal(
+                            callerSession,
+                            targetPid,
+                            targetProcHandle,
+                            targetProcName,
+                            SvSignalCode.ProcessHollowing,
+                            score: 95,
+                            summary: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"Process Hollowing detected: remote SetThreadContext redirected initial RCX/EAX entry of PID {targetPid} to unbacked or foreign executable memory."),
+                            detail: string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"targetPid={targetPid}, setPcRcx=0x{setPcRcx:X}, setPcRip=0x{setPcRip:X}, allocBase=0x{rcxAllocBase:X}, mainBase=0x{mainImageBase:X}, type=0x{rcxMbi.Type:X}, protect=0x{rcxMbi.Protect:X}"),
+                            timestampUtc);
+                    }
+
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsDirectChildOfSession(nint targetProcHandle, int sessionPid)
+    {
+        if (sessionPid <= 0)
+        {
+            return false;
+        }
+
+        HookNative.ProcessBasicInformation pbi = default;
+        if (HookNative.NtQueryInformationProcess(
+            targetProcHandle,
+            HookNative.ProcessBasicInformationClass,
+            &pbi,
+            (uint)sizeof(HookNative.ProcessBasicInformation),
+            out _) < 0)
+        {
+            return false;
+        }
+
+        return pbi.InheritedFromUniqueProcessId == unchecked((nuint)(uint)sessionPid);
+    }
+
+    private static bool IsExecutableProtection(uint protect)
+    {
+        if ((protect & HookNative.PageGuard) != 0u || (protect & HookNative.PageNoAccess) != 0u)
+        {
+            return false;
+        }
+
+        uint baseProtect = protect & 0xFFu;
+        return baseProtect is PageExecute
+            or HookNative.PageExecuteRead
+            or PageExecuteReadWrite
+            or PageExecuteWriteCopy;
+    }
+
+    private static bool IsMappedImageNtdll(nint targetProcHandle, nint address)
+    {
+        if (address == nint.Zero)
+        {
+            return false;
+        }
+
+        char[] rented = ArrayPool<char>.Shared.Rent(512);
+        try
+        {
+            uint len;
+            fixed (char* buf = rented)
+            {
+                len = HookNative.K32GetMappedFileNameW(targetProcHandle, address, buf, (uint)rented.Length);
+            }
+
+            if (len == 0u || len >= (uint)rented.Length)
+            {
+                return false;
+            }
+
+            ReadOnlySpan<char> path = rented.AsSpan(0, (int)len);
+            return path.EndsWith(@"\Windows\System32\ntdll.dll", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(@"\Windows\SysWOW64\ntdll.dll", StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(rented);
         }
     }
 

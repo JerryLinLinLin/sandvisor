@@ -23,6 +23,9 @@ static volatile uint32_t g_ic_is_trusted_chromium_proc = 0u;
 static uint16_t g_ic_os_vol_prefix[48] = {0};
 static size_t g_ic_os_vol_prefix_chars = 0u;
 
+#define SV_WIDE_STARTS_WITH_LIT(path, chars, lit) \
+  SvWideStartsWithAsciiIgnoreCase((path), (chars), (lit), sizeof(lit) - 1u)
+
 static bool IsOnTrustedOsVolumeSubdir(_In_reads_(chars) const uint16_t* path, _In_ size_t chars,
                                       _In_ bool allow_system32) {
   const size_t vol_chars = g_ic_os_vol_prefix_chars;
@@ -48,28 +51,42 @@ static bool IsOnTrustedOsVolumeSubdir(_In_reads_(chars) const uint16_t* path, _I
 
   const uint16_t* rest = path + vol_chars;
   const size_t rest_chars = chars - vol_chars;
-  if (allow_system32 &&
-      (SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Windows\\System32\\", 18u) ||
-       SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Windows\\SysWOW64\\", 18u))) {
+  if (allow_system32 && (SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Windows\\System32\\") ||
+                         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Windows\\SysWOW64\\"))) {
     return true;
   }
-  return SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files (x86)\\Microsoft\\Edge\\",
-                                         36u) ||
-         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars,
-                                         "\\Program Files (x86)\\Microsoft\\EdgeWebView\\", 43u) ||
-         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars,
-                                         "\\Program Files (x86)\\Microsoft\\EdgeCore\\", 40u) ||
-         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files\\Microsoft\\Edge\\",
-                                         30u) ||
-         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars,
-                                         "\\Program Files\\Microsoft\\EdgeWebView\\", 37u) ||
-         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files\\Microsoft\\EdgeCore\\",
-                                         34u) ||
-         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files\\Google\\Chrome\\",
-                                         29u) ||
-         SvWideStartsWithAsciiIgnoreCase(rest, rest_chars, "\\Program Files (x86)\\Google\\Chrome\\",
-                                         35u);
+  // Strictly admin-protected OS-volume Program Files / Program Files (x86) roots ONLY
+  // (NEVER allow %LOCALAPPDATA% or user-writable locations).
+  return SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Microsoft\\Edge\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Microsoft\\Edge Beta\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Microsoft\\Edge Dev\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Microsoft\\Edge SxS\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars,
+                                 "\\Program Files (x86)\\Microsoft\\EdgeWebView\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Microsoft\\EdgeCore\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Microsoft\\Edge\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Microsoft\\Edge Beta\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Microsoft\\Edge Dev\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Microsoft\\Edge SxS\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Microsoft\\EdgeWebView\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Microsoft\\EdgeCore\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Google\\Chrome\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Google\\Chrome Beta\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Google\\Chrome Dev\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files\\Google\\Chrome SxS\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Google\\Chrome\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars,
+                                 "\\Program Files (x86)\\Google\\Chrome Beta\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Google\\Chrome Dev\\") ||
+         SV_WIDE_STARTS_WITH_LIT(rest, rest_chars, "\\Program Files (x86)\\Google\\Chrome SxS\\") ||
+         SV_WIDE_STARTS_WITH_LIT(
+             rest, rest_chars, "\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\") ||
+         SV_WIDE_STARTS_WITH_LIT(
+             rest, rest_chars,
+             "\\Program Files (x86)\\BraveSoftware\\Brave-Browser\\Application\\");
 }
+
+#undef SV_WIDE_STARTS_WITH_LIT
 
 // Queries the kernel-immutable NT device path (\Device\HarddiskVolumeN\...) of an image base
 // via MemoryMappedFilenameInformation (immune to subst drives and user-mode PEB tampering).
@@ -157,7 +174,8 @@ __declspec(noinline) static bool DetectTrustedChromiumInstallProcess(_In_opt_ PV
 
   return SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\msedge.exe", 11u) ||
          SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\msedgewebview2.exe", 19u) ||
-         SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\chrome.exe", 11u);
+         SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\chrome.exe", 11u) ||
+         SvWideEndsWithAsciiIgnoreCase(img_path, img_chars, "\\brave.exe", 10u);
 }
 
 void SvSyscallIcInitProcessIdentity(void) {
@@ -213,7 +231,6 @@ enum {
   kSvIcBitmapWindowBytes = 32768u,
   kSvIcMaxPendingStubs = 128u,
   kSvIcDedupSlots = 64u,
-  kSvIcClrJitAllocSlots = 32u,
   kSvIcMaxValidSsn = 0x2000u,
 };
 
@@ -306,10 +323,6 @@ static volatile uint64_t g_ic_spoof_dedup[kSvIcDedupSlots];
 static volatile uint32_t g_ic_spoof_dedup_cursor = 0u;
 static volatile uint64_t g_ic_late_inflight_tids[kSvIcDedupSlots];
 static volatile uint32_t g_ic_late_inflight_cursor = 0u;
-static volatile uint64_t g_ic_clr_jit_alloc_bases[kSvIcClrJitAllocSlots];
-static volatile uint32_t g_ic_clr_jit_alloc_cursor = 0u;
-static volatile uint32_t g_ic_clr_jit_alloc_count = 0u;
-static volatile uint32_t g_ic_clr_jit_write_lock = 0u;
 
 // ---------------------------------------------------------------------------
 // Lock & Range Cache Helpers
@@ -609,82 +622,84 @@ static uint32_t ExtractDirectSyscallSsn(_In_ uint64_t r10_rip) {
   return 0u;
 }
 
-// Verifies whether [caller_rip - 7 .. caller_rip - 1] ends in a legitimate x64 CALL instruction.
+// Verifies whether [caller_rip - 8 .. caller_rip - 1] ends in a legitimate x64 CALL instruction.
 // Rejects synthetic call-stack spoofing gadgets (ret, jmp rbx, add rsp / ret, etc.).
 static bool HasLegitimatePrecedingCall(_In_ uint64_t caller_rip) {
   if (caller_rip < 0x10008ULL) {
     return false;
   }
-  uint8_t b[7] = {0};
-  if (!SvSafeCopyBytes(b, (const void*)(uintptr_t)(caller_rip - 7u), sizeof(b))) {
-    // Fallback for callers very near a section boundary where -7 might fail.
-    if (!SvSafeCopyBytes(b + 5, (const void*)(uintptr_t)(caller_rip - 2u), 2u)) {
-      return false;
+  uint8_t b[8] = {0};
+  if (!SvSafeCopyBytes(b, (const void*)(uintptr_t)(caller_rip - 8u), sizeof(b))) {
+    // Fallback for callers very near a page/section boundary where -8 might fault.
+    const uint64_t page_off = caller_rip & 0xFFFu;
+    if (page_off >= 2u && page_off < 8u) {
+      const size_t avail = (size_t)page_off;
+      if (!SvSafeCopyBytes(b + (8u - avail), (const void*)(uintptr_t)(caller_rip - avail), avail)) {
+        return false;
+      }
+    } else {
+      if (!SvSafeCopyBytes(b + 6, (const void*)(uintptr_t)(caller_rip - 2u), 2u)) {
+        return false;
+      }
+      return (b[6] == 0xFFu && ((b[7] >= 0xD0u && b[7] <= 0xD7u) ||
+                                (b[7] >= 0x10u && b[7] <= 0x17u && b[7] != 0x14u &&
+                                 b[7] != 0x15u)));
     }
-    return (b[5] == 0xFFu && ((b[6] >= 0xD0u && b[6] <= 0xD7u) ||
-                              (b[6] >= 0x10u && b[6] <= 0x17u && b[6] != 0x14u && b[6] != 0x15u)));
   }
 
   // -5: E8 rel32 (`call rel32`)
-  if (b[2] == 0xE8u) {
+  if (b[3] == 0xE8u) {
     return true;
   }
   // -6: FF 15 disp32 (`call [rip + disp32]`, IAT & CFG dispatch)
-  if (b[1] == 0xFFu && b[2] == 0x15u) {
+  if (b[2] == 0xFFu && b[3] == 0x15u) {
     return true;
   }
   // -7: REX + FF 15 disp32 (`41 FF 15`, `48 FF 15`, etc.)
-  if ((b[0] & 0xF0u) == 0x40u && b[1] == 0xFFu && b[2] == 0x15u) {
+  if ((b[1] & 0xF0u) == 0x40u && b[2] == 0xFFu && b[3] == 0x15u) {
     return true;
   }
   // -2: FF D0..D7 (`call reg`) or FF 10..17 (`call [reg]`, excl. SIB/RIP)
-  if (b[5] == 0xFFu && ((b[6] >= 0xD0u && b[6] <= 0xD7u) ||
-                        (b[6] >= 0x10u && b[6] <= 0x17u && b[6] != 0x14u && b[6] != 0x15u))) {
+  if (b[6] == 0xFFu && ((b[7] >= 0xD0u && b[7] <= 0xD7u) ||
+                        (b[7] >= 0x10u && b[7] <= 0x17u && b[7] != 0x14u && b[7] != 0x15u))) {
     return true;
   }
   // -3: REX + FF D0..D7 (`41 FF D0..D7`) or REX + FF 10..17 (`41 FF 10..17`)
-  if ((b[4] & 0xF0u) == 0x40u && b[5] == 0xFFu &&
-      ((b[6] >= 0xD0u && b[6] <= 0xD7u) ||
-       (b[6] >= 0x10u && b[6] <= 0x17u && b[6] != 0x14u && b[6] != 0x15u))) {
+  if ((b[5] & 0xF0u) == 0x40u && b[6] == 0xFFu &&
+      ((b[7] >= 0xD0u && b[7] <= 0xD7u) ||
+       (b[7] >= 0x10u && b[7] <= 0x17u && b[7] != 0x14u && b[7] != 0x15u))) {
     return true;
   }
   // -3: FF 50..57 disp8 (`call [reg + disp8]`) or FF 14 sib (`call [SIB]`)
-  if (b[4] == 0xFFu && ((b[5] >= 0x50u && b[5] <= 0x57u && b[5] != 0x54u) || b[5] == 0x14u)) {
+  if (b[5] == 0xFFu && ((b[6] >= 0x50u && b[6] <= 0x57u && b[6] != 0x54u) || b[6] == 0x14u)) {
     return true;
   }
   // -4: REX + FF 50..57 disp8, FF 54 sib disp8, or REX + FF 14 sib
-  if (((b[3] & 0xF0u) == 0x40u && b[4] == 0xFFu &&
-       ((b[5] >= 0x50u && b[5] <= 0x57u && b[5] != 0x54u) || b[5] == 0x14u)) ||
-      (b[3] == 0xFFu && b[4] == 0x54u)) {
+  if (((b[4] & 0xF0u) == 0x40u && b[5] == 0xFFu &&
+       ((b[6] >= 0x50u && b[6] <= 0x57u && b[6] != 0x54u) || b[6] == 0x14u)) ||
+      (b[4] == 0xFFu && b[5] == 0x54u)) {
     return true;
   }
   // -5: REX + FF 54 sib disp8
-  if ((b[2] & 0xF0u) == 0x40u && b[3] == 0xFFu && b[4] == 0x54u) {
+  if ((b[3] & 0xF0u) == 0x40u && b[4] == 0xFFu && b[5] == 0x54u) {
     return true;
   }
   // -6: FF 90..97 disp32 (`call [reg + disp32]`)
-  if (b[1] == 0xFFu && b[2] >= 0x90u && b[2] <= 0x97u && b[2] != 0x94u) {
+  if (b[2] == 0xFFu && b[3] >= 0x90u && b[3] <= 0x97u && b[3] != 0x94u) {
     return true;
   }
   // -7: REX + FF 90..97 disp32, FF 94 sib disp32, or FF 14 25 abs32
-  if (((b[0] & 0xF0u) == 0x40u && b[1] == 0xFFu && b[2] >= 0x90u && b[2] <= 0x97u &&
-       b[2] != 0x94u) ||
-      (b[0] == 0xFFu && b[1] == 0x94u) || (b[0] == 0xFFu && b[1] == 0x14u && b[2] == 0x25u)) {
+  if (((b[1] & 0xF0u) == 0x40u && b[2] == 0xFFu && b[3] >= 0x90u && b[3] <= 0x97u &&
+       b[3] != 0x94u) ||
+      (b[1] == 0xFFu && b[2] == 0x94u) || (b[1] == 0xFFu && b[2] == 0x14u && b[3] == 0x25u)) {
+    return true;
+  }
+  // -8: REX + FF 94 sib disp32 (`41 FF 94 sib disp32`) or REX + FF 14 25 abs32
+  if ((b[0] & 0xF0u) == 0x40u && b[1] == 0xFFu &&
+      (b[2] == 0x94u || (b[2] == 0x14u && b[3] == 0x25u))) {
     return true;
   }
 
-  return false;
-}
-
-static bool IsRegisteredClrJitAllocBase(_In_ uint64_t alloc_base) {
-  if (alloc_base == 0u || SvAtomicLoadU32(&g_ic_clr_jit_alloc_count) == 0u) {
-    return false;
-  }
-  for (uint32_t i = 0u; i < kSvIcClrJitAllocSlots; ++i) {
-    if (SvAtomicLoadU64(&g_ic_clr_jit_alloc_bases[i]) == alloc_base) {
-      return true;
-    }
-  }
   return false;
 }
 
@@ -1061,7 +1076,7 @@ __declspec(noinline) static void SvOnSyscallIcSlowPath(_In_ uint64_t r10_rip,
       // so JIT-stomped indirect syscalls and spoofed return frames inside a managed heap are
       // still caught while legitimate .NET P/Invokes to unhooked syscalls do not false-positive.
       if (mbi.AllocationBase != NULL &&
-          IsRegisteredClrJitAllocBase((uint64_t)(uintptr_t)mbi.AllocationBase)) {
+          SvCallerIsClrJitAllocBase((uint64_t)(uintptr_t)mbi.AllocationBase)) {
         if (!HasLegitimatePrecedingCall(caller_rip)) {
           const uint64_t dedup_key = (caller_rip >> 12) ^ ((r10_rip & 0xFFFFULL) << 40);
           if (DedupKeyOnce(g_ic_spoof_dedup, &g_ic_spoof_dedup_cursor, dedup_key)) {
@@ -1177,72 +1192,6 @@ _Use_decl_annotations_ void SvSyscallIcSetLateAttachMode(bool late_attach) {
 
 bool SvSyscallIcIsEnabled(void) {
   return SvAtomicLoadU32(&g_ic_enabled) != 0u;
-}
-
-bool SvSyscallIcHasClrJitAllocBases(void) {
-  return SvAtomicLoadU32(&g_ic_clr_jit_alloc_count) != 0u;
-}
-
-// Maintains strict invariant `g_ic_clr_jit_alloc_count >= live_nonzero_slots` under a leaf
-// writer lock so lock-free IC readers (`IsRegisteredClrJitAllocBase`) never observe transient
-// zero counts or missed revocations, and concurrent inserts never allocate duplicate slots.
-_Use_decl_annotations_ void SvSyscallIcRegisterClrJitAllocBase(const void* alloc_base) {
-  const uint64_t base_va = (uint64_t)(uintptr_t)alloc_base;
-  if (base_va < 0x10000ULL) {
-    return;
-  }
-
-  while (SvAtomicCompareExchangeU32(&g_ic_clr_jit_write_lock, 1u, 0u) != 0u) {
-    SvCpuRelax();
-  }
-
-  uint32_t empty_idx = kSvIcClrJitAllocSlots;
-  bool exists = false;
-  for (uint32_t i = 0u; i < kSvIcClrJitAllocSlots; ++i) {
-    const uint64_t cur = SvAtomicLoadU64(&g_ic_clr_jit_alloc_bases[i]);
-    if (cur == base_va) {
-      exists = true;
-      break;
-    }
-    if (empty_idx == kSvIcClrJitAllocSlots && cur == 0u) {
-      empty_idx = i;
-    }
-  }
-
-  if (!exists) {
-    if (empty_idx < kSvIcClrJitAllocSlots) {
-      (void)SvAtomicIncrementU32(&g_ic_clr_jit_alloc_count);
-      SvAtomicMemoryBarrier();
-      SvAtomicStoreU64(&g_ic_clr_jit_alloc_bases[empty_idx], base_va);
-    } else {
-      const uint32_t slot =
-          (SvAtomicIncrementU32(&g_ic_clr_jit_alloc_cursor) - 1u) & (kSvIcClrJitAllocSlots - 1u);
-      SvAtomicStoreU64(&g_ic_clr_jit_alloc_bases[slot], base_va);
-    }
-  }
-
-  SvAtomicStoreU32(&g_ic_clr_jit_write_lock, 0u);
-}
-
-_Use_decl_annotations_ void SvSyscallIcRevokeClrJitAllocBase(const void* alloc_base) {
-  const uint64_t base_va = (uint64_t)(uintptr_t)alloc_base;
-  if (base_va < 0x10000ULL || SvAtomicLoadU32(&g_ic_clr_jit_alloc_count) == 0u) {
-    return;
-  }
-
-  while (SvAtomicCompareExchangeU32(&g_ic_clr_jit_write_lock, 1u, 0u) != 0u) {
-    SvCpuRelax();
-  }
-
-  for (uint32_t i = 0u; i < kSvIcClrJitAllocSlots; ++i) {
-    if (SvAtomicLoadU64(&g_ic_clr_jit_alloc_bases[i]) == base_va) {
-      SvAtomicStoreU64(&g_ic_clr_jit_alloc_bases[i], 0u);
-      SvAtomicMemoryBarrier();
-      (void)SvAtomicDecrementU32(&g_ic_clr_jit_alloc_count);
-    }
-  }
-
-  SvAtomicStoreU32(&g_ic_clr_jit_write_lock, 0u);
 }
 
 _Use_decl_annotations_ void SvSyscallIcRegisterHookedNtdllStub(const void* target_addr) {
@@ -1565,18 +1514,6 @@ _Use_decl_annotations_ void SvSyscallIcSetLateAttachMode(bool late_attach) {
 
 bool SvSyscallIcIsEnabled(void) {
   return false;
-}
-
-bool SvSyscallIcHasClrJitAllocBases(void) {
-  return false;
-}
-
-_Use_decl_annotations_ void SvSyscallIcRegisterClrJitAllocBase(const void* alloc_base) {
-  (void)alloc_base;
-}
-
-_Use_decl_annotations_ void SvSyscallIcRevokeClrJitAllocBase(const void* alloc_base) {
-  (void)alloc_base;
 }
 
 _Use_decl_annotations_ void SvSyscallIcRegisterHookedNtdllStub(const void* target_addr) {

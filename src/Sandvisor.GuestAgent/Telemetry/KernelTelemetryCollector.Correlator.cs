@@ -2358,7 +2358,7 @@ public sealed partial class KernelTelemetryCollector
         _ = Task.Run(() => RecoverTamperedEtwSessionBestEffort(sessionName, disabledProviderId));
     }
 
-    private bool IsOwnedEtwSessionName(string? sessionName)
+    internal bool IsOwnedEtwSessionName(string? sessionName)
     {
         if (string.IsNullOrWhiteSpace(sessionName))
         {

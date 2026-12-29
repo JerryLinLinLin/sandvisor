@@ -339,6 +339,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 sandboxName,
                 ownerSid,
                 completed.ProcessId,
+                completed.Reason,
                 hostFilePath,
                 result);
         }
@@ -572,16 +573,16 @@ internal sealed partial class SandboxTelemetryCoordinator
 
     private static string FormatMemoryCaptureReasonTag(uint reason)
     {
-        return reason switch
+        return (SvMemoryPayloadReason)reason switch
         {
-            1u => "rw2rx",
-            2u => "remotepe",
-            3u => "hollowed",
-            4u => "hollowdiff",
-            5u => "ghosting",
-            6u => "dotnetpe",
-            7u => "amsi",
-            8u => "earlycascade",
+            SvMemoryPayloadReason.RwToRxUnpack => "rw2rx",
+            SvMemoryPayloadReason.RemotePeWrite => "remotepe",
+            SvMemoryPayloadReason.HollowedImage => "hollowed",
+            SvMemoryPayloadReason.HollowResumeDiff => "hollowdiff",
+            SvMemoryPayloadReason.GhostingImage => "ghosting",
+            SvMemoryPayloadReason.DotNetAssembly => "dotnetpe",
+            SvMemoryPayloadReason.AmsiFullScript => "amsi",
+            SvMemoryPayloadReason.EarlyCascade => "earlycascade",
             _ => "memcap",
         };
     }
