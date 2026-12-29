@@ -21,6 +21,9 @@ param(
 
     [string]$PythonExecutable = "",
 
+    [ValidateRange(0, 100)]
+    [int]$MaxMissingPackages = 0,
+
     [switch]$RefreshIcons
 )
 
@@ -169,7 +172,8 @@ Console.WriteLine(JsonSerializer.Serialize(manifest, SandvisorCatalogJsonContext
         $pythonHelper,
         "--index-db", $indexDbPath,
         "--base-manifest", $baseManifestPath,
-        "--output-dir", $OutputDir
+        "--output-dir", $OutputDir,
+        "--max-missing", $MaxMissingPackages.ToString()
     )
     if (-not [string]::IsNullOrWhiteSpace($PreviousManifestPath) -and (Test-Path -LiteralPath $PreviousManifestPath)) {
         $pyArgs += @("--previous-manifest", (Resolve-Path -LiteralPath $PreviousManifestPath).Path)

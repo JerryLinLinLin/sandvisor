@@ -30,7 +30,7 @@ Sandvisor 在临时与持久化两种生命周期下结合了硬件虚拟化与 
 | 章节 | 工程范围 | 解决的核心工程问题 |
 | :--- | :--- | :--- |
 | [1. 虚拟化基础与宿主机架构](01-virtualization-and-host-architecture.zh-CN.md) | HCS 与 HCN 虚拟化、家庭版证书签发、宿主机权限分离、Win32 托盘预填充与 DWM[^dwm] 动画、稀疏 MSIX[^msix] 菜单与三信号退出追踪 | 家庭版凭虚拟机平台[^vmp] 引导 HCS 沙盒、保障 UIPI 拖放、无闪烁低内存界面冷启，并跨作业对象（Job Object）[^jobobject] 追踪安装包接力 |
-| [2. 存储分层、软件模板与内置软件商店](02-storage-templates-and-software-store.zh-CN.md) | 两层不可变 VHDX 链、串行挂载锁、原子发布、258 款应用 v2 WinGet[^winget] 商店、校验合并清单、三层图标与非 `SYSTEM` 图标提取 | 跨大版本复用基础镜像、消除挂载与槽位竞态、无启动校验 WinGet 详情、无头跨重启装包，并在 `LocalSystem` 外安全提取图标 |
+| [2. 存储分层、软件模板与内置软件商店](02-storage-templates-and-software-store.zh-CN.md) | 两层不可变 VHDX 链、串行挂载锁、原子发布、257 款应用 v2 WinGet[^winget] 商店、校验合并清单、三层图标与非 `SYSTEM` 图标提取 | 跨大版本复用基础镜像、消除挂载与槽位竞态、无启动校验 WinGet 详情、无头跨重启装包，并在 `LocalSystem` 外安全提取图标 |
 | [3. RAIL 无缝显示、启动延迟优化与 GPU-PV](03-rail-latency-standby-and-gpupv.zh-CN.md) | RDP[^rdp] RAIL[^rail]、Win32 STA[^sta] 进程、高 DPI 与 DWM 边框、Dekker[^dekker] 会话 1 预热、SCSI[^scsi] LUN 1[^lun] GPU-PV 与 DPAPI[^dpapi] `.vmrs`[^vmrs] 休眠 | 无网卡传输加密窗口与 UAC 弹窗、高分屏清晰度与光标隔离、防会话泄漏的快速冷启动，以及无空闲显存（VRAM）[^vram] 占用的多机显卡共享 |
 | [4. 网络隔离、VPN 隧道与文件交换](04-networking-vpn-and-file-exchange.zh-CN.md) | 四层静态 WFP、源绑定 HCN VFP[^vfp] ACL[^acl]、带 RFC 1035[^rfc1035] 校验的无网卡三层 VPN 隧道、调用方模拟复制、挂载管理器[^mountmgr] Plan 9[^plan9] 与单文件 Plan 9 | 服务崩溃后持续维持宿主机与局域网隔离、分流下的三层 TUN[^tun] 网卡路由、共享目录内安装包 UAC 核验与不暴露同级文件的单文件映射 |
 | [5. 零信任行为遥测与离线取证](05-zero-trust-telemetry-and-forensics.zh-CN.md) | 四会话内核 ETW[^etw]、原子 PID 位图与非托管缓冲、宿主机零信任审计、顺序 VHDX 比对、Marvin32[^marvin32] 注册表差异与 SQLite WAL[^sqlitewal] | 无垃圾回收（GC）[^gc] 停顿与 PID 复用混淆的高频内核采集、从虚拟机外察觉监控篡改，以及无 GUID 分区表（GPT）[^gpt] 冲突的离线磁盘与配置单元审计 |
@@ -54,7 +54,7 @@ Sandvisor 在临时与持久化两种生命周期下结合了硬件虚拟化与 
 | 架构支柱 | 选定设计 | 工程依据 |
 | :--- | :--- | :--- |
 | 虚拟化与宿主机架构 | 基于虚拟机平台的 Windows HCS 与 HCN、`LocalSystem` 控制服务、纯 Win32 托盘宿主、按需桌面界面与稀疏 MSIX 菜单 | 在 Windows 11 家庭版与专业版无需自定义宿主机驱动即可实现硬件 SLAT 隔离，兼顾普通用户拖放与低空闲内存 |
-| 存储、模板与软件商店 | 纯净第 0 层基础镜像、随机化第 1 层模板、串行挂载锁、原子槽位发布、含校验合并清单的 258 款应用 v2 WinGet 商店与三层图标缓存 | 跨大版本复用基础镜像，消除磁盘与槽位竞态，无启动校验 WinGet 详情，自动化模板软件维护，并避免在 `LocalSystem` 下调用外壳图标接口 |
+| 存储、模板与软件商店 | 纯净第 0 层基础镜像、随机化第 1 层模板、串行挂载锁、原子槽位发布、含校验合并清单的 257 款应用 v2 WinGet 商店与三层图标缓存 | 跨大版本复用基础镜像，消除磁盘与槽位竞态，无启动校验 WinGet 详情，自动化模板软件维护，并避免在 `LocalSystem` 下调用外壳图标接口 |
 | 显示、启动延迟与 GPU-PV | 基于 `SVA1` HvSocket 的独立纯 Win32 STA RAIL 进程、带 Dekker 屏障的隐藏桌面会话 1 预热、混合 LUN 1 GPU-PV 与 DPAPI `.vmrs` 休眠 | 去除嵌套桌面视口与显示对虚拟网卡的依赖，在防会话泄漏前提下缩短冷启动耗时，实现无待机显存占用的按需硬件图形加速 |
 | 网络、VPN 与文件交换 | 四层静态内核 WFP、源地址绑定 HCN VFP ACL、无网卡三层 VPN 隧道、调用方模拟复制、挂载管理器 Plan 9 与单文件只读虚拟 Plan 9 | 后台服务崩溃后继续阻断局域网访问，在分流路由下经由三层 TUN 网卡出站，并按单文件或目录粒度控制宿主机数据暴露面 |
 | 零信任遥测与离线取证 | 带原子 PID 位图与非托管环形缓冲的四会话内核 ETW、宿主机侧网络与代理审计、顺序只读 VHDX 比对、纯用户态 Marvin32 注册表差异与 SQLite WAL | 支撑高频内核事件采集且无 GC 停顿或 PID 复用混淆，从虚拟机外部察觉监控篡改，并安全离线审计不可信磁盘与脏配置单元 |

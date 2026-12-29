@@ -10,6 +10,11 @@ on:
         required: false
         default: false
         type: boolean
+      strict_validation:
+        description: 'Fail the run if any curated WinGet ID is absent from official source2.msix'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -59,6 +64,7 @@ jobs:
         shell: pwsh
         env:
           REFRESH_ICONS: ${{ inputs.refresh_icons }}
+          STRICT_VALIDATION: ${{ inputs.strict_validation }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -76,6 +82,7 @@ jobs:
             PreviousManifestPath = $prevV2Manifest
             LegacyV1ManifestPath = $legacyV1Manifest
             LegacyV1IconsDir = $legacyV1Icons
+            MaxMissingPackages = if ($env:STRICT_VALIDATION -eq 'true') { 0 } else { 10 }
           }
           if ($env:REFRESH_ICONS -eq 'true') {
             $syncArgs.RefreshIcons = $true
