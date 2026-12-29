@@ -480,6 +480,7 @@ public sealed partial class KernelTelemetryCollector
 
         string? imagePath = null;
         DateTimeOffset startedAtUtc = DateTimeOffset.UtcNow;
+        ulong effectiveStartKey = processStartKey;
 
         lock (_stateLock)
         {
@@ -509,13 +510,18 @@ public sealed partial class KernelTelemetryCollector
                 return;
             }
 
+            if (effectiveStartKey == 0ul && rec.ProcessStartKey != 0ul)
+            {
+                effectiveStartKey = rec.ProcessStartKey;
+            }
+
             imagePath = rec.ImagePath;
             startedAtUtc = rec.StartedAtUtc;
         }
 
         if (!string.IsNullOrWhiteSpace(imagePath))
         {
-            _ = GetOrCreateImageSignatureWorker()?.Enqueue(processId, processStartKey, imagePath, startedAtUtc);
+            _ = GetOrCreateImageSignatureWorker()?.Enqueue(processId, effectiveStartKey, imagePath, startedAtUtc);
         }
     }
 

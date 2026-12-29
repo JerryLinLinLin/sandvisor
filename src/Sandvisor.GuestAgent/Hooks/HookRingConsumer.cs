@@ -57,10 +57,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         | 0x0010u // PROCESS_VM_READ
         | 0x0020u // PROCESS_VM_WRITE
         | 0x0040u // PROCESS_DUP_HANDLE
+        | 0x0100u // PROCESS_SET_QUOTA
+        | 0x0200u // PROCESS_SET_INFORMATION
         | 0x0800u // PROCESS_SUSPEND_RESUME
         | 0x00010000u // DELETE
         | 0x00040000u // WRITE_DAC
-        | 0x00080000u; // WRITE_OWNER
+        | 0x00080000u // WRITE_OWNER
+        | 0x10000000u // GENERIC_ALL
+        | 0x40000000u; // GENERIC_WRITE
 
     private static readonly TimeSpan s_circuitBreakerWindow = TimeSpan.FromSeconds(10);
     private static readonly long s_fastDrainCooldownTicks = Stopwatch.Frequency * 2L;
@@ -1196,10 +1200,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         return argsSummary.Contains("PROCESS_ALL_ACCESS", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("GENERIC_ALL", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("GENERIC_WRITE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_TERMINATE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_VM_WRITE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_VM_OPERATION", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_CREATE_THREAD", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_SET_INFORMATION", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_SET_QUOTA", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_SUSPEND_RESUME", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_DUP_HANDLE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("WRITE_DAC", StringComparison.OrdinalIgnoreCase)
@@ -1228,6 +1236,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         return string.Equals(trimmed, "EventLog-Security", StringComparison.OrdinalIgnoreCase)
             || trimmed.StartsWith("Defender", StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "NT Kernel Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Circular Kernel Context Logger", StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "Microsoft-Windows-Threat-Intelligence", StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "EventLog-System", StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "EventLog-Application", StringComparison.OrdinalIgnoreCase)

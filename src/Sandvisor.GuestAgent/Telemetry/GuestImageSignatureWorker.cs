@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Threading.Channels;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 using Sandvisor.GuestAgent.Hooks;
 
 namespace Sandvisor.GuestAgent.Services;
@@ -30,6 +31,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
     private const int MaxTransmittedCertHashes = 4096;
     private const int LiveHeaderReadBytes = 4096;
     private const int Peb64ImageBaseAddressOffset = 0x10;
+    private const int Peb32ImageBaseAddressOffset = 0x08;
     private const double ProcessCreateTimeToleranceSeconds = 5.0;
 
     private readonly Action _onItemCompleted;
@@ -143,6 +145,11 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             {
                 GuestProcessImageSignatureEvent peeked = _completedQueue.Peek();
                 byte[]? der = peeked.EmbeddedPkcs7Der;
+                if (der is { Length: > TelemetryStreamProtocol.MaxImageSignatureCertBlobBytes })
+                {
+                    der = null;
+                }
+
                 string? certHash = peeked.CertBlobSha256Hex;
                 bool alreadySentInPriorBatch = !string.IsNullOrEmpty(certHash)
                     && _transmittedCertBlobHashes.Contains(certHash);
@@ -176,18 +183,21 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                 {
                     item = item with { EmbeddedPkcs7Der = null };
                 }
-                else if (marginalCertBytes > 0 && !string.IsNullOrEmpty(certHash))
+                else if (marginalCertBytes > 0)
                 {
                     rawCertBytesUsed += marginalCertBytes;
-                    batchSentHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    _ = batchSentHashes.Add(certHash);
-
-                    if (_transmittedCertBlobHashes.Count >= MaxTransmittedCertHashes)
+                    if (!string.IsNullOrEmpty(certHash))
                     {
-                        _transmittedCertBlobHashes.Clear();
-                    }
+                        batchSentHashes ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        _ = batchSentHashes.Add(certHash);
 
-                    _ = _transmittedCertBlobHashes.Add(certHash);
+                        if (_transmittedCertBlobHashes.Count >= MaxTransmittedCertHashes)
+                        {
+                            _transmittedCertBlobHashes.Clear();
+                        }
+
+                        _ = _transmittedCertBlobHashes.Add(certHash);
+                    }
                 }
 
                 batch ??= new List<GuestProcessImageSignatureEvent>(Math.Min(_completedQueue.Count + 1, maxCount));
@@ -468,7 +478,9 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                 }
             }
 
-            // Step 2: Resolve PEB->ImageBaseAddress.
+            // Step 2: Resolve PEB->ImageBaseAddress (checking WoW64 PEB32 + 0x08 first so x86
+            // hollowing targeting PEB32 cannot masquerade behind an untouched PEB64).
+            nint imageBase64 = nint.Zero;
             HookNative.ProcessBasicInformation pbi = default;
             int pbiStatus = HookNative.NtQueryInformationProcess(
                 rawHandle,
@@ -476,19 +488,51 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                 &pbi,
                 (uint)sizeof(HookNative.ProcessBasicInformation),
                 out _);
-            if (pbiStatus < 0 || pbi.PebBaseAddress == nint.Zero)
+            if (pbiStatus >= 0 && pbi.PebBaseAddress != nint.Zero)
             {
-                return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                nint readBase64 = nint.Zero;
+                int base64Status = HookNative.NtReadVirtualMemory(
+                    rawHandle,
+                    pbi.PebBaseAddress + Peb64ImageBaseAddressOffset,
+                    &readBase64,
+                    (nuint)sizeof(nint),
+                    out nuint base64BytesRead);
+                if (base64Status >= 0 && base64BytesRead == (nuint)sizeof(nint))
+                {
+                    imageBase64 = readBase64;
+                }
             }
 
-            nint imageBase = nint.Zero;
-            int baseReadStatus = HookNative.NtReadVirtualMemory(
+            nint wow64Peb = nint.Zero;
+            int wow64Status = HookNative.NtQueryInformationProcess(
                 rawHandle,
-                pbi.PebBaseAddress + Peb64ImageBaseAddressOffset,
-                &imageBase,
-                (nuint)sizeof(nint),
-                out nuint baseBytesRead);
-            if (baseReadStatus < 0 || baseBytesRead != (nuint)sizeof(nint) || imageBase == nint.Zero)
+                HookNative.ProcessWow64InformationClass,
+                &wow64Peb,
+                (uint)sizeof(nint),
+                out _);
+
+            nint imageBase = imageBase64;
+            if (wow64Status >= 0 && wow64Peb != nint.Zero)
+            {
+                uint imageBase32 = 0u;
+                int base32Status = HookNative.NtReadVirtualMemory(
+                    rawHandle,
+                    wow64Peb + Peb32ImageBaseAddressOffset,
+                    &imageBase32,
+                    (nuint)sizeof(uint),
+                    out nuint base32BytesRead);
+                if (base32Status >= 0 && base32BytesRead == (nuint)sizeof(uint) && imageBase32 != 0u)
+                {
+                    if (imageBase64 != nint.Zero && (ulong)imageBase32 != (ulong)imageBase64)
+                    {
+                        return GuestImageHeaderMatchState.ToctouMismatch;
+                    }
+
+                    imageBase = (nint)imageBase32;
+                }
+            }
+
+            if (imageBase == nint.Zero)
             {
                 return GuestImageHeaderMatchState.PostExitOrPplSkipped;
             }

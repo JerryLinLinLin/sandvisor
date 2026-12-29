@@ -194,6 +194,72 @@ __declspec(noinline) static uint16_t ReadTracePropertiesLoggerName(
   return (uint16_t)SvUtf16ToUtf8(wide_tmp, wide_chars, out_buf, out_cap, NULL);
 }
 
+static bool IsGuidZero(_In_ const GUID* g) {
+  const uint8_t* p = (const uint8_t*)g;
+  uint8_t acc = 0u;
+  for (size_t i = 0u; i < sizeof(GUID); ++i) {
+    acc |= p[i];
+  }
+  return acc == 0u;
+}
+
+static bool IsSystemTraceControlGuid(_In_ const GUID* g) {
+  // {9E814AAD-3204-11D2-9A82-006008A86939} (NT Kernel Logger)
+  static const GUID kSystemTraceGuid = {
+      0x9E814AADu, 0x3204u, 0x11D2u, {0x9Au, 0x82u, 0x00u, 0x60u, 0x08u, 0xA8u, 0x69u, 0x39u}};
+  return memcmp(g, &kSystemTraceGuid, sizeof(GUID)) == 0;
+}
+
+__declspec(noinline) static uint16_t ResolveEtwStopTargetNamePreCall(
+    _In_ ULONG64 trace_handle, _In_opt_ const void* properties,
+    _In_opt_ void* control_trace_fn_raw,
+    _Out_writes_bytes_to_(out_cap, return) char* out_buf, _In_ size_t out_cap) {
+  typedef ULONG(WINAPI * LocalControlTraceWFn)(_In_ ULONG64, _In_opt_ LPCWSTR, _Inout_ PVOID,
+                                               _In_ ULONG);
+  if (properties == NULL || out_buf == NULL || out_cap <= 1u) {
+    return 0u;
+  }
+
+  SvEventTraceProperties props = {0};
+  if (!SvSafeCopyBytes(&props, properties, sizeof(props))) {
+    return 0u;
+  }
+
+  if (IsSystemTraceControlGuid(&props.wnode_guid)) {
+    static const char kKernelLogger[] = "NT Kernel Logger";
+    size_t written = 0u;
+    while (written + 1u < out_cap && kKernelLogger[written] != '\0') {
+      out_buf[written] = kKernelLogger[written];
+      written++;
+    }
+    out_buf[written] = '\0';
+    return (uint16_t)written;
+  }
+
+  if (control_trace_fn_raw == NULL || (trace_handle == 0u && IsGuidZero(&props.wnode_guid))) {
+    return 0u;
+  }
+
+  // Read-only EVENT_TRACE_CONTROL_QUERY (0) into a small stack buffer (~632 B) resolves
+  // the session name even when the caller passes a bare 0x78-byte buffer or gets ACCESS_DENIED.
+  struct {
+    SvEventTraceProperties hdr;
+    uint16_t name_buf[256];
+  } query = {0};
+  query.hdr.wnode_buffer_size = (uint32_t)sizeof(query);
+  query.hdr.wnode_guid = props.wnode_guid;
+  query.hdr.wnode_flags = 0x00020000u;  // WNODE_FLAG_TRACED_GUID
+  query.hdr.logger_name_offset = (uint32_t)sizeof(SvEventTraceProperties);
+
+  LocalControlTraceWFn control_trace_fn = (LocalControlTraceWFn)control_trace_fn_raw;
+  const ULONG qres = control_trace_fn(trace_handle, NULL, &query, 0u);
+  if (qres != 0u && qres != 234u /* ERROR_MORE_DATA */) {
+    return 0u;
+  }
+
+  return ReadTracePropertiesLoggerName(&query, out_buf, out_cap);
+}
+
 static volatile uint32_t g_last_reported_tampered_hooks = 0u;
 static volatile uint32_t g_etw_tamper_mask = 0u;
 static volatile uint32_t g_amsi_tamper_mask = 0u;
@@ -1680,6 +1746,17 @@ static ULONG WINAPI HookControlTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWST
                                       _Inout_ PVOID properties, _In_ ULONG control_code) {
   SvControlTraceWFn orig = (SvControlTraceWFn)g_orig_control_trace_w;
   const void* ret_addr = _ReturnAddress();
+  char pre_inst[128] = {0};
+  uint16_t pre_ilen = 0u;
+  if (control_code == 1u && instance_name == NULL && properties != NULL && SvRingIsActive()) {
+    uint32_t pre_slot = 0u;
+    if (SvReentrancyEnter(&pre_slot)) {
+      pre_ilen = ResolveEtwStopTargetNamePreCall(trace_handle, properties, g_orig_control_trace_w,
+                                                 pre_inst, sizeof(pre_inst));
+      SvReentrancyLeave(pre_slot);
+    }
+  }
+
   const ULONG res = orig(trace_handle, instance_name, properties, control_code);
 
   uint32_t slot = 0u;
@@ -1688,6 +1765,10 @@ static ULONG WINAPI HookControlTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWST
     uint16_t ilen = SvHookReadWideToUtf8((const uint16_t*)instance_name, inst, sizeof(inst), NULL);
     if (ilen == 0u && properties != NULL) {
       ilen = ReadTracePropertiesLoggerName(properties, inst, sizeof(inst));
+    }
+    if (ilen == 0u && pre_ilen > 0u) {
+      memcpy(inst, pre_inst, pre_ilen);
+      ilen = pre_ilen;
     }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
@@ -1707,6 +1788,17 @@ static ULONG WINAPI HookStopTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWSTR i
                                    _Inout_ PVOID properties) {
   SvStopTraceWFn orig = (SvStopTraceWFn)g_orig_stop_trace_w;
   const void* ret_addr = _ReturnAddress();
+  char pre_inst[128] = {0};
+  uint16_t pre_ilen = 0u;
+  if (instance_name == NULL && properties != NULL && SvRingIsActive()) {
+    uint32_t pre_slot = 0u;
+    if (SvReentrancyEnter(&pre_slot)) {
+      pre_ilen = ResolveEtwStopTargetNamePreCall(trace_handle, properties, g_orig_control_trace_w,
+                                                 pre_inst, sizeof(pre_inst));
+      SvReentrancyLeave(pre_slot);
+    }
+  }
+
   const ULONG res = orig(trace_handle, instance_name, properties);
 
   uint32_t slot = 0u;
@@ -1715,6 +1807,10 @@ static ULONG WINAPI HookStopTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWSTR i
     uint16_t ilen = SvHookReadWideToUtf8((const uint16_t*)instance_name, inst, sizeof(inst), NULL);
     if (ilen == 0u && properties != NULL) {
       ilen = ReadTracePropertiesLoggerName(properties, inst, sizeof(inst));
+    }
+    if (ilen == 0u && pre_ilen > 0u) {
+      memcpy(inst, pre_inst, pre_ilen);
+      ilen = pre_ilen;
     }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
