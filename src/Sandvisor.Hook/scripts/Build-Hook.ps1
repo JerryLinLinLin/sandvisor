@@ -9,11 +9,17 @@ param(
 
     [switch]$Regen,
 
+    [switch]$SkipHookGen,
+
     [switch]$SkipVerify
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($Regen -and $SkipHookGen) {
+    throw "Parameters -Regen and -SkipHookGen are mutually exclusive."
+}
 
 $HookRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $RepoRoot = (Resolve-Path (Join-Path $HookRoot "..\..")).Path
@@ -28,15 +34,15 @@ $ObjRoot = Join-Path $HookRoot "out\obj\$Configuration"
 if (Test-Path $HookGenProj) {
     if ($Regen) {
         Write-Host "==> [HookGen] Regenerating ABI metadata from specs/hooks/..." -ForegroundColor Cyan
-        & dotnet run --project $HookGenProj -- --generate
+        & dotnet run --project $HookGenProj -c Release -- --generate
         if ($LASTEXITCODE -ne 0) {
             throw "Sandvisor.HookGen --generate failed with exit code $LASTEXITCODE."
         }
-    } elseif (-not $SkipVerify) {
+    } elseif (-not $SkipVerify -and -not $SkipHookGen) {
         Write-Host "==> [HookGen] Checking generated metadata parity..." -ForegroundColor Cyan
-        & dotnet run --project $HookGenProj -- --check
+        & dotnet run --project $HookGenProj -c Release -- --check
         if ($LASTEXITCODE -ne 0) {
-            throw "Sandvisor.HookGen --check failed (run Build-Hook.ps1 -Regen or dotnet run --project tools/Sandvisor.HookGen -- --generate)."
+            throw "Sandvisor.HookGen --check failed (run Build-Hook.ps1 -Regen or dotnet run --project tools/Sandvisor.HookGen -c Release -- --generate)."
         }
     }
 }
@@ -59,24 +65,45 @@ function Find-VisualStudioPath {
     return $installPath.Trim()
 }
 
-function Invoke-VsDevCmd {
+function Start-VsDevCmdAsync {
     param(
         [string]$VcVarsBat,
+        [string]$WorkingDirectory,
         [string]$BatchBody,
         [string]$Label
     )
 
     $tempCmd = Join-Path $ObjRoot ("build_" + $Label + ".cmd")
+    $logPath = Join-Path $ObjRoot ("build_" + $Label + ".log")
+    if (Test-Path -LiteralPath $logPath) {
+        Remove-Item -LiteralPath $logPath -Force
+    }
+
     $content = "@echo off`r`n" +
         "call `"$VcVarsBat`" >nul`r`n" +
+        "if errorlevel 1 exit /b 1`r`n" +
+        "cd /d `"$WorkingDirectory`"`r`n" +
         "if errorlevel 1 exit /b 1`r`n" +
         $BatchBody + "`r`n"
     [System.IO.File]::WriteAllText($tempCmd, $content, [System.Text.Encoding]::ASCII)
 
-    Write-Host "==> [$Label] Running MSVC build..." -ForegroundColor Cyan
-    & cmd.exe /c "`"$tempCmd`""
-    if ($LASTEXITCODE -ne 0) {
-        throw "Build step '$Label' failed with exit code $LASTEXITCODE."
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = "cmd.exe"
+    # /s strips strictly the outermost quote pair so quoted batch + log paths with redirection parse reliably.
+    $psi.Arguments = "/s /c `"`"$tempCmd`" > `"$logPath`" 2>&1`""
+    $psi.WorkingDirectory = $WorkingDirectory
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) {
+        throw "Failed to launch cmd.exe for build step '$Label'."
+    }
+
+    return [PSCustomObject]@{
+        Label   = $Label
+        Process = $proc
+        LogPath = $logPath
     }
 }
 
@@ -137,7 +164,6 @@ function Find-RawPatternInBytes {
 
 function Verify-HookDllPe {
     param(
-        [string]$VcVarsBat,
         [string]$DllPath,
         [string]$MapPath,
         [ValidateSet("x64", "x86")]
@@ -147,37 +173,20 @@ function Verify-HookDllPe {
     )
 
     Write-Host "==> [PE Gate $Arch] Verifying $DllPath ..." -ForegroundColor Cyan
-    $tempCmd = Join-Path $ObjRoot ("verify_" + $Arch + ".cmd")
     $importsOut = Join-Path $ObjRoot ("dumpbin_imports_" + $Arch + ".txt")
     $exportsOut = Join-Path $ObjRoot ("dumpbin_exports_" + $Arch + ".txt")
     $headersOut = Join-Path $ObjRoot ("dumpbin_headers_" + $Arch + ".txt")
     $loadcfgOut = Join-Path $ObjRoot ("dumpbin_loadconfig_" + $Arch + ".txt")
     $disasmOut = Join-Path $ObjRoot ("dumpbin_disasm_" + $Arch + ".txt")
 
-    $disasmCmdLine = if ($Arch -eq "x64" -and $BuildConfig -eq "Release") {
-        "dumpbin /nologo /disasm `"$DllPath`" > `"$disasmOut`"`r`nif errorlevel 1 exit /b 1"
-    } else {
-        ""
+    $requiredDumpFiles = @($importsOut, $exportsOut, $headersOut, $loadcfgOut)
+    if ($Arch -eq "x64" -and $BuildConfig -eq "Release") {
+        $requiredDumpFiles += $disasmOut
     }
-
-    $cmdBody = @"
-@echo off
-call "$VcVarsBat" >nul
-if errorlevel 1 exit /b 1
-dumpbin /nologo /imports "$DllPath" > "$importsOut"
-if errorlevel 1 exit /b 1
-dumpbin /nologo /exports "$DllPath" > "$exportsOut"
-if errorlevel 1 exit /b 1
-dumpbin /nologo /headers "$DllPath" > "$headersOut"
-if errorlevel 1 exit /b 1
-dumpbin /nologo /loadconfig "$DllPath" > "$loadcfgOut"
-if errorlevel 1 exit /b 1
-$disasmCmdLine
-"@
-    [System.IO.File]::WriteAllText($tempCmd, $cmdBody, [System.Text.Encoding]::ASCII)
-    & cmd.exe /c "`"$tempCmd`""
-    if ($LASTEXITCODE -ne 0) {
-        throw "dumpbin failed for $DllPath"
+    foreach ($dumpFile in $requiredDumpFiles) {
+        if (-not (Test-Path -LiteralPath $dumpFile -PathType Leaf) -or (Get-Item -LiteralPath $dumpFile).Length -eq 0) {
+            throw "[$Arch PE Gate FAIL] Expected dumpbin output missing or empty: '$dumpFile'."
+        }
     }
 
     $importsText = Get-Content -Raw $importsOut
@@ -531,7 +540,14 @@ $ownSources = @(
     "sv_main.c"
 )
 
-foreach ($arch in @("x64", "x86")) {
+$mpCount = [Math]::Max(1, [int][Math]::Ceiling([Environment]::ProcessorCount / 2))
+$archJobs = New-Object 'System.Collections.Generic.List[PSCustomObject]'
+$failedJobs = New-Object System.Collections.Generic.List[string]
+
+Write-Host "==> Launching concurrent x64 & x86 MSVC builds ($Configuration, /MP$mpCount per arch)..." -ForegroundColor Cyan
+
+try {
+    foreach ($arch in @("x64", "x86")) {
     $vcVars = if ($arch -eq "x64") { $vcVars64 } else { $vcVars32 }
     $archObjDir = Join-Path $ObjRoot $arch
     New-Item -ItemType Directory -Force -Path $archObjDir | Out-Null
@@ -539,6 +555,8 @@ foreach ($arch in @("x64", "x86")) {
     $dllOut = Join-Path $OutDir "Sandvisor.Hook.$arch.dll"
     $pdbOut = Join-Path $OutDir "Sandvisor.Hook.$arch.pdb"
     $mapOut = Join-Path $archObjDir "Sandvisor.Hook.$arch.map"
+    $dllPdb = Join-Path $archObjDir "vc140.pdb"
+    $testPdb = Join-Path $archObjDir "tests.pdb"
     $defFile = Join-Path $SrcDir "ntdll_rt_$arch.def"
     $rtLib = Join-Path $archObjDir "ntdll_rt_$arch.lib"
     $chkstkLib = Join-Path $archObjDir "chkstk_$arch.lib"
@@ -546,8 +564,20 @@ foreach ($arch in @("x64", "x86")) {
     $asmObj = Join-Path $archObjDir "sv_rt_$arch.obj"
     $zydisObj = Join-Path $archObjDir "Zydis.obj"
 
-    $cfgClFlags = if ($Configuration -eq "Release") { "/O2 /Gy /GL /DNDEBUG" } else { "/Od /Zi /D_DEBUG" }
-    $cfgZydisFlags = if ($Configuration -eq "Release") { "/O2 /Gy /Gw /GL /DNDEBUG" } else { "/Od /Gy /Gw /Zi /D_DEBUG" }
+    $importsOut = Join-Path $ObjRoot ("dumpbin_imports_" + $arch + ".txt")
+    $exportsOut = Join-Path $ObjRoot ("dumpbin_exports_" + $arch + ".txt")
+    $headersOut = Join-Path $ObjRoot ("dumpbin_headers_" + $arch + ".txt")
+    $loadcfgOut = Join-Path $ObjRoot ("dumpbin_loadconfig_" + $arch + ".txt")
+    $disasmOut = Join-Path $ObjRoot ("dumpbin_disasm_" + $arch + ".txt")
+    foreach ($staleDump in @($importsOut, $exportsOut, $headersOut, $loadcfgOut, $disasmOut)) {
+        if (Test-Path -LiteralPath $staleDump) {
+            Remove-Item -LiteralPath $staleDump -Force
+        }
+    }
+
+    $cfgClFlags = if ($Configuration -eq "Release") { "/O2 /Gy /GL /DNDEBUG" } else { "/Od /Zi /FS /Fd`"$dllPdb`" /D_DEBUG" }
+    $cfgCrtFlags = if ($Configuration -eq "Release") { "/O2 /Gy /DNDEBUG" } else { "/Od /Zi /FS /Fd`"$dllPdb`" /D_DEBUG" }
+    $cfgZydisFlags = if ($Configuration -eq "Release") { "/O2 /Gy /Gw /GL /DNDEBUG" } else { "/Od /Gy /Gw /Zi /FS /Fd`"$dllPdb`" /D_DEBUG" }
     $cfgLinkFlags = if ($Configuration -eq "Release") { "/OPT:REF /OPT:ICF /LTCG" } else { "/OPT:REF" }
 
     $ehContCl = if ($arch -eq "x64") { "/guard:ehcont" } else { "" }
@@ -588,6 +618,7 @@ foreach ($arch in @("x64", "x86")) {
     $zydisSrc = Join-Path $ZydisDir "Zydis.c"
     $zydisHdr = Join-Path $ZydisDir "Zydis.h"
     $needZydis = $Clean -or (-not (Test-Path $zydisObj)) -or
+        ($Configuration -eq "Debug" -and -not (Test-Path $dllPdb)) -or
         ((Get-Item $zydisObj).LastWriteTimeUtc -lt (Get-Item $zydisSrc).LastWriteTimeUtc) -or
         ((Get-Item $zydisObj).LastWriteTimeUtc -lt (Get-Item $zydisHdr).LastWriteTimeUtc)
     if ($needZydis) {
@@ -603,18 +634,24 @@ foreach ($arch in @("x64", "x86")) {
     }
     $objList.Add("`"$zydisObj`"")
 
+    $batchSrcPaths = New-Object System.Collections.Generic.List[string]
     foreach ($src in $ownSources) {
         $srcPath = Join-Path $SrcDir $src
         $objPath = Join-Path $archObjDir ([System.IO.Path]::ChangeExtension($src, ".obj"))
         $objList.Add("`"$objPath`"")
-        # MSVC C2268: compiler-predefined helpers (__GSHandlerCheck, memset, memcpy, _except_handler4)
-        # must be compiled without /GL when linking with /LTCG.
-        $tuCfgFlags = if ($src -eq "sv_crt_runtime.c" -and $Configuration -eq "Release") {
-            "/O2 /Gy /DNDEBUG"
+        if ($src -eq "sv_crt_runtime.c") {
+            # MSVC C2268: compiler-predefined helpers (__GSHandlerCheck, memset, memcpy, _except_handler4)
+            # must be compiled without /GL when linking with /LTCG.
+            $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /Oi /GS /guard:cf $ehContCl /Zc:preprocessor /Zc:inline /utf-8 /DWIN32_LEAN_AND_MEAN /DZYAN_NO_LIBC /DZYCORE_STATIC_BUILD /DZYDIS_STATIC_BUILD /external:anglebrackets /external:W0 /analyze /analyze:external- /analyze:autolog- $cfgCrtFlags /I`"$IncDir`" /I`"$SrcDir`" /Fo`"$objPath`" `"$srcPath`"")
+            $lines.Add("if errorlevel 1 exit /b 1")
         } else {
-            $cfgClFlags
+            $batchSrcPaths.Add("`"$srcPath`"")
         }
-        $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /Oi /GS /guard:cf $ehContCl /Zc:preprocessor /Zc:inline /utf-8 /DWIN32_LEAN_AND_MEAN /DZYAN_NO_LIBC /DZYCORE_STATIC_BUILD /DZYDIS_STATIC_BUILD /external:anglebrackets /external:W0 /analyze /analyze:external- $tuCfgFlags /I`"$IncDir`" /I`"$SrcDir`" /Fo`"$objPath`" `"$srcPath`"")
+    }
+
+    if ($batchSrcPaths.Count -gt 0) {
+        $joinedBatchSrcs = ($batchSrcPaths -join " ")
+        $lines.Add("cl.exe /nologo /c /MP$mpCount /std:c17 /TC /W4 /WX /Oi /GS /guard:cf $ehContCl /Zc:preprocessor /Zc:inline /utf-8 /DWIN32_LEAN_AND_MEAN /DZYAN_NO_LIBC /DZYCORE_STATIC_BUILD /DZYDIS_STATIC_BUILD /external:anglebrackets /external:W0 /analyze /analyze:external- /analyze:autolog- $cfgClFlags /I`"$IncDir`" /I`"$SrcDir`" /Fo.\ $joinedBatchSrcs")
         $lines.Add("if errorlevel 1 exit /b 1")
     }
 
@@ -632,6 +669,22 @@ foreach ($arch in @("x64", "x86")) {
     $lines.Add("link.exe /NOLOGO /DLL /NODEFAULTLIB /ENTRY:SvDllEntry /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /MAP:`"$mapOut`" $debugLinkFlags $archLinkFlags $cfgLinkFlags /OUT:`"$dllOut`" $joinedObjs `"$chkstkLib`" ntdll.lib `"$rtLib`"")
     $lines.Add("if errorlevel 1 exit /b 1")
 
+    # 5b. Emit PE inspection dumps inside the same initialized vcvars environment (avoids a second vcvars startup).
+    if (-not $SkipVerify) {
+        $lines.Add("dumpbin /nologo /imports `"$dllOut`" > `"$importsOut`"")
+        $lines.Add("if errorlevel 1 exit /b 1")
+        $lines.Add("dumpbin /nologo /exports `"$dllOut`" > `"$exportsOut`"")
+        $lines.Add("if errorlevel 1 exit /b 1")
+        $lines.Add("dumpbin /nologo /headers `"$dllOut`" > `"$headersOut`"")
+        $lines.Add("if errorlevel 1 exit /b 1")
+        $lines.Add("dumpbin /nologo /loadconfig `"$dllOut`" > `"$loadcfgOut`"")
+        $lines.Add("if errorlevel 1 exit /b 1")
+        if ($arch -eq "x64" -and $Configuration -eq "Release") {
+            $lines.Add("dumpbin /nologo /disasm `"$dllOut`" > `"$disasmOut`"")
+            $lines.Add("if errorlevel 1 exit /b 1")
+        }
+    }
+
     # 6. Optional native verification targets (x64 & x86), mock OpenSSL/NSS DLLs, and injector (x64).
     if ($BuildTests) {
         $targetExe = Join-Path $OutDir "sv_poc_target_$arch.exe"
@@ -640,50 +693,97 @@ foreach ($arch in @("x64", "x86")) {
         $opensslObj = Join-Path $archObjDir "sv_test_openssl.obj"
         $nssDll = Join-Path $OutDir "sv_test_nss_$arch.dll"
         $nssObj = Join-Path $archObjDir "sv_test_nss.obj"
-        $testOpt = if ($Configuration -eq "Release") { "/O2 /DNDEBUG" } else { "/Od /Zi /D_DEBUG" }
-        $testArchLink = if ($arch -eq "x64") { "/HIGHENTROPYVA /GUARD:EHCONT" } else { "/SAFESEH" }
-
-        $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /GS /guard:cf $ehContCl /utf-8 /DWIN32_LEAN_AND_MEAN $testOpt /Fo`"$opensslObj`" `"$TestsDir\sv_test_openssl.c`"")
-        $lines.Add("if errorlevel 1 exit /b 1")
-        $lines.Add("link.exe /NOLOGO /DLL /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$opensslDll`" `"$opensslObj`" kernel32.lib")
-        $lines.Add("if errorlevel 1 exit /b 1")
-
-        $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /GS /guard:cf $ehContCl /utf-8 /DWIN32_LEAN_AND_MEAN $testOpt /Fo`"$nssObj`" `"$TestsDir\sv_test_nss.c`"")
-        $lines.Add("if errorlevel 1 exit /b 1")
-        $lines.Add("link.exe /NOLOGO /DLL /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$nssDll`" `"$nssObj`" kernel32.lib")
-        $lines.Add("if errorlevel 1 exit /b 1")
-
-        $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /GS /guard:cf $ehContCl /utf-8 /DWIN32_LEAN_AND_MEAN $testOpt /Fo`"$targetObj`" `"$TestsDir\sv_poc_target.c`"")
-        $lines.Add("if errorlevel 1 exit /b 1")
-        $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$targetExe`" `"$targetObj`" kernel32.lib user32.lib advapi32.lib")
-        $lines.Add("if errorlevel 1 exit /b 1")
-
         $optAExe = Join-Path $OutDir "sv_test_option_a_$arch.exe"
         $optAObj = Join-Path $archObjDir "sv_test_option_a.obj"
+        $testOpt = if ($Configuration -eq "Release") { "/O2 /DNDEBUG" } else { "/Od /Zi /FS /Fd`"$testPdb`" /D_DEBUG" }
+        $testArchLink = if ($arch -eq "x64") { "/HIGHENTROPYVA /GUARD:EHCONT" } else { "/SAFESEH" }
         $optALibs = if ($arch -eq "x64") {
             "kernel32.lib user32.lib advapi32.lib ole32.lib oleaut32.lib mincore.lib"
         } else {
             "kernel32.lib user32.lib advapi32.lib ole32.lib oleaut32.lib"
         }
-        $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /GS /guard:cf $ehContCl /utf-8 /DWIN32_LEAN_AND_MEAN /external:anglebrackets /external:W0 $testOpt /Fo`"$optAObj`" `"$TestsDir\sv_test_option_a.c`"")
+
+        $testSources = New-Object System.Collections.Generic.List[string]
+        $testSources.Add("`"$TestsDir\sv_test_openssl.c`"")
+        $testSources.Add("`"$TestsDir\sv_test_nss.c`"")
+        $testSources.Add("`"$TestsDir\sv_poc_target.c`"")
+        $testSources.Add("`"$TestsDir\sv_test_option_a.c`"")
+        if ($arch -eq "x64") {
+            $testSources.Add("`"$TestsDir\sv_poc_injector.c`"")
+        }
+
+        $joinedTestSrcs = ($testSources -join " ")
+        $lines.Add("cl.exe /nologo /c /MP$mpCount /std:c17 /TC /W4 /WX /GS /guard:cf $ehContCl /utf-8 /DWIN32_LEAN_AND_MEAN /external:anglebrackets /external:W0 $testOpt /I`"$IncDir`" /Fo.\ $joinedTestSrcs")
         $lines.Add("if errorlevel 1 exit /b 1")
+
+        $lines.Add("link.exe /NOLOGO /DLL /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$opensslDll`" `"$opensslObj`" kernel32.lib")
+        $lines.Add("if errorlevel 1 exit /b 1")
+
+        $lines.Add("link.exe /NOLOGO /DLL /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$nssDll`" `"$nssObj`" kernel32.lib")
+        $lines.Add("if errorlevel 1 exit /b 1")
+
+        $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$targetExe`" `"$targetObj`" kernel32.lib user32.lib advapi32.lib")
+        $lines.Add("if errorlevel 1 exit /b 1")
+
         $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$optAExe`" `"$optAObj`" $optALibs")
         $lines.Add("if errorlevel 1 exit /b 1")
 
         if ($arch -eq "x64") {
             $injExe = Join-Path $OutDir "sv_poc_injector.exe"
             $injObj = Join-Path $archObjDir "sv_poc_injector.obj"
-            $lines.Add("cl.exe /nologo /c /std:c17 /TC /W4 /WX /GS /guard:cf /guard:ehcont /utf-8 /DWIN32_LEAN_AND_MEAN $testOpt /I`"$IncDir`" /Fo`"$injObj`" `"$TestsDir\sv_poc_injector.c`"")
-            $lines.Add("if errorlevel 1 exit /b 1")
             $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /HIGHENTROPYVA /GUARD:EHCONT /INCREMENTAL:NO /DEBUG:FULL /OUT:`"$injExe`" `"$injObj`" kernel32.lib psapi.lib ntdll.lib mincore.lib")
             $lines.Add("if errorlevel 1 exit /b 1")
         }
     }
 
-    Invoke-VsDevCmd -VcVarsBat $vcVars -BatchBody ($lines -join "`r`n") -Label "hook-$arch-$Configuration"
+    $started = Start-VsDevCmdAsync `
+        -VcVarsBat $vcVars `
+        -WorkingDirectory $archObjDir `
+        -BatchBody ($lines -join "`r`n") `
+        -Label "hook-$arch-$Configuration"
 
-    if (-not $SkipVerify) {
-        Verify-HookDllPe -VcVarsBat $vcVars -DllPath $dllOut -MapPath $mapOut -Arch $arch -BuildConfig $Configuration
+        $archJobs.Add([PSCustomObject]@{
+            Arch    = $arch
+            Label   = $started.Label
+            Process = $started.Process
+            LogPath = $started.LogPath
+            DllOut  = $dllOut
+            MapOut  = $mapOut
+        })
+    }
+
+    foreach ($job in $archJobs) {
+        $job.Process.WaitForExit()
+    }
+
+    foreach ($job in $archJobs) {
+        Write-Host "==> [$($job.Label)] Build output:" -ForegroundColor Cyan
+        if (Test-Path -LiteralPath $job.LogPath -PathType Leaf) {
+            Get-Content -LiteralPath $job.LogPath | ForEach-Object { Write-Host $_ }
+        }
+        $code = $job.Process.ExitCode
+        if ($code -ne 0) {
+            $failedJobs.Add("$($job.Label) (exit code $code)")
+        }
+    }
+} finally {
+    foreach ($job in $archJobs) {
+        if ($null -ne $job.Process) {
+            if (-not $job.Process.HasExited) {
+                try { $job.Process.Kill($true) } catch {}
+            }
+            $job.Process.Dispose()
+        }
+    }
+}
+
+if ($failedJobs.Count -gt 0) {
+    throw "MSVC build failed for: $($failedJobs -join ', ')."
+}
+
+if (-not $SkipVerify) {
+    foreach ($job in $archJobs) {
+        Verify-HookDllPe -DllPath $job.DllOut -MapPath $job.MapOut -Arch $job.Arch -BuildConfig $Configuration
     }
 }
 

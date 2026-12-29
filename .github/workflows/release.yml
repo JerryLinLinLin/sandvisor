@@ -143,7 +143,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
 
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests -SkipHookGen
           if ($LASTEXITCODE -ne 0) {
             throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
           }
@@ -201,12 +201,223 @@ jobs:
             throw "dotnet test failed with exit code $LASTEXITCODE."
           }
 
-  build-and-release:
-    name: Build, Sign & Publish Release
+  stage-hook:
+    name: Stage Native Hook DLLs (x64 & x86)
     needs: verify-ci
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build Native Hook DLLs (Release)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -SkipHookGen
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+          $stageDir = 'artifacts\stage-hook'
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          foreach ($dll in @('Sandvisor.Hook.x64.dll', 'Sandvisor.Hook.x86.dll')) {
+            $src = Join-Path -Path 'src\Sandvisor.Hook\out\Release' -ChildPath $dll
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+              throw "Required native hook DLL missing: '$src'."
+            }
+            Copy-Item -LiteralPath $src -Destination (Join-Path -Path $stageDir -ChildPath $dll) -Force
+          }
+
+      - name: Write Stage SHA-256 Manifest
+        id: manifest
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\Manage-ReleaseStage.ps1 -Action Write -StageDir 'artifacts\stage-hook' -GitHubOutputPath $env:GITHUB_OUTPUT
+
+      - name: Upload Staged Hook DLLs
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-stage-hook
+          path: artifacts/stage-hook
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 5
+
+  stage-app:
+    name: Stage Native AOT Payload (App)
+    needs: verify-ci
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore NuGet Package Cache (Read-Only)
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Stage Sandvisor.App
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -StageOnly -Projects App -SkipHookStaging -SkipVendorStaging -SkipAssetsStaging
+
+      - name: Write Stage SHA-256 Manifest
+        id: manifest
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\Manage-ReleaseStage.ps1 -Action Write -StageDir 'artifacts\installer-work\payload' -GitHubOutputPath $env:GITHUB_OUTPUT
+
+      - name: Upload Staged App Payload
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-stage-app
+          path: artifacts/installer-work/payload
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 5
+
+  stage-service:
+    name: Stage Native AOT Payload (Service & ShellExt)
+    needs: verify-ci
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore NuGet Package Cache (Read-Only)
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Stage Sandvisor.Service & Sandvisor.ShellExt
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -StageOnly -Projects Service,ShellExt -SkipHookStaging -SkipVendorStaging -SkipAssetsStaging
+
+      - name: Write Stage SHA-256 Manifest
+        id: manifest
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\Manage-ReleaseStage.ps1 -Action Write -StageDir 'artifacts\installer-work\payload' -GitHubOutputPath $env:GITHUB_OUTPUT
+
+      - name: Upload Staged Service & ShellExt Payload
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-stage-service
+          path: artifacts/installer-work/payload
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 5
+
+  stage-agents:
+    name: Stage Native AOT Payload (GuestAgent & CLI)
+    needs: verify-ci
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      manifest_sha256: ${{ steps.manifest.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore NuGet Package Cache (Read-Only)
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
+          restore-keys: |
+            nuget-win-
+
+      - name: Stage Sandvisor.GuestAgent & Sandvisor.Cli
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -StageOnly -Projects GuestAgent,Cli -SkipHookStaging -SkipVendorStaging -SkipAssetsStaging
+
+      - name: Write Stage SHA-256 Manifest
+        id: manifest
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\Manage-ReleaseStage.ps1 -Action Write -StageDir 'artifacts\installer-work\payload' -GitHubOutputPath $env:GITHUB_OUTPUT
+
+      - name: Upload Staged GuestAgent & CLI Payload
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-stage-agents
+          path: artifacts/installer-work/payload
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 5
+
+  build-and-release:
+    name: Sign, Pack & Publish Release
+    needs: [verify-ci, stage-hook, stage-app, stage-service, stage-agents]
     if: needs.verify-ci.outputs.should_sign == 'true'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     environment: release-signing
     permissions:
       contents: write
@@ -235,8 +446,8 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      - name: Cache NuGet Packages
-        uses: actions/cache@v6
+      - name: Restore NuGet Package Cache (Read-Only)
+        uses: actions/cache/restore@v6
         with:
           path: ~/.nuget/packages
           key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
@@ -339,18 +550,55 @@ jobs:
             throw "jsign --version failed with exit code $LASTEXITCODE."
           }
 
-      - name: Stage Payload Binaries
+      - name: Download Staged Hook DLLs
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-hook
+          path: ${{ runner.temp }}/release-stages/hook
+
+      - name: Download Staged App Payload
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-app
+          path: ${{ runner.temp }}/release-stages/app
+
+      - name: Download Staged Service & ShellExt Payload
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-service
+          path: ${{ runner.temp }}/release-stages/service
+
+      - name: Download Staged GuestAgent & CLI Payload
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-agents
+          path: ${{ runner.temp }}/release-stages/agents
+
+      - name: Assemble & Verify Staged Payload Binaries
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+          STAGE_HOOK_SHA: ${{ needs.stage-hook.outputs.manifest_sha256 }}
+          STAGE_APP_SHA: ${{ needs.stage-app.outputs.manifest_sha256 }}
+          STAGE_SERVICE_SHA: ${{ needs.stage-service.outputs.manifest_sha256 }}
+          STAGE_AGENTS_SHA: ${{ needs.stage-agents.outputs.manifest_sha256 }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -StageOnly
-          if ($LASTEXITCODE -ne 0) {
-            throw "Build-Installer.ps1 -StageOnly failed with exit code $LASTEXITCODE."
-          }
+
+          $stageRoot = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'release-stages'
+          & .\scripts\Manage-ReleaseStage.ps1 `
+            -Action Assemble `
+            -PayloadDir 'artifacts\installer-work\payload' `
+            -Shards @(
+              "hook|$(Join-Path $stageRoot 'hook')|$env:STAGE_HOOK_SHA",
+              "app|$(Join-Path $stageRoot 'app')|$env:STAGE_APP_SHA",
+              "service|$(Join-Path $stageRoot 'service')|$env:STAGE_SERVICE_SHA",
+              "agents|$(Join-Path $stageRoot 'agents')|$env:STAGE_AGENTS_SHA"
+            )
+
+          & .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -StageSupportOnly
 
       - name: Sign & Audit Staged Payload Binaries (Certum SimplySign)
         shell: pwsh
@@ -442,7 +690,7 @@ jobs:
           }
 
           $preservedThirdParty = @{}
-          Get-ChildItem -LiteralPath $payloadDir -File -Recurse | ForEach-Object {
+          Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force | ForEach-Object {
             if ($signableExtensions -notcontains $_.Extension.ToLowerInvariant()) {
               return
             }
@@ -525,7 +773,7 @@ jobs:
           }
 
           # Policy 10.2.9 audit: assert EVERY signable file across the entire staged payload is Valid
-          Get-ChildItem -LiteralPath $payloadDir -File -Recurse | ForEach-Object {
+          Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force | ForEach-Object {
             if ($signableExtensions -notcontains $_.Extension.ToLowerInvariant()) {
               return
             }
@@ -1179,10 +1427,10 @@ jobs:
 
   build-unsigned:
     name: Build Unsigned Test Installer (Manual Dispatch)
-    needs: verify-ci
+    needs: [verify-ci, stage-hook, stage-app, stage-service, stage-agents]
     if: github.event_name == 'workflow_dispatch' && needs.verify-ci.outputs.should_sign != 'true'
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -1193,8 +1441,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Cache NuGet Packages
-        uses: actions/cache@v6
+      - name: Restore NuGet Package Cache (Read-Only)
+        uses: actions/cache/restore@v6
         with:
           path: ~/.nuget/packages
           key: nuget-win-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'Directory.Packages.props') }}
@@ -1207,20 +1455,57 @@ jobs:
           path: artifacts/vendor-cache
           key: vendor-win-x64-${{ hashFiles('scripts/Build-Installer.ps1') }}
 
-      - name: Build Unsigned Native AOT Installer
+      - name: Download Staged Hook DLLs
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-hook
+          path: ${{ runner.temp }}/release-stages/hook
+
+      - name: Download Staged App Payload
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-app
+          path: ${{ runner.temp }}/release-stages/app
+
+      - name: Download Staged Service & ShellExt Payload
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-service
+          path: ${{ runner.temp }}/release-stages/service
+
+      - name: Download Staged GuestAgent & CLI Payload
+        uses: actions/download-artifact@v7
+        with:
+          name: release-stage-agents
+          path: ${{ runner.temp }}/release-stages/agents
+
+      - name: Assemble & Build Unsigned Native AOT Installer
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+          STAGE_HOOK_SHA: ${{ needs.stage-hook.outputs.manifest_sha256 }}
+          STAGE_APP_SHA: ${{ needs.stage-app.outputs.manifest_sha256 }}
+          STAGE_SERVICE_SHA: ${{ needs.stage-service.outputs.manifest_sha256 }}
+          STAGE_AGENTS_SHA: ${{ needs.stage-agents.outputs.manifest_sha256 }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
 
           $ver = $env:RELEASE_VERSION
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $ver
-          if ($LASTEXITCODE -ne 0) {
-            throw "Build-Installer.ps1 failed with exit code $LASTEXITCODE."
-          }
+          $stageRoot = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'release-stages'
+          & .\scripts\Manage-ReleaseStage.ps1 `
+            -Action Assemble `
+            -PayloadDir 'artifacts\installer-work\payload' `
+            -Shards @(
+              "hook|$(Join-Path $stageRoot 'hook')|$env:STAGE_HOOK_SHA",
+              "app|$(Join-Path $stageRoot 'app')|$env:STAGE_APP_SHA",
+              "service|$(Join-Path $stageRoot 'service')|$env:STAGE_SERVICE_SHA",
+              "agents|$(Join-Path $stageRoot 'agents')|$env:STAGE_AGENTS_SHA"
+            )
+
+          & .\scripts\Build-Installer.ps1 -Version $ver -StageSupportOnly
+          & .\scripts\Build-Installer.ps1 -Version $ver -PackOnly
 
           $exePath = "artifacts\installer\Sandvisor-Setup-$ver-win-x64.exe"
           $sumsPath = 'artifacts\installer\SHA256SUMS.txt'
