@@ -9,6 +9,10 @@
              x:Class="Sandvisor.App.Views.InspectorView"
              x:DataType="vm:InspectorViewModel">
 
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/InspectorStyles.axaml" />
+  </UserControl.Styles>
+
   <Panel ClipToBounds="True" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
     <!-- COLD OVERVIEW SKELETON (Matches Borderless C1 Showcase; Delayed Anti-Flash Gate) -->
     <ScrollViewer x:Name="InspectorOverviewSkeleton"

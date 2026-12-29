@@ -1,11 +1,16 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
              x:Name="AddAppWizardRoot"
              x:Class="Sandvisor.App.Views.AddAppWizardModalView"
              x:DataType="vm:AppsViewModel">
+
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+  </UserControl.Styles>
 
   <Border x:Name="AddAppWizardCard"
           Classes="ModalCard"
@@ -282,15 +287,15 @@
                 </Panel>
               </Border>
 
-              <ListBox x:Name="WizardStoreCardsControl"
-                       Grid.Row="1"
-                       Classes="WizardVirtualList"
-                       ItemsSource="{Binding WizardStoreRows}"
-                       ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                       ScrollViewer.VerticalScrollBarVisibility="Auto">
+              <appControls:RecyclingListBox x:Name="WizardStoreCardsControl"
+                                            Grid.Row="1"
+                                            Classes="WizardVirtualList"
+                                            ItemsSource="{Binding WizardStoreRows}"
+                                            ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                            ScrollViewer.VerticalScrollBarVisibility="Auto">
                 <ListBox.ItemsPanel>
                   <ItemsPanelTemplate>
-                    <VirtualizingStackPanel />
+                    <VirtualizingStackPanel CacheLength="0.25" />
                   </ItemsPanelTemplate>
                 </ListBox.ItemsPanel>
                 <ListBox.DataTemplates>
@@ -391,7 +396,7 @@
                     </Grid>
                   </DataTemplate>
                 </ListBox.DataTemplates>
-              </ListBox>
+              </appControls:RecyclingListBox>
             </Grid>
           </Grid>
         </Grid>

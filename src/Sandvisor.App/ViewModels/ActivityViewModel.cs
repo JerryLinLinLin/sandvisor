@@ -279,6 +279,7 @@ public sealed partial class ActivityViewModel : ObservableObject, IDisposable
     private long _pendingFilterSwitchSkeletonToken;
     private bool _disposed;
     private DateOnly _lastDayHeaderLocalDate = DateOnly.FromDateTime(DateTime.Now);
+    private ActivityTimelineItemViewModel? _lastSelectedEntry;
 
     public ActivityViewModel(
         ISandvisorBackendClient backend,
@@ -300,7 +301,7 @@ public sealed partial class ActivityViewModel : ObservableObject, IDisposable
 
     public event Action? PageLoaded;
 
-    public ObservableCollection<ActivityTimelineItemViewModel> VisibleEntries { get; } = [];
+    public BulkObservableCollection<ActivityTimelineItemViewModel> VisibleEntries { get; } = [];
 
     public Func<string, Task>? CopyTextToClipboardAsync { get; set; }
 
@@ -379,9 +380,15 @@ public sealed partial class ActivityViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedEntryChanged(ActivityTimelineItemViewModel? value)
     {
-        for (int i = 0; i < VisibleEntries.Count; i++)
+        if (_lastSelectedEntry is not null && !ReferenceEquals(_lastSelectedEntry, value))
         {
-            VisibleEntries[i].IsSelected = ReferenceEquals(VisibleEntries[i], value);
+            _lastSelectedEntry.IsSelected = false;
+        }
+
+        _lastSelectedEntry = value;
+        if (value is not null)
+        {
+            value.IsSelected = true;
         }
     }
 
@@ -1340,55 +1347,24 @@ public sealed partial class ActivityViewModel : ObservableObject, IDisposable
 
         long? selectedSortKey = SelectedEntry?.SortKey;
         ActivityTimelineItemViewModel? restoredSelection = null;
+        DateOnly today = DateOnly.FromDateTime(DateTime.Now);
+        _lastDayHeaderLocalDate = today;
 
-        // Reconcile VisibleEntries IN PLACE to avoid tearing down and recreating UI rows when entries are unchanged.
-        var desiredByKey = new HashSet<long>(filtered.Count);
-        for (int i = 0; i < filtered.Count; i++)
+        if (filtered.Count == 0)
         {
-            desiredByKey.Add(filtered[i].Id);
+            VisibleEntries.Clear();
+            _lastSelectedEntry = null;
         }
-
-        for (int i = VisibleEntries.Count - 1; i >= 0; i--)
+        else if (VisibleEntries.Count == 0)
         {
-            if (!desiredByKey.Contains(VisibleEntries[i].SortKey))
+            // Cold load / filter switch: build off-tree and push a single Reset notification.
+            var initialItems = new List<ActivityTimelineItemViewModel>(filtered.Count);
+            DateOnly? previousDay = null;
+            for (int i = 0; i < filtered.Count; i++)
             {
-                VisibleEntries.RemoveAt(i);
-            }
-        }
-
-        for (int i = 0; i < filtered.Count; i++)
-        {
-            ActivityLogEntry entry = filtered[i];
-            bool isLast = i == filtered.Count - 1;
-
-            int existingIdx = -1;
-            for (int j = i; j < VisibleEntries.Count; j++)
-            {
-                if (VisibleEntries[j].SortKey == entry.Id)
-                {
-                    existingIdx = j;
-                    break;
-                }
-            }
-
-            ActivityTimelineItemViewModel itemVm;
-            if (existingIdx >= 0 && VisibleEntries[existingIdx].MatchesEntry(entry))
-            {
-                itemVm = VisibleEntries[existingIdx];
-                itemVm.IsLastItem = isLast;
-                if (existingIdx != i)
-                {
-                    VisibleEntries.Move(existingIdx, i);
-                }
-            }
-            else
-            {
-                if (existingIdx >= 0)
-                {
-                    VisibleEntries.RemoveAt(existingIdx);
-                }
-
-                itemVm = new ActivityTimelineItemViewModel(
+                ActivityLogEntry entry = filtered[i];
+                bool isLast = i == filtered.Count - 1;
+                var itemVm = new ActivityTimelineItemViewModel(
                     sortKey: entry.Id,
                     timestampUtc: entry.TimestampUtc,
                     category: entry.Category,
@@ -1403,21 +1379,112 @@ public sealed partial class ActivityViewModel : ObservableObject, IDisposable
                     detailKey: entry.DetailKey,
                     detailArgs: entry.DetailArgs,
                     diagnosticTrace: entry.DiagnosticTrace);
-                VisibleEntries.Insert(i, itemVm);
+
+                bool isSelected = selectedSortKey.HasValue && entry.Id == selectedSortKey.Value;
+                itemVm.IsSelected = isSelected;
+                if (isSelected)
+                {
+                    restoredSelection = itemVm;
+                }
+
+                if (itemVm.IsInProgress)
+                {
+                    itemVm.UpdateDayHeader(showDayHeader: false, dayHeaderText: string.Empty, showTopDivider: i == 0);
+                }
+                else
+                {
+                    DateOnly itemDay = itemVm.LocalDate;
+                    bool isNewDay = !previousDay.HasValue || previousDay.Value != itemDay;
+                    previousDay = itemDay;
+                    string headerText = isNewDay ? ActivityTimelineItemViewModel.FormatDayHeader(itemDay, today) : string.Empty;
+                    itemVm.UpdateDayHeader(showDayHeader: isNewDay, dayHeaderText: headerText, showTopDivider: isNewDay);
+                }
+
+                initialItems.Add(itemVm);
             }
 
-            // Match strictly by SortKey (Id) so live progress updates & completions refresh the open drawer in place.
-            bool isSelected = selectedSortKey.HasValue && entry.Id == selectedSortKey.Value;
-            itemVm.IsSelected = isSelected;
-            if (isSelected)
-            {
-                restoredSelection = itemVm;
-            }
+            VisibleEntries.ReplaceAll(initialItems);
+            _lastSelectedEntry = restoredSelection;
         }
+        else
+        {
+            // Reconcile VisibleEntries IN PLACE to avoid tearing down and recreating UI rows when entries are unchanged.
+            var desiredByKey = new HashSet<long>(filtered.Count);
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                desiredByKey.Add(filtered[i].Id);
+            }
 
-        DateOnly today = DateOnly.FromDateTime(DateTime.Now);
-        _lastDayHeaderLocalDate = today;
-        ApplyDayHeaders(today);
+            for (int i = VisibleEntries.Count - 1; i >= 0; i--)
+            {
+                if (!desiredByKey.Contains(VisibleEntries[i].SortKey))
+                {
+                    VisibleEntries.RemoveAt(i);
+                }
+            }
+
+            for (int i = 0; i < filtered.Count; i++)
+            {
+                ActivityLogEntry entry = filtered[i];
+                bool isLast = i == filtered.Count - 1;
+
+                int existingIdx = -1;
+                for (int j = i; j < VisibleEntries.Count; j++)
+                {
+                    if (VisibleEntries[j].SortKey == entry.Id)
+                    {
+                        existingIdx = j;
+                        break;
+                    }
+                }
+
+                ActivityTimelineItemViewModel itemVm;
+                if (existingIdx >= 0 && VisibleEntries[existingIdx].MatchesEntry(entry))
+                {
+                    itemVm = VisibleEntries[existingIdx];
+                    itemVm.IsLastItem = isLast;
+                    if (existingIdx != i)
+                    {
+                        VisibleEntries.Move(existingIdx, i);
+                    }
+                }
+                else
+                {
+                    if (existingIdx >= 0)
+                    {
+                        VisibleEntries.RemoveAt(existingIdx);
+                    }
+
+                    itemVm = new ActivityTimelineItemViewModel(
+                        sortKey: entry.Id,
+                        timestampUtc: entry.TimestampUtc,
+                        category: entry.Category,
+                        severity: entry.Severity,
+                        title: entry.Title,
+                        detail: entry.Detail,
+                        targetId: entry.TargetId,
+                        isInProgress: entry.IsInProgress,
+                        isLastItem: isLast,
+                        titleKey: entry.TitleKey,
+                        titleArgs: entry.TitleArgs,
+                        detailKey: entry.DetailKey,
+                        detailArgs: entry.DetailArgs,
+                        diagnosticTrace: entry.DiagnosticTrace);
+                    VisibleEntries.Insert(i, itemVm);
+                }
+
+                // Match strictly by SortKey (Id) so live progress updates & completions refresh the open drawer in place.
+                bool isSelected = selectedSortKey.HasValue && entry.Id == selectedSortKey.Value;
+                itemVm.IsSelected = isSelected;
+                if (isSelected)
+                {
+                    restoredSelection = itemVm;
+                }
+            }
+
+            ApplyDayHeaders(today);
+            _lastSelectedEntry = restoredSelection;
+        }
 
         if (!ReferenceEquals(SelectedEntry, restoredSelection))
         {

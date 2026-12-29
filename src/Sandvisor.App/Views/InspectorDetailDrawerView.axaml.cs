@@ -53,7 +53,18 @@ public sealed partial class InspectorDetailDrawerView : UserControl
 
         if (e.PropertyName == nameof(InspectorViewModel.IsDrawerRawRecordsTab))
         {
-            DrawerScrollViewer.Offset = Vector.Zero;
+            if (vm.IsDrawerRawRecordsTab)
+            {
+                if (DrawerEvidenceListBox.Scroll is ScrollViewer rawScroller)
+                {
+                    rawScroller.Offset = Vector.Zero;
+                }
+            }
+            else
+            {
+                DrawerScrollViewer.Offset = Vector.Zero;
+            }
+
             Control activePanel = vm.IsDrawerRawRecordsTab ? DrawerRawRecordsPanel : DrawerOverviewPanel;
             _tabTransitionRunner.Run(activePanel, EntranceTransitionKind.SubTabFade, () => vm.IsAnimationEnabled);
         }

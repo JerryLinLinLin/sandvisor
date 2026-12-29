@@ -3785,7 +3785,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
             InspectorEventsApiTableView apiTableView = FindSingleDescendant<InspectorEventsApiTableView>(eventsView);
-            ListBox apiItemsControl = Assert.IsType<ListBox>(apiTableView.FindControl<ListBox>("ApiItemsList"));
+            ListBox apiItemsControl = Assert.IsAssignableFrom<ListBox>(apiTableView.FindControl<ListBox>("ApiItemsList"));
             Assert.True(apiItemsControl.IsVisible);
             List<Border> renderedRows = apiItemsControl
                 .GetVisualDescendants()
@@ -5184,7 +5184,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Equal(500, viewModel.Inspector.PagedFiles.Count);
             Assert.Equal(2, viewModel.Inspector.ActiveTotalPages);
             InspectorEventsFileTableView fileTableView = FindSingleDescendant<InspectorEventsFileTableView>(eventsView);
-            ListBox fileList = Assert.IsType<ListBox>(fileTableView.FindControl<ListBox>("FileItemsList"));
+            ListBox fileList = Assert.IsAssignableFrom<ListBox>(fileTableView.FindControl<ListBox>("FileItemsList"));
             Assert.True(fileList.IsVisible);
 
             viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
@@ -5208,7 +5208,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Equal(InspectorEventsSubTab.Signals, viewModel.Inspector.SelectedEventsSubTab);
             Assert.Equal(2, viewModel.Inspector.PagedSignals.Count);
             InspectorEventsSignalTableView signalTableView = FindSingleDescendant<InspectorEventsSignalTableView>(eventsView);
-            ListBox signalList = Assert.IsType<ListBox>(signalTableView.FindControl<ListBox>("SignalItemsList"));
+            ListBox signalList = Assert.IsAssignableFrom<ListBox>(signalTableView.FindControl<ListBox>("SignalItemsList"));
             Assert.True(signalList.IsVisible);
         }
         finally
@@ -6719,6 +6719,322 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             timelineGate?.TrySetCanceled();
             pageGate?.TrySetCanceled();
             evidenceGate?.TrySetCanceled();
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task InspectorVirtualizationZeroDetachRecyclingReportFindingsAndMotionStyleHostEndToEndAsync()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-10);
+
+        var processes = new List<TelemetryProcessRecord>(600)
+        {
+            new(1000, 0, "setup.exe", @"C:\Sandbox\setup.exe", @"C:\Sandbox\setup.exe /S", t0, IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 1000),
+        };
+        for (int i = 1; i < 600; i++)
+        {
+            int pid = 1000 + i;
+            int ppid = 1000 + (i < 15 ? 0 : (i - 1) / 3);
+            processes.Add(new TelemetryProcessRecord(
+                ProcessId: pid,
+                ParentProcessId: ppid,
+                ImageName: i % 5 == 0 ? $"worker_{i:000}.exe" : $"helper_{i:000}.exe",
+                ImagePath: $@"C:\Sandbox\bin\proc_{i:000}.exe",
+                CommandLine: $@"proc_{i:000}.exe --stage {i % 4}",
+                StartedAtUtc: t0.AddMilliseconds(i * 120),
+                IsAlive: i % 3 != 0,
+                ProcessStartKey: (ulong)pid,
+                ParentProcessStartKey: (ulong)ppid,
+                CreationMethod: i % 29 == 0 ? "RemoteThread" : null,
+                CreatorProcessId: i % 29 == 0 ? ppid : 0));
+        }
+
+        var files = new List<TelemetryFileEvent>(600);
+        for (int i = 0; i < 600; i++)
+        {
+            files.Add(new TelemetryFileEvent(
+                Sequence: i + 1,
+                TimestampUtc: t0.AddMilliseconds(i * 80),
+                Action: i % 9 == 0 ? "Deleted" : "Created",
+                Path: $@"C:\Users\admin\AppData\Local\Temp\Drop{i % 12}\artifact_{i:000}.dll",
+                ProcessName: $"worker_{(i % 40) + 1:000}.exe",
+                ProcessId: 1001 + (i % 40),
+                SizeBytes: 8192 + (i * 64),
+                Sha256: $"{i:x64}",
+                CanExtract: i % 9 != 0));
+        }
+
+        backend.SetTelemetry(
+            ReviewSandboxId,
+            new SandboxTelemetrySnapshot(ReviewSandboxId, "7-Zip Review Lab", true, true, false, null, processes, files, [], [], 600));
+
+        var findings = new List<DetectionFindingDto>(120);
+        for (int i = 0; i < 120; i++)
+        {
+            AstaRuleLayer layer = (i % 4) switch
+            {
+                0 => AstaRuleLayer.Specific,
+                1 => AstaRuleLayer.ApiHook,
+                2 => AstaRuleLayer.Generic,
+                _ => AstaRuleLayer.Custom,
+            };
+            TelemetrySignalSeverity sev = i % 3 == 0
+                ? TelemetrySignalSeverity.Critical
+                : i % 3 == 1 ? TelemetrySignalSeverity.Medium : TelemetrySignalSeverity.Low;
+            findings.Add(new DetectionFindingDto(
+                $"finding-{i:000}",
+                1,
+                layer,
+                $"rule.perf.{i:000}",
+                "injection",
+                $"target_{i:000}.dll",
+                sev,
+                TelemetryTrustLevel.GuestReported,
+                $"Suspicious Behavior Finding #{i:000}",
+                $"Detailed behavior telemetry evidence for finding #{i:000}",
+                [$"T{1050 + (i % 20)}"],
+                (i % 5) + 1,
+                t0.AddSeconds(i),
+                t0.AddSeconds(i + 1),
+                $"worker_{(i % 20) + 1:000}.exe",
+                1001 + (i % 20),
+                i < 2,
+                [$"Evidence record #{i:000}"]));
+        }
+
+        backend.SetDetectionAnalysis(ReviewSandboxId, new DetectionAnalysisResponse(
+            SandboxId: ReviewSandboxId,
+            BootSeq: 1,
+            AnalysisRevision: 10,
+            HasData: true,
+            IsLegacyUnscored: false,
+            CurrentSafetyScore: 34,
+            LowestSafetyScore: 34,
+            LowestSafetyScoreElapsedSec: 45.0,
+            Verdict: DetectionVerdict.Malicious,
+            HardCeiling: 100,
+            HasCoverageGap: false,
+            CoverageGapReason: null,
+            ActiveElapsedSec: 60.0,
+            BenignRadarAxes: [new("installer", 20)],
+            MaliciousRadarAxes: [new("loader", 85)],
+            AttckHits: [new("T1055", "Defense Evasion", TelemetrySignalSeverity.Critical, 4, ["finding-000"])],
+            Slices: [new DetectionSliceDto(0, t0, t0.AddSeconds(60), 60.0, 34, 120, false, null, "Malicious", [])],
+            Findings: findings,
+            ActiveDecisionModelName: "Built-in Offline Baseline",
+            IsUsingOfflineBaseline: true));
+
+        backend.SetDetectionReport(ReviewSandboxId, new DetectionReportResponse(
+            SandboxId: ReviewSandboxId,
+            ReportRevision: 1,
+            HasReport: true,
+            CanGenerateInterim: true,
+            CooldownRemainingSeconds: 0,
+            IsGenerationInProgress: false,
+            LatestReport: new DetectionReportDto(
+                ReportId: 1,
+                BootSeq: 1,
+                GeneratedUtc: t0.AddSeconds(61),
+                ReportKind: DetectionReportKind.Final,
+                IsInterim: false,
+                IsStaleAfterOfflineScan: false,
+                ModelProfileId: null,
+                ModelDisplayName: "Built-in Deterministic Summary",
+                IsDeterministicFallback: true,
+                FallbackReason: null,
+                FinalSafetyScore: 34,
+                LowestSafetyScore: 34,
+                Verdict: DetectionVerdict.Malicious,
+                Kpi: new DetectionReportKpiDto(34, 34, 45.0, 60.0, 120, 40, 20, 50, 600, 600, 10, false, false),
+                ExecutiveSummary: "Automated stress verification report with 120 virtualized findings.",
+                Sections: [new("Execution Overview", "Root setup spawned a deep process tree and dropped artifacts.")],
+                SummaryParagraphs: ["Automated stress verification report with 120 virtualized findings."],
+                CitedFindingIds: ["finding-000", "finding-001"],
+                RecommendedActions: ["Review process tree and extracted artifacts."])));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        viewModel.Inspector.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(500), TimeSpan.Zero);
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+        window.Show();
+
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. MotionStyleHost dynamically attaches/detaches motion styles when NoAnimations toggles.
+            int stylesCountWithMotion = window.Styles.Count;
+            Assert.True(MotionStyleHost.AreMotionStylesAttached(window));
+            viewModel.Settings.EnableAnimations = false;
+            PumpUi(window);
+            Assert.Contains("NoAnimations", window.Classes);
+            Assert.False(MotionStyleHost.AreMotionStylesAttached(window));
+            Assert.True(window.Styles.Count < stylesCountWithMotion);
+            viewModel.Settings.EnableAnimations = true;
+            PumpUi(window);
+            Assert.DoesNotContain("NoAnimations", window.Classes);
+            Assert.True(MotionStyleHost.AreMotionStylesAttached(window));
+            Assert.Equal(stylesCountWithMotion, window.Styles.Count);
+
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(
+                viewModel.Inspector.Sandboxes.Single(static s => s.SandboxId == ReviewSandboxId));
+            await WaitUntilAsync(() => viewModel.Inspector.ShowAnalysisActive, window);
+
+            // 2. Report tab virtualizes 120 findings via ViewportVirtualizedItemsControl inside ReportReadyScrollViewer.
+            viewModel.Inspector.SelectTabReportCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowReportReady, window);
+            PumpUi(window);
+
+            InspectorReportView reportView = FindSingleDescendant<InspectorReportView>(window);
+            ViewportVirtualizedItemsControl findingsControl = Assert.IsType<ViewportVirtualizedItemsControl>(
+                reportView.FindControl<ViewportVirtualizedItemsControl>("ReportFindingsList"));
+            ScrollViewer reportScroll = Assert.IsType<ScrollViewer>(
+                reportView.FindControl<ScrollViewer>("ReportReadyScrollViewer"));
+            Assert.Equal(120, viewModel.Inspector.FilteredReportFindings.Count);
+            List<Button> visibleCardsBefore = findingsControl
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(static b => b.Classes.Contains("FindingCard") && b.IsVisible)
+                .ToList();
+            Assert.InRange(visibleCardsBefore.Count, 1, 30);
+
+            CaptureIfRequested(window, screenshotDir, "perf-report-1160-light.png");
+
+            // Scroll down into findings list and verify realized range updates without realizing all 120 cards.
+            string expectedBottomFindingId = viewModel.Inspector.FilteredReportFindings[^1].FindingId;
+            reportScroll.Offset = new Vector(0, Math.Max(0, reportScroll.Extent.Height - reportScroll.Viewport.Height));
+            PumpUi(window);
+            List<Button> visibleCardsBottom = findingsControl
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(static b => b.Classes.Contains("FindingCard") && b.IsVisible)
+                .ToList();
+            Assert.InRange(visibleCardsBottom.Count, 1, 30);
+            Assert.Contains(
+                visibleCardsBottom,
+                b => b.DataContext is InspectorReportFindingRow row && row.FindingId == expectedBottomFindingId);
+
+            // Clicking a virtualized finding card opens the Detail Drawer.
+            var bottomRow = Assert.IsType<InspectorReportFindingRow>(visibleCardsBottom[^1].DataContext);
+            viewModel.Inspector.OpenReportFindingDetailCommand.Execute(bottomRow);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            PumpUi(window);
+
+            // Rule-layer filtering updates virtualized list cleanly.
+            viewModel.Inspector.SetReportRuleFilterCommand.Execute("ApiHook");
+            PumpUi(window);
+            Assert.Equal(30, viewModel.Inspector.FilteredReportFindings.Count);
+            viewModel.Inspector.SetReportRuleFilterCommand.Execute("All");
+            PumpUi(window);
+            Assert.Equal(120, viewModel.Inspector.FilteredReportFindings.Count);
+
+            // 3. Artifacts tab uses RecyclingListBox + UniformVirtualizingStackPanel and captures screenshots.
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.PagedArtifacts.Count == 500, window);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "perf-artifacts-1160-light.png");
+
+            // 4. ProcessTree tab (500 hierarchical rows) reuses containers across large jumps with ZERO logical/visual detaches.
+            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.PagedProcesses.Count == 500, window);
+            PumpUi(window);
+
+            window.Width = 1920;
+            window.Height = 1080;
+            PumpUi(window);
+
+            InspectorEventsProcessTableView procView = FindSingleDescendant<InspectorEventsProcessTableView>(window);
+            RecyclingListBox procList = Assert.IsType<RecyclingListBox>(procView.FindControl<ListBox>("ProcessItemsList"));
+            UniformVirtualizingStackPanel panel = Assert.IsType<UniformVirtualizingStackPanel>(procList.ItemsPanelRoot);
+            ScrollViewer procScroll = Assert.IsType<ScrollViewer>(procList.Scroll ?? procList.FindDescendantOfType<ScrollViewer>()!);
+
+            int initialRealized = panel.LastRealizedIndex - panel.FirstRealizedIndex + 1;
+            Assert.InRange(initialRealized, 10, 40);
+
+            CaptureIfRequested(window, screenshotDir, "perf-processtree-1920-light.png");
+
+            // Warm jump to populate full panel pool, then verify zero detaches and zero template rebuilds on jump 3000 -> 6000.
+            procScroll.Offset = new Vector(0, 3000);
+            PumpUi(window);
+
+            int logicalDetaches = 0;
+            int visualDetaches = 0;
+            var knownInnerRows = new HashSet<Border>(ReferenceEqualityComparer.Instance);
+            foreach (Border b in procList.GetVisualDescendants().OfType<Border>().Where(static b => b.Classes.Contains("InspectorRow")))
+            {
+                knownInnerRows.Add(b);
+                b.DetachedFromLogicalTree += (_, _) => logicalDetaches++;
+                b.DetachedFromVisualTree += (_, _) => visualDetaches++;
+            }
+
+            procScroll.Offset = new Vector(0, 6000);
+            PumpUi(window);
+
+            int rebuiltInnerRows = 0;
+            foreach (Border b in procList.GetVisualDescendants().OfType<Border>().Where(static b => b.Classes.Contains("InspectorRow")))
+            {
+                if (knownInnerRows.Add(b))
+                {
+                    rebuiltInnerRows++;
+                }
+            }
+
+            Assert.Equal(0, logicalDetaches);
+            Assert.Equal(0, visualDetaches);
+            Assert.Equal(0, rebuiltInnerRows);
+            Assert.True(panel.FirstRealizedIndex > 100);
+
+            // Row selection & CollapseAll/ExpandAll continue working cleanly after recycling.
+            InspectorProcessRow selectedProcRow = viewModel.Inspector.PagedProcesses[panel.FirstRealizedIndex];
+            viewModel.Inspector.SelectedProcessRow = selectedProcRow;
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.True(selectedProcRow.IsSelected);
+
+            viewModel.Inspector.CollapseAllProcessesCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.PagedProcesses.Count < 500);
+            viewModel.Inspector.ExpandAllProcessesCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(500, viewModel.Inspector.PagedProcesses.Count);
+
+            // Dark theme screenshots at 1920x1080 (ProcessTree + Detail Drawer & Report).
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "perf-processtree-drawer-1920-dark.png");
+
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            viewModel.Inspector.SelectTabReportCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "perf-report-1920-dark.png");
+
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "perf-artifacts-1920-dark.png");
+        }
+        finally
+        {
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             window.AllowExit = true;

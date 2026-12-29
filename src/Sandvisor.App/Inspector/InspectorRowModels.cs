@@ -700,7 +700,12 @@ public sealed partial class InspectorApiCategoryChip : ObservableObject
     }
 }
 
-public sealed partial class InspectorProcessRow : ObservableObject
+internal interface IInspectorSelectableRow
+{
+    bool IsSelected { get; set; }
+}
+
+public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSelectableRow
 {
     private readonly IReadOnlyList<TelemetrySecuritySignal> _signals;
 
@@ -758,6 +763,8 @@ public sealed partial class InspectorProcessRow : ObservableObject
     public bool HasCriticalSignal { get; private set; }
 
     public bool HasWarnSignal { get; private set; }
+
+    public bool HasSeverityBar => HasCriticalSignal || HasWarnSignal;
 
     private void RebuildSignalBadges()
     {
@@ -868,6 +875,8 @@ public sealed partial class InspectorProcessRow : ObservableObject
 
     public bool IsExpanded => HasChildren && !IsCollapsed;
 
+    public IconKind TreeToggleIcon => IsCollapsed ? IconKind.ChevronRight : IconKind.ChevronDown;
+
     public int HiddenDescendantCount { get; }
 
     public bool HasCollapsedDescendants => IsCollapsed && HiddenDescendantCount > 0;
@@ -954,7 +963,7 @@ public sealed partial class InspectorProcessRow : ObservableObject
     }
 }
 
-public sealed partial class InspectorArtifactRow : ObservableObject
+public sealed partial class InspectorArtifactRow : ObservableObject, IInspectorSelectableRow
 {
     public InspectorArtifactRow(TelemetryArtifactRecord item, bool sandboxHasDisk = true)
     {
@@ -1017,7 +1026,7 @@ public sealed partial class InspectorArtifactRow : ObservableObject
     }
 }
 
-public sealed partial class InspectorFileRow : ObservableObject
+public sealed partial class InspectorFileRow : ObservableObject, IInspectorSelectableRow
 {
     public InspectorFileRow(TelemetryFileEvent record, UnifiedBehaviorEventDto? unified = null)
     {
@@ -1119,7 +1128,7 @@ public sealed partial class InspectorFileRow : ObservableObject
     };
 }
 
-public sealed partial class InspectorRegistryRow : ObservableObject
+public sealed partial class InspectorRegistryRow : ObservableObject, IInspectorSelectableRow
 {
     public InspectorRegistryRow(TelemetryRegistryEvent record, UnifiedBehaviorEventDto? unified = null)
     {
@@ -1204,7 +1213,7 @@ public sealed partial class InspectorRegistryRow : ObservableObject
     }
 }
 
-public sealed partial class InspectorNetworkRow : ObservableObject
+public sealed partial class InspectorNetworkRow : ObservableObject, IInspectorSelectableRow
 {
     public InspectorNetworkRow(TelemetryNetworkEvent record, UnifiedBehaviorEventDto? unified = null)
     {
@@ -1328,7 +1337,7 @@ public sealed partial class InspectorNetworkRow : ObservableObject
     }
 }
 
-public sealed partial class InspectorApiRow : ObservableObject
+public sealed partial class InspectorApiRow : ObservableObject, IInspectorSelectableRow
 {
     public InspectorApiRow(TelemetryApiEvent record, Bitmap? iconBitmap = null, UnifiedBehaviorEventDto? unified = null)
     {
@@ -1415,6 +1424,8 @@ public sealed partial class InspectorApiRow : ObservableObject
     public bool IsCriticalRow => InspectorSignalTaxonomy.IsCriticalApiEvent(Record) || (UnifiedRecord?.IsFlagged == true && !IsSuspiciousCaller && !IsFailedResult);
 
     public bool IsWarnRow => !IsCriticalRow && (IsSuspiciousCaller || InspectorSignalTaxonomy.IsFlaggedApiEvent(Record));
+
+    public bool HasSeverityBar => IsCriticalRow || IsWarnRow;
 
     public bool IsWarnResult => IsSuspiciousCaller || IsFailedResult || IsCriticalRow;
 
@@ -1928,7 +1939,7 @@ public sealed partial class InspectorActiveFilterChip : ObservableObject
     public partial string LogicLabel { get; set; }
 }
 
-public sealed partial class InspectorSignalRow : ObservableObject
+public sealed partial class InspectorSignalRow : ObservableObject, IInspectorSelectableRow
 {
     public InspectorSignalRow(TelemetrySecuritySignal record, Bitmap? iconBitmap = null)
     {
@@ -2126,7 +2137,7 @@ public sealed partial class InspectorTimelineProcessRow : ObservableObject
     public partial bool IsSelected { get; set; }
 }
 
-public sealed partial class InspectorTimelineEventRow : ObservableObject
+public sealed partial class InspectorTimelineEventRow : ObservableObject, IInspectorSelectableRow
 {
     public InspectorTimelineEventRow(TimelineEventDto record)
     {
@@ -2162,6 +2173,8 @@ public sealed partial class InspectorTimelineEventRow : ObservableObject
     public bool IsDanger => Record.Severity >= TelemetrySignalSeverity.High;
 
     public bool IsWarn => Record.Severity == TelemetrySignalSeverity.Medium;
+
+    public bool HasSeverityBar => IsDanger || IsWarn;
 
     [ObservableProperty]
     public partial bool IsSelected { get; set; }

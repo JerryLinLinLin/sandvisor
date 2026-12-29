@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
@@ -57,17 +58,16 @@
       </Border>
     </Border>
 
-    <!-- Drawer Body -->
-    <ScrollViewer x:Name="DrawerScrollViewer"
-                  Grid.Row="2"
-                  HorizontalScrollBarVisibility="Disabled"
-                  VerticalScrollBarVisibility="Auto">
-      <Panel>
+    <!-- Drawer Body (Independent Scroll for Overview vs Virtualized Raw Records) -->
+    <Panel Grid.Row="2">
+      <ScrollViewer x:Name="DrawerScrollViewer"
+                    IsVisible="{Binding IsDrawerOverviewTab}"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
         <!-- Overview Tab Body -->
         <StackPanel x:Name="DrawerOverviewPanel"
                     Spacing="14"
-                    Margin="18,16,18,18"
-                    IsVisible="{Binding IsDrawerOverviewTab}">
+                    Margin="18,16,18,18">
         <SelectableTextBlock Text="{Binding SelectedDetail.Title, FallbackValue=''}"
                              FontSize="15"
                              FontWeight="SemiBold"
@@ -315,121 +315,131 @@
           </Border>
         </StackPanel>
         </StackPanel>
+      </ScrollViewer>
 
-        <!-- Lazy-Loaded Correlated Raw Records Tab Body -->
-        <StackPanel x:Name="DrawerRawRecordsPanel"
-                    Spacing="10"
+      <!-- Lazy-Loaded Correlated Raw Records Tab Body (Virtualized) -->
+      <Panel x:Name="DrawerRawRecordsPanel"
+             IsVisible="{Binding IsDrawerRawRecordsTab}">
+        <!-- Structured 3-Card Skeleton Placeholder (Delayed Anti-Flash Gate) -->
+        <StackPanel x:Name="DrawerEvidenceSkeleton"
+                    Classes="SkeletonGroup"
+                    Spacing="8"
                     Margin="18,16,18,18"
-                    IsVisible="{Binding IsDrawerRawRecordsTab}">
-          <!-- Structured 3-Card Skeleton Placeholder (Delayed Anti-Flash Gate) -->
-          <StackPanel x:Name="DrawerEvidenceSkeleton"
-                      Classes="SkeletonGroup"
-                      Spacing="8"
-                      IsVisible="{Binding ShowDrawerEvidenceSkeleton}">
-            <Border Background="{DynamicResource SubtleBgBrush}"
-                    BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1"
-                    CornerRadius="8"
-                    Padding="11,10">
-              <StackPanel Spacing="8">
-                <Grid ColumnDefinitions="Auto,*,Auto">
-                  <Border Grid.Column="0" Classes="SkeletonBlock" Width="46" Height="16" CornerRadius="4" />
-                  <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
-                </Grid>
-                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,28,0" />
-                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,64,0" />
-              </StackPanel>
-            </Border>
-            <Border Background="{DynamicResource SubtleBgBrush}"
-                    BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1"
-                    CornerRadius="8"
-                    Padding="11,10">
-              <StackPanel Spacing="8">
-                <Grid ColumnDefinitions="Auto,*,Auto">
-                  <Border Grid.Column="0" Classes="SkeletonBlock" Width="52" Height="16" CornerRadius="4" />
-                  <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
-                </Grid>
-                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,44,0" />
-                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,82,0" />
-              </StackPanel>
-            </Border>
-            <Border Background="{DynamicResource SubtleBgBrush}"
-                    BorderBrush="{DynamicResource LineBrush}"
-                    BorderThickness="1"
-                    CornerRadius="8"
-                    Padding="11,10">
-              <StackPanel Spacing="8">
-                <Grid ColumnDefinitions="Auto,*,Auto">
-                  <Border Grid.Column="0" Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" />
-                  <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
-                </Grid>
-                <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,18,0" />
-                <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,56,0" />
-              </StackPanel>
-            </Border>
-          </StackPanel>
-
-          <TextBlock Text="{Binding InspectorDrawerRawRecordsEmpty, Source={x:Static loc:Loc.Instance}}"
-                     FontSize="12.5"
-                     Foreground="{DynamicResource InkMutedBrush}"
-                     HorizontalAlignment="Center"
-                     Margin="0,18,0,0"
-                     IsVisible="{Binding ShowDrawerEvidenceEmpty}" />
-
-          <ItemsControl ItemsSource="{Binding DrawerEvidenceItems}"
-                        IsVisible="{Binding ShowDrawerEvidenceList}">
-            <ItemsControl.ItemTemplate>
-              <DataTemplate x:DataType="vm:InspectorDetailEvidenceItem">
-                <Border Background="{DynamicResource SubtleBgBrush}"
-                        BorderBrush="{DynamicResource LineBrush}"
-                        BorderThickness="1"
-                        CornerRadius="8"
-                        Padding="11,9"
-                        Margin="0,0,0,8">
-                  <StackPanel Spacing="6">
-                    <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="6">
-                      <Border Grid.Column="0"
-                              Classes="SourceTag"
-                              Classes.Accent="{Binding IsApiSource}">
-                        <TextBlock Text="{Binding SourceKind}"
-                                   FontFamily="{StaticResource MonoFontFamily}"
-                                   FontSize="10.5" />
-                      </Border>
-                      <TextBlock Grid.Column="1"
-                                 Text="{Binding SequenceLabel}"
-                                 FontFamily="{StaticResource MonoFontFamily}"
-                                 FontSize="11"
-                                 Foreground="{DynamicResource InkMutedBrush}"
-                                 VerticalAlignment="Center" />
-                      <TextBlock Grid.Column="3"
-                                 Text="{Binding TimeDisplay}"
-                                 FontFamily="{StaticResource MonoFontFamily}"
-                                 FontSize="11"
-                                 Foreground="{DynamicResource InkMutedBrush}"
-                                 VerticalAlignment="Center" />
-                    </Grid>
-                    <SelectableTextBlock Text="{Binding Summary}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11.5"
-                                         FontWeight="Medium"
-                                         Foreground="{DynamicResource InkBrush}"
-                                         TextWrapping="Wrap" />
-                    <SelectableTextBlock Text="{Binding Detail}"
-                                         FontFamily="{StaticResource MonoFontFamily}"
-                                         FontSize="11"
-                                         LineHeight="16"
-                                         Foreground="{DynamicResource InkSecondaryBrush}"
-                                         TextWrapping="Wrap"
-                                         IsVisible="{Binding HasDetail}" />
-                  </StackPanel>
-                </Border>
-              </DataTemplate>
-            </ItemsControl.ItemTemplate>
-          </ItemsControl>
+                    IsVisible="{Binding ShowDrawerEvidenceSkeleton}">
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="11,10">
+            <StackPanel Spacing="8">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Width="46" Height="16" CornerRadius="4" />
+                <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
+              </Grid>
+              <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,28,0" />
+              <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,64,0" />
+            </StackPanel>
+          </Border>
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="11,10">
+            <StackPanel Spacing="8">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Width="52" Height="16" CornerRadius="4" />
+                <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
+              </Grid>
+              <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,44,0" />
+              <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,82,0" />
+            </StackPanel>
+          </Border>
+          <Border Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="11,10">
+            <StackPanel Spacing="8">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <Border Grid.Column="0" Classes="SkeletonBlock" Width="42" Height="16" CornerRadius="4" />
+                <Border Grid.Column="2" Classes="SkeletonBlock" Width="56" Height="10" VerticalAlignment="Center" />
+              </Grid>
+              <Border Classes="SkeletonBlock" Height="11" HorizontalAlignment="Stretch" Margin="0,0,18,0" />
+              <Border Classes="SkeletonBlock" Height="10" HorizontalAlignment="Stretch" Margin="0,0,56,0" />
+            </StackPanel>
+          </Border>
         </StackPanel>
+
+        <TextBlock Text="{Binding InspectorDrawerRawRecordsEmpty, Source={x:Static loc:Loc.Instance}}"
+                   FontSize="12.5"
+                   Foreground="{DynamicResource InkMutedBrush}"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Top"
+                   Margin="18,34,18,18"
+                   IsVisible="{Binding ShowDrawerEvidenceEmpty}" />
+
+        <appControls:RecyclingListBox x:Name="DrawerEvidenceListBox"
+                                      Classes="VirtualizedFlatList"
+                                      Padding="18,16,18,18"
+                                      ItemsSource="{Binding DrawerEvidenceItems}"
+                                      IsVisible="{Binding ShowDrawerEvidenceList}"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                      ScrollViewer.VerticalScrollBarVisibility="Auto">
+          <ListBox.ItemsPanel>
+            <ItemsPanelTemplate>
+              <VirtualizingStackPanel CacheLength="0.25" />
+            </ItemsPanelTemplate>
+          </ListBox.ItemsPanel>
+          <ListBox.ItemTemplate>
+            <DataTemplate x:DataType="vm:InspectorDetailEvidenceItem">
+              <Border Background="{DynamicResource SubtleBgBrush}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="1"
+                      CornerRadius="8"
+                      Padding="11,9"
+                      Margin="0,0,0,8">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="6">
+                    <Border Grid.Column="0"
+                            Classes="SourceTag"
+                            Classes.Accent="{Binding IsApiSource}">
+                      <TextBlock Text="{Binding SourceKind}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="10.5" />
+                    </Border>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding SequenceLabel}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="3"
+                               Text="{Binding TimeDisplay}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="11"
+                               Foreground="{DynamicResource InkMutedBrush}"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                  <SelectableTextBlock Text="{Binding Summary}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11.5"
+                                       FontWeight="Medium"
+                                       Foreground="{DynamicResource InkBrush}"
+                                       TextWrapping="Wrap" />
+                  <SelectableTextBlock Text="{Binding Detail}"
+                                       FontFamily="{StaticResource MonoFontFamily}"
+                                       FontSize="11"
+                                       LineHeight="16"
+                                       Foreground="{DynamicResource InkSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       IsVisible="{Binding HasDetail}" />
+                </StackPanel>
+              </Border>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </appControls:RecyclingListBox>
       </Panel>
-    </ScrollViewer>
+    </Panel>
 
     <!-- Pinned Drawer Actions Footer -->
     <Border Grid.Row="3"

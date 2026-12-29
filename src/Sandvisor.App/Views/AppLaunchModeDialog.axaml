@@ -6,6 +6,10 @@
              x:Class="Sandvisor.App.Views.AppLaunchModeDialog"
              x:DataType="vm:AppsViewModel">
 
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+  </UserControl.Styles>
+
   <Border x:Name="AppLaunchModeCard"
           Classes="ModalCard"
           Focusable="True"

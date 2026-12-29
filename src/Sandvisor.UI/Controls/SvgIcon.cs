@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
@@ -105,6 +106,14 @@ public sealed class SvgIcon : Control
         TextElement.ForegroundProperty.AddOwner<SvgIcon>();
 
     private static readonly ConcurrentDictionary<IconKind, CompiledIcon> s_cache = new();
+    private static readonly ConditionalWeakTable<IBrush, CachedPenBucket> s_penCache = new();
+
+    private sealed class CachedPenBucket
+    {
+        public double LastThickness;
+        public Pen? LastPen;
+        public Dictionary<double, Pen>? Extra;
+    }
 
     static SvgIcon()
     {
@@ -171,7 +180,7 @@ public sealed class SvgIcon : Control
             return;
         }
 
-        var pen = new Pen(foreground, strokeThickness, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
+        Pen pen = GetOrCreatePen(foreground, strokeThickness);
         CompiledIcon icon = s_cache.GetOrAdd(kind, CompileIcon);
 
         double scale = size / 24.0;
@@ -197,6 +206,35 @@ public sealed class SvgIcon : Control
         {
             context.DrawGeometry(null, pen, icon.Paths[i]);
         }
+    }
+
+    private static Pen GetOrCreatePen(IBrush foreground, double strokeThickness)
+    {
+        CachedPenBucket bucket = s_penCache.GetOrCreateValue(foreground);
+        if (bucket.LastPen is not null && Math.Abs(bucket.LastThickness - strokeThickness) < 0.001)
+        {
+            return bucket.LastPen;
+        }
+
+        double rounded = Math.Round(strokeThickness, 3);
+        if (bucket.Extra is not null && bucket.Extra.TryGetValue(rounded, out Pen? existing))
+        {
+            bucket.LastThickness = rounded;
+            bucket.LastPen = existing;
+            return existing;
+        }
+
+        var created = new Pen(foreground, rounded, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
+        if (bucket.LastPen is not null)
+        {
+            bucket.Extra ??= new Dictionary<double, Pen>(4);
+            bucket.Extra[bucket.LastThickness] = bucket.LastPen;
+            bucket.Extra[rounded] = created;
+        }
+
+        bucket.LastThickness = rounded;
+        bucket.LastPen = created;
+        return created;
     }
 
     private static CompiledIcon CompileIcon(IconKind kind)

@@ -158,16 +158,17 @@
                  Foreground="{DynamicResource InkMutedBrush}"
                  Padding="8,24"
                  IsVisible="{Binding ShowNoPagedRegistry}" />
-      <ListBox x:Name="RegistryItemsList"
-               Classes="VirtualizedFlatList InspectorTableList"
-               ItemsSource="{Binding PagedRegistry}"
-               SelectedItem="{Binding SelectedRegistryRow, Mode=TwoWay}"
-               IsVisible="{Binding ShowPagedRegistryList}"
-               ScrollViewer.HorizontalScrollBarVisibility="Auto"
-               ScrollViewer.VerticalScrollBarVisibility="Auto">
+      <appControls:RecyclingListBox x:Name="RegistryItemsList"
+                                    Classes="VirtualizedFlatList InspectorTableList"
+                                    appControls:InspectorTableColumns.Layout="{Binding RegistryColumns}"
+                                    ItemsSource="{Binding PagedRegistry}"
+                                    SelectedItem="{Binding SelectedRegistryRow, Mode=TwoWay}"
+                                    IsVisible="{Binding ShowPagedRegistryList}"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto">
         <ListBox.ItemsPanel>
           <ItemsPanelTemplate>
-            <VirtualizingStackPanel CacheLength="1.0" />
+            <appControls:UniformVirtualizingStackPanel ItemHeight="38" BufferItemCount="4" />
           </ItemsPanelTemplate>
         </ListBox.ItemsPanel>
         <ListBox.ItemTemplate>
@@ -175,80 +176,56 @@
             <Border Classes="InspectorRow"
                     Classes.Selected="{Binding IsSelected}"
                     Height="38"
-                    Padding="10,0"
-                    MinWidth="{Binding #RegistryTableHost.Bounds.Width}">
-              <StackPanel Orientation="Horizontal">
-                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col0}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding SequenceText}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col1}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Classes="MonoMeta"
-                             Text="{Binding TimeText}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col2}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Text="{Binding ActionDisplay}"
-                             FontSize="12.5"
+                    Padding="0">
+              <appControls:InspectorTableRowPanel>
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding SequenceText}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Classes="MonoMeta"
+                           Text="{Binding TimeText}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <TextBlock Text="{Binding ActionDisplay}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                  <Ellipse Grid.Column="0"
+                           Classes="StatusDot Warn"
+                           Margin="0,0,7,0"
+                           IsVisible="{Binding IsPersistence}"
+                           VerticalAlignment="Center"
+                           ToolTip.Tip="{Binding InspectorFilterPersistence, Source={x:Static loc:Loc.Instance}}" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding DisplayKeyPath}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
                              Foreground="{DynamicResource InkBrush}"
                              TextTrimming="CharacterEllipsis"
                              VerticalAlignment="Center" />
+                </Grid>
+                <TextBlock Text="{Binding ProcessDisplay}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Border Classes="SourceTag"
+                        Classes.Accent="{Binding IsDualSource}"
+                        Padding="5,1"
+                        ClipToBounds="True"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center">
+                  <TextBlock Text="{Binding SourceBadgeText}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="10" />
                 </Border>
-                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col3}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
-                    <Ellipse Grid.Column="0"
-                             Classes="StatusDot Warn"
-                             Margin="0,0,7,0"
-                             IsVisible="{Binding IsPersistence}"
-                             VerticalAlignment="Center"
-                             ToolTip.Tip="{Binding InspectorFilterPersistence, Source={x:Static loc:Loc.Instance}}" />
-                    <TextBlock Grid.Column="1"
-                               Text="{Binding DisplayKeyPath}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="12"
-                               Foreground="{DynamicResource InkBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Grid>
-                </Border>
-                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col4}"
-                        Padding="0,0,10,0"
-                        ClipToBounds="True">
-                  <TextBlock Text="{Binding ProcessDisplay}"
-                             FontSize="12.5"
-                             Foreground="{DynamicResource InkSecondaryBrush}"
-                             TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" />
-                </Border>
-                <Border Width="{Binding #RegistryTableRoot.((vm:InspectorViewModel)DataContext).RegistryColumns.Col5}"
-                        Padding="0,0,6,0"
-                        ClipToBounds="True">
-                  <Border Classes="SourceTag"
-                          Classes.Accent="{Binding IsDualSource}"
-                          Padding="5,1"
-                          HorizontalAlignment="Left"
-                          VerticalAlignment="Center">
-                    <TextBlock Text="{Binding SourceBadgeText}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="10" />
-                  </Border>
-                </Border>
-              </StackPanel>
+              </appControls:InspectorTableRowPanel>
             </Border>
           </DataTemplate>
         </ListBox.ItemTemplate>
-      </ListBox>
+      </appControls:RecyclingListBox>
     </Panel>
   </Grid>
 </UserControl>

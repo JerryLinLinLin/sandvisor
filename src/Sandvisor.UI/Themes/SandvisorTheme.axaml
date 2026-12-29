@@ -11,5 +11,4 @@
   <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/ListsAndCards.axaml" />
   <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/Overlays.axaml" />
   <StyleInclude Source="avares://Sandvisor.UI/Themes/Controls/Menus.axaml" />
-  <StyleInclude Source="avares://Sandvisor.UI/Themes/Motion.axaml" />
 </Styles>

@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:det="clr-namespace:Sandvisor.Core.Detection;assembly=Sandvisor.Core"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
@@ -539,31 +540,29 @@
                      VerticalAlignment="Center" />
         </Grid>
 
-        <!-- Clean R1 Single-Tag Finding Cards -->
-        <ItemsControl ItemsSource="{Binding FilteredReportFindings}"
-                      IsVisible="{Binding HasReportFindings}">
-          <ItemsControl.ItemTemplate>
+        <!-- Clean R1 Single-Tag Finding Cards (Viewport-Virtualized Inside Outer ReportReadyScrollViewer) -->
+        <appControls:ViewportVirtualizedItemsControl x:Name="ReportFindingsList"
+                                                     ItemsSource="{Binding FilteredReportFindings}"
+                                                     ItemHeight="68"
+                                                     BufferItemCount="4"
+                                                     IsVisible="{Binding HasReportFindings}">
+          <appControls:ViewportVirtualizedItemsControl.ItemTemplate>
             <DataTemplate x:DataType="vm:InspectorReportFindingRow">
               <Button Classes="FindingCard"
+                      Height="60"
                       Margin="0,0,0,8"
                       Command="{Binding #ReportRoot.((vm:InspectorViewModel)DataContext).OpenReportFindingDetailCommand}"
                       CommandParameter="{Binding}">
                 <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
-                  <Panel Grid.Column="0" VerticalAlignment="Top" Margin="0,2,0,0">
-                    <controls:SvgIcon Kind="{Binding Icon}"
-                                      IconSize="16"
-                                      Foreground="{DynamicResource DangerBrush}"
-                                      IsVisible="{Binding IsDanger}" />
-                    <controls:SvgIcon Kind="{Binding Icon}"
-                                      IconSize="16"
-                                      Foreground="{DynamicResource DotWarnBrush}"
-                                      IsVisible="{Binding IsWarn}" />
-                    <controls:SvgIcon Kind="{Binding Icon}"
-                                      IconSize="16"
-                                      Foreground="{DynamicResource DotOnBrush}"
-                                      IsVisible="{Binding IsNeutral}" />
-                  </Panel>
-                  <StackPanel Grid.Column="1" Spacing="2">
+                  <controls:SvgIcon Grid.Column="0"
+                                    Classes="FindingSeverityIcon"
+                                    Classes.Danger="{Binding IsDanger}"
+                                    Classes.Warn="{Binding IsWarn}"
+                                    Kind="{Binding Icon}"
+                                    IconSize="16"
+                                    VerticalAlignment="Top"
+                                    Margin="0,2,0,0" />
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                       <TextBlock Text="{Binding Title}"
                                  FontSize="13"
@@ -599,8 +598,8 @@
                 </Grid>
               </Button>
             </DataTemplate>
-          </ItemsControl.ItemTemplate>
-        </ItemsControl>
+          </appControls:ViewportVirtualizedItemsControl.ItemTemplate>
+        </appControls:ViewportVirtualizedItemsControl>
 
         <!-- Quiet P2 Telemetry Integrity Metadata Footer -->
         <Border Padding="0,10,0,0"

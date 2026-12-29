@@ -287,16 +287,17 @@
                    Padding="8,24"
                    IsVisible="{Binding ShowNoPagedArtifacts}" />
 
-        <ListBox x:Name="ArtifactItemsList"
-                 Classes="VirtualizedFlatList InspectorTableList"
-                 ItemsSource="{Binding PagedArtifacts}"
-                 SelectedItem="{Binding SelectedArtifactRow, Mode=TwoWay}"
-                 IsVisible="{Binding ShowPagedArtifactsList}"
-                 ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                 ScrollViewer.VerticalScrollBarVisibility="Auto">
+        <appControls:RecyclingListBox x:Name="ArtifactItemsList"
+                                      Classes="VirtualizedFlatList InspectorTableList"
+                                      appControls:InspectorTableColumns.Layout="{Binding ArtifactColumns}"
+                                      ItemsSource="{Binding PagedArtifacts}"
+                                      SelectedItem="{Binding SelectedArtifactRow, Mode=TwoWay}"
+                                      IsVisible="{Binding ShowPagedArtifactsList}"
+                                      ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                      ScrollViewer.VerticalScrollBarVisibility="Auto">
           <ListBox.ItemsPanel>
             <ItemsPanelTemplate>
-              <VirtualizingStackPanel CacheLength="1.0" />
+              <appControls:UniformVirtualizingStackPanel ItemHeight="38" BufferItemCount="4" />
             </ItemsPanelTemplate>
           </ListBox.ItemsPanel>
           <ListBox.ItemTemplate>
@@ -304,85 +305,60 @@
               <Border Classes="InspectorRow"
                       Classes.Selected="{Binding IsSelected}"
                       Height="38"
-                      Padding="10,0"
-                      MinWidth="{Binding #ArtifactTableHost.Bounds.Width}">
-                <StackPanel Orientation="Horizontal">
-                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col0}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
-                      <TextBlock Grid.Column="0"
-                                 Text="{Binding FileName}"
-                                 FontSize="13"
-                                 FontWeight="Medium"
-                                 Foreground="{DynamicResource InkBrush}"
-                                 TextTrimming="CharacterEllipsis"
-                                 VerticalAlignment="Center" />
-                      <Border Grid.Column="1"
-                              Classes="ProvenanceBadge Info"
-                              Margin="6,0,0,0"
-                              VerticalAlignment="Center"
-                              IsVisible="{Binding IsMemoryCapture}">
-                        <TextBlock Text="{Binding InspectorArtifactMemoryCaptureBadge, Source={x:Static loc:Loc.Instance}}"
-                                   FontSize="10.5"
-                                   FontWeight="Medium" />
-                      </Border>
-                    </Grid>
-                  </Border>
-                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col1}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding Path}"
-                               FontFamily="{StaticResource MonoFontFamily}"
-                               FontSize="12"
-                               Foreground="{DynamicResource InkSecondaryBrush}"
+                      Padding="0">
+                <appControls:InspectorTableRowPanel LastCellRightPadding="4">
+                  <Grid ColumnDefinitions="*,Auto" ClipToBounds="True" VerticalAlignment="Center">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding FileName}"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource InkBrush}"
                                TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col2}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding ProcessDisplay}"
-                               FontSize="12.5"
-                               Foreground="{DynamicResource InkSecondaryBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col3}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Classes="MonoMeta"
-                               Text="{Binding SizeText}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col4}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Classes="MonoMeta"
-                               Text="{Binding LastWriteText}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ArtifactColumns.Col5}"
-                          Padding="0,0,4,0"
-                          ClipToBounds="True">
-                    <Button Classes="BtnSecondary Compact"
-                            Height="26"
-                            Padding="10,0"
-                            HorizontalAlignment="Left"
+                    <Border Grid.Column="1"
+                            Classes="ProvenanceBadge Info"
+                            Margin="6,0,0,0"
                             VerticalAlignment="Center"
-                            Command="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ExtractSingleArtifactRowCommand}"
-                            CommandParameter="{Binding}"
-                            ToolTip.Tip="{Binding ExtractButtonTooltip}"
-                            ToolTip.ShowOnDisabled="True"
-                            Content="{Binding InspectorArtifactExtractButton, Source={x:Static loc:Loc.Instance}}" />
-                  </Border>
-                </StackPanel>
+                            IsVisible="{Binding IsMemoryCapture}">
+                      <TextBlock Text="{Binding InspectorArtifactMemoryCaptureBadge, Source={x:Static loc:Loc.Instance}}"
+                                 FontSize="10.5"
+                                 FontWeight="Medium" />
+                    </Border>
+                  </Grid>
+                  <TextBlock Text="{Binding Path}"
+                             FontFamily="{StaticResource MonoFontFamily}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding ProcessDisplay}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding SizeText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding LastWriteText}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <Button Classes="BtnSecondary Compact NoRowTransition"
+                          Height="26"
+                          Padding="10,0"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Center"
+                          Command="{Binding #ArtifactsRoot.((vm:InspectorViewModel)DataContext).ExtractSingleArtifactRowCommand}"
+                          CommandParameter="{Binding}"
+                          ToolTip.Tip="{Binding ExtractButtonTooltip}"
+                          ToolTip.ShowOnDisabled="True"
+                          Content="{Binding InspectorArtifactExtractButton, Source={x:Static loc:Loc.Instance}}" />
+                </appControls:InspectorTableRowPanel>
               </Border>
             </DataTemplate>
           </ListBox.ItemTemplate>
-        </ListBox>
+        </appControls:RecyclingListBox>
       </Panel>
     </Grid>
   </Grid>

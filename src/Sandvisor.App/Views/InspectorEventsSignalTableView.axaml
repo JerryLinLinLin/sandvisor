@@ -182,16 +182,17 @@
                  Foreground="{DynamicResource InkMutedBrush}"
                  Padding="8,24"
                  IsVisible="{Binding ShowNoPagedSignals}" />
-      <ListBox x:Name="SignalItemsList"
-               Classes="VirtualizedFlatList InspectorTableList"
-               ItemsSource="{Binding PagedSignals}"
-               SelectedItem="{Binding SelectedSignalRow, Mode=TwoWay}"
-               IsVisible="{Binding ShowPagedSignalsList}"
-               ScrollViewer.HorizontalScrollBarVisibility="Auto"
-               ScrollViewer.VerticalScrollBarVisibility="Auto">
+      <appControls:RecyclingListBox x:Name="SignalItemsList"
+                                    Classes="VirtualizedFlatList InspectorTableList"
+                                    appControls:InspectorTableColumns.Layout="{Binding SignalColumns}"
+                                    ItemsSource="{Binding PagedSignals}"
+                                    SelectedItem="{Binding SelectedSignalRow, Mode=TwoWay}"
+                                    IsVisible="{Binding ShowPagedSignalsList}"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto">
         <ListBox.ItemsPanel>
           <ItemsPanelTemplate>
-            <VirtualizingStackPanel CacheLength="1.0" />
+            <appControls:UniformVirtualizingStackPanel ItemHeight="38" BufferItemCount="4" />
           </ItemsPanelTemplate>
         </ListBox.ItemsPanel>
         <ListBox.ItemTemplate>
@@ -199,123 +200,85 @@
             <Border Classes="InspectorRow"
                     Classes.Selected="{Binding IsSelected}"
                     Height="38"
-                    Padding="0"
-                    MinWidth="{Binding #SignalTableHost.Bounds.Width}">
+                    Padding="0">
               <Panel>
-                <Border Classes="RowSeverityBar Danger" IsVisible="{Binding IsDangerRow}" />
-                <Border Classes="RowSeverityBar Warn" IsVisible="{Binding IsWarnRow}" />
-                <StackPanel Orientation="Horizontal" Margin="10,0">
-                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col0}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Classes="MonoMeta"
-                               Text="{Binding TimestampDisplay}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col1}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center" ClipToBounds="True">
-                      <Ellipse Grid.Column="0"
-                               Classes="StatusDot"
+                <Border Classes="RowSeverityBar"
+                        Classes.Danger="{Binding IsDangerRow}"
+                        Classes.Warn="{Binding IsWarnRow}"
+                        IsVisible="{Binding !IsNeutralRow}" />
+                <appControls:InspectorTableRowPanel>
+                  <TextBlock Classes="MonoMeta"
+                             Text="{Binding TimestampDisplay}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Center" ClipToBounds="True">
+                    <Ellipse Grid.Column="0"
+                             Classes="StatusDot"
+                             Classes.Danger="{Binding IsDangerRow}"
+                             Classes.Warn="{Binding IsWarnRow}"
+                             Classes.Off="{Binding IsNeutralRow}"
+                             Margin="0,0,6,0"
+                             VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="1"
+                               Classes="CellSeverity"
                                Classes.Danger="{Binding IsDangerRow}"
                                Classes.Warn="{Binding IsWarnRow}"
-                               Classes.Off="{Binding IsNeutralRow}"
-                               Margin="0,0,6,0"
-                               VerticalAlignment="Center" />
-                      <Panel Grid.Column="1" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding SeverityDisplay}"
-                                   FontSize="12"
-                                   FontWeight="Medium"
-                                   Foreground="{DynamicResource DangerBrush}"
-                                   TextTrimming="CharacterEllipsis"
-                                   IsVisible="{Binding IsDangerRow}" />
-                        <TextBlock Text="{Binding SeverityDisplay}"
-                                   FontSize="12"
-                                   FontWeight="Medium"
-                                   Foreground="{DynamicResource DotWarnBrush}"
-                                   TextTrimming="CharacterEllipsis"
-                                   IsVisible="{Binding IsWarnRow}" />
-                        <TextBlock Text="{Binding SeverityDisplay}"
-                                   FontSize="12"
-                                   Foreground="{DynamicResource InkSecondaryBrush}"
-                                   TextTrimming="CharacterEllipsis"
-                                   IsVisible="{Binding IsNeutralRow}" />
-                      </Panel>
-                    </Grid>
-                  </Border>
-                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col2}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding SignalDisplay}"
-                               FontSize="12.5"
-                               FontWeight="Medium"
-                               Foreground="{DynamicResource InkBrush}"
+                               Text="{Binding SeverityDisplay}"
                                TextTrimming="CharacterEllipsis"
-                               ToolTip.Tip="{Binding SignalCode}"
                                VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col3}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding CategoryDisplay}"
+                  </Grid>
+                  <TextBlock Text="{Binding SignalDisplay}"
+                             FontSize="12.5"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             ToolTip.Tip="{Binding SignalCode}"
+                             VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding CategoryDisplay}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding Summary}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkBrush}"
+                             TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" />
+                  <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
+                    <Panel Grid.Column="0" Width="16" Height="16" Margin="0,0,7,0" VerticalAlignment="Center">
+                      <Image Source="{Binding IconBitmap}"
+                             Width="16"
+                             Height="16"
+                             Stretch="Uniform"
+                             RenderOptions.BitmapInterpolationMode="HighQuality"
+                             IsVisible="{Binding HasIcon}" />
+                      <controls:SvgIcon Kind="Box"
+                                        IconSize="14"
+                                        Foreground="{DynamicResource InkMutedBrush}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        IsVisible="{Binding HasNoIcon}" />
+                    </Panel>
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding ProcessDisplay}"
                                FontSize="12.5"
                                Foreground="{DynamicResource InkSecondaryBrush}"
                                TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center" />
+                  </Grid>
+                  <Border Classes="SourceTag"
+                          Classes.Accent="{Binding IsHostVerified}"
+                          ClipToBounds="True"
+                          HorizontalAlignment="Left"
+                          VerticalAlignment="Center">
+                    <TextBlock Text="{Binding TrustDisplay}" />
                   </Border>
-                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col4}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <TextBlock Text="{Binding Summary}"
-                               FontSize="12.5"
-                               Foreground="{DynamicResource InkBrush}"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                  </Border>
-                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col5}"
-                          Padding="0,0,10,0"
-                          ClipToBounds="True">
-                    <Grid ColumnDefinitions="Auto,*" ClipToBounds="True" VerticalAlignment="Center">
-                      <Panel Grid.Column="0" Width="16" Height="16" Margin="0,0,7,0" VerticalAlignment="Center">
-                        <Image Source="{Binding IconBitmap}"
-                               Width="16"
-                               Height="16"
-                               Stretch="Uniform"
-                               RenderOptions.BitmapInterpolationMode="HighQuality"
-                               IsVisible="{Binding HasIcon}" />
-                        <controls:SvgIcon Kind="Box"
-                                          IconSize="14"
-                                          Foreground="{DynamicResource InkMutedBrush}"
-                                          HorizontalAlignment="Center"
-                                          VerticalAlignment="Center"
-                                          IsVisible="{Binding HasNoIcon}" />
-                      </Panel>
-                      <TextBlock Grid.Column="1"
-                                 Text="{Binding ProcessDisplay}"
-                                 FontSize="12.5"
-                                 Foreground="{DynamicResource InkSecondaryBrush}"
-                                 TextTrimming="CharacterEllipsis"
-                                 VerticalAlignment="Center" />
-                    </Grid>
-                  </Border>
-                  <Border Width="{Binding #SignalTableRoot.((vm:InspectorViewModel)DataContext).SignalColumns.Col6}"
-                          Padding="0,0,6,0"
-                          ClipToBounds="True">
-                    <Border Classes="SourceTag"
-                            Classes.Accent="{Binding IsHostVerified}"
-                            HorizontalAlignment="Left"
-                            VerticalAlignment="Center">
-                      <TextBlock Text="{Binding TrustDisplay}" />
-                    </Border>
-                  </Border>
-                </StackPanel>
+                </appControls:InspectorTableRowPanel>
               </Panel>
             </Border>
           </DataTemplate>
         </ListBox.ItemTemplate>
-      </ListBox>
+      </appControls:RecyclingListBox>
     </Panel>
   </Grid>
 </UserControl>

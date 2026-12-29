@@ -154,7 +154,6 @@ public sealed partial class InspectorViewModel
         _syncingListSelection = true;
         try
         {
-            PagedProcesses.Clear();
             _processParentKeys.Clear();
 
             int? locatedVisibleIndex = null;
@@ -163,7 +162,9 @@ public sealed partial class InspectorViewModel
 
             if (_rawProcessPageItems.Count == 0)
             {
+                PagedProcesses.Clear();
                 SelectedProcessRow = null;
+                SyncActiveHighlightedRowAfterReplace<InspectorProcessRow>(null);
                 OnPropertyChanged(nameof(HasPagedProcesses));
                 OnPropertyChanged(nameof(HasNoPagedProcesses));
                 OnPropertyChanged(nameof(ShowPagedProcessesList));
@@ -174,12 +175,18 @@ public sealed partial class InspectorViewModel
 
             if (!_isProcessTreeHierarchical || IsProcessSignalsOnly)
             {
+                var flatRows = new List<InspectorProcessRow>(_rawProcessPageItems.Count);
                 for (int i = 0; i < _rawProcessPageItems.Count; i++)
                 {
                     TelemetryProcessRecord proc = _rawProcessPageItems[i];
                     IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
                     string itemKey = GetProcessItemKey(proc);
                     Bitmap? icon = _iconCache.TryGet(proc.ImagePath);
+                    bool matchesLocate = locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value);
+                    bool isSelected = matchedSelected is null
+                        && (locateKey.HasValue
+                            ? matchesLocate
+                            : string.Equals(itemKey, activeSelectionKey, StringComparison.Ordinal));
                     var row = new InspectorProcessRow(
                         record: proc,
                         depth: 0,
@@ -188,24 +195,26 @@ public sealed partial class InspectorViewModel
                         showTreeToggleSlot: false,
                         signals: procSignals)
                     {
-                        IsSelected = string.Equals(itemKey, activeSelectionKey, StringComparison.Ordinal)
-                            || (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value)),
+                        IsSelected = isSelected,
                     };
 
-                    if (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value) && !locatedVisibleIndex.HasValue)
+                    if (matchesLocate && !locatedVisibleIndex.HasValue)
                     {
-                        locatedVisibleIndex = PagedProcesses.Count;
+                        locatedVisibleIndex = flatRows.Count;
                     }
 
-                    if (matchedSelected is null && row.IsSelected)
+                    if (isSelected)
                     {
                         matchedSelected = row;
                     }
 
-                    PagedProcesses.Add(row);
+                    flatRows.Add(row);
                 }
 
+                PagedProcesses.ReplaceAll(flatRows);
                 SelectedProcessRow = matchedSelected;
+                SyncActiveHighlightedRowAfterReplace(matchedSelected);
+
                 OnPropertyChanged(nameof(HasPagedProcesses));
                 OnPropertyChanged(nameof(HasNoPagedProcesses));
                 OnPropertyChanged(nameof(ShowPagedProcessesList));
@@ -288,6 +297,7 @@ public sealed partial class InspectorViewModel
             }
 
             HashSet<string> visited = new(StringComparer.Ordinal);
+            var treeRows = new List<InspectorProcessRow>(_rawProcessPageItems.Count);
 
             void Walk(string key, int depth, bool isLastSibling, ulong ancestorMask)
             {
@@ -302,6 +312,11 @@ public sealed partial class InspectorViewModel
 
                 Bitmap? icon = _iconCache.TryGet(proc.ImagePath);
                 IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
+                bool matchesLocate = locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value);
+                bool isSelected = matchedSelected is null
+                    && (locateKey.HasValue
+                        ? matchesLocate
+                        : string.Equals(key, activeSelectionKey, StringComparison.Ordinal));
                 var row = new InspectorProcessRow(
                     record: proc,
                     depth: depth,
@@ -315,20 +330,20 @@ public sealed partial class InspectorViewModel
                     showTreeToggleSlot: anyParentExists,
                     signals: procSignals)
                 {
-                    IsSelected = string.Equals(key, activeSelectionKey, StringComparison.Ordinal),
+                    IsSelected = isSelected,
                 };
 
-                if (locateKey.HasValue && MatchesProcessLocateKey(proc, locateKey.Value) && !locatedVisibleIndex.HasValue)
+                if (matchesLocate && !locatedVisibleIndex.HasValue)
                 {
-                    locatedVisibleIndex = PagedProcesses.Count;
+                    locatedVisibleIndex = treeRows.Count;
                 }
 
-                if (matchedSelected is null && row.IsSelected)
+                if (isSelected)
                 {
                     matchedSelected = row;
                 }
 
-                PagedProcesses.Add(row);
+                treeRows.Add(row);
 
                 if (!hasChildren || kids is null)
                 {
@@ -368,7 +383,9 @@ public sealed partial class InspectorViewModel
                 }
             }
 
+            PagedProcesses.ReplaceAll(treeRows);
             SelectedProcessRow = matchedSelected;
+            SyncActiveHighlightedRowAfterReplace(matchedSelected);
             OnPropertyChanged(nameof(HasPagedProcesses));
             OnPropertyChanged(nameof(HasNoPagedProcesses));
             OnPropertyChanged(nameof(ShowPagedProcessesList));

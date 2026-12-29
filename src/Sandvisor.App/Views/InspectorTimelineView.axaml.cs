@@ -16,7 +16,6 @@ public sealed partial class InspectorTimelineView : UserControl
     private InspectorViewModel? _wiredViewModel;
     private ScrollViewer? _ganttScrollViewer;
     private double _lastTrackRightInset = BaseTrackRightMargin;
-    private bool _isLayoutUpdatedSubscribed;
     private int? _pendingScrollEventRowIndex;
 
     public InspectorTimelineView()
@@ -36,6 +35,8 @@ public sealed partial class InspectorTimelineView : UserControl
         TimelineDensityStrip.OverviewResetRequested += OnOverviewResetRequested;
 
         TimelineProcessListBox.TemplateApplied += OnGanttListTemplateApplied;
+        TimelineProcessListBox.SizeChanged += OnGanttListSizeChanged;
+        TimelineProcessListBox.PropertyChanged += OnGanttListPropertyChanged;
         TimelineWorkspaceGrid.PropertyChanged += OnTimelineEventsListPropertyChanged;
         TimelineEventsListBox.PropertyChanged += OnTimelineEventsListPropertyChanged;
     }
@@ -43,23 +44,14 @@ public sealed partial class InspectorTimelineView : UserControl
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
-        if (!_isLayoutUpdatedSubscribed)
-        {
-            TimelineProcessListBox.LayoutUpdated += OnGanttListLayoutUpdated;
-            _isLayoutUpdatedSubscribed = true;
-        }
+        AttachGanttScrollViewer(TimelineProcessListBox.FindDescendantOfType<ScrollViewer>());
+        SyncTrackRightInset();
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        if (_isLayoutUpdatedSubscribed)
-        {
-            TimelineProcessListBox.LayoutUpdated -= OnGanttListLayoutUpdated;
-            _isLayoutUpdatedSubscribed = false;
-        }
-
         _pendingScrollEventRowIndex = null;
-        _ganttScrollViewer = null;
+        DetachGanttScrollViewer();
         base.OnDetachedFromVisualTree(e);
     }
 
@@ -81,13 +73,53 @@ public sealed partial class InspectorTimelineView : UserControl
 
     private void OnGanttListTemplateApplied(object? sender, TemplateAppliedEventArgs e)
     {
-        _ganttScrollViewer = e.NameScope.Find<ScrollViewer>("PART_ScrollViewer");
+        AttachGanttScrollViewer(e.NameScope.Find<ScrollViewer>("PART_ScrollViewer"));
         SyncTrackRightInset();
     }
 
-    private void OnGanttListLayoutUpdated(object? sender, EventArgs e)
+    private void AttachGanttScrollViewer(ScrollViewer? scrollViewer)
+    {
+        if (ReferenceEquals(_ganttScrollViewer, scrollViewer))
+        {
+            return;
+        }
+
+        DetachGanttScrollViewer();
+        _ganttScrollViewer = scrollViewer;
+        if (_ganttScrollViewer is not null)
+        {
+            _ganttScrollViewer.PropertyChanged += OnGanttScrollViewerPropertyChanged;
+        }
+    }
+
+    private void DetachGanttScrollViewer()
+    {
+        if (_ganttScrollViewer is not null)
+        {
+            _ganttScrollViewer.PropertyChanged -= OnGanttScrollViewerPropertyChanged;
+            _ganttScrollViewer = null;
+        }
+    }
+
+    private void OnGanttListSizeChanged(object? sender, SizeChangedEventArgs e)
     {
         SyncTrackRightInset();
+    }
+
+    private void OnGanttListPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Visual.IsVisibleProperty)
+        {
+            SyncTrackRightInset();
+        }
+    }
+
+    private void OnGanttScrollViewerPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == ScrollViewer.ViewportProperty || e.Property == ScrollViewer.ExtentProperty)
+        {
+            SyncTrackRightInset();
+        }
     }
 
     private void SyncTrackRightInset()
@@ -95,7 +127,11 @@ public sealed partial class InspectorTimelineView : UserControl
         double scrollbarWidth = 0.0;
         if (TimelineProcessListBox.IsVisible && TimelineProcessListBox.Bounds.Width > 0.0)
         {
-            _ganttScrollViewer ??= TimelineProcessListBox.FindDescendantOfType<ScrollViewer>();
+            if (_ganttScrollViewer is null)
+            {
+                AttachGanttScrollViewer(TimelineProcessListBox.FindDescendantOfType<ScrollViewer>());
+            }
+
             if (_ganttScrollViewer is not null && _ganttScrollViewer.Viewport.Width > 0.0)
             {
                 double diff = TimelineProcessListBox.Bounds.Width - _ganttScrollViewer.Viewport.Width;

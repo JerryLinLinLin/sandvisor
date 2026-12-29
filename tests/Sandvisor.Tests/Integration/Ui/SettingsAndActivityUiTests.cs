@@ -1068,7 +1068,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             ActivityView activityView = FindSingleDescendant<ActivityView>(window);
-            ListBox activityListBox = Assert.IsType<ListBox>(activityView.FindControl<ListBox>("ActivityListBox"));
+            ListBox activityListBox = Assert.IsAssignableFrom<ListBox>(activityView.FindControl<ListBox>("ActivityListBox"));
 
             // 1. Standalone status dots before titles are completely removed from Activity rows.
             Assert.DoesNotContain(
@@ -1982,7 +1982,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             // 3. Scroll down near bottom of ActivityListBox -> triggers automatic scroll lazy load!
             ActivityView activityView = FindSingleDescendant<ActivityView>(window);
-            ListBox activityListBox = Assert.IsType<ListBox>(activityView.FindControl<ListBox>("ActivityListBox"));
+            ListBox activityListBox = Assert.IsAssignableFrom<ListBox>(activityView.FindControl<ListBox>("ActivityListBox"));
             ScrollViewer activityScroll = activityListBox.Scroll as ScrollViewer
                 ?? activityListBox.GetVisualDescendants().OfType<ScrollViewer>().First();
 

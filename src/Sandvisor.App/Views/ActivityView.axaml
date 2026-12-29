@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
@@ -155,20 +156,20 @@
         <Grid RowDefinitions="*,Auto"
               IsVisible="{Binding ShowActivityList}"
               VerticalAlignment="Stretch">
-          <ListBox x:Name="ActivityListBox"
-                   Grid.Row="0"
-                   Classes="VirtualizedFlatList"
-                   ItemsSource="{Binding VisibleEntries}"
-                   SelectionMode="Single"
-                   Background="Transparent"
-                   BorderThickness="0"
-                   Padding="0"
-                   ContextRequested="OnActivityListContextRequested"
-                   ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                   ScrollViewer.VerticalScrollBarVisibility="Auto">
+          <appControls:RecyclingListBox x:Name="ActivityListBox"
+                                        Grid.Row="0"
+                                        Classes="VirtualizedFlatList"
+                                        ItemsSource="{Binding VisibleEntries}"
+                                        SelectionMode="Single"
+                                        Background="Transparent"
+                                        BorderThickness="0"
+                                        Padding="0"
+                                        ContextRequested="OnActivityListContextRequested"
+                                        ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                        ScrollViewer.VerticalScrollBarVisibility="Auto">
             <ListBox.ItemsPanel>
               <ItemsPanelTemplate>
-                <VirtualizingStackPanel />
+                <VirtualizingStackPanel CacheLength="0.25" />
               </ItemsPanelTemplate>
             </ListBox.ItemsPanel>
             <ListBox.ItemTemplate>
@@ -224,7 +225,7 @@
                 </StackPanel>
               </DataTemplate>
             </ListBox.ItemTemplate>
-          </ListBox>
+          </appControls:RecyclingListBox>
 
           <!-- QUIET AUTO-LAZY-LOAD TAIL STATUS (OUTSIDE VIRTUALIZING LIST) -->
           <Border x:Name="ActivityLazyLoadFooter"

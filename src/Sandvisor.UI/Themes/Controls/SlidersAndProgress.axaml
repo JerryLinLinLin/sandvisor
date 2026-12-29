@@ -91,16 +91,7 @@
     <Setter Property="RenderTransformOrigin" Value="50%,50%" />
     <Setter Property="controls:EffectiveVisibilityAnimation.Enable" Value="True" />
   </Style>
-  <Style Selector="Window:not(.NoAnimations) Arc.OnboardingSpinner.ActiveAnim">
-    <Style.Animations>
-      <Animation Duration="0:0:0.85" IterationCount="INFINITE">
-        <KeyFrame Cue="0%">
-          <Setter Property="RotateTransform.Angle" Value="0" />
-        </KeyFrame>
-        <KeyFrame Cue="100%">
-          <Setter Property="RotateTransform.Angle" Value="360" />
-        </KeyFrame>
-      </Animation>
-    </Style.Animations>
+  <Style Selector="Arc.StatusOrbitArc">
+    <Setter Property="RenderTransformOrigin" Value="50%,50%" />
   </Style>
 </Styles>

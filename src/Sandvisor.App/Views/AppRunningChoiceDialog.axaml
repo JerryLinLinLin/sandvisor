@@ -6,6 +6,10 @@
              x:Class="Sandvisor.App.Views.AppRunningChoiceDialog"
              x:DataType="vm:AppsViewModel">
 
+  <UserControl.Styles>
+    <StyleInclude Source="avares://Sandvisor.App/Styles/AppsStyles.axaml" />
+  </UserControl.Styles>
+
   <Border x:Name="AppRunningChoiceCard"
           Classes="ModalCard"
           Focusable="True"
