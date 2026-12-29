@@ -48,7 +48,32 @@ internal static unsafe class GuestGuiWindowManager
         "CicLoaderWndClass",
         "SysShadow",
         "ForegroundStaging",
+        "TsWindow_GeneralWindowClass",
+        "StartAndCortanaFocusHoldingTank",
     };
+
+    private const string RemoteAppMarkerTitle = "RemoteApp Marker Window";
+
+    internal static bool IsIgnoredNonAppWindow(string? processName, string? className, string? title = null)
+    {
+        if (GuestInteractiveWindowMonitor.IsIgnoredShellProcessName(processName))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(className) && s_ignoredNoiseClasses.Contains(className))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(title)
+            && string.Equals(title.Trim(), RemoteAppMarkerTitle, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     private static bool IsChromiumWidgetClass(string className)
     {
@@ -252,8 +277,108 @@ internal static unsafe class GuestGuiWindowManager
             return null;
         }
 
+        var nativeFg = new HWND(fg);
+        int pid = GetWindowPid(fg);
+        if (pid == Environment.ProcessId)
+        {
+            return null;
+        }
+
+        bool isMinimized = PInvoke.IsIconic(nativeFg);
+        if (!PInvoke.IsWindowVisible(nativeFg) && !isMinimized)
+        {
+            return null;
+        }
+
+        if (!isMinimized)
+        {
+            if (IsWindowCloaked(fg))
+            {
+                return null;
+            }
+
+            GuiRect fgBounds = GetWindowBounds(fg);
+            if (fgBounds.Width <= 0 || fgBounds.Height <= 0)
+            {
+                return null;
+            }
+        }
+
         var pidCache = new Dictionary<int, string>();
-        return BuildWindowInfo(fg, fg, 0, pidCache);
+        string className = GetWindowClassName(fg);
+        string processName = ResolveProcessName(pid, pidCache);
+        string title = GetWindowTitle(fg);
+        if (IsIgnoredNonAppWindow(processName, className, title))
+        {
+            return null;
+        }
+
+        return BuildWindowInfo(
+            fg,
+            fg,
+            0,
+            pidCache,
+            pid,
+            processName,
+            title,
+            className,
+            knownMinimized: isMinimized);
+    }
+
+    public static bool IsRawForegroundIgnoredShellOrRailMarker()
+    {
+        nint fg = (nint)PInvoke.GetForegroundWindow().Value;
+        if (fg == nint.Zero || !PInvoke.IsWindow(new HWND(fg)))
+        {
+            return true;
+        }
+
+        var nativeFg = new HWND(fg);
+        int pid = GetWindowPid(fg);
+        if (pid == Environment.ProcessId)
+        {
+            return true;
+        }
+
+        bool isMinimized = PInvoke.IsIconic(nativeFg);
+        if (!PInvoke.IsWindowVisible(nativeFg) && !isMinimized)
+        {
+            return true;
+        }
+
+        if (!isMinimized)
+        {
+            if (IsWindowCloaked(fg))
+            {
+                return true;
+            }
+
+            GuiRect fgBounds = GetWindowBounds(fg);
+            if (fgBounds.Width <= 0 || fgBounds.Height <= 0)
+            {
+                return true;
+            }
+        }
+
+        var pidCache = new Dictionary<int, string>();
+        string className = GetWindowClassName(fg);
+        string processName = ResolveProcessName(pid, pidCache);
+        string title = GetWindowTitle(fg);
+        return IsIgnoredNonAppWindow(processName, className, title);
+    }
+
+    public static nint ResolveTopmostVisibleAppWindowHandle()
+    {
+        IReadOnlyList<GuiWindowInfo> visible = EnumerateWindows(includeAll: false);
+        for (int i = 0; i < visible.Count; i++)
+        {
+            if (!visible[i].Minimized && visible[i].Hwnd != 0)
+            {
+                return (nint)visible[i].Hwnd;
+            }
+        }
+
+        return visible.Count > 0 && visible[0].Hwnd != 0 ? (nint)visible[0].Hwnd : nint.Zero;
     }
 
     public static IReadOnlyList<GuiWindowInfo> FindOwnedAndSamePidPopups(nint mainHwnd)
@@ -566,19 +691,14 @@ internal static unsafe class GuestGuiWindowManager
         }
 
         string className = GetWindowClassName(hwndInt);
-        if (s_ignoredNoiseClasses.Contains(className))
-        {
-            return true;
-        }
-
         string processName = ResolveProcessName(pid, pidCache);
-        if (GuestInteractiveWindowMonitor.IsIgnoredShellProcessName(processName))
+        string title = GetWindowTitle(hwndInt);
+        if (IsIgnoredNonAppWindow(processName, className, title))
         {
             return true;
         }
 
         GuiRect rect = GetWindowBounds(hwndInt);
-        string title = GetWindowTitle(hwndInt);
         uint exStyle = unchecked((uint)PInvoke.GetWindowLong(hwnd, WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE));
 
         if (!includeAll)

@@ -77,7 +77,7 @@ Sandvisor 打开即进入并排布局的快速启动页面。左侧是凹陷拖�
 | F-54 | 自动化与 AI 集成 | 内置 `agentskills.io` 技能与设置“集成” | 内嵌标准化 AI 技能文档（`sandvisor skill show`），支持在设置“集成”弹窗或命令行一键安装至 14 款主流 AI 编程工具 |
 | F-55 | 自动化与 AI 集成 | 无头命令执行（`exec`）与后台任务 | 无需打开 GUI 或 RDP，直接经 HvSocket 运行前台或后台命令，支持客机标准/提权令牌切换与独立作业对象管控 |
 | F-56 | 自动化与 AI 集成 | 本机与沙盒双向文件复制（`cp`） | 无需挂载 Plan 9，直接经 HvSocket 在本机与运行中沙盒间双向复制文件或递归目录，内置调用方模拟防重解析点保护 |
-| F-57 | 自动化与 AI 集成 | 多沙盒图形界面检查与自动化（`gui`） | 获取 UI Automation[^uia] 控件树与带编号框（Set-of-Marks）标注的截图、启动应用、等待条件并多沙盒并发模拟键鼠输入 |
+| F-57 | 自动化与 AI 集成 | 多沙盒后台图形界面检查与自动化（`gui`） | 获取 UI Automation[^uia] 控件树与带编号框（Set-of-Marks）标注的截图、启动应用、等待条件并多沙盒并发模拟键鼠输入；自动化期间自动保持沙盒无缝窗口处于后台不抢占本机焦点，并支持 `--background` 静默启动与按用户持久化偏好 |
 | F-58 | 自动化与 AI 集成 | 显式客机 UAC 自动化（`gui uac`） | 通过一次性严格受限的专用提权进程检查并显式批准或拒绝沙盒内系统原生 UAC 弹窗，并校验目标窗口句柄 |
 | F-59 | 自动化与 AI 集成 | 多渠道签名自动发布 | 通过 CI 自动同步发布至 GitHub Releases、GitHub Pages 更新源、Cloudflare R2 直链、WinGet 与 Microsoft Store，当商店已有审核中提交时自动跳过并告警 |
 
@@ -167,7 +167,7 @@ Sandvisor 启动无网卡虚拟机，经认证 HvSocket 隧道转发全部客机
 
 戴先生用 AI 编程助手验证一个不可信 Windows 安装包，并同时在两个浏览器环境中复现界面回归问题。他在设置“集成”页面一键将内置 `agentskills.io` 技能安装到了 AI 助手中。
 
-首先，AI 在无界面断网沙盒中执行构建脚本。调用命令为 `sandvisor exec --ephemeral --network air-gapped --json`。接着它用 `sandvisor cp` 把生成报告取回本机。随后 AI 用 `sandvisor gui snapshot --annotate` 采集标注截图。它再通过 `sandvisor gui click --ref` 并行驱动两个交互沙盒。戴先生在彩色边框 RAIL 窗口中实时旁观，同时继续在其他窗口办公。屏蔽鼠标抢占机制确保他的物理光标不受干扰。
+首先，AI 在无界面断网沙盒中执行构建脚本。调用命令为 `sandvisor exec --ephemeral --network air-gapped --json`。接着它用 `sandvisor cp` 把生成报告取回本机。随后 AI 通过 `--background` 静默启动沙盒，用 `sandvisor gui snapshot --annotate` 采集标注截图，再通过 `sandvisor gui click --ref` 并行驱动两个交互沙盒。戴先生在彩色边框无缝窗口中实时旁观，同时继续在编辑器里打字办公。后台焦点保护与屏蔽鼠标抢占机制确保他当前的前台焦点与物理光标都不受干扰，需要人工接管时直接点击沙盒窗口即可自然切到前台。
 
 当某个沙盒弹出 Windows UAC 对话框时，AI 先执行状态检查。它调用 `sandvisor gui uac status --json` 读取弹窗并向戴先生确认。获得批准后，AI 凭窗口句柄调用 `sandvisor gui uac approve --hwnd`，仅在该隔离沙盒内完成应答。
 

@@ -312,7 +312,8 @@ public sealed record IpcRequest(
     RenameTelemetryRequest? RenameTelemetry = null,
     ExportBehaviorReportRequest? ExportBehaviorReport = null,
     UnifiedBehaviorPageRequest? UnifiedBehaviorPageQuery = null,
-    UnifiedBehaviorEvidenceRequest? UnifiedBehaviorEvidenceQuery = null);
+    UnifiedBehaviorEvidenceRequest? UnifiedBehaviorEvidenceQuery = null,
+    bool? StartInBackground = null);
 
 public sealed record RecordClientActivityRequest(
     ActivityCategory Category,
@@ -467,7 +468,8 @@ public sealed record LaunchSandboxRequest(
     bool RestartForPlan9IfNeeded = false,
     string? OperationId = null,
     string? GpuDeviceInterfacePathOverride = null,
-    bool? ApiHookingOverride = null);
+    bool? ApiHookingOverride = null,
+    bool StartInBackground = false);
 
 public sealed record BuildBaseImageRequest(
     string IsoPath,

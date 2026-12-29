@@ -1,5 +1,6 @@
 using System.Globalization;
 using Sandvisor.Cli.Infrastructure;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Shell;
 
@@ -54,6 +55,7 @@ internal static partial class SandboxCommand
     private static readonly CliOptionSpec[] s_startOptions =
     [
         new("no-attach"),
+        new("background"),
         new("network", ExpectsValue: true),
         new("vpn-adapter", ExpectsValue: true),
         new("bridge-adapter", ExpectsValue: true),
@@ -78,11 +80,18 @@ internal static partial class SandboxCommand
         new("gpu-device", ExpectsValue: true),
         new("args", ExpectsValue: true),
         new("no-attach"),
+        new("background"),
     ];
 
     private static readonly CliOptionSpec[] s_restartOptions =
     [
         new("no-attach"),
+        new("background"),
+    ];
+
+    private static readonly CliOptionSpec[] s_attachOptions =
+    [
+        new("background"),
     ];
 
     private static readonly CliOptionSpec[] s_deleteOptions =
@@ -235,16 +244,21 @@ internal static partial class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_restartOptions, "sandbox restart");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor restart <sandbox-id-or-name> [--no-attach]", command: "sandbox restart");
+            throw CliException.Usage("Usage: sandvisor restart <sandbox-id-or-name> [--no-attach] [--background]", command: "sandbox restart");
         }
 
         bool noAttach = parsed.HasFlag("no-attach");
+        bool startInBackground = parsed.HasFlag("background");
         string sandboxId = await ResourceResolver
             .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, "sandbox restart", cancellationToken)
             .ConfigureAwait(false);
 
         IpcResponse response = await ctx.Ipc.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.RestartSandbox, SandboxId: sandboxId),
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommandNames.RestartSandbox,
+                SandboxId: sandboxId,
+                StartInBackground: startInBackground ? true : null),
             "sandbox restart",
             cancellationToken,
             defaultTimeout: s_launchTimeout).ConfigureAwait(false);
@@ -263,8 +277,11 @@ internal static partial class SandboxCommand
         bool? attached = null;
         if (response.LaunchedSandbox is not null && !noAttach)
         {
+            string[] attachArgs = startInBackground
+                ? ["--attach", response.LaunchedSandbox.SandboxId, "--background"]
+                : ["--attach", response.LaunchedSandbox.SandboxId];
             (bool ok, string? err) = await DesktopAppActivator
-                .LaunchOrActivateAsync(["--attach", response.LaunchedSandbox.SandboxId], ctx.Env, ctx.Logger, cancellationToken)
+                .LaunchOrActivateAsync(attachArgs, ctx.Env, ctx.Logger, cancellationToken)
                 .ConfigureAwait(false);
             attached = ok;
             if (!ok)
@@ -718,8 +735,10 @@ internal static partial class SandboxCommand
         ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_startOptions, "sandbox start");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor sandbox start <id-or-name> [--no-attach] [--network ...] [--api-hook|--no-api-hook]", command: "sandbox start");
+            throw CliException.Usage("Usage: sandvisor sandbox start <id-or-name> [--no-attach] [--background] [--network ...] [--api-hook|--no-api-hook]", command: "sandbox start");
         }
+
+        bool startInBackground = parsed.HasFlag("background");
 
         string sandboxId = await ResourceResolver
             .ResolveSandboxIdForDirectCommandAsync(parsed.Positionals[0], ctx.Ipc, "sandbox start", cancellationToken)
@@ -751,7 +770,8 @@ internal static partial class SandboxCommand
             SandboxId: sandboxId,
             NetworkOverride: networkOverride,
             CustomNetworkProfile: customNetwork,
-            ApiHookingOverride: apiHookOverride);
+            ApiHookingOverride: apiHookOverride,
+            StartInBackground: startInBackground);
 
         IpcResponse response = await ctx.Ipc.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.LaunchSandbox, Launch: launchRequest),
@@ -768,8 +788,11 @@ internal static partial class SandboxCommand
         bool attached = false;
         if (!parsed.HasFlag("no-attach"))
         {
+            string[] attachArgs = startInBackground
+                ? ["--attach", response.LaunchedSandbox.SandboxId, "--background"]
+                : ["--attach", response.LaunchedSandbox.SandboxId];
             (bool ok, string? err) = await DesktopAppActivator
-                .LaunchOrActivateAsync(["--attach", response.LaunchedSandbox.SandboxId], ctx.Env, ctx.Logger, cancellationToken)
+                .LaunchOrActivateAsync(attachArgs, ctx.Env, ctx.Logger, cancellationToken)
                 .ConfigureAwait(false);
             attached = ok;
             if (!ok)
@@ -814,7 +837,7 @@ internal static partial class SandboxCommand
         if (parsed.Positionals.Count > 1)
         {
             throw CliException.Usage(
-                "Usage: sandvisor sandbox launch [<sandbox-id-or-name> | <target-path>] [--sandbox <id-or-name>] [--mode ephemeral|persistent] [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach]",
+                "Usage: sandvisor sandbox launch [<sandbox-id-or-name> | <target-path>] [--sandbox <id-or-name>] [--mode ephemeral|persistent] [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [--background]",
                 command: Cmd);
         }
 
@@ -862,6 +885,7 @@ internal static partial class SandboxCommand
         string? gpuDevicePath = parsed.GetValue("gpu-device")?.Trim();
         string? passThroughArgs = parsed.GetValue("args");
         bool noAttach = parsed.HasFlag("no-attach");
+        bool startInBackground = parsed.HasFlag("background");
 
         if (gpuModeOverride == GpuMode.SpecificDevice && string.IsNullOrWhiteSpace(gpuDevicePath))
         {
@@ -919,7 +943,8 @@ internal static partial class SandboxCommand
             GpuModeOverride: gpuModeOverride,
             OperationId: operationId,
             GpuDeviceInterfacePathOverride: gpuDevicePath,
-            ApiHookingOverride: apiHookOverride);
+            ApiHookingOverride: apiHookOverride,
+            StartInBackground: startInBackground);
 
         IpcResponse response = await ctx.Ipc.SendAsync(
             new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommandNames.LaunchSandbox, Launch: launchRequest),
@@ -937,8 +962,11 @@ internal static partial class SandboxCommand
         bool attached = false;
         if (!noAttach)
         {
+            string[] attachArgs = startInBackground
+                ? ["--attach", launched.SandboxId, "--background"]
+                : ["--attach", launched.SandboxId];
             (bool ok, string? err) = await DesktopAppActivator
-                .LaunchOrActivateAsync(["--attach", launched.SandboxId], ctx.Env, ctx.Logger, cancellationToken)
+                .LaunchOrActivateAsync(attachArgs, ctx.Env, ctx.Logger, cancellationToken)
                 .ConfigureAwait(false);
             attached = ok;
             if (!ok)
@@ -1033,11 +1061,14 @@ internal static partial class SandboxCommand
         CliContext ctx,
         CancellationToken cancellationToken)
     {
-        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, [], "sandbox attach");
+        ParsedCommandArgs parsed = CliArgumentParser.Parse(args, s_attachOptions, "sandbox attach");
         if (parsed.Positionals.Count != 1 || string.IsNullOrWhiteSpace(parsed.Positionals[0]))
         {
-            throw CliException.Usage("Usage: sandvisor sandbox attach <id-or-name>", command: "sandbox attach");
+            throw CliException.Usage("Usage: sandvisor sandbox attach <id-or-name> [--background]", command: "sandbox attach");
         }
+
+        bool startInBackground = parsed.HasFlag("background");
+        bool hadAdminLeaseBefore = ctx.Ipc.HasAcquiredAdminLease;
 
         (string sandboxId, _, SandboxProfile? persisted, RunningSandboxInfo? running) =
             await ResourceResolver.ResolveSandboxDetailsWithElevationAsync(
@@ -1060,10 +1091,38 @@ internal static partial class SandboxCommand
             throw CliException.NotFound($"Sandbox '{sandboxId}' was not found.", command: "sandbox attach");
         }
 
+        if (startInBackground)
+        {
+            if (running.IsTemplateMaintenance || running.UseFullDesktopRdp)
+            {
+                throw CliException.PreconditionFailed(
+                    IpcErrorCodes.PreconditionFailed,
+                    "Option '--background' is only supported for RAIL sandbox sessions, not full-desktop or template maintenance sessions.",
+                    hint: $"Run 'sandvisor sandbox attach {running.SandboxId}' without '--background' to open the desktop window.",
+                    command: "sandbox attach");
+            }
+
+            string currentUserSid = ProcessTokenHelper.GetCurrentUserSid();
+            bool ownedByOtherUser = !string.IsNullOrWhiteSpace(persisted?.OwnerSid)
+                && !string.Equals(persisted.OwnerSid, currentUserSid, StringComparison.OrdinalIgnoreCase);
+            bool requiredAdminLease = !hadAdminLeaseBefore && ctx.Ipc.HasAcquiredAdminLease;
+            if (ownedByOtherUser || requiredAdminLease)
+            {
+                throw CliException.PreconditionFailed(
+                    IpcErrorCodes.PreconditionFailed,
+                    "Option '--background' is only supported for your own RAIL sandbox sessions because silent background attach cannot prompt for UAC elevation.",
+                    hint: $"Run 'sandvisor sandbox attach {running.SandboxId}' without '--background' to attach interactively.",
+                    command: "sandbox attach");
+            }
+        }
+
         await ctx.Ipc.RevokeLeaseNowAsync().ConfigureAwait(false);
 
+        string[] attachArgs = startInBackground
+            ? ["--attach", running.SandboxId, "--background"]
+            : ["--attach", running.SandboxId];
         (bool ok, string? err) = await DesktopAppActivator
-            .LaunchOrActivateAsync(["--attach", running.SandboxId], ctx.Env, ctx.Logger, cancellationToken)
+            .LaunchOrActivateAsync(attachArgs, ctx.Env, ctx.Logger, cancellationToken)
             .ConfigureAwait(false);
         if (!ok)
         {

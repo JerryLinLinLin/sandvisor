@@ -83,6 +83,28 @@ public sealed class OutOfProcessRailController : IRailSessionController
             cancellationToken);
     }
 
+    public Task ConnectAndLaunchAsync(
+        RunningSandboxInfo sandbox,
+        DeviceRedirectionSettings redirection,
+        string? guestExecutablePath,
+        string? guestFilePath,
+        string? guestWorkingDirectory,
+        string? arguments,
+        int gracePeriodSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        return ConnectAndLaunchAsync(
+            sandbox,
+            redirection,
+            guestExecutablePath,
+            guestFilePath,
+            guestWorkingDirectory,
+            arguments,
+            gracePeriodSeconds,
+            startInBackground: false,
+            cancellationToken);
+    }
+
     public async Task ConnectAndLaunchAsync(
         RunningSandboxInfo sandbox,
         DeviceRedirectionSettings redirection,
@@ -91,6 +113,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
         string? guestWorkingDirectory,
         string? arguments,
         int gracePeriodSeconds,
+        bool startInBackground,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -120,7 +143,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
 
                 if (existing.IsAlive && sameVmInstance)
                 {
-                    if (launch is null)
+                    if (launch is null && !startInBackground)
                     {
                         return;
                     }
@@ -129,7 +152,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
                     {
                         AppDiagnostics.Debug(
                             "RailController",
-                            $"Sending Launch command to live RAIL worker sandbox='{sandbox.SandboxId}' exe='{launch.ExecutablePath}' file='{launch.FilePath}'.");
+                            $"Sending Launch command to live RAIL worker sandbox='{sandbox.SandboxId}' exe='{launch?.ExecutablePath}' file='{launch?.FilePath}' background={startInBackground}.");
 
                         var launchCommand = new RailWorkerCommand(
                             CommandId: Guid.NewGuid().ToString("N"),
@@ -139,7 +162,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
                             Launch: launch,
                             GracePeriodSeconds: effectiveGraceSeconds,
                             UiLanguage: SandvisorLocalizer.EffectiveLanguage,
-                            DebugLoggingEnabled: Volatile.Read(ref _debugLoggingEnabled) != 0);
+                            DebugLoggingEnabled: Volatile.Read(ref _debugLoggingEnabled) != 0,
+                            StartInBackground: startInBackground);
 
                         RailWorkerEvent launchResult = await existing
                             .SendCommandAndWaitAsync(launchCommand, cancellationToken)
@@ -176,6 +200,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
                 effectiveRedirection,
                 launch,
                 effectiveGraceSeconds,
+                startInBackground,
                 cancellationToken).ConfigureAwait(false);
 
             _workers[sandbox.SandboxId] = created;
@@ -458,6 +483,7 @@ public sealed class OutOfProcessRailController : IRailSessionController
         DeviceRedirectionSettings redirection,
         GuestLaunchDescriptor? launch,
         int gracePeriodSeconds,
+        bool startInBackground,
         CancellationToken cancellationToken)
     {
         string workerExePath = ResolveWorkerExecutablePath();
@@ -560,7 +586,8 @@ public sealed class OutOfProcessRailController : IRailSessionController
                 Launch: launch,
                 GracePeriodSeconds: gracePeriodSeconds,
                 UiLanguage: SandvisorLocalizer.EffectiveLanguage,
-                DebugLoggingEnabled: debugLogging);
+                DebugLoggingEnabled: debugLogging,
+                StartInBackground: startInBackground);
 
             RailWorkerEvent initResult = await session
                 .SendCommandAndWaitAsync(initCommand, cancellationToken)

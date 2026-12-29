@@ -1532,8 +1532,35 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
+    public void SyncRunningSessionsBackgroundFocusPolicy(SandvisorStateDocument state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+
+        foreach (ActiveSandboxSession session in _runningSessions.Values)
+        {
+            if (session.IsTemplateMaintenance)
+            {
+                continue;
+            }
+
+            bool keepInBackground = state
+                .GetEffectiveSettingsForUser(session.RdpAuthorizedUserSid)
+                .KeepSandboxWindowsInBackground;
+            session.SetAlwaysKeepInBackground(keepInBackground);
+        }
+    }
+
     private static async Task DisposeRdpTunnelBestEffortAsync(ActiveSandboxSession session)
     {
+        try
+        {
+            session.DisposeFocusGateSection();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Best-effort cleanup so RDP tunnel and VM teardown always run.
+        }
+
         try
         {
             await session.RdpTunnel.DisposeAsync().ConfigureAwait(false);

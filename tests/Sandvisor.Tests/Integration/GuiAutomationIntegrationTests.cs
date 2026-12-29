@@ -975,6 +975,159 @@ public sealed class GuiAutomationIntegrationTests : IAsyncDisposable
         Assert.Equal(0, denyCode);
     }
 
+    [Fact]
+    public async Task GuestWindowFilterIgnoresRdpInitMarkersAndServiceArmsFocusGateOnGuiAndSettingsSync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // 1. GuestAgent window filtering excludes rdpinit/rdpshell marker windows while retaining real app windows.
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("rdpinit.exe", "TsWindow_GeneralWindowClass", "RemoteApp Marker Window"));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("rdpshell.exe", "RAIL_WINDOW", "RemoteApp"));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("custom.exe", "TsWindow_GeneralWindowClass", string.Empty));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("custom.exe", "SomeClass", "RemoteApp Marker Window"));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("custom.exe", "RAIL_TRAYICON", string.Empty));
+        Assert.True(GuestGuiWindowManager.IsIgnoredNonAppWindow("ShellAppRuntime.exe", "StartAndCortanaFocusHoldingTank", string.Empty));
+        Assert.False(GuestGuiWindowManager.IsIgnoredNonAppWindow("notepad.exe", "Notepad", "Untitled - Notepad"));
+        Assert.False(GuestGuiWindowManager.IsIgnoredNonAppWindow("ApplicationFrameHost.exe", "ApplicationFrameWindow", "Calculator"));
+
+        // 2. Service synchronously arms FocusGateSharedSection on every `gui` command and live-syncs per-user policy.
+        string dataRoot = Path.Combine(_tempRoot, "focus-gate-service");
+        Directory.CreateDirectory(dataRoot);
+        string pipeName = $"Sandvisor.GuiFocusGate.{Guid.NewGuid():N}";
+
+        Guid vmId = Guid.NewGuid();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        var keyStore = new GuestSessionKeyStore("TestSvcFocusGate", false, true);
+        await using GuestControlServer guest = GuestControlServer.CreateForGuiAutomationTests(
+            listener,
+            sessionDiscoveryOverride: () => new ActiveInteractiveSessionInfo(2u, GuiSessionTypes.Rail),
+            helperDispatchOverride: static (req, _) => Task.FromResult(new GuiHelperResponse(
+                req.RequestId,
+                Success: true,
+                Result: new GuiCommandResponse(
+                    SandboxId: req.Command.SandboxId,
+                    SandboxName: string.Empty,
+                    Action: req.Command.Action,
+                    SessionState: "active",
+                    SessionId: req.SessionId,
+                    SessionType: req.SessionType,
+                    ElevatedHelper: false))),
+            sessionKeyStore: keyStore);
+        guest.Start();
+        int guestPort = guest.LocalListenPort!.Value;
+
+        var guestControlClient = new GuestControlClient(
+            logger: null,
+            customStreamConnector: async (_, token) =>
+            {
+                var tcp = new TcpClient { NoDelay = true };
+                await tcp.ConnectAsync(IPAddress.Loopback, guestPort, token).ConfigureAwait(false);
+                return tcp.GetStream();
+            });
+
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var vhdxManager = new VhdxManager();
+        var baseImageBuilder = new BaseImageBuilder(vhdxManager);
+        var hcsComputeManager = new HcsComputeManager();
+        var hcnNetworkManager = new HcnNetworkManager();
+        var warmStandbyPool = new WarmStandbyPool(configStore, hcsComputeManager, hcnNetworkManager, vhdxManager);
+
+        await using var orchestrator = new SandboxOrchestrator(
+            configStore,
+            hcsComputeManager,
+            hcnNetworkManager,
+            vhdxManager,
+            baseImageBuilder,
+            warmStandbyPool,
+            templateProvisioningHook: null,
+            ownsDependencies: true,
+            hostPrerequisiteProbe: FakeHostPrerequisiteProbe.CreateReady(),
+            guestControlClient: guestControlClient);
+        await orchestrator.InitializeAsync(ct);
+
+        string ownerSid = ProcessTokenHelper.GetCurrentUserSid();
+        await using var rdpTunnel = new LoopbackHvSocketTunnel(static _ => Task.FromResult<Stream>(new MemoryStream()), authorizedUserSid: ownerSid);
+        var session = new ActiveSandboxSession(
+            sandboxId: "sbx-fg-live",
+            computeSystemId: "cs-fg-live",
+            runtimeVmId: vmId,
+            name: "FocusGate-Box",
+            templateId: "tpl-1",
+            lifecycleMode: LifecycleMode.Persistent,
+            vhdxPath: Path.Combine(_tempRoot, "fg.vhdx"),
+            vmgsPath: Path.Combine(_tempRoot, "fg.vmgs"),
+            systemHandle: new SafeHcsSystemHandle(),
+            rdpTunnel: rdpTunnel,
+            networkEndpoint: null,
+            effectiveNetwork: new NetworkProfileConfig(NetworkIsolationMode.AirGapped),
+            borderAccentHex: "#0078D4",
+            guestUsername: "sandbox",
+            protectedPasswordBase64: string.Empty,
+            ownerSid: ownerSid,
+            isTemplateMaintenance: false,
+            maintenanceTemplateId: null,
+            hasPlan9Device: false,
+            canSaveVmState: false,
+            initialProfileMounts: null,
+            initialExtraShares: null,
+            initialState: SandboxInstanceState.Running,
+            startedAtUtc: DateTimeOffset.UtcNow);
+
+        Assert.False(string.IsNullOrWhiteSpace(session.FocusGateSectionName));
+        Assert.Equal(session.FocusGateSectionName, session.ToRunningInfo().FocusGateSectionName);
+
+        using FocusGateSharedSection clientView = FocusGateSharedSection.OpenReadOnly(
+            session.FocusGateSectionName!,
+            requirePrivilegedOwner: false);
+        Assert.False(clientView.IsFocusGateActive());
+        Assert.Equal(FocusGatePolicyFlags.None, clientView.ReadPolicyFlags());
+
+        orchestrator.RegisterRunningSessionForTesting(session);
+        byte[]? kVm = await guestControlClient.TryBootstrapSessionKeyAsync(vmId, ct);
+        Assert.NotNull(kVm);
+
+        await using var ipcServer = new NamedPipeIpcServer(
+            orchestrator,
+            pipeName,
+            allowedUserSid: new SecurityIdentifier(ownerSid));
+        ipcServer.Start();
+
+        try
+        {
+            // Any `sandvisor gui` command synchronously arms the 60s Focus Gate sliding lease.
+            (int statusExit, _, string statusErr) = await RunCliAsync(pipeName, ["gui", "status", "sbx-fg-live", "--json"], ct);
+            Assert.Equal(CliExitCodes.Success, statusExit);
+            Assert.True(string.IsNullOrWhiteSpace(statusErr), statusErr);
+            Assert.True(clientView.IsFocusGateActive());
+            Assert.True(unchecked(clientView.ReadLeaseExpiryTickCount64() - Environment.TickCount64) > 30_000L);
+
+            // Per-user `keep-windows-in-background` setting immediately updates running sessions without admin UAC.
+            (int enableExit, _, string enableErr) = await RunCliAsync(pipeName, ["settings", "set", "keep-windows-in-background", "true", "--json"], ct);
+            Assert.Equal(CliExitCodes.Success, enableExit);
+            Assert.True(string.IsNullOrWhiteSpace(enableErr), enableErr);
+            Assert.True((clientView.ReadPolicyFlags() & FocusGatePolicyFlags.AlwaysKeepInBackground) != 0);
+
+            (int disableExit, _, string disableErr) = await RunCliAsync(pipeName, ["settings", "set", "keep-windows-in-background", "false", "--json"], ct);
+            Assert.Equal(CliExitCodes.Success, disableExit);
+            Assert.True(string.IsNullOrWhiteSpace(disableErr), disableErr);
+            Assert.Equal(FocusGatePolicyFlags.None, clientView.ReadPolicyFlags());
+
+            // Round 2 regression guard: Disposing the old session's FocusGateSharedSection during Reboot Phase A
+            // must preserve the active lease & policy snapshot so Phase B carries Focus Gate state across guest reboots.
+            session.SetAlwaysKeepInBackground(true);
+            session.DisposeFocusGateSection();
+            Assert.Null(session.FocusGateSectionName);
+            (long capturedExpiry, bool capturedAlwaysBg, bool capturedLeaseWasActive) = session.CaptureFocusGateState();
+            Assert.NotEqual(0L, capturedExpiry);
+            Assert.True(capturedAlwaysBg);
+            Assert.True(capturedLeaseWasActive);
+        }
+        finally
+        {
+            session.DisposeFocusGateSection();
+        }
+    }
+
     private static GuiHelperResponse BuildTestHelperResponse(
         GuiHelperRequest req,
         string windowTitle,

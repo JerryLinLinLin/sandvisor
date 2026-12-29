@@ -468,7 +468,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -564,7 +564,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Settings.Search.ShowSectionAbout);
             Assert.True(viewModel.Settings.Search.IsAboutFirstVisible);
 
-            // Non-matching query displays empty state and ClearSearch restores all 42 rows.
+            // Non-matching query displays empty state and ClearSearch restores all 43 rows.
             viewModel.Settings.SearchQuery = "nonexistent-setting-xyz";
             PumpUi(window);
             Assert.True(viewModel.Settings.Search.HasNoMatches);
@@ -574,7 +574,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -770,7 +770,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1386,7 +1386,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1922,7 +1922,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2244,7 +2244,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
 
             // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
             //    while keeping the user's DefaultDisableWindowsSecurity preference intact.
@@ -2303,8 +2303,8 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
 
-            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 42.
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 43.
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
             Border detectionRulesRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DetectionRulesSettingsRow"));
             Border liveDecisionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("LiveDecisionModelSettingsRow"));
             Border analysisModelRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AnalysisModelSettingsRow"));
@@ -2349,7 +2349,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(42, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
 
             // 3. Open RulePacksModalView via Manage button, inspect JSON preview, toggle a pack, and close.
             Button manageRulesBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ManageDetectionRulesButton"));
@@ -2427,6 +2427,111 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             viewModel.AiModelsModal.CloseCommand.Execute(null);
             PumpUi(window);
             Assert.False(viewModel.IsAiModelsModalOpen);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsKeepWindowsInBackgroundTogglePersistsSearchesAndCapturesThemeScreenshots()
+    {
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        var backend = new RecordingBackendClient(seed) { HasAdminAccess = false };
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Border row = Assert.IsType<Border>(settingsView.FindControl<Border>("KeepSandboxWindowsInBackgroundSettingsRow"));
+            InfoTip tip = Assert.IsType<InfoTip>(settingsView.FindControl<InfoTip>("KeepSandboxWindowsInBackgroundInfoTip"));
+            ToggleButton toggle = Assert.IsType<ToggleButton>(settingsView.FindControl<ToggleButton>("KeepSandboxWindowsInBackgroundToggle"));
+
+            // Tier-1 PropRow contract: title + InfoTip, zero PropSub, default OFF.
+            Assert.True(row.IsEffectivelyVisible);
+            Assert.DoesNotContain(row.GetVisualDescendants().OfType<TextBlock>(), static tb => tb.Classes.Contains("PropSub"));
+            Assert.Equal(Loc.Instance.TipSettingsKeepWindowsInBackground, tip.Tip);
+            Assert.False(viewModel.Settings.KeepSandboxWindowsInBackground);
+            Assert.Equal(false, toggle.IsChecked);
+
+            // Toggle ON persists per-user without admin elevation and keeps left copy state-invariant.
+            toggle.IsChecked = true;
+            PumpUi(window);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.True(viewModel.Settings.KeepSandboxWindowsInBackground);
+            Assert.True(backend.CurrentState.Settings.KeepSandboxWindowsInBackground);
+            Assert.Equal(Loc.Instance.TipSettingsKeepWindowsInBackground, tip.Tip);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-bg-focus-en-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-bg-focus-en-dark.png");
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-bg-focus-zh-light.png");
+
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-bg-focus-zh-dark.png");
+
+                window.Width = 820;
+                window.Height = 560;
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-bg-focus-zh-compact-light.png", minWidth: 800, minHeight: 540);
+
+                window.Width = 1160;
+                window.Height = 700;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+            }
+
+            // Cross-language search indexing.
+            viewModel.Settings.SearchQuery = "focus";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowKeepWindowsInBackground);
+
+            viewModel.Settings.SearchQuery = "焦点";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowKeepWindowsInBackground);
+
+            viewModel.Settings.SearchQuery = "バックグラウンド";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.Search.ShowKeepWindowsInBackground);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
         }
         finally
         {

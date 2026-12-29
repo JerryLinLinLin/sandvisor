@@ -1049,6 +1049,17 @@ internal sealed unsafe class GuestGuiUiaEngine : IDisposable
             {
                 rootHwnds.Add((nint)fg.Hwnd);
             }
+            else
+            {
+                IReadOnlyList<GuiWindowInfo> visible = GuestGuiWindowManager.EnumerateWindows(includeAll: false);
+                for (int i = 0; i < visible.Count && rootHwnds.Count < 8; i++)
+                {
+                    if (!visible[i].Minimized && visible[i].Hwnd != 0)
+                    {
+                        rootHwnds.Add((nint)visible[i].Hwnd);
+                    }
+                }
+            }
         }
 
         if (rootHwnds.Count == 0)

@@ -33,6 +33,7 @@ internal static class RunCommand
         new("paths-file", ExpectsValue: true),
         new("operation-id", ExpectsValue: true),
         new("no-attach"),
+        new("background"),
         new("open-ui-on-warning"),
     ];
 
@@ -84,6 +85,7 @@ internal static class RunCommand
             ? parsed.GetValue("operation-id")!.Trim()
             : Guid.NewGuid().ToString("N");
         bool noAttach = parsed.HasFlag("no-attach");
+        bool startInBackground = parsed.HasFlag("background");
         bool openUiOnWarning = parsed.HasFlag("open-ui-on-warning");
 
         // Validate GPU specific-device pairing.
@@ -306,7 +308,8 @@ internal static class RunCommand
             TargetEntries: useTargetEntries ? mergedTargets : null,
             RestartForPlan9IfNeeded: restartForPlan9,
             OperationId: operationId,
-            GpuDeviceInterfacePathOverride: gpuDevicePath);
+            GpuDeviceInterfacePathOverride: gpuDevicePath,
+            StartInBackground: startInBackground);
 
         IpcResponse response;
         try
@@ -338,8 +341,11 @@ internal static class RunCommand
         bool attached = false;
         if (!noAttach)
         {
+            string[] attachArgs = startInBackground
+                ? ["--attach", launched.SandboxId, "--background"]
+                : ["--attach", launched.SandboxId];
             (bool attachOk, string? attachErr) = await DesktopAppActivator
-                .LaunchOrActivateAsync(["--attach", launched.SandboxId], ctx.Env, ctx.Logger, cancellationToken)
+                .LaunchOrActivateAsync(attachArgs, ctx.Env, ctx.Logger, cancellationToken)
                 .ConfigureAwait(false);
             attached = attachOk;
             if (!attachOk)

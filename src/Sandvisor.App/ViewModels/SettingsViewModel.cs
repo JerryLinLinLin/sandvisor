@@ -171,6 +171,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             SelectedToastPositionOption = ToastPositionOptions[0];
             EnableAnimations = true;
             EnableSidebarMica = true;
+            KeepSandboxWindowsInBackground = false;
             SelectedLogLevel = "standard";
             EnableWarmStandby = true;
             DefaultNetworkMode = NetworkIsolationMode.InternetOnly;
@@ -308,6 +309,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool EnableAutoStart { get; set; }
+
+    [ObservableProperty]
+    public partial bool KeepSandboxWindowsInBackground { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLogLevelStandard))]
@@ -1116,6 +1120,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
 
         SidebarMicaChanged?.Invoke();
+        TriggerAutoSave(debounce: false);
+    }
+
+    partial void OnKeepSandboxWindowsInBackgroundChanged(bool value)
+    {
+        if (_suppressAutoSave)
+        {
+            return;
+        }
+
         TriggerAutoSave(debounce: false);
     }
 
@@ -1977,6 +1991,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SelectedToastPositionOption = FindToastPositionOption(settings.ToastPosition);
         EnableAnimations = settings.EnableAnimations;
         EnableSidebarMica = settings.EnableSidebarMica;
+        KeepSandboxWindowsInBackground = settings.KeepSandboxWindowsInBackground;
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
         EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking;
         SelectedMaxTelemetryStorage = FindNearestStorageQuotaOption(TelemetryStorageQuotaOptions, settings.MaxTelemetryStorageMb);
@@ -2126,6 +2141,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             HomeTargetMode = _homeTargetMode,
             HomeSelectedSandboxId = _homeSelectedSandboxId,
             EnableSidebarMica = EnableSidebarMica,
+            KeepSandboxWindowsInBackground = KeepSandboxWindowsInBackground,
             HomeFileDeliveryMode = _homeFileDeliveryMode,
         };
     }
@@ -2173,6 +2189,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && string.Equals(NormalizeHomeTargetMode(left.HomeTargetMode), NormalizeHomeTargetMode(right.HomeTargetMode), StringComparison.Ordinal)
             && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase)
             && left.EnableSidebarMica == right.EnableSidebarMica
+            && left.KeepSandboxWindowsInBackground == right.KeepSandboxWindowsInBackground
             && left.HomeFileDeliveryMode == right.HomeFileDeliveryMode;
     }
 
