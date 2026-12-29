@@ -994,6 +994,66 @@ def patch_legacy_v1_manifest(legacy_path: str, index_records: dict[str, tuple[st
         print("Legacy v1 manifest versions are already up to date.")
 
 
+def _escape_gha_command(value: str) -> str:
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_md_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).replace("|", "\\|").replace("`", "'").replace("\r", " ").replace("\n", " ").strip()
+
+
+def write_github_step_summary(
+    total_curated: int,
+    published_count: int,
+    missing_entries: list[dict[str, Any]],
+    stats: dict[str, int],
+    pruned_icons: int,
+) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not summary_path:
+        return
+    lines = [
+        "### Software Store Catalog Sync",
+        "",
+        (
+            f"- **Published packages**: {published_count} / {total_curated} "
+            f"(CDN metadata: {stats['meta_ok']}, official summaries: {stats['summary_ok']})"
+        ),
+        (
+            f"- **Icons**: cached={stats['icon_cached']}, migrated={stats['icon_migrated']}, "
+            f"harvested={stats['icon_harvested']}, missing={stats['icon_missing']}, pruned={pruned_icons}"
+        ),
+    ]
+    if missing_entries:
+        lines.extend(
+            [
+                "",
+                "> [!WARNING]",
+                (
+                    f"> Omitted **{len(missing_entries)}** curated package(s) currently absent from "
+                    "Microsoft's official `source2.msix` index so live clients do not see un-installable entries."
+                ),
+                "",
+                "| WinGet ID | Display Name | Category |",
+                "| :--- | :--- | :--- |",
+            ]
+        )
+        for entry in missing_entries:
+            lines.append(
+                f"| `{_escape_md_cell(entry.get('wingetId'))}` "
+                f"| {_escape_md_cell(entry.get('displayName'))} "
+                f"| `{_escape_md_cell(entry.get('category'))}` |"
+            )
+    lines.append("")
+    try:
+        with open(summary_path, "a", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines))
+    except OSError as exc:
+        print(f"Warning: could not write GITHUB_STEP_SUMMARY ({summary_path}): {exc}", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--index-db", required=True)
@@ -1003,8 +1063,12 @@ def main() -> int:
     parser.add_argument("--legacy-v1-manifest", default="")
     parser.add_argument("--legacy-v1-icons-dir", default="")
     parser.add_argument("--refresh-icons", action="store_true")
+    parser.add_argument("--max-missing", type=int, default=0)
     parser.add_argument("--workers", type=int, default=12)
     args = parser.parse_args()
+
+    if args.max_missing < 0:
+        raise SystemExit(f"--max-missing must be >= 0 (got {args.max_missing}).")
 
     index_records = load_index_db(args.index_db)
     print(f"Loaded {len(index_records)} packages from official WinGet index.")
@@ -1016,13 +1080,44 @@ def main() -> int:
     if not entries:
         raise SystemExit("Base catalog manifest contains no entries.")
 
-    # Strict gate: fail immediately if any curated WinGet ID is absent from official source2.msix.
-    missing_ids = [e["wingetId"] for e in entries if e["wingetId"].lower() not in index_records]
-    if missing_ids:
+    base_icon_keys = {e["iconKey"].lower() for e in entries if e.get("iconKey")}
+    present_entries = [e for e in entries if e["wingetId"].lower() in index_records]
+    missing_entries = [e for e in entries if e["wingetId"].lower() not in index_records]
+    missing_ids = [e["wingetId"] for e in missing_entries]
+
+    # Fail hard if missing curated packages exceed the configured threshold or if zero packages remain.
+    if len(missing_ids) > args.max_missing or not present_entries:
         raise SystemExit(
-            f"Catalog validation failed: {len(missing_ids)} WinGet ID(s) not found in official source2.msix: "
-            + ", ".join(missing_ids)
+            f"Catalog validation failed: {len(missing_ids)} WinGet ID(s) not found in official source2.msix "
+            f"(max allowed: {args.max_missing}): " + ", ".join(missing_ids)
         )
+
+    if missing_entries:
+        warn_msg = (
+            f"Omitting {len(missing_ids)} curated WinGet package(s) currently absent from official "
+            f"source2.msix (threshold={args.max_missing}): " + ", ".join(missing_ids)
+        )
+        print(f"Warning: {warn_msg}", file=sys.stderr)
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            print(f"::warning title=Missing Curated WinGet Packages::{_escape_gha_command(warn_msg)}", flush=True)
+
+        manifest["entries"] = present_entries
+        if isinstance(manifest.get("combos"), list):
+            present_ids = {e["wingetId"].lower() for e in present_entries}
+            filtered_combos = []
+            for combo in manifest["combos"]:
+                if not isinstance(combo, dict):
+                    continue
+                wids = [
+                    wid
+                    for wid in (combo.get("wingetIds") or [])
+                    if isinstance(wid, str) and wid.lower() in present_ids
+                ]
+                if wids:
+                    updated_combo = dict(combo)
+                    updated_combo["wingetIds"] = wids
+                    filtered_combos.append(updated_combo)
+            manifest["combos"] = filtered_combos
 
     previous_by_id: dict[str, dict[str, Any]] = {}
     bootstrap_assets = None
@@ -1140,7 +1235,7 @@ def main() -> int:
         return wid, entry
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        futures = [pool.submit(process_entry, e) for e in entries]
+        futures = [pool.submit(process_entry, e) for e in present_entries]
         for fut in concurrent.futures.as_completed(futures):
             fut.result()
 
@@ -1152,6 +1247,19 @@ def main() -> int:
     manifest_path = os.path.join(args.output_dir, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(manifest, f, ensure_ascii=False, separators=(",", ":"))
+
+    # Prune retired icons no longer referenced by CuratedSoftwareCatalogDefaults, while preserving
+    # cached icons for any curated entries temporarily omitted from source2.msix.
+    pruned_icons = 0
+    for name in os.listdir(icons_out_dir):
+        if not name.lower().endswith(".png"):
+            continue
+        stem = name[:-4].lower()
+        if stem not in base_icon_keys:
+            full_path = os.path.join(icons_out_dir, name)
+            if os.path.isfile(full_path) and not os.path.islink(full_path):
+                os.remove(full_path)
+                pruned_icons += 1
 
     notice_path = os.path.join(args.output_dir, "NOTICE.txt")
     notice_text = "\n".join(
@@ -1175,11 +1283,19 @@ def main() -> int:
     if args.legacy_v1_manifest:
         patch_legacy_v1_manifest(args.legacy_v1_manifest, index_records)
 
+    write_github_step_summary(
+        total_curated=len(entries),
+        published_count=len(present_entries),
+        missing_entries=missing_entries,
+        stats=stats,
+        pruned_icons=pruned_icons,
+    )
+
     print(
-        f"Wrote catalog v2 manifest ({len(entries)} apps): "
+        f"Wrote catalog v2 manifest ({len(present_entries)} apps, skippedMissing={len(missing_entries)}): "
         f"cdnMeta={stats['meta_ok']}, officialSummaries={stats['summary_ok']}, "
         f"icons(cached={stats['icon_cached']}, migrated={stats['icon_migrated']}, "
-        f"harvested={stats['icon_harvested']}, missing={stats['icon_missing']})"
+        f"harvested={stats['icon_harvested']}, missing={stats['icon_missing']}, pruned={pruned_icons})"
     )
     return 0
 

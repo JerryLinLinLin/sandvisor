@@ -375,6 +375,17 @@ public sealed partial class TemplateSoftwareStoreIntegrationTests : IAsyncDispos
                 countsByCategory.TryGetValue(cat, out int count) && count >= 20,
                 $"Category '{cat}' expected >= 20 curated apps, got {count}.");
         }
+
+        Assert.NotEmpty(fallback.Combos);
+        for (int i = 0; i < fallback.Combos.Count; i++)
+        {
+            SoftwareCatalogCombo combo = fallback.Combos[i];
+            Assert.NotEmpty(combo.WingetIds);
+            for (int j = 0; j < combo.WingetIds.Count; j++)
+            {
+                Assert.Contains(combo.WingetIds[j], seenIds);
+            }
+        }
     }
 
     [Fact]

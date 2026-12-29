@@ -3,7 +3,7 @@ using Sandvisor.Core.Models;
 namespace Sandvisor.Core.Software;
 
 /// <summary>
-/// Built-in offline fallback catalog containing 258 verified mainstream open-source and
+/// Built-in offline fallback catalog containing 257 verified mainstream open-source and
 /// proprietary Windows applications across 10 industry-standard categories.
 /// Contains strictly canonical WinGet package IDs, names, publishers, and search keywords
 /// (zero hand-written summaries and zero proprietary third-party icon binaries).
@@ -289,7 +289,7 @@ public static class CuratedSoftwareCatalogDefaults
             Entry("Flameshot.Flameshot", "Flameshot", "Flameshot", CategoryIds.Creative, ["flameshot", "screenshot", "annotate"]),
 
             // =====================================================================
-            // 9. Network, Remote & Cloud (31)
+            // 9. Network, Remote & Cloud (30)
             // =====================================================================
             Entry("PuTTY.PuTTY", "PuTTY", "Simon Tatham", CategoryIds.Network, ["putty", "ssh", "telnet", "serial"]),
             Entry("WinSCP.WinSCP", "WinSCP", "Martin Prikryl", CategoryIds.Network, ["winscp", "sftp", "ftp", "scp"]),
@@ -320,7 +320,6 @@ public static class CuratedSoftwareCatalogDefaults
             Entry("qBittorrent.qBittorrent", "qBittorrent", "qBittorrent", CategoryIds.Network, ["qbittorrent", "torrent", "download"]),
             Entry("SoftDeluxe.FreeDownloadManager", "Free Download Manager", "SoftDeluxe", CategoryIds.Network, ["fdm", "download", "manager"]),
             Entry("agalwood.Motrix", "Motrix", "agalwood", CategoryIds.Network, ["motrix", "aria2", "download"]),
-            Entry("Tonec.InternetDownloadManager", "IDM", "Tonec", CategoryIds.Network, ["idm", "download", "manager"]),
             Entry("Rclone.Rclone", "rclone", "Nick Craig-Wood", CategoryIds.Network, ["rclone", "cloud", "sync", "s3"]),
 
             // =====================================================================
