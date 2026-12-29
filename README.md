@@ -35,7 +35,7 @@
         <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 File Explorer multi-select Sandvisor context menu, per-item Launch Options dialog, and background launch progress notification">
       </picture>
       <p><strong>Right-Click Multi-Select &amp; Launch Options</strong></p>
-      <p>Right-click single or multiple files and folders in Windows 11 File Explorer to run them directly in Sandvisor. Pick auto-clean or keep-data sessions, or choose isolated copy, read-only sharing, or confirmation-gated read-write access per item in Launch Options. One-click menu launches run in the background with a cancellable Windows 11 progress notification.</p>
+      <p>Right-click single or multiple files and folders in Windows 11 File Explorer to run them directly in Sandvisor. Pick auto-clean or keep-data sessions, or choose isolated copy, read-only sharing, or confirmation-gated read-write access per item in Launch Options. You can also send files straight into an existing sandbox or pick the template and network mode on the fly without opening the main dashboard.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -43,7 +43,7 @@
         <img src="docs/images/feature-native-windows-light.png" alt="Sandboxed apps running side by side with a host desktop window on Windows 11 with color-coded isolation borders">
       </picture>
       <p><strong>Native Desktop Windows &amp; Multi-Instance Apps</strong></p>
-      <p>Sandboxed apps open directly as native windows alongside your regular desktop software. Launch the same program in separate sandboxes to run multiple instances or accounts side by side with isolated data. Move windows across monitors with crisp high-DPI scaling, Alt+Tab switching, and UAC prompts, while color-coded borders and title badges distinguish every sandbox at a glance.</p>
+      <p>Sandboxed apps open directly as native windows alongside your regular desktop software. Launch the same program in separate sandboxes to run multiple instances or accounts side by side with isolated data. When an external AI agent automates a sandboxed app in the background, your foreground work and cursor stay uninterrupted while you watch every UI action happen live.</p>
     </td>
   </tr>
   <tr>
