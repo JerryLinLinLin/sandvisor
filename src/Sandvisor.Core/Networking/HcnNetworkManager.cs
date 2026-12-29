@@ -447,8 +447,16 @@ public sealed partial class HcnNetworkManager : IDisposable
         _wfpIsolation.StopNetEventAudit();
     }
 
+    public Task<HcnEndpointTrafficStats?> TryQueryEndpointTrafficStatsAsync(
+        Guid endpointId,
+        CancellationToken cancellationToken = default)
+    {
+        return TryQueryEndpointTrafficStatsAsync(endpointId, allowDetailedFallback: true, cancellationToken);
+    }
+
     public async Task<HcnEndpointTrafficStats?> TryQueryEndpointTrafficStatsAsync(
         Guid endpointId,
+        bool allowDetailedFallback,
         CancellationToken cancellationToken = default)
     {
         if (endpointId == Guid.Empty || IsDisposed)
@@ -456,30 +464,35 @@ public sealed partial class HcnNetworkManager : IDisposable
             return null;
         }
 
-        try
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Catch expected Win32/HCN exceptions inside the background delegate so WaitAsync timeout
+        // cancellation never leaves an UnobservedTaskException if HNS unblocks after timeout.
+        Task<HcnEndpointTrafficStats?> queryTask = Task.Run(() =>
         {
-            return await Task.Run(
-                () => TryQueryEndpointTrafficStatsCore(endpointId),
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is HcnOperationException
-            or UnauthorizedAccessException
-            or Win32Exception
-            or DllNotFoundException
-            or EntryPointNotFoundException
-            or BadImageFormatException
-            or JsonException
-            or ObjectDisposedException)
-        {
-            return null;
-        }
+            try
+            {
+                return TryQueryEndpointTrafficStatsCore(endpointId, allowDetailedFallback);
+            }
+            catch (Exception ex) when (ex is HcnOperationException
+                or UnauthorizedAccessException
+                or Win32Exception
+                or DllNotFoundException
+                or EntryPointNotFoundException
+                or BadImageFormatException
+                or JsonException
+                or ObjectDisposedException)
+            {
+                return null;
+            }
+        });
+
+        return await queryTask.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static HcnEndpointTrafficStats? TryQueryEndpointTrafficStatsCore(Guid endpointId)
+    private static HcnEndpointTrafficStats? TryQueryEndpointTrafficStatsCore(
+        Guid endpointId,
+        bool allowDetailedFallback)
     {
         using SafeHcnEndpointHandle handle = ComputeNetwork.OpenEndpoint(endpointId);
 
@@ -488,6 +501,11 @@ public sealed partial class HcnNetworkManager : IDisposable
             && TryParseEndpointTrafficStats(statsJson, out HcnEndpointTrafficStats? parsedStats))
         {
             return parsedStats;
+        }
+
+        if (!allowDetailedFallback)
+        {
+            return null;
         }
 
         string propsJson = ComputeNetwork.QueryEndpointProperties(handle, s_detailedQueryJson);

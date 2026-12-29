@@ -88,7 +88,21 @@ public sealed partial class GuestControlServer
             SupportsApiHooking: true,
             OsShutdownPending: osShutdownPending ? true : null,
             GuestInstalledLanguages: guestInstalledLanguages,
-            GuestDefaultKeyboardLayout: guestDefaultKeyboardLayout);
+            GuestDefaultKeyboardLayout: guestDefaultKeyboardLayout,
+            SupportsRuntimeMetrics: true);
+    }
+
+    private GuestControlResponse HandleGetRuntimeMetrics(GuestControlRequest request)
+    {
+        GuestRuntimeMetricsSnapshot snapshot = GuestRuntimeMetricsCollector.Sample(
+            skipNetworkConnections: request.SkipNetworkConnections == true);
+
+        return new GuestControlResponse(
+            RequestId: request.RequestId ?? string.Empty,
+            Success: true,
+            AgentInstanceId: _agentInstanceId,
+            SupportsRuntimeMetrics: true,
+            RuntimeMetrics: snapshot);
     }
 
     internal static (IReadOnlyList<string>? InstalledLanguages, string? DefaultKeyboardLayout)

@@ -144,6 +144,14 @@ internal sealed class ActiveSandboxSession
     private string? _lastKnownAgentInstanceId;
     private bool? _cachedSupportsGuiAutomation;
     private string? _cachedGuiCapabilityInstanceId;
+    private bool? _cachedSupportsRuntimeMetrics;
+    private string? _cachedRuntimeMetricsCapabilityInstanceId;
+    private readonly Lock _runtimeMetricsLock = new();
+    private RuntimeMetricsSampleState? _runtimeMetricsState;
+    private Task<SandboxRuntimeMetrics>? _inFlightRuntimeMetricsTask;
+    private SandboxRuntimeMetrics? _cachedRuntimeMetrics;
+    private long _cachedRuntimeMetricsTimestamp;
+    private int _hcnDetailedFallbackUnavailable;
     private string? _lastAdmittedRestartInstanceId;
     private DateTimeOffset? _lastAdmittedRestartUtc;
     private int _consecutiveProbeFailures;
@@ -1082,6 +1090,8 @@ internal sealed class ActiveSandboxSession
                     _lastKnownAgentInstanceId = normalized;
                     _cachedSupportsGuiAutomation = null;
                     _cachedGuiCapabilityInstanceId = null;
+                    _cachedSupportsRuntimeMetrics = null;
+                    _cachedRuntimeMetricsCapabilityInstanceId = null;
                 }
             }
         }
@@ -1117,6 +1127,271 @@ internal sealed class ActiveSandboxSession
                 _cachedSupportsGuiAutomation = supported;
             }
         }
+    }
+
+    public bool? TryGetCachedSupportsRuntimeMetrics()
+    {
+        lock (_stateLock)
+        {
+            if (_cachedSupportsRuntimeMetrics.HasValue
+                && string.Equals(_cachedRuntimeMetricsCapabilityInstanceId, _lastKnownAgentInstanceId, StringComparison.Ordinal))
+            {
+                return _cachedSupportsRuntimeMetrics;
+            }
+
+            return null;
+        }
+    }
+
+    public void CacheSupportsRuntimeMetrics(string? agentInstanceId, bool supported)
+    {
+        lock (_stateLock)
+        {
+            string? normalized = GuestControlClient.TryNormalizeAgentInstanceId(agentInstanceId, out string? n)
+                ? n
+                : null;
+
+            if (string.Equals(_lastKnownAgentInstanceId, normalized, StringComparison.Ordinal))
+            {
+                _cachedRuntimeMetricsCapabilityInstanceId = normalized;
+                _cachedSupportsRuntimeMetrics = supported;
+            }
+        }
+    }
+
+    public bool IsHcnDetailedFallbackUnavailable => Volatile.Read(ref _hcnDetailedFallbackUnavailable) != 0;
+
+    public void MarkHcnDetailedFallbackUnavailable() => Volatile.Write(ref _hcnDetailedFallbackUnavailable, 1);
+
+    public async Task<SandboxRuntimeMetrics> GetOrSampleRuntimeMetricsAsync(
+        Func<Task<SandboxRuntimeMetrics>> sampleFactory,
+        CancellationToken callerCancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(sampleFactory);
+
+        Task<SandboxRuntimeMetrics> taskToAwait;
+        TaskCompletionSource<SandboxRuntimeMetrics>? leaderTcs = null;
+
+        lock (_runtimeMetricsLock)
+        {
+            if (_cachedRuntimeMetrics is not null)
+            {
+                TimeSpan age = Stopwatch.GetElapsedTime(_cachedRuntimeMetricsTimestamp);
+                bool canBypassForInitialDelta = !_cachedRuntimeMetrics.CpuPercent.HasValue
+                    && _cachedRuntimeMetrics.HasGuestMetrics
+                    && age >= TimeSpan.FromMilliseconds(500);
+                if (age < TimeSpan.FromMilliseconds(1000) && !canBypassForInitialDelta)
+                {
+                    return _cachedRuntimeMetrics;
+                }
+            }
+
+            if (_inFlightRuntimeMetricsTask is { IsCompleted: false } existing)
+            {
+                taskToAwait = existing;
+            }
+            else
+            {
+                leaderTcs = new TaskCompletionSource<SandboxRuntimeMetrics>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                taskToAwait = leaderTcs.Task;
+                _inFlightRuntimeMetricsTask = taskToAwait;
+            }
+        }
+
+        if (leaderTcs is not null)
+        {
+            // Observe any fault so cancelled callers exiting WaitAsync never leak UnobservedTaskException.
+            _ = taskToAwait.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            _ = RunAndCacheRuntimeMetricsAsync(sampleFactory, leaderTcs);
+        }
+
+        return await taskToAwait.WaitAsync(callerCancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RunAndCacheRuntimeMetricsAsync(
+        Func<Task<SandboxRuntimeMetrics>> sampleFactory,
+        TaskCompletionSource<SandboxRuntimeMetrics> leaderTcs)
+    {
+        try
+        {
+            SandboxRuntimeMetrics metrics = await sampleFactory().ConfigureAwait(false);
+            lock (_runtimeMetricsLock)
+            {
+                _cachedRuntimeMetrics = metrics;
+                _cachedRuntimeMetricsTimestamp = Stopwatch.GetTimestamp();
+                if (ReferenceEquals(_inFlightRuntimeMetricsTask, leaderTcs.Task))
+                {
+                    _inFlightRuntimeMetricsTask = null;
+                }
+            }
+
+            leaderTcs.TrySetResult(metrics);
+        }
+        catch (Exception ex)
+        {
+            lock (_runtimeMetricsLock)
+            {
+                if (ReferenceEquals(_inFlightRuntimeMetricsTask, leaderTcs.Task))
+                {
+                    _inFlightRuntimeMetricsTask = null;
+                }
+            }
+
+            leaderTcs.TrySetException(ex);
+        }
+    }
+
+    public RuntimeMetricsDeltas ComputeAndUpdateRuntimeMetricsDeltas(
+        string? agentInstanceId,
+        GuestRuntimeMetricsSnapshot? guestSnapshot,
+        NetworkIsolationMode networkMode,
+        HostVpnTunnelBridge? vpnBridge,
+        bool hasNetworkCounters,
+        ulong networkRxBytesTotal,
+        ulong networkTxBytesTotal)
+    {
+        long nowTs = Stopwatch.GetTimestamp();
+        lock (_runtimeMetricsLock)
+        {
+            _runtimeMetricsState ??= new RuntimeMetricsSampleState();
+            RuntimeMetricsSampleState state = _runtimeMetricsState;
+
+            double? cpuPercent = null;
+            double? diskReadPerSec = null;
+            double? diskWritePerSec = null;
+
+            if (guestSnapshot is not null)
+            {
+                bool sameAgent = state.HasGuestBaseline
+                    && string.Equals(state.LastGuestAgentInstanceId, agentInstanceId, StringComparison.Ordinal);
+
+                if (sameAgent)
+                {
+                    double elapsedSec = Stopwatch.GetElapsedTime(state.LastGuestTimestamp, nowTs).TotalSeconds;
+                    if (elapsedSec >= 0.1)
+                    {
+                        if (guestSnapshot.CpuKernelTicks >= state.LastCpuKernelTicks
+                            && guestSnapshot.CpuUserTicks >= state.LastCpuUserTicks
+                            && guestSnapshot.CpuIdleTicks >= state.LastCpuIdleTicks)
+                        {
+                            ulong kernelDelta = guestSnapshot.CpuKernelTicks - state.LastCpuKernelTicks;
+                            ulong userDelta = guestSnapshot.CpuUserTicks - state.LastCpuUserTicks;
+                            ulong idleDelta = guestSnapshot.CpuIdleTicks - state.LastCpuIdleTicks;
+                            ulong totalDelta = kernelDelta + userDelta;
+                            if (totalDelta == 0 || idleDelta > kernelDelta)
+                            {
+                                cpuPercent = 0.0;
+                            }
+                            else
+                            {
+                                ulong busyDelta = (kernelDelta - idleDelta) + userDelta;
+                                double rawCpu = ((double)busyDelta / totalDelta) * 100.0;
+                                cpuPercent = double.IsFinite(rawCpu) ? Math.Clamp(rawCpu, 0.0, 100.0) : 0.0;
+                            }
+                        }
+                        else
+                        {
+                            cpuPercent = 0.0;
+                        }
+
+                        ulong readDelta = guestSnapshot.DiskReadBytesTotal >= state.LastDiskReadBytesTotal
+                            ? guestSnapshot.DiskReadBytesTotal - state.LastDiskReadBytesTotal
+                            : 0UL;
+                        ulong writeDelta = guestSnapshot.DiskWriteBytesTotal >= state.LastDiskWriteBytesTotal
+                            ? guestSnapshot.DiskWriteBytesTotal - state.LastDiskWriteBytesTotal
+                            : 0UL;
+
+                        double rawReadRate = readDelta / elapsedSec;
+                        double rawWriteRate = writeDelta / elapsedSec;
+                        diskReadPerSec = double.IsFinite(rawReadRate) && rawReadRate >= 0.0 ? rawReadRate : 0.0;
+                        diskWritePerSec = double.IsFinite(rawWriteRate) && rawWriteRate >= 0.0 ? rawWriteRate : 0.0;
+                    }
+                }
+
+                state.HasGuestBaseline = true;
+                state.LastGuestTimestamp = nowTs;
+                state.LastGuestAgentInstanceId = agentInstanceId;
+                state.LastCpuIdleTicks = guestSnapshot.CpuIdleTicks;
+                state.LastCpuKernelTicks = guestSnapshot.CpuKernelTicks;
+                state.LastCpuUserTicks = guestSnapshot.CpuUserTicks;
+                state.LastDiskReadBytesTotal = guestSnapshot.DiskReadBytesTotal;
+                state.LastDiskWriteBytesTotal = guestSnapshot.DiskWriteBytesTotal;
+            }
+
+            double? netRxPerSec = null;
+            double? netTxPerSec = null;
+            if (hasNetworkCounters)
+            {
+                bool sameNetSource = state.HasNetworkBaseline
+                    && state.LastNetworkMode == networkMode
+                    && ReferenceEquals(state.LastVpnBridge, vpnBridge);
+
+                if (sameNetSource)
+                {
+                    double elapsedSec = Stopwatch.GetElapsedTime(state.LastNetworkTimestamp, nowTs).TotalSeconds;
+                    if (elapsedSec >= 0.1)
+                    {
+                        ulong rxDelta = networkRxBytesTotal >= state.LastNetworkRxBytesTotal
+                            ? networkRxBytesTotal - state.LastNetworkRxBytesTotal
+                            : 0UL;
+                        ulong txDelta = networkTxBytesTotal >= state.LastNetworkTxBytesTotal
+                            ? networkTxBytesTotal - state.LastNetworkTxBytesTotal
+                            : 0UL;
+
+                        double rawRxRate = rxDelta / elapsedSec;
+                        double rawTxRate = txDelta / elapsedSec;
+                        netRxPerSec = double.IsFinite(rawRxRate) && rawRxRate >= 0.0 ? rawRxRate : 0.0;
+                        netTxPerSec = double.IsFinite(rawTxRate) && rawTxRate >= 0.0 ? rawTxRate : 0.0;
+                    }
+                }
+                else if (networkMode == NetworkIsolationMode.AirGapped)
+                {
+                    netRxPerSec = 0.0;
+                    netTxPerSec = 0.0;
+                }
+
+                state.HasNetworkBaseline = true;
+                state.LastNetworkTimestamp = nowTs;
+                state.LastNetworkMode = networkMode;
+                state.LastVpnBridge = vpnBridge;
+                state.LastNetworkRxBytesTotal = networkRxBytesTotal;
+                state.LastNetworkTxBytesTotal = networkTxBytesTotal;
+            }
+
+            return new RuntimeMetricsDeltas(cpuPercent, netRxPerSec, netTxPerSec, diskReadPerSec, diskWritePerSec);
+        }
+    }
+
+    internal readonly record struct RuntimeMetricsDeltas(
+        double? CpuPercent,
+        double? NetworkRxBytesPerSec,
+        double? NetworkTxBytesPerSec,
+        double? DiskReadBytesPerSec,
+        double? DiskWriteBytesPerSec);
+
+    private sealed class RuntimeMetricsSampleState
+    {
+        public bool HasGuestBaseline;
+        public long LastGuestTimestamp;
+        public string? LastGuestAgentInstanceId;
+        public ulong LastCpuIdleTicks;
+        public ulong LastCpuKernelTicks;
+        public ulong LastCpuUserTicks;
+        public ulong LastDiskReadBytesTotal;
+        public ulong LastDiskWriteBytesTotal;
+
+        public bool HasNetworkBaseline;
+        public long LastNetworkTimestamp;
+        public NetworkIsolationMode LastNetworkMode;
+        public HostVpnTunnelBridge? LastVpnBridge;
+        public ulong LastNetworkRxBytesTotal;
+        public ulong LastNetworkTxBytesTotal;
     }
 
     /// <summary>
