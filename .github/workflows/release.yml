@@ -967,6 +967,8 @@ jobs:
       - name: Update Channel JSON Manifests & Push
         shell: pwsh
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
           IS_PRERELEASE: ${{ needs.verify-ci.outputs.is_prerelease }}
           INSTALLER_SIZE: ${{ needs.build-and-release.outputs.installer_size_bytes }}
@@ -979,6 +981,36 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+
+          $releaseNotes = $null
+          $releaseApiUri = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:RELEASE_VERSION"
+          $apiHeaders = @{
+            Authorization          = "Bearer $env:GH_TOKEN"
+            Accept                 = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'           = 'Sandvisor-Release-Workflow'
+          }
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              $releaseResp = Invoke-RestMethod -Uri $releaseApiUri -Headers $apiHeaders -TimeoutSec 15
+              if ($releaseResp -and $releaseResp.PSObject.Properties['body'] -and -not [string]::IsNullOrWhiteSpace([string]$releaseResp.body)) {
+                $normalizedNotes = ([string]$releaseResp.body).Replace("`r`n", "`n").Replace("`r", "`n").Trim()
+                if ($normalizedNotes.Length -gt 65536) {
+                  $normalizedNotes = $normalizedNotes.Substring(0, 65536).TrimEnd()
+                }
+                if (-not [string]::IsNullOrWhiteSpace($normalizedNotes)) {
+                  $releaseNotes = $normalizedNotes
+                }
+              }
+              break
+            } catch {
+              if ($attempt -eq 3) {
+                Write-Warning "Could not fetch GitHub Release notes for v$($env:RELEASE_VERSION); clients will use GitHub API fallback: $($_.Exception.Message)"
+              } else {
+                Start-Sleep -Seconds 2
+              }
+            }
+          }
 
           function Compare-SemVer2 {
             param([string]$Left, [string]$Right)
@@ -1041,6 +1073,9 @@ jobs:
                 sizeBytes = [long]$env:INSTALLER_SIZE
                 sha256    = $env:INSTALLER_SHA256
               }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($releaseNotes)) {
+              $manifest['releaseNotes'] = $releaseNotes
             }
 
             $parent = Split-Path -Path $RelativePath -Parent

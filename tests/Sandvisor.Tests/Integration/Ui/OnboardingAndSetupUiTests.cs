@@ -2296,7 +2296,8 @@ public sealed class OnboardingAndSetupUiTests : AvaloniaUiTestBase
                 PumpUi(window);
 
                 Assert.False(viewModel.IsOnboardingActive);
-                Assert.True(viewModel.IsStatusPopoverOpen);
+                Assert.True(viewModel.IsUpdateModalOpen);
+                Assert.False(viewModel.IsStatusPopoverOpen);
             }
             finally
             {

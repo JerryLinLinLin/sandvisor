@@ -34,6 +34,73 @@
     </ControlTheme>
   </Window.WindowDecorationsTheme>
 
+  <Window.Styles>
+    <!-- Strictly view-scoped dedicated Top-Bar Update Trigger styles (Proposal A) -->
+    <Style Selector="Button.TopBarUpdatePill">
+      <Setter Property="Height" Value="28" />
+      <Setter Property="Padding" Value="10,0" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Medium" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Ready">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Ready:pointerover">
+      <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Ready:pressed">
+      <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+      <Setter Property="Opacity" Value="0.88" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Ready TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+
+    <Style Selector="Button.TopBarUpdatePill.Available">
+      <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Available:pointerover">
+      <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Available:pressed">
+      <Setter Property="Background" Value="{DynamicResource PressedBgBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Available TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    </Style>
+
+    <Style Selector="Button.TopBarUpdatePill.Busy">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ToastBorderBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Busy:pointerover">
+      <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Busy TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+
+    <Style Selector="Button.TopBarUpdatePill.Danger">
+      <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ToastErrorBorderBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Danger:pointerover">
+      <Setter Property="Opacity" Value="0.88" />
+    </Style>
+    <Style Selector="Button.TopBarUpdatePill.Danger TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    </Style>
+  </Window.Styles>
+
   <Panel WindowDecorationProperties.ElementRole="User">
     <!-- MAIN WORKSPACE SHELL (Hidden During Full-Canvas First-Run Onboarding) -->
     <Grid ColumnDefinitions="Auto,*" IsVisible="{Binding IsWorkspaceVisible}">
@@ -247,9 +314,103 @@
                         Spacing="4"
                         VerticalAlignment="Center"
                         WindowDecorationProperties.ElementRole="User">
-              <!-- ADAPTIVE TOP-BAR STATUS TRIGGER (Proposal C: Icon-Only When Idle, Compact Pill When Busy/Warning/Offline) -->
+              <!-- DEDICATED TOP-BAR UPDATE TRIGGER (Opens UpdateModalView Directly) -->
+              <Panel x:Name="TopBarUpdateTriggerHost"
+                     IsVisible="{Binding ShowTopBarUpdateButton}"
+                     Margin="0,0,2,0"
+                     VerticalAlignment="Center">
+                <!-- Ready to Restart: Apple Pro Blue Pill -> Opens Update Modal -->
+                <Button x:Name="TopBarUpdateReadyButton"
+                        Classes="TopBarUpdatePill Ready"
+                        IsVisible="{Binding IsTopBarUpdateReadyButton}"
+                        Command="{Binding OpenUpdateModalCommand}"
+                        ToolTip.Tip="{Binding TopBarUpdateTooltipText}">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="CircleArrowUp"
+                                      IconSize="14"
+                                      StrokeThickness="1.8"
+                                      Foreground="{DynamicResource AccentTextBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding TopBarUpdateReadyText}"
+                               MaxWidth="168"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                    <Ellipse Width="6"
+                             Height="6"
+                             Classes="StatusDot Warn"
+                             IsVisible="{Binding HasUpdateTierBImpact}"
+                             VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+
+                <!-- Downloading / Verifying: Compact Progress Pill -> Opens Update Modal -->
+                <Button x:Name="TopBarUpdateDownloadingButton"
+                        Classes="TopBarUpdatePill Busy"
+                        IsVisible="{Binding IsTopBarUpdateDownloadingButton}"
+                        Command="{Binding OpenUpdateModalCommand}"
+                        ToolTip.Tip="{Binding TopBarUpdateTooltipText}">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Panel Width="12" Height="12" VerticalAlignment="Center">
+                      <Ellipse Width="12"
+                               Height="12"
+                               Stroke="{DynamicResource LineStrongBrush}"
+                               StrokeThickness="1.7" />
+                      <Arc Classes="OnboardingSpinner"
+                           Width="12"
+                           Height="12"
+                           StartAngle="0"
+                           SweepAngle="105"
+                           Stroke="{DynamicResource AccentTextBrush}"
+                           StrokeThickness="1.7"
+                           StrokeLineCap="Round" />
+                    </Panel>
+                    <TextBlock Text="{Binding TopBarUpdateDownloadingText}"
+                               MaxWidth="184"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+
+                <!-- Update Available (Not Yet Downloaded): Subtle Neutral Pill + Blue Dot -> Opens Update Modal -->
+                <Button x:Name="TopBarUpdateAvailableButton"
+                        Classes="TopBarUpdatePill Available"
+                        IsVisible="{Binding IsTopBarUpdateAvailableButton}"
+                        Command="{Binding OpenUpdateModalCommand}"
+                        ToolTip.Tip="{Binding TopBarUpdateTooltipText}">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Ellipse Width="6"
+                             Height="6"
+                             Classes="StatusDot Blue"
+                             VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding UpdateTopBarAvailable, Source={x:Static loc:Loc.Instance}}"
+                               MaxWidth="156"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+
+                <!-- Update Error: Calm Danger Pill -> Opens Update Modal to Retry -->
+                <Button x:Name="TopBarUpdateErrorButton"
+                        Classes="TopBarUpdatePill Danger"
+                        IsVisible="{Binding IsTopBarUpdateErrorButton}"
+                        Command="{Binding OpenUpdateModalCommand}"
+                        ToolTip.Tip="{Binding TopBarUpdateTooltipText}">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="AlertTriangle"
+                                      IconSize="13"
+                                      Foreground="{DynamicResource DangerBrush}"
+                                      VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding UpdateTopBarError, Source={x:Static loc:Loc.Instance}}"
+                               MaxWidth="156"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+              </Panel>
+
+              <!-- ADAPTIVE TOP-BAR STATUS TRIGGER (Pure Quick Launch, Service & Active Operations) -->
               <Panel x:Name="TopBarStatusTriggerHost" VerticalAlignment="Center">
-                <!-- Idle / Disabled / Update Available (Blue Dot): Silent 30x30 Outline Activity Icon + Corner Status Dot Badge -->
+                <!-- Idle / Disabled: Silent 30x30 Outline Activity Icon + Corner Status Dot Badge -->
                 <Button x:Name="TopBarStatusIconButton"
                         Classes="IconBtn"
                         IsVisible="{Binding IsTopBarStatusIconOnly}"
@@ -270,36 +431,7 @@
                                Height="6"
                                Classes="StatusDot"
                                Classes.On="{Binding IsTopBarStatusIconDotOn}"
-                               Classes.Blue="{Binding IsTopBarStatusIconDotBlue}"
                                Classes.Off="{Binding IsTopBarStatusIconDotOff}"
-                               HorizontalAlignment="Center"
-                               VerticalAlignment="Center" />
-                    </Border>
-                  </Panel>
-                </Button>
-
-                <!-- Update Ready to Restart: Transformed 30x30 CircleArrowUp Icon in Apple Pro Blue (Zero Width Shift) -->
-                <Button x:Name="TopBarStatusUpdateReadyButton"
-                        Classes="IconBtn UpdateReady"
-                        IsVisible="{Binding IsTopBarStatusUpdateReadyIcon}"
-                        Command="{Binding ToggleStatusPopoverCommand}"
-                        ToolTip.Tip="{Binding StandbyTooltipText}">
-                  <Panel Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <controls:SvgIcon Kind="CircleArrowUp"
-                                      IconSize="16"
-                                      StrokeThickness="1.75"
-                                      HorizontalAlignment="Center"
-                                      VerticalAlignment="Center" />
-                    <Border Width="9"
-                            Height="9"
-                            CornerRadius="4.5"
-                            Background="{DynamicResource AccentSoftBrush}"
-                            IsVisible="{Binding HasUpdateTierBImpact}"
-                            HorizontalAlignment="Right"
-                            VerticalAlignment="Top">
-                      <Ellipse Width="6"
-                               Height="6"
-                               Classes="StatusDot Warn"
                                HorizontalAlignment="Center"
                                VerticalAlignment="Center" />
                     </Border>
@@ -987,6 +1119,20 @@
       <ContentControl x:Name="RulePacksModalHost"
                       HorizontalAlignment="Stretch"
                       MaxWidth="560"
+                      VerticalAlignment="Center" />
+    </Border>
+
+    <!-- OVERLAY 2I: APPLICATION UPDATE MODAL (Lazy-Mounted While Open) -->
+    <Border x:Name="UpdateModalBackdrop"
+            Classes="ModalBackdrop"
+            Background="{DynamicResource MaskBgBrush}"
+            IsVisible="{Binding IsUpdateModalOpen}"
+            ZIndex="87"
+            Padding="20"
+            PointerPressed="OnUpdateModalBackdropPointerPressed">
+      <ContentControl x:Name="UpdateModalHost"
+                      HorizontalAlignment="Stretch"
+                      MaxWidth="544"
                       VerticalAlignment="Center" />
     </Border>
 

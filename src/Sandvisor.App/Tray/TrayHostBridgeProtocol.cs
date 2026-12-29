@@ -43,6 +43,7 @@ internal static class TrayBridgeCommands
     public const string SetUpdatePreferences = "SetUpdatePreferences";
     public const string ApplyUpdateAndShutdown = "ApplyUpdateAndShutdown";
     public const string ClearJustUpdatedFlag = "ClearJustUpdatedFlag";
+    public const string EnsureReleaseNotesLoaded = "EnsureReleaseNotesLoaded";
 }
 
 internal static class TrayBridgeEvents

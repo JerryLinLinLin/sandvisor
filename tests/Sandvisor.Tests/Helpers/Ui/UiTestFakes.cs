@@ -4041,6 +4041,9 @@ internal sealed class StubOnboardingUpdateClientService : IUpdateClientService
     public Task<UpdateStateSnapshot> RefreshStatusAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult(_snapshot);
 
+    public Task<UpdateStateSnapshot> EnsureReleaseNotesLoadedAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(_snapshot);
+
     public Task<UpdateStateSnapshot> CheckForUpdatesAsync(
         bool isManual = true,
         bool skipAutoDownload = false,

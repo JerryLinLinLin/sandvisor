@@ -138,13 +138,13 @@ public sealed partial class MainViewModel
     public bool IsTopBarStatusIconOnly =>
         IsServiceConnected
         && !IsSidebarStatusBusy
-        && !IsStandbyDotWarn
-        && !IsManualUpdateDownloadOrVerify
-        && !IsUpdateReadyToRestart;
+        && !IsStandbyDotWarn;
 
-    public bool IsTopBarStatusBusyPill =>
-        IsServiceConnected
-        && (IsSidebarStatusBusy || (!IsStandbyDotWarn && IsManualUpdateDownloadOrVerify));
+    public bool IsTopBarStatusIconDotOn => IsTopBarStatusIconOnly && IsStandbyDotOn;
+
+    public bool IsTopBarStatusIconDotOff => IsTopBarStatusIconOnly && !IsStandbyDotOn;
+
+    public bool IsTopBarStatusBusyPill => IsServiceConnected && IsSidebarStatusBusy;
 
     public bool IsTopBarStatusWarnPill => IsServiceConnected && !IsSidebarStatusBusy && IsStandbyDotWarn;
 
@@ -289,13 +289,6 @@ public sealed partial class MainViewModel
                 return activeTitle;
             }
 
-            if (IsManualUpdateDownloadOrVerify && !IsStandbyDotWarn)
-            {
-                return IsUpdateVerifying
-                    ? Loc.GetApp("Update.VerifyingPill")
-                    : Loc.FormatApp("Update.DownloadingPillFormat", _updateState.ProgressPercent);
-            }
-
             if (_lastState is not null && !HasBaseImageInstalled)
             {
                 return Loc.Instance.StandbyNoBaseImage;
@@ -361,21 +354,6 @@ public sealed partial class MainViewModel
             if (TryResolveActiveOperation(out string activeTitle, out string activeSub, out _))
             {
                 return string.IsNullOrWhiteSpace(activeSub) ? activeTitle : $"{activeTitle} ({activeSub})";
-            }
-
-            if (IsManualUpdateDownloadOrVerify && !IsStandbyDotWarn)
-            {
-                return Loc.FormatApp("Update.TooltipDownloadingFormat", PopoverUpdateVersionText, PopoverUpdateDownloadedText);
-            }
-
-            if (IsTopBarStatusUpdateReadyIcon)
-            {
-                return Loc.FormatApp("Update.TooltipReadyFormat", PopoverUpdateVersionText);
-            }
-
-            if (IsTopBarStatusIconDotBlue)
-            {
-                return Loc.FormatApp("Update.TooltipAvailableFormat", PopoverUpdateVersionText);
             }
 
             if (_lastState is not null && !HasBaseImageInstalled)
@@ -641,11 +619,9 @@ public sealed partial class MainViewModel
         bool IsStandbyDotWarn,
         bool IsStandbyDotOff,
         bool IsTopBarStatusIconOnly,
-        bool IsTopBarStatusUpdateReadyIcon,
         bool IsTopBarStatusBusyPill,
         bool IsTopBarStatusWarnPill,
         bool IsTopBarStatusOfflinePill,
-        bool IsTopBarStatusIconDotBlue,
         bool IsTopBarStatusIconDotOn,
         bool IsTopBarStatusIconDotOff,
         string StandbyStatusText,
@@ -669,9 +645,12 @@ public sealed partial class MainViewModel
     private sealed record UpdateStatusSnapshot(
         string Language,
         UpdateStateSnapshot UpdateState,
+        bool IsServiceConnected,
         bool HasTierBImpact,
-        bool CanDownloadUpdateFromUi,
-        bool HasPopoverReadyRunningTip);
+        bool IsBlockedByActiveWork,
+        int RunningUserSandboxCount,
+        bool HasOtherUsersRunningSandboxes,
+        bool HasActiveTemplateMaintenance);
 
     private SidebarStatusSnapshot? _lastSidebarStatusSnapshot;
     private UpdateStatusSnapshot? _lastUpdateStatusSnapshot;
@@ -706,11 +685,9 @@ public sealed partial class MainViewModel
         IsStandbyDotWarn: IsStandbyDotWarn,
         IsStandbyDotOff: IsStandbyDotOff,
         IsTopBarStatusIconOnly: IsTopBarStatusIconOnly,
-        IsTopBarStatusUpdateReadyIcon: IsTopBarStatusUpdateReadyIcon,
         IsTopBarStatusBusyPill: IsTopBarStatusBusyPill,
         IsTopBarStatusWarnPill: IsTopBarStatusWarnPill,
         IsTopBarStatusOfflinePill: IsTopBarStatusOfflinePill,
-        IsTopBarStatusIconDotBlue: IsTopBarStatusIconDotBlue,
         IsTopBarStatusIconDotOn: IsTopBarStatusIconDotOn,
         IsTopBarStatusIconDotOff: IsTopBarStatusIconDotOff,
         StandbyStatusText: StandbyStatusText,
@@ -780,11 +757,9 @@ public sealed partial class MainViewModel
             NotifyIfChanged(prev.IsStandbyDotWarn, nextSidebar.IsStandbyDotWarn, nameof(IsStandbyDotWarn));
             NotifyIfChanged(prev.IsStandbyDotOff, nextSidebar.IsStandbyDotOff, nameof(IsStandbyDotOff));
             NotifyIfChanged(prev.IsTopBarStatusIconOnly, nextSidebar.IsTopBarStatusIconOnly, nameof(IsTopBarStatusIconOnly));
-            NotifyIfChanged(prev.IsTopBarStatusUpdateReadyIcon, nextSidebar.IsTopBarStatusUpdateReadyIcon, nameof(IsTopBarStatusUpdateReadyIcon));
             NotifyIfChanged(prev.IsTopBarStatusBusyPill, nextSidebar.IsTopBarStatusBusyPill, nameof(IsTopBarStatusBusyPill));
             NotifyIfChanged(prev.IsTopBarStatusWarnPill, nextSidebar.IsTopBarStatusWarnPill, nameof(IsTopBarStatusWarnPill));
             NotifyIfChanged(prev.IsTopBarStatusOfflinePill, nextSidebar.IsTopBarStatusOfflinePill, nameof(IsTopBarStatusOfflinePill));
-            NotifyIfChanged(prev.IsTopBarStatusIconDotBlue, nextSidebar.IsTopBarStatusIconDotBlue, nameof(IsTopBarStatusIconDotBlue));
             NotifyIfChanged(prev.IsTopBarStatusIconDotOn, nextSidebar.IsTopBarStatusIconDotOn, nameof(IsTopBarStatusIconDotOn));
             NotifyIfChanged(prev.IsTopBarStatusIconDotOff, nextSidebar.IsTopBarStatusIconDotOff, nameof(IsTopBarStatusIconDotOff));
             NotifyIfChanged(prev.StandbyStatusText, nextSidebar.StandbyStatusText, nameof(StandbyStatusText));
@@ -809,14 +784,23 @@ public sealed partial class MainViewModel
         var nextUpdate = new UpdateStatusSnapshot(
             SandvisorLocalizer.EffectiveLanguage,
             _updateState,
+            IsServiceConnected,
             HasUpdateTierBImpact,
-            CanDownloadUpdateFromUi,
-            HasPopoverReadyRunningTip);
+            IsUpdateBlockedByActiveWork(),
+            CountRunningUserSandboxes(),
+            _hasOtherUsersRunningSandboxes,
+            _hasActiveTemplateMaintenance);
         if (forceNotify || _lastUpdateStatusSnapshot is null || nextUpdate != _lastUpdateStatusSnapshot)
         {
             _lastUpdateStatusSnapshot = nextUpdate;
             Settings.ApplyUpdateSnapshot(_updateState, HasUpdateTierBImpact);
+            SyncUpdateModalState();
             NotifyUpdatePropertiesChanged();
+        }
+        else if (IsUpdateModalOpen)
+        {
+            // Keep running sandbox names/lifecycle synced even when count stays identical.
+            SyncUpdateModalState();
         }
     }
 }

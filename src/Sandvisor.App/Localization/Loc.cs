@@ -1481,6 +1481,25 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string InspectorReportTelemetryPartial => GetApp("Inspector.ReportTelemetryPartial");
     public string SettingsKeepWindowsInBackgroundLabel => GetApp("Settings.KeepWindowsInBackgroundLabel");
     public string TipSettingsKeepWindowsInBackground => GetApp("Tip.SettingsKeepWindowsInBackground");
+    public string UpdateTopBarAvailable => GetApp("Update.TopBarAvailable");
+    public string UpdateTopBarError => GetApp("Update.TopBarError");
+    public string UpdateModalReadyBadge => GetApp("Update.ModalReadyBadge");
+    public string UpdateModalErrorTitle => GetApp("Update.ModalErrorTitle");
+    public string UpdateModalLater => GetApp("Update.ModalLater");
+    public string UpdateModalBackgroundDownload => GetApp("Update.ModalBackgroundDownload");
+    public string UpdateModalViewOnGitHub => GetApp("Update.ModalViewOnGitHub");
+    public string UpdateModalSkipVersion => GetApp("Update.ModalSkipVersion");
+    public string UpdateModalCloseSandboxesAndUpdate => GetApp("Update.ModalCloseSandboxesAndUpdate");
+    public string UpdateModalLoadingNotes => GetApp("Update.ModalLoadingNotes");
+    public string UpdateModalNoNotesFallback => GetApp("Update.ModalNoNotesFallback");
+    public string UpdateModalRunningSingleTitle => GetApp("Update.ModalRunningSingleTitle");
+    public string UpdateModalAdditionalImpactTitle => GetApp("Update.ModalAdditionalImpactTitle");
+    public string UpdateBlockedByBuildTitle => GetApp("Update.BlockedByBuildTitle");
+    public string UpdateBlockedByBuildMessage => GetApp("Update.BlockedByBuildMessage");
+    public string UpdateConfirmOtherUsersLine => GetApp("Update.ConfirmOtherUsersLine");
+    public string UpdateConfirmMaintenanceLine => GetApp("Update.ConfirmMaintenanceLine");
+    public string UpdateConfirmOfflineLine => GetApp("Update.ConfirmOfflineLine");
+    public string UpdatePausedServiceOfflineTip => GetApp("Update.PausedServiceOfflineTip");
 
     // ---------- Apps Launcher Catalog Properties ----------
 

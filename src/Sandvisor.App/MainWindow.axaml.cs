@@ -433,6 +433,7 @@ public sealed partial class MainWindow : Window
         UnmountHost(AgentSkillModalHost);
         UnmountHost(AiModelsModalHost);
         UnmountHost(RulePacksModalHost);
+        UnmountHost(UpdateModalHost);
 
         if (_ownsViewModel)
         {
@@ -779,6 +780,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsUpdateModalOpen)
+            {
+                _viewModel.CloseUpdateModalCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsAgentSkillModalOpen)
             {
                 _viewModel.AgentSkillModal.CancelCommand.Execute(null);
@@ -1093,6 +1101,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnUpdateModalBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, UpdateModalBackdrop))
+        {
+            _viewModel.CloseUpdateModalCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
     private void OnLaunchOptionsBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (ReferenceEquals(e.Source, LaunchOptionsBackdrop))
@@ -1251,7 +1268,8 @@ public sealed partial class MainWindow : Window
             or nameof(MainViewModel.IsLicensesDialogOpen)
             or nameof(MainViewModel.IsAgentSkillModalOpen)
             or nameof(MainViewModel.IsAiModelsModalOpen)
-            or nameof(MainViewModel.IsRulePacksModalOpen))
+            or nameof(MainViewModel.IsRulePacksModalOpen)
+            or nameof(MainViewModel.IsUpdateModalOpen))
         {
             SyncModalHosts();
             return;
@@ -1618,6 +1636,21 @@ public sealed partial class MainWindow : Window
         else
         {
             UnmountHost(RulePacksModalHost);
+        }
+
+        if (_viewModel.IsUpdateModalOpen)
+        {
+            if (UpdateModalHost.Content is not UpdateModalView)
+            {
+                UpdateModalHost.Content = new UpdateModalView
+                {
+                    DataContext = _viewModel.UpdateModal,
+                };
+            }
+        }
+        else
+        {
+            UnmountHost(UpdateModalHost);
         }
     }
 

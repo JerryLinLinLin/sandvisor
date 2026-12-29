@@ -231,6 +231,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             packs => Settings.ApplyDetectionRulePacks(packs),
             CloseRulePacksModal);
 
+        UpdateModal = new UpdateModalViewModel(
+            CloseUpdateModal,
+            DownloadUpdateAsync,
+            CancelUpdateDownloadAsync,
+            SkipUpdateFromModalAsync,
+            CheckForUpdatesAsync,
+            ExecuteModalRestartToUpdateAsync,
+            OpenUpdateReleaseNotes);
+
         Activity = new ActivityViewModel(
             _backend,
             uiCallbacks);
@@ -293,7 +302,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestCancelUpdateDownload += CancelUpdateDownloadAsync;
         Settings.RequestSkipUpdate += SkipUpdateVersionAsync;
         Settings.RequestRestartToUpdate += RequestRestartToUpdateAsync;
-        Settings.RequestOpenUpdateReleaseNotes += OpenUpdateReleaseNotes;
+        Settings.RequestOpenUpdateReleaseNotes += OpenUpdateDetailsOrReleaseNotes;
         Settings.RequestOpenReleasesPage += OpenReleasesPage;
         Settings.RequestUpdatePreferencesChanged += UpdatePreferencesFromSettingsAsync;
         Library.ActivityStatusChanged += OnChildActivityStatusChanged;
@@ -336,6 +345,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public AiModelsModalViewModel AiModelsModal { get; }
 
     public RulePacksModalViewModel RulePacksModal { get; }
+
+    public UpdateModalViewModel UpdateModal { get; }
 
     public CustomNetworkDialogViewModel CustomNetworkDialog { get; }
 
@@ -716,6 +727,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     public partial bool IsRulePacksModalOpen { get; set; }
 
+    [ObservableProperty]
+    public partial bool IsUpdateModalOpen { get; set; }
+
     public string ThirdPartyLicensesText => s_embeddedLicensesNotice.Value ?? Loc.Instance.SettingsLicensesUnavailable;
 
     [ObservableProperty]
@@ -737,6 +751,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         || IsAgentSkillModalOpen
         || IsAiModelsModalOpen
         || IsRulePacksModalOpen
+        || IsUpdateModalOpen
         || Library.IsCreateTemplateOpen
         || Library.IsImportIsoOpen;
 
@@ -774,8 +789,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
-    [NotifyPropertyChangedFor(nameof(IsTopBarStatusUpdateReadyIcon))]
-    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotBlue))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOn))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
@@ -817,8 +830,6 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsStandbyDotWarn))]
     [NotifyPropertyChangedFor(nameof(IsStandbyDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconOnly))]
-    [NotifyPropertyChangedFor(nameof(IsTopBarStatusUpdateReadyIcon))]
-    [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotBlue))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOn))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusIconDotOff))]
     [NotifyPropertyChangedFor(nameof(IsTopBarStatusBusyPill))]
@@ -1198,6 +1209,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (value)
         {
             CloseTransientPopovers();
+        }
+    }
+
+    partial void OnIsUpdateModalOpenChanged(bool value)
+    {
+        if (value)
+        {
+            CloseTransientPopovers();
+        }
+        else
+        {
+            CancelUpdateModalNotesLoad();
         }
     }
 
@@ -1606,7 +1629,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Settings.RequestCancelUpdateDownload -= CancelUpdateDownloadAsync;
         Settings.RequestSkipUpdate -= SkipUpdateVersionAsync;
         Settings.RequestRestartToUpdate -= RequestRestartToUpdateAsync;
-        Settings.RequestOpenUpdateReleaseNotes -= OpenUpdateReleaseNotes;
+        Settings.RequestOpenUpdateReleaseNotes -= OpenUpdateDetailsOrReleaseNotes;
         Settings.RequestOpenReleasesPage -= OpenReleasesPage;
         Settings.RequestUpdatePreferencesChanged -= UpdatePreferencesFromSettingsAsync;
         Library.ActivityStatusChanged -= OnChildActivityStatusChanged;
@@ -2346,6 +2369,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             AgentSkillModal.RefreshLocalization();
             AiModelsModal.RefreshLocalizedText();
             RulePacksModal.RefreshLocalizedText();
+            UpdateModal.RefreshLocalizedText();
             CustomNetworkDialog.RefreshLocalizedText();
             NewSandboxWizard.RefreshLocalizedText();
             LaunchOptions.RefreshLocalizedText();
