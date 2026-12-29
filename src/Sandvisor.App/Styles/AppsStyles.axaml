@@ -199,6 +199,12 @@
     <Setter Property="BorderThickness" Value="1.5" />
     <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
   </Style>
+  <Style Selector="Button.AppChoiceTile.DangerActive">
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="BorderThickness" Value="1.5" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
   <Style Selector="Button.AppChoiceTile:focus-visible">
     <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
     <Setter Property="BorderThickness" Value="1.5" />

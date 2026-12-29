@@ -124,7 +124,7 @@
       <Panel Grid.Row="1">
 
         <!-- STEP 1: SELECT TEMPLATE + EMBEDDED VIRTUALIZED SOFTWARE STORE -->
-        <Grid Classes="WizardStepPanel" RowDefinitions="Auto,Auto,Auto,*" IsVisible="{Binding IsWizardStep1}">
+        <Grid Classes="WizardStepPanel" RowDefinitions="Auto,Auto,*" IsVisible="{Binding IsWizardStep1}">
           <!-- Template Target Selector Strip -->
           <Border Grid.Row="0"
                   Padding="20,12"
@@ -156,7 +156,7 @@
                 </StackPanel>
               </Border>
 
-              <!-- Existing Template Picker -->
+              <!-- Existing Template Picker (Pure Name + Quiet Status Tag; Zero Misleading "(1)" Suffix) -->
               <ComboBox x:Name="WizardExistingTemplateCombo"
                         Grid.Column="4"
                         Classes="SelectField WizardTemplateField"
@@ -166,7 +166,27 @@
                         SelectedItem="{Binding WizardSelectedTemplate}">
                 <ComboBox.ItemTemplate>
                   <DataTemplate x:DataType="vm:WizardTemplateOption">
-                    <TextBlock Text="{Binding DisplayLabel}" TextTrimming="CharacterEllipsis" />
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8" VerticalAlignment="Center">
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding Name}"
+                                 TextTrimming="CharacterEllipsis"
+                                 VerticalAlignment="Center" />
+                      <Panel Grid.Column="1"
+                             IsVisible="{Binding ShowStatusTag}"
+                             VerticalAlignment="Center">
+                        <TextBlock Text="{Binding StatusTagText}"
+                                   IsVisible="{Binding IsInstallingAppendable}"
+                                   FontSize="11.5"
+                                   FontWeight="Medium"
+                                   Foreground="{DynamicResource AccentTextBrush}"
+                                   VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding StatusTagText}"
+                                   IsVisible="{Binding HasDependentSandboxes}"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource InkMutedBrush}"
+                                   VerticalAlignment="Center" />
+                      </Panel>
+                    </Grid>
                   </DataTemplate>
                 </ComboBox.ItemTemplate>
               </ComboBox>
@@ -197,31 +217,9 @@
             </Grid>
           </Border>
 
-          <!-- Conditional Read-Only Parent Clone Notice -->
-          <Border x:Name="WizardCloneNoticeBanner"
-                  Grid.Row="1"
-                  Classes="WizardCloneNotice"
-                  IsVisible="{Binding ShowWizardReadOnlyCloneHint}"
-                  Background="{DynamicResource WarnSoftBrush}"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="0,0,0,1"
-                  Padding="20,8">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Info"
-                                IconSize="14"
-                                Foreground="{DynamicResource DotWarnBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding WizardReadOnlyCloneHint}"
-                         FontSize="12"
-                         Foreground="{DynamicResource InkBrush}"
-                         TextWrapping="Wrap"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
           <!-- Conditional Append-To-Active-Queue Notice -->
           <Border x:Name="WizardAppendNoticeBanner"
-                  Grid.Row="2"
+                  Grid.Row="1"
                   Classes="WizardCloneNotice"
                   IsVisible="{Binding ShowWizardAppendToActiveHint}"
                   Background="{DynamicResource AccentSoftBrush}"
@@ -242,7 +240,7 @@
           </Border>
 
           <!-- Embedded Software Store Split (Category Rail + True Virtualized 2-Column Catalog List) -->
-          <Grid Grid.Row="3" ColumnDefinitions="154,1,*">
+          <Grid Grid.Row="2" ColumnDefinitions="154,1,*">
             <!-- Categories Rail -->
             <ScrollViewer Grid.Column="0"
                           HorizontalScrollBarVisibility="Disabled"
@@ -410,23 +408,32 @@
                       VerticalScrollBarVisibility="Auto">
           <StackPanel Margin="28,22,28,22" Spacing="16" MaxWidth="560" HorizontalAlignment="Center">
 
-            <!-- Selected Apps Summary -->
+            <!-- Selected Apps & Resolved Template Target Summary -->
             <Border CornerRadius="8"
                     Background="{DynamicResource SubtleBgBrush}"
                     BorderBrush="{DynamicResource LineBrush}"
                     BorderThickness="1"
                     Padding="14,10">
-              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <controls:SvgIcon Kind="Package"
+              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10" VerticalAlignment="Center">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="Package"
                                   IconSize="15"
                                   Foreground="{DynamicResource AccentTextBrush}"
-                                  VerticalAlignment="Center" />
-                <TextBlock Text="{Binding WizardSelectedSummaryText}"
-                           FontSize="13"
-                           FontWeight="Medium"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center" />
-              </StackPanel>
+                                  VerticalAlignment="Top"
+                                  Margin="0,2,0,0" />
+                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding WizardSelectedSummaryText}"
+                             FontSize="13"
+                             FontWeight="Medium"
+                             TextTrimming="CharacterEllipsis" />
+                  <TextBlock x:Name="WizardStep2TargetSummaryText"
+                             IsVisible="{Binding HasWizardStep2TargetSummary}"
+                             Text="{Binding WizardStep2TargetSummaryText}"
+                             FontSize="11.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+              </Grid>
             </Border>
 
             <!-- Default Run Mode -->
