@@ -35,7 +35,7 @@
         <img src="docs/images/feature-context-menu-light.png" alt="Windows 11 File Explorer multi-select Sandvisor context menu, per-item Launch Options dialog, and background launch progress notification">
       </picture>
       <p><strong>Right-Click Multi-Select &amp; Launch Options</strong></p>
-      <p>Right-click single or multiple files and folders in Windows 11 File Explorer to run them directly in Sandvisor. Pick auto-clean or keep-data sessions, or choose isolated copy, read-only sharing, or confirmation-gated read-write access per item in Launch Options. You can also send files straight into an existing sandbox or pick the template and network mode on the fly without opening the main dashboard.</p>
+      <p>Right-click single or multiple files and folders in Windows 11 File Explorer to run them in an auto-clean or persistent sandbox. In Launch Options, choose per item how data enters the sandbox: isolated copy duplicates files inside so your originals stay untouched, while read-only sharing lets sandboxed apps open host files or folders without being able to modify, delete, or encrypt them. When a workflow genuinely needs to write back to the host, read-write sharing can be unlocked per folder after an explicit confirmation.</p>
     </td>
     <td width="50%" valign="top">
       <picture>
