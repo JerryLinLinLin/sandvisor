@@ -182,7 +182,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     private readonly Dictionary<string, (bool Verified, int LatencyMs, bool Failed, string? Error)> _testStatusById =
         new(StringComparer.OrdinalIgnoreCase);
     private List<ModelProfileSummaryDto> _lastProfiles = [];
-    private UserAiPreferencesDto _loadedPreferences = new(null, null, StrictRedaction: true, ModelProxyUrl: null);
+    private UserAiPreferencesDto _loadedPreferences = new(null, null, StrictRedaction: false, ModelProxyUrl: null);
     private bool _suppressFormPresetSync;
     private bool _suppressPreferenceSideEffects;
     private bool _hasUserEditedEndpoint;
@@ -367,7 +367,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     public partial string ProxyUrl { get; set; } = string.Empty;
 
     [ObservableProperty]
-    public partial bool StrictRedaction { get; set; } = true;
+    public partial bool StrictRedaction { get; set; } = false;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasProxyError))]

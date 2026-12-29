@@ -113,7 +113,9 @@ internal sealed partial class SandboxTelemetryCoordinator
                 _modelVaultStore,
                 _modelProtocolClients,
                 _neroReportEngine,
-                _logger));
+                _logger,
+                processTrustTable: GetOrCreateProcessTrustTable(id),
+                authenticodeVerifier: _authenticodeVerifier));
 
         pipeline.UpdateMetadata(sandboxName, ownerSid);
         return pipeline;
@@ -133,7 +135,9 @@ internal sealed partial class SandboxTelemetryCoordinator
             _modelVaultStore,
             _modelProtocolClients,
             _neroReportEngine,
-            _logger);
+            _logger,
+            processTrustTable: TryGetProcessTrustTable(trimmedId, out ProcessTrustTable? existingTrust) ? existingTrust : null,
+            authenticodeVerifier: _authenticodeVerifier);
     }
 
     /// <summary>
@@ -1479,7 +1483,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
     }
 
-    private Task<(bool Accepted, string? ErrorCode, string? ErrorMessage, DetectionReportDto? Report)>
+    private async Task<(bool Accepted, string? ErrorCode, string? ErrorMessage, DetectionReportDto? Report)>
         GenerateReportWithDatabaseAsync(
             string sandboxId,
             string sandboxName,
@@ -1492,7 +1496,35 @@ internal sealed partial class SandboxTelemetryCoordinator
             bool enforceInterimCooldown,
             CancellationToken cancellationToken)
     {
-        return pipeline.GenerateReportAsync(
+        List<string>? mappedHostPathPrefixes = null;
+        try
+        {
+            SandboxProfile? profile = await _configStore
+                .GetSandboxAsync(sandboxId.Trim(), cancellationToken)
+                .ConfigureAwait(false);
+            if (profile?.SharedFolders is { Count: > 0 } folders)
+            {
+                mappedHostPathPrefixes = new List<string>(folders.Count);
+                for (int i = 0; i < folders.Count; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(folders[i].HostPath))
+                    {
+                        mappedHostPathPrefixes.Add(folders[i].HostPath);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Best-effort lookup; DiagnosticRedactor still strips host user profiles & credentials.
+            LogLifecycleReportGenerationWarning(_logger, sandboxId, reportKind, ex);
+        }
+
+        return await pipeline.GenerateReportAsync(
             readSnapshot: () =>
             {
                 if (!TryExecuteWithDatabase(
@@ -1541,7 +1573,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             languageCode: languageCode,
             modelProfileIdOverride: modelProfileIdOverride,
             enforceInterimCooldown: enforceInterimCooldown,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            mappedHostPathPrefixes: mappedHostPathPrefixes).ConfigureAwait(false);
     }
 
     private void LaunchReservedAsyncDecisionBackfill(
@@ -1712,6 +1745,8 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         _hostCoalescers.Clear();
         _pipelines.Clear();
+        _preVerifiedLaunchSignatures.Clear();
+        _processTrustTables.Clear();
         _stoppedReportGenerationInFlight.Clear();
         _ingestLocks.Clear();
         _detectionCts.Dispose();

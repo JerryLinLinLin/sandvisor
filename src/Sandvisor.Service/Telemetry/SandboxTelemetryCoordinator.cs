@@ -246,6 +246,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         // closing and deleting SQLite so a concurrent 100ms coalescer tick cannot recreate an
         // orphaned <id>.db after deletion.
         ClearDetectionRuntimeState(trimmedId);
+        ClearPreVerifiedLaunchSignatures(trimmedId);
 
         while (true)
         {
@@ -302,6 +303,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             _pollCursors.TryRemove(trimmedId, out _);
             ClearMemoryArtifactState(trimmedId);
             ClearDetectionRuntimeState(trimmedId);
+            ClearPreVerifiedLaunchSignatures(trimmedId);
             _archivedOverviewCache.TryRemove(trimmedId, out _);
 
             TryDeleteSandboxMemoryCapturesDirectory(trimmedId);

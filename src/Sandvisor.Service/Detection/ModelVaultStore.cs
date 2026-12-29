@@ -1451,7 +1451,7 @@ internal sealed partial class ModelVaultStore
         new(
             ActiveDecisionModelProfileId: BuiltInOfflineProfileId,
             ActiveAnalysisModelProfileId: null,
-            StrictRedaction: true,
+            StrictRedaction: false,
             ModelProxyUrl: null,
             AllowPrivateLanProxy: false);
 

@@ -125,7 +125,9 @@ internal sealed partial class SandboxDetectionPipeline
         ModelProtocolClients protocolClients,
         NeroReportEngine neroReportEngine,
         ILogger? logger = null,
-        Func<long>? timestampProvider = null)
+        Func<long>? timestampProvider = null,
+        ProcessTrustTable? processTrustTable = null,
+        HostAuthenticodeVerifier? authenticodeVerifier = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(rulePackManager);
@@ -142,9 +144,12 @@ internal sealed partial class SandboxDetectionPipeline
         _neroReportEngine = neroReportEngine;
         _logger = logger ?? NullLogger.Instance;
         _timestampProvider = timestampProvider ?? Stopwatch.GetTimestamp;
+        _processTrustTable = processTrustTable ?? new ProcessTrustTable();
+        _authenticodeVerifier = authenticodeVerifier;
 
         _bootSeq = 1;
         _adapter = new DetectionEventAdapter(_bootSeq);
+        _adapter.AttachVerifiedLocalAppDataBrowserChecker(IsHostVerifiedLocalAppDataBrowser);
         _ruleSelectionRevision = _rulePackManager.SelectionRevision;
         _evaluator = new AstaRuleBatchEvaluator(_rulePackManager.GetActiveRuleSets());
         _juliusState = new JuliusStateSnapshot(BootSeq: _bootSeq);
@@ -222,6 +227,7 @@ internal sealed partial class SandboxDetectionPipeline
             _observedBenignFeatures.Clear();
             _processRollups.Clear();
             _offlineFileEntropiesByPath.Clear();
+            _offlineFileSignaturesByPath.Clear();
             _finalized = false;
             _lastActiveSliceTimestamp = null;
 
@@ -315,6 +321,8 @@ internal sealed partial class SandboxDetectionPipeline
     {
         ArgumentNullException.ThrowIfNull(batch);
 
+        List<SignatureAnomalyDescriptor>? signatureAnomalies = PreEvaluateGuestBatchTrust(batch);
+
         EventCategoryMask gapMask = _adapter.ComputePreBatchGapMask(batch);
         var events = new List<OpenEvent>();
         var coincidences = new List<HookCoincidenceSignal>();
@@ -328,8 +336,10 @@ internal sealed partial class SandboxDetectionPipeline
             gapMask,
             coincidences,
             batchNow,
-            forceFlushSlice: _nextSliceIndex == 0 && (events.Count > 0 || coincidences.Count > 0),
-            isFinalEvaluation: false);
+            forceFlushSlice: (_nextSliceIndex == 0 && (events.Count > 0 || coincidences.Count > 0))
+                || (signatureAnomalies is { Count: > 0 }),
+            isFinalEvaluation: false,
+            signatureAnomalies: signatureAnomalies);
     }
 
     public DetectionBatchOutput EvaluateHostFeedBatch(
@@ -408,6 +418,17 @@ internal sealed partial class SandboxDetectionPipeline
                 if (!string.IsNullOrWhiteSpace(pair.Key) && double.IsFinite(pair.Value))
                 {
                     _offlineFileEntropiesByPath[pair.Key.Trim()] = pair.Value;
+                }
+            }
+        }
+
+        if (diff.OfflineFileSignaturesByPath is { Count: > 0 } offlineSigs)
+        {
+            foreach (KeyValuePair<string, OfflineDiskSignatureSnapshot> pair in offlineSigs)
+            {
+                if (!string.IsNullOrWhiteSpace(pair.Key) && pair.Value is not null)
+                {
+                    _offlineFileSignaturesByPath[pair.Key.Trim()] = pair.Value;
                 }
             }
         }
@@ -507,7 +528,11 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        if (_juliusState.DecisionCallsUsed >= JuliusScoringEngine.DefaultDecisionCallBudget)
+        int windowCallsUsed = JuliusScoringEngine.CountCallsInSlidingWindow(
+            _juliusState.RecentDecisionCallElapsedSecs,
+            _juliusState.ActiveElapsedSec,
+            _juliusState.DecisionCallsUsed);
+        if (windowCallsUsed >= JuliusScoringEngine.DefaultDecisionCallBudget)
         {
             return false;
         }
@@ -525,11 +550,17 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
+        List<double> updatedRecentCalls = JuliusScoringEngine.AppendAndPruneSlidingWindowCall(
+            _juliusState.RecentDecisionCallElapsedSecs,
+            _juliusState.ActiveElapsedSec,
+            JuliusScoringEngine.DefaultDecisionCallBudget);
+
         _juliusState = _juliusState with
         {
             DecisionCallsUsed = checked(_juliusState.DecisionCallsUsed + 1),
             LastDecisionRequestElapsedSec = _juliusState.ActiveElapsedSec,
             HasUsedFirstCriticalBypass = _juliusState.HasUsedFirstCriticalBypass || plan.TriggeredFirstCriticalBypass,
+            RecentDecisionCallElapsedSecs = updatedRecentCalls,
         };
         stateToPersist = _juliusState;
         return true;
@@ -766,7 +797,8 @@ internal sealed partial class SandboxDetectionPipeline
         string? languageCode,
         string? modelProfileIdOverride,
         bool enforceInterimCooldown,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? mappedHostPathPrefixes = null)
     {
         ArgumentNullException.ThrowIfNull(readSnapshot);
         ArgumentNullException.ThrowIfNull(saveReport);
@@ -883,7 +915,8 @@ internal sealed partial class SandboxDetectionPipeline
                             ProcessHighlights: processHighlights,
                             ArtifactHighlights: artifactHighlights,
                             NetworkHighlights: networkHighlights,
-                            RecentSlices: analysis.Slices);
+                            RecentSlices: analysis.Slices,
+                            MappedHostPathPrefixes: mappedHostPathPrefixes);
 
                         return _neroReportEngine.GenerateReportAsync(
                             neroInput,
@@ -950,7 +983,8 @@ internal sealed partial class SandboxDetectionPipeline
         DateTimeOffset batchTimestampUtc,
         bool forceFlushSlice,
         bool isFinalEvaluation,
-        List<DirectHostSignalCandidate>? directHostCandidates = null)
+        List<DirectHostSignalCandidate>? directHostCandidates = null,
+        List<SignatureAnomalyDescriptor>? signatureAnomalies = null)
     {
         AstaBatchEvaluationResult evalResult = _evaluator.EvaluateBatch(events, preBatchGaps);
 
@@ -1008,6 +1042,18 @@ internal sealed partial class SandboxDetectionPipeline
                 severity,
                 trustLevel,
                 tree);
+            double? dampingMultiplier = EvaluatePostMatchTrustDamping(
+                match,
+                coreLayer,
+                severity,
+                trustLevel,
+                tree,
+                juliusFinding);
+            if (dampingMultiplier.HasValue)
+            {
+                juliusFinding = juliusFinding with { TrustDampingMultiplier = dampingMultiplier };
+            }
+
             _pendingSliceFindings.Add(juliusFinding);
             _sessionJuliusFindings[findingId] = juliusFinding with { Occurrences = dto.Occurrences };
 
@@ -1130,6 +1176,9 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
 
+        // 3b. Emit high-confidence T1553.002 findings from Host Authenticode / live TOCTOU verification.
+        AppendSignatureAnomalyFindings(signatureAnomalies, batchTimestampUtc, updatedFindingsById, dirtyRollupKeys);
+
         List<DetectionFindingDto> updatedFindings = updatedFindingsById.Count > 0
             ? [.. updatedFindingsById.Values]
             : [];
@@ -1244,7 +1293,8 @@ internal sealed partial class SandboxDetectionPipeline
                 ApiSuspiciousCount: _pendingApiSuspiciousCount,
                 SignalHighCriticalCount: _pendingSignalHighCriticalCount,
                 HasHostVerifiedTamper: _pendingHasHostVerifiedTamper,
-                IsFinalEvaluation: isFinalEvaluation);
+                IsFinalEvaluation: isFinalEvaluation,
+                ProcessContexts: BuildJuliusProcessContexts());
 
             double? prevLastDecisionRequestElapsedSec = _juliusState.LastDecisionRequestElapsedSec;
 
@@ -1702,7 +1752,11 @@ internal sealed partial class SandboxDetectionPipeline
             {
                 RuleAxisContribution contribution = entry.Contributions[i];
                 string axisKey = MapBehaviorAxisKey(contribution.Axis);
-                var juliusContribution = new JuliusAxisContribution(axisKey, contribution.Points, contribution.IsStrong);
+                var juliusContribution = new JuliusAxisContribution(
+                    axisKey,
+                    contribution.Points,
+                    contribution.IsStrong,
+                    contribution.IsPrimary);
                 if (RuleCatalogMetadata.IsBenignAxis(contribution.Axis))
                 {
                     benignAxes ??= [];
@@ -1896,13 +1950,7 @@ internal sealed partial class SandboxDetectionPipeline
                 }
             }
 
-            list.Add(new NeroProcessHighlight(
-                ProcessId: p.ProcessId,
-                ImageStem: p.ImageName,
-                Depth: p.IsTrackedRoot ? 0 : 1,
-                IsAlive: p.IsAlive,
-                ExitCode: p.ExitCode,
-                SignalCount: signalCount));
+            list.Add(EnrichProcessHighlightWithTrust(p, signalCount));
         }
 
         return list;
@@ -1913,18 +1961,7 @@ internal sealed partial class SandboxDetectionPipeline
         var list = new List<NeroArtifactHighlight>(files.Count);
         for (int i = 0; i < files.Count; i++)
         {
-            TelemetryFileEvent f = files[i];
-            double? shannonEntropy = !string.IsNullOrWhiteSpace(f.Path)
-                && _offlineFileEntropiesByPath.TryGetValue(f.Path.Trim(), out double cachedEntropy)
-                ? cachedEntropy
-                : null;
-            list.Add(new NeroArtifactHighlight(
-                FileNameStem: Path.GetFileName(f.Path),
-                InitialAction: f.Action,
-                SizeBytes: f.SizeBytes,
-                Sha256Prefix: f.Sha256 is { Length: >= 12 } ? f.Sha256[..12] : f.Sha256,
-                ShannonEntropy: shannonEntropy,
-                IsFromDiskScan: f.Source == TelemetrySource.DiskDiff));
+            list.Add(EnrichArtifactHighlightWithSignature(files[i]));
         }
 
         return list;

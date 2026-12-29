@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Service.Detection;
@@ -155,5 +156,36 @@ internal sealed partial class SandboxTelemetryCoordinator
         string trimmedId = sandboxId.Trim();
         _ = _preVerifiedLaunchSignatures.TryRemove(trimmedId, out _);
         _ = _processTrustTables.TryRemove(trimmedId, out _);
+    }
+
+    /// <summary>
+    /// Host-direct Authenticode inspection callback for <see cref="VhdxOfflineDiffer.ScanVhdxDiffAsync"/>
+    /// running strictly on mounted read-only VHDX volumes (never triggers online CRL/OCSP requests).
+    /// </summary>
+    internal OfflineDiskSignatureSnapshot? InspectOfflineDiskFileSignature(string mountedFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(mountedFilePath) || Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            PeStaticInspectionResult inspection = PeStaticInspector.InspectFile(mountedFilePath);
+            if (!inspection.IsPe)
+            {
+                return null;
+            }
+
+            HostAuthenticodeVerificationResult verified = _authenticodeVerifier.VerifyStaticInspection(inspection);
+            return new OfflineDiskSignatureSnapshot(
+                SignatureStatus: verified.TrustTier.ToString(),
+                SignatureValid: verified.SignatureValid,
+                Signer: verified.SignatureValid ? verified.VerifiedPublisherOrg : null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return null;
+        }
     }
 }

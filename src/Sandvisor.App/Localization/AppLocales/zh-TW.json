@@ -1345,7 +1345,7 @@
   "AiModels.ProxyUrlPlaceholder": "http://127.0.0.1:7890",
   "AiModels.ProxySaveButton": "儲存",
   "AiModels.StrictRedactionLabel": "嚴格脫敏傳送",
-  "AiModels.StrictRedactionTip": "向遠端模型傳送結構化行為摘要前，自動移除本機使用者名稱、個人路徑與原始檔案內容。",
+  "AiModels.StrictRedactionTip": "向分析模型傳送摘要前，額外隱藏沙盒內命令列、檔案路徑、發現詳情與遠端網域或 IP。即使關閉，本機使用者名稱、共用主機資料夾與金鑰憑證仍會始終自動移除。",
   "AiModels.StatusVerifiedLatencyFormat": "連線正常（{0} ms）",
   "AiModels.StatusVerifiedOffline": "離線就緒（<1 ms）",
   "AiModels.StatusTestFailedFormat": "連線失敗：{0}",

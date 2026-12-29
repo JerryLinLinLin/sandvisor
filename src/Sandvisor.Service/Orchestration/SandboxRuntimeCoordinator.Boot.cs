@@ -24,12 +24,20 @@ namespace Sandvisor.Service.Orchestration;
 internal sealed partial class SandboxRuntimeCoordinator
 {
     private Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>>? _onPreVerifiedLaunchFilesRecorded;
+    private Func<string, OfflineDiskSignatureSnapshot?>? _offlineDiskSignatureInspector;
 
     internal void AttachTelemetryPreVerifiedLaunchFilesHook(
         Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>> onPreVerifiedLaunchFilesRecorded)
     {
         ArgumentNullException.ThrowIfNull(onPreVerifiedLaunchFilesRecorded);
         _onPreVerifiedLaunchFilesRecorded = onPreVerifiedLaunchFilesRecorded;
+    }
+
+    internal void AttachOfflineDiskSignatureInspector(
+        Func<string, OfflineDiskSignatureSnapshot?> inspector)
+    {
+        ArgumentNullException.ThrowIfNull(inspector);
+        _offlineDiskSignatureInspector = inspector;
     }
 
     private void InvokeTelemetryPreVerifiedLaunchFilesBestEffort(

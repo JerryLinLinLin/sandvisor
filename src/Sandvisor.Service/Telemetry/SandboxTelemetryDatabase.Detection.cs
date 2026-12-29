@@ -26,7 +26,10 @@ internal sealed record StoredDetectionStateExt(
     Dictionary<string, double>? AstaMaliciousRadar = null,
     List<string>? StrongMaliciousAxes = null,
     bool HasUsedFirstCriticalBypass = false,
-    Dictionary<string, double>? ObservedRadarRuleAxisBoosts = null);
+    Dictionary<string, double>? ObservedRadarRuleAxisBoosts = null,
+    Dictionary<string, double>? LowConfidencePrimaryAxisRisk = null,
+    Dictionary<string, double>? PrimaryMaliciousAxisRisk = null,
+    List<double>? RecentDecisionCallElapsedSecs = null);
 
 internal sealed record StoredFindingEvidenceEnvelope(
     bool IsStrong = false,
@@ -48,6 +51,7 @@ internal sealed record StoredReportBodyEnvelope(
 [JsonSerializable(typeof(StoredReportBodyEnvelope))]
 [JsonSerializable(typeof(List<DetectionReportSectionDto>))]
 [JsonSerializable(typeof(List<string>))]
+[JsonSerializable(typeof(List<double>))]
 [JsonSerializable(typeof(Dictionary<string, double>))]
 internal sealed partial class ServiceDetectionStorageJsonContext : JsonSerializerContext;
 
@@ -884,6 +888,14 @@ internal sealed partial class SandboxTelemetryDatabase
                 ? decisionCallBudget.Value
                 : Math.Max(1, Volatile.Read(ref _decisionCallBudget));
 
+            double resolvedActiveElapsed = sessionState?.ActiveElapsedSec ?? (slices.Count > 0 ? slices[^1].ActiveElapsedSec : 0.0);
+            int windowDecisionCallsUsed = sessionState is not null
+                ? JuliusScoringEngine.CountCallsInSlidingWindow(
+                    sessionState.RecentDecisionCallElapsedSecs,
+                    resolvedActiveElapsed,
+                    sessionState.DecisionCallsUsed)
+                : 0;
+
             return new DetectionAnalysisResponse(
                 SandboxId: SandboxId,
                 BootSeq: resolvedBootSeq,
@@ -897,7 +909,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 HardCeiling: hardCeiling,
                 HasCoverageGap: hasGap,
                 CoverageGapReason: gapReason,
-                ActiveElapsedSec: sessionState?.ActiveElapsedSec ?? (slices.Count > 0 ? slices[^1].ActiveElapsedSec : 0.0),
+                ActiveElapsedSec: resolvedActiveElapsed,
                 BenignRadarAxes: benignAxes,
                 MaliciousRadarAxes: maliciousAxes,
                 AttckHits: attckHits,
@@ -905,7 +917,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 Findings: findings,
                 ActiveDecisionModelName: resolvedModelName,
                 IsUsingOfflineBaseline: resolvedOffline,
-                DecisionCallsUsed: sessionState?.DecisionCallsUsed ?? 0,
+                DecisionCallsUsed: windowDecisionCallsUsed,
                 DecisionCallBudget: resolvedBudget);
         }
     }
@@ -1321,6 +1333,15 @@ internal sealed partial class SandboxTelemetryDatabase
             HasUsedFirstCriticalBypass: state.HasUsedFirstCriticalBypass,
             ObservedRadarRuleAxisBoosts: state.ObservedRadarRuleAxisBoosts is { Count: > 0 }
                 ? new Dictionary<string, double>(state.ObservedRadarRuleAxisBoosts, StringComparer.OrdinalIgnoreCase)
+                : null,
+            LowConfidencePrimaryAxisRisk: state.LowConfidencePrimaryAxisRisk is { Count: > 0 }
+                ? new Dictionary<string, double>(state.LowConfidencePrimaryAxisRisk, StringComparer.OrdinalIgnoreCase)
+                : null,
+            PrimaryMaliciousAxisRisk: state.PrimaryMaliciousAxisRisk is { Count: > 0 }
+                ? new Dictionary<string, double>(state.PrimaryMaliciousAxisRisk, StringComparer.OrdinalIgnoreCase)
+                : null,
+            RecentDecisionCallElapsedSecs: state.RecentDecisionCallElapsedSecs is { Count: > 0 }
+                ? [.. state.RecentDecisionCallElapsedSecs]
                 : null);
 
         string extKey = string.Create(CultureInfo.InvariantCulture, $"{MetaKeyDetectionStateExtPrefix}{bootSeq}");
@@ -1418,7 +1439,10 @@ internal sealed partial class SandboxTelemetryDatabase
             CurrentBenignRadar: currentBenign,
             CurrentMaliciousRadar: currentMalicious,
             HasUsedFirstCriticalBypass: ext?.HasUsedFirstCriticalBypass ?? false,
-            ObservedRadarRuleAxisBoosts: ext?.ObservedRadarRuleAxisBoosts);
+            ObservedRadarRuleAxisBoosts: ext?.ObservedRadarRuleAxisBoosts,
+            LowConfidencePrimaryAxisRisk: ext?.LowConfidencePrimaryAxisRisk,
+            PrimaryMaliciousAxisRisk: ext?.PrimaryMaliciousAxisRisk,
+            RecentDecisionCallElapsedSecs: ext?.RecentDecisionCallElapsedSecs);
     }
 
     private StoredDetectionStateExt? TryReadDetectionStateExtLocked(int bootSeq)

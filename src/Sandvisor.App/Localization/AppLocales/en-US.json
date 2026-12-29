@@ -1345,7 +1345,7 @@
   "AiModels.ProxyUrlPlaceholder": "http://127.0.0.1:7890",
   "AiModels.ProxySaveButton": "Save",
   "AiModels.StrictRedactionLabel": "Strict redaction",
-  "AiModels.StrictRedactionTip": "Automatically strips PC usernames, personal file paths, and raw file contents before sending structured behavior summaries to remote models.",
+  "AiModels.StrictRedactionTip": "Also hides in-sandbox command lines, file paths, finding details, and remote domains or IPs before sending summaries to analysis models. Your PC username, mapped host folders, and credentials are always stripped even when off.",
   "AiModels.StatusVerifiedLatencyFormat": "Verified ({0} ms)",
   "AiModels.StatusVerifiedOffline": "Ready offline (<1 ms)",
   "AiModels.StatusTestFailedFormat": "Connection failed: {0}",

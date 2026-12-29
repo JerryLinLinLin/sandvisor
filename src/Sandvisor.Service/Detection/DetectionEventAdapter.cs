@@ -47,6 +47,8 @@ internal sealed class DetectionEventAdapter
 
     private const int MaxTrackedProcesses = 4_096;
     private const int ProcessEvictionBatchSize = 512;
+    private const int MaxDroppedExecutableAttributionEntries = 512;
+    private static readonly TimeSpan s_droppedExecutableAttributionWindow = TimeSpan.FromMinutes(10);
     private const int MaxHookCoincidenceRingEntries = 256;
     private const int MaxWfpBlockedWindowEntries = 512;
     private const int WfpBurstEventThreshold = 10;
@@ -293,9 +295,31 @@ internal sealed class DetectionEventAdapter
         ulong RingDropped,
         ulong HookRingDropped);
 
+    private readonly record struct DroppedExecutableAttribution(
+        string ExecutionTreeGroup,
+        int Depth,
+        DateTimeOffset WrittenAtUtc);
+
+    private static readonly HashSet<string> s_executableAttributionExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe",
+        ".dll",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".js",
+        ".msi",
+        ".scr",
+        ".com",
+    };
+
     private readonly Dictionary<(int Pid, ulong Key), TrackedProcessNode> _processesByKey = [];
     private readonly Dictionary<int, TrackedProcessNode> _latestByPid = [];
+    private readonly Dictionary<string, DroppedExecutableAttribution> _droppedExecTrees =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<int> _lsassPids = [];
+    private Func<int, ulong, string?, bool>? _isVerifiedLocalAppDataBrowser;
     private readonly Queue<HookRingObservation> _hookCoincidenceRing = new();
     private readonly HashSet<(int Pid, ulong Key, string RuleId)> _coincidenceDedupe = [];
     private readonly Queue<WfpBlockedObservation> _wfpBlockedWindow = new();
@@ -323,6 +347,12 @@ internal sealed class DetectionEventAdapter
     }
 
     public int BootSeq => _bootSeq;
+
+    public void AttachVerifiedLocalAppDataBrowserChecker(Func<int, ulong, string?, bool>? checker) =>
+        _isVerifiedLocalAppDataBrowser = checker;
+
+    public string? TryGetTrackedProcessImagePath(int processId, ulong processStartKey) =>
+        FindTrackedProcess(processId, processStartKey)?.ImagePath;
 
     public static string ResolveMappedHostSignalCode(string? signalCode) => MapHostSignalCode(signalCode);
 
@@ -388,6 +418,7 @@ internal sealed class DetectionEventAdapter
         _bootSeq = Math.Max(1, bootSeq);
         _processesByKey.Clear();
         _latestByPid.Clear();
+        _droppedExecTrees.Clear();
         _lsassPids.Clear();
         _hookCoincidenceRing.Clear();
         _coincidenceDedupe.Clear();
@@ -1147,6 +1178,12 @@ internal sealed class DetectionEventAdapter
             treeGroup = creatorNode.ExecutionTreeGroup;
             depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
         }
+        else if (TryResolveDroppedExecutableTree(proc.ImagePath, started, out DroppedExecutableAttribution dropped))
+        {
+            // Creation-time dropped-file attribution (ExecutionTreeGroup remains init-only and immutable).
+            treeGroup = dropped.ExecutionTreeGroup;
+            depth = Math.Min(MaxExecutionTreeDepth, dropped.Depth + 1);
+        }
         else
         {
             treeGroup = string.Create(CultureInfo.InvariantCulture, $"tree:{_bootSeq}:{startKey:x}");
@@ -1344,6 +1381,11 @@ internal sealed class DetectionEventAdapter
         if (eventName == "file.read")
         {
             fields["isOwningBrowser"] = IsOwningBrowserProcess(pid, startKey, cleanPath) ? "true" : "false";
+        }
+
+        if (eventName is "file.create" or "file.write" or "file.rename" && pid > 0)
+        {
+            RecordDroppedExecutableWrite(cleanPath, pid, startKey, NormalizeTimestamp(ev.TimestampUtc));
         }
 
         if (eventName == "file.rename" && !string.IsNullOrWhiteSpace(ev.OldPath))
@@ -2365,17 +2407,23 @@ internal sealed class DetectionEventAdapter
 
         if (path.Contains(@"\Microsoft\Edge\", StringComparison.OrdinalIgnoreCase))
         {
-            return s_edgeCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_edgeCanonicalRoots);
+            return s_edgeCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_edgeCanonicalRoots)
+                    || (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false));
         }
 
         if (path.Contains(@"\Google\Chrome\", StringComparison.OrdinalIgnoreCase))
         {
-            return s_chromeCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_chromeCanonicalRoots);
+            return s_chromeCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_chromeCanonicalRoots)
+                    || (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false));
         }
 
         if (path.Contains(@"\BraveSoftware\", StringComparison.OrdinalIgnoreCase))
         {
-            return s_braveCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_braveCanonicalRoots);
+            return s_braveCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_braveCanonicalRoots)
+                    || (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false));
         }
 
         if (path.Contains(@"\Opera Software\", StringComparison.OrdinalIgnoreCase))
@@ -2391,6 +2439,72 @@ internal sealed class DetectionEventAdapter
         }
 
         return false;
+    }
+
+    private void RecordDroppedExecutableWrite(string path, int pid, ulong startKey, DateTimeOffset timestampUtc)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        string ext = Path.GetExtension(path);
+        if (ext.Length == 0 || !s_executableAttributionExtensions.Contains(ext))
+        {
+            return;
+        }
+
+        string normalized = path.Trim().Replace('/', '\\');
+        if (normalized.StartsWith(@"C:\Windows\System32\", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith(@"C:\Windows\SysWOW64\", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith(@"C:\Windows\WinSxS\", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        TrackedProcessNode? writer = FindTrackedProcess(pid, startKey);
+        if (writer is null || (writer.IsShellOrBrowserContainer && writer.Depth == 0))
+        {
+            return;
+        }
+
+        if (_droppedExecTrees.Count >= MaxDroppedExecutableAttributionEntries
+            && !_droppedExecTrees.ContainsKey(normalized))
+        {
+            _droppedExecTrees.Clear();
+        }
+
+        _droppedExecTrees[normalized] = new DroppedExecutableAttribution(
+            writer.ExecutionTreeGroup,
+            writer.Depth,
+            timestampUtc);
+    }
+
+    private bool TryResolveDroppedExecutableTree(
+        string? imagePath,
+        DateTimeOffset startedAtUtc,
+        out DroppedExecutableAttribution attribution)
+    {
+        attribution = default;
+        if (string.IsNullOrWhiteSpace(imagePath) || _droppedExecTrees.Count == 0)
+        {
+            return false;
+        }
+
+        string normalized = imagePath.Trim().Replace('/', '\\');
+        if (!_droppedExecTrees.TryGetValue(normalized, out DroppedExecutableAttribution candidate))
+        {
+            return false;
+        }
+
+        TimeSpan age = startedAtUtc - candidate.WrittenAtUtc;
+        if (age < TimeSpan.FromSeconds(-5) || age > s_droppedExecutableAttributionWindow)
+        {
+            return false;
+        }
+
+        attribution = candidate;
+        return true;
     }
 
     private bool IsExcludedCredentialVaultCaller(int pid, ulong startKey)

@@ -53,6 +53,7 @@ public sealed partial class DiagnosticRedactor
         "All Users",
         "DefaultAppPool",
         "WDAGUtilityAccount",
+        "SandvisorUser",
     };
 
     private static readonly HashSet<string> s_preservedAccountNames = new(StringComparer.OrdinalIgnoreCase)
@@ -1178,7 +1179,7 @@ public sealed partial class DiagnosticRedactor
     [GeneratedRegex("(?i)(?<prefix>[?&](?:api_)?key=)[^&\\s\"'#<>\\\\]+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex ApiKeyQueryParamRegex();
 
-    [GeneratedRegex("\\b(?:sk-proj-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{12,}|AQ\\.[A-Za-z0-9_.-]{12,})", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
+    [GeneratedRegex("\\b(?:sk-proj-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{12,}|AQ\\.[A-Za-z0-9_.-]{12,}|gh[pou]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]
     private static partial Regex ApiKeyTokenPrefixRegex();
 
     [GeneratedRegex("(?i)\\b(?<scheme>(?:https?|ftp|rdp|socks(?:4a?|5h?)?)://)[^/\\s:@\"'\\\\]+:[^/\\s@\"'\\\\]+@", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: RegexTimeoutMilliseconds)]

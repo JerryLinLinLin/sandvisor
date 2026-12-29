@@ -1346,6 +1346,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 expectedGuestAgentSha256: expectedAgentSha256,
                 guestAgentServiceName: guestAgentServiceName,
                 includeRegistryDiff: true,
+                offlineSignatureInspector: _offlineDiskSignatureInspector,
                 cancellationToken: CancellationToken.None).ConfigureAwait(false);
 
             if (diff.GuestAgentBinaryTampered)

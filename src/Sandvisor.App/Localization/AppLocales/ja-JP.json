@@ -1345,7 +1345,7 @@
   "AiModels.ProxyUrlPlaceholder": "http://127.0.0.1:7890",
   "AiModels.ProxySaveButton": "保存",
   "AiModels.StrictRedactionLabel": "厳格マスキング送信",
-  "AiModels.StrictRedactionTip": "リモートモデルへ構造化要約を送信する前に、PC のユーザー名、個人パス、ファイル本体を自動で除去します。",
+  "AiModels.StrictRedactionTip": "分析モデルへ要約を送信する前に、サンドボックス内のコマンドライン、ファイルパス、検出詳細、外部ドメインや IP も追加で非表示にします。オフの場合でも、PC ユーザー名、共有ホストフォルダー、認証情報は常に自動除去されます。",
   "AiModels.StatusVerifiedLatencyFormat": "接続確認済み（{0} ms）",
   "AiModels.StatusVerifiedOffline": "オフライン準備完了（<1 ms）",
   "AiModels.StatusTestFailedFormat": "接続失敗: {0}",

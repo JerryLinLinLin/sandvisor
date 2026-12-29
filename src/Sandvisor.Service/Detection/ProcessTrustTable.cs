@@ -67,7 +67,8 @@ internal sealed record ProcessTrustSnapshot(
     bool HasHighSeverityCrossTacticEvidence,
     bool DampingRevoked,
     GuestImageHeaderMatchState LiveHeaderState,
-    HostAuthenticodeAnomalies Anomalies);
+    HostAuthenticodeAnomalies Anomalies,
+    PeInstallerRuntimeMarker Marker = PeInstallerRuntimeMarker.None);
 
 /// <summary>
 /// Scoped Authenticode trust damping policy enforcing:
@@ -559,6 +560,7 @@ internal sealed class ProcessTrustTable
         public bool DampingRevoked;
         public GuestImageHeaderMatchState LiveHeaderState = GuestImageHeaderMatchState.NotChecked;
         public HostAuthenticodeAnomalies Anomalies = HostAuthenticodeAnomalies.None;
+        public PeInstallerRuntimeMarker Marker = PeInstallerRuntimeMarker.None;
 
         public ProcessTrustSnapshot ToSnapshot() =>
             new(
@@ -578,7 +580,8 @@ internal sealed class ProcessTrustTable
                 HasHighSeverityCrossTacticEvidence,
                 DampingRevoked,
                 LiveHeaderState,
-                Anomalies);
+                Anomalies,
+                Marker);
     }
 
     private const int MaxPreSeededEntries = 1024;
@@ -931,6 +934,30 @@ internal sealed class ProcessTrustTable
         }
     }
 
+    public IReadOnlyList<ProcessTrustSnapshot> GetProcessTrustSnapshots(int maxCount = 64)
+    {
+        int cap = Math.Max(1, maxCount);
+        lock (_lock)
+        {
+            if (_byProcessKey.Count == 0)
+            {
+                return [];
+            }
+
+            var snapshots = new List<ProcessTrustSnapshot>(Math.Min(_byProcessKey.Count, cap));
+            foreach (ProcessTrustRecord rec in _byProcessKey.Values)
+            {
+                snapshots.Add(rec.ToSnapshot());
+                if (snapshots.Count >= cap)
+                {
+                    break;
+                }
+            }
+
+            return snapshots;
+        }
+    }
+
     public TrustDampingDecision EvaluateDamping(TrustDampingContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
@@ -1139,6 +1166,11 @@ internal sealed class ProcessTrustTable
             ? liveHeaderState
             : rec.LiveHeaderState;
         rec.Anomalies |= verification.Anomalies;
+        if (verification.Marker != PeInstallerRuntimeMarker.None)
+        {
+            rec.Marker = verification.Marker;
+        }
+
         rec.IsVerifiedLocalAppDataBrowser = TrustDampingPolicy.IsVerifiedLocalAppDataBrowser(
             rec.ImagePath,
             verification.SignatureValid,
