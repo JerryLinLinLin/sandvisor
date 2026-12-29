@@ -32,8 +32,26 @@
 .PARAMETER PackOnly
     Pack an already-staged artifacts/installer-work/payload directory into payload.zip, build Sandvisor.Setup, and emit SHA256SUMS.txt.
 
+.PARAMETER StageSupportOnly
+    Stage bundled vendor runtimes and visual assets into an already-assembled artifacts/installer-work/payload directory without wiping existing payload binaries, validate full payload completeness, and exit before packing.
+
+.PARAMETER Projects
+    Optional subset of payload projects to publish when -StageOnly is specified (App, Service, GuestAgent, Cli, ShellExt).
+
 .PARAMETER SkipHookBuild
     Skip building Sandvisor.Hook (x64 & x86) and reuse pre-built DLLs from src/Sandvisor.Hook/out/Release.
+
+.PARAMETER SkipHookStaging
+    Skip both building and copying Sandvisor.Hook DLLs (only valid with -StageOnly).
+
+.PARAMETER SkipVendorStaging
+    Skip staging bundled vendor runtimes (only valid with -StageOnly).
+
+.PARAMETER SkipAssetsStaging
+    Skip staging visual Assets PNGs (only valid with -StageOnly).
+
+.PARAMETER SkipHookGen
+    Pass -SkipHookGen to Build-Hook.ps1 when building native hook DLLs.
 #>
 [CmdletBinding()]
 param(
@@ -44,14 +62,34 @@ param(
     [switch]$KeepWorkDir,
     [switch]$StageOnly,
     [switch]$PackOnly,
-    [switch]$SkipHookBuild
+    [switch]$StageSupportOnly,
+    [ValidateSet('App', 'Service', 'GuestAgent', 'Cli', 'ShellExt')]
+    [string[]]$Projects = @(),
+    [switch]$SkipHookBuild,
+    [switch]$SkipHookStaging,
+    [switch]$SkipVendorStaging,
+    [switch]$SkipAssetsStaging,
+    [switch]$SkipHookGen
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if ($StageOnly -and $PackOnly) {
-    throw 'Parameters -StageOnly and -PackOnly are mutually exclusive.'
+$activeModes = @(@($StageOnly, $PackOnly, $StageSupportOnly) | Where-Object { $_ })
+if ($activeModes.Count -gt 1) {
+    throw 'Parameters -StageOnly, -PackOnly, and -StageSupportOnly are mutually exclusive.'
+}
+
+if ($Projects.Count -gt 0 -and -not $StageOnly) {
+    throw 'Parameter -Projects is only valid with -StageOnly.'
+}
+
+if (($SkipHookStaging -or $SkipVendorStaging -or $SkipAssetsStaging) -and -not $StageOnly) {
+    throw 'Parameters -SkipHookStaging, -SkipVendorStaging, and -SkipAssetsStaging are only valid with -StageOnly.'
+}
+
+if ($SkipHookBuild -and ($SkipHookStaging -or $StageSupportOnly -or $PackOnly)) {
+    throw 'Parameter -SkipHookBuild cannot be combined with -SkipHookStaging, -StageSupportOnly, or -PackOnly.'
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -132,6 +170,11 @@ if ($PackOnly) {
         if (Test-Path -LiteralPath $stalePath) {
             Remove-Item -LiteralPath $stalePath -Recurse -Force
         }
+    }
+}
+elseif ($StageSupportOnly) {
+    if (-not (Test-Path -LiteralPath $payloadDir -PathType Container)) {
+        throw "Staged payload directory not found at '$payloadDir'. Assemble staged binaries before running -StageSupportOnly."
     }
 }
 else {
@@ -371,35 +414,43 @@ function Stage-BundledVendorFiles {
 }
 
 if (-not $PackOnly) {
-    Stage-BundledVendorFiles `
-        -TargetRuntime $Runtime `
-        -VendorCacheDir $vendorCacheDir `
-        -DestinationPayloadDir $payloadDir
-
-    $hookBuildScript = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.Hook\scripts\Build-Hook.ps1'
-    if (-not $SkipHookBuild) {
-        if (-not (Test-Path -LiteralPath $hookBuildScript -PathType Leaf)) {
-            throw "Hook build script not found: '$hookBuildScript'"
-        }
-
-        Write-Host '==> Building Sandvisor.Hook native DLLs (x64 & x86, Release)...' -ForegroundColor Cyan
-        & pwsh -NoProfile -ExecutionPolicy Bypass -File $hookBuildScript -Configuration Release
-        if ($LASTEXITCODE -ne 0) {
-            throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
-        }
-    }
-    else {
-        Write-Host '==> Reusing pre-built Sandvisor.Hook native DLLs (-SkipHookBuild)...' -ForegroundColor Cyan
+    if (-not $SkipVendorStaging) {
+        Stage-BundledVendorFiles `
+            -TargetRuntime $Runtime `
+            -VendorCacheDir $vendorCacheDir `
+            -DestinationPayloadDir $payloadDir
     }
 
-    $hookOutDir = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.Hook\out\Release'
-    foreach ($hookDll in @('Sandvisor.Hook.x64.dll', 'Sandvisor.Hook.x86.dll')) {
-        $hookDllSource = Join-Path -Path $hookOutDir -ChildPath $hookDll
-        if (-not (Test-Path -LiteralPath $hookDllSource -PathType Leaf)) {
-            throw "Required native hook DLL '$hookDll' not found at '$hookDllSource'."
+    if (-not $StageSupportOnly -and -not $SkipHookStaging) {
+        $hookBuildScript = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.Hook\scripts\Build-Hook.ps1'
+        if (-not $SkipHookBuild) {
+            if (-not (Test-Path -LiteralPath $hookBuildScript -PathType Leaf)) {
+                throw "Hook build script not found: '$hookBuildScript'"
+            }
+
+            Write-Host '==> Building Sandvisor.Hook native DLLs (x64 & x86, Release)...' -ForegroundColor Cyan
+            $hookArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $hookBuildScript, '-Configuration', 'Release')
+            if ($SkipHookGen) {
+                $hookArgs += '-SkipHookGen'
+            }
+            & pwsh @hookArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
+            }
+        }
+        else {
+            Write-Host '==> Reusing pre-built Sandvisor.Hook native DLLs (-SkipHookBuild)...' -ForegroundColor Cyan
         }
 
-        Copy-Item -LiteralPath $hookDllSource -Destination (Join-Path -Path $payloadDir -ChildPath $hookDll) -Force
+        $hookOutDir = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.Hook\out\Release'
+        foreach ($hookDll in @('Sandvisor.Hook.x64.dll', 'Sandvisor.Hook.x86.dll')) {
+            $hookDllSource = Join-Path -Path $hookOutDir -ChildPath $hookDll
+            if (-not (Test-Path -LiteralPath $hookDllSource -PathType Leaf)) {
+                throw "Required native hook DLL '$hookDll' not found at '$hookDllSource'."
+            }
+
+            Copy-Item -LiteralPath $hookDllSource -Destination (Join-Path -Path $payloadDir -ChildPath $hookDll) -Force
+        }
     }
 }
 
@@ -438,57 +489,72 @@ function Invoke-DotNetPublish {
     }
 }
 
+$allPayloadProjects = @(
+    @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @();                     DestSubDir = '';         RequiredFiles = @('Sandvisor.App.exe', 'e_sqlite3.dll') },
+    @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @();                     DestSubDir = '';         RequiredFiles = @('Sandvisor.Service.exe', 'e_sqlite3.dll') },
+    @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @();                     DestSubDir = '';         RequiredFiles = @('Sandvisor.GuestAgent.exe') },
+    @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @();                     DestSubDir = '';         RequiredFiles = @('sandvisor.exe') },
+    @{ Name = 'ShellExt';   Path = 'src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj';     Extra = @('-p:NativeLib=Shared'); DestSubDir = 'ShellExt'; RequiredFiles = @('ShellExt\Sandvisor.ShellExt.dll') }
+)
+
+$selectedPayloadProjects = if ($Projects.Count -gt 0) {
+    $requestedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $Projects) {
+        [void]$requestedSet.Add($p)
+    }
+    @($allPayloadProjects | Where-Object { $requestedSet.Contains($_.Name) })
+}
+else {
+    $allPayloadProjects
+}
+
 if (-not $PackOnly) {
-    $payloadProjects = @(
-        @{ Name = 'App';        Path = 'src\Sandvisor.App\Sandvisor.App.csproj';               Extra = @();                     DestSubDir = '' },
-        @{ Name = 'Service';    Path = 'src\Sandvisor.Service\Sandvisor.Service.csproj';       Extra = @();                     DestSubDir = '' },
-        @{ Name = 'GuestAgent'; Path = 'src\Sandvisor.GuestAgent\Sandvisor.GuestAgent.csproj'; Extra = @();                     DestSubDir = '' },
-        @{ Name = 'Cli';        Path = 'src\Sandvisor.Cli\Sandvisor.Cli.csproj';               Extra = @();                     DestSubDir = '' },
-        @{ Name = 'ShellExt';   Path = 'src\Sandvisor.ShellExt\Sandvisor.ShellExt.csproj';     Extra = @('-p:NativeLib=Shared'); DestSubDir = 'ShellExt' }
-    )
+    if (-not $StageSupportOnly) {
+        $excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
 
-    $excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
+        foreach ($proj in $selectedPayloadProjects) {
+            $stageDir = Join-Path -Path $publishRoot -ChildPath $proj.Name
+            Invoke-DotNetPublish -ProjectRelativePath $proj.Path -DestinationDir $stageDir -ExtraArgs $proj.Extra
 
-    foreach ($proj in $payloadProjects) {
-        $stageDir = Join-Path -Path $publishRoot -ChildPath $proj.Name
-        Invoke-DotNetPublish -ProjectRelativePath $proj.Path -DestinationDir $stageDir -ExtraArgs $proj.Extra
-
-        $destDir = if ([string]::IsNullOrWhiteSpace($proj.DestSubDir)) {
-            $payloadDir
-        }
-        else {
-            Join-Path -Path $payloadDir -ChildPath $proj.DestSubDir
-        }
-        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
-
-        Get-ChildItem -LiteralPath $stageDir -File | ForEach-Object {
-            $ext = $_.Extension.ToLowerInvariant()
-            if ($excludedExtensions -contains $ext) {
-                return
+            $destDir = if ([string]::IsNullOrWhiteSpace($proj.DestSubDir)) {
+                $payloadDir
             }
+            else {
+                Join-Path -Path $payloadDir -ChildPath $proj.DestSubDir
+            }
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
 
-            $destFile = Join-Path -Path $destDir -ChildPath $_.Name
-            Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
+            Get-ChildItem -LiteralPath $stageDir -File | ForEach-Object {
+                $ext = $_.Extension.ToLowerInvariant()
+                if ($excludedExtensions -contains $ext) {
+                    return
+                }
+
+                $destFile = Join-Path -Path $destDir -ChildPath $_.Name
+                Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
+            }
         }
     }
 
-    # Stage visual assets for Windows 11 unpackaged toast notifications (Assets\Square44x44Logo.png)
-    $shellExtAssetsSourceDir = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.ShellExt\Package\Assets'
-    $shellExtAssetsDestDir = Join-Path -Path $payloadDir -ChildPath 'Assets'
-    New-Item -ItemType Directory -Path $shellExtAssetsDestDir -Force | Out-Null
+    if (-not $SkipAssetsStaging) {
+        # Stage visual assets for Windows 11 unpackaged toast notifications (Assets\Square44x44Logo.png)
+        $shellExtAssetsSourceDir = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.ShellExt\Package\Assets'
+        $shellExtAssetsDestDir = Join-Path -Path $payloadDir -ChildPath 'Assets'
+        New-Item -ItemType Directory -Path $shellExtAssetsDestDir -Force | Out-Null
 
-    foreach ($assetFile in @('StoreLogo.png', 'Square150x150Logo.png', 'Square44x44Logo.png')) {
-        $sourceAssetPath = Join-Path -Path $shellExtAssetsSourceDir -ChildPath $assetFile
-        if (-not (Test-Path -LiteralPath $sourceAssetPath -PathType Leaf)) {
-            throw "Required ShellExt MSIX visual asset '$assetFile' not found at '$sourceAssetPath'."
+        foreach ($assetFile in @('StoreLogo.png', 'Square150x150Logo.png', 'Square44x44Logo.png')) {
+            $sourceAssetPath = Join-Path -Path $shellExtAssetsSourceDir -ChildPath $assetFile
+            if (-not (Test-Path -LiteralPath $sourceAssetPath -PathType Leaf)) {
+                throw "Required ShellExt MSIX visual asset '$assetFile' not found at '$sourceAssetPath'."
+            }
+
+            Copy-Item -LiteralPath $sourceAssetPath -Destination (Join-Path -Path $shellExtAssetsDestDir -ChildPath $assetFile) -Force
         }
-
-        Copy-Item -LiteralPath $sourceAssetPath -Destination (Join-Path -Path $shellExtAssetsDestDir -ChildPath $assetFile) -Force
     }
 }
 
-# Verify all Sandvisor Native AOT binaries, SQLite native engine, visual assets, and bundled vendor runtimes are present in the staged payload
-$requiredBinaries = @(
+# Verify all expected Sandvisor Native AOT binaries, SQLite native engine, visual assets, and bundled vendor runtimes are present
+$fullRequiredBinaries = @(
     'Sandvisor.App.exe',
     'Sandvisor.Service.exe',
     'Sandvisor.GuestAgent.exe',
@@ -505,26 +571,68 @@ $requiredBinaries = @(
     'wintun.dll'
 )
 
+$isSubsetStage = $StageOnly -and ($Projects.Count -gt 0 -or $SkipHookStaging -or $SkipVendorStaging -or $SkipAssetsStaging)
+if ($isSubsetStage) {
+    $expectedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $requiredBinaries = New-Object System.Collections.Generic.List[string]
+    foreach ($proj in $selectedPayloadProjects) {
+        foreach ($reqFile in $proj.RequiredFiles) {
+            if ($expectedSet.Add($reqFile)) {
+                $requiredBinaries.Add($reqFile)
+            }
+        }
+    }
+    if (-not $SkipHookStaging) {
+        foreach ($hookFile in @('Sandvisor.Hook.x64.dll', 'Sandvisor.Hook.x86.dll')) {
+            if ($expectedSet.Add($hookFile)) { $requiredBinaries.Add($hookFile) }
+        }
+    }
+    if (-not $SkipAssetsStaging) {
+        foreach ($assetRel in @('Assets\StoreLogo.png', 'Assets\Square150x150Logo.png', 'Assets\Square44x44Logo.png')) {
+            if ($expectedSet.Add($assetRel)) { $requiredBinaries.Add($assetRel) }
+        }
+    }
+    if (-not $SkipVendorStaging) {
+        foreach ($vendorRel in @('winfsp-2.2.26323.msi', 'hev-socks5-tunnel.exe', 'wintun.dll')) {
+            if ($expectedSet.Add($vendorRel)) { $requiredBinaries.Add($vendorRel) }
+        }
+    }
+}
+else {
+    $requiredBinaries = $fullRequiredBinaries
+}
+
 foreach ($binary in $requiredBinaries) {
     $expectedPath = Join-Path -Path $payloadDir -ChildPath $binary
-    if (-not (Test-Path -LiteralPath $expectedPath)) {
+    if (-not (Test-Path -LiteralPath $expectedPath -PathType Leaf)) {
         throw "Required payload binary '$binary' is missing from staging directory '$payloadDir'."
     }
 }
 
-if ($StageOnly) {
-    $stagedCount = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse).Count
+if ($StageOnly -or $StageSupportOnly) {
+    $stagedCount = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force).Count
     Write-Host ''
-    Write-Host 'Sandvisor payload staged successfully.' -ForegroundColor Green
+    $modeLabel = if ($StageSupportOnly) { 'Sandvisor support payload staged and full payload verified.' } else { 'Sandvisor payload staged successfully.' }
+    Write-Host $modeLabel -ForegroundColor Green
     Write-Host "  Payload : $payloadDir ($stagedCount files)"
     Write-Host "  Version : $Version (PE $numericVersion)"
     return
 }
 
+# Guard against stray stage-manifest.sha256 files leaking into payload.zip or manifest.sha256
+$strayStageManifests = @(
+    Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force |
+        Where-Object { $_.Name.Equals('stage-manifest.sha256', [System.StringComparison]::OrdinalIgnoreCase) }
+)
+if ($strayStageManifests.Count -gt 0) {
+    $strayList = ($strayStageManifests | ForEach-Object { [System.IO.Path]::GetRelativePath($payloadDir, $_.FullName) }) -join ', '
+    throw "Refusing to pack payload containing stray stage-manifest.sha256 file(s): $strayList"
+}
+
 # Generate SHA-256 verification manifest inside payload directory
 Write-Host '==> Generating SHA-256 payload manifest...' -ForegroundColor Cyan
 $manifestLines = New-Object System.Collections.Generic.List[string]
-$payloadFiles = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse | Sort-Object -Property FullName)
+$payloadFiles = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force | Sort-Object -Property FullName)
 
 foreach ($file in $payloadFiles) {
     $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

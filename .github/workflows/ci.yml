@@ -65,8 +65,86 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
 
-  build-and-test:
-    name: Build & Regression Tests
+  hook-build-and-verify:
+    name: Build & Verify Sandvisor.Hook (x64 & x86)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify HookGen Generated Metadata Parity
+        run: dotnet run --project tools/Sandvisor.HookGen/Sandvisor.HookGen.csproj -c Release -- --check
+
+      - name: Build & Verify Sandvisor.Hook (x64 & x86 Native C17)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests -SkipHookGen
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+          $hookOut = (Resolve-Path -LiteralPath 'src\Sandvisor.Hook\out\Release').Path
+          $injector = Join-Path -Path $hookOut -ChildPath 'sv_poc_injector.exe'
+          $targetX64 = Join-Path -Path $hookOut -ChildPath 'sv_poc_target_x64.exe'
+          $targetX86 = Join-Path -Path $hookOut -ChildPath 'sv_poc_target_x86.exe'
+
+          Write-Host '==> [Hook CI 1/5] Untrusted ring fuzz suite'
+          & $injector --fuzz-only
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook ring fuzz suite failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 2/5] x64 full hook & grandchild verification'
+          & $injector $targetX64
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook x64 verification failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 3/5] x64 + CFG-strict verification'
+          & $injector $targetX64 --cfg
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook x64 CFG verification failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 4/5] x86 WoW64 full hook & grandchild verification'
+          & $injector $targetX86
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook x86 WoW64 verification failed with exit code $LASTEXITCODE."
+          }
+
+          Write-Host '==> [Hook CI 5/5] x64 + ACG Fail-Open verification'
+          & $injector $targetX64 --acg
+          if ($LASTEXITCODE -ne 0) {
+            throw "Hook ACG Fail-Open verification failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Upload Hook Release Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: hook-release-artifacts
+          path: |
+            src/Sandvisor.Hook/out/Release/Sandvisor.Hook.x64.dll
+            src/Sandvisor.Hook/out/Release/Sandvisor.Hook.x86.dll
+            src/Sandvisor.Hook/out/Release/sv_poc_*.exe
+            src/Sandvisor.Hook/out/Release/sv_test_*.exe
+            src/Sandvisor.Hook/out/Release/sv_test_*.dll
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build Solution (Release)
     needs: changes
     if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
@@ -192,74 +270,100 @@ jobs:
 
           exit 0
 
-      - name: Verify HookGen Generated Metadata Parity
-        run: dotnet run --project tools/Sandvisor.HookGen/Sandvisor.HookGen.csproj -c Release --no-restore -- --check
+      - name: Build (Release, Warnings as Errors)
+        run: dotnet build Sandvisor.slnx -c Release --no-restore -p:TreatWarningsAsErrors=true --nologo
 
-      - name: Build & Verify Sandvisor.Hook (x64 & x86 Native C17)
+      - name: Upload Compiled Test Binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-test-binaries
+          path: |
+            tests/Sandvisor.Tests/bin/Release/net10.0-windows/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/win-x86/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/win-arm64/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/linux*/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/osx*/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/browser*/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/maccatalyst*/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/unix/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/freebsd/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/ios/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/android/**
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/runtimes/**/*.pdb
+            !tests/Sandvisor.Tests/bin/Release/net10.0-windows/**/*.xml
+            src/Sandvisor.ShellExt/bin/Release/net10.0-windows/Sandvisor.ShellExt.*
+            src/Sandvisor.Setup/bin/Release/net10.0-windows/Sandvisor.Setup.*
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: Regression Tests (Shard ${{ matrix.shard }})
+    needs: [changes, hook-build-and-verify, build]
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download Compiled Test Binaries
+        uses: actions/download-artifact@v7
+        with:
+          name: ci-test-binaries
+          path: .
+
+      - name: Download Hook Release Artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: hook-release-artifacts
+          path: src/Sandvisor.Hook/out/Release
+
+      - name: Verify Prebuilt Auxiliary Assemblies & Freshness
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $setupDll = 'src\Sandvisor.Setup\bin\Release\net10.0-windows\Sandvisor.Setup.dll'
+          $shellExtDll = 'src\Sandvisor.ShellExt\bin\Release\net10.0-windows\Sandvisor.ShellExt.dll'
+          foreach ($path in @($setupDll, $shellExtDll)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Expected prebuilt assembly missing from ci-test-binaries artifact: '$path'."
+            }
+          }
+
+          # Ensure SetupAssemblyLoader sees Sandvisor.Setup.dll as fresher than checked-out sources.
+          (Get-Item -LiteralPath $setupDll).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(1)
+
+      - name: Run Integration & Headless UI Regression Shard (${{ matrix.shard }}/4)
         shell: pwsh
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
 
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Hook\scripts\Build-Hook.ps1 -Configuration Release -BuildTests
-          if ($LASTEXITCODE -ne 0) {
-            throw "Build-Hook.ps1 failed with exit code $LASTEXITCODE."
-          }
-
-          $hookOut = (Resolve-Path -LiteralPath 'src\Sandvisor.Hook\out\Release').Path
-          $injector = Join-Path -Path $hookOut -ChildPath 'sv_poc_injector.exe'
-          $targetX64 = Join-Path -Path $hookOut -ChildPath 'sv_poc_target_x64.exe'
-          $targetX86 = Join-Path -Path $hookOut -ChildPath 'sv_poc_target_x86.exe'
-
-          Write-Host '==> [Hook CI 1/5] Untrusted ring fuzz suite'
-          & $injector --fuzz-only
-          if ($LASTEXITCODE -ne 0) {
-            throw "Hook ring fuzz suite failed with exit code $LASTEXITCODE."
-          }
-
-          Write-Host '==> [Hook CI 2/5] x64 full hook & grandchild verification'
-          & $injector $targetX64
-          if ($LASTEXITCODE -ne 0) {
-            throw "Hook x64 verification failed with exit code $LASTEXITCODE."
-          }
-
-          Write-Host '==> [Hook CI 3/5] x64 + CFG-strict verification'
-          & $injector $targetX64 --cfg
-          if ($LASTEXITCODE -ne 0) {
-            throw "Hook x64 CFG verification failed with exit code $LASTEXITCODE."
-          }
-
-          Write-Host '==> [Hook CI 4/5] x86 WoW64 full hook & grandchild verification'
-          & $injector $targetX86
-          if ($LASTEXITCODE -ne 0) {
-            throw "Hook x86 WoW64 verification failed with exit code $LASTEXITCODE."
-          }
-
-          Write-Host '==> [Hook CI 5/5] x64 + ACG Fail-Open verification'
-          & $injector $targetX64 --acg
-          if ($LASTEXITCODE -ne 0) {
-            throw "Hook ACG Fail-Open verification failed with exit code $LASTEXITCODE."
-          }
-
-      - name: Build (Release, Warnings as Errors)
-        run: dotnet build Sandvisor.slnx -c Release --no-restore -p:TreatWarningsAsErrors=true --nologo
-
-      - name: Run Integration & Headless UI Regression Suite
-        run: >
-          dotnet test tests/Sandvisor.Tests/Sandvisor.Tests.csproj
-          -c Release
-          --no-build
-          --filter "Category!=PrivilegedHyperV"
-          --logger "trx;LogFileName=sandvisor-ci.trx"
-          --results-directory TestResults
-          --nologo
+          & .\scripts\Invoke-TestShard.ps1 `
+            -TestAssembly 'tests\Sandvisor.Tests\bin\Release\net10.0-windows\Sandvisor.Tests.dll' `
+            -ShardIndex ${{ matrix.shard }} `
+            -ShardCount 4 `
+            -ExcludeCategories 'PrivilegedHyperV' `
+            -ResultsDirectory 'TestResults' `
+            -TrxFileName 'sandvisor-ci-shard-${{ matrix.shard }}.trx'
 
       - name: Upload Test Results on Failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: test-results
+          name: test-results-shard-${{ matrix.shard }}
           path: TestResults/**/*.trx
           retention-days: 7
 
@@ -273,14 +377,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: desktop
+          - shard: app
             projects: >-
               src/Sandvisor.App/Sandvisor.App.csproj
-              src/Sandvisor.Setup/Sandvisor.Setup.csproj
-              src/Sandvisor.ShellExt/Sandvisor.ShellExt.csproj
-          - shard: runtime
+          - shard: service
             projects: >-
               src/Sandvisor.Service/Sandvisor.Service.csproj
+              src/Sandvisor.ShellExt/Sandvisor.ShellExt.csproj
+          - shard: agents-setup
+            projects: >-
+              src/Sandvisor.Setup/Sandvisor.Setup.csproj
               src/Sandvisor.GuestAgent/Sandvisor.GuestAgent.csproj
               src/Sandvisor.Cli/Sandvisor.Cli.csproj
     steps:
@@ -328,22 +434,70 @@ jobs:
 
   ci-gate:
     name: ci-gate
-    needs: [changes, build-and-test, aot-smoke]
+    needs: [changes, hook-build-and-verify, build, test, aot-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Evaluate Regression Gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          HOOK_RESULT: ${{ needs.hook-build-and-verify.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          AOT_RESULT: ${{ needs.aot-smoke.result }}
         run: |
-          if [ "${{ needs.changes.result }}" != "success" ]; then
-            echo "Change detection failed."
+          set -euo pipefail
+
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Change detection failed ($CHANGES_RESULT)."
             exit 1
           fi
-          if [ "${{ needs.build-and-test.result }}" != "success" ] && [ "${{ needs.build-and-test.result }}" != "skipped" ]; then
-            echo "Build and regression tests failed (${{ needs.build-and-test.result }})."
+
+          CODE_REQUIRED="false"
+          if [ "$CODE_CHANGED" = "true" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            CODE_REQUIRED="true"
+          fi
+
+          AOT_REQUIRED="false"
+          if { [ "$CODE_CHANGED" = "true" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; } || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            AOT_REQUIRED="true"
+          fi
+
+          if [ "$CODE_REQUIRED" = "true" ]; then
+            if [ "$HOOK_RESULT" != "success" ]; then
+              echo "Hook build and verification failed or was unexpectedly skipped ($HOOK_RESULT)."
+              exit 1
+            fi
+            if [ "$BUILD_RESULT" != "success" ]; then
+              echo "Solution build failed or was unexpectedly skipped ($BUILD_RESULT)."
+              exit 1
+            fi
+            if [ "$TEST_RESULT" != "success" ]; then
+              echo "Regression test shards failed or were unexpectedly skipped ($TEST_RESULT)."
+              exit 1
+            fi
+          else
+            for pair in "hook-build-and-verify:$HOOK_RESULT" "build:$BUILD_RESULT" "test:$TEST_RESULT"; do
+              name="${pair%%:*}"
+              res="${pair#*:}"
+              if [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
+                echo "Job '$name' returned unexpected status '$res' on docs-only change."
+                exit 1
+              fi
+            done
+          fi
+
+          if [ "$AOT_REQUIRED" = "true" ]; then
+            if [ "$AOT_RESULT" != "success" ]; then
+              echo "Native AOT publish smoke failed or was unexpectedly skipped ($AOT_RESULT)."
+              exit 1
+            fi
+          elif [ "$AOT_RESULT" != "skipped" ] && [ "$AOT_RESULT" != "success" ]; then
+            echo "Native AOT publish smoke failed ($AOT_RESULT)."
             exit 1
           fi
-          if [ "${{ needs.aot-smoke.result }}" != "success" ] && [ "${{ needs.aot-smoke.result }}" != "skipped" ]; then
-            echo "Native AOT publish smoke failed (${{ needs.aot-smoke.result }})."
-            exit 1
-          fi
-          echo "CI gate passed (build-and-test: ${{ needs.build-and-test.result }}, aot-smoke: ${{ needs.aot-smoke.result }})."
+
+          echo "CI gate passed (hook: $HOOK_RESULT, build: $BUILD_RESULT, test: $TEST_RESULT, aot-smoke: $AOT_RESULT)."
