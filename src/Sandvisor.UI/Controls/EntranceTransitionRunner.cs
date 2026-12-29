@@ -1,44 +1,42 @@
 using Avalonia;
-using Avalonia.Animation;
 using Avalonia.Animation.Easings;
 using Avalonia.Controls;
-using Avalonia.Media;
-using Avalonia.Styling;
-using Avalonia.Threading;
+using Avalonia.Rendering.Composition;
+using Avalonia.Rendering.Composition.Animations;
 using Avalonia.VisualTree;
 
 namespace Sandvisor.UI.Controls;
 
 public enum EntranceTransitionKind
 {
-    /// <summary>150ms CubicEaseOut fade + 6px upward glide (top-level pages &amp; Level 1 -> Level 2 drill-in).</summary>
+    /// <summary>115ms opacity + 150ms 6px upward glide (top-level pages &amp; Level 1 -> Level 2 drill-in).</summary>
     PageEntrance = 0,
 
-    /// <summary>140ms CubicEaseOut fade + 4px downward settle (Level 2 -> Level 1 return).</summary>
+    /// <summary>110ms opacity + 140ms 4px downward settle (Level 2 -> Level 1 return).</summary>
     StageReturn = 1,
 
-    /// <summary>125ms CubicEaseOut fade + 3px upward glide (primary underline tabs).</summary>
+    /// <summary>105ms opacity + 125ms 3px upward glide (primary underline tabs).</summary>
     PrimaryTabReveal = 2,
 
-    /// <summary>100ms CubicEaseOut pure fade with zero vertical shift (dense table &amp; drawer sub-tabs).</summary>
+    /// <summary>100ms pure opacity fade with zero vertical shift (sub-tabs &amp; nested cold stage reveal).</summary>
     SubTabFade = 3,
 }
 
 /// <summary>
-/// Coordinates lightweight GPU-composited entrance animations deferred to <see cref="DispatcherPriority.Loaded"/>
-/// so newly lazy-mounted views complete their first template/layout pass before the wall-clock animation begins.
-/// Prevents both pre-layout flash and <see cref="FillMode.None"/> end-of-animation blank blinks, while honoring
-/// <c>Window.NoAnimations</c> and window visibility/minimized state cleanly.
+/// Runs GPU-composited entrance animations directly on Avalonia 12's <see cref="CompositionVisual"/>
+/// (<c>Opacity</c> and <c>Translation</c>). Never writes <see cref="Visual.OpacityProperty"/> local
+/// values, never mutates <see cref="Visual.RenderTransformProperty"/>, and never posts at
+/// <c>DispatcherPriority.Loaded</c>, eliminating both pre-start blank white frames and
+/// <c>FillMode.None</c> end-of-animation blinks while strictly honoring <c>Window.NoAnimations</c>.
 /// </summary>
 public sealed class EntranceTransitionRunner
 {
-    private static readonly Animation s_pageEntranceAnimation = BuildVerticalAnimation(150, 6.0);
-    private static readonly Animation s_stageReturnAnimation = BuildVerticalAnimation(140, -4.0);
-    private static readonly Animation s_primaryTabRevealAnimation = BuildVerticalAnimation(125, 3.0);
-    private static readonly Animation s_subTabFadeAnimation = BuildFadeOnlyAnimation(100);
+    private static readonly CubicEaseOut s_cubicEaseOut = new();
 
-    private CancellationTokenSource? _activeCts;
     private Control? _activeTarget;
+    private Control? _pendingTarget;
+    private EntranceTransitionKind _pendingKind;
+    private Func<bool>? _pendingCanAnimate;
 
     public void Run(
         Control target,
@@ -53,123 +51,125 @@ public sealed class EntranceTransitionRunner
             return;
         }
 
-        var cts = new CancellationTokenSource();
-        CancellationToken token = cts.Token;
-        _activeCts = cts;
-        _activeTarget = target;
+        // For already-attached cached views (Home, Apps, Sandboxes, cached tabs), CompositionVisual is
+        // immediately available even while IsVisible bindings are still propagating in the same PropertyChanged
+        // turn. Starting directly on the compositor batches Opacity/Translation with IsVisible = true on Frame 0.
+        CompositionVisual? visual = ElementComposition.GetElementVisual(target);
+        if (visual is not null && !visual.IsDisposed)
+        {
+            _activeTarget = target;
+            StartCompositionEntrance(visual, kind);
+            return;
+        }
 
-        // Hide immediately before the first layout/render commit so newly mounted or newly visible views
-        // never flash at full opacity prior to the Loaded-deferred animation starting.
-        target.Opacity = 0.0;
-
-        Dispatcher.UIThread.Post(
-            () => _ = StartDeferredAnimationAsync(target, kind, cts, canAnimate, token),
-            DispatcherPriority.Loaded);
+        // For brand-new lazy-mounted views whose ContentPresenter has not yet attached them to the visual tree,
+        // wait for AttachedToVisualTree (which fires before the first compositor commit with a valid visual).
+        _pendingTarget = target;
+        _pendingKind = kind;
+        _pendingCanAnimate = canAnimate;
+        target.AttachedToVisualTree += OnPendingTargetAttachedToVisualTree;
     }
 
     public void Cancel()
     {
+        DetachPendingTarget();
+
         Control? previousTarget = _activeTarget;
-        CancellationTokenSource? previousCts = _activeCts;
         _activeTarget = null;
-        _activeCts = null;
-
-        if (previousCts is not null)
-        {
-            previousCts.Cancel();
-            previousCts.Dispose();
-        }
-
-        previousTarget?.ClearValue(Visual.OpacityProperty);
-    }
-
-    private async Task StartDeferredAnimationAsync(
-        Control target,
-        EntranceTransitionKind kind,
-        CancellationTokenSource cts,
-        Func<bool>? canAnimate,
-        CancellationToken token)
-    {
-        // If cancelled or superseded before Loaded ran, Cancel() already cleared the old target's Opacity;
-        // never clear target.Opacity here or we could wipe out a replacement run's Opacity = 0.0 pre-hide.
-        if (token.IsCancellationRequested || !ReferenceEquals(_activeCts, cts))
+        if (previousTarget is null)
         {
             return;
         }
 
-        if (!target.IsAttachedToVisualTree()
+        CompositionVisual? visual = ElementComposition.GetElementVisual(previousTarget);
+        if (visual is null || visual.IsDisposed)
+        {
+            return;
+        }
+
+        // Do NOT call CompositionObject.StopAnimation: in Avalonia 12.2 it mutates Server.Animations
+        // directly on the UI thread without holding ServerCompositor._lock, fails to cancel same-batch
+        // PendingAnimations, and leaves server opacity/translation frozen mid-frame because client defaults
+        // (1.0f / default) skip equality checks. A client-side dirty-flip cancels both pending and active
+        // server animations atomically on the next compositor batch commit and restores exact resting values.
+        float targetOpacity = (float)Math.Clamp(previousTarget.Opacity, 0.0, 1.0);
+        float nudge = targetOpacity > 0.5f ? targetOpacity - 0.001f : targetOpacity + 0.001f;
+        visual.Opacity = nudge;
+        visual.Opacity = targetOpacity;
+
+        visual.Translation = new Vector3D(0.0, 0.001, 0.0);
+        visual.Translation = default;
+    }
+
+    private void OnPendingTargetAttachedToVisualTree(object? sender, VisualTreeAttachmentEventArgs e)
+    {
+        Control? target = _pendingTarget;
+        EntranceTransitionKind kind = _pendingKind;
+        Func<bool>? canAnimate = _pendingCanAnimate;
+        DetachPendingTarget();
+
+        if (target is null
+            || !ReferenceEquals(sender, target)
+            || !target.IsAttachedToVisualTree()
             || !target.IsEffectivelyVisible
             || !CanAnimateTarget(target, canAnimate))
         {
-            if (ReferenceEquals(_activeCts, cts))
-            {
-                target.ClearValue(Visual.OpacityProperty);
-            }
-
-            ReleaseIfCurrent(cts);
             return;
         }
 
-        Animation animation = ResolveAnimation(kind);
-
-        try
+        CompositionVisual? visual = ElementComposition.GetElementVisual(target);
+        if (visual is null || visual.IsDisposed)
         {
-            Task animationTask = animation.RunAsync(target, token);
-
-            // Clear the pre-deferral LocalValue (Opacity = 0.0) once Tick 0 has applied BindingPriority.Animation
-            // so when FillMode.None drops the animation priority at t = duration, Opacity lands seamlessly on 1.0
-            // without a 1-frame blank blink back to LocalValue 0.0.
-            TopLevel? topLevel = TopLevel.GetTopLevel(target);
-            if (topLevel is not null)
-            {
-                topLevel.RequestAnimationFrame(_ => Dispatcher.UIThread.Post(
-                    () =>
-                    {
-                        if (!token.IsCancellationRequested && ReferenceEquals(_activeCts, cts))
-                        {
-                            target.ClearValue(Visual.OpacityProperty);
-                        }
-                    },
-                    DispatcherPriority.Loaded));
-            }
-            else
-            {
-                Dispatcher.UIThread.Post(
-                    () =>
-                    {
-                        if (!token.IsCancellationRequested && ReferenceEquals(_activeCts, cts))
-                        {
-                            target.ClearValue(Visual.OpacityProperty);
-                        }
-                    },
-                    DispatcherPriority.Background);
-            }
-
-            await animationTask;
+            return;
         }
-        catch (OperationCanceledException)
-        {
-        }
-        finally
-        {
-            if (ReferenceEquals(_activeCts, cts))
-            {
-                target.ClearValue(Visual.OpacityProperty);
-            }
 
-            ReleaseIfCurrent(cts);
-        }
+        _activeTarget = target;
+        StartCompositionEntrance(visual, kind);
     }
 
-    private void ReleaseIfCurrent(CancellationTokenSource cts)
+    private void DetachPendingTarget()
     {
-        if (ReferenceEquals(_activeCts, cts))
+        if (_pendingTarget is not null)
         {
-            _activeCts = null;
-            _activeTarget = null;
-            cts.Dispose();
+            _pendingTarget.AttachedToVisualTree -= OnPendingTargetAttachedToVisualTree;
+            _pendingTarget = null;
+        }
+
+        _pendingCanAnimate = null;
+    }
+
+    private static void StartCompositionEntrance(CompositionVisual visual, EntranceTransitionKind kind)
+    {
+        (int opacityDurationMs, int translateDurationMs, double startY) = ResolveSpec(kind);
+        Compositor compositor = visual.Compositor;
+
+        // Never cache CompositionAnimation across Compositor instances (multi-window / headless isolation).
+        // Easing must be attached to the destination keyframe (1.0f) so EvaluateImpl applies CubicEaseOut.
+        ScalarKeyFrameAnimation opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+        opacityAnim.Target = "Opacity";
+        opacityAnim.Duration = TimeSpan.FromMilliseconds(opacityDurationMs);
+        opacityAnim.InsertKeyFrame(0.0f, 0.0f);
+        opacityAnim.InsertKeyFrame(1.0f, 1.0f, s_cubicEaseOut);
+        visual.StartAnimation("Opacity", opacityAnim);
+
+        if (Math.Abs(startY) > 0.01)
+        {
+            Vector3DKeyFrameAnimation translationAnim = compositor.CreateVector3DKeyFrameAnimation();
+            translationAnim.Target = "Translation";
+            translationAnim.Duration = TimeSpan.FromMilliseconds(translateDurationMs);
+            translationAnim.InsertKeyFrame(0.0f, new Vector3D(0.0, startY, 0.0));
+            translationAnim.InsertKeyFrame(1.0f, default, s_cubicEaseOut);
+            visual.StartAnimation("Translation", translationAnim);
         }
     }
+
+    private static (int OpacityDurationMs, int TranslateDurationMs, double StartY) ResolveSpec(EntranceTransitionKind kind) => kind switch
+    {
+        EntranceTransitionKind.StageReturn => (110, 140, -4.0),
+        EntranceTransitionKind.PrimaryTabReveal => (105, 125, 3.0),
+        EntranceTransitionKind.SubTabFade => (100, 0, 0.0),
+        _ => (115, 150, 6.0),
+    };
 
     private static bool CanAnimateTarget(Control target, Func<bool>? canAnimate)
     {
@@ -185,70 +185,8 @@ public sealed class EntranceTransitionRunner
                 && !window.Classes.Contains("NoAnimations");
         }
 
-        // Before first attachment (e.g., lazy-mounted content control whose presenter has not yet attached),
-        // defer the final Window check to the Loaded callback when target is rooted.
+        // Before first attachment (lazy-mounted ContentControl whose presenter has not attached yet),
+        // defer the final Window check to AttachedToVisualTree once the control is rooted.
         return !target.IsAttachedToVisualTree();
     }
-
-    private static Animation ResolveAnimation(EntranceTransitionKind kind) => kind switch
-    {
-        EntranceTransitionKind.StageReturn => s_stageReturnAnimation,
-        EntranceTransitionKind.PrimaryTabReveal => s_primaryTabRevealAnimation,
-        EntranceTransitionKind.SubTabFade => s_subTabFadeAnimation,
-        _ => s_pageEntranceAnimation,
-    };
-
-    private static Animation BuildVerticalAnimation(int durationMs, double startY) => new()
-    {
-        Duration = TimeSpan.FromMilliseconds(durationMs),
-        Easing = new CubicEaseOut(),
-        FillMode = FillMode.None,
-        Children =
-        {
-            new KeyFrame
-            {
-                Cue = new Cue(0.0),
-                Setters =
-                {
-                    new Setter(Visual.OpacityProperty, 0.0),
-                    new Setter(TranslateTransform.YProperty, startY),
-                },
-            },
-            new KeyFrame
-            {
-                Cue = new Cue(1.0),
-                Setters =
-                {
-                    new Setter(Visual.OpacityProperty, 1.0),
-                    new Setter(TranslateTransform.YProperty, 0.0),
-                },
-            },
-        },
-    };
-
-    private static Animation BuildFadeOnlyAnimation(int durationMs) => new()
-    {
-        Duration = TimeSpan.FromMilliseconds(durationMs),
-        Easing = new CubicEaseOut(),
-        FillMode = FillMode.None,
-        Children =
-        {
-            new KeyFrame
-            {
-                Cue = new Cue(0.0),
-                Setters =
-                {
-                    new Setter(Visual.OpacityProperty, 0.0),
-                },
-            },
-            new KeyFrame
-            {
-                Cue = new Cue(1.0),
-                Setters =
-                {
-                    new Setter(Visual.OpacityProperty, 1.0),
-                },
-            },
-        },
-    };
 }

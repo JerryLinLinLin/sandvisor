@@ -421,13 +421,6 @@
     <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
   </Style>
 
-  <Style Selector="Panel.SpecimenMetricHost">
-    <Setter Property="Height" Value="18" />
-    <Setter Property="Margin" Value="0,6,0,0" />
-    <Setter Property="HorizontalAlignment" Value="Stretch" />
-    <Setter Property="ClipToBounds" Value="True" />
-  </Style>
-
   <!-- 6-Tab Inspector Virtualized Table & Gantt ListBoxes -->
   <Style Selector="ListBox.InspectorTableList ListBoxItem">
     <Setter Property="Height" Value="38" />

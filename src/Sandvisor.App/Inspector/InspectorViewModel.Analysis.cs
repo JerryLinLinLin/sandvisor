@@ -112,6 +112,7 @@ public sealed partial class InspectorViewModel
 
     public bool ShowAnalysisActive => HasSelectedSandbox
         && IsMonitoringEnabled
+        && !ShowAnalysisSkeleton
         && !ShowAnalysisLegacyUnscored
         && _analysisResponse is { HasData: true }
         && (_analysisResponse.Slices.Count > 0 || _analysisResponse.CurrentSafetyScore.HasValue);

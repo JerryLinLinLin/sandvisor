@@ -26,6 +26,7 @@ public sealed partial class InspectorViewModel
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsDetailMode))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewSkeleton))]
     [NotifyPropertyChangedFor(nameof(ShowOverviewStage))]
     [NotifyPropertyChangedFor(nameof(ShowDetailStage))]
     [NotifyPropertyChangedFor(nameof(IsGraphCanvasVisible))]
@@ -33,7 +34,7 @@ public sealed partial class InspectorViewModel
 
     public bool IsDetailMode => !IsOverviewMode;
 
-    public bool ShowOverviewStage => HasSandboxes && IsOverviewMode;
+    public bool ShowOverviewStage => HasSandboxes && IsOverviewMode && !IsOverviewPending;
 
     public bool ShowDetailStage => HasSandboxes && !IsOverviewMode;
 
@@ -95,16 +96,25 @@ public sealed partial class InspectorViewModel
 
         CancelInlineRename();
         CancelDetailArchivedRename();
-        IsOverviewMode = false;
 
-        if (ReferenceEquals(SelectedSandbox, option))
+        // Update SelectedSandbox and arm _summarySkeletonGate synchronously BEFORE exiting Overview mode
+        // so InspectorView never mounts Detail views against a stale sandbox or briefly flashes WaitingData.
+        _suppressSelectionFetch = true;
+        try
         {
-            _ = RefreshTelemetryAsync();
+            if (!ReferenceEquals(SelectedSandbox, option))
+            {
+                SelectedSandbox = option;
+            }
         }
-        else
+        finally
         {
-            SelectedSandbox = option;
+            _suppressSelectionFetch = false;
         }
+
+        _ = RefreshTelemetryAsync();
+        IsOverviewMode = false;
+        _overviewSkeletonGate.Reset();
     }
 
     [RelayCommand]
@@ -113,12 +123,14 @@ public sealed partial class InspectorViewModel
         CancelDetailArchivedRename();
         ResetDetailOverlaysAndSelection();
 
+        // Start overview refresh (arming _overviewSkeletonGate if Overview was never loaded yet, e.g. after deep-link)
+        // BEFORE setting IsOverviewMode = true so OverviewViewHost never mounts prematurely and cancels StageReturn.
+        _ = RefreshOverviewAsync();
+
         if (!IsOverviewMode)
         {
             IsOverviewMode = true;
         }
-
-        _ = RefreshOverviewAsync();
     }
 
     private void ResetDetailOverlaysAndSelection()
@@ -160,7 +172,7 @@ public sealed partial class InspectorViewModel
 
         long requestVersion = Interlocked.Increment(ref _overviewRequestVersion);
         long sessionGen = Volatile.Read(ref _sessionGeneration);
-        bool shouldGate = !_hasAttemptedOverviewLoad && Sandboxes.Count == 0;
+        bool shouldGate = !_hasAttemptedOverviewLoad && (!_hasLoadedOverviewOnce || Sandboxes.Count == 0);
         long? gateToken = shouldGate ? _overviewSkeletonGate.BeginLoad() : null;
         bool completedNormally = false;
 

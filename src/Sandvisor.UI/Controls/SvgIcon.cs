@@ -150,20 +150,32 @@ public sealed class SvgIcon : Control
     public override void Render(DrawingContext context)
     {
         base.Render(context);
+        RenderIcon(context, Kind, new Rect(Bounds.Size), Foreground ?? Brushes.Gray, StrokeThickness);
+    }
 
-        double size = Math.Min(Bounds.Width, Bounds.Height);
+    /// <summary>
+    /// Renders a compiled Lucide/Tabler outline icon directly into a <see cref="DrawingContext"/>
+    /// without instantiating an <see cref="SvgIcon"/> visual tree node.
+    /// </summary>
+    public static void RenderIcon(
+        DrawingContext context,
+        IconKind kind,
+        Rect bounds,
+        IBrush foreground,
+        double strokeThickness = 1.65)
+    {
+        double size = Math.Min(bounds.Width, bounds.Height);
         if (size <= 0)
         {
             return;
         }
 
-        IBrush brush = Foreground ?? Brushes.Gray;
-        var pen = new Pen(brush, StrokeThickness, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
-        CompiledIcon icon = s_cache.GetOrAdd(Kind, CompileIcon);
+        var pen = new Pen(foreground, strokeThickness, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
+        CompiledIcon icon = s_cache.GetOrAdd(kind, CompileIcon);
 
         double scale = size / 24.0;
-        double offsetX = (Bounds.Width - size) / 2.0;
-        double offsetY = (Bounds.Height - size) / 2.0;
+        double offsetX = bounds.X + ((bounds.Width - size) / 2.0);
+        double offsetY = bounds.Y + ((bounds.Height - size) / 2.0);
 
         Matrix transform = Matrix.CreateScale(scale, scale) * Matrix.CreateTranslation(offsetX, offsetY);
         using DrawingContext.PushedState state = context.PushTransform(transform);

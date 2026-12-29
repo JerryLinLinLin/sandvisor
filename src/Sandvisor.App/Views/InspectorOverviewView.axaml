@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:appControls="clr-namespace:Sandvisor.App.Controls"
              xmlns:controls="clr-namespace:Sandvisor.UI.Controls;assembly=Sandvisor.UI"
              xmlns:loc="clr-namespace:Sandvisor.App.Localization"
              xmlns:vm="clr-namespace:Sandvisor.App.ViewModels"
@@ -7,222 +8,12 @@
              x:DataType="vm:InspectorViewModel">
 
   <UserControl.Resources>
-    <!-- Shared quiet Lucide micro-metrics strip reused across Running and Stopped specimens -->
-    <DataTemplate x:Key="SpecimenMicroMetricsTemplate" x:DataType="vm:InspectorSandboxOption">
-      <Panel Classes="SpecimenMetricHost">
-        <Border Background="Transparent"
-                HorizontalAlignment="Center"
-                IsVisible="{Binding IsRestarting}"
-                ToolTip.Tip="{Binding SandboxesStatusRestarting, Source={x:Static loc:Loc.Instance}}">
-          <controls:SvgIcon Classes="RestartSpinIcon"
-                            Kind="Refresh"
-                            IconSize="12.5"
-                            StrokeThickness="1.75"
-                            VerticalAlignment="Center" />
-        </Border>
-
-        <Border Background="Transparent"
-                HorizontalAlignment="Center"
-                IsVisible="{Binding IsAgentTampered}"
-                ToolTip.Tip="{Binding AgentTamperedShort, Source={x:Static loc:Loc.Instance}}">
-          <controls:SvgIcon Kind="Shield"
-                            IconSize="12.5"
-                            StrokeThickness="1.75"
-                            Foreground="{DynamicResource DangerBrush}"
-                            VerticalAlignment="Center" />
-        </Border>
-
-        <Border Background="Transparent"
-                HorizontalAlignment="Center"
-                IsVisible="{Binding IsAgentUnresponsive}"
-                ToolTip.Tip="{Binding InspectorOverviewAgentUnresponsive, Source={x:Static loc:Loc.Instance}}">
-          <controls:SvgIcon Kind="Unplug"
-                            IconSize="12.5"
-                            StrokeThickness="1.75"
-                            Foreground="{DynamicResource DotWarnBrush}"
-                            VerticalAlignment="Center" />
-        </Border>
-
-        <Border Background="Transparent"
-                HorizontalAlignment="Center"
-                IsVisible="{Binding ShowUnmonitoredIcon}"
-                ToolTip.Tip="{Binding InspectorOverviewMonitoringDisabled, Source={x:Static loc:Loc.Instance}}">
-          <controls:SvgIcon Kind="EyeOff"
-                            IconSize="12.5"
-                            StrokeThickness="1.65"
-                            Foreground="{DynamicResource InkMutedBrush}"
-                            Opacity="0.72"
-                            VerticalAlignment="Center" />
-        </Border>
-
-        <StackPanel Orientation="Horizontal"
-                    HorizontalAlignment="Center"
-                    Spacing="7"
-                    VerticalAlignment="Center"
-                    IsVisible="{Binding ShowMicroMetricsRow}">
-          <Border Background="Transparent"
-                  IsVisible="{Binding ShowForensicHoldBadge}"
-                  ToolTip.Tip="{Binding InspectorForensicHoldBadge, Source={x:Static loc:Loc.Instance}}">
-            <controls:SvgIcon Kind="Lock"
-                              IconSize="11.5"
-                              StrokeThickness="1.75"
-                              Foreground="{DynamicResource DotWarnBrush}"
-                              VerticalAlignment="Center" />
-          </Border>
-
-          <Border Background="Transparent"
-                  IsVisible="{Binding HasSafetyScore}"
-                  ToolTip.Tip="{Binding SafetyScoreTooltipText}">
-            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Shield"
-                                IconSize="11.5"
-                                StrokeThickness="1.75"
-                                Foreground="{DynamicResource DotOnBrush}"
-                                IsVisible="{Binding IsSafetyScoreGood}"
-                                VerticalAlignment="Center" />
-              <controls:SvgIcon Kind="Shield"
-                                IconSize="11.5"
-                                StrokeThickness="1.75"
-                                Foreground="{DynamicResource DotWarnBrush}"
-                                IsVisible="{Binding IsSafetyScoreWarn}"
-                                VerticalAlignment="Center" />
-              <controls:SvgIcon Kind="Shield"
-                                IconSize="11.5"
-                                StrokeThickness="1.75"
-                                Foreground="{DynamicResource DangerBrush}"
-                                IsVisible="{Binding IsSafetyScoreDanger}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding SafetyScoreNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource DotOnBrush}"
-                         IsVisible="{Binding IsSafetyScoreGood}"
-                         VerticalAlignment="Center" />
-              <TextBlock Text="{Binding SafetyScoreNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource DotWarnBrush}"
-                         IsVisible="{Binding IsSafetyScoreWarn}"
-                         VerticalAlignment="Center" />
-              <TextBlock Text="{Binding SafetyScoreNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource DangerBrush}"
-                         IsVisible="{Binding IsSafetyScoreDanger}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
-          <Border Background="Transparent"
-                  IsVisible="{Binding HasDetectionAlerts}"
-                  ToolTip.Tip="{Binding DetectionAlertsText}">
-            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="AlertTriangle"
-                                IconSize="12"
-                                StrokeThickness="1.75"
-                                Foreground="{DynamicResource DangerBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding DetectionAlertCountNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource DangerBrush}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
-          <Border Background="Transparent"
-                  IsVisible="{Binding HasProcesses}"
-                  ToolTip.Tip="{Binding ProcessCountText}">
-            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Activity"
-                                IconSize="12"
-                                StrokeThickness="1.7"
-                                Foreground="{DynamicResource InkMutedBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding ProcessCountNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         Foreground="{DynamicResource InkMutedBrush}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
-          <Border Background="Transparent"
-                  IsVisible="{Binding HasExtractableArtifacts}"
-                  ToolTip.Tip="{Binding ExtractableArtifactsText}">
-            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Package"
-                                IconSize="12"
-                                StrokeThickness="1.75"
-                                Foreground="{DynamicResource AccentTextBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding ExtractableArtifactCountNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource AccentTextBrush}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
-          <Border Background="Transparent"
-                  IsVisible="{Binding HasPersistenceAlerts}"
-                  ToolTip.Tip="{Binding PersistenceAlertsText}">
-            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="AlertTriangle"
-                                IconSize="12"
-                                StrokeThickness="1.75"
-                                Foreground="{DynamicResource DotWarnBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding PersistenceCountNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource DotWarnBrush}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-
-          <Border Background="Transparent"
-                  IsVisible="{Binding HasBlockedNetworkAlerts}"
-                  ToolTip.Tip="{Binding BlockedNetworkAlertsText}">
-            <StackPanel Orientation="Horizontal" Spacing="2.5" VerticalAlignment="Center">
-              <controls:SvgIcon Kind="Ban"
-                                IconSize="12"
-                                StrokeThickness="1.75"
-                                Foreground="{DynamicResource DangerBrush}"
-                                VerticalAlignment="Center" />
-              <TextBlock Text="{Binding BlockedNetworkCountNumberText}"
-                         FontFamily="{StaticResource MonoFontFamily}"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="{DynamicResource DangerBrush}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-        </StackPanel>
-
-        <StackPanel Orientation="Horizontal"
-                    HorizontalAlignment="Center"
-                    Spacing="4"
-                    Opacity="0.72"
-                    VerticalAlignment="Center"
-                    IsVisible="{Binding ShowIdleTimeMetric}">
-          <controls:SvgIcon Kind="Clock"
-                            IconSize="11.5"
-                            StrokeThickness="1.65"
-                            Foreground="{DynamicResource InkMutedBrush}"
-                            VerticalAlignment="Center" />
-          <TextBlock Text="{Binding LastActiveRelativeText}"
-                     FontSize="11.5"
-                     Foreground="{DynamicResource InkMutedBrush}"
-                     VerticalAlignment="Center" />
-        </StackPanel>
-      </Panel>
+    <!-- Lazy-mounted inline rename editor: zero TextBox instances allocated on resting stopped cards -->
+    <DataTemplate x:Key="SpecimenInlineRenameTemplate" x:DataType="vm:InspectorSandboxOption">
+      <TextBox Classes="SpecimenInlineRename"
+               Text="{Binding RenameDraftText, Mode=TwoWay}"
+               KeyDown="OnInlineRenameKeyDown"
+               LostFocus="OnInlineRenameLostFocus" />
     </DataTemplate>
   </UserControl.Resources>
 
@@ -326,8 +117,7 @@
                       <TextBlock Classes="SpecimenName"
                                  Margin="0,10,0,0"
                                  Text="{Binding Name}" />
-                      <ContentControl Content="{Binding}"
-                                      ContentTemplate="{StaticResource SpecimenMicroMetricsTemplate}" />
+                      <appControls:SpecimenMicroMetricsControl Option="{Binding}" />
                     </StackPanel>
                   </Button>
                 </DataTemplate>
@@ -434,14 +224,11 @@
                                    Margin="0,9,0,0"
                                    IsVisible="{Binding ShowNameText}"
                                    Text="{Binding Name}" />
-                        <TextBox Classes="SpecimenInlineRename"
-                                 Margin="0,7,0,0"
-                                 IsVisible="{Binding IsRenaming}"
-                                 Text="{Binding RenameDraftText, Mode=TwoWay}"
-                                 KeyDown="OnInlineRenameKeyDown"
-                                 LostFocus="OnInlineRenameLostFocus" />
-                        <ContentControl Content="{Binding}"
-                                        ContentTemplate="{StaticResource SpecimenMicroMetricsTemplate}" />
+                        <ContentControl Margin="0,7,0,0"
+                                        IsVisible="{Binding IsRenaming}"
+                                        Content="{Binding RenameEditorTarget}"
+                                        ContentTemplate="{StaticResource SpecimenInlineRenameTemplate}" />
+                        <appControls:SpecimenMicroMetricsControl Option="{Binding}" />
                       </StackPanel>
                     </Panel>
                   </Button>

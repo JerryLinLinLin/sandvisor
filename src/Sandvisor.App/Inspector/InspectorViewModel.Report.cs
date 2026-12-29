@@ -74,7 +74,7 @@ public sealed partial class InspectorViewModel
 
     public bool HasReadyReport => _reportResponse is { HasReport: true, LatestReport: not null };
 
-    public bool ShowReportReady => HasSelectedSandbox && HasReadyReport;
+    public bool ShowReportReady => HasSelectedSandbox && HasReadyReport && !ShowReportSkeleton;
 
     public bool ShowReportWaitingInterim => HasSelectedSandbox
         && !HasReadyReport
