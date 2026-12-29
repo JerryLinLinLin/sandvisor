@@ -1037,7 +1037,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
         string requestId = request.RequestId ?? string.Empty;
         string command = request.Command?.Trim() ?? string.Empty;
 
-        if (_logger is not null)
+        if (_logger is not null
+            && !command.Equals(GuestControlCommands.GetRuntimeMetrics, StringComparison.OrdinalIgnoreCase))
         {
             GuestControlServerLog.HandlingCommand(_logger, command, requestId);
         }
@@ -1114,6 +1115,8 @@ public sealed partial class GuestControlServer : IAsyncDisposable
                     await HandlePrepareForSaveStateAsync(requestId, cancellationToken).ConfigureAwait(false),
                 string c when c.Equals(GuestControlCommands.DeployHookBinaries, StringComparison.OrdinalIgnoreCase) =>
                     HandleDeployHookBinaries(request),
+                string c when c.Equals(GuestControlCommands.GetRuntimeMetrics, StringComparison.OrdinalIgnoreCase) =>
+                    HandleGetRuntimeMetrics(request),
                 _ => new GuestControlResponse(
                     requestId,
                     Success: false,

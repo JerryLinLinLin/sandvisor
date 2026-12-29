@@ -335,7 +335,8 @@ public sealed record SandboxProfile(
     bool? LaunchTargetIsDirectory = null,
     bool? EnableApiHooking = null,
     string? HookStagingDirectory = null,
-    string? LaunchedAppId = null);
+    string? LaunchedAppId = null,
+    long? SavedStateFileSizeBytes = null);
 
 public sealed record GuestLaunchDescriptor(
     string? ExecutablePath = null,

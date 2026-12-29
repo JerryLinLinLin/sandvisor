@@ -97,6 +97,7 @@ public static class IpcCommandNames
     public const string ExportDiagnostics = "ExportDiagnostics";
     public const string GetSandboxTelemetry = "GetSandboxTelemetry";
     public const string GetSandboxTelemetrySummary = "GetSandboxTelemetrySummary";
+    public const string GetSandboxRuntimeMetrics = "GetSandboxRuntimeMetrics";
     public const string GetTelemetryOverview = "GetTelemetryOverview";
     public const string QuerySandboxTelemetryPage = "QuerySandboxTelemetryPage";
     public const string QueryUnifiedBehaviorPage = "QueryUnifiedBehaviorPage";
@@ -211,6 +212,7 @@ public static class GuestControlCommands
     public const string TelemetryStream = "TelemetryStream";
     public const string DeployHookBinaries = "DeployHookBinaries";
     public const string ResolveAppLaunchTarget = "ResolveAppLaunchTarget";
+    public const string GetRuntimeMetrics = "GetRuntimeMetrics";
 }
 
 public static class ExecStreamFrameTypes
@@ -566,7 +568,49 @@ public sealed record IpcResponse(
     string? ExportedReportPath = null,
     UnifiedBehaviorPageResponse? UnifiedBehaviorPage = null,
     UnifiedBehaviorEvidenceResponse? UnifiedBehaviorEvidence = null,
-    SandboxAppEntry? AppEntry = null);
+    SandboxAppEntry? AppEntry = null,
+    SandboxRuntimeMetrics? RuntimeMetrics = null);
+
+public sealed record GuestRuntimeMetricsSnapshot(
+    ulong CpuIdleTicks,
+    ulong CpuKernelTicks,
+    ulong CpuUserTicks,
+    ulong MemoryUsedBytes,
+    ulong MemoryTotalBytes,
+    int TotalOsProcessCount,
+    int ActiveNetworkConnections,
+    ulong GuestDiskFreeBytes,
+    ulong GuestDiskTotalBytes,
+    ulong DiskReadBytesTotal,
+    ulong DiskWriteBytesTotal);
+
+public sealed record SandboxRuntimeMetrics(
+    string SandboxId,
+    bool IsRunning,
+    DateTimeOffset SampledAtUtc,
+    DateTimeOffset? StartedAtUtc,
+    int ProcessorCount,
+    int MemoryLimitMb,
+    double? CpuPercent,
+    ulong? MemoryUsedBytes,
+    ulong? MemoryTotalBytes,
+    int ActiveProcessCount,
+    int? TotalOsProcessCount,
+    int ActiveWindowCount,
+    int? ActiveNetworkConnections,
+    double? NetworkRxBytesPerSec,
+    double? NetworkTxBytesPerSec,
+    ulong? NetworkTotalRxBytes,
+    ulong? NetworkTotalTxBytes,
+    double? DiskReadBytesPerSec,
+    double? DiskWriteBytesPerSec,
+    long ActiveVhdxBytes,
+    long SnapshotsTotalBytes,
+    long SavedStateBytes,
+    ulong? GuestDiskFreeBytes,
+    ulong? GuestDiskTotalBytes,
+    bool HasGuestMetrics,
+    bool IsGuestMetricsSupported);
 
 public sealed record BuildProgressInfo(
     string OperationId,
@@ -645,7 +689,8 @@ public sealed record GuestControlRequest(
     IReadOnlyList<string>? WatchPersistentPaths = null,
     bool? ResetTelemetry = null,
     bool? DisableWindowsSecurity = null,
-    ResolveGuestAppLaunchRequest? ResolveAppLaunch = null);
+    ResolveGuestAppLaunchRequest? ResolveAppLaunch = null,
+    bool? SkipNetworkConnections = null);
 
 public sealed record GuestControlResponse(
     string RequestId,
@@ -692,7 +737,9 @@ public sealed record GuestControlResponse(
     bool? OsShutdownPending = null,
     IReadOnlyList<string>? GuestInstalledLanguages = null,
     string? GuestDefaultKeyboardLayout = null,
-    ResolveGuestAppLaunchResult? ResolvedAppLaunch = null);
+    ResolveGuestAppLaunchResult? ResolvedAppLaunch = null,
+    bool? SupportsRuntimeMetrics = null,
+    GuestRuntimeMetricsSnapshot? RuntimeMetrics = null);
 
 public sealed record GuestSessionPrimeBootstrap(
     int WorkerProcessId,
@@ -906,4 +953,6 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(IReadOnlyList<SandboxAppEntry>))]
 [JsonSerializable(typeof(ResolveGuestAppLaunchRequest))]
 [JsonSerializable(typeof(ResolveGuestAppLaunchResult))]
+[JsonSerializable(typeof(GuestRuntimeMetricsSnapshot))]
+[JsonSerializable(typeof(SandboxRuntimeMetrics))]
 public sealed partial class SandvisorIpcJsonContext : JsonSerializerContext;

@@ -6,6 +6,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Interop;
@@ -374,11 +375,24 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
     internal const int MaxActiveSockets = 1024;
 
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct PaddedAtomicInt64
+    {
+        [FieldOffset(64)]
+        public long Value;
+    }
+
+    public long TotalBytesSent => Interlocked.Read(ref _totalBytesSent.Value);
+
+    public long TotalBytesReceived => Interlocked.Read(ref _totalBytesReceived.Value);
+
     private VpnTunnelMux? _activeMux;
     private Task? _reconnectLoopTask;
     private long _nextSocketKey;
     private int _activeSocketCount;
     private int _activeUdpSessions;
+    private PaddedAtomicInt64 _totalBytesSent;
+    private PaddedAtomicInt64 _totalBytesReceived;
     private int _started;
     private int _networkEventsSubscribed;
     private int _disposed;
@@ -1188,11 +1202,15 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
                 try
                 {
-                    _ = await udpSocket.SendToAsync(
+                    int udpBytesSent = await udpSocket.SendToAsync(
                         payloadBuffer.AsMemory(0, datagram.PayloadLength),
                         SocketFlags.None,
                         new IPEndPoint(targetIp, targetPort),
                         sessionToken).ConfigureAwait(false);
+                    if (udpBytesSent > 0)
+                    {
+                        Interlocked.Add(ref _totalBytesSent.Value, udpBytesSent);
+                    }
 
                     EmitHostNetworkEventBestEffort(
                         protocol: isDnsQuery ? "DNS" : "UDP",
@@ -1402,6 +1420,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                             reportedSourcePort,
                             payloadSlice,
                             writeTimeoutCts.Token).ConfigureAwait(false);
+                        Interlocked.Add(ref _totalBytesReceived.Value, result.ReceivedBytes);
                     }
                     finally
                     {
@@ -1539,8 +1558,12 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             timeoutCts.CancelAfter(s_dnsResolveTimeout);
 
             var dnsEndpoint = new IPEndPoint(dnsServerIp, _dnsPortOverride);
-            _ = await udpSocket.SendToAsync(queryPacket, SocketFlags.None, dnsEndpoint, timeoutCts.Token)
+            int dnsSent = await udpSocket.SendToAsync(queryPacket, SocketFlags.None, dnsEndpoint, timeoutCts.Token)
                 .ConfigureAwait(false);
+            if (dnsSent > 0)
+            {
+                Interlocked.Add(ref _totalBytesSent.Value, dnsSent);
+            }
 
             byte[] responseBuffer = new byte[1024];
             IPAddress expectedDnsIp = dnsServerIp.IsIPv4MappedToIPv6 ? dnsServerIp.MapToIPv4() : dnsServerIp;
@@ -1582,6 +1605,11 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 if (responseTxId != txId || (responseFlags & 0x8000) == 0)
                 {
                     continue;
+                }
+
+                if (recv.ReceivedBytes > 0)
+                {
+                    Interlocked.Add(ref _totalBytesReceived.Value, recv.ReceivedBytes);
                 }
 
                 // Authoritative response for our transaction ID (including NXDOMAIN / empty answer):
@@ -2026,7 +2054,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
     }
 
-    private static async Task RelayMuxToTcpSocketAsync(
+    private async Task RelayMuxToTcpSocketAsync(
         VpnMuxStream muxStream,
         Socket socket,
         CancellationTokenSource relayCts)
@@ -2070,6 +2098,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     }
 
                     sent += n;
+                    Interlocked.Add(ref _totalBytesSent.Value, n);
                 }
             }
         }
@@ -2087,7 +2116,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
     }
 
-    private static async Task RelayTcpSocketToMuxAsync(
+    private async Task RelayTcpSocketToMuxAsync(
         Socket socket,
         VpnMuxStream muxStream,
         CancellationTokenSource relayCts)
@@ -2110,6 +2139,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
                 await muxStream.WriteAsync(buffer.AsMemory(0, read), relayCts.Token)
                     .ConfigureAwait(false);
+                Interlocked.Add(ref _totalBytesReceived.Value, read);
             }
         }
         catch (OperationCanceledException)

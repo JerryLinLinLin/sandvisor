@@ -31,7 +31,12 @@ internal readonly record struct GuestAgentIdentity(
     bool SupportsTelemetryStream = false,
     bool SupportsApiHooking = false,
     IReadOnlyList<string>? GuestInstalledLanguages = null,
-    string? GuestDefaultKeyboardLayout = null);
+    string? GuestDefaultKeyboardLayout = null,
+    bool SupportsRuntimeMetrics = false);
+
+internal readonly record struct GuestRuntimeMetricsProbeResult(
+    GuestRuntimeMetricsSnapshot? Snapshot,
+    bool UnsupportedCommand = false);
 
 internal sealed class GuestControlErrorException : InvalidOperationException
 {
@@ -65,7 +70,8 @@ internal readonly record struct GuestAgentUpgradeResult(
     bool SupportsTelemetryStream = false,
     bool SupportsApiHooking = false,
     IReadOnlyList<string>? GuestInstalledLanguages = null,
-    string? GuestDefaultKeyboardLayout = null);
+    string? GuestDefaultKeyboardLayout = null,
+    bool SupportsRuntimeMetrics = false);
 
 internal readonly record struct GuestWindowsSecurityPolicyResult(
     bool Success,
@@ -115,6 +121,8 @@ internal sealed partial class GuestControlClient
     private static readonly TimeSpan s_pingRetryDelay = TimeSpan.FromMilliseconds(150);
 
     private static readonly TimeSpan s_telemetryTimeout = TimeSpan.FromSeconds(5);
+
+    private static readonly TimeSpan s_runtimeMetricsTimeout = TimeSpan.FromMilliseconds(1500);
 
     private static readonly TimeSpan s_diagnosticsTimeout = TimeSpan.FromSeconds(5);
 
@@ -999,7 +1007,8 @@ internal sealed partial class GuestControlClient
                 response.SupportsTelemetryStream == true,
                 response.SupportsApiHooking == true,
                 response.GuestInstalledLanguages,
-                response.GuestDefaultKeyboardLayout);
+                response.GuestDefaultKeyboardLayout,
+                response.SupportsRuntimeMetrics == true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1022,6 +1031,50 @@ internal sealed partial class GuestControlClient
             return default;
         }
         catch (UnauthorizedAccessException)
+        {
+            return default;
+        }
+    }
+
+    public async Task<GuestRuntimeMetricsProbeResult> GetRuntimeMetricsAsync(
+        Guid runtimeVmId,
+        bool skipNetworkConnections,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            GuestControlResponse response = await SendRequestCoreAsync(
+                runtimeVmId,
+                new GuestControlRequest(
+                    RequestId: Guid.NewGuid().ToString("N"),
+                    Command: GuestControlCommands.GetRuntimeMetrics,
+                    SkipNetworkConnections: skipNetworkConnections ? true : null),
+                s_runtimeMetricsTimeout,
+                requireAuthentication: true,
+                cancellationToken).ConfigureAwait(false);
+
+            if (response.Success && response.RuntimeMetrics is not null)
+            {
+                return new GuestRuntimeMetricsProbeResult(response.RuntimeMetrics);
+            }
+
+            bool unsupported = !response.Success
+                && string.IsNullOrWhiteSpace(response.ErrorCode)
+                && !string.IsNullOrWhiteSpace(response.ErrorMessage)
+                && response.ErrorMessage.StartsWith("Unsupported guest control command", StringComparison.OrdinalIgnoreCase);
+
+            return new GuestRuntimeMetricsProbeResult(Snapshot: null, UnsupportedCommand: unsupported);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException
+            or TimeoutException
+            or SocketException
+            or IOException
+            or UnauthorizedAccessException
+            or InvalidOperationException)
         {
             return default;
         }
@@ -1139,12 +1192,21 @@ internal sealed partial class GuestControlClient
             double elapsedMs = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
             if (!response.Success)
             {
-                LogGuestRpcReturnedError(
-                    _logger,
-                    runtimeVmId,
-                    request.Command,
-                    elapsedMs,
-                    response.ErrorMessage ?? "Unknown error");
+                bool suppressUnsupportedMetricsWarning =
+                    string.Equals(request.Command, GuestControlCommands.GetRuntimeMetrics, StringComparison.OrdinalIgnoreCase)
+                    && string.IsNullOrWhiteSpace(response.ErrorCode)
+                    && !string.IsNullOrWhiteSpace(response.ErrorMessage)
+                    && response.ErrorMessage.StartsWith("Unsupported guest control command", StringComparison.OrdinalIgnoreCase);
+
+                if (!suppressUnsupportedMetricsWarning)
+                {
+                    LogGuestRpcReturnedError(
+                        _logger,
+                        runtimeVmId,
+                        request.Command,
+                        elapsedMs,
+                        response.ErrorMessage ?? "Unknown error");
+                }
             }
             else if (!IsHighFrequencyPollingCommand(request.Command) || elapsedMs >= 500.0)
             {
@@ -1937,7 +1999,8 @@ internal sealed partial class GuestControlClient
     {
         return string.Equals(command, GuestControlCommands.Ping, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, GuestControlCommands.GetActiveProcesses, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(command, GuestControlCommands.GetTelemetry, StringComparison.OrdinalIgnoreCase);
+            || string.Equals(command, GuestControlCommands.GetTelemetry, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, GuestControlCommands.GetRuntimeMetrics, StringComparison.OrdinalIgnoreCase);
     }
 
     [LoggerMessage(

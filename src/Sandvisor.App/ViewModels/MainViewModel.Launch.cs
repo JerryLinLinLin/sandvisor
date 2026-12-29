@@ -1773,6 +1773,8 @@ public sealed partial class MainViewModel
                     break;
                 }
             }
+
+            Sandboxes.UpdateRailWindowCount(sandboxId, count);
         });
     }
 

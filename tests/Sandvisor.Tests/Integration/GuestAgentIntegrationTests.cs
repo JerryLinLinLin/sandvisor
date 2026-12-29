@@ -5525,4 +5525,73 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             currentProcessId: 100,
             windowProcessId: 500));
     }
+
+    [Fact]
+    public async Task GuestControlServer_GetRuntimeMetrics_ReportsRealWin32CountersAndFiltersLoopback()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await using var mountManager = new Plan9MountManager(startWinFspDispatcher: false);
+        await using var server = new GuestControlServer(
+            acceptClientStreamAsync: static _ => Task.FromResult<Stream?>(null),
+            mountManager: mountManager,
+            ownsMountManager: false);
+
+        // 1. Ping advertises SupportsRuntimeMetrics = true.
+        GuestControlResponse ping = await server.HandleRequestAsync(
+            new GuestControlRequest("ping-metrics", GuestControlCommands.Ping),
+            ct);
+        Assert.True(ping.Success);
+        Assert.True(ping.SupportsRuntimeMetrics);
+
+        // 2. Live GetRuntimeMetrics executes real Win32 syscalls (GetSystemTimes, GlobalMemoryStatusEx,
+        //    K32GetPerformanceInfo, GetDiskFreeSpaceExW, FSCTL_FILESYSTEM_GET_STATISTICS_EX, GetTcpTable/6).
+        GuestControlResponse metricsResp = await server.HandleRequestAsync(
+            new GuestControlRequest("metrics-1", GuestControlCommands.GetRuntimeMetrics),
+            ct);
+        Assert.True(metricsResp.Success, metricsResp.ErrorMessage);
+        Assert.NotNull(metricsResp.RuntimeMetrics);
+
+        GuestRuntimeMetricsSnapshot snap = metricsResp.RuntimeMetrics;
+        Assert.True(snap.CpuKernelTicks > 0);
+        Assert.True(snap.MemoryTotalBytes > 0);
+        Assert.True(snap.MemoryUsedBytes <= snap.MemoryTotalBytes);
+        Assert.True(snap.TotalOsProcessCount > 0);
+        Assert.True(snap.GuestDiskTotalBytes > 0);
+        Assert.True(snap.GuestDiskFreeBytes <= snap.GuestDiskTotalBytes);
+        Assert.True(snap.DiskReadBytesTotal > 0 || snap.DiskWriteBytesTotal > 0);
+        Assert.True(snap.ActiveNetworkConnections >= 0);
+
+        // 3. SkipNetworkConnections (Air-Gapped optimization) returns 0 connections.
+        GuestControlResponse airGappedResp = await server.HandleRequestAsync(
+            new GuestControlRequest("metrics-2", GuestControlCommands.GetRuntimeMetrics, SkipNetworkConnections: true),
+            ct);
+        Assert.True(airGappedResp.Success);
+        Assert.NotNull(airGappedResp.RuntimeMetrics);
+        Assert.Equal(0, airGappedResp.RuntimeMetrics.ActiveNetworkConnections);
+
+        // 4. Loopback address filtering covers IPv4 127.0.0.0/8 (network byte order), IPv6 ::1, and ::ffff:127.0.0.0/104.
+        Assert.True(GuestRuntimeMetricsCollector.IsIpv4LoopbackNetworkOrder(0x0100007Fu)); // 127.0.0.1
+        Assert.True(GuestRuntimeMetricsCollector.IsIpv4LoopbackNetworkOrder(0x0200007Fu)); // 127.0.0.2
+        Assert.False(GuestRuntimeMetricsCollector.IsIpv4LoopbackNetworkOrder(0x7F000008u)); // 8.0.0.127
+
+        unsafe
+        {
+            byte* ipv6Loopback = stackalloc byte[16];
+            ipv6Loopback[15] = 1;
+            Assert.True(GuestRuntimeMetricsCollector.IsIpv6OrMappedIpv4Loopback(ipv6Loopback));
+
+            byte* ipv4MappedLoopback = stackalloc byte[16];
+            ipv4MappedLoopback[10] = 0xFF;
+            ipv4MappedLoopback[11] = 0xFF;
+            ipv4MappedLoopback[12] = 127;
+            ipv4MappedLoopback[15] = 1;
+            Assert.True(GuestRuntimeMetricsCollector.IsIpv6OrMappedIpv4Loopback(ipv4MappedLoopback));
+
+            byte* ipv6External = stackalloc byte[16];
+            ipv6External[0] = 0x26;
+            ipv6External[1] = 0x06;
+            Assert.False(GuestRuntimeMetricsCollector.IsIpv6OrMappedIpv4Loopback(ipv6External));
+        }
+    }
 }

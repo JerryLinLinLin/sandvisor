@@ -693,6 +693,14 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await _telemetryCoordinator.HandleGetSandboxTelemetryAsync(requestId, request.SandboxId, request.AfterSequence, caller, cancellationToken).ConfigureAwait(false),
                 "GETSANDBOXTELEMETRYSUMMARY" =>
                     await _telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(requestId, request.SandboxId, caller, cancellationToken, request.IfNoneMatchEtag).ConfigureAwait(false),
+                "GETSANDBOXRUNTIMEMETRICS" =>
+                    await _runtimeCoordinator.HandleGetSandboxRuntimeMetricsAsync(
+                        requestId,
+                        request.SandboxId,
+                        caller,
+                        isAdmin,
+                        TryReadCachedFileSizeBestEffort,
+                        cancellationToken).ConfigureAwait(false),
                 "GETTELEMETRYOVERVIEW" =>
                     await _telemetryCoordinator.HandleGetTelemetryOverviewAsync(requestId, caller, cancellationToken, request.IfNoneMatchEtag).ConfigureAwait(false),
                 "QUERYSANDBOXTELEMETRYPAGE" =>
@@ -1617,6 +1625,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "GETTEMPLATESOFTWAREICONS"
             or "GETSANDBOXTELEMETRY"
             or "GETSANDBOXTELEMETRYSUMMARY"
+            or "GETSANDBOXRUNTIMEMETRICS"
             or "GETTELEMETRYOVERVIEW"
             or "QUERYSANDBOXTELEMETRYPAGE"
             or "QUERYUNIFIEDBEHAVIORPAGE"
@@ -1963,6 +1972,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         bool isStopped = !_runtimeCoordinator.IsRunning(sandbox.Id);
         TimeSpan ttl = isStopped ? s_stoppedVhdxSizeCacheTtl : s_runningVhdxSizeCacheTtl;
         long? activeFileSizeBytes = TryReadCachedFileSizeBestEffort(sandbox.ActiveVhdxPath, ttl, isImmutableSnapshot: isStopped);
+        long? savedStateFileSizeBytes = !string.IsNullOrWhiteSpace(sandbox.SavedStateFilePath)
+            ? TryReadCachedFileSizeBestEffort(sandbox.SavedStateFilePath, s_immutableVhdxSizeCacheTtl, isImmutableSnapshot: true)
+            : null;
         IReadOnlyList<SnapshotRecord> snapshots = sandbox.Snapshots;
         List<SnapshotRecord>? updatedSnapshots = null;
 
@@ -1976,7 +1988,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             }
         }
 
-        if (sandbox.FileSizeBytes == activeFileSizeBytes && updatedSnapshots is null)
+        if (sandbox.FileSizeBytes == activeFileSizeBytes
+            && sandbox.SavedStateFileSizeBytes == savedStateFileSizeBytes
+            && updatedSnapshots is null)
         {
             return sandbox;
         }
@@ -1984,6 +1998,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         return sandbox with
         {
             FileSizeBytes = activeFileSizeBytes,
+            SavedStateFileSizeBytes = savedStateFileSizeBytes,
             Snapshots = updatedSnapshots ?? snapshots,
         };
     }
