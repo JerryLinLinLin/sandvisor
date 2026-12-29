@@ -23,6 +23,34 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class SandboxRuntimeCoordinator
 {
+    private Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>>? _onPreVerifiedLaunchFilesRecorded;
+
+    internal void AttachTelemetryPreVerifiedLaunchFilesHook(
+        Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>> onPreVerifiedLaunchFilesRecorded)
+    {
+        ArgumentNullException.ThrowIfNull(onPreVerifiedLaunchFilesRecorded);
+        _onPreVerifiedLaunchFilesRecorded = onPreVerifiedLaunchFilesRecorded;
+    }
+
+    private void InvokeTelemetryPreVerifiedLaunchFilesBestEffort(
+        string sandboxId,
+        IReadOnlyList<PreVerifiedLaunchFileInput> files)
+    {
+        if (files is null or { Count: 0 })
+        {
+            return;
+        }
+
+        try
+        {
+            _onPreVerifiedLaunchFilesRecorded?.Invoke(sandboxId, files);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "pre-verified-launch-files", ex);
+        }
+    }
+
     internal sealed class TrackedCopyOperation
     {
         private readonly Lock _lock = new();
@@ -3004,6 +3032,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             // Mount T2 authenticated virtual read-only single/multi-file shares.
             List<ActiveVirtualPlan9Mount> activeVirtualMounts = [];
+            List<PreVerifiedLaunchFileInput> preVerifiedLaunchFiles = [];
             string? aggregatedShareName = null;
             string? aggregatedGuestMountPoint = null;
             if (plannedVirtualMounts.Count > 0)
@@ -3056,6 +3085,21 @@ internal sealed partial class SandboxRuntimeCoordinator
                             writeUtc,
                             accessUtc);
                         handleOwnershipTransferred = true;
+
+                        if (!isTemplateMaintenance
+                            && virtualPlan9Server.TryGetPreInspection(
+                                vmMount.ShareAccessName,
+                                vmMount.ShareId,
+                                out PeStaticInspectionResult? preInspection,
+                                out long inspectedLen)
+                            && preInspection is { IsPe: true })
+                        {
+                            preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
+                                GuestPath: Path.Combine(vmMount.GuestMountPoint, vmMount.VirtualFileName),
+                                FileSizeBytes: inspectedLen,
+                                Inspection: preInspection,
+                                IsWritableCopy: false));
+                        }
                     }
                     finally
                     {
@@ -3281,6 +3325,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         copiedBaselineFiles: copiedBaselineFiles,
                         trackedCopyOp: trackedCopyOp,
                         onDestinationDelivered: null,
+                        preVerifiedLaunchFiles: isTemplateMaintenance ? null : preVerifiedLaunchFiles,
                         cancellationToken: phaseToken).ConfigureAwait(false);
                 }
                 finally
@@ -3363,6 +3408,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 string ownerSidForTelemetry = !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid;
                 InvokeTelemetryCopiedInFilesBestEffort(profile.Id, profile.Name, ownerSidForTelemetry, copiedBaselineFiles);
+            }
+
+            if (preVerifiedLaunchFiles.Count > 0 && !isTemplateMaintenance)
+            {
+                InvokeTelemetryPreVerifiedLaunchFilesBestEffort(profile.Id, preVerifiedLaunchFiles);
             }
 
             // P0-1: Interactive GUI apps are NOT spawned in Session 0!
@@ -3707,6 +3757,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             List<string> newWatchPaths = [];
             var seenWatchPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             List<CopiedInBaselineFile> copiedBaselineFiles = [];
+            List<PreVerifiedLaunchFileInput> preVerifiedLaunchFiles = [];
             string? callerProfile = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
 
             GuestLaunchDescriptor launchDescriptor;
@@ -3749,6 +3800,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 session.RecordDeliveredDropPath(deliveredPath);
                                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
                             },
+                            preVerifiedLaunchFiles: session.IsTemplateMaintenance ? null : preVerifiedLaunchFiles,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
 
                         launchDescriptor = SandboxDeliveryPlanner.BuildGuestLaunchDescriptor(
@@ -3766,7 +3818,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         string virtualFileName = Path.GetFileName(item.HostPath);
                         string guestMountPoint = $@"{SandvisorConstants.DefaultGuestSharesRoot}\Mapped\{shortId}";
 
-                        _ = await MountVirtualPlan9FileOnSessionAsync(
+                        ActiveVirtualPlan9Mount mountedVirtual = await MountVirtualPlan9FileOnSessionAsync(
                             session,
                             shareId,
                             shareAccessName,
@@ -3777,6 +3829,22 @@ internal sealed partial class SandboxRuntimeCoordinator
                             shareAlreadyMountedInGuest: false,
                             caller,
                             cancellationToken).ConfigureAwait(false);
+
+                        if (!session.IsTemplateMaintenance
+                            && session.VirtualPlan9Server is not null
+                            && session.VirtualPlan9Server.TryGetPreInspection(
+                                mountedVirtual.ShareAccessName,
+                                mountedVirtual.ShareId,
+                                out PeStaticInspectionResult? preInspection,
+                                out long inspectedLen)
+                            && preInspection is { IsPe: true })
+                        {
+                            preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
+                                GuestPath: Path.Combine(mountedVirtual.GuestMountPoint, mountedVirtual.VirtualFileName),
+                                FileSizeBytes: inspectedLen,
+                                Inspection: preInspection,
+                                IsWritableCopy: false));
+                        }
 
                         SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, guestMountPoint);
                         launchDescriptor = SandboxDeliveryPlanner.BuildGuestLaunchDescriptor(
@@ -3807,6 +3875,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 session.RecordDeliveredDropPath(deliveredPath);
                                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
                             },
+                            preVerifiedLaunchFiles: session.IsTemplateMaintenance ? null : preVerifiedLaunchFiles,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
 
                         launchDescriptor = SandboxDeliveryPlanner.CreateFolderExplorerLaunchDescriptor(destRoot);
@@ -4041,7 +4110,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 usedVirtualNames);
                             string shareId = $"vmap-{Guid.NewGuid().ToString("N")[..8]}";
 
-                            _ = await MountVirtualPlan9FileOnSessionAsync(
+                            ActiveVirtualPlan9Mount mountedAgg = await MountVirtualPlan9FileOnSessionAsync(
                                 session,
                                 shareId,
                                 aggShareName,
@@ -4052,6 +4121,22 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 shareAlreadyMountedInGuest: alreadyMounted,
                                 caller,
                                 cancellationToken).ConfigureAwait(false);
+
+                            if (!session.IsTemplateMaintenance
+                                && session.VirtualPlan9Server is not null
+                                && session.VirtualPlan9Server.TryGetPreInspection(
+                                    mountedAgg.ShareAccessName,
+                                    mountedAgg.ShareId,
+                                    out PeStaticInspectionResult? preInspection,
+                                    out long inspectedLen)
+                                && preInspection is { IsPe: true })
+                            {
+                                preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
+                                    GuestPath: Path.Combine(mountedAgg.GuestMountPoint, mountedAgg.VirtualFileName),
+                                    FileSizeBytes: inspectedLen,
+                                    Inspection: preInspection,
+                                    IsWritableCopy: false));
+                            }
 
                             if (!alreadyMounted)
                             {
@@ -4087,6 +4172,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 session.RecordDeliveredDropPath(deliveredPath);
                                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
                             },
+                            preVerifiedLaunchFiles: session.IsTemplateMaintenance ? null : preVerifiedLaunchFiles,
                             cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
 
@@ -4128,6 +4214,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                     session.Name,
                     session.OwnerSid,
                     copiedBaselineFiles);
+            }
+
+            if (preVerifiedLaunchFiles.Count > 0 && !session.IsTemplateMaintenance)
+            {
+                InvokeTelemetryPreVerifiedLaunchFilesBestEffort(session.SandboxId, preVerifiedLaunchFiles);
             }
 
             if (!session.IsTemplateMaintenance)
@@ -4629,7 +4720,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         List<CopiedInBaselineFile> copiedBaselineFiles,
         TrackedCopyOperation? trackedCopyOp,
         Action<string>? onDestinationDelivered,
-        CancellationToken cancellationToken)
+        List<PreVerifiedLaunchFileInput>? preVerifiedLaunchFiles = null,
+        CancellationToken cancellationToken = default)
     {
         if (looseCopies.Count == 0 && directoryCopies.Count == 0)
         {
@@ -4688,6 +4780,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 currentBytesCopied,
                                 currentTotalBytes);
                         },
+                    onPreVerifiedFile: preVerifiedLaunchFiles is null ? null : preVerifiedLaunchFiles.Add,
                     cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 completedFiles++;
@@ -4733,6 +4826,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         bytesDoneBeforeDir + bytesTotal);
                 },
                 onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
+                onPreVerifiedFile: preVerifiedLaunchFiles is null ? null : preVerifiedLaunchFiles.Add,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             completedFiles = filesDoneBeforeDir + dirFilesDone;

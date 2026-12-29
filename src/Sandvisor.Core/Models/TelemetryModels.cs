@@ -329,7 +329,8 @@ public sealed record GuestTelemetryBatch(
     IReadOnlyList<TelemetrySecuritySignal>? SecuritySignals = null,
     IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null,
     TelemetryCategoryDropDelta? CategoryDropDelta = null,
-    IReadOnlyList<TelemetryProcessCpuDelta>? ProcessCpuDeltas = null);
+    IReadOnlyList<TelemetryProcessCpuDelta>? ProcessCpuDeltas = null,
+    [property: JsonIgnore] IReadOnlyList<GuestProcessImageSignatureEvent>? ProcessImageSignatures = null);
 
 public sealed record GetProcessIconsRequest(
     string SandboxId,

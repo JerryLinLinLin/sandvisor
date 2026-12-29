@@ -173,6 +173,10 @@ public sealed partial class KernelTelemetryCollector
     private readonly SemaphoreSlim _streamWakeup = new(0, 1);
     private readonly SemaphoreSlim _urgentStreamWakeup = new(0, 1);
     private readonly Lock _cpuSamplerLock = new();
+    private readonly Lock _imageSigWorkerLock = new();
+    private readonly HashSet<ulong> _enqueuedImageSigKeys = [];
+    private GuestImageSignatureWorker? _imageSignatureWorker;
+    private int _imageSigSubscribed;
 
     private readonly RingDeque<TelemetryApiEvent> _apiEvents = new(MaxEventsPerCategory);
     private readonly RingDeque<TelemetrySecuritySignal> _securitySignals = new(MaxSecuritySignalQueueEntries);
@@ -246,6 +250,10 @@ public sealed partial class KernelTelemetryCollector
 
     internal bool HasPendingMemoryArtifactChunks => Volatile.Read(ref _pendingMemoryArtifactChunkCount) > 0;
 
+    internal bool HasPendingImageSignatures => (_imageSignatureWorker?.PendingCompletedCount ?? 0) > 0;
+
+    internal GuestImageSignatureWorker? ImageSignatureWorker => Volatile.Read(ref _imageSignatureWorker);
+
     internal bool IsCorrelatorActive => Volatile.Read(ref _correlatorRunning) != 0;
 
     internal long HookRingDroppedCount => Volatile.Read(ref _hookRingDropped);
@@ -308,6 +316,7 @@ public sealed partial class KernelTelemetryCollector
             _categoryScores.Clear();
             _untrackedStartedServices.Clear();
             _untrackedStartedTasks.Clear();
+            _enqueuedImageSigKeys.Clear();
             _lastPolledSignalSequence = _signalSequence;
             _fileReadDroppedTotal = 0L;
             _fileMutationDroppedTotal = 0L;
@@ -339,6 +348,8 @@ public sealed partial class KernelTelemetryCollector
         {
             _lastCpuSamples.Clear();
         }
+
+        Volatile.Read(ref _imageSignatureWorker)?.ResetForNewSession();
     }
 
     private bool IsImmutableWindowsShellAppProcess(int pid)
@@ -409,8 +420,113 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private void SetAgentDirectory(string rawDirectory) =>
+    private void SetAgentDirectory(string rawDirectory)
+    {
         SetMonitoredDirectory(rawDirectory, ref _agentDirectory, ref _agentDirectoryTail);
+        EnsureImageSignatureSubscription();
+    }
+
+    private void EnsureImageSignatureSubscription()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _imageSigSubscribed, 1, 0) == 0)
+        {
+            TrackedProcessPromoted += OnTrackedProcessPromotedForImageSignature;
+        }
+    }
+
+    private GuestImageSignatureWorker? GetOrCreateImageSignatureWorker()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        GuestImageSignatureWorker? existing = Volatile.Read(ref _imageSignatureWorker);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        lock (_imageSigWorkerLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return null;
+            }
+
+            existing = _imageSignatureWorker;
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            var created = new GuestImageSignatureWorker(SignalStreamWakeup);
+            Volatile.Write(ref _imageSignatureWorker, created);
+            return created;
+        }
+    }
+
+    private void OnTrackedProcessPromotedForImageSignature(int processId, ulong processStartKey)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled || processId <= 4)
+        {
+            return;
+        }
+
+        string? imagePath = null;
+        DateTimeOffset startedAtUtc = DateTimeOffset.UtcNow;
+
+        lock (_stateLock)
+        {
+            ulong instanceKey = processStartKey != 0ul
+                ? processStartKey
+                : (_activeInstanceKeyByPid.TryGetValue(processId, out ulong activeKey)
+                    ? activeKey
+                    : GetSyntheticInstanceKey(processId));
+
+            if (!_processesByInstanceKey.TryGetValue(instanceKey, out TelemetryProcessRecord? rec))
+            {
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(rec.ImagePath))
+            {
+                return;
+            }
+
+            if (_enqueuedImageSigKeys.Count >= MaxTrackedProcesses * 2)
+            {
+                _enqueuedImageSigKeys.Clear();
+            }
+
+            if (!_enqueuedImageSigKeys.Add(instanceKey))
+            {
+                return;
+            }
+
+            imagePath = rec.ImagePath;
+            startedAtUtc = rec.StartedAtUtc;
+        }
+
+        if (!string.IsNullOrWhiteSpace(imagePath))
+        {
+            _ = GetOrCreateImageSignatureWorker()?.Enqueue(processId, processStartKey, imagePath, startedAtUtc);
+        }
+    }
+
+    internal void EnqueueImageSignatureInspectionForTesting(
+        int processId,
+        ulong processStartKey,
+        string imagePath,
+        DateTimeOffset startedAtUtc)
+    {
+        _ = GetOrCreateImageSignatureWorker()?.Enqueue(processId, processStartKey, imagePath, startedAtUtc);
+    }
 
     private void SetMonitoredDirectory(string rawDirectory, ref string? targetDir, ref string? targetTail)
     {
@@ -886,7 +1002,8 @@ public sealed partial class KernelTelemetryCollector
 
         if (!criticalOnly
             && (Volatile.Read(ref _pendingStreamEventsCount) >= StreamFlushBatchSizeThreshold
-                || Volatile.Read(ref _pendingMemoryArtifactChunkCount) > 0))
+                || Volatile.Read(ref _pendingMemoryArtifactChunkCount) > 0
+                || HasPendingImageSignatures))
         {
             return;
         }
@@ -1066,6 +1183,24 @@ public sealed partial class KernelTelemetryCollector
             Dictionary<string, string>? iconsToSend = CollectUnsentIconsLocked();
             bool hasPendingDrops = HasPendingDropDeltaLocked();
 
+            // Compute DyingGasp state BEFORE draining Tag 7 so image signatures and PKCS#7 blobs
+            // are strictly excluded from BOTH criticalOnly AND !criticalOnly DyingGasp frames.
+            bool isDyingGasp = osShutdownDyingGasp
+                || hasCriticalSignal
+                || Volatile.Read(ref _urgentStreamPending) != 0;
+
+            List<GuestProcessImageSignatureEvent>? imageSignaturesToSend = null;
+            if (!isDyingGasp)
+            {
+                GuestImageSignatureWorker? sigWorker = Volatile.Read(ref _imageSignatureWorker);
+                if (sigWorker is { PendingCompletedCount: > 0 })
+                {
+                    imageSignaturesToSend = sigWorker.DrainCompletedBatch(
+                        TelemetryStreamProtocol.MaxImageSignaturesPerBatch,
+                        TelemetryStreamProtocol.MaxImageSignatureCertBytesPerBatch);
+                }
+            }
+
             bool hasAnyPayload = processesToSend.Count > 0
                 || files.Count > 0
                 || registry.Count > 0
@@ -1075,6 +1210,7 @@ public sealed partial class KernelTelemetryCollector
                 || (healthToSend is { Count: > 0 })
                 || (iconsToSend is { Count: > 0 })
                 || (cpuDeltas is { Count: > 0 })
+                || (imageSignaturesToSend is { Count: > 0 })
                 || hasPendingDrops
                 || osShutdownDyingGasp;
 
@@ -1096,7 +1232,7 @@ public sealed partial class KernelTelemetryCollector
                 Volatile.Write(ref _osShutdownDyingGaspPending, 0);
                 Volatile.Write(ref _urgentStreamPending, 0);
             }
-            else if (hasCriticalSignal || Volatile.Read(ref _urgentStreamPending) != 0)
+            else if (isDyingGasp)
             {
                 flags = TelemetryStreamBatchFlags.ContainsCriticalEvents | TelemetryStreamBatchFlags.DyingGasp;
                 Volatile.Write(ref _urgentStreamPending, 0);
@@ -1136,7 +1272,8 @@ public sealed partial class KernelTelemetryCollector
                 SecuritySignals: signalsToSend,
                 HealthMetrics: healthToSend,
                 CategoryDropDelta: dropDelta,
-                ProcessCpuDeltas: cpuDeltas);
+                ProcessCpuDeltas: cpuDeltas,
+                ProcessImageSignatures: imageSignaturesToSend);
             return true;
         }
     }
@@ -1235,6 +1372,9 @@ public sealed partial class KernelTelemetryCollector
 
     private void StartCorrelatorThread()
     {
+        EnsureImageSignatureSubscription();
+        _ = GetOrCreateImageSignatureWorker();
+
         Volatile.Write(ref _correlatorStopRequested, 0);
         Volatile.Write(ref _correlatorRunning, 1);
 
@@ -1250,6 +1390,20 @@ public sealed partial class KernelTelemetryCollector
 
     private void StopCorrelatorThread()
     {
+        if (Interlocked.Exchange(ref _imageSigSubscribed, 0) != 0)
+        {
+            TrackedProcessPromoted -= OnTrackedProcessPromotedForImageSignature;
+        }
+
+        GuestImageSignatureWorker? workerToDispose;
+        lock (_imageSigWorkerLock)
+        {
+            workerToDispose = _imageSignatureWorker;
+            _imageSignatureWorker = null;
+        }
+
+        workerToDispose?.Dispose();
+
         Volatile.Write(ref _correlatorStopRequested, 1);
         WakeCorrelator();
 

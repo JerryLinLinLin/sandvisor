@@ -339,6 +339,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _telemetryCoordinator.FinalizeForensicHoldWithoutOfflineAuditAsync,
             _telemetryCoordinator.FlushDetectionStateForSaveState);
         _runtimeCoordinator.AttachTelemetryCopiedInFilesHook(_telemetryCoordinator.RecordCopiedInFiles);
+        _runtimeCoordinator.AttachTelemetryPreVerifiedLaunchFilesHook(_telemetryCoordinator.RecordPreVerifiedLaunchFiles);
         _runtimeCoordinator.AttachBackgroundDiskMutationHook(InvalidateVhdxSizeCache);
         _storageCoordinator.AttachTelemetryCleanup(_telemetryCoordinator.DeleteSandboxTelemetry);
         _storageCoordinator.AttachTelemetryArchive(_telemetryCoordinator.ArchiveSandboxTelemetry);

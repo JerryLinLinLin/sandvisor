@@ -1,0 +1,159 @@
+using System.Collections.Concurrent;
+using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Detection;
+
+namespace Sandvisor.Service.Orchestration;
+
+internal sealed partial class SandboxTelemetryCoordinator
+{
+    private const int MaxPreVerifiedSignaturesPerSandbox = 512;
+
+    private readonly HostAuthenticodeVerifier _authenticodeVerifier = new();
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, PreVerifiedLaunchFileSignature>> _preVerifiedLaunchSignatures =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ProcessTrustTable> _processTrustTables =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal HostAuthenticodeVerifier AuthenticodeVerifier => _authenticodeVerifier;
+
+    internal ProcessTrustTable GetOrCreateProcessTrustTable(string sandboxId)
+    {
+        string trimmedId = sandboxId.Trim();
+        return _processTrustTables.GetOrAdd(trimmedId, static _ => new ProcessTrustTable());
+    }
+
+    internal bool TryGetProcessTrustTable(string sandboxId, out ProcessTrustTable? trustTable)
+    {
+        trustTable = null;
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return false;
+        }
+
+        return _processTrustTables.TryGetValue(sandboxId.Trim(), out trustTable);
+    }
+
+    /// <summary>
+    /// Verifies pinned Host-side launch files via the shared <see cref="HostAuthenticodeVerifier"/>
+    /// (zero raw <c>LocalSystem</c> path opens) and pre-seeds both per-sandbox signature records
+    /// and the sandbox's <see cref="ProcessTrustTable"/> strictly BEFORE <see cref="RunningSandboxInfo"/>
+    /// is returned and before Slice 0 executes.
+    /// </summary>
+    public void RecordPreVerifiedLaunchFiles(
+        string sandboxId,
+        IReadOnlyList<PreVerifiedLaunchFileInput> files)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || files is null or { Count: 0 }
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        ConcurrentDictionary<string, PreVerifiedLaunchFileSignature> sandboxMap =
+            _preVerifiedLaunchSignatures.GetOrAdd(
+                trimmedId,
+                static _ => new ConcurrentDictionary<string, PreVerifiedLaunchFileSignature>(StringComparer.OrdinalIgnoreCase));
+        ProcessTrustTable trustTable = GetOrCreateProcessTrustTable(trimmedId);
+        DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
+
+        for (int i = 0; i < files.Count; i++)
+        {
+            PreVerifiedLaunchFileInput input = files[i];
+            if (input is null || string.IsNullOrWhiteSpace(input.GuestPath) || input.Inspection is null)
+            {
+                continue;
+            }
+
+            if (!input.Inspection.IsPe)
+            {
+                continue;
+            }
+
+            HostAuthenticodeVerificationResult verified = _authenticodeVerifier.VerifyStaticInspection(input.Inspection);
+            var record = new PreVerifiedLaunchFileSignature(
+                GuestPath: input.GuestPath.Trim(),
+                ExpectedSizeBytes: input.FileSizeBytes,
+                ExpectedAuthentihashSha256Hex: input.Inspection.AuthentihashSha256Hex,
+                IsWritableCopy: input.IsWritableCopy,
+                VerificationResult: verified,
+                VerifiedAtUtc: verifiedAtUtc);
+
+            string normalizedKey = TrustDampingPolicy.NormalizePath(record.GuestPath);
+            if (normalizedKey.Length > 0 && (sandboxMap.Count < MaxPreVerifiedSignaturesPerSandbox || sandboxMap.ContainsKey(normalizedKey)))
+            {
+                sandboxMap[normalizedKey] = record;
+            }
+
+            trustTable.SeedHostVerifiedLaunchFile(record);
+        }
+    }
+
+    /// <summary>
+    /// Verifies a batch of Guest-reported SVE2 Tag 7 image signatures exclusively on the Host,
+    /// updates the sandbox's <see cref="ProcessTrustTable"/>, and returns any synthesized
+    /// high-confidence <c>T1553.002</c> anomaly descriptors.
+    /// </summary>
+    internal IReadOnlyList<SignatureAnomalyDescriptor> IngestGuestImageSignatures(
+        string sandboxId,
+        IReadOnlyList<GuestProcessImageSignatureEvent>? events)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || events is null or { Count: 0 }
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return [];
+        }
+
+        ProcessTrustTable trustTable = GetOrCreateProcessTrustTable(sandboxId);
+        List<SignatureAnomalyDescriptor>? anomalies = null;
+
+        for (int i = 0; i < events.Count; i++)
+        {
+            GuestProcessImageSignatureEvent ev = events[i];
+            HostAuthenticodeVerificationResult verified = _authenticodeVerifier.VerifyGuestEvent(ev);
+            IReadOnlyList<SignatureAnomalyDescriptor> itemAnomalies = trustTable.RecordGuestImageSignature(ev, verified);
+            if (itemAnomalies.Count > 0)
+            {
+                anomalies ??= new List<SignatureAnomalyDescriptor>(itemAnomalies.Count);
+                for (int j = 0; j < itemAnomalies.Count; j++)
+                {
+                    anomalies.Add(itemAnomalies[j]);
+                }
+            }
+        }
+
+        return anomalies ?? (IReadOnlyList<SignatureAnomalyDescriptor>)[];
+    }
+
+    internal IReadOnlyList<PreVerifiedLaunchFileSignature> GetPreVerifiedLaunchSignaturesSnapshot(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || !_preVerifiedLaunchSignatures.TryGetValue(sandboxId.Trim(), out ConcurrentDictionary<string, PreVerifiedLaunchFileSignature>? map)
+            || map.IsEmpty)
+        {
+            return [];
+        }
+
+        return [.. map.Values];
+    }
+
+    internal void ClearPreVerifiedLaunchSignatures(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        _ = _preVerifiedLaunchSignatures.TryRemove(trimmedId, out _);
+        _ = _processTrustTables.TryRemove(trimmedId, out _);
+    }
+}

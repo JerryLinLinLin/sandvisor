@@ -364,6 +364,9 @@ internal sealed partial class SandboxExecCoordinator
                     ErrorCode: IpcErrorCodes.PreconditionFailed);
             }
 
+            PeStaticInspectionResult? singlePreInspection =
+                GuestControlClient.TryInspectPinnedStreamBestEffort(hostFileStream);
+
             await using Stream guestStream = await _guestControlClient
                 .OpenAuthenticatedControlStreamAsync(session.RuntimeVmId, cancellationToken)
                 .ConfigureAwait(false);
@@ -385,6 +388,13 @@ internal sealed partial class SandboxExecCoordinator
                 session.Name,
                 session.OwnerSid,
                 [new CopiedInBaselineFile(writtenGuestPath, bytesWritten, lastWriteUtc, sha256)]);
+            if (singlePreInspection is { IsPe: true })
+            {
+                _telemetryCoordinator.RecordPreVerifiedLaunchFiles(
+                    session.SandboxId,
+                    [new PreVerifiedLaunchFileInput(writtenGuestPath, bytesWritten, singlePreInspection, IsWritableCopy: true)]);
+            }
+
             session.RecordDeliveredDropPath(writtenGuestPath);
 
             long elapsedMs = (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds;
@@ -473,6 +483,8 @@ internal sealed partial class SandboxExecCoordinator
             int filesCopied = 0;
             long bytesTransferred = 0;
             var baselineFiles = new List<CopiedInBaselineFile>(files.Count);
+            var preVerifiedFiles = new List<PreVerifiedLaunchFileInput>();
+            long remainingPreVerifyHashBudget = PeStaticInspector.DefaultSandboxHashBudgetBytes;
             var warnings = new List<string>();
             if (skippedReparse > 0)
             {
@@ -584,6 +596,8 @@ internal sealed partial class SandboxExecCoordinator
                     }
 
                     string guestFilePath = Path.Combine(guestRootPath, relPath);
+                    PeStaticInspectionResult? filePreInspection =
+                        GuestControlClient.TryInspectPinnedStreamBestEffort(fStream, ref remainingPreVerifyHashBudget);
 
                     (string writtenPath, long writtenBytes, string fileSha256) = await _guestControlClient
                         .SendPinnedFileOverStreamWithGuardsAsync(
@@ -600,6 +614,14 @@ internal sealed partial class SandboxExecCoordinator
                     filesCopied++;
                     bytesTransferred += writtenBytes;
                     baselineFiles.Add(new CopiedInBaselineFile(writtenPath, writtenBytes, fLastWriteUtc, fileSha256));
+                    if (filePreInspection is { IsPe: true })
+                    {
+                        preVerifiedFiles.Add(new PreVerifiedLaunchFileInput(
+                            writtenPath,
+                            writtenBytes,
+                            filePreInspection,
+                            IsWritableCopy: true));
+                    }
                 }
             }
             catch
@@ -633,6 +655,13 @@ internal sealed partial class SandboxExecCoordinator
                     session.Name,
                     session.OwnerSid,
                     baselineFiles);
+            }
+
+            if (preVerifiedFiles.Count > 0)
+            {
+                _telemetryCoordinator.RecordPreVerifiedLaunchFiles(
+                    session.SandboxId,
+                    preVerifiedFiles);
             }
 
             session.RecordDeliveredDropPath(guestRootPath);

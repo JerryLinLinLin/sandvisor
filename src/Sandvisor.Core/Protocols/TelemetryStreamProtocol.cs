@@ -74,6 +74,7 @@ public static class TelemetryStreamProtocol
         NetworkStartKeys = 4,
         ProcessCpuDeltas = 5,
         ApiExtensions = 6,
+        ProcessImageSignatures = 7,
     }
 
     public const int ProtocolVersion = 1;
@@ -88,6 +89,10 @@ public static class TelemetryStreamProtocol
     public const int MaxSignalsPerBatch = 4_000;
     public const int MaxHealthMetricsPerBatch = 512;
     public const int MaxIconsPerBatch = 256;
+    public const int MaxImageSignaturesPerBatch = 256;
+    public const int MaxImageSignatureCertBlobBytes = 256 * 1024;
+    public const int MaxImageSignatureCertBytesPerBatch = 512 * 1024;
+    public const int MaxImageSignatureSubBlockBytes = 1024 * 1024;
     public const int MaxMemoryArtifactChunkBytes = 256 * 1024;
     public const int MaxMemoryArtifactFrameBytes = MaxMemoryArtifactChunkBytes + 4096;
     public const int MaxMemoryArtifactTotalBytes = 16 * 1024 * 1024;
@@ -642,12 +647,16 @@ public static class TelemetryStreamProtocol
             }
         }
 
+        IReadOnlyList<GuestProcessImageSignatureEvent>? imageSignatures = batch.ProcessImageSignatures;
+        bool hasImageSignatures = imageSignatures is { Count: > 0 };
+
         int subBlockCount = (hasDropDelta ? 1 : 0)
             + (hasFileExtensions ? 1 : 0)
             + (hasRegistryStartKeys ? 1 : 0)
             + (hasNetworkStartKeys ? 1 : 0)
             + (hasCpuDeltas ? 1 : 0)
-            + (hasApiExtensions ? 1 : 0);
+            + (hasApiExtensions ? 1 : 0)
+            + (hasImageSignatures ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -732,6 +741,98 @@ public static class TelemetryStreamProtocol
                     WriteInt32(body, a.TargetProcessId);
                     WriteUInt16(body, a.AuxPort);
                 }
+            }
+
+            if (hasImageSignatures)
+            {
+                // Write Tag 7 into a temporary PooledBufferWriter so raw length-prefixed PKCS#7 blobs
+                // NEVER touch the 64 KiB string table while short metadata strings are still interned.
+                int sigCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
+                var rawBlobs = new List<byte[]>();
+                var blobIndexByHash = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                int[] blobIndices = new int[sigCount];
+                int totalRawCertBytes = 0;
+
+                for (int i = 0; i < sigCount; i++)
+                {
+                    GuestProcessImageSignatureEvent sig = imageSignatures[i];
+                    byte[]? der = sig.EmbeddedPkcs7Der;
+                    if (der is not { Length: > 0 })
+                    {
+                        blobIndices[i] = -1;
+                        continue;
+                    }
+
+                    if (der.Length > MaxImageSignatureCertBlobBytes)
+                    {
+                        throw new InvalidOperationException(
+                            $"Image signature PKCS#7 blob length {der.Length} exceeds limit {MaxImageSignatureCertBlobBytes}.");
+                    }
+
+                    string? dedupeHash = sig.CertBlobSha256Hex;
+                    if (!string.IsNullOrEmpty(dedupeHash) && blobIndexByHash.TryGetValue(dedupeHash, out int existingIdx))
+                    {
+                        blobIndices[i] = existingIdx;
+                        continue;
+                    }
+
+                    totalRawCertBytes = checked(totalRawCertBytes + der.Length);
+                    if (totalRawCertBytes > MaxImageSignatureCertBytesPerBatch)
+                    {
+                        throw new InvalidOperationException(
+                            $"Image signature batch raw cert bytes {totalRawCertBytes} exceeds limit {MaxImageSignatureCertBytesPerBatch}.");
+                    }
+
+                    int newIdx = rawBlobs.Count;
+                    rawBlobs.Add(der);
+                    if (!string.IsNullOrEmpty(dedupeHash))
+                    {
+                        blobIndexByHash[dedupeHash] = newIdx;
+                    }
+
+                    blobIndices[i] = newIdx;
+                }
+
+                using var sigWriter = new PooledBufferWriter(Math.Max(1024, totalRawCertBytes + (sigCount * 96)));
+                WriteInt32(sigWriter, rawBlobs.Count);
+                for (int i = 0; i < rawBlobs.Count; i++)
+                {
+                    WriteInt32(sigWriter, rawBlobs[i].Length);
+                    WriteRawBytes(sigWriter, rawBlobs[i]);
+                }
+
+                WriteInt32(sigWriter, sigCount);
+                for (int i = 0; i < sigCount; i++)
+                {
+                    GuestProcessImageSignatureEvent sig = imageSignatures[i];
+                    WriteInt32(sigWriter, sig.ProcessId);
+                    WriteUInt64(sigWriter, sig.ProcessStartKey);
+                    WriteInt32(sigWriter, Intern(sig.ImagePath));
+                    WriteInt64(sigWriter, sig.FileSizeBytes);
+                    WriteUInt32(sigWriter, sig.TimeDateStamp);
+                    WriteUInt32(sigWriter, sig.SizeOfImage);
+                    WriteUInt32(sigWriter, sig.CheckSum);
+                    WriteByte(sigWriter, (byte)sig.LiveHeaderState);
+                    WriteUInt32(sigWriter, (uint)sig.StaticFlags);
+                    WriteByte(sigWriter, (byte)sig.Marker);
+                    WriteInt32(sigWriter, Intern(sig.AuthentihashSha256Hex));
+                    WriteInt32(sigWriter, Intern(sig.CertBlobSha256Hex));
+                    WriteInt32(sigWriter, blobIndices[i]);
+                    WriteInt32(sigWriter, Intern(sig.CompanyName));
+                    WriteInt32(sigWriter, Intern(sig.ProductName));
+                    WriteInt32(sigWriter, Intern(sig.OriginalFileName));
+                    WriteInt64(sigWriter, sig.ObservedAtUtc.UtcTicks);
+                }
+
+                if (sigWriter.WrittenCount > MaxImageSignatureSubBlockBytes)
+                {
+                    throw new InvalidOperationException(
+                        $"Encoded ProcessImageSignatures sub-block size {sigWriter.WrittenCount} exceeds limit {MaxImageSignatureSubBlockBytes}.");
+                }
+
+                WriteByte(body, (byte)ExtensionSubBlockKind.ProcessImageSignatures);
+                WriteInt32(body, sigWriter.WrittenCount);
+                WriteRawBytes(body, sigWriter.WrittenSpan);
             }
         }
 
@@ -952,6 +1053,7 @@ public static class TelemetryStreamProtocol
 
         TelemetryCategoryDropDelta? categoryDropDelta = null;
         List<TelemetryProcessCpuDelta>? cpuDeltas = null;
+        List<GuestProcessImageSignatureEvent>? imageSignatures = null;
 
         if (!reader.IsAtEnd)
         {
@@ -1083,6 +1185,93 @@ public static class TelemetryStreamProtocol
                         break;
                     }
 
+                    case ExtensionSubBlockKind.ProcessImageSignatures:
+                    {
+                        if (subLength > MaxImageSignatureSubBlockBytes)
+                        {
+                            throw new InvalidDataException(
+                                $"Telemetry stream ProcessImageSignatures sub-block size {subLength} exceeds limit {MaxImageSignatureSubBlockBytes}.");
+                        }
+
+                        int blobCount = subReader.ReadBoundedCount(MaxImageSignaturesPerBatch, "image_signature_cert_blobs");
+                        byte[][] certBlobs = blobCount == 0 ? [] : new byte[blobCount][];
+                        int totalRawCertBytes = 0;
+                        for (int i = 0; i < blobCount; i++)
+                        {
+                            int blobLen = subReader.ReadBoundedCount(
+                                MaxImageSignatureCertBlobBytes,
+                                "image_signature_cert_blob_length");
+                            if (blobLen <= 0)
+                            {
+                                throw new InvalidDataException("Empty PKCS#7 cert blob in ProcessImageSignatures.");
+                            }
+
+                            totalRawCertBytes = checked(totalRawCertBytes + blobLen);
+                            if (totalRawCertBytes > MaxImageSignatureCertBytesPerBatch)
+                            {
+                                throw new InvalidDataException(
+                                    $"Telemetry stream ProcessImageSignatures raw cert bytes {totalRawCertBytes} exceeds limit {MaxImageSignatureCertBytesPerBatch}.");
+                            }
+
+                            certBlobs[i] = subReader.ReadBytes(blobLen).ToArray();
+                        }
+
+                        int sigCount = subReader.ReadBoundedCount(MaxImageSignaturesPerBatch, "image_signatures");
+                        imageSignatures = sigCount == 0 ? null : new List<GuestProcessImageSignatureEvent>(sigCount);
+                        for (int i = 0; i < sigCount; i++)
+                        {
+                            int pid = subReader.ReadInt32();
+                            ulong startKey = subReader.ReadUInt64();
+                            string imagePath = ResolveRequired(subReader.ReadInt32());
+                            long fileSize = subReader.ReadInt64();
+                            uint timeDateStamp = subReader.ReadUInt32();
+                            uint sizeOfImage = subReader.ReadUInt32();
+                            uint checkSum = subReader.ReadUInt32();
+                            var liveState = (GuestImageHeaderMatchState)subReader.ReadByte();
+                            var staticFlags = (PeStaticAnomalies)subReader.ReadUInt32();
+                            var marker = (PeInstallerRuntimeMarker)subReader.ReadByte();
+                            string? authentihash = ResolveNullable(subReader.ReadInt32());
+                            string? certBlobHash = ResolveNullable(subReader.ReadInt32());
+                            int blobIdx = subReader.ReadInt32();
+                            byte[]? certBlob = null;
+                            if (blobIdx != -1)
+                            {
+                                if ((uint)blobIdx >= (uint)certBlobs.Length)
+                                {
+                                    throw new InvalidDataException($"Invalid image signature cert blob index {blobIdx}.");
+                                }
+
+                                certBlob = certBlobs[blobIdx];
+                            }
+
+                            string? companyName = ResolveNullable(subReader.ReadInt32());
+                            string? productName = ResolveNullable(subReader.ReadInt32());
+                            string? originalFileName = ResolveNullable(subReader.ReadInt32());
+                            DateTimeOffset observedAt = FromUtcTicksClamped(subReader.ReadInt64());
+
+                            imageSignatures!.Add(new GuestProcessImageSignatureEvent(
+                                ProcessId: pid,
+                                ProcessStartKey: startKey,
+                                ImagePath: imagePath,
+                                FileSizeBytes: fileSize,
+                                TimeDateStamp: timeDateStamp,
+                                SizeOfImage: sizeOfImage,
+                                CheckSum: checkSum,
+                                LiveHeaderState: liveState,
+                                StaticFlags: staticFlags,
+                                Marker: marker,
+                                AuthentihashSha256Hex: authentihash,
+                                CertBlobSha256Hex: certBlobHash,
+                                EmbeddedPkcs7Der: certBlob,
+                                CompanyName: companyName,
+                                ProductName: productName,
+                                OriginalFileName: originalFileName,
+                                ObservedAtUtc: observedAt));
+                        }
+
+                        break;
+                    }
+
                     default:
                         // Forward-compatible: skip unrecognized sub-block kinds.
                         break;
@@ -1103,7 +1292,8 @@ public static class TelemetryStreamProtocol
             signals,
             health,
             categoryDropDelta,
-            cpuDeltas);
+            cpuDeltas,
+            imageSignatures);
 
         return (batch, flags);
     }
