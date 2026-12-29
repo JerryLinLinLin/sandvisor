@@ -1507,6 +1507,7 @@ public sealed partial class Loc : INotifyPropertyChanged
     public string NavGroupWorkspace => GetApp("Nav.GroupWorkspace");
     public string NavGroupEnvironment => GetApp("Nav.GroupEnvironment");
     public string NavGroupRecords => GetApp("Nav.GroupRecords");
+    public string AppsHeaderDesc => GetApp("Apps.HeaderDesc");
     public string AppsFilterAllTemplates => GetApp("Apps.FilterAllTemplates");
     public string AppsSearchPlaceholder => GetApp("Apps.SearchPlaceholder");
     public string AppsAddAppButton => GetApp("Apps.AddAppButton");

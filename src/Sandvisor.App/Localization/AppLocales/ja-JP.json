@@ -1551,6 +1551,7 @@
   "Nav.GroupWorkspace": "ワークスペース",
   "Nav.GroupEnvironment": "環境",
   "Nav.GroupRecords": "記録",
+  "Apps.HeaderDesc": "独立したサンドボックスでアプリをすぐ起動でき、一時利用、永続保存、分離された多重起動に対応します",
   "Apps.FilterAllFormat": "すべて ({0})",
   "Apps.FilterRunningFormat": "実行中 ({0})",
   "Apps.FilterAllTemplates": "すべてのテンプレート",

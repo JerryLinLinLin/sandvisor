@@ -496,6 +496,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
     [NotifyPropertyChangedFor(nameof(ShowAllHiddenEmptyState))]
     [NotifyPropertyChangedFor(nameof(ShowToolbarFilters))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRow))]
     [NotifyPropertyChangedFor(nameof(ShowSearchEmptyState))]
     [NotifyPropertyChangedFor(nameof(ShowAppsGrid))]
     [NotifyPropertyChangedFor(nameof(FilterAllText))]
@@ -503,6 +504,7 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasHiddenApps))]
+    [NotifyPropertyChangedFor(nameof(ShowToolbarRow))]
     [NotifyPropertyChangedFor(nameof(ShowEmptyState))]
     [NotifyPropertyChangedFor(nameof(ShowAllHiddenEmptyState))]
     [NotifyPropertyChangedFor(nameof(HiddenAppsButtonTooltip))]
@@ -536,6 +538,8 @@ public sealed partial class AppsViewModel : ObservableObject, IDisposable
     public bool HasHiddenApps => HiddenAppsCount > 0;
 
     public bool ShowToolbarFilters => TotalAppsCount > 0;
+
+    public bool ShowToolbarRow => ShowToolbarFilters || HasHiddenApps;
 
     public bool ShowEmptyState => TotalAppsCount == 0 && HiddenAppsCount == 0;
 

@@ -8,15 +8,47 @@
              x:DataType="vm:AppsViewModel">
 
   <Panel VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
-    <Grid RowDefinitions="Auto,*" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+    <Grid RowDefinitions="Auto,Auto,*" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
 
-    <!-- QUIET TOP TOOLBAR (Option B: SegTrack Filter Left + Responsive Search / Template / Conditional Hidden / Add App Right) -->
-    <Grid Grid.Row="0" Margin="32,24,32,0" ColumnSpacing="6">
+    <!-- TOP HEADER: Feature Subtitle + Compact Primary CTA (Aligned With Templates & Base Images) -->
+    <Grid x:Name="AppsHeaderRow"
+          Grid.Row="0"
+          Margin="32,26,32,0"
+          ColumnDefinitions="*,Auto">
+      <TextBlock x:Name="AppsHeaderSubtitle"
+                 Grid.Column="0"
+                 FontSize="13"
+                 Foreground="{DynamicResource InkSecondaryBrush}"
+                 Text="{Binding AppsHeaderDesc, Source={x:Static loc:Loc.Instance}}"
+                 TextWrapping="Wrap"
+                 Margin="0,0,16,0"
+                 VerticalAlignment="Center" />
+
+      <Button x:Name="AppsAddButton"
+              Grid.Column="1"
+              Classes="BtnPrimary Compact"
+              VerticalAlignment="Center"
+              IsEnabled="{Binding CanAddApps}"
+              ToolTip.ShowOnDisabled="True"
+              ToolTip.Tip="{Binding AddAppsDisabledTooltip}"
+              Command="{Binding OpenAddAppWizardCommand}">
+        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+          <controls:SvgIcon Kind="Plus" IconSize="13" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding AppsAddAppButton, Source={x:Static loc:Loc.Instance}}"
+                     VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+    </Grid>
+
+    <!-- QUIET FILTER & SEARCH TOOLBAR (Collapses Cleanly When Both Visible & Hidden Lists Are Empty) -->
+    <Grid x:Name="AppsToolbarRow"
+          Grid.Row="1"
+          Margin="32,14,32,0"
+          IsVisible="{Binding ShowToolbarRow}">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="Auto" />
-        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="*" MinWidth="12" />
         <ColumnDefinition Width="100*" MaxWidth="204" />
-        <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="Auto" />
         <ColumnDefinition Width="Auto" />
       </Grid.ColumnDefinitions>
@@ -63,6 +95,7 @@
                 Classes="SelectField"
                 MinWidth="76"
                 MaxWidth="120"
+                Margin="6,0,0,0"
                 VerticalAlignment="Center"
                 IsVisible="{Binding ShowTemplateFilterDropdown}"
                 ItemsSource="{Binding TemplateFilterOptions}"
@@ -79,6 +112,7 @@
               Grid.Column="4"
               Classes="AppsHiddenBtn"
               Classes.Active="{Binding IsHiddenAppsPopoverOpen}"
+              Margin="6,0,0,0"
               VerticalAlignment="Center"
               IsVisible="{Binding HasHiddenApps}"
               ToolTip.Tip="{Binding HiddenAppsButtonTooltip}"
@@ -95,25 +129,10 @@
                      VerticalAlignment="Center" />
         </StackPanel>
       </Button>
-
-      <Button x:Name="AppsAddButton"
-              Grid.Column="5"
-              Classes="BtnPrimary"
-              VerticalAlignment="Center"
-              IsEnabled="{Binding CanAddApps}"
-              ToolTip.ShowOnDisabled="True"
-              ToolTip.Tip="{Binding AddAppsDisabledTooltip}"
-              Command="{Binding OpenAddAppWizardCommand}">
-        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-          <controls:SvgIcon Kind="Plus" IconSize="14" VerticalAlignment="Center" />
-          <TextBlock Text="{Binding AppsAddAppButton, Source={x:Static loc:Loc.Instance}}"
-                     VerticalAlignment="Center" />
-        </StackPanel>
-      </Button>
     </Grid>
 
     <!-- MAIN STAGE CONTENT (Vertically Centered Empty States OR Scrollable Option B Apps Grid) -->
-    <Panel Grid.Row="1">
+    <Panel Grid.Row="2">
 
       <!-- EMPTY STATE WHEN NO APPS EXIST OR ARE INSTALLING (Truly Centered, No Duplicate CTA Button) -->
       <StackPanel x:Name="AppsEmptyState"
@@ -474,22 +493,25 @@
         </ItemsControl>
       </ScrollViewer>
     </Panel>
-    </Grid>
+    <!-- OPTION B: FLOATING HIDDEN APPS POPOVER (Full-View Click-Outside Scrim + Row-Anchored Compact Restore Card) -->
+    <Border Grid.Row="0"
+            Grid.RowSpan="3"
+            Background="Transparent"
+            IsVisible="{Binding IsHiddenAppsPopoverOpen}"
+            ZIndex="40"
+            PointerPressed="OnHiddenPopoverBackdropPointerPressed" />
 
-    <!-- OPTION B: FLOATING HIDDEN APPS POPOVER (Click-Outside Scrim + Compact Restore Card) -->
     <Panel x:Name="AppsHiddenPopoverOverlay"
            Classes="AppsHiddenPopoverOverlay"
+           Grid.Row="2"
+           HorizontalAlignment="Right"
+           VerticalAlignment="Top"
+           Margin="0,6,32,0"
            IsVisible="{Binding IsHiddenAppsPopoverOpen}"
-           ZIndex="40">
-      <Border Background="Transparent"
-              PointerPressed="OnHiddenPopoverBackdropPointerPressed" />
-
+           ZIndex="41">
       <Border x:Name="AppsHiddenPopoverCard"
               Classes="AppsHiddenPopoverCard"
-              Width="304"
-              HorizontalAlignment="Right"
-              VerticalAlignment="Top"
-              Margin="0,62,32,0">
+              Width="304">
         <Grid RowDefinitions="Auto,*">
           <Border Grid.Row="0"
                   Padding="14,10,10,10"
@@ -590,5 +612,6 @@
         </Grid>
       </Border>
     </Panel>
+    </Grid>
   </Panel>
 </UserControl>

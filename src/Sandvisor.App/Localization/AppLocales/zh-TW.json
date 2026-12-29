@@ -1551,6 +1551,7 @@
   "Nav.GroupWorkspace": "工作區",
   "Nav.GroupEnvironment": "環境",
   "Nav.GroupRecords": "紀錄",
+  "Apps.HeaderDesc": "在獨立沙盒中一鍵啟動常用軟體，支援暫時無痕、持久保存與隔離多開",
   "Apps.FilterAllFormat": "全部 ({0})",
   "Apps.FilterRunningFormat": "執行中 ({0})",
   "Apps.FilterAllTemplates": "全部範本",

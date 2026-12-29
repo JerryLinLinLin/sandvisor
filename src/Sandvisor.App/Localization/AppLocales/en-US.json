@@ -1551,6 +1551,7 @@
   "Nav.GroupWorkspace": "Workspace",
   "Nav.GroupEnvironment": "Environment",
   "Nav.GroupRecords": "Records",
+  "Apps.HeaderDesc": "Launch apps directly in isolated sandboxes with temporary, persistent, or multi-instance sessions",
   "Apps.FilterAllFormat": "All ({0})",
   "Apps.FilterRunningFormat": "Running ({0})",
   "Apps.FilterAllTemplates": "All templates",
