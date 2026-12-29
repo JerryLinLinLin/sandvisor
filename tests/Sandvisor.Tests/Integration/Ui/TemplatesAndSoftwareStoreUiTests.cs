@@ -2747,7 +2747,7 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
 
         using var rail = new RecordingRailSessionController();
         using var viewModel = new MainViewModel(backend, rail, softwareCatalog: isolatedCatalog);
-        viewModel.TemplateSoftwareModal.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(35), TimeSpan.FromMilliseconds(70));
+        viewModel.TemplateSoftwareModal.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(120), TimeSpan.FromMilliseconds(80));
 
         var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false);
         window.Show();
@@ -2765,13 +2765,18 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             // 1. Slow refresh on empty Inventory -> suppresses empty state, shows 4-row skeleton, then clears cleanly.
             inventoryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             Task refreshTask = viewModel.TemplateSoftwareModal.RefreshInventoryFromVmCommand.ExecuteAsync(null);
-            PumpUi(window);
             Assert.True(viewModel.TemplateSoftwareModal.IsInventoryRefreshPending);
             Assert.False(viewModel.TemplateSoftwareModal.ShowInventoryEmptyState);
             Assert.False(viewModel.TemplateSoftwareModal.ShowInventorySkeleton);
-
-            await Task.Delay(75);
             PumpUi(window);
+
+            DateTimeOffset invDeadline = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (!viewModel.TemplateSoftwareModal.ShowInventorySkeleton && DateTimeOffset.UtcNow < invDeadline)
+            {
+                await Task.Delay(20);
+                PumpUi(window);
+            }
+
             Assert.True(viewModel.TemplateSoftwareModal.ShowInventorySkeleton);
             Assert.True(modalView.FindControl<StackPanel>("InventoryRefreshSkeleton")!.IsVisible);
 
@@ -2811,7 +2816,6 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
                 isManualApp: false,
                 isBuiltInApp: false,
                 willFetchManifest: true);
-            PumpUi(window);
             Assert.True(viewModel.TemplateSoftwareModal.IsDetailDrawerOpen);
             Assert.True(drawer.IsLoading);
             Assert.True(drawer.IsLoadingPending);
@@ -2820,9 +2824,15 @@ public sealed class TemplatesAndSoftwareStoreUiTests : AvaloniaUiTestBase
             Assert.False(drawer.ShowMetadataSection);
             Assert.False(drawer.ShowReleaseNotesSection);
             Assert.False(drawer.ShowTagsSection);
-
-            await Task.Delay(75);
             PumpUi(window);
+
+            DateTimeOffset drawerDeadline = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (!drawer.ShowLoadingSkeleton && DateTimeOffset.UtcNow < drawerDeadline)
+            {
+                await Task.Delay(20);
+                PumpUi(window);
+            }
+
             Assert.True(drawer.ShowLoadingSkeleton);
             Assert.False(drawer.ShowMetadataSection);
             Assert.True(modalView.FindControl<StackPanel>("DetailDrawerSkeleton")!.IsVisible);

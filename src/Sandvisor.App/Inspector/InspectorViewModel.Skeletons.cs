@@ -83,7 +83,7 @@ public sealed partial class InspectorViewModel
 
     public bool IsOverviewPending => _overviewSkeletonGate.IsPending;
 
-    public bool ShowOverviewSkeleton => HasNoSandboxes && _overviewSkeletonGate.IsSkeletonVisible;
+    public bool ShowOverviewSkeleton => IsOverviewMode && _overviewSkeletonGate.IsSkeletonVisible;
 
     public bool ShowEmptySandboxesState => HasNoSandboxes && !IsOverviewPending;
 
@@ -101,7 +101,6 @@ public sealed partial class InspectorViewModel
 
     public bool ShowAnalysisSkeleton => HasSelectedSandbox
         && IsMonitoringEnabled
-        && !ShowAnalysisActive
         && !ShowAnalysisLegacyUnscored
         && (_summarySkeletonGate.IsSkeletonVisible || _analysisSkeletonGate.IsSkeletonVisible);
 
@@ -110,7 +109,6 @@ public sealed partial class InspectorViewModel
     public bool IsReportPending => IsSummaryPending || _reportSkeletonGate.IsPending;
 
     public bool ShowReportSkeleton => HasSelectedSandbox
-        && !HasReadyReport
         && (_summarySkeletonGate.IsSkeletonVisible || _reportSkeletonGate.IsSkeletonVisible);
 
     // ---------- Timeline ----------
@@ -177,6 +175,7 @@ public sealed partial class InspectorViewModel
     {
         OnPropertyChanged(nameof(IsOverviewPending));
         OnPropertyChanged(nameof(ShowOverviewSkeleton));
+        OnPropertyChanged(nameof(ShowOverviewStage));
         OnPropertyChanged(nameof(ShowEmptySandboxesState));
     }
 
@@ -195,6 +194,7 @@ public sealed partial class InspectorViewModel
     {
         OnPropertyChanged(nameof(IsAnalysisPending));
         OnPropertyChanged(nameof(ShowAnalysisSkeleton));
+        OnPropertyChanged(nameof(ShowAnalysisActive));
         OnPropertyChanged(nameof(ShowAnalysisWaitingData));
     }
 
@@ -202,6 +202,7 @@ public sealed partial class InspectorViewModel
     {
         OnPropertyChanged(nameof(IsReportPending));
         OnPropertyChanged(nameof(ShowReportSkeleton));
+        OnPropertyChanged(nameof(ShowReportReady));
         OnPropertyChanged(nameof(ShowReportWaitingInterim));
         OnPropertyChanged(nameof(ShowReportWaitingPersistent));
     }

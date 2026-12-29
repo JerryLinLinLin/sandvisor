@@ -1812,16 +1812,24 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             return;
         }
 
-        IsOverviewMode = false;
+        // Update SelectedSandbox and start RefreshTelemetryAsync (arming _summarySkeletonGate)
+        // BEFORE switching out of Overview mode so Detail views never mount against a stale sandbox.
+        _suppressSelectionFetch = true;
+        try
+        {
+            if (!ReferenceEquals(SelectedSandbox, match))
+            {
+                SelectedSandbox = match;
+            }
+        }
+        finally
+        {
+            _suppressSelectionFetch = false;
+        }
 
-        if (ReferenceEquals(SelectedSandbox, match))
-        {
-            _ = RefreshTelemetryAsync();
-        }
-        else
-        {
-            SelectedSandbox = match;
-        }
+        _ = RefreshTelemetryAsync();
+        IsOverviewMode = false;
+        _overviewSkeletonGate.Reset();
     }
 
     public async Task RefreshTelemetryAsync(CancellationToken cancellationToken = default)

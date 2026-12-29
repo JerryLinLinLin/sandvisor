@@ -6362,7 +6362,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                     CitedFindingIds: ["f-gen-1"],
                     RecommendedActions: ["Inspect startup entry."])));
 
-        bool hideInitialSandboxesForColdOverview = true;
         TaskCompletionSource? overviewGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource? summaryGate = null;
         TaskCompletionSource? analysisGate = null;
@@ -6373,16 +6372,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
         backend.CustomHandler = async (req, ct) =>
         {
-            if (req.Command == IpcCommands.GetStatus && hideInitialSandboxesForColdOverview)
-            {
-                return new IpcResponse(
-                    req.RequestId,
-                    Success: true,
-                    State: seed with { Sandboxes = [] },
-                    RunningSandboxes: [],
-                    HostGpus: []);
-            }
-
             TaskCompletionSource? activeGate = req.Command switch
             {
                 IpcCommands.GetTelemetryOverview => overviewGate,
@@ -6415,15 +6404,20 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.RefreshStateAsync();
             PumpUi(window);
 
-            // 1. Cold Overview load (0 live sandboxes while GetTelemetryOverview is in flight):
-            //    suppresses empty state immediately, does not flash skeleton before 120ms, then reveals skeleton.
+            // 1. Cold Overview load EVEN WHEN Sandboxes.Count > 0 (hydrated from state.json at startup):
+            //    gates until GetTelemetryOverview finishes, does not flash skeleton before 120ms, suppresses
+            //    ShowOverviewStage so InspectorOverviewView doesn't synchronously freeze on partial data, then shows skeleton.
+            Assert.NotEmpty(viewModel.Inspector.Sandboxes);
             viewModel.NavigateInspectorCommand.Execute(null);
             Assert.True(viewModel.Inspector.IsOverviewPending);
+            Assert.False(viewModel.Inspector.ShowOverviewStage);
             Assert.False(viewModel.Inspector.ShowEmptySandboxesState);
             Assert.False(viewModel.Inspector.ShowOverviewSkeleton);
             PumpUi(window);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            Assert.False(inspectorView.IsSet(Visual.OpacityProperty));
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorOverviewView>());
             await WaitUntilAsync(() => viewModel.Inspector.ShowOverviewSkeleton, window);
             ScrollViewer overviewSkeleton = Assert.IsType<ScrollViewer>(inspectorView.FindControl<ScrollViewer>("InspectorOverviewSkeleton"));
             Assert.True(overviewSkeleton.IsVisible);
@@ -6436,11 +6430,9 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
             PumpUi(window);
 
-            // Complete Overview load + hydrate sandboxes -> ONLY InspectorOverviewView mounts; all 6 detail tabs, graph, drawer, filter stay 0!
-            hideInitialSandboxesForColdOverview = false;
+            // Complete Overview load -> ONLY InspectorOverviewView mounts; all 6 detail tabs, graph, drawer, filter stay 0!
             overviewGate.TrySetResult();
             overviewGate = null;
-            await viewModel.RefreshStateAsync();
             await WaitUntilAsync(() => !viewModel.Inspector.ShowOverviewSkeleton && viewModel.Inspector.ShowOverviewStage, window);
 
             Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorOverviewView>());
@@ -6454,9 +6446,16 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorDetailDrawerView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorFilterDialogView>());
 
-            // 1b. Imperative shared ContextMenu on stopped Overview specimen allocates lazily on right-click,
-            //     executes Open command cleanly, closes, and releases on detach.
+            // 1b. SpecimenMicroMetricsControl replaces 45-control per-card template; zero eager SpecimenInlineRename TextBoxes
+            //     exist on resting cards, and shared ContextMenu opens/executes cleanly.
             InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(inspectorView);
+            Assert.Equal(
+                viewModel.Inspector.RunningOverviewSandboxes.Count + viewModel.Inspector.StoppedOverviewSandboxes.Count,
+                overviewView.GetVisualDescendants().OfType<SpecimenMicroMetricsControl>().Count());
+            Assert.DoesNotContain(
+                overviewView.GetVisualDescendants().OfType<TextBox>(),
+                static tb => tb.Classes.Contains("SpecimenInlineRename"));
+
             Assert.Null(overviewView.ActiveContextMenuForTesting);
             Button stoppedSpecimenButton = Assert.IsType<Button>(
                 overviewView.GetVisualDescendants()
@@ -6477,11 +6476,14 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.True(viewModel.Inspector.IsOverviewMode);
 
-            // 2. Drill into sandbox while Summary + Analysis are slow -> mounts ONLY Analysis tab and shows Analysis skeleton.
+            // 2. Drill into sandbox while Summary + Analysis are slow -> arms _summarySkeletonGate BEFORE leaving Overview
+            //    (zero WaitingData flash), mounts ONLY Analysis tab, and shows Analysis skeleton.
             summaryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             analysisGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             InspectorSandboxOption reviewOpt = Assert.Single(viewModel.Inspector.Sandboxes, s => s.SandboxId == ReviewSandboxId);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(reviewOpt);
+            Assert.True(viewModel.Inspector.IsSummaryPending);
+            Assert.False(viewModel.Inspector.ShowAnalysisWaitingData);
             PumpUi(window);
 
             Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorAnalysisView>());
@@ -6652,29 +6654,60 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Empty(viewModel.Inspector.PagedRegistry);
             Assert.False(viewModel.Inspector.ShowActiveTableSkeleton);
 
-            // 10. Deep-link OpenSelectedInInspector from outside Inspector pre-selects detail mode BEFORE mounting InspectorView
-            //     so InspectorOverviewView is NEVER unnecessarily mounted; and settled Opacity == 1.0 with Animations ON and OFF.
+            // 9b. Return visit to Overview after _hasLoadedOverviewOnce == true (with _hasAttemptedOverviewLoad reset by
+            //     ReleaseTransientData on leave) MUST NOT blank out cached cards or re-trigger Overview skeleton!
             viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+            PumpUi(window);
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+
+            overviewGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.IsOverviewPending);
+            Assert.False(viewModel.Inspector.ShowOverviewSkeleton);
+            Assert.True(viewModel.Inspector.ShowOverviewStage);
+            Assert.Single(FindSingleDescendant<InspectorView>(window).GetVisualDescendants().OfType<InspectorOverviewView>());
+            overviewGate.TrySetResult();
+            overviewGate = null;
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
+
+            // 10. Deep-link OpenSelectedInInspector from outside Inspector pre-selects detail mode BEFORE mounting InspectorView
+            //     so InspectorOverviewView is NEVER unnecessarily mounted; CompositionVisual transition never sets Visual.OpacityProperty.
             viewModel.Sandboxes.SelectSandboxById(ReviewSandboxId);
             viewModel.Sandboxes.OpenSelectedInInspectorCommand.Execute(null);
             await WaitUntilAsync(() => viewModel.Inspector.ShowDetailStage, window);
-            AvaloniaHeadlessPlatform.ForceRenderTimerTick(1);
-            await Task.Delay(200);
-            AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
             PumpUi(window);
             InspectorView reenteredView = FindSingleDescendant<InspectorView>(window);
             Assert.Empty(reenteredView.GetVisualDescendants().OfType<InspectorOverviewView>());
             Assert.Single(reenteredView.GetVisualDescendants().OfType<InspectorEventsView>());
+            Assert.False(reenteredView.IsSet(Visual.OpacityProperty));
             Assert.Equal(1.0, reenteredView.Opacity, precision: 2);
+
+            // Rapid top-level page switches (Sandboxes <-> Apps <-> Home) must never leave Visual.OpacityProperty set as LocalValue.
+            viewModel.NavigateSandboxesCommand.Execute(null);
+            PumpUi(window);
+            SandboxesView rapidSandboxes = FindSingleDescendant<SandboxesView>(window);
+            Assert.False(rapidSandboxes.IsSet(Visual.OpacityProperty));
+            Assert.Equal(1.0, rapidSandboxes.Opacity, precision: 2);
+            viewModel.NavigateAppsCommand.Execute(null);
+            PumpUi(window);
+            AppsView rapidApps = FindSingleDescendant<AppsView>(window);
+            Assert.False(rapidApps.IsSet(Visual.OpacityProperty));
+            Assert.Equal(1.0, rapidApps.Opacity, precision: 2);
+            viewModel.NavigateHomeCommand.Execute(null);
+            PumpUi(window);
 
             viewModel.Settings.EnableAnimations = false;
             PumpUi(window);
             Assert.Contains("NoAnimations", window.Classes);
-            viewModel.NavigateHomeCommand.Execute(null);
-            PumpUi(window);
             viewModel.NavigateInspectorCommand.Execute(null);
             await WaitUntilAsync(() => viewModel.Inspector.ShowDetailStage, window);
             InspectorView noAnimView = FindSingleDescendant<InspectorView>(window);
+            Assert.False(noAnimView.IsSet(Visual.OpacityProperty));
             Assert.Equal(1.0, noAnimView.Opacity, precision: 2);
         }
         finally

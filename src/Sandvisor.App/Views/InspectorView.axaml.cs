@@ -196,9 +196,11 @@ public sealed partial class InspectorView : UserControl
         if (enteredOverview && allowStageAnimation)
         {
             _tabTransitionRunner.Cancel();
+            // Cold Overview reveal after initial IPC shares MainWindow's outer PageEntrance slide;
+            // use a pure opacity fade (0px shift) so nested glides never double-stack.
             EntranceTransitionKind kind = returnedFromDetail
                 ? EntranceTransitionKind.StageReturn
-                : EntranceTransitionKind.PageEntrance;
+                : EntranceTransitionKind.SubTabFade;
             _stageTransitionRunner.Run(OverviewViewHost, kind, () => vm.IsAnimationEnabled);
             return;
         }

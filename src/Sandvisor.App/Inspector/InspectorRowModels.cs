@@ -318,12 +318,15 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowNameText))]
+    [NotifyPropertyChangedFor(nameof(RenameEditorTarget))]
     public partial bool IsRenaming { get; set; }
 
     [ObservableProperty]
     public partial string RenameDraftText { get; set; } = string.Empty;
 
     public bool ShowNameText => !IsRenaming;
+
+    public InspectorSandboxOption? RenameEditorTarget => IsRenaming ? this : null;
 
     public bool CanRenameArchived => IsArchived && !IsRunning;
 

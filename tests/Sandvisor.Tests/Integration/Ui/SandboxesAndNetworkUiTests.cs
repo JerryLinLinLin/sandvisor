@@ -2710,7 +2710,7 @@ public sealed class SandboxesAndNetworkUiTests : AvaloniaUiTestBase
                 window2.Close();
             }
 
-            // 6. Verify all 6 primary underline tabs transition cleanly with settled Opacity == 1.0 on TabStatusPanel (#137 motion compatibility).
+            // 6. Verify all 6 primary underline tabs transition cleanly via CompositionVisual without touching Visual.OpacityProperty.
             foreach (Action selectTab in new Action[]
             {
                 () => viewModel.Sandboxes.SelectTabGeneralCommand.Execute(null),
@@ -2725,11 +2725,9 @@ public sealed class SandboxesAndNetworkUiTests : AvaloniaUiTestBase
                 PumpUi(window);
             }
 
-            AvaloniaHeadlessPlatform.ForceRenderTimerTick(1);
-            await Task.Delay(170);
-            AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
-            PumpUi(window);
-            Assert.Equal(1.0, sandboxesView.FindControl<StackPanel>("TabStatusPanel")!.Opacity, precision: 2);
+            StackPanel statusTabPanel = sandboxesView.FindControl<StackPanel>("TabStatusPanel")!;
+            Assert.False(statusTabPanel.IsSet(Visual.OpacityProperty));
+            Assert.Equal(1.0, statusTabPanel.Opacity, precision: 2);
         }
         finally
         {
