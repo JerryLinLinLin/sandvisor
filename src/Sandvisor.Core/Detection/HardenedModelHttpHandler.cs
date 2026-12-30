@@ -245,7 +245,7 @@ public static partial class HardenedModelHttpHandler
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             ConnectTimeout = options.ConnectTimeout ?? s_defaultConnectTimeout,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(90),
             MaxConnectionsPerServer = 4,
             SslOptions = new SslClientAuthenticationOptions
             {
@@ -320,7 +320,8 @@ public static partial class HardenedModelHttpHandler
         IPAddress[] rawAddresses,
         ModelEndpointClass endpointClass,
         bool isProxyConnection,
-        bool allowPrivateLanGateway)
+        bool allowPrivateLanGateway,
+        bool isHttps = true)
     {
         ArgumentNullException.ThrowIfNull(rawAddresses);
 
@@ -382,7 +383,7 @@ public static partial class HardenedModelHttpHandler
                     case ModelEndpointClass.PrivateLanGateway:
                         if (!allowPrivateLanGateway
                             || IPAddress.IsLoopback(unwrapped)
-                            || (!IsPrivateLanIp(unwrapped) && !IsPublicUnicastIp(unwrapped)))
+                            || (!IsPrivateLanIp(unwrapped) && (!isHttps || !IsPublicUnicastIp(unwrapped))))
                         {
                             throw new InvalidOperationException(
                                 $"Blocked private LAN gateway connection to disallowed address '{unwrapped}'.");
@@ -439,6 +440,12 @@ public static partial class HardenedModelHttpHandler
                 return true;
             }
 
+            // 100.100.100.200 (Alibaba Cloud IMDS — blocked even under allowPrivateLanGateway)
+            if (b[0] == 100 && b[1] == 100 && b[2] == 100 && b[3] == 200)
+            {
+                return true;
+            }
+
             // 198.18.0.0/15 (RFC 2544 benchmarking)
             if (b[0] == 198 && (b[1] & 0xFE) == 18)
             {
@@ -481,6 +488,15 @@ public static partial class HardenedModelHttpHandler
 
             Span<byte> b = stackalloc byte[16];
             if (!ip.TryWriteBytes(b, out _))
+            {
+                return true;
+            }
+
+            // AWS EC2 IPv6 IMDS (fd00:ec2::254) — always forbidden even under allowPrivateLanGateway
+            if (b[0] == 0xFD && b[1] == 0x00 && b[2] == 0x0E && b[3] == 0xC2
+                && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
+                && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0
+                && b[12] == 0 && b[13] == 0 && b[14] == 0x02 && b[15] == 0x54)
             {
                 return true;
             }
@@ -643,6 +659,8 @@ public static partial class HardenedModelHttpHandler
             && options.EndpointClass != ModelEndpointClass.LoopbackLocal;
         bool isProxyConnection = useProxy && MatchesProxyEndPoint(context.DnsEndPoint, options.ExplicitProxyUri!);
 
+        bool isTargetHttps = string.Equals(options.BaseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+
         // When dialing through an explicit proxy, strictly resolve and validate the target model host
         // BEFORE opening any socket to the proxy so a proxy cannot be used as an SSRF pivot.
         if (isProxyConnection)
@@ -656,7 +674,8 @@ public static partial class HardenedModelHttpHandler
                 targetRawAddresses,
                 options.EndpointClass,
                 isProxyConnection: false,
-                allowPrivateLanGateway: options.AllowPrivateLanGateway);
+                allowPrivateLanGateway: options.AllowPrivateLanGateway,
+                isHttps: isTargetHttps);
         }
 
         IPAddress[] rawAddresses = await ResolveHostAddressesAsync(
@@ -668,7 +687,8 @@ public static partial class HardenedModelHttpHandler
             rawAddresses,
             options.EndpointClass,
             isProxyConnection,
-            isProxyConnection ? options.AllowPrivateLanProxy : options.AllowPrivateLanGateway);
+            isProxyConnection ? options.AllowPrivateLanProxy : options.AllowPrivateLanGateway,
+            isHttps: isProxyConnection || isTargetHttps);
 
         Exception? lastConnectException = null;
         for (int i = 0; i < validatedAddresses.Length; i++)

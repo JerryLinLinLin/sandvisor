@@ -2028,6 +2028,8 @@ public sealed partial class KernelTelemetryCollector
 
         int creatorPid = 0;
         bool isSeededPersistenceTask = false;
+        bool isUnconditionalNonWindowsTask = false;
+        bool isNonWindowsTask = !normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase);
         lock (_stateLock)
         {
             if (_trackedScheduledTasks.TryGetValue(normalizedTask, out ScheduledTaskAttribution attribution))
@@ -2038,9 +2040,14 @@ public sealed partial class KernelTelemetryCollector
             {
                 isSeededPersistenceTask = true;
             }
+            else if (isNonWindowsTask
+                && (_aliveTrackedPids.Count > 0 || _trackedPids.Count > 0 || _processesByInstanceKey.Count > 0))
+            {
+                isUnconditionalNonWindowsTask = true;
+            }
             else
             {
-                if (!normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase))
+                if (isNonWindowsTask)
                 {
                     if (_untrackedStartedTasks.Count >= MaxEarlyBootBreakawayRecords)
                     {
@@ -2062,6 +2069,14 @@ public sealed partial class KernelTelemetryCollector
                 return;
             }
 
+            string taskExeName = !string.IsNullOrWhiteSpace(actionPath)
+                ? Path.GetFileName(actionPath.Trim().Trim('"'))
+                : string.Empty;
+            if (isUnconditionalNonWindowsTask && IsExcludedInfraProcessName(taskExeName))
+            {
+                return;
+            }
+
             string creationMethod = isSeededPersistenceTask ? "PersistenceScheduledTask" : "ScheduledTask";
             RecordBreakawayHintLocked(targetPid, creatorPid, creationMethod, commandLine: null);
         }
@@ -2070,7 +2085,7 @@ public sealed partial class KernelTelemetryCollector
             targetPid,
             imagePath: string.IsNullOrWhiteSpace(actionPath) ? null : actionPath.Trim().Trim('"'),
             commandLine: null,
-            isTrackedRoot: isSeededPersistenceTask,
+            isTrackedRoot: isSeededPersistenceTask || isUnconditionalNonWindowsTask,
             overrideParentPid: 0,
             creatorProcessId: creatorPid,
             creationMethod: isSeededPersistenceTask ? "PersistenceScheduledTask" : "ScheduledTask");

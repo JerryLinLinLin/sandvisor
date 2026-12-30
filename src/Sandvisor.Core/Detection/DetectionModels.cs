@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 
 namespace Sandvisor.Core.Detection;
 
@@ -100,7 +101,8 @@ public sealed record DetectionAnalysisRequest(
     string SandboxId,
     int? BootSeq = null,
     int MaxSlices = 512,
-    int MaxFindings = 512);
+    int MaxFindings = 512,
+    string? LanguageCode = null);
 
 public sealed record DetectionSliceDriverDto(
     string RuleId,
@@ -139,7 +141,10 @@ public sealed record DetectionFindingDto(
     string? LeadActor,
     int LeadPid,
     bool IsStrong = false,
-    IReadOnlyList<string>? EvidenceSummaries = null);
+    IReadOnlyList<string>? EvidenceSummaries = null,
+    string? GroupTitle = null,
+    string? BenignContext = null,
+    string? MaliciousContext = null);
 
 public sealed record DetectionAttckHitDto(
     string TechniqueId,
@@ -262,6 +267,13 @@ public sealed record ImportCustomRulePackRequest(
 public sealed record DeleteCustomRulePackRequest(
     string PackId);
 
+public sealed record GetRulePackPreviewRequest(
+    string PackId);
+
+public sealed record RulePackPreviewResponse(
+    string PackId,
+    string PreviewJson);
+
 // ---------- Model Profile & Per-SID AI Preferences DTOs ----------
 
 public sealed record ModelProfileRecord(
@@ -364,7 +376,7 @@ public sealed record TestModelConnectionResponse(
 public sealed record UserAiPreferences(
     string? ActiveDecisionModelProfileId = null,
     string? ActiveAnalysisModelProfileId = null,
-    bool StrictRedaction = true,
+    bool StrictRedaction = false,
     string? ModelProxyUrl = null,
     bool AllowPrivateLanProxy = false)
 {
@@ -385,7 +397,7 @@ public sealed record UserAiPreferencesDto(
 public sealed record SaveUserAiPreferencesRequest(
     string? ActiveDecisionModelProfileId,
     string? ActiveAnalysisModelProfileId,
-    bool StrictRedaction = true,
+    bool StrictRedaction = false,
     string? ModelProxyUrl = null);
 
 public sealed record ModelCredentialVaultDocument(
@@ -408,7 +420,81 @@ public sealed record JuliusProcessContextSummary(
     string Marker,
     bool IsLolBin = false,
     bool IsMixedTrust = false,
-    string? SignatureAnomalies = null);
+    string? SignatureAnomalies = null,
+    int ProcessId = 0,
+    string? ClusterId = null,
+    IReadOnlyList<string>? StaticCapabilities = null);
+
+public sealed record JuliusUntrustedProcessEntry(
+    int ProcessId,
+    int ParentProcessId,
+    string ClusterId,
+    string ProcessName,
+    string DirBucket,
+    string? CommandLineSnippet = null);
+
+public sealed record JuliusUntrustedRuleEvidenceEntry(
+    string RuleId,
+    string ClusterId,
+    IReadOnlyList<string> EvidenceSnippets);
+
+public sealed record JuliusUntrustedContextDigest(
+    IReadOnlyList<JuliusUntrustedProcessEntry> Processes,
+    IReadOnlyList<JuliusUntrustedRuleEvidenceEntry> RuleEvidence,
+    IReadOnlyList<string>? NetworkEndpoints = null,
+    IReadOnlyList<string>? NotableFiles = null,
+    IReadOnlyList<string>? PersistenceWrites = null,
+    IReadOnlyList<string>? ScriptTokens = null);
+
+public sealed record JuliusSemanticDeltaSummary(
+    int NewUntrustedOrLolBinProcesses = 0,
+    int NewNonBrowserProcesses = 0,
+    int NewExecutableDrops = 0,
+    int NewPersistenceWrites = 0,
+    int NewNonBrowserExternalEndpoints = 0,
+    int NewBlockedNetworkEvents = 0,
+    int NewScriptOrAmsiEvents = 0,
+    int NewApiSuspiciousEvents = 0,
+    int NewNonCacheFileMutations = 0,
+    int NewFindingOccurrences = 0,
+    long HostEgressBytesInLast60s = 0);
+
+public enum JuliusDecisionCallTier : byte
+{
+    NormalEvent = 0,
+    SemanticMilestone = 1,
+    Periodic = 2,
+    ReservedHighRisk = 3,
+    FinalEvaluation = 4,
+}
+
+public sealed record JuliusDecisionCallRecord(
+    double ElapsedSec,
+    JuliusDecisionCallTier Tier);
+
+public sealed record JuliusClusterRiskState(
+    string ClusterId,
+    double PersistRisk = 0.0,
+    double BurstRisk = 0.0,
+    double LowConfidenceTotalRisk = 0.0,
+    int HardCeiling = 100,
+    bool HasSpecificOrHostOrStrongApi = false,
+    bool HasStrongPhase3 = false,
+    bool HasStrongPhase4 = false,
+    double? LastStrongPhase3ElapsedSec = null,
+    double? LastStrongPhase4ElapsedSec = null,
+    bool HasRedlineHit = false,
+    bool IsMixedTrust = false,
+    bool IsBrowserCluster = false,
+    bool IsSignedClean = false,
+    bool IsUntrustedOrLolBin = false,
+    int BenignProfileHits = 0,
+    string? DominantBenignAxis = null,
+    IReadOnlyDictionary<string, double>? TacticUndampedRisk = null,
+    IReadOnlyDictionary<string, double>? FamilyRisk = null,
+    IReadOnlyDictionary<string, int>? BenignProfileHitsByAxis = null,
+    int LastDeterministicScore = 100,
+    bool HasAnyApiHookSuspicious = false);
 
 public sealed record JuliusFindingInput(
     string RuleId,
@@ -429,7 +515,16 @@ public sealed record JuliusFindingInput(
     double? BaseWeight = null,
     IReadOnlyList<JuliusAxisContribution>? BenignContributions = null,
     IReadOnlyList<JuliusAxisContribution>? MaliciousContributions = null,
-    double? TrustDampingMultiplier = null);
+    double? TrustDampingMultiplier = null,
+    string? PrimaryTactic = null,
+    string? RuleRole = null,
+    double? StaticCorroborationLift = null,
+    bool IsRedline = false,
+    bool IsSignedCleanActor = false,
+    bool IsBrowserActor = false,
+    bool IsMixedTrustActor = false,
+    bool IsUntrustedOrLolBinActor = false,
+    int? HardCeilingCap = null);
 
 public sealed record JuliusSliceInput(
     int SliceIndex,
@@ -451,7 +546,14 @@ public sealed record JuliusSliceInput(
     int SignalHighCriticalCount = 0,
     bool HasHostVerifiedTamper = false,
     bool IsFinalEvaluation = false,
-    IReadOnlyList<JuliusProcessContextSummary>? ProcessContexts = null);
+    IReadOnlyList<JuliusProcessContextSummary>? ProcessContexts = null,
+    JuliusUntrustedContextDigest? UntrustedContext = null,
+    JuliusSemanticDeltaSummary? SemanticDelta = null,
+    IReadOnlyList<StaticCapabilityProfile>? StaticIntentProfiles = null,
+    long HostEgressTotalBytes = 0,
+    long HostEgressDeltaBytes = 0,
+    bool StrictRedaction = false,
+    bool HasActiveTrackedUserWorkload = false);
 
 public sealed record JuliusStateSnapshot(
     int BootSeq = 1,
@@ -481,7 +583,18 @@ public sealed record JuliusStateSnapshot(
     IReadOnlyDictionary<string, double>? ObservedRadarRuleAxisBoosts = null,
     IReadOnlyDictionary<string, double>? LowConfidencePrimaryAxisRisk = null,
     IReadOnlyDictionary<string, double>? PrimaryMaliciousAxisRisk = null,
-    IReadOnlyList<double>? RecentDecisionCallElapsedSecs = null);
+    IReadOnlyList<double>? RecentDecisionCallElapsedSecs = null,
+    bool HasCompletedEarlyBaseline = false,
+    int NonQuietSliceCount = 0,
+    int? LastModelNonQuietSliceCount = null,
+    string? WorstClusterId = null,
+    bool HadStrongSpecificApiOrHost = false,
+    bool HadCriticalSpecificOrHost = false,
+    IReadOnlyList<JuliusDecisionCallRecord>? RecentDecisionCalls = null,
+    IReadOnlyDictionary<string, JuliusClusterRiskState>? ClusterStates = null,
+    IReadOnlyDictionary<string, string>? ClusterAliases = null,
+    int SemanticMilestoneStreak = 0,
+    double? LastSemanticMilestoneElapsedSec = null);
 
 public sealed record JuliusModelAnswer(
     double BenignProbability,
@@ -513,7 +626,11 @@ public sealed record JuliusBackfillSliceRecord(
     bool HadSpecificApiOrHostSuspicious,
     DetectionSliceDto OriginalSlice,
     bool IsFinalEvaluation = false,
-    int ActivePrimaryMaliciousAxes = 0);
+    int ActivePrimaryMaliciousAxes = 0,
+    string? WorstClusterId = null,
+    bool HadStrongSpecificApiOrHost = false,
+    bool HadCriticalSpecificOrHost = false,
+    int NonQuietSliceCount = 0);
 
 public sealed record JuliusBackfillResult(
     JuliusStateSnapshot UpdatedState,
@@ -552,6 +669,17 @@ public sealed record NeroNetworkHighlight(
     string? SanitizedDestination = null,
     int ConnectionCount = 1);
 
+public sealed record NeroStaticProfileHighlight(
+    string FileStem,
+    string SourceKind,
+    string FormatKind,
+    double MaxEntropy,
+    string? PackerOrRuntimeTag,
+    string? ImphashMd5,
+    IReadOnlyList<string> StructuralFlags,
+    IReadOnlyList<string> Capabilities,
+    IReadOnlyList<string> AttckIds);
+
 public sealed record NeroReportInput(
     string SandboxId,
     string SandboxName,
@@ -576,7 +704,8 @@ public sealed record NeroReportInput(
     IReadOnlyList<NeroArtifactHighlight>? ArtifactHighlights = null,
     IReadOnlyList<NeroNetworkHighlight>? NetworkHighlights = null,
     IReadOnlyList<DetectionSliceDto>? RecentSlices = null,
-    IReadOnlyList<string>? MappedHostPathPrefixes = null);
+    IReadOnlyList<string>? MappedHostPathPrefixes = null,
+    IReadOnlyList<NeroStaticProfileHighlight>? StaticProfiles = null);
 
 public sealed record NeroReportOutput(
     string ExecutiveSummary,
@@ -727,7 +856,19 @@ internal sealed record NeroRedactedTelemetryWire(
     [property: JsonPropertyName("processes")] IReadOnlyList<NeroRedactedProcessWire> Processes,
     [property: JsonPropertyName("artifacts")] IReadOnlyList<NeroRedactedArtifactWire> Artifacts,
     [property: JsonPropertyName("network")] IReadOnlyList<NeroRedactedNetworkWire> Network,
-    [property: JsonPropertyName("recent_slices")] IReadOnlyList<NeroRedactedSliceWire>? RecentSlices = null);
+    [property: JsonPropertyName("recent_slices")] IReadOnlyList<NeroRedactedSliceWire>? RecentSlices = null,
+    [property: JsonPropertyName("static_profiles")] IReadOnlyList<NeroRedactedStaticProfileWire>? StaticProfiles = null);
+
+internal sealed record NeroRedactedStaticProfileWire(
+    [property: JsonPropertyName("file_stem")] string FileStem,
+    [property: JsonPropertyName("source_kind")] string SourceKind,
+    [property: JsonPropertyName("format_kind")] string FormatKind,
+    [property: JsonPropertyName("max_entropy")] double MaxEntropy,
+    [property: JsonPropertyName("runtime_tag")] string? RuntimeTag,
+    [property: JsonPropertyName("imphash_md5")] string? ImphashMd5,
+    [property: JsonPropertyName("structural_flags")] IReadOnlyList<string> StructuralFlags,
+    [property: JsonPropertyName("capabilities")] IReadOnlyList<string> Capabilities,
+    [property: JsonPropertyName("attck_ids")] IReadOnlyList<string> AttckIds);
 
 internal sealed record NeroRedactedSliceWire(
     [property: JsonPropertyName("slice_index")] int SliceIndex,
@@ -830,6 +971,8 @@ internal sealed record NeroLlmResponseWire(
 [JsonSerializable(typeof(ToggleRulePackRequest))]
 [JsonSerializable(typeof(ImportCustomRulePackRequest))]
 [JsonSerializable(typeof(DeleteCustomRulePackRequest))]
+[JsonSerializable(typeof(GetRulePackPreviewRequest))]
+[JsonSerializable(typeof(RulePackPreviewResponse))]
 [JsonSerializable(typeof(ModelProfileRecord))]
 [JsonSerializable(typeof(IReadOnlyList<ModelProfileRecord>))]
 [JsonSerializable(typeof(ModelProfileSummaryDto))]
@@ -844,6 +987,15 @@ internal sealed record NeroLlmResponseWire(
 [JsonSerializable(typeof(SaveUserAiPreferencesRequest))]
 [JsonSerializable(typeof(ModelCredentialVaultDocument))]
 [JsonSerializable(typeof(JuliusStateSnapshot))]
+[JsonSerializable(typeof(JuliusDecisionCallTier))]
+[JsonSerializable(typeof(JuliusDecisionCallRecord))]
+[JsonSerializable(typeof(IReadOnlyList<JuliusDecisionCallRecord>))]
+[JsonSerializable(typeof(List<JuliusDecisionCallRecord>))]
+[JsonSerializable(typeof(JuliusClusterRiskState))]
+[JsonSerializable(typeof(Dictionary<string, JuliusClusterRiskState>))]
+[JsonSerializable(typeof(IReadOnlyDictionary<string, JuliusClusterRiskState>))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(IReadOnlyDictionary<string, string>))]
 [JsonSerializable(typeof(Dictionary<string, int>))]
 [JsonSerializable(typeof(Dictionary<string, double>))]
 [JsonSerializable(typeof(List<string>))]

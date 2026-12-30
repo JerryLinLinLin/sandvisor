@@ -1,0 +1,3769 @@
+{
+  "version": 3,
+  "packId": "api-hooks",
+  "name": "Deep User-Mode API & Hook",
+  "description": "In-process user-mode API hooks and runtime signals covering injection, anti-analysis, AMSI/ETW tampering, token abuse, named pipes, and covert network calls.",
+  "lists": {
+    "officeProcs": [
+      "et.exe",
+      "excel.exe",
+      "onenote.exe",
+      "outlook.exe",
+      "powerpnt.exe",
+      "winword.exe",
+      "wpp.exe",
+      "wps.exe"
+    ],
+    "officeSuspiciousDlls": [
+      "clr.dll",
+      "jscript.dll",
+      "jscript9.dll",
+      "mscoree.dll",
+      "scrobj.dll",
+      "vbe7.dll",
+      "vbscript.dll",
+      "wmiutils.dll"
+    ],
+    "remoteInjectApis": [
+      "CreateRemoteThread",
+      "CreateRemoteThreadEx",
+      "NtCreateThreadEx",
+      "NtMapViewOfSection",
+      "NtMapViewOfSectionEx",
+      "NtQueueApcThread",
+      "NtQueueApcThreadEx",
+      "NtSetContextThread",
+      "NtWriteVirtualMemory",
+      "RtlWow64SetThreadContext",
+      "WriteProcessMemory"
+    ],
+    "outboundSendApis": [
+      "HttpSendRequestA",
+      "HttpSendRequestW",
+      "PR_Send",
+      "PR_Write",
+      "SSL_write",
+      "WSASend",
+      "WinHttpSendRequest",
+      "WinHttpWriteData",
+      "send"
+    ],
+    "dpapiApis": [
+      "CryptUnprotectData",
+      "NCryptDecrypt",
+      "NCryptUnprotectSecret"
+    ],
+    "wormPorts": [
+      "135",
+      "139",
+      "445",
+      "3389"
+    ]
+  },
+  "rules": [
+    {
+      "id": "SV.Hook.Inject.RemotePe",
+      "title": "Remote PE write reported by hook",
+      "description": "User-mode hook detected a PE executable header written into another process's virtual memory.",
+      "group": "SV.Hook.Inject.Signal",
+      "groupTitle": "Cross-process memory and process injection signals",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.module_injection"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Only specialized debuggers, profilers, or sandboxing engines normally inject code or replace images inside another process.",
+      "maliciousContext": "Runtime hooks observed classic cross-process injection techniques such as reflective PE injection, hollowing, PoolParty, ghosting, or thread hijacking.",
+      "event": "api.signal",
+      "where": {
+        "api": "RemotePeInjection",
+        "category": "Memory"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.ProcessHollowing",
+      "title": "Process hollowing sequence reported by hook",
+      "description": "User-mode hook detected suspended process creation paired with section unmapping and image replacement.",
+      "group": "SV.Hook.Inject.Signal",
+      "groupTitle": "Cross-process memory and process injection signals",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055.012"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.module_injection"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Only specialized debuggers, profilers, or sandboxing engines normally inject code or replace images inside another process.",
+      "maliciousContext": "Runtime hooks observed classic cross-process injection techniques such as reflective PE injection, hollowing, PoolParty, ghosting, or thread hijacking.",
+      "event": "api.signal",
+      "where": {
+        "api": "ProcessHollowing",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.WaitingThreadHijack",
+      "title": "Waiting thread hijacking reported by hook",
+      "description": "User-mode hook detected stack return-address overwrite targeting a waiting thread in another process.",
+      "group": "SV.Hook.Inject.Signal",
+      "groupTitle": "Cross-process memory and process injection signals",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.module_injection"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Only specialized debuggers, profilers, or sandboxing engines normally inject code or replace images inside another process.",
+      "maliciousContext": "Runtime hooks observed classic cross-process injection techniques such as reflective PE injection, hollowing, PoolParty, ghosting, or thread hijacking.",
+      "event": "api.signal",
+      "where": {
+        "api": "WaitingThreadHijacking",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.EarlyCascade",
+      "title": "Early Cascade injection reported by hook",
+      "description": "User-mode hook detected Early Cascade pointer overwrite inside a suspended child process before loader init.",
+      "group": "SV.Hook.Inject.Signal",
+      "groupTitle": "Cross-process memory and process injection signals",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.module_injection"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Only specialized debuggers, profilers, or sandboxing engines normally inject code or replace images inside another process.",
+      "maliciousContext": "Runtime hooks observed classic cross-process injection techniques such as reflective PE injection, hollowing, PoolParty, ghosting, or thread hijacking.",
+      "event": "api.signal",
+      "where": {
+        "api": "EarlyCascadeInjection",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.PoolParty",
+      "title": "PoolParty remote thread pool injection reported by hook",
+      "description": "User-mode hook detected manipulation of another process's Windows worker factory or thread pool objects.",
+      "group": "SV.Hook.Inject.Signal",
+      "groupTitle": "Cross-process memory and process injection signals",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.module_injection"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Only specialized debuggers, profilers, or sandboxing engines normally inject code or replace images inside another process.",
+      "maliciousContext": "Runtime hooks observed classic cross-process injection techniques such as reflective PE injection, hollowing, PoolParty, ghosting, or thread hijacking.",
+      "event": "api.signal",
+      "where": {
+        "api": "PoolPartyInjection",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.ProcessGhosting",
+      "title": "Process Ghosting delete-pending image reported by hook",
+      "description": "User-mode hook detected image section creation from a file marked delete-pending prior to process creation.",
+      "group": "SV.Hook.Inject.Signal",
+      "groupTitle": "Cross-process memory and process injection signals",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.module_injection"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Only specialized debuggers, profilers, or sandboxing engines normally inject code or replace images inside another process.",
+      "maliciousContext": "Runtime hooks observed classic cross-process injection techniques such as reflective PE injection, hollowing, PoolParty, ghosting, or thread hijacking.",
+      "event": "api.signal",
+      "where": {
+        "api": "ProcessGhosting",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.ProcessHerpaderping",
+      "title": "Process Herpaderping image rewrite reported by hook",
+      "description": "User-mode hook detected on-disk executable overwrite after section mapping to obscure the running image.",
+      "group": "SV.Hook.Inject.Signal",
+      "groupTitle": "Cross-process memory and process injection signals",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.module_injection"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Only specialized debuggers, profilers, or sandboxing engines normally inject code or replace images inside another process.",
+      "maliciousContext": "Runtime hooks observed classic cross-process injection techniques such as reflective PE injection, hollowing, PoolParty, ghosting, or thread hijacking.",
+      "event": "api.signal",
+      "where": {
+        "api": "ProcessHerpaderping",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.EtwEventWritePatched",
+      "title": "ETW EventWrite routine patched in memory",
+      "description": "User-mode hook detected in-memory patching of EtwEventWrite or NtTraceEvent to suppress telemetry.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.006"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "EtwEventWritePatched",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.AmsiTampered",
+      "title": "AMSI scanning routine tampered in memory",
+      "description": "User-mode hook detected memory modification or bypass targeting amsi.dll scanning functions.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "AmsiTampered",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.EtwSessionTamper",
+      "title": "ETW tracing session tampered via API",
+      "description": "User-mode hook detected an attempt to stop, disable, or strip providers from an active ETW session.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.006"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "EtwSessionTamper",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.HookTampered",
+      "title": "API hook trampoline tampered or unhooked",
+      "description": "User-mode self-defense detected overwriting or removal of an active Sandvisor API hook trampoline.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "HookTamperedOrUnhooked",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.HookRingTampered",
+      "title": "Hook telemetry ring buffer integrity violation",
+      "description": "User-mode self-defense detected unauthorized writes or protection changes targeting the hook ring buffer.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "HookRingTampered",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.InstrumentationTampered",
+      "title": "Process instrumentation callback tampered",
+      "description": "User-mode hook detected an attempt to clear or replace ProcessInstrumentationCallback via NtSetInformationProcess.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "InstrumentationCallbackTampered",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.AgentOpenProcess",
+      "title": "Monitoring agent process access attempt reported by hook",
+      "description": "User-mode hook intercepted an attempt to open a high-privilege handle to the sandbox monitoring agent.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentOpenProcessTamperAttempt",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.AgentTerminate",
+      "title": "Monitoring agent termination attempt reported by hook",
+      "description": "User-mode hook intercepted an attempt to terminate the sandbox monitoring agent process.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentTerminateProcessAttempt",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "SV.Hook.Evasion.UnhookProtectText",
+      "title": "System DLL .text section protection made writable",
+      "description": "User-mode hook observed a request to mark a loaded system DLL's executable code section writable, commonly preceding unhooking.",
+      "group": "SV.Hook.Integrity.Evasion",
+      "groupTitle": "Anti-debugging, syscall evasion, and runtime diagnostics tampering",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Software protection packers, DRM systems, and anti-cheat libraries occasionally hide threads from debuggers or adjust diagnostics settings.",
+      "maliciousContext": "Malware uses ThreadHideFromDebugger, text-section re-protection, call-stack spoofing, and trace stops to evade security inspection.",
+      "event": "api.signal",
+      "where": {
+        "api": "UnhookProtectText",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Evasion.DotNetEtwTampered",
+      "title": "Managed .NET CLR ETW tracing modified",
+      "description": "User-mode hook observed tampering with .NET CLR diagnostic tracing configuration or event write helpers.",
+      "group": "SV.Hook.Integrity.Evasion",
+      "groupTitle": "Anti-debugging, syscall evasion, and runtime diagnostics tampering",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.006"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Software protection packers, DRM systems, and anti-cheat libraries occasionally hide threads from debuggers or adjust diagnostics settings.",
+      "maliciousContext": "Malware uses ThreadHideFromDebugger, text-section re-protection, call-stack spoofing, and trace stops to evade security inspection.",
+      "event": "api.signal",
+      "where": {
+        "api": "DotNetEtwTampered",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Evasion.AntiDebugHideThread",
+      "title": "Thread hidden from debuggers via ThreadHideFromDebugger",
+      "description": "User-mode hook detected NtSetInformationThread called with ThreadHideFromDebugger to block debugger attachment.",
+      "group": "SV.Hook.Integrity.Evasion",
+      "groupTitle": "Anti-debugging, syscall evasion, and runtime diagnostics tampering",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1622"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.anti_debug"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Software protection packers, DRM systems, and anti-cheat libraries occasionally hide threads from debuggers or adjust diagnostics settings.",
+      "maliciousContext": "Malware uses ThreadHideFromDebugger, text-section re-protection, call-stack spoofing, and trace stops to evade security inspection.",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiDebugHideThread",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "SV.Hook.Evasion.CallStackSpoofedSyscall",
+      "title": "Call-stack spoofed syscall detected by hook",
+      "description": "Instrumentation monitor detected a direct or indirect syscall with a forged or synthetic return address chain.",
+      "group": "SV.Hook.Integrity.Evasion",
+      "groupTitle": "Anti-debugging, syscall evasion, and runtime diagnostics tampering",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1106"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.syscall_evasion"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Software protection packers, DRM systems, and anti-cheat libraries occasionally hide threads from debuggers or adjust diagnostics settings.",
+      "maliciousContext": "Malware uses ThreadHideFromDebugger, text-section re-protection, call-stack spoofing, and trace stops to evade security inspection.",
+      "event": "api.signal",
+      "where": {
+        "api": "CallStackSpoofedSyscall",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "SV.Hook.Evasion.AmsiMemoryProtect",
+      "title": "Memory protection altered on amsi.dll via NtProtectVirtualMemory",
+      "description": "A process called NtProtectVirtualMemory targeting amsi.dll, a prerequisite for in-memory AMSI patching.",
+      "group": "SV.Hook.Integrity.Evasion",
+      "groupTitle": "Anti-debugging, syscall evasion, and runtime diagnostics tampering",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.amsi_protect"
+        },
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.amsi_protect"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Software protection packers, DRM systems, and anti-cheat libraries occasionally hide threads from debuggers or adjust diagnostics settings.",
+      "maliciousContext": "Malware uses ThreadHideFromDebugger, text-section re-protection, call-stack spoofing, and trace stops to evade security inspection.",
+      "event": "api.call",
+      "where": {
+        "api": "NtProtectVirtualMemory",
+        "tag": "amsi_patch"
+      }
+    },
+    {
+      "id": "SV.Hook.Evasion.EtwTraceControlStop",
+      "title": "Non-system process invoked ControlTraceW or StopTraceW",
+      "description": "A non-system caller invoked ControlTraceW or StopTraceW to halt or reconfigure a Windows ETW trace session.",
+      "group": "SV.Hook.Integrity.Evasion",
+      "groupTitle": "Anti-debugging, syscall evasion, and runtime diagnostics tampering",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.006"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.etw_stop_api"
+        },
+        {
+          "axis": "loader",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.etw_stop_api"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Software protection packers, DRM systems, and anti-cheat libraries occasionally hide threads from debuggers or adjust diagnostics settings.",
+      "maliciousContext": "Malware uses ThreadHideFromDebugger, text-section re-protection, call-stack spoofing, and trace stops to evade security inspection.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "ControlTraceW",
+          "StopTraceW"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "protected_etw_stop"
+      }
+    },
+    {
+      "id": "SV.Hook.Recovery.VssShadowDelete",
+      "title": "Shadow copy deletion API invoked",
+      "description": "User-mode hook detected Volume Shadow Copy deletion via VssDeleteSnapshots or VSS COM backup components.",
+      "group": "SV.Hook.Recovery.Critical",
+      "groupTitle": "In-process recovery and journal inhibition hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1490"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.recovery_inhibit"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Enterprise backup tools and disk administrators occasionally invoke Volume Shadow Copy or volume control APIs during scheduled maintenance.",
+      "maliciousContext": "Ransomware invokes VSS deletion, USN journal deletion, or direct volume IOCTLs to destroy forensic trails and prevent file recovery.",
+      "event": "api.signal",
+      "where": {
+        "api": "VssShadowCopyDelete",
+        "category": "File"
+      }
+    },
+    {
+      "id": "SV.Hook.Recovery.UsnJournalDelete",
+      "title": "NTFS USN journal deletion requested via NtFsControlFile",
+      "description": "A process called NtFsControlFile with FSCTL_DELETE_USN_JOURNAL to erase NTFS change history.",
+      "group": "SV.Hook.Recovery.Critical",
+      "groupTitle": "In-process recovery and journal inhibition hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1490"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.recovery_inhibit"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Enterprise backup tools and disk administrators occasionally invoke Volume Shadow Copy or volume control APIs during scheduled maintenance.",
+      "maliciousContext": "Ransomware invokes VSS deletion, USN journal deletion, or direct volume IOCTLs to destroy forensic trails and prevent file recovery.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "NtFsControlFile"
+          },
+          {
+            "any": [
+              {
+                "field": "ioctl",
+                "op": "equals",
+                "value": "FSCTL_DELETE_USN_JOURNAL"
+              },
+              {
+                "field": "tag",
+                "op": "equals",
+                "value": "delete_usn_journal"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Recovery.DirectVolumeIoControl",
+      "title": "Raw disk or volume lock/dismount IOCTL invoked",
+      "description": "A non-system process issued raw disk lock, dismount, or MBR/volume write IOCTL requests via NtDeviceIoControlFile.",
+      "group": "SV.Hook.Recovery.Critical",
+      "groupTitle": "In-process recovery and journal inhibition hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1561.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.raw_volume_ioctl"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Enterprise backup tools and disk administrators occasionally invoke Volume Shadow Copy or volume control APIs during scheduled maintenance.",
+      "maliciousContext": "Ransomware invokes VSS deletion, USN journal deletion, or direct volume IOCTLs to destroy forensic trails and prevent file recovery.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtDeviceIoControlFile",
+          "NtFsControlFile"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": [
+          "raw_disk_write",
+          "volume_dismount",
+          "volume_lock"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.DumpSignal",
+      "title": "Credential dump pattern reported by hook",
+      "description": "User-mode hook detected high-confidence credential dump behavior targeting LSASS or SAM secrets.",
+      "group": "SV.Hook.Creds.Critical",
+      "groupTitle": "LSASS memory dump and sensitive credential privilege hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1003.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 50,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.lsass_dump"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Diagnostic crash dumpers and privileged security tools occasionally enable SeDebugPrivilege or inspect protected system processes.",
+      "maliciousContext": "Credential dumpers invoke LSASS process opens, memory reads, MiniDumpWriteDump, or SeDebugPrivilege escalation to extract account secrets.",
+      "event": "api.signal",
+      "where": {
+        "api": "CredentialDump",
+        "category": "Process"
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.LsassMemoryAccess",
+      "title": "LSASS process open, memory read, or MiniDump API call",
+      "description": "A process called NtOpenProcess, NtReadVirtualMemory, or MiniDumpWriteDump targeting LSASS.",
+      "group": "SV.Hook.Creds.Critical",
+      "groupTitle": "LSASS memory dump and sensitive credential privilege hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1003.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 50,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.lsass_dump"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Diagnostic crash dumpers and privileged security tools occasionally enable SeDebugPrivilege or inspect protected system processes.",
+      "maliciousContext": "Credential dumpers invoke LSASS process opens, memory reads, MiniDumpWriteDump, or SeDebugPrivilege escalation to extract account secrets.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "MiniDumpWriteDump",
+          "NtOpenProcess",
+          "NtReadVirtualMemory"
+        ],
+        "tag": "lsass_target"
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.SamSecurityHiveOpen",
+      "title": "Direct API handle opened to SAM, SECURITY, or LSA secrets registry hive",
+      "description": "A non-system caller opened a registry handle directly to SAM, SECURITY, or LSA Secrets keys via NtOpenKey/RegOpenKeyExW.",
+      "group": "SV.Hook.Creds.Critical",
+      "groupTitle": "LSASS memory dump and sensitive credential privilege hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1003.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.hive_handle"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Diagnostic crash dumpers and privileged security tools occasionally enable SeDebugPrivilege or inspect protected system processes.",
+      "maliciousContext": "Credential dumpers invoke LSASS process opens, memory reads, MiniDumpWriteDump, or SeDebugPrivilege escalation to extract account secrets.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtOpenKey",
+          "NtOpenKeyEx",
+          "RegOpenKeyExW"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "sam_security_hive"
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.SeDebugPrivilegeEnable",
+      "title": "SeDebugPrivilege or SeLoadDriverPrivilege enabled via NtAdjustPrivilegesToken",
+      "description": "A non-system process enabled SeDebugPrivilege, SeTcbPrivilege, or SeLoadDriverPrivilege on its process token.",
+      "group": "SV.Hook.Creds.Critical",
+      "groupTitle": "LSASS memory dump and sensitive credential privilege hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 35,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "stealer.sedebug_priv"
+        },
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.sedebug_priv"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Diagnostic crash dumpers and privileged security tools occasionally enable SeDebugPrivilege or inspect protected system processes.",
+      "maliciousContext": "Credential dumpers invoke LSASS process opens, memory reads, MiniDumpWriteDump, or SeDebugPrivilege escalation to extract account secrets.",
+      "event": "api.call",
+      "where": {
+        "api": "NtAdjustPrivilegesToken",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "priv_enabled",
+        "privilegeName": [
+          "SeBackupPrivilege",
+          "SeDebugPrivilege",
+          "SeLoadDriverPrivilege",
+          "SeRestorePrivilege",
+          "SeTcbPrivilege"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.ChromiumAbeAttempt",
+      "title": "Chromium App-Bound Encryption credential access attempt",
+      "description": "User-mode hook intercepted an elevated COM IElevator DecryptData request targeting Chromium App-Bound Encryption keys.",
+      "group": "SV.Hook.Creds.Collection",
+      "groupTitle": "Browser credential, DPAPI, and vault access hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1555.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.credential_read"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, cloud sync clients, and password managers legitimately access their own profiles, DPAPI secrets, or Windows Vault items.",
+      "maliciousContext": "Infostealers invoke DPAPI decryption bursts, Chromium ABE elevation, Credential Manager enumeration, and non-owning browser store opens.",
+      "event": "api.signal",
+      "where": {
+        "api": "ChromiumAbeAttempt",
+        "category": "CryptoTls"
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.DpapiDecryptBurst",
+      "title": "Repeated DPAPI or CNG secret decryption burst",
+      "description": "A non-system process invoked CryptUnprotectData, NCryptDecrypt, or NCryptUnprotectSecret at least fifteen times in thirty seconds.",
+      "group": "SV.Hook.Creds.Collection",
+      "groupTitle": "Browser credential, DPAPI, and vault access hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1555"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.dpapi_burst"
+        }
+      ],
+      "baseWeight": 12.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Browsers, cloud sync clients, and password managers legitimately access their own profiles, DPAPI secrets, or Windows Vault items.",
+      "maliciousContext": "Infostealers invoke DPAPI decryption bursts, Chromium ABE elevation, Credential Manager enumeration, and non-owning browser store opens.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "list": "dpapiApis"
+          },
+          {
+            "field": "trust",
+            "op": "equals",
+            "value": [
+              "app",
+              "other"
+            ]
+          }
+        ]
+      },
+      "count": 15,
+      "withinSeconds": 30,
+      "except": {
+        "process": [
+          "brave.exe",
+          "chrome.exe",
+          "code.exe",
+          "dotnet.exe",
+          "firefox.exe",
+          "git-credential-manager.exe",
+          "msedge.exe",
+          "msedgewebview2.exe",
+          "onedrive.exe",
+          "opera.exe",
+          "outlook.exe",
+          "teams.exe",
+          "vivaldi.exe",
+          "winget.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.VaultEnumApi",
+      "title": "Windows Credential Manager or Vault enumerated via API",
+      "description": "A non-browser, non-system process called CredEnumerateW, VaultEnumerateItems, VaultGetItem, or CredReadDomainCredentialsW.",
+      "group": "SV.Hook.Creds.Collection",
+      "groupTitle": "Browser credential, DPAPI, and vault access hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1555.004"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.vault_enum_api"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, cloud sync clients, and password managers legitimately access their own profiles, DPAPI secrets, or Windows Vault items.",
+      "maliciousContext": "Infostealers invoke DPAPI decryption bursts, Chromium ABE elevation, Credential Manager enumeration, and non-owning browser store opens.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CredEnumerateW",
+          "CredReadDomainCredentialsW",
+          "CredReadW",
+          "VaultEnumerateItems",
+          "VaultGetItem"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "cred_vault_access"
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.BrowserStoreOpenApi",
+      "title": "Non-owning process opened browser credential database via NtCreateFile",
+      "description": "User-mode file hook observed a non-owning process opening Chrome, Edge, Brave, Opera, or Firefox credential files.",
+      "group": "SV.Hook.Creds.Collection",
+      "groupTitle": "Browser credential, DPAPI, and vault access hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1555.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.browser_open_api"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, cloud sync clients, and password managers legitimately access their own profiles, DPAPI secrets, or Windows Vault items.",
+      "maliciousContext": "Infostealers invoke DPAPI decryption bursts, Chromium ABE elevation, Credential Manager enumeration, and non-owning browser store opens.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtCreateFile",
+          "NtOpenFile"
+        ],
+        "tag": "browser_cred_open"
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.ClipboardHarvestBurst",
+      "title": "Repeated clipboard reads via GetClipboardData",
+      "description": "A non-system process polled GetClipboardData at least ten times within thirty seconds.",
+      "group": "SV.Hook.Creds.Collection",
+      "groupTitle": "Browser credential, DPAPI, and vault access hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Collection",
+      "attackIds": [
+        "T1115"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "stealer.clipboard_poll"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Browsers, cloud sync clients, and password managers legitimately access their own profiles, DPAPI secrets, or Windows Vault items.",
+      "maliciousContext": "Infostealers invoke DPAPI decryption bursts, Chromium ABE elevation, Credential Manager enumeration, and non-owning browser store opens.",
+      "event": "api.call",
+      "where": {
+        "api": "GetClipboardData",
+        "trust": [
+          "app",
+          "other"
+        ]
+      },
+      "count": 10,
+      "withinSeconds": 30
+    },
+    {
+      "id": "SV.Hook.Input.KeyloggerSignal",
+      "title": "Global keyboard or input hook reported by hook",
+      "description": "User-mode hook detected installation of a system-wide WH_KEYBOARD_LL or WH_MOUSE_LL input hook.",
+      "group": "SV.Hook.Input.Surveillance",
+      "groupTitle": "Keylogging, clipboard monitoring, and screen capture hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Collection",
+      "attackIds": [
+        "T1056.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.keylogger"
+        },
+        {
+          "axis": "stealer",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "stealer.keylogger"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Hotkey utilities, remote support tools, accessibility software, and screenshot apps legitimately hook input or capture the desktop.",
+      "maliciousContext": "Spyware and RAT implants install ANSI/Unicode global keyboard hooks, poll GetAsyncKeyState, hijack crypto addresses in clipboard, or capture screens.",
+      "event": "api.signal",
+      "where": {
+        "api": "KeyloggerOrHook",
+        "category": "Input"
+      }
+    },
+    {
+      "id": "SV.Hook.Input.AnsiKeyloggerHook",
+      "title": "ANSI SetWindowsHookExA global keyboard hook installed",
+      "description": "A process installed a global keyboard or journal hook via the legacy ANSI SetWindowsHookExA API.",
+      "group": "SV.Hook.Input.Surveillance",
+      "groupTitle": "Keylogging, clipboard monitoring, and screen capture hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Collection",
+      "attackIds": [
+        "T1056.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ansi_keylogger"
+        },
+        {
+          "axis": "stealer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "stealer.ansi_keylogger"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Hotkey utilities, remote support tools, accessibility software, and screenshot apps legitimately hook input or capture the desktop.",
+      "maliciousContext": "Spyware and RAT implants install ANSI/Unicode global keyboard hooks, poll GetAsyncKeyState, hijack crypto addresses in clipboard, or capture screens.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "SetWindowsHookExA",
+          "SetWindowsHookExW"
+        ],
+        "hookType": [
+          "WH_JOURNALRECORD",
+          "WH_KEYBOARD",
+          "WH_KEYBOARD_LL"
+        ],
+        "isGlobal": "true",
+        "outcome": "success",
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Input.AsyncKeyStateBurst",
+      "title": "High-frequency GetAsyncKeyState keyboard polling burst",
+      "description": "A non-system process polled GetAsyncKeyState at least fifty times in ten seconds, consistent with polling keyloggers.",
+      "group": "SV.Hook.Input.Surveillance",
+      "groupTitle": "Keylogging, clipboard monitoring, and screen capture hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Collection",
+      "attackIds": [
+        "T1056.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.keystate_poll"
+        },
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.keystate_poll"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Hotkey utilities, remote support tools, accessibility software, and screenshot apps legitimately hook input or capture the desktop.",
+      "maliciousContext": "Spyware and RAT implants install ANSI/Unicode global keyboard hooks, poll GetAsyncKeyState, hijack crypto addresses in clipboard, or capture screens.",
+      "event": "api.call",
+      "where": {
+        "api": "GetAsyncKeyState",
+        "trust": [
+          "app",
+          "other"
+        ]
+      },
+      "count": 50,
+      "withinSeconds": 10
+    },
+    {
+      "id": "SV.Hook.Input.ScreenCaptureBurst",
+      "title": "Repeated desktop screen capture via BitBlt",
+      "description": "A non-system process invoked BitBlt desktop screen captures at least eight times within thirty seconds.",
+      "group": "SV.Hook.Input.Surveillance",
+      "groupTitle": "Keylogging, clipboard monitoring, and screen capture hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Collection",
+      "attackIds": [
+        "T1113"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.screen_burst"
+        },
+        {
+          "axis": "stealer",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "stealer.screen_burst"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Hotkey utilities, remote support tools, accessibility software, and screenshot apps legitimately hook input or capture the desktop.",
+      "maliciousContext": "Spyware and RAT implants install ANSI/Unicode global keyboard hooks, poll GetAsyncKeyState, hijack crypto addresses in clipboard, or capture screens.",
+      "event": "api.call",
+      "where": {
+        "api": "BitBlt",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "screen_capture"
+      },
+      "count": 8,
+      "withinSeconds": 30
+    },
+    {
+      "id": "SV.Hook.Input.ClipboardHijackSet",
+      "title": "Clipboard contents read and immediately overwritten (clipper pattern)",
+      "description": "A non-system process read clipboard contents via GetClipboardData and immediately replaced them via SetClipboardData within five seconds.",
+      "group": "SV.Hook.Input.Surveillance",
+      "groupTitle": "Keylogging, clipboard monitoring, and screen capture hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1115",
+        "T1565"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.clipper_hijack"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Hotkey utilities, remote support tools, accessibility software, and screenshot apps legitimately hook input or capture the desktop.",
+      "maliciousContext": "Spyware and RAT implants install ANSI/Unicode global keyboard hooks, poll GetAsyncKeyState, hijack crypto addresses in clipboard, or capture screens.",
+      "sequence": [
+        {
+          "event": "api.call",
+          "where": {
+            "api": "GetClipboardData",
+            "trust": [
+              "app",
+              "other"
+            ]
+          }
+        },
+        {
+          "event": "api.call",
+          "where": {
+            "api": "SetClipboardData",
+            "trust": [
+              "app",
+              "other"
+            ]
+          }
+        }
+      ],
+      "withinSeconds": 5
+    },
+    {
+      "id": "SV.Hook.Inject.UnbackedSensitiveCall",
+      "title": "Remote memory or thread injection API invoked from unbacked memory",
+      "description": "An unbacked executable memory region invoked remote write, section map, thread creation, APC, or context modification APIs.",
+      "group": "SV.Hook.Inject.Primitives",
+      "groupTitle": "In-process memory execution and stealth injection primitives",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055",
+        "T1620"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.unbacked_exec"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "JIT engines, runtime debuggers, and fiber-based coroutine libraries occasionally allocate dynamic code, register VEH handlers, or use fibers.",
+      "maliciousContext": "Loaders abuse VEH hardware breakpoints, NtContinue redirection, fiber shellcode execution, TxF transactions, and unbacked remote calls to evade hooks.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "list": "remoteInjectApis"
+          },
+          {
+            "field": "trust",
+            "op": "equals",
+            "value": "other"
+          },
+          {
+            "field": "isRemote",
+            "op": "equals",
+            "value": "true"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.VehHardwareBreakpoint",
+      "title": "VEH handler paired with hardware debug breakpoint (DR0-DR3) context setup",
+      "description": "A process registered a Vectored Exception Handler and configured thread debug registers (DR0-DR3), commonly used for patchless AMSI/ETW bypass.",
+      "group": "SV.Hook.Inject.Primitives",
+      "groupTitle": "In-process memory execution and stealth injection primitives",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001",
+        "T1055"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.veh_hwbp"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "JIT engines, runtime debuggers, and fiber-based coroutine libraries occasionally allocate dynamic code, register VEH handlers, or use fibers.",
+      "maliciousContext": "Loaders abuse VEH hardware breakpoints, NtContinue redirection, fiber shellcode execution, TxF transactions, and unbacked remote calls to evade hooks.",
+      "sequence": [
+        {
+          "event": "api.call",
+          "where": {
+            "api": [
+              "NtSetContextThread",
+              "RtlAddVectoredExceptionHandler"
+            ],
+            "trust": [
+              "app",
+              "other"
+            ]
+          }
+        },
+        {
+          "event": "api.signal",
+          "where": {
+            "api": [
+              "AmsiTampered",
+              "EtwTampered",
+              "HardwareBreakpointTamper"
+            ]
+          }
+        }
+      ],
+      "withinSeconds": 30
+    },
+    {
+      "id": "SV.Hook.Inject.NtContinueRedirect",
+      "title": "NtContinue or NtContinueEx invoked from unbacked memory or with context hijack tag",
+      "description": "An unbacked caller invoked NtContinue/NtContinueEx or redirected execution context via crafted CONTEXT structures.",
+      "group": "SV.Hook.Inject.Primitives",
+      "groupTitle": "In-process memory execution and stealth injection primitives",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.ntcontinue_redirect"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "JIT engines, runtime debuggers, and fiber-based coroutine libraries occasionally allocate dynamic code, register VEH handlers, or use fibers.",
+      "maliciousContext": "Loaders abuse VEH hardware breakpoints, NtContinue redirection, fiber shellcode execution, TxF transactions, and unbacked remote calls to evade hooks.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtContinue",
+          "NtContinueEx"
+        ],
+        "trust": "other"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.FiberShellcodeExec",
+      "title": "Windows Fiber created and switched from unbacked or dynamic shellcode region",
+      "description": "A process converted a thread to a fiber and invoked CreateFiber/SwitchToFiber targeting unbacked memory.",
+      "group": "SV.Hook.Inject.Primitives",
+      "groupTitle": "In-process memory execution and stealth injection primitives",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1106"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.fiber_exec"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "JIT engines, runtime debuggers, and fiber-based coroutine libraries occasionally allocate dynamic code, register VEH handlers, or use fibers.",
+      "maliciousContext": "Loaders abuse VEH hardware breakpoints, NtContinue redirection, fiber shellcode execution, TxF transactions, and unbacked remote calls to evade hooks.",
+      "sequence": [
+        {
+          "event": "api.call",
+          "where": {
+            "api": [
+              "ConvertThreadToFiber",
+              "CreateFiber"
+            ],
+            "trust": [
+              "app",
+              "other"
+            ]
+          }
+        },
+        {
+          "event": "api.call",
+          "where": {
+            "api": "SwitchToFiber",
+            "trust": "other"
+          }
+        }
+      ],
+      "withinSeconds": 15
+    },
+    {
+      "id": "SV.Hook.Inject.TransactedHollowing",
+      "title": "NTFS transaction created, section mapped, and transaction rolled back",
+      "description": "A process created an NTFS transaction, mapped an image section, and rolled back the transaction (Process Doppelganging pattern).",
+      "group": "SV.Hook.Inject.Primitives",
+      "groupTitle": "In-process memory execution and stealth injection primitives",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055.012"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.txf_doppelganging"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "JIT engines, runtime debuggers, and fiber-based coroutine libraries occasionally allocate dynamic code, register VEH handlers, or use fibers.",
+      "maliciousContext": "Loaders abuse VEH hardware breakpoints, NtContinue redirection, fiber shellcode execution, TxF transactions, and unbacked remote calls to evade hooks.",
+      "sequence": [
+        {
+          "event": "api.call",
+          "where": {
+            "api": "NtCreateTransaction"
+          }
+        },
+        {
+          "event": "api.call",
+          "where": {
+            "api": [
+              "NtCreateSection",
+              "NtCreateSectionEx"
+            ]
+          }
+        },
+        {
+          "event": "api.call",
+          "where": {
+            "api": "NtRollbackTransaction"
+          }
+        }
+      ],
+      "withinSeconds": 30
+    },
+    {
+      "id": "SV.Hook.Inject.RemoteSectionMap",
+      "title": "Remote executable section mapped into another process",
+      "description": "A non-system process mapped a section view into a remote process via NtMapViewOfSection/NtMapViewOfSectionEx.",
+      "group": "SV.Hook.Inject.Primitives",
+      "groupTitle": "In-process memory execution and stealth injection primitives",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.remote_section_map"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "JIT engines, runtime debuggers, and fiber-based coroutine libraries occasionally allocate dynamic code, register VEH handlers, or use fibers.",
+      "maliciousContext": "Loaders abuse VEH hardware breakpoints, NtContinue redirection, fiber shellcode execution, TxF transactions, and unbacked remote calls to evade hooks.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtMapViewOfSection",
+          "NtMapViewOfSectionEx"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "isRemote": "true",
+        "tag": "exec_section_map"
+      }
+    },
+    {
+      "id": "SV.Hook.Inject.ProcessDebugAttach",
+      "title": "Non-system process attached debugger to remote process via NtDebugActiveProcess",
+      "description": "A non-system process called NtDebugActiveProcess against another process, usable for debug-object injection or memory extraction.",
+      "group": "SV.Hook.Inject.Primitives",
+      "groupTitle": "In-process memory execution and stealth injection primitives",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.debug_attach"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "JIT engines, runtime debuggers, and fiber-based coroutine libraries occasionally allocate dynamic code, register VEH handlers, or use fibers.",
+      "maliciousContext": "Loaders abuse VEH hardware breakpoints, NtContinue redirection, fiber shellcode execution, TxF transactions, and unbacked remote calls to evade hooks.",
+      "event": "api.call",
+      "where": {
+        "api": "NtDebugActiveProcess",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "isRemote": "true"
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.TokenImpersonation",
+      "title": "Process token impersonation or duplication API invoked",
+      "description": "A non-system caller invoked ImpersonateLoggedOnUser, SetThreadToken, or DuplicateTokenEx to assume another security context.",
+      "group": "SV.Hook.PrivEsc.TokenDriver",
+      "groupTitle": "Token impersonation, driver control, and account management hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.token_impersonate"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.token_impersonate"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
+      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "ImpersonateLoggedOnUser",
+          "NtDuplicateToken",
+          "SetThreadToken"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.NamedPipeImpersonate",
+      "title": "Named pipe client token impersonation invoked",
+      "description": "A non-system process created a named pipe and duplicated or impersonated a client token, a core primitive in Potato and named-pipe SYSTEM escalation.",
+      "group": "SV.Hook.PrivEsc.TokenDriver",
+      "groupTitle": "Token impersonation, driver control, and account management hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.pipe_impersonate"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
+      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
+      "sequence": [
+        {
+          "event": "api.call",
+          "where": {
+            "api": "NtCreateNamedPipeFile",
+            "trust": [
+              "app",
+              "other"
+            ]
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "ImpersonateLoggedOnUser",
+                  "NtDuplicateToken",
+                  "SetThreadToken"
+                ],
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": "NtFsControlFile",
+                "tag": "pipe_impersonate",
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "withinSeconds": 30
+    },
+    {
+      "id": "SV.Hook.PrivEsc.CreateProcessAsUser",
+      "title": "Process spawned with alternate token via CreateProcessAsUserW or CreateProcessWithLogonW",
+      "description": "A non-system process launched a child process under an alternate user or duplicated token.",
+      "group": "SV.Hook.PrivEsc.TokenDriver",
+      "groupTitle": "Token impersonation, driver control, and account management hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.create_proc_token"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.create_proc_token"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
+      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CreateProcessAsUserW",
+          "CreateProcessWithLogonW",
+          "CreateProcessWithTokenW"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.NtLoadDriver",
+      "title": "Kernel driver loaded directly via NtLoadDriver",
+      "description": "A process called NtLoadDriver directly to load a kernel driver into Ring 0, common in BYOVD exploits and rootkits.",
+      "group": "SV.Hook.PrivEsc.TokenDriver",
+      "groupTitle": "Token impersonation, driver control, and account management hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1068",
+        "T1543.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.nt_load_driver"
+        },
+        {
+          "axis": "backdoor",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.nt_load_driver"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
+      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
+      "event": "api.call",
+      "where": {
+        "api": "NtLoadDriver",
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.NtUnloadDriver",
+      "title": "Kernel driver unload requested via NtUnloadDriver",
+      "description": "A non-system process called NtUnloadDriver to detach a running kernel minifilter or security driver.",
+      "group": "SV.Hook.PrivEsc.TokenDriver",
+      "groupTitle": "Token impersonation, driver control, and account management hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.nt_unload_driver"
+        },
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.nt_unload_driver"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
+      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
+      "event": "api.call",
+      "where": {
+        "api": "NtUnloadDriver",
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.NetUserAdminAdd",
+      "title": "Local account created or added to local group via NetApi32",
+      "description": "A process called NetUserAdd or NetLocalGroupAddMembers to create a backdoor account or grant administrator group membership.",
+      "group": "SV.Hook.PrivEsc.TokenDriver",
+      "groupTitle": "Token impersonation, driver control, and account management hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1136.001",
+        "T1098"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.net_user_add"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
+      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NetLocalGroupAddMembers",
+          "NetUserAdd"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Service.AnsiCreateModify",
+      "title": "Windows service created or reconfigured via legacy ANSI API",
+      "description": "A process called CreateServiceA or ChangeServiceConfigA to install or alter a Windows service.",
+      "group": "SV.Hook.Service.AnsiPipe",
+      "groupTitle": "Service control, named pipe, COM moniker, and in-process WMI hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1543.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ansi_service"
+        },
+        {
+          "axis": "loader",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.ansi_service"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers, IPC services, and enterprise management clients create Windows services, local named pipes, COM objects, or WMI calls.",
+      "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
+      "event": "api.call",
+      "where": {
+        "api": "CreateServiceA",
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Service.WideCreateModify",
+      "title": "Suspicious service created or modified via CreateServiceW",
+      "description": "A non-system process invoked CreateServiceW or ChangeServiceConfigW pointing to a user-writable path or command shell.",
+      "group": "SV.Hook.Service.AnsiPipe",
+      "groupTitle": "Service control, named pipe, COM moniker, and in-process WMI hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1543.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.service_api"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers, IPC services, and enterprise management clients create Windows services, local named pipes, COM objects, or WMI calls.",
+      "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "ChangeServiceConfigW",
+          "CreateServiceW"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "path|contains": [
+          "\\AppData\\",
+          "\\ProgramData\\",
+          "\\Temp\\",
+          "\\Users\\Public\\",
+          "cmd.exe",
+          "powershell"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Service.DeleteServiceApi",
+      "title": "Windows service deleted via DeleteService API",
+      "description": "A non-system process invoked DeleteService to remove an installed Windows service.",
+      "group": "SV.Hook.Service.AnsiPipe",
+      "groupTitle": "Service control, named pipe, COM moniker, and in-process WMI hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1489",
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "ransomware.service_delete"
+        },
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.service_delete"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers, IPC services, and enterprise management clients create Windows services, local named pipes, COM objects, or WMI calls.",
+      "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
+      "event": "api.call",
+      "where": {
+        "api": "DeleteService",
+        "trust": [
+          "app",
+          "other"
+        ]
+      },
+      "except": {
+        "process": [
+          "msiexec.exe",
+          "setup.exe",
+          "tiworker.exe",
+          "trustedinstaller.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Service.SuspiciousNamedPipe",
+      "title": "Suspicious C2 or lateral-movement named pipe created via hook",
+      "description": "A non-system process created or connected to a named pipe matching common post-exploitation or SMB beacon naming patterns.",
+      "group": "SV.Hook.Service.AnsiPipe",
+      "groupTitle": "Service control, named pipe, COM moniker, and in-process WMI hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1570",
+        "T1071"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.c2_named_pipe"
+        },
+        {
+          "axis": "worm",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "worm.c2_named_pipe"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers, IPC services, and enterprise management clients create Windows services, local named pipes, COM objects, or WMI calls.",
+      "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
+      "event": "api.call",
+      "where": {
+        "api": "NtCreateNamedPipeFile",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "pipeName|contains": [
+          "MSSE-",
+          "msagent_",
+          "paexec",
+          "postex_",
+          "psexec",
+          "remcom",
+          "status_"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Service.ComElevatedMoniker",
+      "title": "Elevated COM moniker or sensitive DCOM CLSID activated",
+      "description": "A non-system process called CoGetObject or CoCreateInstanceEx with an Elevation moniker or sensitive execution CLSID.",
+      "group": "SV.Hook.Service.AnsiPipe",
+      "groupTitle": "Service control, named pipe, COM moniker, and in-process WMI hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1548.002",
+        "T1559.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.com_elevate"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.com_elevate"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers, IPC services, and enterprise management clients create Windows services, local named pipes, COM objects, or WMI calls.",
+      "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": [
+              "CoCreateInstance",
+              "CoCreateInstanceEx",
+              "CoGetObject"
+            ]
+          },
+          {
+            "field": "trust",
+            "op": "equals",
+            "value": [
+              "app",
+              "other"
+            ]
+          },
+          {
+            "any": [
+              {
+                "field": "tag",
+                "op": "equals",
+                "value": [
+                  "com_elevation_moniker",
+                  "dcom_lateral_exec"
+                ]
+              },
+              {
+                "field": "clsid",
+                "op": "equals",
+                "value": [
+                  "{3E5FC7F9-9A51-4367-9063-A120244FBEC7}",
+                  "{9BA05972-F6A8-11CF-A442-00A0C90A8F39}",
+                  "{C08AFD90-F2A1-11D1-8455-00A0C91F3880}",
+                  "{D2E7041B-2927-42FB-8E9F-7CE93B6DC937}"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Service.InProcessWmiExec",
+      "title": "In-process WMI method execution via WbemExecMethod",
+      "description": "A non-system process invoked WbemExecMethod directly via COM/fastprox to spawn processes or alter WMI state without wmic.exe.",
+      "group": "SV.Hook.Service.AnsiPipe",
+      "groupTitle": "Service control, named pipe, COM moniker, and in-process WMI hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1047"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.wmi_com_api"
+        },
+        {
+          "axis": "worm",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "worm.wmi_com_api"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers, IPC services, and enterprise management clients create Windows services, local named pipes, COM objects, or WMI calls.",
+      "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
+      "event": "api.call",
+      "where": {
+        "api": "WbemExecMethod",
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Network.StratumJsonRpc",
+      "title": "Stratum JSON-RPC mining traffic observed in socket send hook",
+      "description": "Socket send hook detected Stratum JSON-RPC mining protocol messages (mining.subscribe/authorize/submit).",
+      "group": "SV.Hook.Network.Covert",
+      "groupTitle": "Covert socket, mining, SMB, and download API hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1496.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "miner",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "miner.stratum_rpc"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, updaters, and file-sync utilities regularly invoke WinINet, WinHTTP, WebSocket, QUIC, or SMB network APIs.",
+      "maliciousContext": "Implants and worms invoke Stratum JSON-RPC sends, SMB admin share mounts, internal LAN port bursts, ANSI downloaders, or WebSocket/QUIC C2 channels.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "WSASend",
+          "send"
+        ],
+        "tag": "stratum_jsonrpc"
+      }
+    },
+    {
+      "id": "SV.Hook.Network.SmbAdminShareMount",
+      "title": "SMB administrative share connection via WNetAddConnection2W",
+      "description": "A process mounted a remote SMB administrative share (ADMIN$, C$, or IPC$) through WNetAddConnection2W.",
+      "group": "SV.Hook.Network.Covert",
+      "groupTitle": "Covert socket, mining, SMB, and download API hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Lateral Movement",
+      "attackIds": [
+        "T1021.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "worm",
+          "points": 50,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "worm.smb_admin_share"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, updaters, and file-sync utilities regularly invoke WinINet, WinHTTP, WebSocket, QUIC, or SMB network APIs.",
+      "maliciousContext": "Implants and worms invoke Stratum JSON-RPC sends, SMB admin share mounts, internal LAN port bursts, ANSI downloaders, or WebSocket/QUIC C2 channels.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "WNetAddConnection2W"
+          },
+          {
+            "any": [
+              {
+                "field": "tag",
+                "op": "equals",
+                "value": "smb_admin_share"
+              },
+              {
+                "field": "path",
+                "op": "contains",
+                "value": [
+                  "\\ADMIN$",
+                  "\\C$",
+                  "\\IPC$"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Network.LanConnectBurst",
+      "title": "Socket connection burst across five internal LAN endpoints",
+      "description": "A process attempted socket connections to five or more distinct RFC1918 hosts on ports 135, 139, 445, or 3389 within sixty seconds.",
+      "group": "SV.Hook.Network.Covert",
+      "groupTitle": "Covert socket, mining, SMB, and download API hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1046",
+        "T1021.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "worm",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "worm.lan_scan"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, updaters, and file-sync utilities regularly invoke WinINet, WinHTTP, WebSocket, QUIC, or SMB network APIs.",
+      "maliciousContext": "Implants and worms invoke Stratum JSON-RPC sends, SMB admin share mounts, internal LAN port bursts, ANSI downloaders, or WebSocket/QUIC C2 channels.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": [
+              "WSAConnect",
+              "connect"
+            ]
+          },
+          {
+            "field": "port",
+            "op": "equals",
+            "list": "wormPorts"
+          },
+          {
+            "field": "isPrivateIp",
+            "op": "equals",
+            "value": "true"
+          }
+        ]
+      },
+      "count": 5,
+      "withinSeconds": 60,
+      "distinctBy": "endpoint"
+    },
+    {
+      "id": "SV.Hook.Network.AnsiHttpDownload",
+      "title": "Legacy ANSI WinINet or URLDownloadToFileA network transfer invoked",
+      "description": "A non-system process invoked ANSI WinINet or URLDownloadToFileA calls, frequently used by compact native droppers and shellcode loaders.",
+      "group": "SV.Hook.Network.Covert",
+      "groupTitle": "Covert socket, mining, SMB, and download API hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1105",
+        "T1071.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.ansi_http_api"
+        },
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.ansi_http_api"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, updaters, and file-sync utilities regularly invoke WinINet, WinHTTP, WebSocket, QUIC, or SMB network APIs.",
+      "maliciousContext": "Implants and worms invoke Stratum JSON-RPC sends, SMB admin share mounts, internal LAN port bursts, ANSI downloaders, or WebSocket/QUIC C2 channels.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "HttpOpenRequestW",
+          "URLDownloadToFileA"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Network.UrlDownloadToFile",
+      "title": "Payload downloaded directly to disk via URLDownloadToFileW",
+      "description": "A non-system process invoked URLDownloadToFileW to write a remote file into Temp, AppData, or Public folders.",
+      "group": "SV.Hook.Network.Covert",
+      "groupTitle": "Covert socket, mining, SMB, and download API hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1105"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.urldownload_api"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, updaters, and file-sync utilities regularly invoke WinINet, WinHTTP, WebSocket, QUIC, or SMB network APIs.",
+      "maliciousContext": "Implants and worms invoke Stratum JSON-RPC sends, SMB admin share mounts, internal LAN port bursts, ANSI downloaders, or WebSocket/QUIC C2 channels.",
+      "event": "api.call",
+      "where": {
+        "api": "URLDownloadToFileW",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "path|contains": [
+          "\\AppData\\",
+          "\\ProgramData\\",
+          "\\Temp\\",
+          "\\Users\\Public\\"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Network.WebSocketOrQuicUnbacked",
+      "title": "WebSocket or QUIC data sent from unbacked memory or non-browser caller",
+      "description": "An unbacked memory caller transmitted data over WinHTTP WebSocket or MsQuic streams, an emerging covert C2 transport.",
+      "group": "SV.Hook.Network.Covert",
+      "groupTitle": "Covert socket, mining, SMB, and download API hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1071.001",
+        "T1573"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ws_quic_c2"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers, updaters, and file-sync utilities regularly invoke WinINet, WinHTTP, WebSocket, QUIC, or SMB network APIs.",
+      "maliciousContext": "Implants and worms invoke Stratum JSON-RPC sends, SMB admin share mounts, internal LAN port bursts, ANSI downloaders, or WebSocket/QUIC C2 channels.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "MsQuicStreamSend",
+          "WinHttpWebSocketCompleteUpgrade",
+          "WinHttpWebSocketSend"
+        ],
+        "trust": "other"
+      }
+    },
+    {
+      "id": "SV.Hook.Ransomware.CryptoEncryptBurst",
+      "title": "High-volume symmetric encryption API burst from non-system caller",
+      "description": "A non-system process invoked BCryptEncrypt or CryptEncrypt at least one hundred times within thirty seconds.",
+      "group": "SV.Hook.Ransomware.Crypto",
+      "groupTitle": "Bulk encryption, Restart Manager, and destructive file hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.crypto_burst"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Backup utilities, disk archivers, and installers occasionally encrypt data, invoke Restart Manager to close locked apps, or hide cache files.",
+      "maliciousContext": "Ransomware combines bulk symmetric encryption bursts, Restart Manager file unlocking, hidden/system attribute abuse, and rapid file deletions.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "BCryptEncrypt",
+          "CryptEncrypt"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ]
+      },
+      "count": 100,
+      "withinSeconds": 30
+    },
+    {
+      "id": "SV.Hook.Ransomware.RestartManagerShutdown",
+      "title": "Restart Manager session followed by file-locking process shutdown",
+      "description": "A process started a Windows Restart Manager session and called RmShutdown within thirty seconds to release locked files.",
+      "group": "SV.Hook.Ransomware.Crypto",
+      "groupTitle": "Bulk encryption, Restart Manager, and destructive file hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1489",
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.restart_manager"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Backup utilities, disk archivers, and installers occasionally encrypt data, invoke Restart Manager to close locked apps, or hide cache files.",
+      "maliciousContext": "Ransomware combines bulk symmetric encryption bursts, Restart Manager file unlocking, hidden/system attribute abuse, and rapid file deletions.",
+      "sequence": [
+        {
+          "event": "api.call",
+          "where": {
+            "api": "RmStartSession"
+          },
+          "except": {
+            "process": [
+              "msiexec.exe",
+              "setup.exe",
+              "tiworker.exe",
+              "trustedinstaller.exe"
+            ]
+          }
+        },
+        {
+          "event": "api.call",
+          "where": {
+            "api": "RmShutdown"
+          }
+        }
+      ],
+      "withinSeconds": 30
+    },
+    {
+      "id": "SV.Hook.Ransomware.HiddenSystemFileAttr",
+      "title": "Executable or script marked Hidden and System via SetFileAttributesW",
+      "description": "A non-system process applied Hidden and System file attributes to an artifact in Temp, AppData, or Public folders.",
+      "group": "SV.Hook.Ransomware.Crypto",
+      "groupTitle": "Bulk encryption, Restart Manager, and destructive file hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1564.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.hidden_attr"
+        },
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.hidden_attr"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Backup utilities, disk archivers, and installers occasionally encrypt data, invoke Restart Manager to close locked apps, or hide cache files.",
+      "maliciousContext": "Ransomware combines bulk symmetric encryption bursts, Restart Manager file unlocking, hidden/system attribute abuse, and rapid file deletions.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "SetFileAttributesW"
+          },
+          {
+            "field": "trust",
+            "op": "equals",
+            "value": [
+              "app",
+              "other"
+            ]
+          },
+          {
+            "field": "fileAttributes",
+            "op": "contains",
+            "value": "HIDDEN"
+          },
+          {
+            "field": "fileAttributes",
+            "op": "contains",
+            "value": "SYSTEM"
+          },
+          {
+            "field": "path",
+            "op": "contains",
+            "value": [
+              "\\AppData\\",
+              "\\ProgramData\\",
+              "\\Temp\\",
+              "\\Users\\Public\\"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Ransomware.DeleteFileBurstApi",
+      "title": "Rapid file deletion API burst targeting user folders",
+      "description": "A non-system process invoked DeleteFileW or NtDeleteFile twenty or more times on distinct paths within thirty seconds.",
+      "group": "SV.Hook.Ransomware.Crypto",
+      "groupTitle": "Bulk encryption, Restart Manager, and destructive file hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1485",
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.delete_api_burst"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Backup utilities, disk archivers, and installers occasionally encrypt data, invoke Restart Manager to close locked apps, or hide cache files.",
+      "maliciousContext": "Ransomware combines bulk symmetric encryption bursts, Restart Manager file unlocking, hidden/system attribute abuse, and rapid file deletions.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "DeleteFileW",
+          "NtDeleteFile"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "path|contains": [
+          "\\Desktop\\",
+          "\\Documents\\",
+          "\\Downloads\\",
+          "\\OneDrive\\",
+          "\\Pictures\\"
+        ]
+      },
+      "count": 20,
+      "withinSeconds": 30,
+      "distinctBy": "path"
+    },
+    {
+      "id": "SV.Hook.Office.SuspiciousDllLoad",
+      "title": "Office process dynamically loaded scripting, CLR, or network DLL",
+      "description": "An Office application loaded a scripting engine, .NET CLR, or HTTP download DLL via LdrLoadDll or LoadLibrary.",
+      "group": "SV.Hook.Office.ScriptAmsi",
+      "groupTitle": "Office DLL loading, AMSI content, CLR hosting, and script hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1204.002",
+        "T1059"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.office_dll_load"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate Office add-ins, .NET applications, and enterprise scripts load managed runtimes or pass buffers to AMSI during normal operation.",
+      "maliciousContext": "Malicious documents and fileless loaders force Office to load scripting/CLR/network DLLs, trigger high-risk AMSI content tags, or decompress payloads in memory.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "officeProcs"
+          },
+          {
+            "field": "api",
+            "op": "equals",
+            "value": [
+              "LdrLoadDll",
+              "LoadLibraryExW"
+            ]
+          },
+          {
+            "field": "module",
+            "op": "equals",
+            "list": "officeSuspiciousDlls"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Script.AmsiMaliciousContentTag",
+      "title": "AMSI scan hook flagged high-risk script or bypass content tags",
+      "description": "AmsiScanBuffer or AmsiScanString received script content tagged with AMSI bypass, reflective loading, download cradle, or credential access indicators.",
+      "group": "SV.Hook.Office.ScriptAmsi",
+      "groupTitle": "Office DLL loading, AMSI content, CLR hosting, and script hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1059",
+        "T1027"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.amsi_malicious_content"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.amsi_malicious_content"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate Office add-ins, .NET applications, and enterprise scripts load managed runtimes or pass buffers to AMSI during normal operation.",
+      "maliciousContext": "Malicious documents and fileless loaders force Office to load scripting/CLR/network DLLs, trigger high-risk AMSI content tags, or decompress payloads in memory.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "AmsiScanBuffer",
+          "AmsiScanString"
+        ],
+        "contentTags|contains": [
+          "amsi_bypass",
+          "credential_dump",
+          "download_cradle",
+          "etw_bypass",
+          "reflective_load",
+          "shellcode_alloc"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.Script.UnmanagedClrHost",
+      "title": "Unmanaged code initialized .NET CLR runtime from non-system memory",
+      "description": "An unbacked or native caller invoked CLRCreateInstance, CorBindToRuntimeEx, or coreclr_initialize to host .NET assemblies in memory.",
+      "group": "SV.Hook.Office.ScriptAmsi",
+      "groupTitle": "Office DLL loading, AMSI content, CLR hosting, and script hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1620"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.unmanaged_clr_host"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate Office add-ins, .NET applications, and enterprise scripts load managed runtimes or pass buffers to AMSI during normal operation.",
+      "maliciousContext": "Malicious documents and fileless loaders force Office to load scripting/CLR/network DLLs, trigger high-risk AMSI content tags, or decompress payloads in memory.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "CLRCreateInstance",
+          "CorBindToRuntimeEx",
+          "coreclr_initialize"
+        ],
+        "trust": "other"
+      }
+    },
+    {
+      "id": "SV.Hook.Script.InProcessActiveScript",
+      "title": "In-process VBScript or JScript engine executed dynamic script text",
+      "description": "A non-system process invoked ActiveScriptParseText or JsRunScript from dynamic or unbacked code.",
+      "group": "SV.Hook.Office.ScriptAmsi",
+      "groupTitle": "Office DLL loading, AMSI content, CLR hosting, and script hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1059.005",
+        "T1059.007"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.activescript_eval"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate Office add-ins, .NET applications, and enterprise scripts load managed runtimes or pass buffers to AMSI during normal operation.",
+      "maliciousContext": "Malicious documents and fileless loaders force Office to load scripting/CLR/network DLLs, trigger high-risk AMSI content tags, or decompress payloads in memory.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "ActiveScriptParseText",
+          "JsParseScript",
+          "JsRunScript",
+          "JsRunSerializedScript"
+        ],
+        "trust": "other"
+      }
+    },
+    {
+      "id": "SV.Hook.Script.UnbackedDecompress",
+      "title": "In-memory payload decompressed from unbacked code via RtlDecompressBuffer",
+      "description": "Unbacked executable memory invoked RtlDecompressBuffer or RtlDecompressBufferEx to unpack a staged payload in memory.",
+      "group": "SV.Hook.Office.ScriptAmsi",
+      "groupTitle": "Office DLL loading, AMSI content, CLR hosting, and script hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1140",
+        "T1027"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.unbacked_decompress"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate Office add-ins, .NET applications, and enterprise scripts load managed runtimes or pass buffers to AMSI during normal operation.",
+      "maliciousContext": "Malicious documents and fileless loaders force Office to load scripting/CLR/network DLLs, trigger high-risk AMSI content tags, or decompress payloads in memory.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "RtlDecompressBuffer",
+          "RtlDecompressBufferEx"
+        ],
+        "trust": "other"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.AntiVmRootDevice",
+      "title": "Device environment check reported by hook",
+      "description": "User-mode hook observed a query against virtualization-related device or firmware paths.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "AntiVmRootDevice",
+        "category": "AntiEvasion"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.KnownDllsNtdllOpen",
+      "title": "KnownDlls ntdll section open reported by hook",
+      "description": "User-mode hook observed a process opening \\KnownDlls\\ntdll.dll, which may precede clean-copy unhooking or inspection.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "KnownDllsNtdllOpen",
+        "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.RwToRxUnpack",
+      "title": "Writable-to-executable memory transition reported by hook",
+      "description": "User-mode hook observed a memory region changing from writable to executable (common in JIT compilers and unpackers).",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "RwToRxUnpack",
+        "category": "Memory"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.DotNetInMemoryAssembly",
+      "title": "In-memory managed .NET assembly load reported by hook",
+      "description": "User-mode hook observed a .NET assembly loaded from a byte array in memory without an on-disk path.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "DotNetInMemoryAssembly",
+        "category": "Script"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.RogueRootCertInstall",
+      "title": "Root certificate store addition reported by hook",
+      "description": "User-mode hook observed a request to add a certificate to the Windows Root certificate store.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "RogueRootCertInstall",
+        "category": "CryptoTls"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.ComWmiLateralOrExec",
+      "title": "COM or WMI execution invocation reported by hook",
+      "description": "User-mode hook observed a COM or WMI execution interface call.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "ComWmiLateralOrExec",
+        "category": "ComWmi"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.ComTaskScheduler",
+      "title": "COM Task Scheduler operation reported by hook",
+      "description": "User-mode hook observed a process invoking Task Scheduler COM interfaces.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "ComTaskScheduler",
+        "category": "ComWmi"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.ScreenCapture",
+      "title": "Single desktop screen capture reported by hook",
+      "description": "User-mode hook observed a desktop graphics capture operation.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "ScreenCapture",
+        "category": "Input"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.DirectSyscall",
+      "title": "Direct system call observed by instrumentation",
+      "description": "Instrumentation monitor observed a syscall instruction executed outside ntdll/win32u (common in Go binaries and custom stubs).",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "DirectSyscallDetected",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.IndirectSyscall",
+      "title": "Indirect system call observed by instrumentation",
+      "description": "Instrumentation monitor observed a syscall trampoline jump into ntdll from external code.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "IndirectSyscallBypass",
+        "category": "SyscallMonitor"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.AgentPipeProbed",
+      "title": "Monitor resource query reported by hook",
+      "description": "User-mode hook observed a query touching paths or pipes associated with telemetry infrastructure.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentPipeOrPathProbed",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.CircuitBreakerTripped",
+      "title": "Hook rate-limit circuit breaker activated",
+      "description": "Per-process hook rate limiter temporarily throttled an unusually high-frequency API call loop.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": "ApiHookCircuitBreakerTripped",
+        "category": "Integrity"
+      }
+    }
+  ]
+}

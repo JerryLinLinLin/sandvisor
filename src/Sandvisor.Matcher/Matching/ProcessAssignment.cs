@@ -153,6 +153,21 @@ internal sealed class ProcessAssignment
         return witness.ToArray();
     }
 
+    internal int RemoveActor(ulong key)
+    {
+        int removed = 0;
+        for (int i = 0; i < _domains.Length; i++)
+        {
+            if (_domains[i].Remove(key))
+            {
+                Memberships--;
+                removed++;
+            }
+        }
+
+        return removed;
+    }
+
     private bool Find(
         Dictionary<ulong, ProcessLifetime> starts,
         ReadOnlySpan<int> order,

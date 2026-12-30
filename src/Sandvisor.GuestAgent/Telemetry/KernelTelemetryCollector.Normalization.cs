@@ -224,6 +224,15 @@ public sealed partial class KernelTelemetryCollector
             return false;
         }
 
+        if (isDelete
+            && (trimmed.Contains(@"\System Volume Information", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains(@"\pagefile.sys", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains(@"\hiberfil.sys", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Contains(@"\swapfile.sys", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
         for (int i = 0; i < s_noisyFilePathSubstrings.Length; i++)
         {
             if (trimmed.Contains(s_noisyFilePathSubstrings[i], StringComparison.OrdinalIgnoreCase))
@@ -233,6 +242,20 @@ public sealed partial class KernelTelemetryCollector
         }
 
         return false;
+    }
+
+    internal static bool IsTier1SensitiveCredentialReadPath(string? normalizedPath)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedPath))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> trimmed = normalizedPath.AsSpan().Trim();
+        return trimmed.EndsWith(@"\Windows\System32\config\SAM".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith(@"\Windows\System32\config\SYSTEM".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith(@"\Windows\System32\config\SECURITY".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || trimmed.EndsWith(@"\NTDS\ntds.dit".AsSpan(), StringComparison.OrdinalIgnoreCase);
     }
 
     public static IReadOnlyList<string> ParseDnsQueryResultAddresses(string? queryResults)

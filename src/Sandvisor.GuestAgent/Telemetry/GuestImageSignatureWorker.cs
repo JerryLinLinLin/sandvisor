@@ -1,33 +1,45 @@
 using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
+using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.GuestAgent.Hooks;
 
 namespace Sandvisor.GuestAgent.Services;
 
 /// <summary>
 /// Single-threaded <see cref="ThreadPriority.BelowNormal"/> background worker that inspects newly started
-/// tracked process images for Authenticode static layout, bounded SHA-256 Authentihash, deduplicated
-/// PKCS#7 certificate extraction, and 3-state live <c>PEB-&gt;ImageBaseAddress</c> anti-TOCTOU verification.
+/// tracked process executables, non-OS loaded modules, and kernel drivers for Authenticode static layout,
+/// bounded SHA-256 Authentihash, deduplicated PKCS#7 certificate extraction, lightweight &lt;= 64 KiB
+/// static structural/capability hints (SVE2 Tag 12), and 3-state live <c>PEB-&gt;ImageBaseAddress</c>
+/// anti-TOCTOU verification (strictly for <see cref="GuestImageKind.ProcessExe"/>).
 /// </summary>
 internal sealed class GuestImageSignatureWorker : IDisposable
 {
+    public const long DefaultModuleHashBudgetBytes = 64L * 1024 * 1024;
+
     internal readonly record struct WorkItem(
         int ProcessId,
         ulong ProcessStartKey,
         string ImagePath,
-        DateTimeOffset StartedAtUtc);
+        DateTimeOffset StartedAtUtc,
+        GuestImageKind ImageKind = GuestImageKind.ProcessExe);
 
     private readonly record struct StaticFileCacheKey(
         string NormalizedPath,
         long FileSizeBytes,
         long LastWriteTimeUtcTicks);
 
+    private readonly record struct CachedStaticInspection(
+        PeStaticInspectionResult Inspection,
+        PeStaticInspector.LightweightStaticHints StaticHints);
+
     private const int ChannelCapacity = 1024;
     private const int MaxCompletedQueueEntries = 2048;
-    private const int MaxStaticFileCacheEntries = 512;
+    private const int MaxStaticFileCacheEntries = 1024;
     private const int MaxTransmittedCertHashes = 4096;
     private const int LiveHeaderReadBytes = 4096;
     private const int Peb64ImageBaseAddressOffset = 0x10;
@@ -37,14 +49,16 @@ internal sealed class GuestImageSignatureWorker : IDisposable
     private readonly Action _onItemCompleted;
     private readonly Func<int, ulong, DateTimeOffset, PeHeaderIdentity, GuestImageHeaderMatchState> _liveHeaderChecker;
     private readonly Channel<WorkItem> _workChannel;
+    private readonly Channel<WorkItem> _moduleWorkChannel;
     private readonly AutoResetEvent _workAvailable = new(initialState: false);
     private readonly Lock _queueLock = new();
     private readonly Queue<GuestProcessImageSignatureEvent> _completedQueue = new();
     private readonly HashSet<string> _transmittedCertBlobHashes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<StaticFileCacheKey, PeStaticInspectionResult> _staticFileCache = [];
+    private readonly Dictionary<StaticFileCacheKey, CachedStaticInspection> _staticFileCache = [];
     private readonly Thread _workerThread;
 
     private long _remainingHashBudgetBytes = PeStaticInspector.DefaultSandboxHashBudgetBytes;
+    private long _remainingModuleHashBudgetBytes = DefaultModuleHashBudgetBytes;
     private int _completedCount;
     private int _sessionGeneration;
     private int _stopRequested;
@@ -65,6 +79,13 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             SingleWriter = false,
             AllowSynchronousContinuations = false,
         });
+        _moduleWorkChannel = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(ChannelCapacity)
+        {
+            FullMode = BoundedChannelFullMode.DropNewest,
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false,
+        });
 
         _workerThread = new Thread(RunWorkerLoop)
         {
@@ -79,18 +100,42 @@ internal sealed class GuestImageSignatureWorker : IDisposable
 
     public long RemainingHashBudgetBytes => Interlocked.Read(ref _remainingHashBudgetBytes);
 
-    public bool Enqueue(int processId, ulong processStartKey, string imagePath, DateTimeOffset startedAtUtc)
+    public long RemainingModuleHashBudgetBytes => Interlocked.Read(ref _remainingModuleHashBudgetBytes);
+
+    public bool Enqueue(int processId, ulong processStartKey, string imagePath, DateTimeOffset startedAtUtc) =>
+        Enqueue(processId, processStartKey, imagePath, startedAtUtc, GuestImageKind.ProcessExe);
+
+    public bool Enqueue(
+        int processId,
+        ulong processStartKey,
+        string imagePath,
+        DateTimeOffset startedAtUtc,
+        GuestImageKind imageKind)
     {
         if (Volatile.Read(ref _disposed) != 0
             || Volatile.Read(ref _stopRequested) != 0
-            || processId <= 4
             || string.IsNullOrWhiteSpace(imagePath))
         {
             return false;
         }
 
-        var item = new WorkItem(processId, processStartKey, imagePath.Trim(), startedAtUtc);
-        if (!_workChannel.Writer.TryWrite(item))
+        if (imageKind == GuestImageKind.KernelDriver)
+        {
+            if (processId < 0)
+            {
+                return false;
+            }
+        }
+        else if (processId <= 4)
+        {
+            return false;
+        }
+
+        var item = new WorkItem(processId, processStartKey, imagePath.Trim(), startedAtUtc, imageKind);
+        Channel<WorkItem> targetChannel = imageKind == GuestImageKind.ProcessExe
+            ? _workChannel
+            : _moduleWorkChannel;
+        if (!targetChannel.Writer.TryWrite(item))
         {
             return false;
         }
@@ -108,9 +153,14 @@ internal sealed class GuestImageSignatureWorker : IDisposable
 
         _ = Interlocked.Increment(ref _sessionGeneration);
         Interlocked.Exchange(ref _remainingHashBudgetBytes, PeStaticInspector.DefaultSandboxHashBudgetBytes);
+        Interlocked.Exchange(ref _remainingModuleHashBudgetBytes, DefaultModuleHashBudgetBytes);
 
         // Drain any stale unstarted work items from pre-claim standby activity.
         while (_workChannel.Reader.TryRead(out _))
+        {
+        }
+
+        while (_moduleWorkChannel.Reader.TryRead(out _))
         {
         }
 
@@ -219,6 +269,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
 
         Volatile.Write(ref _stopRequested, 1);
         _ = _workChannel.Writer.TryComplete();
+        _ = _moduleWorkChannel.Writer.TryComplete();
         SignalWorkAvailable();
 
         if (_workerThread.IsAlive && _workerThread != Thread.CurrentThread)
@@ -244,52 +295,66 @@ internal sealed class GuestImageSignatureWorker : IDisposable
     {
         while (Volatile.Read(ref _stopRequested) == 0 && Volatile.Read(ref _disposed) == 0)
         {
-            bool processedAny = false;
-            while (Volatile.Read(ref _stopRequested) == 0
-                && Volatile.Read(ref _disposed) == 0
-                && _workChannel.Reader.TryRead(out WorkItem item))
+            // Strict two-tier priority: always drain main process EXE inspections ahead of
+            // lower-priority LoadedModule / KernelDriver inspections.
+            if (_workChannel.Reader.TryRead(out WorkItem exeItem))
             {
-                processedAny = true;
-                try
-                {
-                    ProcessWorkItem(item);
-                }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
-                {
-                    // Isolate unexpected file/process inspection errors so the background worker never dies.
-                }
+                SafeProcessWorkItem(exeItem);
+                continue;
             }
 
-            if (!processedAny)
+            if (_moduleWorkChannel.Reader.TryRead(out WorkItem moduleItem))
             {
-                try
-                {
-                    _ = _workAvailable.WaitOne(250);
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
+                SafeProcessWorkItem(moduleItem);
+                continue;
             }
+
+            try
+            {
+                _ = _workAvailable.WaitOne(250);
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+        }
+    }
+
+    private void SafeProcessWorkItem(WorkItem item)
+    {
+        try
+        {
+            ProcessWorkItem(item);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Isolate unexpected file/process inspection errors so the background worker never dies.
         }
     }
 
     private void ProcessWorkItem(WorkItem item)
     {
         int startGen = Volatile.Read(ref _sessionGeneration);
-        PeStaticInspectionResult diskResult = InspectDiskFileWithSessionCache(item.ImagePath);
+        PeStaticInspectionResult diskResult = InspectDiskFileWithSessionCache(
+            item.ImagePath,
+            item.ImageKind,
+            out PeStaticInspector.LightweightStaticHints staticHints);
         if (!diskResult.IsPe && diskResult.Flags == PeStaticAnomalies.NotPe)
         {
             return;
         }
 
-        GuestImageHeaderMatchState liveState = diskResult.IsPe
-            ? _liveHeaderChecker(
-                item.ProcessId,
-                item.ProcessStartKey,
-                item.StartedAtUtc,
-                diskResult.HeaderIdentity)
-            : GuestImageHeaderMatchState.PostExitOrPplSkipped;
+        // Skip live PEB->ImageBaseAddress verification for LoadedModule and KernelDriver
+        // so DLL/driver headers are never compared against the host process's main EXE PEB.
+        GuestImageHeaderMatchState liveState = item.ImageKind == GuestImageKind.ProcessExe
+            ? (diskResult.IsPe
+                ? _liveHeaderChecker(
+                    item.ProcessId,
+                    item.ProcessStartKey,
+                    item.StartedAtUtc,
+                    diskResult.HeaderIdentity)
+                : GuestImageHeaderMatchState.PostExitOrPplSkipped)
+            : GuestImageHeaderMatchState.NotChecked;
 
         if (Volatile.Read(ref _sessionGeneration) != startGen || Volatile.Read(ref _disposed) != 0)
         {
@@ -313,7 +378,10 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             CompanyName: diskResult.VersionProfile.CompanyName,
             ProductName: diskResult.VersionProfile.ProductName,
             OriginalFileName: diskResult.VersionProfile.OriginalFileName,
-            ObservedAtUtc: DateTimeOffset.UtcNow);
+            ObservedAtUtc: DateTimeOffset.UtcNow,
+            ImageKind: item.ImageKind,
+            StaticStructuralAnomalies: staticHints.StructuralAnomalies,
+            StaticCapabilityBits: staticHints.CapabilityBits);
 
         bool enqueued = false;
         lock (_queueLock)
@@ -337,78 +405,318 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         }
     }
 
-    private PeStaticInspectionResult InspectDiskFileWithSessionCache(string imagePath)
+    private unsafe PeStaticInspectionResult InspectDiskFileWithSessionCache(
+        string imagePath,
+        GuestImageKind imageKind,
+        out PeStaticInspector.LightweightStaticHints staticHints)
     {
-        StaticFileCacheKey? cacheKey = TryBuildFileCacheKey(imagePath);
-        if (cacheKey.HasValue)
-        {
-            lock (_queueLock)
-            {
-                if (_staticFileCache.TryGetValue(cacheKey.Value, out PeStaticInspectionResult? cached))
-                {
-                    return cached;
-                }
-            }
-        }
+        staticHints = default;
 
-        long budgetSnapshot = Interlocked.Read(ref _remainingHashBudgetBytes);
-        long localBudget = budgetSnapshot;
-        PeStaticInspectionResult inspected = PeStaticInspector.InspectFile(
+        if (!TryOpenPinnedDiskFileHandle(
             imagePath,
-            ref localBudget,
-            yieldEvery1MiB: true);
-        long spent = Math.Max(0L, budgetSnapshot - localBudget);
-        if (spent > 0)
+            out SafeFileHandle? handle,
+            out string normalizedCachePath,
+            out long fileLength,
+            out long lastWriteTicks)
+            || handle is null)
         {
-            _ = Interlocked.Add(ref _remainingHashBudgetBytes, -spent);
-            if (Interlocked.Read(ref _remainingHashBudgetBytes) < 0)
-            {
-                Interlocked.Exchange(ref _remainingHashBudgetBytes, 0L);
-            }
+            return CreateReadFailedResult();
         }
 
-        if (cacheKey.HasValue
-            && inspected.IsPe
-            && (inspected.Flags & PeStaticAnomalies.InspectionReadFailed) == 0)
+        using (handle)
         {
-            lock (_queueLock)
+            // Restrict the metadata-keyed static file cache strictly to admin-protected OS/Program Files
+            // roots so an unprivileged guest process can never poison cached Authenticode/Tag 12 results
+            // in writable directories (e.g. C:\Temp) via in-place overwrite + SetFileTime.
+            bool allowStaticCache = IsProtectedStaticCachePath(normalizedCachePath);
+            var cacheKey = new StaticFileCacheKey(normalizedCachePath, fileLength, lastWriteTicks);
+            if (allowStaticCache)
             {
-                if (_staticFileCache.Count >= MaxStaticFileCacheEntries)
+                lock (_queueLock)
                 {
-                    _staticFileCache.Clear();
+                    if (_staticFileCache.TryGetValue(cacheKey, out CachedStaticInspection cached))
+                    {
+                        staticHints = cached.StaticHints;
+                        return cached.Inspection;
+                    }
                 }
-
-                _staticFileCache[cacheKey.Value] = inspected;
             }
-        }
 
-        return inspected;
+            ref long targetBudget = ref (imageKind == GuestImageKind.ProcessExe
+                ? ref _remainingHashBudgetBytes
+                : ref _remainingModuleHashBudgetBytes);
+
+            long budgetSnapshot = Interlocked.Read(ref targetBudget);
+            long localBudget = budgetSnapshot;
+            PeStaticInspectionResult inspected = PeStaticInspector.InspectHandle(
+                handle,
+                ref localBudget,
+                knownLength: fileLength,
+                yieldEvery1MiB: true);
+
+            long spent = Math.Max(0L, budgetSnapshot - localBudget);
+            if (spent > 0)
+            {
+                _ = Interlocked.Add(ref targetBudget, -spent);
+                if (Interlocked.Read(ref targetBudget) < 0)
+                {
+                    Interlocked.Exchange(ref targetBudget, 0L);
+                }
+            }
+
+            if (inspected.IsPe && (inspected.Flags & PeStaticAnomalies.InspectionReadFailed) == 0)
+            {
+                staticHints = PeStaticInspector.ExtractLightweightStaticHints(
+                    handle,
+                    knownLength: fileLength,
+                    existingMarker: inspected.VersionProfile.Marker);
+
+                if (allowStaticCache)
+                {
+                    lock (_queueLock)
+                    {
+                        if (_staticFileCache.Count >= MaxStaticFileCacheEntries)
+                        {
+                            _staticFileCache.Clear();
+                        }
+
+                        _staticFileCache[cacheKey] = new CachedStaticInspection(inspected, staticHints);
+                    }
+                }
+            }
+
+            return inspected;
+        }
     }
 
-    private static StaticFileCacheKey? TryBuildFileCacheKey(string imagePath)
+    private static readonly string s_cacheWinDirPrefix = BuildAnchoredCacheRoot(
+        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        @"C:\WINDOWS\");
+
+    private static readonly string s_cachePf64Prefix = BuildAnchoredCacheRoot(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        @"C:\PROGRAM FILES\");
+
+    private static readonly string s_cachePf86Prefix = BuildAnchoredCacheRoot(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+        @"C:\PROGRAM FILES (X86)\");
+
+    private static string BuildAnchoredCacheRoot(string? envDir, string fallback)
     {
+        string raw = string.IsNullOrWhiteSpace(envDir) ? fallback : envDir.Trim();
+        raw = raw.Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
+        return raw.Length == 0 ? fallback : string.Concat(raw, @"\");
+    }
+
+    private static bool IsProtectedStaticCachePath(string normalizedUpperPath)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedUpperPath)
+            || normalizedUpperPath.Contains(@"\..\", StringComparison.Ordinal)
+            || normalizedUpperPath.EndsWith(@"\..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Exclude user-writable subdirectories inside %SystemRoot% (e.g. C:\Windows\Temp, Tasks, Tracing).
+        if (normalizedUpperPath.StartsWith(s_cacheWinDirPrefix, StringComparison.Ordinal))
+        {
+            string rel = normalizedUpperPath[s_cacheWinDirPrefix.Length..];
+            return rel.StartsWith(@"SYSTEM32\", StringComparison.Ordinal)
+                || rel.StartsWith(@"SYSWOW64\", StringComparison.Ordinal)
+                || rel.StartsWith(@"WINSXS\", StringComparison.Ordinal)
+                || rel.StartsWith(@"MICROSOFT.NET\", StringComparison.Ordinal)
+                || rel.StartsWith(@"ASSEMBLY\", StringComparison.Ordinal);
+        }
+
+        return normalizedUpperPath.StartsWith(s_cachePf64Prefix, StringComparison.Ordinal)
+            || normalizedUpperPath.StartsWith(s_cachePf86Prefix, StringComparison.Ordinal);
+    }
+
+    private static unsafe bool TryOpenPinnedDiskFileHandle(
+        string imagePath,
+        out SafeFileHandle? fileHandle,
+        out string normalizedCachePath,
+        out long fileLength,
+        out long lastWriteTicks)
+    {
+        fileHandle = null;
+        normalizedCachePath = string.Empty;
+        fileLength = 0;
+        lastWriteTicks = 0;
+
+        if (string.IsNullOrWhiteSpace(imagePath))
+        {
+            return false;
+        }
+
+        string trimmed = imagePath.Trim();
+        if (trimmed.StartsWith(@"\\.\", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\Device\NamedPipe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string win32Path;
+        if (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal))
+        {
+            // Require a local drive letter immediately after \\?\ so \\?\UNC\... and
+            // \\?\GLOBALROOT\Device\NamedPipe\... can never stall SysImageSigWorker.
+            if (trimmed.Length < 7
+                || !char.IsAsciiLetter(trimmed[4])
+                || trimmed[5] != ':'
+                || trimmed[6] != '\\')
+            {
+                return false;
+            }
+
+            win32Path = trimmed;
+            normalizedCachePath = trimmed[4..].ToUpperInvariant();
+        }
+        else if (trimmed.Length >= 3 && char.IsAsciiLetter(trimmed[0]) && trimmed[1] == ':' && trimmed[2] == '\\')
+        {
+            win32Path = string.Concat(@"\\?\", trimmed);
+            normalizedCachePath = trimmed.ToUpperInvariant();
+        }
+        else if (trimmed.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            // Never open UNC network paths from the background worker (prevents SMB hangs).
+            return false;
+        }
+        else
+        {
+            return false;
+        }
+
+        const uint ShareAll = GuestSystemNative.FileShareRead
+            | GuestSystemNative.FileShareWrite
+            | GuestSystemNative.FileShareDelete;
+        const uint SafeOpenFlags = GuestSystemNative.FileAttributeNormal
+            | GuestSystemNative.FileFlagOpenReparsePoint
+            | GuestSystemNative.FileFlagOpenNoRecall;
+
+        SafeFileHandle handle = GuestSystemNative.CreateFileSafeHandleW(
+            win32Path,
+            GuestSystemNative.GenericRead,
+            ShareAll,
+            securityAttributes: null,
+            GuestSystemNative.OpenExisting,
+            SafeOpenFlags,
+            nint.Zero);
+        if (handle.IsInvalid)
+        {
+            handle.Dispose();
+            return false;
+        }
+
         try
         {
-            var info = new FileInfo(imagePath);
-            if (!info.Exists)
+            if (GuestSystemNative.GetFileType(handle) != GuestSystemNative.FileTypeDisk)
             {
-                return null;
+                handle.Dispose();
+                return false;
             }
 
-            return new StaticFileCacheKey(
-                info.FullName.ToUpperInvariant(),
-                info.Length,
-                info.LastWriteTimeUtc.Ticks);
+            if (!GuestSystemNative.GetFileInformationByHandle(handle, out GuestSystemNative.ByHandleFileInformation info))
+            {
+                handle.Dispose();
+                return false;
+            }
+
+            if ((info.FileAttributes & GuestSystemNative.FileAttributeDirectory) != 0
+                || (info.FileAttributes & (GuestSystemNative.FileAttributeOffline
+                    | GuestSystemNative.FileAttributeRecallOnOpen
+                    | GuestSystemNative.FileAttributeRecallOnDataAccess)) != 0)
+            {
+                handle.Dispose();
+                return false;
+            }
+
+            if ((info.FileAttributes & GuestSystemNative.FileAttributeReparsePoint) != 0)
+            {
+                GuestSystemNative.FileAttributeTagInfo tagInfo = default;
+                if (!GuestSystemNative.GetFileInformationByHandleEx(
+                    handle,
+                    GuestSystemNative.FileAttributeTagInfoClass,
+                    &tagInfo,
+                    (uint)sizeof(GuestSystemNative.FileAttributeTagInfo)))
+                {
+                    handle.Dispose();
+                    return false;
+                }
+
+                uint tag = tagInfo.ReparseTag;
+                if ((tag & GuestSystemNative.ReparseTagNameSurrogateBit) != 0)
+                {
+                    handle.Dispose();
+                    return false;
+                }
+
+                if (tag is GuestSystemNative.IoReparseTagWof or GuestSystemNative.IoReparseTagDedup)
+                {
+                    // Transparently read WOF-compressed / Dedup OS images while preserving FILE_OPEN_NO_RECALL
+                    // and verifying identical file identity against the pinned handle.
+                    SafeFileHandle hydrated = GuestSystemNative.CreateFileSafeHandleW(
+                        win32Path,
+                        GuestSystemNative.GenericRead,
+                        ShareAll,
+                        securityAttributes: null,
+                        GuestSystemNative.OpenExisting,
+                        GuestSystemNative.FileAttributeNormal | GuestSystemNative.FileFlagOpenNoRecall,
+                        nint.Zero);
+                    if (hydrated.IsInvalid)
+                    {
+                        hydrated.Dispose();
+                        handle.Dispose();
+                        return false;
+                    }
+
+                    if (GuestSystemNative.GetFileType(hydrated) != GuestSystemNative.FileTypeDisk
+                        || !GuestSystemNative.GetFileInformationByHandle(hydrated, out GuestSystemNative.ByHandleFileInformation hydratedInfo)
+                        || (hydratedInfo.FileAttributes & GuestSystemNative.FileAttributeDirectory) != 0
+                        || hydratedInfo.VolumeSerialNumber != info.VolumeSerialNumber
+                        || hydratedInfo.FileIndexHigh != info.FileIndexHigh
+                        || hydratedInfo.FileIndexLow != info.FileIndexLow)
+                    {
+                        hydrated.Dispose();
+                        handle.Dispose();
+                        return false;
+                    }
+
+                    handle.Dispose();
+                    handle = hydrated;
+                    info = hydratedInfo;
+                }
+                else
+                {
+                    handle.Dispose();
+                    return false;
+                }
+            }
+
+            fileHandle = handle;
+            fileLength = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+            lastWriteTicks = info.LastWriteTime.ToInt64();
+            return true;
         }
-        catch (Exception ex) when (ex is IOException
-            or UnauthorizedAccessException
-            or ArgumentException
-            or NotSupportedException
-            or PathTooLongException)
+        catch
         {
-            return null;
+            handle.Dispose();
+            throw;
         }
     }
+
+    private static PeStaticInspectionResult CreateReadFailedResult() =>
+        new(
+            IsPe: false,
+            HasEmbeddedSignature: false,
+            FileSizeBytes: 0,
+            BytesHashed: 0,
+            HeaderIdentity: default,
+            Flags: PeStaticAnomalies.InspectionReadFailed,
+            AuthentihashSha256Hex: null,
+            CertBlobSha256Hex: null,
+            EmbeddedPkcs7Der: null,
+            VersionProfile: new PeStaticVersionProfile());
 
     /// <summary>
     /// Performs the 3-state anti-TOCTOU live process PE header check:

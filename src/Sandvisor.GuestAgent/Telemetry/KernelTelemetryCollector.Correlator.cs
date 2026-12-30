@@ -1,6 +1,10 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
@@ -49,6 +53,85 @@ public sealed partial class KernelTelemetryCollector
         long UserTicks,
         long SampleTimestamp);
 
+    private sealed class PowerShellBlockAssembly(
+        int processId,
+        ulong processStartKey,
+        bool isCore,
+        string scriptBlockId,
+        string? path,
+        int messageTotal,
+        DateTimeOffset firstTimestampUtc,
+        long createdTimestamp)
+    {
+        public int ProcessId { get; } = processId;
+
+        public ulong ProcessStartKey { get; } = processStartKey;
+
+        public bool IsCore { get; } = isCore;
+
+        public string ScriptBlockId { get; } = scriptBlockId;
+
+        public string? Path { get; } = path;
+
+        public string?[] Parts { get; } = new string?[messageTotal];
+
+        public int ReceivedCount { get; set; }
+
+        public int TotalChars { get; set; }
+
+        public DateTimeOffset FirstTimestampUtc { get; } = firstTimestampUtc;
+
+        public long CreatedTimestamp { get; } = createdTimestamp;
+    }
+
+    private readonly record struct BitsJobAttribution(
+        int ClientPid,
+        ulong ClientStartKey,
+        string? JobTitle,
+        bool IsTracked,
+        long Timestamp);
+
+    private readonly record struct ProcessAccessThrottleKey(
+        int CallerPid,
+        int TargetPid,
+        uint DesiredAccess);
+
+    private readonly record struct PipeAccessThrottleKey(
+        int ProcessId,
+        string PipeName) : IEquatable<PipeAccessThrottleKey>
+    {
+        public bool Equals(PipeAccessThrottleKey other) =>
+            ProcessId == other.ProcessId
+            && string.Equals(PipeName, other.PipeName, StringComparison.OrdinalIgnoreCase);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(ProcessId, StringComparer.OrdinalIgnoreCase.GetHashCode(PipeName));
+    }
+
+    private readonly record struct ModuleSigDedupeKey(
+        ulong ProcessInstanceKey,
+        string NormalizedPath) : IEquatable<ModuleSigDedupeKey>
+    {
+        public bool Equals(ModuleSigDedupeKey other) =>
+            ProcessInstanceKey == other.ProcessInstanceKey
+            && string.Equals(NormalizedPath, other.NormalizedPath, StringComparison.OrdinalIgnoreCase);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(ProcessInstanceKey, StringComparer.OrdinalIgnoreCase.GetHashCode(NormalizedPath));
+    }
+
+    private readonly record struct ScriptBlobDedupeKey(
+        TelemetryScriptBlobKind Kind,
+        string ContentHashHex) : IEquatable<ScriptBlobDedupeKey>
+    {
+        public bool Equals(ScriptBlobDedupeKey other) =>
+            Kind == other.Kind
+            && string.Equals(ContentHashHex, other.ContentHashHex, StringComparison.OrdinalIgnoreCase);
+
+        public override int GetHashCode() =>
+            HashCode.Combine(Kind, StringComparer.OrdinalIgnoreCase.GetHashCode(ContentHashHex));
+    }
+
     private const int MaxSecuritySignalQueueEntries = 4_000;
     private const int MaxHealthMetricQueueEntries = 512;
     private const int MaxPendingMemoryArtifactChunks = 512;
@@ -60,6 +143,8 @@ public sealed partial class KernelTelemetryCollector
     private const int ProbingCategoryScoreCap = 40;
     private const int StreamFlushBatchSizeThreshold = 1_000;
     private const int CorrelatorDrainSlicePerRing = 256;
+    private int _correlatorResetGeneration;
+    private int _correlatorObservedResetGeneration;
     private const double BulkSheddingHighWaterRatio = 0.85;
     private const uint StatusObjectNameNotFound = 0xC0000034u;
     private const uint StatusAccessDeniedNt = 0xC0000022u;
@@ -76,6 +161,7 @@ public sealed partial class KernelTelemetryCollector
     // Dangerous Process/Thread access masks for Microsoft-Windows-Kernel-Audit-API-Calls
     private const uint ProcessDangerousAccessMask =
         0x0001u // PROCESS_TERMINATE
+        | 0x0002u // PROCESS_CREATE_THREAD
         | 0x0008u // PROCESS_VM_OPERATION
         | 0x0010u // PROCESS_VM_READ
         | 0x0020u // PROCESS_VM_WRITE
@@ -92,12 +178,292 @@ public sealed partial class KernelTelemetryCollector
         | 0x0020u // THREAD_SET_INFORMATION
         | 0x0100u; // THREAD_IMPERSONATE
 
+    private const int MaxPowerShellAssemblyChars = 64 * 1024;
+    private const int MaxPowerShellAssemblyParts = 64;
+    private const int MaxPendingPowerShellAssemblies = 128;
+    private const int MaxSeenScriptBlobHashes = 2048;
+    private const int MaxBitsJobAttributions = 512;
+    private const int MaxEnqueuedModuleSigKeys = 4096;
+    private const int ScriptBlobHeadTailBudgetBytes = 16 * 1024;
+
     private static readonly TimeSpan s_sysProcJoinWindow = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan s_powerShellAssemblyExpiry = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_healthQueryInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_cpuSampleInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_bulkSheddingSustainWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_bulkSheddingDuration = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_watchdogRecoveryCooldown = TimeSpan.FromSeconds(3);
+
+    private static readonly HashSet<string> s_securityTargetProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "lsass.exe",
+        "MsMpEng.exe",
+        "MpDefenderCoreService.exe",
+        "SecurityHealthService.exe",
+        "NisSrv.exe",
+        "SgrmBroker.exe",
+        "csrss.exe",
+        "winlogon.exe",
+        "services.exe",
+    };
+
+    private static readonly HashSet<string> s_sensitiveWatchedDllStems = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "amsi",
+        "clr",
+        "coreclr",
+        "mscoree",
+        "System.Management.Automation",
+        "System.Management.Automation.ni",
+        "dbghelp",
+        "dbgcore",
+        "comsvcs",
+        "samlib",
+        "vaultcli",
+        "vssapi",
+        "rstrtmgr",
+        "opencl",
+        "nvcuda",
+        "wbemprox",
+        "fastprox",
+        "vbscript",
+        "jscript",
+        "chakra",
+        "mshtml",
+        "wldp",
+        "vbe7",
+        "vbeui",
+        "wshom",
+        "taskschd",
+    };
+
+    private static readonly string[] s_wmiBroadQueryMarkers =
+    [
+        "MSAcpi_ThermalZoneTemperature",
+        "Win32_Fan",
+        "Win32_BIOS",
+        "Win32_ComputerSystem",
+        "Win32_BaseBoard",
+        "Win32_DiskDrive",
+        "Win32_VideoController",
+        "Win32_NetworkAdapter",
+        "Win32_OperatingSystem",
+        "AntiVirusProduct",
+        "AntiSpywareProduct",
+        "FirewallProduct",
+        "SecurityCenter",
+        "Win32_ShadowCopy",
+        "Win32_Process",
+        "Win32_Service",
+        "CIM_DataFile",
+        "Win32_StartupCommand",
+        "Win32_ScheduledJob",
+        "Win32_LoggedOnUser",
+        "Win32_UserAccount",
+        "Win32_Group",
+        "Win32_Share",
+        "Win32_Product",
+        "MSFT_MpPreference",
+        "MSFT_MpComputerStatus",
+        "__EventFilter",
+        "__EventConsumer",
+        "CommandLineEventConsumer",
+        "ActiveScriptEventConsumer",
+        "__FilterToConsumerBinding",
+    ];
+
+    private static readonly string[] s_highSignalNamedPipePatterns =
+    [
+        "msagent_",
+        "MSSE-",
+        "postex_",
+        "status_",
+        "mojo.5688.8052.",
+        "psexec",
+        "paexec",
+        "remcom",
+        "csexec",
+        "svcctl",
+        "atsvc",
+        "efsrpc",
+        "lsarpc",
+        "samr",
+        "spoolss",
+        "winreg",
+        "netlogon",
+        "srvsvc",
+        "wkssvc",
+        "ntsvcs",
+        "eventlog",
+        "lsass",
+        "ProtectedPrefix",
+        "VBox",
+        "Sbie",
+        "Sandboxie",
+    ];
+
+    private static readonly string[] s_noisyNamedPipePrefixes =
+    [
+        "mojo.",
+        "chrome.",
+        "msedge.",
+        "crashpad_",
+        "edge_",
+        "electron.",
+        "vscode-",
+        "dotnet-diagnostic-",
+        "ClrEtw",
+        @"LOCAL\mojo.",
+        @"LOCAL\chrome.",
+        @"LOCAL\msedge.",
+        @"LOCAL\crashpad_",
+        @"Sessions\",
+        @"winsock2\CatalogChangeListener-",
+        @"PIPE_EVENTROOT\",
+        "FontCache",
+        @"TerminalServer\",
+        @"uv\",
+    ];
+
+    private static readonly HashSet<string> s_noisyNamedPipeExactNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "LSM_API_service",
+        "TermSrv_API_service",
+        "Ctx_WinStation_API_service",
+        "tapsrv",
+        "Audiosrv",
+        "AudioEndpointBuilder",
+        "trkwks",
+        "HydraLsPipe",
+        "W32TIME_ALT",
+        "plugplay",
+        "MsFteWds",
+        "DAV RPC SERVICE",
+        "DserNamePipe",
+        "MsMpComm",
+        "ThemeApiPort",
+        "WinSta0",
+        "MsCtfMonitor",
+        "UxSms",
+        "ShellExperience",
+        "SearchTextHarvester",
+        "AppInfo",
+        "senssvc",
+        "SCardSvr",
+        "browser",
+        "SQM",
+        "DiagTrack",
+        "WerSvc",
+        "WSearch",
+        "CoreMessagingRegistrar",
+        "PsmApp",
+    };
+
+    private static readonly string s_anchoredWindowsDirPrefix = BuildAnchoredDirectoryPrefix(
+        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        @"C:\Windows\");
+
+    private static readonly string s_anchoredSystem32Prefix = string.Concat(s_anchoredWindowsDirPrefix, @"System32\");
+    private static readonly string s_anchoredSysWow64Prefix = string.Concat(s_anchoredWindowsDirPrefix, @"SysWOW64\");
+    private static readonly string s_anchoredWinSxSPrefix = string.Concat(s_anchoredWindowsDirPrefix, @"WinSxS\");
+
+    private static readonly string[] s_anchoredBuiltinPowerShellModulePrefixes = BuildAnchoredPowerShellModulePrefixes();
+
+    private static string BuildAnchoredDirectoryPrefix(string? envDir, string fallback)
+    {
+        string raw = string.IsNullOrWhiteSpace(envDir) ? fallback : envDir.Trim();
+        raw = raw.Replace('/', '\\').TrimEnd('\\');
+        return raw.Length == 0 ? fallback : string.Concat(raw, @"\");
+    }
+
+    private static string[] BuildAnchoredPowerShellModulePrefixes()
+    {
+        string winDir = BuildAnchoredDirectoryPrefix(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            @"C:\Windows\");
+        string pf64 = BuildAnchoredDirectoryPrefix(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            @"C:\Program Files\");
+        string pf86 = BuildAnchoredDirectoryPrefix(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            @"C:\Program Files (x86)\");
+
+        return
+        [
+            string.Concat(winDir, @"System32\WindowsPowerShell\v1.0\Modules\"),
+            string.Concat(winDir, @"SysWOW64\WindowsPowerShell\v1.0\Modules\"),
+            string.Concat(pf64, @"WindowsPowerShell\Modules\"),
+            string.Concat(pf86, @"WindowsPowerShell\Modules\"),
+            string.Concat(pf64, @"PowerShell\"),
+            string.Concat(pf86, @"PowerShell\"),
+        ];
+    }
+
+    private static bool TryNormalizeAnchoredLocalPath(string? rawPath, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string path = rawPath.Trim().Trim('"').Replace('/', '\\');
+        while (path.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || path.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            path = path[4..];
+        }
+
+        if (path.Length < 4
+            || !char.IsAsciiLetter(path[0])
+            || path[1] != ':'
+            || path[2] != '\\')
+        {
+            return false;
+        }
+
+        // Reject dot-dot traversal segments so "C:\Windows\System32\..\..\Temp\evil.dll"
+        // can never match an anchored OS directory check.
+        if (path.Contains(@"\..\", StringComparison.Ordinal)
+            || path.EndsWith(@"\..", StringComparison.Ordinal)
+            || path.Contains(@"\.\", StringComparison.Ordinal))
+        {
+            try
+            {
+                path = Path.GetFullPath(path);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return false;
+            }
+        }
+
+        normalized = path;
+        return true;
+    }
+
+    internal static bool IsUnderAnchoredWindowsSystemDirectory(string? rawPath)
+    {
+        if (!TryNormalizeAnchoredLocalPath(rawPath, out string path))
+        {
+            return false;
+        }
+
+        return path.StartsWith(s_anchoredSystem32Prefix, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(s_anchoredSysWow64Prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsUnderAnchoredOsModuleDirectory(string? rawPath)
+    {
+        if (!TryNormalizeAnchoredLocalPath(rawPath, out string path))
+        {
+            return false;
+        }
+
+        return path.StartsWith(s_anchoredSystem32Prefix, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(s_anchoredSysWow64Prefix, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(s_anchoredWinSxSPrefix, StringComparison.OrdinalIgnoreCase);
+    }
 
     private static readonly string[] s_foreignVmPipePrefixes =
     [
@@ -192,6 +558,12 @@ public sealed partial class KernelTelemetryCollector
     private readonly HashSet<SignalDedupeKey> _emittedSignals = [];
     private readonly Dictionary<SignalCategoryKey, int> _categoryScores = [];
     private readonly ConcurrentDictionary<int, byte> _protectedInfraPids = new();
+    private readonly HashSet<ModuleSigDedupeKey> _enqueuedModuleSigKeys = [];
+    private readonly TwoGenerationCache<PipeAccessThrottleKey, long> _recentPipeAccessTicks = new(2048);
+    private readonly TwoGenerationCache<ProcessAccessThrottleKey, long> _recentProcessAccessTicks = new(2048);
+    private readonly Dictionary<(int ProcessId, string ScriptBlockId), PowerShellBlockAssembly> _pendingPowerShellBlocks = [];
+    private readonly HashSet<ScriptBlobDedupeKey> _seenScriptBlobHashes = [];
+    private readonly Dictionary<Guid, BitsJobAttribution> _bitsJobAttributions = [];
 
     private string _agentServiceName = SandvisorConstants.GuestAgentServiceName;
     private string _railTrackerPipeName = SandvisorConstants.GuestRailTrackerPipeName;
@@ -306,6 +678,8 @@ public sealed partial class KernelTelemetryCollector
             _registryEvents.Clear();
             _networkEvents.Clear();
             _apiEvents.Clear();
+            _structuredEtwEvents.Clear();
+            _scriptBlobs.Clear();
             _securitySignals.Clear();
             _healthMetrics.Clear();
             _pendingMemoryArtifactChunks.Clear();
@@ -317,6 +691,10 @@ public sealed partial class KernelTelemetryCollector
             _untrackedStartedServices.Clear();
             _untrackedStartedTasks.Clear();
             _enqueuedImageSigKeys.Clear();
+            _enqueuedModuleSigKeys.Clear();
+            // Defer clearing the 5 Correlator-thread-owned dictionaries/caches to the Correlator loop
+            // via generation counter so concurrent reset calls never race with Correlator reads/iteration.
+            Interlocked.Increment(ref _correlatorResetGeneration);
             _lastPolledSignalSequence = _signalSequence;
             _fileReadDroppedTotal = 0L;
             _fileMutationDroppedTotal = 0L;
@@ -441,7 +819,7 @@ public sealed partial class KernelTelemetryCollector
 
     private GuestImageSignatureWorker? GetOrCreateImageSignatureWorker()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled || Volatile.Read(ref _stoppingEtw) != 0)
         {
             return null;
         }
@@ -454,7 +832,7 @@ public sealed partial class KernelTelemetryCollector
 
         lock (_imageSigWorkerLock)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled || Volatile.Read(ref _stoppingEtw) != 0)
             {
                 return null;
             }
@@ -1167,11 +1545,20 @@ public sealed partial class KernelTelemetryCollector
             pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(
+                _structuredEtwEvents,
+                static e => e.Sequence,
+                afterEventSequence,
+                Math.Min(perCategoryCap, TelemetryStreamProtocol.MaxStructuredEtwEventsPerBatch),
+                pageWatermark);
+            pageWatermark = ComputeScriptBlobPageWatermarkLocked(afterEventSequence, pageWatermark);
 
             List<TelemetryFileEvent> files = ReadFilePageLocked(afterEventSequence, perCategoryCap, ref pageWatermark);
             List<TelemetryRegistryEvent> registry = SliceRingRange(_registryEvents, static e => e.Sequence, afterEventSequence, pageWatermark);
             List<TelemetryNetworkEvent> network = SliceRingRange(_networkEvents, static e => e.Sequence, afterEventSequence, pageWatermark);
             List<TelemetryApiEvent>? apiEvents = SliceRingRangeOrNull(_apiEvents, static e => e.Sequence, afterEventSequence, pageWatermark);
+            List<TelemetryStructuredEtwEvent>? structuredEtwEvents = SliceRingRangeOrNull(_structuredEtwEvents, static e => e.Sequence, afterEventSequence, pageWatermark);
+            List<TelemetryScriptBlobEvent>? scriptBlobs = SliceRingRangeOrNull(_scriptBlobs, static e => e.Sequence, afterEventSequence, pageWatermark);
 
             nextProcessRevision = LimitProcessPageLocked(
                 pageWatermark,
@@ -1179,6 +1566,8 @@ public sealed partial class KernelTelemetryCollector
                 registry,
                 network,
                 apiEvents,
+                structuredEtwEvents,
+                scriptBlobs,
                 ref processesToSend);
             if (!nextProcessRevision.HasValue)
             {
@@ -1212,6 +1601,8 @@ public sealed partial class KernelTelemetryCollector
                 || registry.Count > 0
                 || network.Count > 0
                 || (apiEvents is { Count: > 0 })
+                || (structuredEtwEvents is { Count: > 0 })
+                || (scriptBlobs is { Count: > 0 })
                 || (signalsToSend is { Count: > 0 })
                 || (healthToSend is { Count: > 0 })
                 || (iconsToSend is { Count: > 0 })
@@ -1254,7 +1645,12 @@ public sealed partial class KernelTelemetryCollector
             }
             else
             {
-                int drainedEventCount = files.Count + registry.Count + network.Count + (apiEvents?.Count ?? 0);
+                int drainedEventCount = files.Count
+                    + registry.Count
+                    + network.Count
+                    + (apiEvents?.Count ?? 0)
+                    + (structuredEtwEvents?.Count ?? 0)
+                    + (scriptBlobs?.Count ?? 0);
                 int remainingPending = Interlocked.Add(ref _pendingStreamEventsCount, -drainedEventCount);
                 if (remainingPending < 0)
                 {
@@ -1279,7 +1675,9 @@ public sealed partial class KernelTelemetryCollector
                 HealthMetrics: healthToSend,
                 CategoryDropDelta: dropDelta,
                 ProcessCpuDeltas: cpuDeltas,
-                ProcessImageSignatures: imageSignaturesToSend);
+                ProcessImageSignatures: imageSignaturesToSend,
+                StructuredEtwEvents: structuredEtwEvents,
+                ScriptBlobs: scriptBlobs);
             return true;
         }
     }
@@ -1298,6 +1696,8 @@ public sealed partial class KernelTelemetryCollector
                 TrimRingUpToSequence(_registryEvents, static e => e.Sequence, ackedEventSequence);
                 TrimRingUpToSequence(_networkEvents, static e => e.Sequence, ackedEventSequence);
                 TrimRingUpToSequence(_apiEvents, static e => e.Sequence, ackedEventSequence);
+                TrimRingUpToSequence(_structuredEtwEvents, static e => e.Sequence, ackedEventSequence);
+                TrimRingUpToSequence(_scriptBlobs, static e => e.Sequence, ackedEventSequence);
             }
 
             if (ackedSignalSequence > 0)
@@ -1396,6 +1796,16 @@ public sealed partial class KernelTelemetryCollector
 
     private void StopCorrelatorThread()
     {
+        Volatile.Write(ref _correlatorStopRequested, 1);
+        WakeCorrelator();
+
+        Thread? thread = _correlatorThread;
+        bool correlatorJoined = true;
+        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
+        {
+            correlatorJoined = thread.Join(TimeSpan.FromSeconds(3));
+        }
+
         if (Interlocked.Exchange(ref _imageSigSubscribed, 0) != 0)
         {
             TrackedProcessPromoted -= OnTrackedProcessPromotedForImageSignature;
@@ -1410,16 +1820,9 @@ public sealed partial class KernelTelemetryCollector
 
         workerToDispose?.Dispose();
 
-        Volatile.Write(ref _correlatorStopRequested, 1);
-        WakeCorrelator();
-
-        Thread? thread = _correlatorThread;
-        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
+        if (!correlatorJoined)
         {
-            if (!thread.Join(TimeSpan.FromSeconds(3)))
-            {
-                return;
-            }
+            return;
         }
 
         _correlatorThread = null;
@@ -1442,8 +1845,26 @@ public sealed partial class KernelTelemetryCollector
             {
                 Volatile.Write(ref _correlatorWakePending, 0);
 
+                int resetGen = Volatile.Read(ref _correlatorResetGeneration);
+                if (resetGen != _correlatorObservedResetGeneration)
+                {
+                    _correlatorObservedResetGeneration = resetGen;
+                    _recentPipeAccessTicks.Clear();
+                    _recentProcessAccessTicks.Clear();
+                    _pendingPowerShellBlocks.Clear();
+                    _seenScriptBlobHashes.Clear();
+                    _bitsJobAttributions.Clear();
+                }
+
                 bool processedAny = DrainAllRingsPrioritized();
-                RunCorrelatorPeriodicMaintenance();
+                try
+                {
+                    RunCorrelatorPeriodicMaintenance();
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Never allow a transient maintenance error to terminate the dedicated Correlator thread.
+                }
 
                 if (!processedAny)
                 {
@@ -1455,7 +1876,19 @@ public sealed partial class KernelTelemetryCollector
                         continue;
                     }
 
-                    _ = _correlatorWakeEvent.WaitOne(150);
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _correlatorStopRequested) != 0)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        _ = _correlatorWakeEvent.WaitOne(150);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -1547,11 +1980,14 @@ public sealed partial class KernelTelemetryCollector
         // 2. Adaptive Bulk Shedding (>85% ring full for >2s -> disable Kernel-File 0x80 for 10s).
         EvaluateAdaptiveBulkShedding(now);
 
-        // 3. Expire stale 2-second SysProc <-> Kernel-Process join entries.
+        // 3. Expire stale 2-second SysProc <-> Kernel-Process join entries, excluded infra PID TTLs,
+        //    and incomplete multi-part PowerShell ScriptBlock reassembly buffers.
         if (Stopwatch.GetElapsedTime(_lastJoinPruneTimestamp) >= s_sysProcJoinWindow)
         {
             _lastJoinPruneTimestamp = now;
             PruneExpiredCommandLineJoins();
+            PruneExpiredExcludedInfraPids();
+            PruneExpiredPowerShellBlocks();
         }
 
         // 4. Periodic 2-second ControlTraceW(QUERY) health metrics.
@@ -1865,6 +2301,12 @@ public sealed partial class KernelTelemetryCollector
 
     private void HandleSysProcEvent(in EtwRingRecordHeader header, ReadOnlySpan<byte> payload)
     {
+        if (header.ProviderId == s_classicImageLoadGuid && header.Opcode == 10)
+        {
+            HandleClassicImageLoadEvent(in header, payload);
+            return;
+        }
+
         // Classic SystemProcessProvider Process_V4_TypeGroup1: Opcode 1 = Start, 3 = DCStart.
         if (header.ProviderId != s_classicProcessGuid || header.Opcode is not (1 or 3))
         {
@@ -2105,143 +2547,1918 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    // ---------- Tier A Reverse-Monitoring & Tamper Detection ----------
+    // ---------- MOF Image_Load v3, Audit-API-Calls, NamedPipe, PowerShell, AMSI, BITS, TCPIP ----------
 
-    private void HandleAuditApiCallsEvent(
+    internal void HandleClassicImageLoadEvent(in EtwRingRecordHeader header, ReadOnlySpan<byte> payload)
+    {
+        // _WMI_IMAGELOAD_INFORMATION (Image_Load v2/v3):
+        // ImageBase(ptr), ImageSize(ptr), ProcessId(4), ImageChecksum(4), TimeDateStamp(4),
+        // [v3: SignatureLevel(1), SignatureType(1), Reserved0(2) | v2: Reserved0(4)],
+        // DefaultBase(ptr), Reserved1..4(16), FileName(UnicodeString)
+        int pointerSize = header.PointerSize == 4 ? 4 : 8;
+        var reader = new EtwPayloadReader(payload);
+        if (!reader.TryReadPointer(pointerSize, out ulong imageBase)
+            || !reader.TryReadPointer(pointerSize, out ulong imageSize)
+            || !reader.TryReadUInt32(out uint rawPid)
+            || !reader.TryReadUInt32(out uint imageChecksum)
+            || !reader.TryReadUInt32(out uint timeDateStamp))
+        {
+            return;
+        }
+
+        byte signatureLevel = 0;
+        byte signatureType = 0;
+        if (header.Version >= 3)
+        {
+            if (!reader.TryReadByte(out signatureLevel)
+                || !reader.TryReadByte(out signatureType)
+                || !reader.TrySkip(2))
+            {
+                return;
+            }
+        }
+        else if (!reader.TrySkip(4))
+        {
+            return;
+        }
+
+        if (!reader.TrySkip(pointerSize + 16)
+            || !reader.TryReadUnicodeString(out string rawFileName)
+            || string.IsNullOrWhiteSpace(rawFileName))
+        {
+            return;
+        }
+
+        int pid = unchecked((int)rawPid);
+        bool isKernelDriver = (pid <= 4 || unchecked((int)header.ProcessId) <= 4)
+            && pointerSize == 8
+            && imageBase >= 0xFFFF_8000_0000_0000ul;
+
+        if (!isKernelDriver)
+        {
+            if (pid <= 4)
+            {
+                pid = unchecked((int)header.ProcessId);
+            }
+
+            if (pid <= 4
+                || IsExcludedProcessId(pid)
+                || (!_trackedPidSet.ContainsKey(pid) && !_trackedPidBitmap.Contains(pid)))
+            {
+                return;
+            }
+        }
+
+        string normalizedPath = NormalizeDevicePath(rawFileName);
+        if (string.IsNullOrWhiteSpace(normalizedPath))
+        {
+            return;
+        }
+
+        string fileName = Path.GetFileName(normalizedPath);
+        if (string.IsNullOrEmpty(fileName))
+        {
+            return;
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(fileName);
+        bool isUnderWindowsSystemDir = IsUnderAnchoredWindowsSystemDirectory(normalizedPath);
+        bool isSensitiveWatchedDll = !isKernelDriver && s_sensitiveWatchedDllStems.Contains(stem);
+
+        // Skip OS-verified Microsoft/Windows signed DLLs under System32/SysWOW64 EXCEPT the ~25 sensitive watched DLLs.
+        if (!isKernelDriver && signatureLevel >= 8 && isUnderWindowsSystemDir && !isSensitiveWatchedDll)
+        {
+            return;
+        }
+
+        // Skip inbox Windows-signed kernel drivers (SignatureLevel >= 12) under System32\drivers to avoid OS boot chatter.
+        if (isKernelDriver && signatureLevel >= 12 && isUnderWindowsSystemDir)
+        {
+            return;
+        }
+
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(header.TimeStamp);
+        ulong processStartKey = 0ul;
+        bool isMainProcessExe = false;
+        if (!isKernelDriver)
+        {
+            lock (_stateLock)
+            {
+                if (_activeInstanceKeyByPid.TryGetValue(pid, out ulong instKey)
+                    && _processesByInstanceKey.TryGetValue(instKey, out TelemetryProcessRecord? procRec))
+                {
+                    processStartKey = procRec.ProcessStartKey;
+                    if (!string.IsNullOrWhiteSpace(procRec.ImagePath)
+                        && string.Equals(procRec.ImagePath, normalizedPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        isMainProcessExe = true;
+                    }
+                }
+            }
+        }
+
+        if (isMainProcessExe)
+        {
+            return;
+        }
+
+        RecordStructuredEtwEvent(
+            TelemetryStructuredEtwKind.ModuleLoad,
+            isKernelDriver ? 4 : pid,
+            processStartKey,
+            isKernelDriver ? "System" : ResolveProcessName(pid),
+            action: isKernelDriver ? "KernelDriverLoad" : "ModuleLoad",
+            target: normalizedPath,
+            detail: string.Create(
+                CultureInfo.InvariantCulture,
+                $"Base=0x{imageBase:X}, Size=0x{imageSize:X}, Timestamp=0x{timeDateStamp:X8}"),
+            timestamp,
+            extra: isSensitiveWatchedDll ? "watched_dll" : (isKernelDriver ? "kernel_driver" : null),
+            flags: imageChecksum,
+            signatureLevel: signatureLevel,
+            signatureType: signatureType,
+            wakeImmediately: isKernelDriver);
+
+        // Enqueue non-OS SignatureLevel 0/1 DLLs & non-Windows .sys kernel drivers into GuestImageSignatureWorker
+        // with ImageKind = LoadedModule / KernelDriver for Tag 12 static hints + Host Authenticode verification.
+        bool isOsModuleDir = IsUnderAnchoredOsModuleDirectory(normalizedPath);
+        bool isSysDriver = isKernelDriver || fileName.EndsWith(".sys", StringComparison.OrdinalIgnoreCase);
+        bool shouldInspectSignature = isSysDriver
+            ? (signatureLevel < 12 || !isUnderWindowsSystemDir)
+            : (signatureLevel is 0 or 1 && !isOsModuleDir);
+
+        if (shouldInspectSignature && IsTelemetryEnabled && Volatile.Read(ref _stoppingEtw) == 0)
+        {
+            ulong dedupeProcKey = isKernelDriver
+                ? 0ul
+                : (processStartKey != 0ul ? processStartKey : GetSyntheticInstanceKey(pid));
+            bool shouldEnqueue;
+            lock (_stateLock)
+            {
+                if (_enqueuedModuleSigKeys.Count >= MaxEnqueuedModuleSigKeys)
+                {
+                    _enqueuedModuleSigKeys.Clear();
+                }
+
+                shouldEnqueue = _enqueuedModuleSigKeys.Add(new ModuleSigDedupeKey(dedupeProcKey, normalizedPath));
+            }
+
+            if (shouldEnqueue)
+            {
+                _ = GetOrCreateImageSignatureWorker()?.Enqueue(
+                    isKernelDriver ? 4 : pid,
+                    processStartKey,
+                    normalizedPath,
+                    timestamp,
+                    isSysDriver ? GuestImageKind.KernelDriver : GuestImageKind.LoadedModule);
+            }
+        }
+    }
+
+    internal void HandleAuditApiCallsEvent(
         ushort eventId,
         byte version,
+        int pointerSize,
         int callerPid,
         ulong callerStartKey,
         ReadOnlySpan<byte> payload,
         long rawTimestamp)
     {
-        if (callerPid <= 4 || callerPid == _currentProcessId || IsExcludedProcessId(callerPid))
+        if (callerPid == _currentProcessId || IsExcludedProcessId(callerPid))
         {
             return;
         }
 
         var reader = new EtwPayloadReader(payload);
-        if (!reader.TryReadUInt32(out uint rawTargetPid))
-        {
-            return;
-        }
-
-        int targetPid = unchecked((int)rawTargetPid);
-        if (!IsProtectedInfraPid(targetPid))
-        {
-            return;
-        }
-
-        bool targetsGuestAgent = targetPid == _currentProcessId;
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
-        string? callerName = ResolveProcessName(callerPid);
+        string? callerName = callerPid > 4 ? ResolveProcessName(callerPid) : (callerPid == 4 ? "System" : null);
+        bool callerIsTracked = callerPid > 4
+            && (_trackedPidSet.ContainsKey(callerPid) || _trackedPidBitmap.Contains(callerPid));
 
         switch (eventId)
         {
-            case 2: // TerminateProcess
+            case 1: // PsSetLoadImageNotifyRoutine: NotifyRoutineAddress(ptr), ReturnCode(4)
             {
-                _ = reader.TryReadUInt32(out uint returnCode);
-                _ = version;
-                EmitTierASignal(
-                    callerPid,
-                    callerStartKey,
-                    callerName,
-                    signalCode: "AgentTerminateProcessAttempt",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.Critical,
-                    score: 100,
-                    summary: targetsGuestAgent
-                        ? "Tracked process attempted TerminateProcess against GuestAgent."
-                        : "Tracked process attempted TerminateProcess against protected guest infrastructure process.",
-                    detail: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"TargetPid={targetPid}, ReturnCode=0x{returnCode:X8}"),
-                    timestamp,
-                    isUrgent: true);
-                break;
-            }
-
-            case 5: // OpenProcess
-            {
-                if (!_trackedPidSet.ContainsKey(callerPid)
-                    && (IsNoisySystemProcess(callerName) || IsImmutableWindowsShellAppProcess(callerPid)))
-                {
-                    return;
-                }
-
-                if (!reader.TryReadUInt32(out uint desiredAccess)
+                if (!reader.TryReadPointer(pointerSize, out ulong notifyRoutineAddr)
                     || !reader.TryReadUInt32(out uint returnCode))
                 {
                     return;
                 }
 
-                bool dangerous = (desiredAccess & ProcessDangerousAccessMask) != 0u
-                    || returnCode == StatusAccessDeniedNt;
-                if (!dangerous)
-                {
-                    return;
-                }
-
-                EmitTierASignal(
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.LoadImageNotify,
                     callerPid,
                     callerStartKey,
                     callerName,
-                    signalCode: "AgentOpenProcessTamperAttempt",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.Critical,
-                    score: 95,
-                    summary: targetsGuestAgent
-                        ? "Process requested invasive OpenProcess access to GuestAgent."
-                        : "Process requested invasive OpenProcess access to protected guest infrastructure process.",
-                    detail: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"TargetPid={targetPid}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                    action: "PsSetLoadImageNotifyRoutine",
+                    target: string.Create(CultureInfo.InvariantCulture, $"0x{notifyRoutineAddr:X}"),
+                    detail: string.Create(CultureInfo.InvariantCulture, $"ReturnCode=0x{returnCode:X8}"),
                     timestamp,
-                    isUrgent: true);
+                    flags: returnCode,
+                    wakeImmediately: true);
                 break;
             }
 
-            case 6: // OpenThread
+            case 2: // TerminateProcess: TargetProcessId(4), ReturnCode(4), [v1: TargetProcessStartKey(8), TargetProcessCreationTime(8)]
             {
-                if (!_trackedPidSet.ContainsKey(callerPid)
-                    && (IsNoisySystemProcess(callerName) || IsImmutableWindowsShellAppProcess(callerPid)))
+                if (callerPid <= 4 || !reader.TryReadUInt32(out uint rawTargetPid))
                 {
                     return;
                 }
 
-                if (!reader.TryReadUInt32(out uint targetThreadId)
+                int targetPid = unchecked((int)rawTargetPid);
+                _ = reader.TryReadUInt32(out uint returnCode);
+                ulong targetStartKey = 0ul;
+                if (version >= 1 && reader.TryReadUInt64(out ulong rawTargetStartKey))
+                {
+                    targetStartKey = NormalizeKernelProcessStartKey(rawTargetStartKey);
+                }
+
+                bool targetsProtectedInfra = IsProtectedInfraPid(targetPid);
+                if (targetsProtectedInfra)
+                {
+                    bool targetsGuestAgent = targetPid == _currentProcessId;
+                    EmitTierASignal(
+                        callerPid,
+                        callerStartKey,
+                        callerName,
+                        signalCode: "AgentTerminateProcessAttempt",
+                        category: "AgentTamper",
+                        severity: TelemetrySignalSeverity.Critical,
+                        score: 100,
+                        summary: targetsGuestAgent
+                            ? "Tracked process attempted TerminateProcess against GuestAgent."
+                            : "Tracked process attempted TerminateProcess against protected guest infrastructure process.",
+                        detail: string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"TargetPid={targetPid}, ReturnCode=0x{returnCode:X8}"),
+                        timestamp,
+                        isUrgent: true);
+                }
+
+                if (callerIsTracked && callerPid != targetPid && targetPid > 4)
+                {
+                    string? targetName = ResolveProcessName(targetPid);
+                    string? targetTag = ClassifyProcessAccessTargetTag(targetPid, targetName);
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.ProcessTerminate,
+                        callerPid,
+                        callerStartKey,
+                        callerName,
+                        action: "TerminateProcess",
+                        target: targetName ?? string.Create(CultureInfo.InvariantCulture, $"pid-{targetPid}"),
+                        detail: string.Create(CultureInfo.InvariantCulture, $"ReturnCode=0x{returnCode:X8}"),
+                        timestamp,
+                        extra: targetTag,
+                        targetProcessId: targetPid,
+                        targetProcessStartKey: targetStartKey != 0ul ? targetStartKey : ResolveActiveStartKey(targetPid),
+                        flags: returnCode,
+                        wakeImmediately: targetTag is not null);
+                }
+
+                break;
+            }
+
+            case 3: // CreateSymbolicLinkObject: LinkSourceName(str), LinkTargetName(str), DesiredAccess(4), ReturnCode(4)
+            {
+                if (!callerIsTracked
+                    || !reader.TryReadUnicodeString(out string linkSourceName)
+                    || !reader.TryReadUnicodeString(out string linkTargetName)
                     || !reader.TryReadUInt32(out uint desiredAccess)
                     || !reader.TryReadUInt32(out uint returnCode))
                 {
                     return;
                 }
 
-                bool dangerous = (desiredAccess & ThreadDangerousAccessMask) != 0u
-                    || returnCode == StatusAccessDeniedNt;
-                if (!dangerous)
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.SymbolicLink,
+                    callerPid,
+                    callerStartKey,
+                    callerName,
+                    action: "CreateSymbolicLinkObject",
+                    target: TruncatePreview(linkSourceName),
+                    detail: TruncatePreview(linkTargetName),
+                    timestamp,
+                    extra: string.Create(CultureInfo.InvariantCulture, $"ReturnCode=0x{returnCode:X8}"),
+                    flags: desiredAccess);
+                break;
+            }
+
+            case 4: // SetContextThread: ReturnCode(4)
+            {
+                if (!callerIsTracked || !reader.TryReadUInt32(out uint returnCode))
                 {
                     return;
                 }
 
-                EmitTierASignal(
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.ThreadContext,
                     callerPid,
                     callerStartKey,
                     callerName,
-                    signalCode: "AgentOpenThreadTamperAttempt",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.Critical,
-                    score: 95,
-                    summary: targetsGuestAgent
-                        ? "Process requested invasive OpenThread access to GuestAgent."
-                        : "Process requested invasive OpenThread access to protected guest infrastructure process.",
-                    detail: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"TargetPid={targetPid}, TargetTid={targetThreadId}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                    action: "SetContextThread",
+                    target: callerName,
+                    detail: string.Create(CultureInfo.InvariantCulture, $"ReturnCode=0x{returnCode:X8}"),
                     timestamp,
-                    isUrgent: true);
+                    flags: returnCode);
+                break;
+            }
+
+            case 5: // OpenProcess: TargetProcessId(4), DesiredAccess(4), ReturnCode(4)
+            {
+                if (callerPid <= 4
+                    || !reader.TryReadUInt32(out uint rawTargetPid)
+                    || !reader.TryReadUInt32(out uint desiredAccess)
+                    || !reader.TryReadUInt32(out uint returnCode))
+                {
+                    return;
+                }
+
+                int targetPid = unchecked((int)rawTargetPid);
+                bool targetsProtectedInfra = IsProtectedInfraPid(targetPid);
+                bool hasDangerousMask = (desiredAccess & ProcessDangerousAccessMask) != 0u;
+
+                if (targetsProtectedInfra)
+                {
+                    if (callerIsTracked
+                        || (!IsNoisySystemProcess(callerName) && !IsImmutableWindowsShellAppProcess(callerPid)))
+                    {
+                        if (hasDangerousMask || returnCode == StatusAccessDeniedNt)
+                        {
+                            bool targetsGuestAgent = targetPid == _currentProcessId;
+                            EmitTierASignal(
+                                callerPid,
+                                callerStartKey,
+                                callerName,
+                                signalCode: "AgentOpenProcessTamperAttempt",
+                                category: "AgentTamper",
+                                severity: TelemetrySignalSeverity.Critical,
+                                score: 95,
+                                summary: targetsGuestAgent
+                                    ? "Process requested invasive OpenProcess access to GuestAgent."
+                                    : "Process requested invasive OpenProcess access to protected guest infrastructure process.",
+                                detail: string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"TargetPid={targetPid}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                                timestamp,
+                                isUrgent: true);
+                        }
+                    }
+                }
+
+                // For tracked callers, lift IsProtectedInfraPid gate on cross-process dangerous OpenProcess masks
+                // (e.g., LSASS credential dumping, process hollowing/injection, security tool tampering).
+                if (callerIsTracked && callerPid != targetPid && targetPid > 4 && hasDangerousMask)
+                {
+                    string? targetName = ResolveProcessName(targetPid);
+                    string? targetTag = ClassifyProcessAccessTargetTag(targetPid, targetName);
+                    if (targetTag is null && !ShouldEmitThrottledProcessAccess(callerPid, targetPid, desiredAccess, timestamp.UtcTicks))
+                    {
+                        return;
+                    }
+
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.ProcessAccess,
+                        callerPid,
+                        callerStartKey,
+                        callerName,
+                        action: "OpenProcess",
+                        target: targetName ?? string.Create(CultureInfo.InvariantCulture, $"pid-{targetPid}"),
+                        detail: string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                        timestamp,
+                        extra: targetTag,
+                        targetProcessId: targetPid,
+                        targetProcessStartKey: ResolveActiveStartKey(targetPid),
+                        flags: desiredAccess,
+                        wakeImmediately: targetTag is not null);
+                }
+
+                break;
+            }
+
+            case 6: // OpenThread: TargetProcessId(4), TargetThreadId(4), DesiredAccess(4), ReturnCode(4)
+            {
+                if (callerPid <= 4
+                    || !reader.TryReadUInt32(out uint rawTargetPid)
+                    || !reader.TryReadUInt32(out uint targetThreadId)
+                    || !reader.TryReadUInt32(out uint desiredAccess)
+                    || !reader.TryReadUInt32(out uint returnCode))
+                {
+                    return;
+                }
+
+                int targetPid = unchecked((int)rawTargetPid);
+                bool targetsProtectedInfra = IsProtectedInfraPid(targetPid);
+                bool hasDangerousMask = (desiredAccess & ThreadDangerousAccessMask) != 0u;
+
+                if (targetsProtectedInfra)
+                {
+                    if (callerIsTracked
+                        || (!IsNoisySystemProcess(callerName) && !IsImmutableWindowsShellAppProcess(callerPid)))
+                    {
+                        if (hasDangerousMask || returnCode == StatusAccessDeniedNt)
+                        {
+                            bool targetsGuestAgent = targetPid == _currentProcessId;
+                            EmitTierASignal(
+                                callerPid,
+                                callerStartKey,
+                                callerName,
+                                signalCode: "AgentOpenThreadTamperAttempt",
+                                category: "AgentTamper",
+                                severity: TelemetrySignalSeverity.Critical,
+                                score: 95,
+                                summary: targetsGuestAgent
+                                    ? "Process requested invasive OpenThread access to GuestAgent."
+                                    : "Process requested invasive OpenThread access to protected guest infrastructure process.",
+                                detail: string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"TargetPid={targetPid}, TargetTid={targetThreadId}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                                timestamp,
+                                isUrgent: true);
+                        }
+                    }
+                }
+
+                if (callerIsTracked && callerPid != targetPid && targetPid > 4 && hasDangerousMask)
+                {
+                    string? targetName = ResolveProcessName(targetPid);
+                    string? targetTag = ClassifyProcessAccessTargetTag(targetPid, targetName);
+                    if (targetTag is null && !ShouldEmitThrottledProcessAccess(callerPid, targetPid, desiredAccess, timestamp.UtcTicks))
+                    {
+                        return;
+                    }
+
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.ProcessAccess,
+                        callerPid,
+                        callerStartKey,
+                        callerName,
+                        action: "OpenThread",
+                        target: targetName ?? string.Create(CultureInfo.InvariantCulture, $"pid-{targetPid}"),
+                        detail: string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"TargetTid={targetThreadId}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
+                        timestamp,
+                        extra: targetTag,
+                        targetProcessId: targetPid,
+                        targetProcessStartKey: ResolveActiveStartKey(targetPid),
+                        flags: desiredAccess,
+                        wakeImmediately: targetTag is not null);
+                }
+
                 break;
             }
         }
+    }
+
+    private string? ClassifyProcessAccessTargetTag(int targetPid, string? targetName)
+    {
+        if (!string.IsNullOrWhiteSpace(targetName))
+        {
+            string trimmed = targetName.Trim();
+            if (string.Equals(trimmed, "lsass.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return "lsass";
+            }
+
+            if (s_securityTargetProcessNames.Contains(trimmed))
+            {
+                return "security_target";
+            }
+        }
+
+        return IsProtectedInfraPid(targetPid) ? "protected_infra" : null;
+    }
+
+    private bool ShouldEmitThrottledProcessAccess(int callerPid, int targetPid, uint desiredAccess, long utcTicks)
+    {
+        var key = new ProcessAccessThrottleKey(callerPid, targetPid, desiredAccess);
+        if (_recentProcessAccessTicks.TryGetValue(key, out long lastTicks)
+            && utcTicks - lastTicks < TimeSpan.TicksPerSecond * 2)
+        {
+            return false;
+        }
+
+        _recentProcessAccessTicks.Set(key, utcTicks);
+        return true;
+    }
+
+    internal void InspectTrackedNamedPipeAccess(
+        int processId,
+        ulong processStartKey,
+        string rawFileName,
+        uint createOptions,
+        ushort eventId,
+        long rawTimestamp)
+    {
+        const string PipePrefix = @"\Device\NamedPipe\";
+        if (string.IsNullOrWhiteSpace(rawFileName)
+            || !rawFileName.StartsWith(PipePrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        string pipeName = rawFileName[PipePrefix.Length..].TrimEnd('\\');
+        if (string.IsNullOrEmpty(pipeName))
+        {
+            return;
+        }
+
+        string railPipe = Volatile.Read(ref _railTrackerPipeName);
+        if (!string.IsNullOrEmpty(railPipe)
+            && string.Equals(pipeName, railPipe, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        bool isHighSignal = false;
+        for (int i = 0; i < s_highSignalNamedPipePatterns.Length; i++)
+        {
+            if (pipeName.Contains(s_highSignalNamedPipePatterns[i], StringComparison.OrdinalIgnoreCase))
+            {
+                isHighSignal = true;
+                break;
+            }
+        }
+
+        if (!isHighSignal)
+        {
+            if (s_noisyNamedPipeExactNames.Contains(pipeName))
+            {
+                return;
+            }
+
+            for (int i = 0; i < s_noisyNamedPipePrefixes.Length; i++)
+            {
+                if (pipeName.StartsWith(s_noisyNamedPipePrefixes[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+        }
+
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        var throttleKey = new PipeAccessThrottleKey(processId, pipeName);
+        if (!isHighSignal
+            && _recentPipeAccessTicks.TryGetValue(throttleKey, out long lastTicks)
+            && timestamp.UtcTicks - lastTicks < TimeSpan.TicksPerSecond * 5)
+        {
+            return;
+        }
+
+        _recentPipeAccessTicks.Set(throttleKey, timestamp.UtcTicks);
+
+        uint disposition = (createOptions >> 24) & 0xFFu;
+        bool isCreate = eventId == 30 || disposition is 2u or 3u or 5u;
+
+        RecordStructuredEtwEvent(
+            TelemetryStructuredEtwKind.NamedPipe,
+            processId,
+            processStartKey,
+            processName: null,
+            action: isCreate ? "CreatePipe" : "OpenPipe",
+            target: TruncatePreview(pipeName),
+            detail: TruncatePreview(rawFileName),
+            timestamp,
+            extra: isHighSignal ? "high_signal" : null,
+            flags: createOptions);
+    }
+
+    private void InspectBroadenedWmiQuery(
+        int clientPid,
+        string? namespaceName,
+        string operation,
+        string? user,
+        uint isLocal,
+        DateTimeOffset timestampUtc)
+    {
+        if (clientPid <= 4
+            || IsExcludedProcessId(clientPid)
+            || (!_trackedPidSet.ContainsKey(clientPid) && !_trackedPidBitmap.Contains(clientPid))
+            || string.IsNullOrWhiteSpace(operation))
+        {
+            return;
+        }
+
+        bool interesting = false;
+        for (int i = 0; i < s_wmiBroadQueryMarkers.Length; i++)
+        {
+            if (operation.Contains(s_wmiBroadQueryMarkers[i], StringComparison.OrdinalIgnoreCase))
+            {
+                interesting = true;
+                break;
+            }
+        }
+
+        if (!interesting
+            && !string.IsNullOrWhiteSpace(namespaceName)
+            && (namespaceName.Contains("SecurityCenter", StringComparison.OrdinalIgnoreCase)
+                || namespaceName.Contains("subscription", StringComparison.OrdinalIgnoreCase)
+                || namespaceName.Contains("Defender", StringComparison.OrdinalIgnoreCase)))
+        {
+            interesting = true;
+        }
+
+        if (!interesting)
+        {
+            return;
+        }
+
+        RecordStructuredEtwEvent(
+            TelemetryStructuredEtwKind.WmiQuery,
+            clientPid,
+            headerStartKey: 0ul,
+            processName: null,
+            action: "ExecQuery",
+            target: string.IsNullOrWhiteSpace(namespaceName) ? @"root\cimv2" : TruncatePreview(namespaceName),
+            detail: TruncatePreview(operation),
+            timestampUtc,
+            extra: string.IsNullOrWhiteSpace(user) ? null : TruncatePreview(user),
+            flags: isLocal);
+    }
+
+    internal void HandlePowerShellScriptBlockEvent(
+        bool isCore,
+        ushort eventId,
+        int headerPid,
+        ulong headerStartKey,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
+    {
+        if (eventId != 4104
+            || headerPid <= 4
+            || IsExcludedProcessId(headerPid)
+            || (!_trackedPidSet.ContainsKey(headerPid) && !_trackedPidBitmap.Contains(headerPid)))
+        {
+            return;
+        }
+
+        // PowerShell / PowerShellCore EID 4104 v1:
+        // MessageNumber(Int32), MessageTotal(Int32), ScriptBlockText(str), ScriptBlockId(str), Path(str)
+        var reader = new EtwPayloadReader(payload);
+        if (!reader.TryReadInt32(out int messageNumber)
+            || !reader.TryReadInt32(out int messageTotal)
+            || !reader.TryReadUnicodeString(out string scriptBlockText)
+            || !reader.TryReadUnicodeString(out string scriptBlockId))
+        {
+            return;
+        }
+
+        _ = reader.TryReadUnicodeString(out string scriptPath);
+        if (IsBuiltinPowerShellModulePath(scriptPath))
+        {
+            return;
+        }
+
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        if (messageTotal <= 1 || messageNumber < 1 || messageNumber > MaxPowerShellAssemblyParts)
+        {
+            EmitNormalizedScriptBlob(
+                isCore ? TelemetryScriptBlobKind.PowerShellCoreScriptBlock : TelemetryScriptBlobKind.PowerShellScriptBlock,
+                headerPid,
+                headerStartKey,
+                scriptBlockId,
+                scriptPath,
+                scriptBlockText,
+                timestamp);
+            return;
+        }
+
+        int boundedTotal = Math.Min(messageTotal, MaxPowerShellAssemblyParts);
+        var key = (headerPid, string.IsNullOrWhiteSpace(scriptBlockId) ? "default" : scriptBlockId.Trim());
+        if (!_pendingPowerShellBlocks.TryGetValue(key, out PowerShellBlockAssembly? assembly))
+        {
+            if (_pendingPowerShellBlocks.Count >= MaxPendingPowerShellAssemblies)
+            {
+                PruneExpiredPowerShellBlocks(forceFlushOldest: true);
+            }
+
+            assembly = new PowerShellBlockAssembly(
+                headerPid,
+                headerStartKey,
+                isCore,
+                key.Item2,
+                string.IsNullOrWhiteSpace(scriptPath) ? null : scriptPath.Trim(),
+                boundedTotal,
+                timestamp,
+                Stopwatch.GetTimestamp());
+            _pendingPowerShellBlocks[key] = assembly;
+        }
+
+        int slot = messageNumber - 1;
+        if (slot >= 0 && slot < assembly.Parts.Length && assembly.Parts[slot] is null)
+        {
+            int remainingChars = MaxPowerShellAssemblyChars - assembly.TotalChars;
+            if (remainingChars > 0)
+            {
+                string fragment = scriptBlockText.Length <= remainingChars
+                    ? scriptBlockText
+                    : scriptBlockText[..remainingChars];
+                assembly.Parts[slot] = fragment;
+                assembly.TotalChars += fragment.Length;
+            }
+            else
+            {
+                assembly.Parts[slot] = string.Empty;
+            }
+
+            assembly.ReceivedCount++;
+        }
+
+        if (assembly.ReceivedCount >= assembly.Parts.Length || assembly.TotalChars >= MaxPowerShellAssemblyChars)
+        {
+            _ = _pendingPowerShellBlocks.Remove(key);
+            FlushPowerShellAssembly(assembly);
+        }
+    }
+
+    private void FlushPowerShellAssembly(PowerShellBlockAssembly assembly)
+    {
+        var sb = new StringBuilder(Math.Min(assembly.TotalChars, MaxPowerShellAssemblyChars));
+        for (int i = 0; i < assembly.Parts.Length; i++)
+        {
+            if (!string.IsNullOrEmpty(assembly.Parts[i]))
+            {
+                sb.Append(assembly.Parts[i]);
+            }
+        }
+
+        if (sb.Length == 0)
+        {
+            return;
+        }
+
+        EmitNormalizedScriptBlob(
+            assembly.IsCore ? TelemetryScriptBlobKind.PowerShellCoreScriptBlock : TelemetryScriptBlobKind.PowerShellScriptBlock,
+            assembly.ProcessId,
+            assembly.ProcessStartKey,
+            assembly.ScriptBlockId,
+            assembly.Path,
+            sb.ToString(),
+            assembly.FirstTimestampUtc);
+    }
+
+    private void PruneExpiredPowerShellBlocks(bool forceFlushOldest = false)
+    {
+        if (_pendingPowerShellBlocks.Count == 0)
+        {
+            return;
+        }
+
+        List<(int ProcessId, string ScriptBlockId)>? expired = null;
+        (int ProcessId, string ScriptBlockId) oldestKey = default;
+        long oldestStamp = long.MaxValue;
+
+        foreach (KeyValuePair<(int ProcessId, string ScriptBlockId), PowerShellBlockAssembly> entry in _pendingPowerShellBlocks)
+        {
+            if (entry.Value.CreatedTimestamp < oldestStamp)
+            {
+                oldestStamp = entry.Value.CreatedTimestamp;
+                oldestKey = entry.Key;
+            }
+
+            if (Stopwatch.GetElapsedTime(entry.Value.CreatedTimestamp) >= s_powerShellAssemblyExpiry)
+            {
+                expired ??= [];
+                expired.Add(entry.Key);
+            }
+        }
+
+        if (expired is not null)
+        {
+            for (int i = 0; i < expired.Count; i++)
+            {
+                if (_pendingPowerShellBlocks.Remove(expired[i], out PowerShellBlockAssembly? stale))
+                {
+                    FlushPowerShellAssembly(stale);
+                }
+            }
+        }
+
+        if (forceFlushOldest
+            && _pendingPowerShellBlocks.Count >= MaxPendingPowerShellAssemblies
+            && _pendingPowerShellBlocks.Remove(oldestKey, out PowerShellBlockAssembly? evicted))
+        {
+            FlushPowerShellAssembly(evicted);
+        }
+    }
+
+    private static bool IsBuiltinPowerShellModulePath(string? rawPath)
+    {
+        if (!TryNormalizeAnchoredLocalPath(rawPath, out string path))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < s_anchoredBuiltinPowerShellModulePrefixes.Length; i++)
+        {
+            if (path.StartsWith(s_anchoredBuiltinPowerShellModulePrefixes[i], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal void HandleAmsiEvent(
+        ushort eventId,
+        int headerPid,
+        ulong headerStartKey,
+        int pointerSize,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
+    {
+        if (eventId != 1101
+            || headerPid <= 4
+            || IsExcludedProcessId(headerPid)
+            || (!_trackedPidSet.ContainsKey(headerPid) && !_trackedPidBitmap.Contains(headerPid)))
+        {
+            return;
+        }
+
+        // Microsoft-Antimalware-Scan-Interface EID 1101 v0/v1:
+        // session(ptr), scanStatus(UInt8), scanResult(UInt32), appname(str), contentname(str),
+        // contentsize(UInt32), originalsize(UInt32), content(Binary[contentsize]), hash(Binary[32]), ...
+        var reader = new EtwPayloadReader(payload);
+        if (!reader.TrySkip(pointerSize)
+            || !reader.TryReadByte(out _)
+            || !reader.TryReadUInt32(out _)
+            || !reader.TryReadUnicodeString(out string appName)
+            || !reader.TryReadUnicodeString(out string contentName)
+            || !reader.TryReadUInt32(out uint contentSize)
+            || !reader.TryReadUInt32(out uint originalSize))
+        {
+            return;
+        }
+
+        int availableBytes = (int)Math.Min(contentSize, (uint)reader.Remaining);
+        if (availableBytes <= 0 || !reader.TryReadBytes(availableBytes, out ReadOnlySpan<byte> contentBytes))
+        {
+            return;
+        }
+
+        string contentHashHex;
+        if (availableBytes == contentSize && reader.TryReadBytes(32, out ReadOnlySpan<byte> etwHash))
+        {
+            contentHashHex = Convert.ToHexStringLower(etwHash);
+        }
+        else
+        {
+            Span<byte> computed = stackalloc byte[32];
+            _ = SHA256.HashData(contentBytes, computed);
+            contentHashHex = Convert.ToHexStringLower(computed);
+        }
+
+        if (_seenScriptBlobHashes.Count >= MaxSeenScriptBlobHashes)
+        {
+            _seenScriptBlobHashes.Clear();
+        }
+
+        if (!_seenScriptBlobHashes.Add(new ScriptBlobDedupeKey(TelemetryScriptBlobKind.AmsiBuffer, contentHashHex)))
+        {
+            return;
+        }
+
+        string decodedText = DecodeAmsiContentBuffer(contentBytes, originalSize, contentHashHex, appName);
+        if (string.IsNullOrWhiteSpace(decodedText))
+        {
+            return;
+        }
+
+        bool isPowerShellAmsi = string.IsNullOrWhiteSpace(appName)
+            || appName.Contains("PowerShell", StringComparison.OrdinalIgnoreCase);
+        string compacted = CompactScriptCommentsAndWhitespace(decodedText, stripPowerShellComments: isPowerShellAmsi);
+        if (compacted.Length == 0)
+        {
+            return;
+        }
+
+        string sliced = SliceHeadTailUtf8(
+            compacted,
+            TelemetryStreamProtocol.MaxScriptBlobUtf8Bytes,
+            out bool truncated);
+
+        RecordScriptBlobEvent(
+            TelemetryScriptBlobKind.AmsiBuffer,
+            headerPid,
+            headerStartKey,
+            processName: null,
+            scriptId: string.IsNullOrWhiteSpace(contentName) ? null : TruncatePreview(contentName.Trim()),
+            contentHashHex: contentHashHex,
+            pathOrAppName: string.IsNullOrWhiteSpace(appName) ? null : TruncatePreview(appName.Trim()),
+            content: sliced,
+            isTruncated: truncated || availableBytes < originalSize,
+            timestampUtc: ConvertFileTimeTimestamp(rawTimestamp));
+    }
+
+    private void EmitNormalizedScriptBlob(
+        TelemetryScriptBlobKind kind,
+        int processId,
+        ulong headerStartKey,
+        string? scriptId,
+        string? path,
+        string rawContent,
+        DateTimeOffset timestampUtc)
+    {
+        if (string.IsNullOrWhiteSpace(rawContent))
+        {
+            return;
+        }
+
+        string compacted = CompactScriptCommentsAndWhitespace(rawContent);
+        if (compacted.Length == 0)
+        {
+            return;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(compacted);
+        string hashHex = Convert.ToHexStringLower(SHA256.HashData(utf8));
+
+        if (_seenScriptBlobHashes.Count >= MaxSeenScriptBlobHashes)
+        {
+            _seenScriptBlobHashes.Clear();
+        }
+
+        if (!_seenScriptBlobHashes.Add(new ScriptBlobDedupeKey(kind, hashHex)))
+        {
+            return;
+        }
+
+        string sliced = SliceHeadTailUtf8(
+            compacted,
+            TelemetryStreamProtocol.MaxScriptBlobUtf8Bytes,
+            out bool isTruncated);
+
+        RecordScriptBlobEvent(
+            kind,
+            processId,
+            headerStartKey,
+            processName: null,
+            scriptId: string.IsNullOrWhiteSpace(scriptId) ? null : TruncatePreview(scriptId.Trim()),
+            contentHashHex: hashHex,
+            pathOrAppName: string.IsNullOrWhiteSpace(path) ? null : TruncatePreview(path.Trim()),
+            content: sliced,
+            isTruncated: isTruncated,
+            timestampUtc: timestampUtc);
+    }
+
+    private static string DecodeAmsiContentBuffer(
+        ReadOnlySpan<byte> contentBytes,
+        uint originalSize,
+        string hashHex,
+        string? appName)
+    {
+        if (contentBytes.Length >= 2 && contentBytes[0] == (byte)'M' && contentBytes[1] == (byte)'Z')
+        {
+            return string.Create(
+                CultureInfo.InvariantCulture,
+                $"[AMSI_PE_BUFFER] App={appName}, OriginalSize={originalSize}, Sha256={hashHex}");
+        }
+
+        // UTF-16LE BOM check first.
+        if (contentBytes.Length >= 2 && contentBytes[0] == 0xFF && contentBytes[1] == 0xFE && (contentBytes.Length & 1) == 0)
+        {
+            return Encoding.Unicode.GetString(contentBytes[2..]).TrimEnd('\0');
+        }
+
+        // PowerShell, VBScript, JScript, and Office VBA pass UTF-16LE buffers to AmsiScanString.
+        // Inspect multi-window samples (head + middle + tail) rather than only the first 128 bytes so
+        // a 40-char non-ASCII BMP prefix cannot trick UTF-16LE detection into corrupting ASCII payload
+        // into NUL-interleaved UTF-8. Valid UTF-8 text never contains embedded NUL bytes.
+        if (contentBytes.Length >= 4 && (contentBytes.Length & 1) == 0)
+        {
+            int totalPairs = 0;
+            int oddZeros = 0;
+            int evenZeros = 0;
+            CountUtf16ZeroBytesWindow(contentBytes, 0, Math.Min(contentBytes.Length, 2048), ref totalPairs, ref oddZeros, ref evenZeros);
+            if (contentBytes.Length > 2048)
+            {
+                int midStart = ((contentBytes.Length / 2) - 1024) & ~1;
+                if (midStart >= 2048)
+                {
+                    CountUtf16ZeroBytesWindow(contentBytes, midStart, Math.Min(2048, contentBytes.Length - midStart), ref totalPairs, ref oddZeros, ref evenZeros);
+                }
+
+                int tailStart = Math.Max(2048, (contentBytes.Length - 2048) & ~1);
+                CountUtf16ZeroBytesWindow(contentBytes, tailStart, contentBytes.Length - tailStart, ref totalPairs, ref oddZeros, ref evenZeros);
+            }
+
+            bool isKnownUtf16ScriptHost = !string.IsNullOrWhiteSpace(appName)
+                && (appName.Contains("PowerShell", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("VBScript", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("JScript", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("Office", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("VBA", StringComparison.OrdinalIgnoreCase));
+
+            bool looksUtf16Le = (oddZeros > 0 && evenZeros == 0)
+                || (totalPairs > 0 && oddZeros * 10 >= totalPairs * 4 && oddZeros > evenZeros * 2)
+                || (isKnownUtf16ScriptHost && oddZeros >= 2 && oddZeros > evenZeros * 2);
+
+            if (looksUtf16Le)
+            {
+                return Encoding.Unicode.GetString(contentBytes).TrimEnd('\0');
+            }
+        }
+
+        return Encoding.UTF8.GetString(contentBytes).TrimEnd('\0');
+    }
+
+    private static void CountUtf16ZeroBytesWindow(
+        ReadOnlySpan<byte> bytes,
+        int offset,
+        int length,
+        ref int totalPairs,
+        ref int oddZeros,
+        ref int evenZeros)
+    {
+        int end = Math.Min(bytes.Length, offset + (length & ~1));
+        for (int i = offset; i + 1 < end; i += 2)
+        {
+            totalPairs++;
+            if (bytes[i] == 0)
+            {
+                evenZeros++;
+            }
+
+            if (bytes[i + 1] == 0)
+            {
+                oddZeros++;
+            }
+        }
+    }
+
+    internal static string CompactScriptCommentsAndWhitespace(string raw, bool stripPowerShellComments = true)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        string cleaned = stripPowerShellComments
+            ? StripPowerShellCommentsLexical(raw)
+            : StripNullCharsOnly(raw);
+
+        var sb = new StringBuilder(Math.Min(cleaned.Length, 65_536));
+        int pos = 0;
+        int len = cleaned.Length;
+
+        while (pos < len)
+        {
+            int lineEnd = cleaned.IndexOf('\n', pos);
+            int sliceEnd = lineEnd >= 0 ? lineEnd : len;
+            ReadOnlySpan<char> line = cleaned.AsSpan(pos, sliceEnd - pos).Trim();
+            pos = lineEnd >= 0 ? lineEnd + 1 : len;
+
+            if (line.IsEmpty)
+            {
+                continue;
+            }
+
+            if (sb.Length > 0)
+            {
+                sb.Append('\n');
+            }
+
+            bool prevSpace = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c == '\0')
+                {
+                    continue;
+                }
+
+                if (c is ' ' or '\t' or '\r')
+                {
+                    if (!prevSpace)
+                    {
+                        sb.Append(' ');
+                        prevSpace = true;
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                    prevSpace = false;
+                }
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string StripNullCharsOnly(string input)
+    {
+        if (input.IndexOf('\0') < 0)
+        {
+            return input;
+        }
+
+        var sb = new StringBuilder(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (input[i] != '\0')
+            {
+                sb.Append(input[i]);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Single-pass PowerShell-aware lexer that strips <c>&lt;# ... #&gt;</c> block comments and
+    /// <c># ...</c> single-line/inline comments strictly outside single-quoted strings,
+    /// double-quoted strings, and here-strings (<c>@'...'@</c>, <c>@"..."@</c>), while handling
+    /// PowerShell Unicode smart-quote delimiters, unquoted backtick escapes, token-boundary comment
+    /// rules, and nested <c>$(...)</c> subexpressions inside double-quoted strings.
+    /// </summary>
+    internal static string StripPowerShellCommentsLexical(string input)
+    {
+        const int MaxSubexprDepth = 16;
+
+        static bool IsSingleQuoteChar(char ch) =>
+            ch is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B';
+
+        static bool IsDoubleQuoteChar(char ch) =>
+            ch is '"' or '\u201C' or '\u201D' or '\u201E';
+
+        static bool CanStartCommentAfter(char prev) =>
+            prev is '\0' or ' ' or '\t' or '\r' or '\n' or ';' or '{' or '}' or '(' or ')' or '|' or '&';
+
+        // Stack tracks enclosing double-quoted string kind (false = regular "...", true = @"..."@)
+        // plus inner parenthesis balance when inside $(...) subexpressions.
+        Span<bool> subexprWasDoubleHere = stackalloc bool[MaxSubexprDepth];
+        Span<int> subexprParenDepth = stackalloc int[MaxSubexprDepth];
+        int subexprDepth = 0;
+
+        var sb = new StringBuilder(input.Length);
+        int i = 0;
+        int len = input.Length;
+        bool inSingleQuote = false;
+        bool inDoubleQuote = false;
+        bool inSingleHereString = false;
+        bool inDoubleHereString = false;
+        bool atLineStart = true;
+        char prevCodeChar = '\0';
+
+        while (i < len)
+        {
+            char c = input[i];
+            if (c == '\0')
+            {
+                i++;
+                continue;
+            }
+
+            if (inSingleHereString)
+            {
+                if (atLineStart && IsSingleQuoteChar(c) && i + 1 < len && input[i + 1] == '@')
+                {
+                    sb.Append(c).Append('@');
+                    i += 2;
+                    inSingleHereString = false;
+                    atLineStart = false;
+                    prevCodeChar = '@';
+                    continue;
+                }
+
+                sb.Append(c);
+                atLineStart = c == '\n';
+                i++;
+                continue;
+            }
+
+            if (inDoubleHereString)
+            {
+                if (atLineStart && IsDoubleQuoteChar(c) && i + 1 < len && input[i + 1] == '@')
+                {
+                    sb.Append(c).Append('@');
+                    i += 2;
+                    inDoubleHereString = false;
+                    atLineStart = false;
+                    prevCodeChar = '@';
+                    continue;
+                }
+
+                if (c == '`' && i + 1 < len)
+                {
+                    sb.Append(c);
+                    char escaped = input[i + 1];
+                    if (escaped != '\0')
+                    {
+                        sb.Append(escaped);
+                    }
+
+                    atLineStart = escaped == '\n';
+                    i += 2;
+                    continue;
+                }
+
+                if (c == '$' && i + 1 < len && input[i + 1] == '(')
+                {
+                    if (subexprDepth >= MaxSubexprDepth)
+                    {
+                        // Fail open on extreme nesting depth so executable payload is never stripped.
+                        sb.Append(input, i, len - i);
+                        break;
+                    }
+
+                    subexprWasDoubleHere[subexprDepth] = true;
+                    subexprParenDepth[subexprDepth] = 1;
+                    subexprDepth++;
+                    inDoubleHereString = false;
+                    sb.Append("$(");
+                    i += 2;
+                    atLineStart = false;
+                    prevCodeChar = '(';
+                    continue;
+                }
+
+                sb.Append(c);
+                atLineStart = c == '\n';
+                i++;
+                continue;
+            }
+
+            if (inSingleQuote)
+            {
+                sb.Append(c);
+                if (IsSingleQuoteChar(c))
+                {
+                    if (i + 1 < len && IsSingleQuoteChar(input[i + 1]))
+                    {
+                        sb.Append(input[i + 1]);
+                        i += 2;
+                        atLineStart = false;
+                        continue;
+                    }
+
+                    inSingleQuote = false;
+                    prevCodeChar = c;
+                }
+
+                atLineStart = c == '\n';
+                i++;
+                continue;
+            }
+
+            if (inDoubleQuote)
+            {
+                if (c == '`' && i + 1 < len)
+                {
+                    sb.Append(c);
+                    char escaped = input[i + 1];
+                    if (escaped != '\0')
+                    {
+                        sb.Append(escaped);
+                    }
+
+                    atLineStart = escaped == '\n';
+                    i += 2;
+                    continue;
+                }
+
+                if (c == '$' && i + 1 < len && input[i + 1] == '(')
+                {
+                    if (subexprDepth >= MaxSubexprDepth)
+                    {
+                        sb.Append(input, i, len - i);
+                        break;
+                    }
+
+                    subexprWasDoubleHere[subexprDepth] = false;
+                    subexprParenDepth[subexprDepth] = 1;
+                    subexprDepth++;
+                    inDoubleQuote = false;
+                    sb.Append("$(");
+                    i += 2;
+                    atLineStart = false;
+                    prevCodeChar = '(';
+                    continue;
+                }
+
+                sb.Append(c);
+                if (IsDoubleQuoteChar(c))
+                {
+                    if (i + 1 < len && IsDoubleQuoteChar(input[i + 1]))
+                    {
+                        sb.Append(input[i + 1]);
+                        i += 2;
+                        atLineStart = false;
+                        continue;
+                    }
+
+                    inDoubleQuote = false;
+                    prevCodeChar = c;
+                }
+
+                atLineStart = c == '\n';
+                i++;
+                continue;
+            }
+
+            // Unquoted backtick escape (e.g. Write-Output `" or Write-Output `') must NOT open a string.
+            if (c == '`' && i + 1 < len)
+            {
+                sb.Append(c);
+                char escaped = input[i + 1];
+                if (escaped != '\0')
+                {
+                    sb.Append(escaped);
+                }
+
+                atLineStart = escaped == '\n';
+                prevCodeChar = escaped == '\0' ? c : escaped;
+                i += 2;
+                continue;
+            }
+
+            // Track closing ')' of a $(...) subexpression inside an enclosing double-quoted string.
+            if (subexprDepth > 0)
+            {
+                if (c == '(')
+                {
+                    subexprParenDepth[subexprDepth - 1]++;
+                    sb.Append(c);
+                    atLineStart = false;
+                    prevCodeChar = c;
+                    i++;
+                    continue;
+                }
+
+                if (c == ')')
+                {
+                    subexprParenDepth[subexprDepth - 1]--;
+                    sb.Append(c);
+                    atLineStart = false;
+                    prevCodeChar = c;
+                    i++;
+                    if (subexprParenDepth[subexprDepth - 1] == 0)
+                    {
+                        subexprDepth--;
+                        if (subexprWasDoubleHere[subexprDepth])
+                        {
+                            inDoubleHereString = true;
+                        }
+                        else
+                        {
+                            inDoubleQuote = true;
+                        }
+                    }
+
+                    continue;
+                }
+            }
+
+            // Here-string start: @' or @" (including Unicode smart quotes) followed by optional spaces/tabs and a newline.
+            if (c == '@' && i + 1 < len && (IsSingleQuoteChar(input[i + 1]) || IsDoubleQuoteChar(input[i + 1])))
+            {
+                char quote = input[i + 1];
+                int look = i + 2;
+                while (look < len && (input[look] is ' ' or '\t' or '\r'))
+                {
+                    look++;
+                }
+
+                if (look < len && input[look] == '\n')
+                {
+                    sb.Append(input, i, look - i + 1);
+                    i = look + 1;
+                    if (IsSingleQuoteChar(quote))
+                    {
+                        inSingleHereString = true;
+                    }
+                    else
+                    {
+                        inDoubleHereString = true;
+                    }
+
+                    atLineStart = true;
+                    prevCodeChar = '\n';
+                    continue;
+                }
+            }
+
+            if (IsSingleQuoteChar(c))
+            {
+                inSingleQuote = true;
+                sb.Append(c);
+                atLineStart = false;
+                prevCodeChar = c;
+                i++;
+                continue;
+            }
+
+            if (IsDoubleQuoteChar(c))
+            {
+                inDoubleQuote = true;
+                sb.Append(c);
+                atLineStart = false;
+                prevCodeChar = c;
+                i++;
+                continue;
+            }
+
+            // Unquoted block comment <# ... #> (only valid at a PowerShell token boundary)
+            if (c == '<' && i + 1 < len && input[i + 1] == '#' && CanStartCommentAfter(prevCodeChar))
+            {
+                int closeIdx = input.IndexOf("#>", i + 2, StringComparison.Ordinal);
+                if (closeIdx < 0)
+                {
+                    // Never discard remaining script content when <# has no matching #>.
+                    sb.Append(input, i, len - i);
+                    break;
+                }
+
+                sb.Append(' ');
+                i = closeIdx + 2;
+                atLineStart = false;
+                prevCodeChar = ' ';
+                continue;
+            }
+
+            // Unquoted single-line or inline comment '# ...' (only valid at a PowerShell token boundary)
+            // -> strip to end of line to neutralize 17 KiB comment-padding evasion without dropping mid-token '#'.
+            if (c == '#' && CanStartCommentAfter(prevCodeChar))
+            {
+                int lineEnd = input.IndexOf('\n', i);
+                if (lineEnd < 0)
+                {
+                    break;
+                }
+
+                sb.Append('\n');
+                i = lineEnd + 1;
+                atLineStart = true;
+                prevCodeChar = '\n';
+                continue;
+            }
+
+            sb.Append(c);
+            atLineStart = c == '\n';
+            prevCodeChar = c;
+            i++;
+        }
+
+        return sb.ToString();
+    }
+
+    internal static string SliceHeadTailUtf8(string text, int maxUtf8Bytes, out bool isTruncated)
+    {
+        int totalBytes = Encoding.UTF8.GetByteCount(text);
+        if (totalBytes <= maxUtf8Bytes)
+        {
+            isTruncated = false;
+            return text;
+        }
+
+        isTruncated = true;
+        const string Marker = "\n...[TRUNCATED]...\n";
+        int markerBytes = Encoding.UTF8.GetByteCount(Marker);
+        int available = Math.Max(64, maxUtf8Bytes - markerBytes);
+        int headBudget = Math.Min(ScriptBlobHeadTailBudgetBytes, available / 2);
+        int tailBudget = Math.Min(ScriptBlobHeadTailBudgetBytes, available - headBudget);
+
+        int headChars = CountCharsWithinUtf8BudgetFromStart(text, headBudget);
+        int tailStart = FindCharStartWithinUtf8BudgetFromEnd(text, tailBudget);
+        if (tailStart <= headChars)
+        {
+            return text[..headChars];
+        }
+
+        return string.Concat(text.AsSpan(0, headChars), Marker, text.AsSpan(tailStart));
+    }
+
+    private static int CountCharsWithinUtf8BudgetFromStart(string text, int byteBudget)
+    {
+        int bytes = 0;
+        int i = 0;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            int charCount = (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) ? 2 : 1;
+            int stepBytes = Encoding.UTF8.GetByteCount(text.AsSpan(i, charCount));
+            if (bytes + stepBytes > byteBudget)
+            {
+                break;
+            }
+
+            bytes += stepBytes;
+            i += charCount;
+        }
+
+        return i;
+    }
+
+    private static int FindCharStartWithinUtf8BudgetFromEnd(string text, int byteBudget)
+    {
+        int bytes = 0;
+        int i = text.Length;
+        while (i > 0)
+        {
+            int start = i - 1;
+            if (char.IsLowSurrogate(text[start]) && start > 0 && char.IsHighSurrogate(text[start - 1]))
+            {
+                start--;
+            }
+
+            int stepBytes = Encoding.UTF8.GetByteCount(text.AsSpan(start, i - start));
+            if (bytes + stepBytes > byteBudget)
+            {
+                break;
+            }
+
+            bytes += stepBytes;
+            i = start;
+        }
+
+        return i;
+    }
+
+    internal void HandleBitsClientEvent(
+        ushort eventId,
+        byte version,
+        int headerPid,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
+    {
+        var reader = new EtwPayloadReader(payload);
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+
+        switch (eventId)
+        {
+            case 3: // JobCreated: v1: jobTitle, jobId, jobOwner; v2: + processPath, processId; v3: + ClientProcessStartKey
+            {
+                if (version < 1
+                    || !reader.TryReadUnicodeString(out string jobTitle)
+                    || !reader.TryReadGuid(out Guid jobId)
+                    || !reader.TryReadUnicodeString(out _))
+                {
+                    return;
+                }
+
+                int clientPid = 0;
+                ulong clientStartKey = 0ul;
+                if (version >= 2)
+                {
+                    _ = reader.TryReadUnicodeString(out _); // processPath
+                    if (reader.TryReadUInt32(out uint rawClientPid))
+                    {
+                        clientPid = unchecked((int)rawClientPid);
+                    }
+                }
+
+                if (version >= 3 && reader.TryReadUInt64(out ulong rawClientStartKey))
+                {
+                    clientStartKey = NormalizeKernelProcessStartKey(rawClientStartKey);
+                }
+
+                bool isTracked = IsTrackedOrRecentlyExitedClient(clientPid, clientStartKey);
+                if (_bitsJobAttributions.Count >= MaxBitsJobAttributions)
+                {
+                    _bitsJobAttributions.Clear();
+                }
+
+                _bitsJobAttributions[jobId] = new BitsJobAttribution(
+                    clientPid,
+                    clientStartKey,
+                    string.IsNullOrWhiteSpace(jobTitle) ? null : TruncatePreview(jobTitle),
+                    isTracked,
+                    Stopwatch.GetTimestamp());
+                break;
+            }
+
+            case 16403: // User, jobTitle, jobId, jobOwner, fileCount, RemoteName, LocalName, processId, ClientProcessStartKey
+            {
+                if (!reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string jobTitle)
+                    || !reader.TryReadGuid(out Guid jobId)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUInt64(out ulong fileCount)
+                    || !reader.TryReadUnicodeString(out string remoteName)
+                    || !reader.TryReadUnicodeString(out string localName)
+                    || !reader.TryReadUInt32(out uint rawClientPid)
+                    || !reader.TryReadUInt64(out ulong rawClientStartKey))
+                {
+                    return;
+                }
+
+                int clientPid = unchecked((int)rawClientPid);
+                ulong clientStartKey = NormalizeKernelProcessStartKey(rawClientStartKey);
+                bool hasAttr = _bitsJobAttributions.TryGetValue(jobId, out BitsJobAttribution attr);
+                if (clientPid <= 4 && hasAttr)
+                {
+                    clientPid = attr.ClientPid;
+                }
+
+                if (clientStartKey == 0ul && hasAttr)
+                {
+                    clientStartKey = attr.ClientStartKey;
+                }
+
+                bool isTracked = (hasAttr && attr.IsTracked) || IsTrackedOrRecentlyExitedClient(clientPid, clientStartKey);
+                if (!isTracked)
+                {
+                    return;
+                }
+
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.BitsTransfer,
+                    clientPid > 4 ? clientPid : headerPid,
+                    clientStartKey,
+                    processName: clientPid > 4 ? ResolveProcessName(clientPid) : null,
+                    action: "FileTransfer",
+                    target: TruncatePreview(remoteName),
+                    detail: TruncatePreview(localName),
+                    timestamp,
+                    extra: string.IsNullOrWhiteSpace(jobTitle) ? attr.JobTitle : TruncatePreview(jobTitle),
+                    flags: (uint)Math.Min(fileCount, uint.MaxValue),
+                    wakeImmediately: true);
+                break;
+            }
+
+            case 6: // JobNotifyCmdLine (SetNotifyCmdLine): jobId, jobOwner, program, parameters
+            {
+                if (!reader.TryReadGuid(out Guid jobId)
+                    || !reader.TryReadUnicodeString(out string jobOwner)
+                    || !reader.TryReadUnicodeString(out string program)
+                    || !reader.TryReadUnicodeString(out string parameters))
+                {
+                    return;
+                }
+
+                bool hasAttr = _bitsJobAttributions.TryGetValue(jobId, out BitsJobAttribution attr);
+                bool hasActiveWorkload;
+                lock (_stateLock)
+                {
+                    hasActiveWorkload = _aliveTrackedPids.Count > 0 || _trackedPids.Count > 0 || _processesByInstanceKey.Count > 0;
+                }
+
+                if ((hasAttr && attr.IsTracked) || (hasActiveWorkload && !string.IsNullOrWhiteSpace(program)))
+                {
+                    int clientPid = hasAttr && attr.ClientPid > 4 ? attr.ClientPid : headerPid;
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.BitsNotify,
+                        clientPid,
+                        hasAttr ? attr.ClientStartKey : 0ul,
+                        processName: clientPid > 4 ? ResolveProcessName(clientPid) : null,
+                        action: "NotifyCmdLine",
+                        target: TruncatePreview(program),
+                        detail: string.IsNullOrWhiteSpace(parameters) ? null : TruncatePreview(parameters),
+                        timestamp,
+                        extra: string.IsNullOrWhiteSpace(jobOwner) ? null : TruncatePreview(jobOwner),
+                        wakeImmediately: true);
+                }
+
+                break;
+            }
+
+            case 59: // TransferStarted: transferId(GUID), name(str), Id(GUID), url(str), peer(str), fileTime(8), fileLength(8), bytesTotal(8), bytesTransferred(8)
+            case 60: // TransferStopped: transferId(GUID), name(str), Id(GUID), url(str), peer(str), hr(4), fileTime(8), fileLength(8), bytesTotal(8), bytesTransferred(8)
+            {
+                if (!reader.TrySkip(16) // transferId
+                    || !reader.TryReadUnicodeString(out string transferName)
+                    || !reader.TryReadGuid(out Guid jobId)
+                    || !reader.TryReadUnicodeString(out string url)
+                    || !reader.TryReadUnicodeString(out _))
+                {
+                    return;
+                }
+
+                uint hr = 0u;
+                if (eventId == 60 && !reader.TryReadUInt32(out hr))
+                {
+                    return;
+                }
+
+                ulong bytesTotal = 0ul;
+                ulong bytesTransferred = 0ul;
+                if (reader.TrySkip(16)) // fileTime + fileLength
+                {
+                    _ = reader.TryReadUInt64(out bytesTotal);
+                    _ = reader.TryReadUInt64(out bytesTransferred);
+                }
+
+                if (!_bitsJobAttributions.TryGetValue(jobId, out BitsJobAttribution attr) || !attr.IsTracked)
+                {
+                    return;
+                }
+
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.BitsTransfer,
+                    attr.ClientPid > 4 ? attr.ClientPid : headerPid,
+                    attr.ClientStartKey,
+                    processName: attr.ClientPid > 4 ? ResolveProcessName(attr.ClientPid) : null,
+                    action: eventId == 59 ? "TransferStarted" : "TransferStopped",
+                    target: TruncatePreview(url),
+                    detail: string.IsNullOrWhiteSpace(transferName) ? null : TruncatePreview(transferName),
+                    timestamp,
+                    extra: string.Create(CultureInfo.InvariantCulture, $"Bytes={bytesTransferred}/{bytesTotal}"),
+                    flags: hr);
+                break;
+            }
+
+            case 4: // JobCompleted: User(str), jobTitle(str), jobId(GUID), jobOwner(str), fileCount(8)
+            {
+                if (!reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string jobTitle)
+                    || !reader.TryReadGuid(out Guid jobId)
+                    || !reader.TryReadUnicodeString(out string jobOwner)
+                    || !reader.TryReadUInt64(out ulong fileCount))
+                {
+                    return;
+                }
+
+                if (_bitsJobAttributions.Remove(jobId, out BitsJobAttribution attr) && attr.IsTracked)
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.BitsTransfer,
+                        attr.ClientPid > 4 ? attr.ClientPid : headerPid,
+                        attr.ClientStartKey,
+                        processName: attr.ClientPid > 4 ? ResolveProcessName(attr.ClientPid) : null,
+                        action: "JobCompleted",
+                        target: string.IsNullOrWhiteSpace(jobTitle) ? attr.JobTitle : TruncatePreview(jobTitle),
+                        detail: string.IsNullOrWhiteSpace(jobOwner) ? null : TruncatePreview(jobOwner),
+                        timestamp,
+                        flags: (uint)Math.Min(fileCount, uint.MaxValue));
+                }
+
+                break;
+            }
+        }
+    }
+
+    private bool IsTrackedOrRecentlyExitedClient(int clientPid, ulong clientStartKey)
+    {
+        if (clientPid <= 4 || IsExcludedProcessId(clientPid))
+        {
+            return false;
+        }
+
+        if (_trackedPidSet.ContainsKey(clientPid) || _trackedPidBitmap.Contains(clientPid))
+        {
+            return true;
+        }
+
+        lock (_stateLock)
+        {
+            return IsTrackedParentLocked(clientPid, clientStartKey);
+        }
+    }
+
+    internal void HandleTcpipEvent(
+        ushort eventId,
+        byte version,
+        int headerPid,
+        ulong headerStartKey,
+        int pointerSize,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
+    {
+        var reader = new EtwPayloadReader(payload);
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+
+        if (eventId == 1008)
+        {
+            // TcpBindEndpointComplete:
+            // v0: LocalAddressLength(4), LocalAddress(bin), Status(4)
+            // v1: Endpoint(ptr), LocalAddressLength(4), LocalAddress(bin), Status(4)
+            if (headerPid <= 4
+                || IsExcludedProcessId(headerPid)
+                || (!_trackedPidSet.ContainsKey(headerPid) && !_trackedPidBitmap.Contains(headerPid)))
+            {
+                return;
+            }
+
+            if (version >= 1 && !reader.TrySkip(pointerSize))
+            {
+                return;
+            }
+
+            if (!reader.TryReadUInt32(out uint localAddrLen)
+                || localAddrLen > 128u
+                || !reader.TryReadBytes((int)localAddrLen, out ReadOnlySpan<byte> localAddrBytes)
+                || !reader.TryReadUInt32(out uint status))
+            {
+                return;
+            }
+
+            if (!TryParseSockAddr(localAddrBytes, out string localIp, out ushort localPort) || localPort == 0)
+            {
+                return;
+            }
+
+            RecordStructuredEtwEvent(
+                TelemetryStructuredEtwKind.TcpBind,
+                headerPid,
+                headerStartKey,
+                processName: null,
+                action: "TcpBind",
+                target: localIp,
+                detail: string.Create(CultureInfo.InvariantCulture, $"Port={localPort}, Status=0x{status:X8}"),
+                timestamp,
+                flags: status,
+                auxPort: localPort);
+            return;
+        }
+
+        if (eventId is 1021 or 1034)
+        {
+            // TcpConnectTcbFailedRoute (1021) / TcpConnectTcbFailure (1034):
+            // LocalAddressLength(4), LocalAddress(bin), RemoteAddressLength(4), RemoteAddress(bin),
+            // Status(4), ProcessId(4), Compartment(4), Tcb(ptr), [v1: ProcessStartKey(8)]
+            if (!reader.TryReadUInt32(out uint localAddrLen)
+                || localAddrLen > 128u
+                || !reader.TryReadBytes((int)localAddrLen, out ReadOnlySpan<byte> localAddrBytes)
+                || !reader.TryReadUInt32(out uint remoteAddrLen)
+                || remoteAddrLen > 128u
+                || !reader.TryReadBytes((int)remoteAddrLen, out ReadOnlySpan<byte> remoteAddrBytes)
+                || !reader.TryReadUInt32(out uint status)
+                || !reader.TryReadUInt32(out uint rawPayloadPid))
+            {
+                return;
+            }
+
+            ulong payloadStartKey = 0ul;
+            if (version >= 1 && reader.TrySkip(4 + pointerSize) && reader.TryReadUInt64(out ulong rawStartKey))
+            {
+                payloadStartKey = NormalizeKernelProcessStartKey(rawStartKey);
+            }
+
+            // Strictly filter EID 1034 by payload ProcessId (fires in kernel/DPC context).
+            int effectivePid = eventId == 1034
+                ? unchecked((int)rawPayloadPid)
+                : (rawPayloadPid > 4u ? unchecked((int)rawPayloadPid) : headerPid);
+            if (effectivePid <= 4
+                || IsExcludedProcessId(effectivePid)
+                || (!_trackedPidSet.ContainsKey(effectivePid) && !_trackedPidBitmap.Contains(effectivePid)))
+            {
+                return;
+            }
+
+            _ = TryParseSockAddr(localAddrBytes, out _, out ushort localPort);
+            if (!TryParseSockAddr(remoteAddrBytes, out string remoteIp, out ushort remotePort))
+            {
+                return;
+            }
+
+            _ = _dnsCache.TryGetValue(remoteIp, out string? domainName);
+            ulong effectiveStartKey = payloadStartKey != 0ul
+                ? payloadStartKey
+                : (effectivePid == headerPid ? headerStartKey : 0ul);
+
+            RecordStructuredEtwEvent(
+                TelemetryStructuredEtwKind.TcpConnectFail,
+                effectivePid,
+                effectiveStartKey,
+                processName: null,
+                action: eventId == 1021 ? "ConnectRouteFailed" : "ConnectFailed",
+                target: remoteIp,
+                detail: string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"RemotePort={remotePort}, LocalPort={localPort}, Status=0x{status:X8}"),
+                timestamp,
+                extra: domainName,
+                flags: status,
+                auxPort: remotePort);
+        }
+    }
+
+    internal static bool TryParseSockAddr(ReadOnlySpan<byte> sockAddr, out string ipAddress, out ushort port)
+    {
+        ipAddress = string.Empty;
+        port = 0;
+        if (sockAddr.Length < 8)
+        {
+            return false;
+        }
+
+        ushort family = BinaryPrimitives.ReadUInt16LittleEndian(sockAddr[..2]);
+        if (family == 2 && sockAddr.Length >= 8) // AF_INET
+        {
+            port = BinaryPrimitives.ReadUInt16BigEndian(sockAddr.Slice(2, 2));
+            ipAddress = new IPAddress(sockAddr.Slice(4, 4)).ToString();
+            return true;
+        }
+
+        if (family == 23 && sockAddr.Length >= 24) // AF_INET6
+        {
+            port = BinaryPrimitives.ReadUInt16BigEndian(sockAddr.Slice(2, 2));
+            var ip = new IPAddress(sockAddr.Slice(8, 16));
+            if (ip.IsIPv4MappedToIPv6)
+            {
+                ip = ip.MapToIPv4();
+            }
+
+            ipAddress = ip.ToString();
+            return true;
+        }
+
+        return false;
     }
 
     private void HandleWatchdogEvent(in EtwRingRecordHeader header, ReadOnlySpan<byte> payload)

@@ -342,6 +342,17 @@
       ]
     },
     {
+      "id": "0x021F",
+      "symbol": "UrlDownloadToFileA",
+      "api_name": "URLDownloadToFileA",
+      "module": "urlmon.dll",
+      "category": "File",
+      "params": [
+        { "slot": 0, "label": "url", "wire_type": "Utf8" },
+        { "slot": 1, "label": "file", "wire_type": "Utf8" }
+      ]
+    },
+    {
       "id": "0x0301",
       "symbol": "NtCreateKey",
       "api_name": "NtCreateKey",

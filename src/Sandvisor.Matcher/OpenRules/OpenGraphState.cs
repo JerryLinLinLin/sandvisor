@@ -78,6 +78,13 @@ internal sealed class OpenGraphState
             };
         }
 
+        if (!known && _starts.Count >= ProcessAssignment.MaxActors)
+        {
+            // Evict the oldest exited (or oldest started) actor instead of permanently disabling
+            // all process graphs on a 4,096-process fork storm.
+            EvictOldestActor();
+        }
+
         if (key is 0 or > long.MaxValue || item.ProcessId <= 0 || lifetime.Exited < lifetime.Started
             || (known
                 ? prior.Pid != lifetime.Pid || prior.Started != lifetime.Started
@@ -94,6 +101,36 @@ internal sealed class OpenGraphState
 
         _starts[key] = lifetime;
         _stamps[key] = Stamp(item);
+    }
+
+    private void EvictOldestActor()
+    {
+        ulong victimKey = 0;
+        bool victimExited = false;
+        long oldestTime = long.MaxValue;
+        foreach ((ulong candidateKey, ProcessLifetime candidate) in _starts)
+        {
+            bool isExited = candidate.Exited.HasValue;
+            long candidateTime = isExited ? candidate.Exited!.Value : candidate.Started;
+            if (victimKey == 0
+                || (isExited && !victimExited)
+                || (isExited == victimExited && candidateTime < oldestTime))
+            {
+                victimKey = candidateKey;
+                victimExited = isExited;
+                oldestTime = candidateTime;
+            }
+        }
+
+        if (victimKey != 0)
+        {
+            _starts.Remove(victimKey);
+            _stamps.Remove(victimKey);
+            foreach (ProcessAssignment state in _graphs.Values)
+            {
+                _memberships -= state.RemoveActor(victimKey);
+            }
+        }
     }
 
     internal bool Observe(

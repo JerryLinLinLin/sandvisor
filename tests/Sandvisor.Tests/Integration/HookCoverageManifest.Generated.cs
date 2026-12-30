@@ -22,9 +22,9 @@ internal readonly record struct HookSignalManifestEntry(
 
 internal static class HookCoverageManifestGenerated
 {
-    public const ulong GeneratedAbiHash = 0xF9711DA2B89FBBA2UL;
+    public const ulong GeneratedAbiHash = 0x4751589FCFB2F2C3UL;
     public const int TotalCategoryCount = 15;
-    public const int TotalApiCount = 279;
+    public const int TotalApiCount = 289;
     public const int TotalSignalCount = 38;
 
     public static readonly HookSpecManifestEntry[] AllApis =
@@ -43,7 +43,7 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x010Au, "NtCreateThreadEx", "NtCreateThreadEx", "ntdll.dll", "Process", 5),
         new HookSpecManifestEntry(0x010Bu, "NtSuspendThread", "NtSuspendThread", "ntdll.dll", "Process", 3),
         new HookSpecManifestEntry(0x010Cu, "NtDuplicateObject", "NtDuplicateObject", "ntdll.dll", "Process", 5),
-        new HookSpecManifestEntry(0x010Du, "NtAdjustPrivilegesToken", "NtAdjustPrivilegesToken", "ntdll.dll", "Process", 4),
+        new HookSpecManifestEntry(0x010Du, "NtAdjustPrivilegesToken", "NtAdjustPrivilegesToken", "ntdll.dll", "Process", 5),
         new HookSpecManifestEntry(0x010Eu, "TpAllocWork", "TpAllocWork", "ntdll.dll", "Process", 2),
         new HookSpecManifestEntry(0x010Fu, "TpPostWork", "TpPostWork", "ntdll.dll", "Process", 1),
         new HookSpecManifestEntry(0x0110u, "TpAllocTimer", "TpAllocTimer", "ntdll.dll", "Process", 2),
@@ -91,6 +91,10 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x013Au, "CreateFiber", "CreateFiber", "kernelbase.dll", "Process", 3),
         new HookSpecManifestEntry(0x013Bu, "SwitchToFiber", "SwitchToFiber", "kernelbase.dll", "Process", 1),
         new HookSpecManifestEntry(0x013Cu, "ConvertThreadToFiber", "ConvertThreadToFiber", "kernelbase.dll", "Process", 1),
+        new HookSpecManifestEntry(0x013Du, "RtlAddVectoredExceptionHandler", "RtlAddVectoredExceptionHandler", "ntdll.dll", "Process", 4),
+        new HookSpecManifestEntry(0x013Eu, "NtUnloadDriver", "NtUnloadDriver", "ntdll.dll", "Process", 1),
+        new HookSpecManifestEntry(0x013Fu, "NtDuplicateToken", "NtDuplicateToken", "ntdll.dll", "Process", 5),
+        new HookSpecManifestEntry(0x0140u, "SetThreadToken", "SetThreadToken", "kernelbase.dll", "Process", 3),
         new HookSpecManifestEntry(0x0201u, "NtCreateFile", "NtCreateFile", "ntdll.dll", "File", 5),
         new HookSpecManifestEntry(0x0202u, "NtOpenFile", "NtOpenFile", "ntdll.dll", "File", 3),
         new HookSpecManifestEntry(0x0203u, "NtSetInformationFile", "NtSetInformationFile", "ntdll.dll", "File", 3),
@@ -121,6 +125,7 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x021Cu, "VssDeleteSnapshots", "VssDeleteSnapshots", "vssapi.dll", "File", 3),
         new HookSpecManifestEntry(0x021Du, "NtFsControlFile", "NtFsControlFile", "ntdll.dll", "File", 4),
         new HookSpecManifestEntry(0x021Eu, "CopyFile2", "CopyFile2", "kernelbase.dll", "File", 2),
+        new HookSpecManifestEntry(0x021Fu, "UrlDownloadToFileA", "URLDownloadToFileA", "urlmon.dll", "File", 2),
         new HookSpecManifestEntry(0x0301u, "NtCreateKey", "NtCreateKey", "ntdll.dll", "Registry", 2),
         new HookSpecManifestEntry(0x0302u, "NtOpenKey", "NtOpenKey", "ntdll.dll", "Registry", 2),
         new HookSpecManifestEntry(0x0303u, "NtOpenKeyEx", "NtOpenKeyEx", "ntdll.dll", "Registry", 2),
@@ -135,7 +140,7 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x0404u, "NtReadVirtualMemory", "NtReadVirtualMemory", "ntdll.dll", "Memory", 3),
         new HookSpecManifestEntry(0x0405u, "NtProtectVirtualMemory", "NtProtectVirtualMemory", "ntdll.dll", "Memory", 5),
         new HookSpecManifestEntry(0x0406u, "NtMapViewOfSection", "NtMapViewOfSection", "ntdll.dll", "Memory", 5),
-        new HookSpecManifestEntry(0x0407u, "NtUnmapViewOfSection", "NtUnmapViewOfSection", "ntdll.dll", "Memory", 2),
+        new HookSpecManifestEntry(0x0407u, "NtUnmapViewOfSection", "NtUnmapViewOfSection", "ntdll.dll", "Memory", 3),
         new HookSpecManifestEntry(0x0408u, "NtCreateSection", "NtCreateSection", "ntdll.dll", "Memory", 4),
         new HookSpecManifestEntry(0x0409u, "NtOpenSection", "NtOpenSection", "ntdll.dll", "Memory", 2),
         new HookSpecManifestEntry(0x040Au, "LdrLoadDll", "LdrLoadDll", "ntdll.dll", "Memory", 1),
@@ -219,6 +224,8 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x061Du, "MsQuicOpenVersion", "MsQuicOpenVersion", "msquic.dll", "Network", 1),
         new HookSpecManifestEntry(0x061Eu, "MsQuicOpen2", "MsQuicOpen2", "msquic.dll", "Network", 1),
         new HookSpecManifestEntry(0x061Fu, "MsQuicStreamSend", "MsQuicStreamSend", "msquic.dll", "Network", 3),
+        new HookSpecManifestEntry(0x0620u, "InternetConnectA", "InternetConnectA", "wininet.dll", "Network", 3),
+        new HookSpecManifestEntry(0x0621u, "HttpSendRequestA", "HttpSendRequestA", "wininet.dll", "Network", 3),
         new HookSpecManifestEntry(0x0701u, "AmsiScanBuffer", "AmsiScanBuffer", "amsi.dll", "Script", 2),
         new HookSpecManifestEntry(0x0702u, "AmsiScanString", "AmsiScanString", "amsi.dll", "Script", 2),
         new HookSpecManifestEntry(0x0703u, "ClrJitCompileMethod", "compileMethod", "clrjit.dll", "Script", 2),
@@ -288,6 +295,7 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x0B03u, "GetClipboardData", "GetClipboardData", "user32.dll", "Input", 1),
         new HookSpecManifestEntry(0x0B04u, "SetClipboardData", "SetClipboardData", "user32.dll", "Input", 2),
         new HookSpecManifestEntry(0x0B05u, "BitBlt", "BitBlt", "gdi32.dll", "Input", 5),
+        new HookSpecManifestEntry(0x0B06u, "SetWindowsHookExA", "SetWindowsHookExA", "user32.dll", "Input", 3),
         new HookSpecManifestEntry(0x0C01u, "OpenSCManagerW", "OpenSCManagerW", "advapi32.dll", "Service", 2),
         new HookSpecManifestEntry(0x0C02u, "OpenServiceW", "OpenServiceW", "advapi32.dll", "Service", 2),
         new HookSpecManifestEntry(0x0C03u, "CreateServiceW", "CreateServiceW", "advapi32.dll", "Service", 3),
@@ -300,6 +308,8 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x0C0Au, "ImpersonateLoggedOnUser", "ImpersonateLoggedOnUser", "advapi32.dll", "Service", 1),
         new HookSpecManifestEntry(0x0C0Bu, "CreateProcessWithLogonW", "CreateProcessWithLogonW", "advapi32.dll", "Service", 3),
         new HookSpecManifestEntry(0x0C0Cu, "CreateProcessAsUserW", "CreateProcessAsUserW", "advapi32.dll", "Service", 3),
+        new HookSpecManifestEntry(0x0C0Du, "CreateProcessWithTokenW", "CreateProcessWithTokenW", "advapi32.dll", "Service", 5),
+        new HookSpecManifestEntry(0x0C0Eu, "CreateServiceA", "CreateServiceA", "sechost.dll", "Service", 3),
         new HookSpecManifestEntry(0x0D01u, "GoTlsConnWrite", "GoTlsConnWrite", "go:crypto/tls", "GoRuntime", 2),
         new HookSpecManifestEntry(0x0D02u, "GoTlsConnRead", "GoTlsConnRead", "go:crypto/tls", "GoRuntime", 2),
         new HookSpecManifestEntry(0x0D03u, "GoHttpTransportRoundTrip", "GoHttpTransportRoundTrip", "go:net/http", "GoRuntime", 2),

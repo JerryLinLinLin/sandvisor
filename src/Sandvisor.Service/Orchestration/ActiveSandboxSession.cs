@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -105,9 +107,42 @@ internal sealed class SessionExecScope : IDisposable
 
 internal sealed class ActiveSandboxSession
 {
+    private readonly record struct AllowedVpnDedupKey(
+        string Protocol,
+        string RemoteEndpoint,
+        ushort RemotePort,
+        string DomainName,
+        bool IsFailedOutcome)
+    {
+        public bool Equals(AllowedVpnDedupKey other) =>
+            RemotePort == other.RemotePort
+            && IsFailedOutcome == other.IsFailedOutcome
+            && string.Equals(Protocol, other.Protocol, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(RemoteEndpoint, other.RemoteEndpoint, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(DomainName, other.DomainName, StringComparison.OrdinalIgnoreCase);
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(Protocol, StringComparer.OrdinalIgnoreCase);
+            hash.Add(RemoteEndpoint, StringComparer.OrdinalIgnoreCase);
+            hash.Add(RemotePort);
+            hash.Add(DomainName, StringComparer.OrdinalIgnoreCase);
+            hash.Add(IsFailedOutcome);
+            return hash.ToHashCode();
+        }
+    }
+
+    private readonly record struct AllowedVpnDedupEntry(
+        long LastEmitTimestamp,
+        long HighestEmittedBytes);
+
     private static readonly TimeSpan s_agentRestartCooldown = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_agentRestartWindow = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan s_allowedVpnDedupWindow = TimeSpan.FromSeconds(5);
     private const int MaxAgentRestartsPerWindow = 5;
+    private const int MaxAllowedVpnDedupEntries = 512;
+    private const long AllowedVpnHighBytesBypassThreshold = 65_536L;
     internal static readonly TimeSpan DefaultOsShutdownGraceDuration = TimeSpan.FromSeconds(45);
     internal static readonly TimeSpan GuestRebootRateWindow = TimeSpan.FromMinutes(5);
     internal const int MaxGuestRebootsPerWindow = 3;
@@ -135,8 +170,10 @@ internal sealed class ActiveSandboxSession
     private readonly Queue<DateTimeOffset> _recentAgentRestartTimestamps = new();
     private readonly List<DateTimeOffset> _recentGuestRebootTimestamps = [];
     private readonly Queue<(long Timestamp, string Endpoint, bool IsPrivateIp)> _recentWfpBlockedPackets = new();
+    private readonly Dictionary<AllowedVpnDedupKey, AllowedVpnDedupEntry> _recentAllowedVpnEvents = [];
     private long _lastWfpBurstSignalTimestamp;
     private long _lastWfpBreachSignalTimestamp;
+    private long _lastWfpImdsSignalTimestamp;
     private readonly bool _canSaveVmState;
 
     private SandboxInstanceState _state;
@@ -185,6 +222,8 @@ internal sealed class ActiveSandboxSession
     private string? _forensicHoldReason;
     private bool _hasHcnTrafficBaseline;
     private ulong _hcnBaselineBytesSent;
+    private bool _hasLastFedHcnBytesSent;
+    private ulong _lastFedHcnCumulativeBytesSent;
     private int _consecutiveNetworkMismatchChecks;
     private int _networkMismatchSignalEmitted;
     private int _emergencyVmrsCaptured;
@@ -684,6 +723,99 @@ internal sealed class ActiveSandboxSession
             return currentBytesSent >= _hcnBaselineBytesSent
                 ? currentBytesSent - _hcnBaselineBytesSent
                 : currentBytesSent;
+        }
+    }
+
+    /// <summary>
+    /// Computes strictly incremental HCN egress bytes since the previous 10s sample, advancing
+    /// the cumulative watermark so downstream detection pipelines never double-count boot totals.
+    /// </summary>
+    public long ComputeIncrementalHcnEgressBytes(ulong currentBytesSent)
+    {
+        lock (_stateLock)
+        {
+            if (!_hasLastFedHcnBytesSent)
+            {
+                _hasLastFedHcnBytesSent = true;
+                _lastFedHcnCumulativeBytesSent = currentBytesSent;
+                return 0L;
+            }
+
+            ulong incremental = currentBytesSent >= _lastFedHcnCumulativeBytesSent
+                ? currentBytesSent - _lastFedHcnCumulativeBytesSent
+                : currentBytesSent;
+            _lastFedHcnCumulativeBytesSent = currentBytesSent;
+            return incremental > (ulong)long.MaxValue ? long.MaxValue : (long)incremental;
+        }
+    }
+
+    /// <summary>
+    /// Deduplicates allowed host VPN egress events per <c>(protocol, remoteIp, remotePort, domain)</c>
+    /// within a 5-second window while letting the first high-volume byte update (<c>&gt;= 64 KiB</c>)
+    /// through once per window so exfiltration volume signals are never suppressed by connect dedup.
+    /// </summary>
+    public bool ShouldEmitAllowedHostVpnEvent(TelemetryNetworkEvent ev)
+    {
+        ArgumentNullException.ThrowIfNull(ev);
+
+        string protocol = string.IsNullOrWhiteSpace(ev.Protocol) ? "TCP" : ev.Protocol.Trim();
+        string remoteIp = string.IsNullOrWhiteSpace(ev.RemoteEndpoint) ? string.Empty : ev.RemoteEndpoint.Trim();
+        string domain = string.IsNullOrWhiteSpace(ev.DomainName) ? string.Empty : ev.DomainName.Trim();
+        bool isFailed = string.Equals(ev.Outcome, "failed", StringComparison.OrdinalIgnoreCase);
+        bool isBytesUpdate = string.Equals(ev.Outcome, "bytes_update", StringComparison.OrdinalIgnoreCase);
+        bool isHighBytes = ev.BytesSent >= AllowedVpnHighBytesBypassThreshold;
+        var key = new AllowedVpnDedupKey(protocol, remoteIp, ev.RemotePort, domain, isFailed);
+        long now = Stopwatch.GetTimestamp();
+
+        lock (_stateLock)
+        {
+            if (_recentAllowedVpnEvents.TryGetValue(key, out AllowedVpnDedupEntry existing)
+                && Stopwatch.GetElapsedTime(existing.LastEmitTimestamp, now) < s_allowedVpnDedupWindow)
+            {
+                if (isHighBytes
+                    && ((isBytesUpdate && ev.BytesSent > existing.HighestEmittedBytes)
+                        || existing.HighestEmittedBytes < AllowedVpnHighBytesBypassThreshold))
+                {
+                    _recentAllowedVpnEvents[key] = existing with { HighestEmittedBytes = Math.Max(existing.HighestEmittedBytes, ev.BytesSent) };
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (_recentAllowedVpnEvents.Count >= MaxAllowedVpnDedupEntries)
+            {
+                PruneExpiredAllowedVpnEventsLocked(now);
+            }
+
+            _recentAllowedVpnEvents[key] = new AllowedVpnDedupEntry(now, Math.Max(0L, ev.BytesSent));
+            return true;
+        }
+    }
+
+    private void PruneExpiredAllowedVpnEventsLocked(long now)
+    {
+        List<AllowedVpnDedupKey>? expired = null;
+        foreach (KeyValuePair<AllowedVpnDedupKey, AllowedVpnDedupEntry> entry in _recentAllowedVpnEvents)
+        {
+            if (Stopwatch.GetElapsedTime(entry.Value.LastEmitTimestamp, now) >= s_allowedVpnDedupWindow)
+            {
+                expired ??= [];
+                expired.Add(entry.Key);
+            }
+        }
+
+        if (expired is not null)
+        {
+            for (int i = 0; i < expired.Count; i++)
+            {
+                _ = _recentAllowedVpnEvents.Remove(expired[i]);
+            }
+        }
+
+        if (_recentAllowedVpnEvents.Count >= MaxAllowedVpnDedupEntries)
+        {
+            _recentAllowedVpnEvents.Clear();
         }
     }
 
@@ -2200,30 +2332,42 @@ internal sealed class ActiveSandboxSession
 
             _recentWfpBlockedPackets.Enqueue((now, normalizedEndpoint, isPrivateIp));
 
-            int privateIpCount = 0;
+            var distinctPrivateIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var distinctEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach ((_, string ep, bool priv) in _recentWfpBlockedPackets)
             {
-                if (priv)
-                {
-                    privateIpCount++;
-                }
-
                 if (ep.Length > 0)
                 {
                     distinctEndpoints.Add(ep);
+                    if (priv)
+                    {
+                        distinctPrivateIps.Add(ep);
+                    }
                 }
             }
 
-            bool breachTriggered = bytesSent >= ExfilBytesThreshold
-                || string.Equals(normalizedEndpoint, "169.254.169.254", StringComparison.Ordinal)
-                || privateIpCount >= LanBreachThreshold;
-            if (breachTriggered
-                && (_lastWfpBreachSignalTimestamp == 0
-                    || Stopwatch.GetElapsedTime(_lastWfpBreachSignalTimestamp, now) >= window))
+            bool isCloudMetadata = IsCanonicalCloudMetadataEndpoint(normalizedEndpoint);
+            if (isCloudMetadata)
             {
-                _lastWfpBreachSignalTimestamp = now;
-                emitBreachSignal = true;
+                if (_lastWfpImdsSignalTimestamp == 0
+                    || Stopwatch.GetElapsedTime(_lastWfpImdsSignalTimestamp, now) >= window)
+                {
+                    _lastWfpImdsSignalTimestamp = now;
+                    _lastWfpBreachSignalTimestamp = now;
+                    emitBreachSignal = true;
+                }
+            }
+            else
+            {
+                bool breachTriggered = bytesSent >= ExfilBytesThreshold
+                    || distinctPrivateIps.Count >= LanBreachThreshold;
+                if (breachTriggered
+                    && (_lastWfpBreachSignalTimestamp == 0
+                        || Stopwatch.GetElapsedTime(_lastWfpBreachSignalTimestamp, now) >= window))
+                {
+                    _lastWfpBreachSignalTimestamp = now;
+                    emitBreachSignal = true;
+                }
             }
 
             bool burstTriggered = _recentWfpBlockedPackets.Count >= BurstCountThreshold
@@ -2236,6 +2380,31 @@ internal sealed class ActiveSandboxSession
                 emitBurstSignal = true;
             }
         }
+    }
+
+    private static bool IsCanonicalCloudMetadataEndpoint(string endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return false;
+        }
+
+        if (TelemetryContextRedactor.IsCloudMetadataEndpoint(endpoint))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(endpoint, out IPAddress? parsed))
+        {
+            if (parsed.IsIPv4MappedToIPv6)
+            {
+                parsed = parsed.MapToIPv4();
+            }
+
+            return TelemetryContextRedactor.IsCloudMetadataEndpoint(parsed.ToString());
+        }
+
+        return false;
     }
 
     public string? LaunchedAppId

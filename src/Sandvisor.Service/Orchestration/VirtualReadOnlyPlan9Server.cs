@@ -9,6 +9,7 @@ using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -22,7 +23,8 @@ internal sealed record DetachedVirtualPlan9Entry(
     DateTime CreationTimeUtc,
     DateTime LastWriteTimeUtc,
     DateTime LastAccessTimeUtc,
-    PeStaticInspectionResult? PreInspection = null);
+    PeStaticInspectionResult? PreInspection = null,
+    StaticCapabilityProfile? StaticProfile = null);
 
 /// <summary>
 /// Per-VM authenticated, strictly read-only 9P2000.L virtual file server for host-to-sandbox
@@ -34,6 +36,7 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
     {
         private readonly Lock _handleLock = new();
         private bool _disposed;
+        private StaticCapabilityProfile? _staticProfile;
 
         public PinnedVirtualFileEntry(
             string entryId,
@@ -45,7 +48,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             DateTime creationTimeUtc,
             DateTime lastWriteTimeUtc,
             DateTime lastAccessTimeUtc,
-            PeStaticInspectionResult? preInspection)
+            PeStaticInspectionResult? preInspection,
+            StaticCapabilityProfile? staticProfile)
         {
             EntryId = entryId;
             VirtualFileName = virtualFileName;
@@ -57,6 +61,7 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             LastWriteTimeUtc = lastWriteTimeUtc;
             LastAccessTimeUtc = lastAccessTimeUtc;
             PreInspection = preInspection;
+            _staticProfile = staticProfile;
         }
 
         private long _cachedLength;
@@ -79,6 +84,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
 
         public PeStaticInspectionResult? PreInspection { get; }
 
+        public StaticCapabilityProfile? StaticProfile => Volatile.Read(ref _staticProfile);
+
         public P9Qid Qid => new(P9QidType.File, Version: 0, Path: QidPath);
 
         public bool IsDisposed
@@ -88,6 +95,62 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                 lock (_handleLock)
                 {
                     return _disposed;
+                }
+            }
+        }
+
+        public StaticCapabilityProfile? TryAnalyzeStaticCapabilities(string guestPath, bool allowTier2 = false)
+        {
+            StaticCapabilityProfile? existing = Volatile.Read(ref _staticProfile);
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            lock (_handleLock)
+            {
+                if (_staticProfile is not null)
+                {
+                    return _staticProfile;
+                }
+
+                if (_disposed || Handle.IsInvalid || Handle.IsClosed)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    long length = _cachedLength;
+                    try
+                    {
+                        length = RandomAccess.GetLength(Handle);
+                        _cachedLength = length;
+                    }
+                    catch (IOException)
+                    {
+                    }
+
+                    StaticCapabilityProfile profile = StaticIntentAnalyzer.Shared.AnalyzeHandle(
+                        Handle,
+                        guestPath,
+                        StaticArtifactSourceKind.PreLaunchMapped,
+                        knownLength: length,
+                        allowTier2: allowTier2);
+                    if (IsMeaningfulStaticProfile(profile))
+                    {
+                        Volatile.Write(ref _staticProfile, profile);
+                        return profile;
+                    }
+
+                    return null;
+                }
+                catch (Exception ex) when (ex is IOException
+                    or UnauthorizedAccessException
+                    or ObjectDisposedException
+                    or InvalidDataException)
+                {
+                    return null;
                 }
             }
         }
@@ -353,7 +416,10 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         DateTime creationTimeUtc,
         DateTime lastWriteTimeUtc,
         DateTime lastAccessTimeUtc,
-        PeStaticInspectionResult? preInspection = null)
+        PeStaticInspectionResult? preInspection = null,
+        string? guestPath = null,
+        StaticCapabilityProfile? staticProfile = null,
+        bool analyzeStaticSynchronously = true)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(shareAccessName);
@@ -382,6 +448,39 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             }
         }
 
+        // Synchronous Tier-1 static intent inspection for both PEs and non-PEs (scripts, LNK, MSI,
+        // Office, PDF) strictly when analyzeStaticSynchronously is true (primary launch target).
+        StaticCapabilityProfile? effectiveStaticProfile = staticProfile;
+        if (effectiveStaticProfile is null
+            && analyzeStaticSynchronously
+            && !pinnedHandle.IsInvalid
+            && !pinnedHandle.IsClosed)
+        {
+            string effectiveGuestPath = !string.IsNullOrWhiteSpace(guestPath)
+                ? guestPath.Trim()
+                : trimmedFileName;
+            try
+            {
+                StaticCapabilityProfile inspectedStatic = StaticIntentAnalyzer.Shared.AnalyzeHandle(
+                    pinnedHandle,
+                    effectiveGuestPath,
+                    StaticArtifactSourceKind.PreLaunchMapped,
+                    knownLength: initialLength,
+                    allowTier2: false);
+                if (IsMeaningfulStaticProfile(inspectedStatic))
+                {
+                    effectiveStaticProfile = inspectedStatic;
+                }
+            }
+            catch (Exception ex) when (ex is IOException
+                or UnauthorizedAccessException
+                or ObjectDisposedException
+                or InvalidDataException)
+            {
+                // Keep Plan 9 file mount resilient if static analysis cannot parse a malformed file.
+            }
+        }
+
         PinnedVirtualFileEntry? displaced = null;
         lock (_sharesLock)
         {
@@ -406,7 +505,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                 creationTimeUtc: creationTimeUtc,
                 lastWriteTimeUtc: lastWriteTimeUtc,
                 lastAccessTimeUtc: lastAccessTimeUtc,
-                preInspection: effectivePreInspection);
+                preInspection: effectivePreInspection,
+                staticProfile: effectiveStaticProfile);
 
             share.EntriesByName[trimmedFileName] = entry;
             share.RootVersion++;
@@ -456,6 +556,94 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         return false;
     }
 
+    internal bool TryGetStaticProfile(
+        string shareAccessName,
+        string entryId,
+        out StaticCapabilityProfile? staticProfile,
+        out long fileLength)
+    {
+        staticProfile = null;
+        fileLength = 0;
+        if (string.IsNullOrWhiteSpace(shareAccessName) || string.IsNullOrWhiteSpace(entryId))
+        {
+            return false;
+        }
+
+        string normalizedShare = NormalizeShareName(shareAccessName);
+        lock (_sharesLock)
+        {
+            if (!_shares.TryGetValue(normalizedShare, out VirtualShareTable? share))
+            {
+                return false;
+            }
+
+            foreach (PinnedVirtualFileEntry entry in share.EntriesByName.Values)
+            {
+                if (string.Equals(entry.EntryId, entryId, StringComparison.OrdinalIgnoreCase))
+                {
+                    StaticCapabilityProfile? profile = entry.StaticProfile;
+                    if (profile is null)
+                    {
+                        return false;
+                    }
+
+                    staticProfile = profile;
+                    fileLength = entry.TryGetLength(out long len) ? len : profile.FileSizeBytes;
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    internal StaticCapabilityProfile? AnalyzeEntryStaticCapabilities(
+        string shareAccessName,
+        string entryId,
+        string guestPath,
+        bool allowTier2 = false)
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || string.IsNullOrWhiteSpace(shareAccessName)
+            || string.IsNullOrWhiteSpace(entryId))
+        {
+            return null;
+        }
+
+        string normalizedShare = NormalizeShareName(shareAccessName);
+        PinnedVirtualFileEntry? target = null;
+        lock (_sharesLock)
+        {
+            if (_shares.TryGetValue(normalizedShare, out VirtualShareTable? share))
+            {
+                foreach (PinnedVirtualFileEntry entry in share.EntriesByName.Values)
+                {
+                    if (string.Equals(entry.EntryId, entryId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        target = entry;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (target is null)
+        {
+            return null;
+        }
+
+        string effectiveGuestPath = !string.IsNullOrWhiteSpace(guestPath)
+            ? guestPath.Trim()
+            : target.VirtualFileName;
+        return target.TryAnalyzeStaticCapabilities(effectiveGuestPath, allowTier2);
+    }
+
+    private static bool IsMeaningfulStaticProfile(StaticCapabilityProfile profile) =>
+        profile.FormatKind != StaticArtifactFormatKind.Unknown
+        || profile.CapabilityBits != StaticCapabilityBits.None
+        || profile.StructuralFlags != StaticStructuralAnomalies.None
+        || profile.Capabilities.Count > 0;
+
     public void AddDetachedEntry(DetachedVirtualPlan9Entry entry)
     {
         ArgumentNullException.ThrowIfNull(entry);
@@ -469,7 +657,9 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             entry.CreationTimeUtc,
             entry.LastWriteTimeUtc,
             entry.LastAccessTimeUtc,
-            entry.PreInspection);
+            entry.PreInspection,
+            staticProfile: entry.StaticProfile,
+            analyzeStaticSynchronously: entry.StaticProfile is null);
     }
 
     /// <summary>
@@ -508,7 +698,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                                 CreationTimeUtc: entry.CreationTimeUtc,
                                 LastWriteTimeUtc: entry.LastWriteTimeUtc,
                                 LastAccessTimeUtc: entry.LastAccessTimeUtc,
-                                PreInspection: entry.PreInspection));
+                                PreInspection: entry.PreInspection,
+                                StaticProfile: entry.StaticProfile));
                         }
                     }
 

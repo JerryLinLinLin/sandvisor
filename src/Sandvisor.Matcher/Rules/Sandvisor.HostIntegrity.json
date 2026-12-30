@@ -1,0 +1,1838 @@
+{
+  "version": 3,
+  "packId": "host-integrity",
+  "name": "Host-Verified Integrity & Diff",
+  "description": "Host-authoritative WFP/VPN isolation alerts, GuestAgent tamper checks, unmapped memory PE captures, offline VHDX/registry diffs, and Authenticode anomalies.",
+  "lists": {
+    "userDocFolders": [
+      "?:\\Users\\*\\Desktop\\**\\*",
+      "?:\\Users\\*\\Documents\\**\\*",
+      "?:\\Users\\*\\Downloads\\**\\*",
+      "?:\\Users\\*\\OneDrive\\**\\*",
+      "?:\\Users\\*\\Pictures\\**\\*"
+    ],
+    "compressedAndBinaryExts": [
+      "7z",
+      "aac",
+      "apk",
+      "avif",
+      "bin",
+      "br",
+      "bz2",
+      "cab",
+      "crx",
+      "dll",
+      "dmg",
+      "docm",
+      "docx",
+      "epub",
+      "exe",
+      "flac",
+      "gif",
+      "gz",
+      "ico",
+      "iso",
+      "jar",
+      "jpeg",
+      "jpg",
+      "lz4",
+      "m4a",
+      "mkv",
+      "mov",
+      "mp3",
+      "mp4",
+      "msi",
+      "msix",
+      "msp",
+      "odp",
+      "ods",
+      "odt",
+      "ogg",
+      "otf",
+      "pak",
+      "pdf",
+      "png",
+      "pptm",
+      "pptx",
+      "rar",
+      "sys",
+      "tgz",
+      "ttf",
+      "wasm",
+      "webm",
+      "webp",
+      "whl",
+      "woff",
+      "woff2",
+      "xlsm",
+      "xlsx",
+      "xpi",
+      "xz",
+      "zip",
+      "zst",
+      "asar",
+      "crdownload",
+      "idx",
+      "nupkg",
+      "pack",
+      "part",
+      "tmp",
+      "vsix"
+    ],
+    "ransomDocExts": [
+      "csv",
+      "db",
+      "doc",
+      "docx",
+      "jpg",
+      "odt",
+      "pdf",
+      "png",
+      "ppt",
+      "pptx",
+      "rtf",
+      "sql",
+      "txt",
+      "xls",
+      "xlsx",
+      "zip"
+    ],
+    "nonPeDisguiseExts": [
+      "bmp",
+      "csv",
+      "doc",
+      "docx",
+      "gif",
+      "ico",
+      "jpeg",
+      "jpg",
+      "log",
+      "mp3",
+      "mp4",
+      "pdf",
+      "png",
+      "rtf",
+      "txt",
+      "wav",
+      "xml"
+    ],
+    "wormPorts": [
+      "135",
+      "139",
+      "445",
+      "3389"
+    ]
+  },
+  "rules": [
+    {
+      "id": "SV.Host.Network.TelemetryMismatch",
+      "title": "Host-verified network telemetry mismatch outside guest",
+      "description": "Host network inspection observed outbound traffic that was missing from or inconsistent with guest ETW network telemetry.",
+      "group": "SV.Host.Network.Breach",
+      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001",
+        "T1071"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_network_mismatch"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "coversHostSignal": [
+        "HostNetworkMismatch",
+        "UnreportedGuestConnection",
+        "VpnTrafficMismatch"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "HostNetworkMismatch",
+          "UnreportedGuestConnection",
+          "VpnTrafficMismatch"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Network.WfpIsolationBreach",
+      "title": "Host-verified WFP isolation breach or covert exfiltration attempt",
+      "description": "Host WFP enforcement intercepted a covert exfiltration channel, DNS tunneling attempt, or isolation breach blocked at the host boundary.",
+      "group": "SV.Host.Network.Breach",
+      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Exfiltration",
+      "attackIds": [
+        "T1048"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.host_wfp_exfil"
+        },
+        {
+          "axis": "backdoor",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_wfp_breach"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "coversHostSignal": [
+        "DnsTunnelingBlocked",
+        "HostNetworkMismatchTampering",
+        "HostWfpBlockedExfil",
+        "WfpBlockedExfilAttempt",
+        "WfpIsolationBreachAttempt"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "DnsTunnelingBlocked",
+          "HostNetworkMismatchTampering",
+          "HostWfpBlockedExfil",
+          "WfpBlockedExfilAttempt",
+          "WfpIsolationBreachAttempt"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Network.ImdsMetadataProbe",
+      "title": "Host-verified cloud IMDS metadata endpoint probe (169.254.169.254)",
+      "description": "Host network monitoring detected a connection attempt toward link-local cloud instance metadata address 169.254.169.254.",
+      "group": "SV.Host.Network.Breach",
+      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1552.005"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.host_imds_probe"
+        },
+        {
+          "axis": "backdoor",
+          "points": 75,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.host_imds_probe"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "event": "network.observe",
+      "where": {
+        "trustLevel": "HostVerified",
+        "endpoint": "169.254.169.254"
+      }
+    },
+    {
+      "id": "SV.Host.Network.WfpLanScanBurst",
+      "title": "Host-verified WFP blocked lateral LAN scan across five internal hosts",
+      "description": "Host WFP firewall blocked connection attempts across five or more distinct RFC1918 internal hosts on lateral ports within sixty seconds.",
+      "group": "SV.Host.Network.Breach",
+      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1046",
+        "T1021.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "worm",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "worm.host_wfp_scan"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "event": "network.observe",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "blocked",
+            "op": "equals",
+            "value": "true"
+          },
+          {
+            "field": "isPrivateIp",
+            "op": "equals",
+            "value": "true"
+          },
+          {
+            "field": "port",
+            "op": "equals",
+            "list": "wormPorts"
+          }
+        ]
+      },
+      "count": 5,
+      "withinSeconds": 60,
+      "distinctBy": "endpoint"
+    },
+    {
+      "id": "SV.Host.Network.UnattributedGuestEgress",
+      "title": "Host-verified external egress unattributed by sandbox telemetry",
+      "description": "Host VPN/WFP bridge observed external network connections that carried no matching guest process attribution.",
+      "group": "SV.Host.Network.Breach",
+      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1071",
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_unattributed_egress"
+        }
+      ],
+      "baseWeight": 50.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "event": "network.observe",
+      "where": {
+        "trustLevel": "HostVerified",
+        "unattributedByGuest": "true",
+        "isPrivateIp": "false"
+      },
+      "count": 3,
+      "withinSeconds": 60,
+      "distinctBy": "endpoint"
+    },
+    {
+      "id": "SV.Host.Agent.BinaryTampered",
+      "title": "Host-verified tampering of GuestAgent or hook DLL binary",
+      "description": "Host-side integrity checking confirmed modification or corruption of the GuestAgent or injected hook DLL binary.",
+      "group": "SV.Host.Agent.Tamper",
+      "groupTitle": "Host-verified monitoring agent tamper",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_agent_tamper"
+        },
+        {
+          "axis": "loader",
+          "points": 75,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.host_agent_tamper"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
+      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "coversHostSignal": [
+        "GuestAgentBinaryModified",
+        "GuestAgentDiskTampered",
+        "HookDllTampered"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "GuestAgentBinaryModified",
+          "GuestAgentDiskTampered",
+          "HookDllTampered"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Agent.ServiceTampered",
+      "title": "Host-verified GuestAgent service tampering or heartbeat loss",
+      "description": "Host supervisor detected unauthorized modification of the GuestAgent service or unexpected telemetry heartbeat termination.",
+      "group": "SV.Host.Agent.Tamper",
+      "groupTitle": "Host-verified monitoring agent tamper",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_agent_service_tamper"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
+      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "coversHostSignal": [
+        "GuestAgentHeartbeatLost",
+        "GuestAgentServiceTampered"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "GuestAgentHeartbeatLost",
+          "GuestAgentServiceTampered"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Agent.HookChannelTampered",
+      "title": "Host-verified API hook ring buffer or transport corruption",
+      "description": "Host telemetry ingestion detected tampering or protocol corruption on the user-mode API hook ring channel.",
+      "group": "SV.Host.Agent.Tamper",
+      "groupTitle": "Host-verified monitoring agent tamper",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_hook_channel_tamper"
+        },
+        {
+          "axis": "backdoor",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.host_hook_channel_tamper"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
+      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "coversHostSignal": [
+        "HookChannelHijacked",
+        "HookRingCorrupted"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "HookChannelHijacked",
+          "HookRingCorrupted"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Agent.EtwWatchdogTamper",
+      "title": "Host-verified guest ETW tracing session stopped or tampered",
+      "description": "Host watchdog confirmed that a critical kernel ETW telemetry session inside the guest was forcibly stopped or altered.",
+      "group": "SV.Host.Agent.Tamper",
+      "groupTitle": "Host-verified monitoring agent tamper",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.006"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_etw_watchdog_tamper"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
+      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "coversHostSignal": [
+        "EtwSessionStopped",
+        "HostEtwWatchdogTamper"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "EtwSessionStopped",
+          "HostEtwWatchdogTamper"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Memory.UnmappedPePayload",
+      "title": "Host-verified unmapped PE image extracted from guest memory",
+      "description": "Host memory capture extracted a reflective or unbacked PE executable from guest process memory.",
+      "group": "SV.Host.Memory.Payload",
+      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055",
+        "T1620"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_unmapped_pe"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
+      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "coversHostSignal": [
+        "HostUnmappedPeDetected",
+        "PeMemoryUnmapperMaliciousPayload",
+        "ReflectivePeExtracted"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "HostUnmappedPeDetected",
+          "PeMemoryUnmapperMaliciousPayload",
+          "ReflectivePeExtracted"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Memory.Tier2DirectSyscallOrPeb",
+      "title": "Host static disassembly confirmed direct syscall or PEB walk in memory payload",
+      "description": "Host Tier-2 disassembly of a memory-captured payload detected direct syscall stubs or PEB loader walking instructions.",
+      "group": "SV.Host.Memory.Payload",
+      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1106",
+        "T1620"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_tier2_syscall"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
+      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "coversHostSignal": [
+        "ShellcodeStaticPrimitives"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "MemoryPayloadStaticAnalysis",
+          "HostUnmappedPeDetected",
+          "ShellcodeStaticPrimitives"
+        ],
+        "structuralFlags|contains": [
+          "Tier2DirectSyscall",
+          "Tier2PebAccess"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Memory.Tier2ApiHashOrXorLoop",
+      "title": "Host static disassembly confirmed API-hash or XOR decryption loop in memory payload",
+      "description": "Host Tier-2 disassembly identified classic shellcode API-hashing, non-zero XOR decode loops, or stack strings in a memory capture.",
+      "group": "SV.Host.Memory.Payload",
+      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1027",
+        "T1140"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_tier2_shellcode_loop"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
+      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "coversHostSignal": [
+        "ShellcodeStaticPrimitives"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "MemoryPayloadStaticAnalysis",
+          "HostUnmappedPeDetected",
+          "ShellcodeStaticPrimitives"
+        ],
+        "structuralFlags|contains": [
+          "Tier2ApiHashLoop",
+          "Tier2NzxorLoop",
+          "Tier2StackStrings"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Memory.HollowedImageMismatch",
+      "title": "Host-verified hollowed process image section mismatch",
+      "description": "Host memory inspection verified that a running process image in memory diverged from its on-disk PE section contents.",
+      "group": "SV.Host.Memory.Payload",
+      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1055.012"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_hollowing_verified"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
+      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "coversHostSignal": [
+        "HostImageSectionMismatch",
+        "ProcessHollowingVerified"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "HostImageSectionMismatch",
+          "ProcessHollowingVerified"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Memory.AmsiOrEtwBypassScript",
+      "title": "Host static inspection confirmed AMSI or ETW bypass payload in captured script",
+      "description": "Host static analysis of a captured AMSI or memory script buffer confirmed explicit AMSI/ETW neutralization logic.",
+      "group": "SV.Host.Memory.Payload",
+      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001",
+        "T1059"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_script_bypass"
+        },
+        {
+          "axis": "backdoor",
+          "points": 75,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.host_script_bypass"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
+      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "coversHostSignal": [
+        "MemoryAmsiScriptAnalysis"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "MemoryAmsiScriptAnalysis",
+          "MemoryPayloadStaticAnalysis"
+        ],
+        "structuralFlags|contains": "ScriptAmsiOrEtwBypass"
+      }
+    },
+    {
+      "id": "SV.Host.Disk.HighEntropyBurst",
+      "title": "Host-verified offline disk diff detected high-entropy user file burst",
+      "description": "Offline VHDX diff detected at least ten modified or created non-compressed user files with Shannon entropy >= 7.5.",
+      "group": "SV.Host.Disk.Ransomware",
+      "groupTitle": "Host-verified offline disk ransomware diff",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.high_entropy_disk"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
+      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "userDocFolders"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Created",
+              "Modified",
+              "Renamed"
+            ]
+          },
+          {
+            "field": "entropy",
+            "op": "gte",
+            "value": "7.5"
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "compressedAndBinaryExts"
+          },
+          {
+            "field": "path",
+            "op": "contains",
+            "value": [
+              "\\.git\\",
+              "\\node_modules\\"
+            ]
+          }
+        ]
+      },
+      "count": 10,
+      "withinSeconds": 86400,
+      "distinctBy": "path"
+    },
+    {
+      "id": "SV.Host.Disk.DocumentHeaderLostBurst",
+      "title": "Host-verified offline disk diff detected five destroyed document headers",
+      "description": "Offline VHDX diff confirmed five or more modified user documents lost their original magic file headers.",
+      "group": "SV.Host.Disk.Ransomware",
+      "groupTitle": "Host-verified offline disk ransomware diff",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.header_lost_disk"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
+      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "userDocFolders"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Modified",
+              "Renamed"
+            ]
+          },
+          {
+            "field": "documentHeaderLost",
+            "op": "equals",
+            "value": "true"
+          }
+        ]
+      },
+      "count": 5,
+      "withinSeconds": 86400,
+      "distinctBy": "path"
+    },
+    {
+      "id": "SV.Host.Disk.MassDocDeletionDiff",
+      "title": "Host-verified offline disk diff confirmed mass user document deletion",
+      "description": "Offline VHDX diff confirmed at least twenty distinct user documents were deleted from user profile directories.",
+      "group": "SV.Host.Disk.Ransomware",
+      "groupTitle": "Host-verified offline disk ransomware diff",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1485",
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.mass_delete_disk"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
+      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "userDocFolders"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": "Deleted"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "ransomDocExts"
+          }
+        ]
+      },
+      "count": 20,
+      "withinSeconds": 86400,
+      "distinctBy": "path"
+    },
+    {
+      "id": "SV.Host.Disk.RansomNoteOfflineDiff",
+      "title": "Host-verified offline disk diff found ransom notes across multiple folders",
+      "description": "Offline VHDX diff found recovery or decryption instruction files dropped across three or more distinct user directories.",
+      "group": "SV.Host.Disk.Ransomware",
+      "groupTitle": "Host-verified offline disk ransomware diff",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.note_disk"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
+      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "userDocFolders"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": "Created"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "hta",
+              "html",
+              "rtf",
+              "txt"
+            ]
+          },
+          {
+            "field": "fileName",
+            "op": "contains",
+            "value": [
+              "decrypt",
+              "how_to_recover",
+              "ransom",
+              "readme_to_decrypt",
+              "recover_files",
+              "restore_files"
+            ]
+          }
+        ]
+      },
+      "count": 3,
+      "withinSeconds": 86400,
+      "distinctBy": "directory"
+    },
+    {
+      "id": "SV.Host.Disk.SystemBinaryTamper",
+      "title": "Host-verified offline disk diff detected Windows system binary tampering",
+      "description": "Offline VHDX diff found an unsigned or invalidly signed executable or DLL written under System32 or SysWOW64.",
+      "group": "SV.Host.Disk.SystemTamper",
+      "groupTitle": "Host-verified offline system binary and disguised PE diff",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1554",
+        "T1036"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 90,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_system_binary_tamper"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Windows updates replace system binaries with valid Microsoft signatures and newer versions; benign data files do not conceal MZ/PE headers.",
+      "maliciousContext": "Offline VHDX inspection detected unsigned System32 tampering, security-patch version downgrades, or PE executables disguised with document/image extensions.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Windows\\System32\\**\\*",
+              "?:\\Windows\\SysWOW64\\**\\*"
+            ]
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "dll",
+              "exe",
+              "sys"
+            ]
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Created",
+              "Modified"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "all": [
+              {
+                "field": "signatureValid",
+                "op": "equals",
+                "value": "true"
+              },
+              {
+                "field": "signer",
+                "op": "contains",
+                "value": "Microsoft"
+              },
+              {
+                "not": {
+                  "all": [
+                    {
+                      "field": "action",
+                      "op": "equals",
+                      "value": "Modified"
+                    },
+                    {
+                      "field": "fileName",
+                      "op": "equals",
+                      "value": [
+                        "atbroker.exe",
+                        "displayswitch.exe",
+                        "magnify.exe",
+                        "narrator.exe",
+                        "osk.exe",
+                        "sethc.exe",
+                        "utilman.exe"
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "path",
+                "op": "windowsPath",
+                "value": "?:\\Windows\\System32\\drivers\\**\\*.sys"
+              },
+              {
+                "field": "signatureValid",
+                "op": "equals",
+                "value": "true"
+              }
+            ]
+          },
+          {
+            "field": "signatureStatus",
+            "op": "equals",
+            "value": [
+              "SkippedBudget",
+              "Unverified"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Disk.SystemVersionDowngrade",
+      "title": "Host-verified offline disk diff detected System32 file version downgrade",
+      "description": "Offline VHDX diff found a Windows system binary replaced with an older FileVersion, consistent with downgrade attacks.",
+      "group": "SV.Host.Disk.SystemTamper",
+      "groupTitle": "Host-verified offline system binary and disguised PE diff",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1554",
+        "T1068"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_version_downgrade"
+        },
+        {
+          "axis": "loader",
+          "points": 75,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.host_version_downgrade"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Windows updates replace system binaries with valid Microsoft signatures and newer versions; benign data files do not conceal MZ/PE headers.",
+      "maliciousContext": "Offline VHDX inspection detected unsigned System32 tampering, security-patch version downgrades, or PE executables disguised with document/image extensions.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Windows\\System32\\**\\*",
+              "?:\\Windows\\SysWOW64\\**\\*"
+            ]
+          },
+          {
+            "field": "isSystemVersionDowngrade",
+            "op": "equals",
+            "value": "true"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Disk.DisguisedPeHeader",
+      "title": "Host-verified offline disk diff found PE executable disguised as non-executable file",
+      "description": "Offline VHDX scan confirmed a newly created or modified file with a document, image, or text extension actually contains a valid MZ/PE executable header.",
+      "group": "SV.Host.Disk.SystemTamper",
+      "groupTitle": "Host-verified offline system binary and disguised PE diff",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1036.008"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_disguised_pe"
+        }
+      ],
+      "baseWeight": 50.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Windows updates replace system binaries with valid Microsoft signatures and newer versions; benign data files do not conceal MZ/PE headers.",
+      "maliciousContext": "Offline VHDX inspection detected unsigned System32 tampering, security-patch version downgrades, or PE executables disguised with document/image extensions.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Created",
+              "Modified"
+            ]
+          },
+          {
+            "field": "isPeHeader",
+            "op": "equals",
+            "value": "true"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "nonPeDisguiseExts"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Disk.PersistenceRegistryHijack",
+      "title": "Host-verified offline registry diff uncovered high-risk persistence hijack",
+      "description": "Offline Windows registry hive comparison uncovered high-risk IFEO, Winlogon, LSA, AppInit_DLLs, or SafeBoot persistence changes.",
+      "group": "SV.Host.Disk.Persistence",
+      "groupTitle": "Host-verified offline persistence artifacts",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547",
+        "T1546"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_disk_persistence"
+        }
+      ],
+      "baseWeight": 50.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
+      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "event": "disk.registry",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "any": [
+              {
+                "field": "key",
+                "op": "contains",
+                "value": [
+                  "\\Control\\Lsa",
+                  "\\Control\\SafeBoot",
+                  "\\Image File Execution Options\\",
+                  "\\CurrentVersion\\Winlogon"
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "endsWith",
+                    "value": "\\CurrentVersion\\Windows"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": [
+                      "AppInit_DLLs",
+                      "LoadAppInit_DLLs"
+                    ]
+                  },
+                  {
+                    "field": "data",
+                    "op": "notEmpty"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "except": {
+        "all": [
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "AppInit_DLLs",
+              "LoadAppInit_DLLs"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "value": [
+              "0",
+              "0x0",
+              "0x00000000",
+              "0x00000000 (0)"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Disk.UnsignedDriverDrop",
+      "title": "Host-verified offline disk diff found unsigned kernel driver drop",
+      "description": "Offline VHDX diff found a new unsigned .sys kernel driver staged under Windows\\System32\\drivers.",
+      "group": "SV.Host.Disk.Persistence",
+      "groupTitle": "Host-verified offline persistence artifacts",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1543.003",
+        "T1014"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_unsigned_driver"
+        },
+        {
+          "axis": "loader",
+          "points": 70,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.host_unsigned_driver"
+        }
+      ],
+      "baseWeight": 50.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
+      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": "?:\\Windows\\System32\\drivers\\**\\*.sys"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Created",
+              "Modified"
+            ]
+          },
+          {
+            "field": "signatureValid",
+            "op": "equals",
+            "value": "false"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Disk.TaskOrStartupImplant",
+      "title": "Host-verified offline disk diff found Startup script or Task Scheduler implant",
+      "description": "Offline VHDX diff found an unsigned executable or script placed in a Startup folder or new Task Scheduler store entry.",
+      "group": "SV.Host.Disk.Persistence",
+      "groupTitle": "Host-verified offline persistence artifacts",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1053.005",
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 75,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_disk_startup_implant"
+        }
+      ],
+      "baseWeight": 48.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
+      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Created",
+              "Modified"
+            ]
+          },
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "path",
+                    "op": "windowsPath",
+                    "value": [
+                      "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+                      "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*"
+                    ]
+                  },
+                  {
+                    "field": "extension",
+                    "op": "equals",
+                    "value": [
+                      "bat",
+                      "cmd",
+                      "hta",
+                      "js",
+                      "ps1",
+                      "vbs"
+                    ]
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "path",
+                    "op": "windowsPath",
+                    "value": [
+                      "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+                      "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*"
+                    ]
+                  },
+                  {
+                    "field": "extension",
+                    "op": "equals",
+                    "value": [
+                      "exe",
+                      "scr"
+                    ]
+                  },
+                  {
+                    "field": "signatureValid",
+                    "op": "equals",
+                    "value": "false"
+                  }
+                ]
+              },
+              {
+                "field": "path",
+                "op": "windowsPath",
+                "value": "?:\\Windows\\System32\\Tasks\\**\\*"
+              }
+            ]
+          }
+        ]
+      },
+      "except": {
+        "field": "path",
+        "op": "windowsPath",
+        "value": [
+          "?:\\Windows\\System32\\Tasks\\Microsoft\\Windows\\**\\*",
+          "?:\\Windows\\System32\\Tasks\\Microsoft\\Office\\**\\*",
+          "?:\\Windows\\System32\\Tasks\\MicrosoftEdgeUpdateTask*"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Signature.InvalidOrTampered",
+      "title": "Host-verified Authenticode signature hash mismatch or tampering",
+      "description": "Independent host Authenticode verification detected a running binary whose PE digest failed its embedded digital signature.",
+      "group": "SV.Host.Signature.Anomaly",
+      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1553.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_sig_tampered"
+        }
+      ],
+      "baseWeight": 48.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
+      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "coversHostSignal": [
+        "AuthenticodeHashMismatch",
+        "SignatureTampered"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "AuthenticodeHashMismatch",
+          "SignatureTampered"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Signature.LiveToctouSwap",
+      "title": "Host-verified live TOCTOU binary swap after launch",
+      "description": "Host verification detected that an executable image hash changed between initial execution and verification (TOCTOU replacement).",
+      "group": "SV.Host.Signature.Anomaly",
+      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1553.002",
+        "T1036"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_toctou_swap"
+        }
+      ],
+      "baseWeight": 50.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
+      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "coversHostSignal": [
+        "ImageHashToctouMismatch",
+        "LiveToctouBinarySwap"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "ImageHashToctouMismatch",
+          "LiveToctouBinarySwap"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Signature.UntrustedRootSpoof",
+      "title": "Host-verified untrusted or self-signed certificate spoofing",
+      "description": "Host Authenticode verification flagged a binary signed by an untrusted root or self-signed spoofed publisher certificate.",
+      "group": "SV.Host.Signature.Anomaly",
+      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1553.002",
+        "T1553.004"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 75,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_untrusted_root"
+        }
+      ],
+      "baseWeight": 46.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
+      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "coversHostSignal": [
+        "SelfSignedSystemSpoof",
+        "UntrustedRootSignature"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "SelfSignedSystemSpoof",
+          "UntrustedRootSignature"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Signature.CertificateRevoked",
+      "title": "Host-verified revoked code-signing certificate",
+      "description": "Host Authenticode verification confirmed a binary signed with a revoked or explicitly distrusted certificate.",
+      "group": "SV.Host.Signature.Anomaly",
+      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1553.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_cert_revoked"
+        }
+      ],
+      "baseWeight": 48.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
+      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "coversHostSignal": [
+        "CertificateRevoked",
+        "SignatureRevoked"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": [
+          "CertificateRevoked",
+          "SignatureRevoked"
+        ]
+      }
+    },
+    {
+      "id": "SV.Host.Signature.OfflineInvalidPe",
+      "title": "Host-verified offline disk diff found PE with invalid Authenticode signature",
+      "description": "Offline VHDX Authenticode scan identified a dropped or modified PE file carrying a corrupted or tampered Authenticode signature.",
+      "group": "SV.Host.Signature.Anomaly",
+      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1553.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 75,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_offline_invalid_sig"
+        }
+      ],
+      "baseWeight": 46.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
+      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "event": "disk.file",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Created",
+              "Modified"
+            ]
+          },
+          {
+            "field": "signatureStatus",
+            "op": "equals",
+            "value": [
+              "HashMismatch",
+              "InvalidSignature",
+              "Revoked",
+              "Tampered",
+              "UntrustedRoot"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

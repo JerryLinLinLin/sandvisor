@@ -507,6 +507,22 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return cmd.ExecuteScalar() is not null and not DBNull;
     }
 
+    private static bool ColumnExistsOnConnection(SqliteConnection conn, string tableName, string columnName)
+    {
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = $"PRAGMA table_info({tableName});";
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private int ValidateReadOnlySchemaVersionLocked(SqliteConnection conn)
     {
         long userVersion;
@@ -2762,7 +2778,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             && TableExistsLocked("sandbox_counters")
             && TableExistsLocked("detection_reports")
             && TableExistsLocked("unified_events")
-            && TableExistsLocked("timeline_density_1s"))
+            && TableExistsLocked("timeline_density_1s")
+            && IndexExistsLocked("idx_unified_domain_port_ticks"))
         {
             return false;
         }
@@ -3147,6 +3164,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     CREATE INDEX IF NOT EXISTS idx_unified_domain_pid_seq ON unified_events(domain, process_id, unified_seq DESC);
                     CREATE INDEX IF NOT EXISTS idx_unified_domain_psk_seq ON unified_events(domain, process_start_key, unified_seq DESC);
                     CREATE INDEX IF NOT EXISTS idx_unified_match_lookup ON unified_events(domain, process_start_key, match_key, timestamp_utc_ticks DESC);
+                    CREATE INDEX IF NOT EXISTS idx_unified_domain_port_ticks ON unified_events(domain, remote_port, timestamp_utc_ticks DESC);
                     CREATE INDEX IF NOT EXISTS idx_unified_links_src ON unified_event_links(source_table, source_seq);
 
                     CREATE TRIGGER IF NOT EXISTS trg_processes_ai AFTER INSERT ON processes
@@ -3266,6 +3284,14 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         using SqliteCommand cmd = _connection.CreateCommand();
         cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = @name LIMIT 1;";
         cmd.Parameters.AddWithValue("@name", tableName);
+        return cmd.ExecuteScalar() is not null and not DBNull;
+    }
+
+    private bool IndexExistsLocked(string indexName)
+    {
+        using SqliteCommand cmd = _connection.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = @name LIMIT 1;";
+        cmd.Parameters.AddWithValue("@name", indexName);
         return cmd.ExecuteScalar() is not null and not DBNull;
     }
 
@@ -3900,7 +3926,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             Volatile.Write(ref _currentBootSeq, parsedBootSeq);
         }
-        else if (TableExistsOnConnection(conn, "processes"))
+        else if (TableExistsOnConnection(conn, "processes")
+            && ColumnExistsOnConnection(conn, "processes", "boot_seq"))
         {
             using SqliteCommand bootCmd = conn.CreateCommand();
             bootCmd.CommandText = "SELECT COALESCE(MAX(boot_seq), 1) FROM processes;";

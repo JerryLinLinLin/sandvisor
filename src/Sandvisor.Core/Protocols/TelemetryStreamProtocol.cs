@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 
 namespace Sandvisor.Core.Protocols;
 
@@ -75,6 +76,11 @@ public static class TelemetryStreamProtocol
         ProcessCpuDeltas = 5,
         ApiExtensions = 6,
         ProcessImageSignatures = 7,
+        NetworkExtensions = 8,
+        RegistryExtensions = 9,
+        StructuredEtwEvents = 10,
+        ScriptAndAmsiBlobs = 11,
+        ImageSignatureExtensions = 12,
     }
 
     public const int ProtocolVersion = 1;
@@ -93,6 +99,11 @@ public static class TelemetryStreamProtocol
     public const int MaxImageSignatureCertBlobBytes = 256 * 1024;
     public const int MaxImageSignatureCertBytesPerBatch = 512 * 1024;
     public const int MaxImageSignatureSubBlockBytes = 1024 * 1024;
+    public const int MaxStructuredEtwEventsPerBatch = 8_000;
+    public const int MaxScriptBlobsPerBatch = 64;
+    public const int MaxScriptBlobUtf8Bytes = 32 * 1024;
+    public const int MaxScriptBlobTotalUtf8BytesPerBatch = 256 * 1024;
+    public const int MaxScriptBlobSubBlockBytes = 384 * 1024;
     public const int MaxMemoryArtifactChunkBytes = 256 * 1024;
     public const int MaxMemoryArtifactFrameBytes = MaxMemoryArtifactChunkBytes + 4096;
     public const int MaxMemoryArtifactTotalBytes = 16 * 1024 * 1024;
@@ -650,13 +661,62 @@ public static class TelemetryStreamProtocol
         IReadOnlyList<GuestProcessImageSignatureEvent>? imageSignatures = batch.ProcessImageSignatures;
         bool hasImageSignatures = imageSignatures is { Count: > 0 };
 
+        bool hasNetworkExtensions = false;
+        for (int i = 0; i < network.Count; i++)
+        {
+            TelemetryNetworkEvent n = network[i];
+            if (n.SourcePort != 0 || n.DnsQueryType != 0 || n.DnsStatus != 0 || n.Outcome is not null)
+            {
+                hasNetworkExtensions = true;
+                break;
+            }
+        }
+
+        bool hasRegistryExtensions = false;
+        for (int i = 0; i < registry.Count; i++)
+        {
+            if (registry[i].DataSizeBytes != 0)
+            {
+                hasRegistryExtensions = true;
+                break;
+            }
+        }
+
+        IReadOnlyList<TelemetryStructuredEtwEvent>? structuredEtw = batch.StructuredEtwEvents;
+        bool hasStructuredEtw = structuredEtw is { Count: > 0 };
+
+        IReadOnlyList<TelemetryScriptBlobEvent>? scriptBlobs = batch.ScriptBlobs;
+        bool hasScriptBlobs = scriptBlobs is { Count: > 0 };
+
+        bool hasImageSignatureExtensions = false;
+        if (hasImageSignatures)
+        {
+            int sigCheckCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
+            for (int i = 0; i < sigCheckCount; i++)
+            {
+                GuestProcessImageSignatureEvent sig = imageSignatures[i];
+                if (sig.ImageKind != GuestImageKind.ProcessExe
+                    || sig.StaticStructuralAnomalies != StaticStructuralAnomalies.None
+                    || sig.StaticCapabilityBits != StaticCapabilityBits.None)
+                {
+                    hasImageSignatureExtensions = true;
+                    break;
+                }
+            }
+        }
+
         int subBlockCount = (hasDropDelta ? 1 : 0)
             + (hasFileExtensions ? 1 : 0)
             + (hasRegistryStartKeys ? 1 : 0)
             + (hasNetworkStartKeys ? 1 : 0)
             + (hasCpuDeltas ? 1 : 0)
             + (hasApiExtensions ? 1 : 0)
-            + (hasImageSignatures ? 1 : 0);
+            + (hasImageSignatures ? 1 : 0)
+            + (hasNetworkExtensions ? 1 : 0)
+            + (hasRegistryExtensions ? 1 : 0)
+            + (hasStructuredEtw ? 1 : 0)
+            + (hasScriptBlobs ? 1 : 0)
+            + (hasImageSignatureExtensions ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -833,6 +893,139 @@ public static class TelemetryStreamProtocol
                 WriteByte(body, (byte)ExtensionSubBlockKind.ProcessImageSignatures);
                 WriteInt32(body, sigWriter.WrittenCount);
                 WriteRawBytes(body, sigWriter.WrittenSpan);
+            }
+
+            if (hasNetworkExtensions)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.NetworkExtensions);
+                WriteInt32(body, sizeof(int) + (network.Count * (sizeof(ushort) + sizeof(ushort) + sizeof(int) + sizeof(int))));
+                WriteInt32(body, network.Count);
+                for (int i = 0; i < network.Count; i++)
+                {
+                    TelemetryNetworkEvent n = network[i];
+                    WriteUInt16(body, n.SourcePort);
+                    WriteUInt16(body, n.DnsQueryType);
+                    WriteInt32(body, n.DnsStatus);
+                    WriteInt32(body, Intern(n.Outcome));
+                }
+            }
+
+            if (hasRegistryExtensions)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.RegistryExtensions);
+                WriteInt32(body, sizeof(int) + (registry.Count * sizeof(long)));
+                WriteInt32(body, registry.Count);
+                for (int i = 0; i < registry.Count; i++)
+                {
+                    WriteInt64(body, registry[i].DataSizeBytes);
+                }
+            }
+
+            if (hasStructuredEtw)
+            {
+                int etwCount = Math.Min(structuredEtw!.Count, MaxStructuredEtwEventsPerBatch);
+                using var etwWriter = new PooledBufferWriter(Math.Max(256, etwCount * 64));
+                WriteInt32(etwWriter, etwCount);
+                for (int i = 0; i < etwCount; i++)
+                {
+                    TelemetryStructuredEtwEvent e = structuredEtw[i];
+                    WriteInt64(etwWriter, e.Sequence);
+                    WriteInt64(etwWriter, e.TimestampUtc.UtcTicks);
+                    WriteByte(etwWriter, (byte)e.Kind);
+                    WriteInt32(etwWriter, e.ProcessId);
+                    WriteUInt64(etwWriter, e.ProcessStartKey);
+                    WriteInt32(etwWriter, Intern(e.ProcessName));
+                    WriteInt32(etwWriter, Intern(e.Action));
+                    WriteInt32(etwWriter, Intern(e.Target));
+                    WriteInt32(etwWriter, Intern(e.Detail));
+                    WriteInt32(etwWriter, Intern(e.Extra));
+                    WriteInt32(etwWriter, e.TargetProcessId);
+                    WriteUInt64(etwWriter, e.TargetProcessStartKey);
+                    WriteUInt32(etwWriter, e.Flags);
+                    WriteUInt16(etwWriter, e.AuxPort);
+                    WriteByte(etwWriter, e.SignatureLevel);
+                    WriteByte(etwWriter, e.SignatureType);
+                }
+
+                WriteByte(body, (byte)ExtensionSubBlockKind.StructuredEtwEvents);
+                WriteInt32(body, etwWriter.WrittenCount);
+                WriteRawBytes(body, etwWriter.WrittenSpan);
+            }
+
+            if (hasScriptBlobs)
+            {
+                // Raw length-prefixed UTF-8 content stays OUTSIDE the 64 KiB string table.
+                int blobLimit = Math.Min(scriptBlobs!.Count, MaxScriptBlobsPerBatch);
+                using var blobWriter = new PooledBufferWriter(4096);
+                var encodedBlobs = new List<(TelemetryScriptBlobEvent Ev, byte[] ContentUtf8, bool Truncated)>(blobLimit);
+                int totalContentBytes = 0;
+                for (int i = 0; i < blobLimit; i++)
+                {
+                    TelemetryScriptBlobEvent b = scriptBlobs[i];
+                    byte[] rawUtf8 = string.IsNullOrEmpty(b.Content)
+                        ? []
+                        : Encoding.UTF8.GetBytes(b.Content);
+                    bool truncated = b.IsTruncated;
+                    if (rawUtf8.Length > MaxScriptBlobUtf8Bytes)
+                    {
+                        rawUtf8 = TruncateUtf8Safe(rawUtf8, MaxScriptBlobUtf8Bytes);
+                        truncated = true;
+                    }
+
+                    if (totalContentBytes + rawUtf8.Length > MaxScriptBlobTotalUtf8BytesPerBatch)
+                    {
+                        break;
+                    }
+
+                    totalContentBytes += rawUtf8.Length;
+                    encodedBlobs.Add((b, rawUtf8, truncated));
+                }
+
+                WriteInt32(blobWriter, encodedBlobs.Count);
+                for (int i = 0; i < encodedBlobs.Count; i++)
+                {
+                    (TelemetryScriptBlobEvent b, byte[] contentUtf8, bool truncated) = encodedBlobs[i];
+                    WriteInt64(blobWriter, b.Sequence);
+                    WriteInt64(blobWriter, b.TimestampUtc.UtcTicks);
+                    WriteByte(blobWriter, (byte)b.Kind);
+                    WriteInt32(blobWriter, b.ProcessId);
+                    WriteUInt64(blobWriter, b.ProcessStartKey);
+                    WriteInt32(blobWriter, Intern(b.ProcessName));
+                    WriteInt32(blobWriter, Intern(b.ScriptId));
+                    WriteInt32(blobWriter, Intern(b.ContentHashHex));
+                    WriteInt32(blobWriter, Intern(b.PathOrAppName));
+                    WriteBool(blobWriter, truncated);
+                    WriteInt32(blobWriter, contentUtf8.Length);
+                    if (contentUtf8.Length > 0)
+                    {
+                        WriteRawBytes(blobWriter, contentUtf8);
+                    }
+                }
+
+                if (blobWriter.WrittenCount > MaxScriptBlobSubBlockBytes)
+                {
+                    throw new InvalidOperationException(
+                        $"Encoded ScriptAndAmsiBlobs sub-block size {blobWriter.WrittenCount} exceeds limit {MaxScriptBlobSubBlockBytes}.");
+                }
+
+                WriteByte(body, (byte)ExtensionSubBlockKind.ScriptAndAmsiBlobs);
+                WriteInt32(body, blobWriter.WrittenCount);
+                WriteRawBytes(body, blobWriter.WrittenSpan);
+            }
+
+            if (hasImageSignatureExtensions)
+            {
+                int sigCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
+                WriteByte(body, (byte)ExtensionSubBlockKind.ImageSignatureExtensions);
+                WriteInt32(body, sizeof(int) + (sigCount * (sizeof(byte) + sizeof(uint) + sizeof(ulong))));
+                WriteInt32(body, sigCount);
+                for (int i = 0; i < sigCount; i++)
+                {
+                    GuestProcessImageSignatureEvent sig = imageSignatures[i];
+                    WriteByte(body, (byte)sig.ImageKind);
+                    WriteUInt32(body, (uint)sig.StaticStructuralAnomalies);
+                    WriteUInt64(body, (ulong)sig.StaticCapabilityBits);
+                }
             }
         }
 
@@ -1054,6 +1247,8 @@ public static class TelemetryStreamProtocol
         TelemetryCategoryDropDelta? categoryDropDelta = null;
         List<TelemetryProcessCpuDelta>? cpuDeltas = null;
         List<GuestProcessImageSignatureEvent>? imageSignatures = null;
+        List<TelemetryStructuredEtwEvent>? structuredEtw = null;
+        List<TelemetryScriptBlobEvent>? scriptBlobs = null;
 
         if (!reader.IsAtEnd)
         {
@@ -1272,6 +1467,165 @@ public static class TelemetryStreamProtocol
                         break;
                     }
 
+                    case ExtensionSubBlockKind.NetworkExtensions:
+                    {
+                        int extCount = subReader.ReadBoundedCount(network.Count, "network_extensions");
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            ushort sport = subReader.ReadUInt16();
+                            ushort dnsType = subReader.ReadUInt16();
+                            int dnsStatus = subReader.ReadInt32();
+                            string? outcome = ResolveNullable(subReader.ReadInt32());
+                            if (sport != 0 || dnsType != 0 || dnsStatus != 0 || outcome is not null)
+                            {
+                                network[i] = network[i] with
+                                {
+                                    SourcePort = sport,
+                                    DnsQueryType = dnsType,
+                                    DnsStatus = dnsStatus,
+                                    Outcome = outcome,
+                                };
+                            }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.RegistryExtensions:
+                    {
+                        int extCount = subReader.ReadBoundedCount(registry.Count, "registry_extensions");
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            long dataSize = subReader.ReadInt64();
+                            if (dataSize > 0)
+                            {
+                                registry[i] = registry[i] with { DataSizeBytes = dataSize };
+                            }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.StructuredEtwEvents:
+                    {
+                        int etwCount = subReader.ReadBoundedCount(MaxStructuredEtwEventsPerBatch, "structured_etw_events");
+                        structuredEtw = etwCount == 0 ? null : new List<TelemetryStructuredEtwEvent>(etwCount);
+                        for (int i = 0; i < etwCount; i++)
+                        {
+                            long seq = subReader.ReadInt64();
+                            DateTimeOffset ts = FromUtcTicksClamped(subReader.ReadInt64());
+                            var kind = (TelemetryStructuredEtwKind)subReader.ReadByte();
+                            int pid = subReader.ReadInt32();
+                            ulong startKey = subReader.ReadUInt64();
+                            string? procName = ResolveNullable(subReader.ReadInt32());
+                            string? action = ResolveNullable(subReader.ReadInt32());
+                            string? target = ResolveNullable(subReader.ReadInt32());
+                            string? detail = ResolveNullable(subReader.ReadInt32());
+                            string? extra = ResolveNullable(subReader.ReadInt32());
+                            int targetPid = subReader.ReadInt32();
+                            ulong targetStartKey = subReader.ReadUInt64();
+                            uint evFlags = subReader.ReadUInt32();
+                            ushort auxPort = subReader.ReadUInt16();
+                            byte sigLevel = subReader.ReadByte();
+                            byte sigType = subReader.ReadByte();
+                            structuredEtw!.Add(new TelemetryStructuredEtwEvent(
+                                Sequence: seq,
+                                TimestampUtc: ts,
+                                Kind: kind,
+                                ProcessId: pid,
+                                ProcessStartKey: startKey,
+                                ProcessName: procName,
+                                Action: action,
+                                Target: target,
+                                Detail: detail,
+                                Extra: extra,
+                                TargetProcessId: targetPid,
+                                TargetProcessStartKey: targetStartKey,
+                                Flags: evFlags,
+                                AuxPort: auxPort,
+                                SignatureLevel: sigLevel,
+                                SignatureType: sigType));
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.ScriptAndAmsiBlobs:
+                    {
+                        if (subLength > MaxScriptBlobSubBlockBytes)
+                        {
+                            throw new InvalidDataException(
+                                $"Telemetry stream ScriptAndAmsiBlobs sub-block size {subLength} exceeds limit {MaxScriptBlobSubBlockBytes}.");
+                        }
+
+                        int blobCount = subReader.ReadBoundedCount(MaxScriptBlobsPerBatch, "script_blobs");
+                        scriptBlobs = blobCount == 0 ? null : new List<TelemetryScriptBlobEvent>(blobCount);
+                        int totalContentBytes = 0;
+                        for (int i = 0; i < blobCount; i++)
+                        {
+                            long seq = subReader.ReadInt64();
+                            DateTimeOffset ts = FromUtcTicksClamped(subReader.ReadInt64());
+                            var kind = (TelemetryScriptBlobKind)subReader.ReadByte();
+                            int pid = subReader.ReadInt32();
+                            ulong startKey = subReader.ReadUInt64();
+                            string? procName = ResolveNullable(subReader.ReadInt32());
+                            string? scriptId = ResolveNullable(subReader.ReadInt32());
+                            string? contentHash = ResolveNullable(subReader.ReadInt32());
+                            string? pathOrApp = ResolveNullable(subReader.ReadInt32());
+                            bool truncated = subReader.ReadBool();
+                            int contentLen = subReader.ReadBoundedCount(MaxScriptBlobUtf8Bytes, "script_blob_content_length");
+                            totalContentBytes = checked(totalContentBytes + contentLen);
+                            if (totalContentBytes > MaxScriptBlobTotalUtf8BytesPerBatch)
+                            {
+                                throw new InvalidDataException(
+                                    $"Telemetry stream ScriptAndAmsiBlobs total bytes {totalContentBytes} exceeds limit {MaxScriptBlobTotalUtf8BytesPerBatch}.");
+                            }
+
+                            string content = contentLen == 0
+                                ? string.Empty
+                                : Encoding.UTF8.GetString(subReader.ReadBytes(contentLen));
+                            scriptBlobs!.Add(new TelemetryScriptBlobEvent(
+                                Sequence: seq,
+                                TimestampUtc: ts,
+                                Kind: kind,
+                                ProcessId: pid,
+                                ProcessStartKey: startKey,
+                                ProcessName: procName,
+                                ScriptId: scriptId,
+                                ContentHashHex: contentHash,
+                                PathOrAppName: pathOrApp,
+                                Content: content,
+                                IsTruncated: truncated));
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.ImageSignatureExtensions:
+                    {
+                        int sigAvail = imageSignatures?.Count ?? 0;
+                        int extCount = subReader.ReadBoundedCount(sigAvail, "image_signature_extensions");
+                        for (int i = 0; i < extCount; i++)
+                        {
+                            var imgKind = (GuestImageKind)subReader.ReadByte();
+                            var structuralFlags = (StaticStructuralAnomalies)subReader.ReadUInt32();
+                            var capBits = (StaticCapabilityBits)subReader.ReadUInt64();
+                            if (imgKind != GuestImageKind.ProcessExe
+                                || structuralFlags != StaticStructuralAnomalies.None
+                                || capBits != StaticCapabilityBits.None)
+                            {
+                                imageSignatures![i] = imageSignatures[i] with
+                                {
+                                    ImageKind = imgKind,
+                                    StaticStructuralAnomalies = structuralFlags,
+                                    StaticCapabilityBits = capBits,
+                                };
+                            }
+                        }
+
+                        break;
+                    }
+
                     default:
                         // Forward-compatible: skip unrecognized sub-block kinds.
                         break;
@@ -1293,9 +1647,30 @@ public static class TelemetryStreamProtocol
             health,
             categoryDropDelta,
             cpuDeltas,
-            imageSignatures);
+            imageSignatures,
+            structuredEtw,
+            scriptBlobs);
 
         return (batch, flags);
+    }
+
+    private static byte[] TruncateUtf8Safe(byte[] utf8, int maxBytes)
+    {
+        if (utf8.Length <= maxBytes)
+        {
+            return utf8;
+        }
+
+        int len = maxBytes;
+        // Back off UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte scalar.
+        while (len > 0 && (utf8[len] & 0xC0) == 0x80)
+        {
+            len--;
+        }
+
+        byte[] sliced = new byte[len];
+        Buffer.BlockCopy(utf8, 0, sliced, 0, len);
+        return sliced;
     }
 
     private static void EncodeMemoryArtifactChunkBinary(

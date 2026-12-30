@@ -4,10 +4,12 @@ internal sealed record RateBand(int Id, int ActivityClass, int Tier, int Minimum
 
 internal sealed record RateTrigger(int Id, long Count, long ElapsedTicks);
 
+internal delegate bool ExtensionPredicate(ReadOnlySpan<char> extension);
+
 internal sealed record FileRateTrackSpec(
     int ActivityClass,
     RateBand[] Bands,
-    Func<string, bool> IncludesExtension,
+    ExtensionPredicate IncludesExtension,
     bool ExcludeCreatedInSession = false,
     Func<string, bool>? MatchesPathPrefix = null,
     Func<string, bool>? HasBenignSuffix = null);
@@ -35,7 +37,7 @@ internal sealed class FileRateState
         Activity activity,
         CompiledBand[] bands,
         int maxDedupEntries,
-        Func<string, bool> includesExtension,
+        ExtensionPredicate includesExtension,
         bool excludeCreatedInSession,
         Func<string, bool>? matchesPathPrefix,
         Func<string, bool>? hasBenignSuffix)
@@ -46,7 +48,7 @@ internal sealed class FileRateState
 
         internal int MaxDedupEntries { get; } = maxDedupEntries;
 
-        internal Func<string, bool> IncludesExtension { get; } = includesExtension;
+        internal ExtensionPredicate IncludesExtension { get; } = includesExtension;
 
         internal bool ExcludeCreatedInSession { get; } = excludeCreatedInSession;
 
@@ -91,6 +93,7 @@ internal sealed class FileRateState
     internal const int BucketCount = 60;
     internal const int MaxBands = 256;
     internal const int MaxCreatedInSessionPaths = 4_096;
+    internal const int MaxDedupEntriesPerTrack = 4_096;
     private const int DedupHeadroom = 64;
     private const long MaxBoundedClockSkewTicks = 2L * TimeSpan.TicksPerSecond;
 
@@ -180,7 +183,7 @@ internal sealed class FileRateState
             _tracks[t] = new CompiledTrack(
                 (Activity)spec.ActivityClass,
                 compiled,
-                maxDedupEntries: maxMinCount + DedupHeadroom,
+                maxDedupEntries: Math.Min(maxMinCount + DedupHeadroom, MaxDedupEntriesPerTrack),
                 spec.IncludesExtension,
                 spec.ExcludeCreatedInSession,
                 spec.MatchesPathPrefix,
@@ -232,6 +235,12 @@ internal sealed class FileRateState
 
         // Consume even an irrelevant or malformed row so it cannot be replayed as a different action.
         _lastSequence = sequence;
+        path = StripDefaultDataStream(path);
+        if (oldPath is not null)
+        {
+            oldPath = StripDefaultDataStream(oldPath);
+        }
+
         if (IsStream(path) || (action == "Renamed" && IsStream(oldPath)))
         {
             return [];
@@ -385,7 +394,36 @@ internal sealed class FileRateState
         return hits is null ? [] : hits;
     }
 
-    internal static bool IsStream(string? path) => WindowsPath.FileName(path).IndexOf(':') > 0;
+    internal static string StripDefaultDataStream(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return path;
+        }
+
+        if (path.EndsWith("::$DATA", StringComparison.OrdinalIgnoreCase) && path.Length > 7)
+        {
+            return path[..^7];
+        }
+
+        if (path.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase) && path.Length > 6)
+        {
+            return path[..^6];
+        }
+
+        return path;
+    }
+
+    internal static bool IsStream(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        string canonical = StripDefaultDataStream(path);
+        return WindowsPath.FileName(canonical).IndexOf(':') > 0;
+    }
 
     internal static ulong ComputePathHash64(ReadOnlySpan<char> path)
     {
@@ -610,7 +648,7 @@ internal sealed class FileRateState
     private static bool IncludesLeaf(CompiledTrack track, string path)
     {
         ReadOnlySpan<char> extension = WindowsPath.Extension(path);
-        return extension.Length > 1 && track.IncludesExtension(extension[1..].ToString().ToLowerInvariant());
+        return extension.Length > 1 && track.IncludesExtension(extension[1..]);
     }
 
     private static bool IncludesInnerExtension(CompiledTrack track, string path)
@@ -621,7 +659,7 @@ internal sealed class FileRateState
         {
             leaf = leaf[(dot + 1)..];
             dot = leaf.IndexOf('.');
-            if (dot > 0 && track.IncludesExtension(leaf[..dot].ToString().ToLowerInvariant()))
+            if (dot > 0 && track.IncludesExtension(leaf[..dot]))
             {
                 return true;
             }

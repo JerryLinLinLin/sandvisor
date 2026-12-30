@@ -8,6 +8,7 @@ using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Orchestration;
 using CoreAstaRuleLayer = Sandvisor.Core.Detection.AstaRuleLayer;
@@ -47,12 +48,69 @@ internal sealed partial class SandboxDetectionPipeline
 {
     private const double RegularSliceWindowSeconds = 5.0;
     private const double HighSeveritySliceThrottleSeconds = 1.0;
+    private const double EarlyBaselineFlushSeconds = 1.5;
     private const double MaxActiveStepPerBatchSeconds = 15.0;
     private const int MaxRetainedBackfillSlices = 64;
+    private const int MaxRedactedEventRingEntries = 512;
+    private const int MaxProcessStartRingEntries = 256;
+    private const int MaxZone2ActivityItemsPerBucket = 24;
+    private const int MaxEvidenceSnippetsPerFinding = 4;
+    private const int MaxHcnEgressWindowEntries = 256;
+    private const int MaxSessionFindings = 2_048;
+    private const int MaxProcessRollups = 4_096;
+    private const int MaxTrackedWorkloads = 1_024;
+    private const int TrackedWorkloadEvictBatch = 128;
     private const int MultiPackMarkerMagic = 0x31505653; // "SVP1"
 
     private static readonly TimeSpan s_interimReportCooldown = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_finalDecisionTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_hcnEgressRollingWindow = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_recentWorkloadExitWindow = TimeSpan.FromSeconds(60);
+
+    private static readonly HashSet<string> s_browserProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "msedge.exe",
+        "chrome.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "iexplore.exe",
+    };
+
+    private static readonly HashSet<string> s_executableDropExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe",
+        ".dll",
+        ".sys",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".js",
+        ".hta",
+        ".msi",
+        ".scr",
+        ".com",
+        ".lnk",
+        ".cpl",
+        ".ocx",
+    };
+
+    private readonly record struct RedactedProcessStartEntry(
+        int ProcessId,
+        ulong ProcessStartKey,
+        int ParentProcessId,
+        string ClusterId,
+        string ProcessName,
+        string DirBucket,
+        string? RedactedCommandLine,
+        bool IsBrowser,
+        bool IsUntrustedOrLolBin);
+
+    private readonly record struct TrackedWorkloadLifetime(
+        bool IsAlive,
+        DateTimeOffset? ExitedAtUtc);
 
     private sealed record DirectHostSignalCandidate(
         TelemetrySecuritySignal Signal,
@@ -87,9 +145,23 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly List<JuliusBackfillSliceRecord> _backfillHistory = [];
     private readonly HashSet<string> _observedBenignFeatures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> _offlineFileEntropiesByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<(bool IsSignal, long Sequence), OpenEvent> _recentRawEventsBySeq = [];
+    private readonly Dictionary<(bool IsSignal, long Sequence), string> _redactedEventSummariesBySeq = [];
+    private readonly Queue<(bool IsSignal, long Sequence)> _redactedEventSeqOrder = new();
+    private readonly Dictionary<(int Pid, ulong StartKey), RedactedProcessStartEntry> _processStartRingByKey = [];
+    private readonly Dictionary<ulong, (int Pid, ulong StartKey)> _processStartRingByStartKey = [];
+    private readonly Queue<(int Pid, ulong StartKey)> _processStartRingOrder = new();
+    private readonly List<string> _zone2NetworkEndpoints = [];
+    private readonly List<string> _zone2NotableFiles = [];
+    private readonly List<string> _zone2PersistenceWrites = [];
+    private readonly List<string> _zone2ScriptTokens = [];
+    private readonly Queue<(DateTimeOffset TimestampUtc, long Bytes)> _hcnEgressWindow = new();
+    private readonly Dictionary<(int Pid, ulong StartKey), TrackedWorkloadLifetime> _trackedWorkloads = [];
+    private readonly DiagnosticRedactor _contextRedactor = new();
 
     private string _sandboxName;
     private string? _ownerSid;
+    private IReadOnlyList<string>? _mappedHostPathPrefixes;
     private int _bootSeq;
     private long _ruleSelectionRevision;
     private AstaRuleBatchEvaluator _evaluator;
@@ -107,6 +179,27 @@ internal sealed partial class SandboxDetectionPipeline
     private int _pendingBlockedNetworkCount;
     private int _pendingApiSuspiciousCount;
     private int _pendingSignalHighCriticalCount;
+    private int _sessionProcessCount;
+    private int _sessionFileMutationCount;
+    private int _sessionRegistryPersistenceCount;
+    private int _sessionNetworkExternalCount;
+    private int _sessionBlockedNetworkCount;
+    private int _sessionApiSuspiciousCount;
+    private int _sessionSignalHighCriticalCount;
+    private int _pendingNewUntrustedOrLolBinProcesses;
+    private int _pendingNewNonBrowserProcesses;
+    private int _pendingNewExecutableDrops;
+    private int _pendingNewPersistenceWrites;
+    private int _pendingNewNonBrowserExternalEndpoints;
+    private int _pendingNewBlockedNetworkEvents;
+    private int _pendingNewScriptOrAmsiEvents;
+    private int _pendingNewApiSuspiciousEvents;
+    private int _pendingNewNonCacheFileMutations;
+    private int _pendingNewFindingOccurrences;
+    private long _hostEgressTotalBytes;
+    private long _pendingHostEgressDeltaBytes;
+    private long _lastHcnEgressRolling60sBytes;
+    private bool _pendingHostEgressSubstantive;
     private bool _pendingHasHostVerifiedTamper;
     private bool _pendingHasHighSeverityHit;
     private bool _pendingIsPartial;
@@ -148,8 +241,9 @@ internal sealed partial class SandboxDetectionPipeline
         _authenticodeVerifier = authenticodeVerifier;
 
         _bootSeq = 1;
-        _adapter = new DetectionEventAdapter(_bootSeq);
+        _adapter = new DetectionEventAdapter(_bootSeq, _timestampProvider);
         _adapter.AttachVerifiedLocalAppDataBrowserChecker(IsHostVerifiedLocalAppDataBrowser);
+        _adapter.AttachProcessUntrustedChecker(IsProcessConfirmedUntrustedOrMixedTrust);
         _ruleSelectionRevision = _rulePackManager.SelectionRevision;
         _evaluator = new AstaRuleBatchEvaluator(_rulePackManager.GetActiveRuleSets());
         _juliusState = new JuliusStateSnapshot(BootSeq: _bootSeq);
@@ -163,7 +257,123 @@ internal sealed partial class SandboxDetectionPipeline
 
     public bool IsFinalized => _finalized;
 
+    public bool HasPendingSliceWork =>
+        !_finalized
+        && (_pendingSliceFindings.Count > 0
+            || _pendingProcessCount > 0
+            || _pendingFileMutationCount > 0
+            || _pendingRegistryPersistenceCount > 0
+            || _pendingNetworkExternalCount > 0
+            || _pendingBlockedNetworkCount > 0
+            || _pendingApiSuspiciousCount > 0
+            || _pendingSignalHighCriticalCount > 0
+            || _pendingHasHostVerifiedTamper
+            || _pendingHostEgressSubstantive
+            || HasPendingSemanticDeltaActivity()
+            || _adapter.HasPendingHostNetworkAttribution);
+
     internal void MarkFinalized() => _finalized = true;
+
+    public void SetMappedHostPathPrefixes(IReadOnlyList<string>? prefixes) =>
+        _mappedHostPathPrefixes = TelemetryContextRedactor.NormalizeMappedHostPrefixes(prefixes);
+
+    /// <summary>
+    /// Records incremental and total Host HCN endpoint egress bytes. Returns <see langword="true"/>
+    /// and marks pending slice work when an active tracked user workload is alive (or exited within
+    /// 60 seconds) AND 60-second rolling egress reaches at least 65,536 bytes.
+    /// </summary>
+    public bool RecordHostHcnEgressBytes(
+        long incrementalBytes,
+        long totalBytes,
+        DateTimeOffset timestampUtc)
+    {
+        DateTimeOffset ts = timestampUtc == default ? DateTimeOffset.UtcNow : timestampUtc.ToUniversalTime();
+        long safeTotal = Math.Max(0L, totalBytes);
+        if (safeTotal > _hostEgressTotalBytes)
+        {
+            _hostEgressTotalBytes = safeTotal;
+        }
+
+        long safeDelta = Math.Max(0L, incrementalBytes);
+        if (safeDelta > 0L)
+        {
+            _pendingHostEgressDeltaBytes = checked(_pendingHostEgressDeltaBytes + safeDelta);
+            if (_hcnEgressWindow.Count >= MaxHcnEgressWindowEntries)
+            {
+                _ = _hcnEgressWindow.Dequeue();
+            }
+
+            _hcnEgressWindow.Enqueue((ts, safeDelta));
+        }
+
+        long rolling60s = PruneAndComputeHcnEgressRolling60s(ts);
+
+        bool workloadActive = HasActiveTrackedUserWorkloadAt(ts);
+        bool qualifies = workloadActive && rolling60s >= JuliusScoringEngine.PeriodicHostEgressDeltaThresholdBytes;
+        if (qualifies)
+        {
+            _pendingHostEgressSubstantive = true;
+            _pendingSliceStartUtc ??= ts;
+            if (!_pendingSliceEndUtc.HasValue || ts > _pendingSliceEndUtc.Value)
+            {
+                _pendingSliceEndUtc = ts;
+            }
+
+            _lastActiveSliceTimestamp ??= _timestampProvider();
+        }
+
+        return qualifies;
+    }
+
+    /// <summary>
+    /// Flushes the pending detection slice (or expired host-network attribution entries) if
+    /// <see cref="HasPendingSliceWork"/> is <see langword="true"/> and any slice flush window
+    /// (1.0s high-severity, 1.5s early_baseline substantive, or 5.0s regular) is due.
+    /// </summary>
+    public bool TryFlushPendingSliceIfDue(
+        DateTimeOffset nowUtc,
+        out DetectionBatchOutput? output)
+    {
+        output = null;
+        if (_finalized)
+        {
+            return false;
+        }
+
+        DateTimeOffset normalizedNow = nowUtc == default ? DateTimeOffset.UtcNow : nowUtc.ToUniversalTime();
+
+        var expiredHostEvents = new List<OpenEvent>();
+        if (_adapter.HasPendingHostNetworkAttribution)
+        {
+            _ = _adapter.DrainExpiredPendingHostNetworkEvents(flushAll: false, expiredHostEvents);
+        }
+
+        if (expiredHostEvents.Count == 0 && !HasPendingSliceWork)
+        {
+            return false;
+        }
+
+        long nowMono = _timestampProvider();
+        double activeDelta = ComputeActiveDeltaSinceLastSlice(nowMono);
+        bool earlyBaselineDue = IsEarlyBaselineSubstantiveFlushDue(activeDelta);
+        bool highSevDue = _pendingHasHighSeverityHit
+            && (_nextSliceIndex == 0 || activeDelta >= HighSeveritySliceThrottleSeconds);
+        bool regularDue = activeDelta >= RegularSliceWindowSeconds;
+
+        if (expiredHostEvents.Count == 0 && !earlyBaselineDue && !highSevDue && !regularDue)
+        {
+            return false;
+        }
+
+        output = EvaluateAdaptedEventsCore(
+            events: expiredHostEvents,
+            preBatchGaps: EventCategoryMask.None,
+            coincidences: null,
+            batchTimestampUtc: normalizedNow,
+            forceFlushSlice: earlyBaselineDue || highSevDue || regularDue,
+            isFinalEvaluation: false);
+        return output.Slice is not null || output.Findings.Count > 0 || output.DirtyProcessMarkers.Count > 0;
+    }
 
     public bool IsReportGenerationInProgress => Volatile.Read(ref _reportGenerationInFlight) != 0;
 
@@ -226,6 +436,13 @@ internal sealed partial class SandboxDetectionPipeline
             }
 
             ResetPendingSliceAccumulators();
+            _sessionProcessCount = 0;
+            _sessionFileMutationCount = 0;
+            _sessionRegistryPersistenceCount = 0;
+            _sessionNetworkExternalCount = 0;
+            _sessionBlockedNetworkCount = 0;
+            _sessionApiSuspiciousCount = 0;
+            _sessionSignalHighCriticalCount = 0;
             _sessionFindings.Clear();
             _sessionJuliusFindings.Clear();
             _backfillHistory.Clear();
@@ -233,6 +450,20 @@ internal sealed partial class SandboxDetectionPipeline
             _processRollups.Clear();
             _offlineFileEntropiesByPath.Clear();
             _offlineFileSignaturesByPath.Clear();
+            _recentRawEventsBySeq.Clear();
+            _redactedEventSummariesBySeq.Clear();
+            _redactedEventSeqOrder.Clear();
+            _processStartRingByKey.Clear();
+            _processStartRingByStartKey.Clear();
+            _processStartRingOrder.Clear();
+            _zone2NetworkEndpoints.Clear();
+            _zone2NotableFiles.Clear();
+            _zone2PersistenceWrites.Clear();
+            _zone2ScriptTokens.Clear();
+            _hcnEgressWindow.Clear();
+            _trackedWorkloads.Clear();
+            _hostEgressTotalBytes = 0L;
+            _lastHcnEgressRolling60sBytes = 0L;
             _finalized = false;
             _lastActiveSliceTimestamp = null;
 
@@ -242,6 +473,7 @@ internal sealed partial class SandboxDetectionPipeline
             for (int i = 0; i < existingProcesses.Count; i++)
             {
                 _adapter.SeedProcessFromDb(existingProcesses[i]);
+                TrackWorkloadLifetime(existingProcesses[i]);
             }
 
             // Restore persisted Asta process start markers with per-pack Kleene pending bitmaps.
@@ -271,7 +503,10 @@ internal sealed partial class SandboxDetectionPipeline
                     TrackBenignFeatures(catalogEntry);
                 }
 
-                if (string.Equals(f.RuleId, "HostAudit.GuestAgentBinaryTamperedOnDisk", StringComparison.OrdinalIgnoreCase))
+                if (f.Layer != CoreAstaRuleLayer.Custom
+                    && f.TrustLevel == TelemetryTrustLevel.HostVerified
+                    && (string.Equals(f.RuleId, "HostAudit.GuestAgentBinaryTamperedOnDisk", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.RuleId, "SV.Host.Agent.BinaryTampered", StringComparison.OrdinalIgnoreCase)))
                 {
                     _adapter.MarkGuestAgentDiskTamperEmitted();
                 }
@@ -353,7 +588,11 @@ internal sealed partial class SandboxDetectionPipeline
         bool forceFlush)
     {
         var events = new List<OpenEvent>();
-        _adapter.AdaptHostEvents(hostNetworkEvents, hostSecuritySignals, events);
+        _adapter.AdaptHostEvents(
+            hostNetworkEvents,
+            hostSecuritySignals,
+            events,
+            deferUnattributedHostEvents: !forceFlush);
 
         bool hasCriticalTamper = false;
         if (hostNetworkEvents is { Count: > 0 })
@@ -363,10 +602,12 @@ internal sealed partial class SandboxDetectionPipeline
                 if (hostNetworkEvents[i].IsBlocked)
                 {
                     _pendingBlockedNetworkCount++;
+                    _pendingNewBlockedNetworkEvents++;
                 }
                 else
                 {
                     _pendingNetworkExternalCount++;
+                    _pendingNewNonBrowserExternalEndpoints++;
                 }
             }
         }
@@ -438,10 +679,32 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
 
+        if (diff.OfflineStaticProfilesByPath is { Count: > 0 } offlineStaticProfiles)
+        {
+            foreach (StaticCapabilityProfile staticProfile in offlineStaticProfiles.Values)
+            {
+                if (staticProfile is not null)
+                {
+                    RecordStaticCapabilityProfile(staticProfile);
+                }
+            }
+        }
+        else if (diff.FileDiffsByPath is { Count: > 0 } fileDiffs)
+        {
+            foreach (OfflineDiskFileDiff fileDiff in fileDiffs.Values)
+            {
+                if (fileDiff?.StaticProfile is not null)
+                {
+                    RecordStaticCapabilityProfile(fileDiff.StaticProfile);
+                }
+            }
+        }
+
         var events = new List<OpenEvent>();
         _adapter.AdaptOfflineDiff(diff, scannedAtUtc, events);
 
         _pendingFileMutationCount += diff.Files.Count;
+        _pendingNewNonCacheFileMutations += diff.Files.Count;
         if (diff.RegistryChanges is { Count: > 0 })
         {
             for (int i = 0; i < diff.RegistryChanges.Count; i++)
@@ -449,6 +712,7 @@ internal sealed partial class SandboxDetectionPipeline
                 if (diff.RegistryChanges[i].IsPersistence)
                 {
                     _pendingRegistryPersistenceCount++;
+                    _pendingNewPersistenceWrites++;
                 }
             }
         }
@@ -470,8 +734,14 @@ internal sealed partial class SandboxDetectionPipeline
 
     public DetectionBatchOutput FinalizeSessionEvaluation(DateTimeOffset stoppedAtUtc)
     {
+        var trailingEvents = new List<OpenEvent>();
+        if (_adapter.HasPendingHostNetworkAttribution)
+        {
+            _ = _adapter.DrainExpiredPendingHostNetworkEvents(flushAll: true, trailingEvents);
+        }
+
         return EvaluateAdaptedEventsCore(
-            events: [],
+            events: trailingEvents,
             preBatchGaps: EventCategoryMask.None,
             coincidences: null,
             batchTimestampUtc: stoppedAtUtc,
@@ -533,11 +803,20 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        int windowCallsUsed = JuliusScoringEngine.CountCallsInSlidingWindow(
-            _juliusState.RecentDecisionCallElapsedSecs,
-            _juliusState.ActiveElapsedSec,
-            _juliusState.DecisionCallsUsed);
-        if (windowCallsUsed >= JuliusScoringEngine.DefaultDecisionCallBudget)
+        int budget = JuliusScoringEngine.DefaultDecisionCallBudget;
+        int windowCallsUsed = _juliusState.RecentDecisionCalls is not null
+            ? JuliusScoringEngine.CountCallsInSlidingWindow(
+                _juliusState.RecentDecisionCalls,
+                _juliusState.ActiveElapsedSec,
+                _juliusState.DecisionCallsUsed)
+            : JuliusScoringEngine.CountCallsInSlidingWindow(
+                _juliusState.RecentDecisionCallElapsedSecs,
+                _juliusState.ActiveElapsedSec,
+                _juliusState.DecisionCallsUsed);
+
+        // Strictly reserve slot #24 (budget - 1 = 23 non-final cap) for IsFinalEvaluation == true.
+        int effectiveCap = plan.IsFinalEvaluation ? budget : Math.Max(0, budget - 1);
+        if (windowCallsUsed >= effectiveCap)
         {
             return false;
         }
@@ -555,17 +834,44 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
+        JuliusDecisionCallTier triggerTier = plan.IsFinalEvaluation
+            ? JuliusDecisionCallTier.FinalEvaluation
+            : JuliusScoringEngine.ClassifyTriggerTier(plan.TriggerReason);
+
         List<double> updatedRecentCalls = JuliusScoringEngine.AppendAndPruneSlidingWindowCall(
             _juliusState.RecentDecisionCallElapsedSecs,
             _juliusState.ActiveElapsedSec,
-            JuliusScoringEngine.DefaultDecisionCallBudget);
+            budget);
+        List<JuliusDecisionCallRecord> updatedRecentCallRecords = JuliusScoringEngine.AppendAndPruneSlidingWindowCallRecord(
+            _juliusState.RecentDecisionCalls,
+            _juliusState.ActiveElapsedSec,
+            triggerTier,
+            budget);
+
+        int updatedMilestoneStreak = _juliusState.SemanticMilestoneStreak;
+        double? updatedLastMilestoneElapsedSec = _juliusState.LastSemanticMilestoneElapsedSec;
+        if (triggerTier == JuliusDecisionCallTier.SemanticMilestone)
+        {
+            if (updatedLastMilestoneElapsedSec.HasValue
+                && (_juliusState.ActiveElapsedSec - updatedLastMilestoneElapsedSec.Value) >= 120.0)
+            {
+                updatedMilestoneStreak = 0;
+            }
+
+            updatedMilestoneStreak = checked(updatedMilestoneStreak + 1);
+            updatedLastMilestoneElapsedSec = _juliusState.ActiveElapsedSec;
+        }
 
         _juliusState = _juliusState with
         {
             DecisionCallsUsed = checked(_juliusState.DecisionCallsUsed + 1),
             LastDecisionRequestElapsedSec = _juliusState.ActiveElapsedSec,
             HasUsedFirstCriticalBypass = _juliusState.HasUsedFirstCriticalBypass || plan.TriggeredFirstCriticalBypass,
+            HasCompletedEarlyBaseline = true,
             RecentDecisionCallElapsedSecs = updatedRecentCalls,
+            RecentDecisionCalls = updatedRecentCallRecords,
+            SemanticMilestoneStreak = updatedMilestoneStreak,
+            LastSemanticMilestoneElapsedSec = updatedLastMilestoneElapsedSec,
         };
         stateToPersist = _juliusState;
         return true;
@@ -608,6 +914,7 @@ internal sealed partial class SandboxDetectionPipeline
                                         plan.ZeroGuestStringPrompt,
                                         prefs.ModelProxyUrl,
                                         prefs.AllowPrivateLanProxy,
+                                        capturedOwnerSid,
                                         ct)
                                     .ConfigureAwait(false);
                             },
@@ -672,6 +979,7 @@ internal sealed partial class SandboxDetectionPipeline
                                 plan.ZeroGuestStringPrompt,
                                 prefs.ModelProxyUrl,
                                 prefs.AllowPrivateLanProxy,
+                                _ownerSid,
                                 ct)
                             .ConfigureAwait(false);
                     },
@@ -734,17 +1042,20 @@ internal sealed partial class SandboxDetectionPipeline
 
         int? effectivePreLowest = preTargetLowestSafetyScore;
         double? effectivePreLowestElapsed = preTargetLowestElapsedSec;
-        if (!effectivePreLowest.HasValue)
+        bool? effectivePreIrreversibleRedPeakHit = targetSliceIndex <= 0 ? false : null;
+        if (!effectivePreLowest.HasValue || !effectivePreIrreversibleRedPeakHit.HasValue)
         {
             if (targetSliceIndex <= 0)
             {
-                effectivePreLowest = 100;
-                effectivePreLowestElapsed = 0.0;
+                effectivePreLowest ??= 100;
+                effectivePreLowestElapsed ??= 0.0;
+                effectivePreIrreversibleRedPeakHit = false;
             }
             else if (_backfillHistory.Count > 0 && _backfillHistory[0].SliceIndex == 0)
             {
                 int minScore = 100;
                 double minElapsed = 0.0;
+                bool preRedPeak = false;
                 for (int i = 0; i < _backfillHistory.Count; i++)
                 {
                     JuliusBackfillSliceRecord rec = _backfillHistory[i];
@@ -758,10 +1069,21 @@ internal sealed partial class SandboxDetectionPipeline
                         minScore = rec.OriginalSlice.SafetyScore;
                         minElapsed = rec.OriginalSlice.ActiveElapsedSec;
                     }
+
+                    if (rec.OriginalSlice.SafetyScore < JuliusScoringEngine.SuspiciousThreshold
+                        && rec.HadSpecificApiOrHostSuspicious)
+                    {
+                        preRedPeak = true;
+                    }
                 }
 
-                effectivePreLowest = minScore;
-                effectivePreLowestElapsed = minElapsed;
+                if (!effectivePreLowest.HasValue)
+                {
+                    effectivePreLowest = minScore;
+                    effectivePreLowestElapsed = minElapsed;
+                }
+
+                effectivePreIrreversibleRedPeakHit ??= preRedPeak;
             }
         }
 
@@ -772,7 +1094,8 @@ internal sealed partial class SandboxDetectionPipeline
             trailing,
             previousScoreBeforeTarget,
             effectivePreLowest,
-            effectivePreLowestElapsed);
+            effectivePreLowestElapsed,
+            effectivePreIrreversibleRedPeakHit);
 
         _juliusState = backfill.UpdatedState;
 
@@ -887,6 +1210,8 @@ internal sealed partial class SandboxDetectionPipeline
             List<NeroProcessHighlight> processHighlights = BuildProcessHighlights(summary.GraphProcesses, analysis.Findings, analysis.BootSeq);
             List<NeroArtifactHighlight> artifactHighlights = BuildArtifactHighlights(summary.GraphFiles);
             List<NeroNetworkHighlight> networkHighlights = BuildNetworkHighlights(summary.GraphNetwork);
+            IReadOnlyList<NeroStaticProfileHighlight> staticProfiles = GetStaticProfileHighlights();
+            IReadOnlyList<string>? effectiveMappedPrefixes = mappedHostPathPrefixes ?? _mappedHostPathPrefixes;
 
             // Phase 2: Resolve credentials EXCLUSIVELY from sandbox.OwnerSid's vault and execute LLM I/O
             // with zero SQLite locks or DB leases held.
@@ -921,13 +1246,15 @@ internal sealed partial class SandboxDetectionPipeline
                             ArtifactHighlights: artifactHighlights,
                             NetworkHighlights: networkHighlights,
                             RecentSlices: analysis.Slices,
-                            MappedHostPathPrefixes: mappedHostPathPrefixes);
+                            MappedHostPathPrefixes: effectiveMappedPrefixes,
+                            StaticProfiles: staticProfiles.Count > 0 ? staticProfiles : null);
 
                         return _neroReportEngine.GenerateReportAsync(
                             neroInput,
                             analysisProfile,
                             prefs.ModelProxyUrl,
                             prefs.AllowPrivateLanProxy,
+                            effectiveOwnerSid,
                             ct);
                     },
                     cancellationToken)
@@ -991,6 +1318,19 @@ internal sealed partial class SandboxDetectionPipeline
         List<DirectHostSignalCandidate>? directHostCandidates = null,
         List<SignatureAnomalyDescriptor>? signatureAnomalies = null)
     {
+        // Index incoming events into the bounded 512-entry raw-event ring, 256-entry process.start ring,
+        // and session-cumulative Zone 2 ACTIVITY buckets before evaluating rules so single-event AND
+        // cross-batch OpenHit.ActivitySequences evidence resolves lazily in O(1) without regex work on
+        // non-matching events.
+        Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq = null;
+        Dictionary<(string EventName, int Pid), OpenEvent>? batchZeroSeqEvents = null;
+        HashSet<long>? unbackedApiSequences = null;
+        IndexBatchEventsForEvidenceAndZone2(
+            events,
+            ref batchEventsBySeq,
+            ref batchZeroSeqEvents,
+            ref unbackedApiSequences);
+
         AstaBatchEvaluationResult evalResult = _evaluator.EvaluateBatch(events, preBatchGaps);
 
         var updatedFindingsById = new Dictionary<string, DetectionFindingDto>(StringComparer.Ordinal);
@@ -1008,13 +1348,6 @@ internal sealed partial class SandboxDetectionPipeline
                 matchedHostSignalRuleIds.Add(match.RuleId);
             }
 
-            IReadOnlyList<ulong>? multiKeys = match.Hit.GraphProcessStartKeys ?? match.Hit.ActivityProcessStartKeys;
-            ProcessTreeResolution tree = _adapter.ResolveTreeGroup(
-                match.ProcessId,
-                processStartKey: 0,
-                match.TrustLevel,
-                multiKeys);
-
             CoreAstaRuleLayer coreLayer = MapLayer(match.Layer);
             TelemetryTrustLevel trustLevel = coreLayer == CoreAstaRuleLayer.Custom
                 ? TelemetryTrustLevel.GuestReported
@@ -1022,6 +1355,26 @@ internal sealed partial class SandboxDetectionPipeline
                     ? TelemetryTrustLevel.HostVerified
                     : TelemetryTrustLevel.GuestReported);
             TelemetrySignalSeverity severity = MapMatchSeverity(match, trustLevel);
+
+            bool isSuspiciousOrMalicious = severity >= TelemetrySignalSeverity.Medium
+                && match.CatalogEntry.Role != RuleRole.Profile;
+            bool isUnbackedApiCaller = IsMatchUnbackedApiCaller(match, unbackedApiSequences);
+
+            IReadOnlyList<ulong>? multiKeys = match.Hit.GraphProcessStartKeys ?? match.Hit.ActivityProcessStartKeys;
+            ProcessTreeResolution tree = _adapter.ResolveTreeGroup(
+                match.ProcessId,
+                processStartKey: 0,
+                match.TrustLevel,
+                multiKeys,
+                isSuspiciousOrMalicious: isSuspiciousOrMalicious,
+                isUnbackedApiCaller: isUnbackedApiCaller,
+                eventTimestampUtc: match.TimestampUtc);
+
+            List<string>? evidenceSnippets = ResolveEvidenceSnippetsForMatch(
+                match,
+                tree.ResolvedStartKey,
+                batchEventsBySeq,
+                batchZeroSeqEvents);
 
             string findingId = BuildFindingId(_bootSeq, coreLayer, match.GroupKey, tree.ExecutionTreeGroup);
             DetectionFindingDto dto = MergeFinding(
@@ -1038,8 +1391,17 @@ internal sealed partial class SandboxDetectionPipeline
                 match.TimestampUtc,
                 tree.LeadActor,
                 match.ProcessId,
-                match.CatalogEntry.IsStrong);
+                match.CatalogEntry.IsStrong,
+                evidenceSummaries: evidenceSnippets,
+                groupTitle: match.Hit.GroupTitle,
+                benignContext: match.CatalogEntry.BenignContext,
+                maliciousContext: match.CatalogEntry.MaliciousContext);
             updatedFindingsById[dto.FindingId] = dto;
+
+            if (severity >= TelemetrySignalSeverity.Low)
+            {
+                _pendingNewFindingOccurrences++;
+            }
 
             JuliusFindingInput juliusFinding = BuildJuliusFindingInputFromMatch(
                 match,
@@ -1047,17 +1409,13 @@ internal sealed partial class SandboxDetectionPipeline
                 severity,
                 trustLevel,
                 tree);
-            double? dampingMultiplier = EvaluatePostMatchTrustDamping(
+            juliusFinding = EnrichJuliusFindingWithTrustAndStaticIntent(
                 match,
                 coreLayer,
                 severity,
                 trustLevel,
                 tree,
                 juliusFinding);
-            if (dampingMultiplier.HasValue)
-            {
-                juliusFinding = juliusFinding with { TrustDampingMultiplier = dampingMultiplier };
-            }
 
             _pendingSliceFindings.Add(juliusFinding);
             _sessionJuliusFindings[findingId] = juliusFinding with { Occurrences = dto.Occurrences };
@@ -1102,9 +1460,15 @@ internal sealed partial class SandboxDetectionPipeline
                     sig.TimestampUtc,
                     sig.LeadActor,
                     sig.ProcessId,
-                    effectiveIsStrong);
+                    effectiveIsStrong,
+                    benignContext: catalogEntry?.BenignContext,
+                    maliciousContext: catalogEntry?.MaliciousContext);
                 updatedFindingsById[dto.FindingId] = dto;
+                _pendingNewFindingOccurrences++;
 
+                ProcessTrustSnapshot? sigTrust = sig.ProcessId > 0
+                    ? _processTrustTable.TryGetProcessTrust(sig.ProcessId, sig.ProcessStartKey)
+                    : null;
                 JuliusFindingInput juliusInput = BuildJuliusFindingInputFromCatalog(
                     ruleId: sig.RuleId,
                     groupKey: sig.GroupKey,
@@ -1113,13 +1477,23 @@ internal sealed partial class SandboxDetectionPipeline
                     severity: sig.Severity,
                     trustLevel: TelemetryTrustLevel.GuestReported,
                     occurrences: 1,
-                    isCrossProcess: false,
+                    isCrossProcess: true,
                     title: sig.Title,
                     entry: catalogEntry,
                     fallbackAttckIds: sig.AttckIds,
                     fallbackMaliciousAxes: sig.MaliciousAxes,
                     fallbackIsStrong: sig.IsStrong,
                     fallbackCeiling30: false);
+                juliusInput = juliusInput with
+                {
+                    StaticCorroborationLift = ComputeStaticCorroborationLift(sigTrust, juliusInput),
+                    IsRedline = true,
+                    IsBrowserActor = IsBrowserActorProcess(sig.LeadActor, sigTrust),
+                    IsMixedTrustActor = sigTrust?.IsMixedTrustLineage ?? false,
+                    IsUntrustedOrLolBinActor = sigTrust is null
+                        ? TrustDampingPolicy.IsLolBin(sig.LeadActor)
+                        : (sigTrust.IsLolBin || !sigTrust.SignatureValid),
+                };
                 _pendingSliceFindings.Add(juliusInput);
                 _sessionJuliusFindings[findingId] = juliusInput with { Occurrences = dto.Occurrences };
                 _pendingHasHighSeverityHit = true;
@@ -1164,7 +1538,9 @@ internal sealed partial class SandboxDetectionPipeline
                     direct.LeadPid,
                     direct.IsStrong);
                 updatedFindingsById[merged.FindingId] = merged;
+                _pendingNewFindingOccurrences++;
 
+                bool isTamper = string.Equals(candidate.Signal.Category, "Tamper", StringComparison.OrdinalIgnoreCase);
                 var juliusInput = new JuliusFindingInput(
                     RuleId: direct.RuleId,
                     GroupKey: direct.GroupKey,
@@ -1174,8 +1550,11 @@ internal sealed partial class SandboxDetectionPipeline
                     TrustLevel: TelemetryTrustLevel.HostVerified,
                     Occurrences: 1,
                     IsStrong: true,
-                    IsIrreversibleCeiling30: string.Equals(candidate.Signal.Category, "Tamper", StringComparison.OrdinalIgnoreCase),
-                    Title: direct.Title);
+                    IsIrreversibleCeiling30: isTamper,
+                    Title: direct.Title,
+                    PrimaryTactic: isTamper ? "Defense Evasion" : "Command and Control",
+                    RuleRole: "Observation",
+                    IsRedline: true);
                 _pendingSliceFindings.Add(juliusInput);
                 _sessionJuliusFindings[merged.FindingId] = juliusInput with { Occurrences = merged.Occurrences };
             }
@@ -1231,16 +1610,8 @@ internal sealed partial class SandboxDetectionPipeline
         // 6. Track elapsed active time strictly via host monotonic clock (decoupled from untrusted
         //    guest event timestamps to prevent clock-rollback attacks and Warm Standby/.vmrs clock skew).
         long nowMonoTimestamp = _timestampProvider();
-        double activeDeltaSinceLastSlice = 0.0;
-        if (_lastActiveSliceTimestamp.HasValue)
-        {
-            double rawDelta = Stopwatch.GetElapsedTime(_lastActiveSliceTimestamp.Value, nowMonoTimestamp).TotalSeconds;
-            if (double.IsFinite(rawDelta))
-            {
-                activeDeltaSinceLastSlice = Math.Clamp(rawDelta, 0.0, MaxActiveStepPerBatchSeconds);
-            }
-        }
-        else if (hasActivityInBatch)
+        double activeDeltaSinceLastSlice = ComputeActiveDeltaSinceLastSlice(nowMonoTimestamp);
+        if (!_lastActiveSliceTimestamp.HasValue && hasActivityInBatch)
         {
             _lastActiveSliceTimestamp = nowMonoTimestamp;
         }
@@ -1254,12 +1625,17 @@ internal sealed partial class SandboxDetectionPipeline
             || _pendingApiSuspiciousCount > 0
             || _pendingSignalHighCriticalCount > 0
             || _pendingHasHostVerifiedTamper
+            || _pendingHostEgressSubstantive
+            || HasPendingSemanticDeltaActivity()
             || isFinalEvaluation;
+
+        bool earlyBaselineDue = IsEarlyBaselineSubstantiveFlushDue(activeDeltaSinceLastSlice);
 
         bool shouldFlushSlice = hasPendingWork
             && (forceFlushSlice
                 || isFinalEvaluation
                 || anyHostSignalMatched
+                || earlyBaselineDue
                 || (_pendingHasHighSeverityHit && (_nextSliceIndex == 0 || activeDeltaSinceLastSlice >= HighSeveritySliceThrottleSeconds))
                 || activeDeltaSinceLastSlice >= RegularSliceWindowSeconds);
 
@@ -1272,6 +1648,11 @@ internal sealed partial class SandboxDetectionPipeline
             int sliceIndex = _nextSliceIndex++;
             int prevScore = _juliusState.LastSafetyScore;
             bool prevHasUsedFirstCriticalBypass = _juliusState.HasUsedFirstCriticalBypass;
+            bool prevHasCompletedEarlyBaseline = _juliusState.HasCompletedEarlyBaseline;
+            int prevSemanticMilestoneStreak = _juliusState.SemanticMilestoneStreak;
+            double? prevLastSemanticMilestoneElapsedSec = _juliusState.LastSemanticMilestoneElapsedSec;
+            double? prevLastDecisionRequestElapsedSec = _juliusState.LastDecisionRequestElapsedSec;
+
             DateTimeOffset sliceStart = _pendingSliceStartUtc ?? batchTimestampUtc;
             DateTimeOffset sliceEnd = _pendingSliceEndUtc ?? batchTimestampUtc;
             if (sliceEnd < sliceStart)
@@ -1279,12 +1660,21 @@ internal sealed partial class SandboxDetectionPipeline
                 sliceEnd = sliceStart;
             }
 
+            // Check active remote decision profile and StrictRedaction BEFORE building Zone 2 or prompt.
+            (ModelProfileSummaryDto? activeProfile, UserAiPreferences ownerPrefs) =
+                _modelVaultStore.GetActiveDecisionMetadata(_ownerSid);
+            bool strictRedaction = ownerPrefs.StrictRedaction;
+
+            IReadOnlyList<StaticCapabilityProfile> staticProfiles =
+                _processTrustTable.GetStaticCapabilityProfiles(maxCount: 8);
+            JuliusSemanticDeltaSummary semanticDelta = BuildPendingSemanticDeltaSummary(sliceEnd);
+
             var sliceInput = new JuliusSliceInput(
                 SliceIndex: sliceIndex,
                 StartUtc: sliceStart,
                 EndUtc: sliceEnd,
                 ActiveDeltaSeconds: activeDeltaSinceLastSlice,
-                IsActiveSlice: events.Count > 0 || _pendingSliceFindings.Count > 0,
+                IsActiveSlice: hasPendingWork,
                 IsCriticalPartial: _pendingIsCriticalPartial,
                 IsPartial: _pendingIsPartial,
                 GapReason: _pendingGapReason,
@@ -1299,9 +1689,14 @@ internal sealed partial class SandboxDetectionPipeline
                 SignalHighCriticalCount: _pendingSignalHighCriticalCount,
                 HasHostVerifiedTamper: _pendingHasHostVerifiedTamper,
                 IsFinalEvaluation: isFinalEvaluation,
-                ProcessContexts: BuildJuliusProcessContexts());
-
-            double? prevLastDecisionRequestElapsedSec = _juliusState.LastDecisionRequestElapsedSec;
+                ProcessContexts: BuildJuliusProcessContexts(),
+                UntrustedContext: null,
+                SemanticDelta: semanticDelta,
+                StaticIntentProfiles: staticProfiles.Count > 0 ? staticProfiles : null,
+                HostEgressTotalBytes: _hostEgressTotalBytes,
+                HostEgressDeltaBytes: _pendingHostEgressDeltaBytes,
+                StrictRedaction: strictRedaction,
+                HasActiveTrackedUserWorkload: HasActiveTrackedUserWorkloadAt(sliceEnd));
 
             JuliusDecisionResult decision = JuliusScoringEngine.EvaluateSlice(
                 _juliusState,
@@ -1313,14 +1708,17 @@ internal sealed partial class SandboxDetectionPipeline
             DetectionSliceDto finalSlice = decision.Slice;
             bool triggeredFirstCriticalBypass = finalState.HasUsedFirstCriticalBypass && !prevHasUsedFirstCriticalBypass;
 
-            // Defer advancing LastDecisionRequestElapsedSec and HasUsedFirstCriticalBypass until
-            // TryReserveDecisionDispatch confirms an active remote profile and free dispatch slot.
+            // Defer advancing cadence/throttle latches until TryReserveDecisionDispatch confirms
+            // an active remote profile and free dispatch slot.
             if (decision.ShouldInvokeDecisionModel)
             {
                 finalState = finalState with
                 {
                     LastDecisionRequestElapsedSec = prevLastDecisionRequestElapsedSec,
                     HasUsedFirstCriticalBypass = prevHasUsedFirstCriticalBypass,
+                    HasCompletedEarlyBaseline = prevHasCompletedEarlyBaseline,
+                    SemanticMilestoneStreak = prevSemanticMilestoneStreak,
+                    LastSemanticMilestoneElapsedSec = prevLastSemanticMilestoneElapsedSec,
                 };
             }
 
@@ -1356,18 +1754,48 @@ internal sealed partial class SandboxDetectionPipeline
                 HadSpecificApiOrHostSuspicious: finalState.HasSpecificOrApiOrHostSuspiciousHit,
                 OriginalSlice: finalSlice,
                 IsFinalEvaluation: isFinalEvaluation,
-                ActivePrimaryMaliciousAxes: JuliusScoringEngine.CountActivePrimaryMaliciousAxes(finalState.PrimaryMaliciousAxisRisk)));
+                ActivePrimaryMaliciousAxes: JuliusScoringEngine.CountActivePrimaryMaliciousAxes(finalState.PrimaryMaliciousAxisRisk),
+                WorstClusterId: finalState.WorstClusterId,
+                HadStrongSpecificApiOrHost: finalState.HadStrongSpecificApiOrHost,
+                HadCriticalSpecificOrHost: finalState.HadCriticalSpecificOrHost,
+                NonQuietSliceCount: finalState.NonQuietSliceCount));
             if (_backfillHistory.Count > MaxRetainedBackfillSlices)
             {
                 _backfillHistory.RemoveRange(0, _backfillHistory.Count - MaxRetainedBackfillSlices);
             }
 
-            if (decision.ShouldInvokeDecisionModel && !string.IsNullOrWhiteSpace(decision.ModelTriggerReason))
+            _sessionProcessCount = checked(_sessionProcessCount + _pendingProcessCount);
+            _sessionFileMutationCount = checked(_sessionFileMutationCount + _pendingFileMutationCount);
+            _sessionRegistryPersistenceCount = checked(_sessionRegistryPersistenceCount + _pendingRegistryPersistenceCount);
+            _sessionNetworkExternalCount = checked(_sessionNetworkExternalCount + _pendingNetworkExternalCount);
+            _sessionBlockedNetworkCount = checked(_sessionBlockedNetworkCount + _pendingBlockedNetworkCount);
+            _sessionApiSuspiciousCount = checked(_sessionApiSuspiciousCount + _pendingApiSuspiciousCount);
+            _sessionSignalHighCriticalCount = checked(_sessionSignalHighCriticalCount + _pendingSignalHighCriticalCount);
+
+            if (decision.ShouldInvokeDecisionModel
+                && !string.IsNullOrWhiteSpace(decision.ModelTriggerReason)
+                && activeProfile is not null)
             {
-                string prompt = JuliusScoringEngine.BuildZeroGuestStringDecisionInput(
+                JuliusUntrustedContextDigest? untrustedContext = strictRedaction
+                    ? null
+                    : BuildZone2UntrustedContextDigest(finalState.WorstClusterId);
+                JuliusSliceInput promptInput = sliceInput with
+                {
+                    ProcessCount = _sessionProcessCount,
+                    FileMutationCount = _sessionFileMutationCount,
+                    RegistryPersistenceCount = _sessionRegistryPersistenceCount,
+                    NetworkExternalCount = _sessionNetworkExternalCount,
+                    BlockedNetworkCount = _sessionBlockedNetworkCount,
+                    ApiSuspiciousCount = _sessionApiSuspiciousCount,
+                    SignalHighCriticalCount = _sessionSignalHighCriticalCount,
+                    UntrustedContext = untrustedContext,
+                    StrictRedaction = strictRedaction,
+                };
+                string prompt = JuliusScoringEngine.BuildDecisionInputV2(
                     finalState,
-                    sliceInput,
-                    [.. _sessionJuliusFindings.Values]);
+                    promptInput,
+                    [.. _sessionJuliusFindings.Values],
+                    _mappedHostPathPrefixes);
                 asyncPlan = new AsyncDecisionDispatchPlan(
                     BootSeq: _bootSeq,
                     TargetSliceIndex: sliceIndex,
@@ -1414,19 +1842,60 @@ internal sealed partial class SandboxDetectionPipeline
 
     private void UpdatePendingCountersFromGuestBatch(GuestTelemetryBatch batch)
     {
-        if (batch.Processes is { Count: > 0 })
+        if (batch.Processes is { Count: > 0 } procs)
         {
-            _pendingProcessCount += batch.Processes.Count;
+            _pendingProcessCount += procs.Count;
+            for (int i = 0; i < procs.Count; i++)
+            {
+                TelemetryProcessRecord proc = procs[i];
+                TrackWorkloadLifetime(proc);
+                string imgName = TrustDampingPolicy.ExtractFileName(proc.ImagePath ?? proc.ImageName);
+                ProcessTrustSnapshot? trust = proc.ProcessId > 0
+                    ? _processTrustTable.TryGetProcessTrust(proc.ProcessId, proc.ProcessStartKey)
+                    : null;
+                bool isVerifiedBrowser = IsBrowserActorProcess(imgName, trust);
+                if (!isVerifiedBrowser)
+                {
+                    _pendingNewNonBrowserProcesses++;
+                }
+
+                bool isUntrustedOrLolBin = TrustDampingPolicy.IsLolBin(imgName)
+                    || (trust is not null
+                        && (trust.IsLolBin
+                            || trust.IsMixedTrustLineage
+                            || trust.Anomalies != HostAuthenticodeAnomalies.None
+                            || trust.TrustTier is ImageSignatureTrustTier.Unsigned
+                                or ImageSignatureTrustTier.UntrustedRoot
+                                or ImageSignatureTrustTier.Tampered
+                                or ImageSignatureTrustTier.Revoked));
+                if (isUntrustedOrLolBin)
+                {
+                    _pendingNewUntrustedOrLolBinProcesses++;
+                }
+            }
         }
 
         if (batch.Files is { Count: > 0 } files)
         {
             for (int i = 0; i < files.Count; i++)
             {
-                if (!string.Equals(files[i].Action, "Read", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(files[i].Action, "Closed", StringComparison.OrdinalIgnoreCase))
+                TelemetryFileEvent f = files[i];
+                if (string.Equals(f.Action, "Read", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(f.Action, "Closed", StringComparison.OrdinalIgnoreCase))
                 {
-                    _pendingFileMutationCount++;
+                    continue;
+                }
+
+                _pendingFileMutationCount++;
+                if (!IsBrowserOrTempCachePath(f.Path))
+                {
+                    _pendingNewNonCacheFileMutations++;
+                }
+
+                string ext = Path.GetExtension(f.Path ?? string.Empty);
+                if (ext.Length > 0 && s_executableDropExtensions.Contains(ext))
+                {
+                    _pendingNewExecutableDrops++;
                 }
             }
         }
@@ -1438,6 +1907,7 @@ internal sealed partial class SandboxDetectionPipeline
                 if (reg[i].IsPersistence)
                 {
                     _pendingRegistryPersistenceCount++;
+                    _pendingNewPersistenceWrites++;
                 }
             }
         }
@@ -1446,13 +1916,22 @@ internal sealed partial class SandboxDetectionPipeline
         {
             for (int i = 0; i < net.Count; i++)
             {
-                if (net[i].IsBlocked)
+                TelemetryNetworkEvent n = net[i];
+                if (n.IsBlocked)
                 {
                     _pendingBlockedNetworkCount++;
+                    _pendingNewBlockedNetworkEvents++;
                 }
                 else
                 {
                     _pendingNetworkExternalCount++;
+                    ProcessTrustSnapshot? netProcTrust = n.ProcessId > 0
+                        ? _processTrustTable.TryGetProcessTrust(n.ProcessId, n.ProcessStartKey)
+                        : null;
+                    if (!IsBrowserActorProcess(n.ProcessName, netProcTrust))
+                    {
+                        _pendingNewNonBrowserExternalEndpoints++;
+                    }
                 }
             }
         }
@@ -1464,6 +1943,7 @@ internal sealed partial class SandboxDetectionPipeline
                 if (apis[i].CallerTrustTier >= 2u || apis[i].Flags != 0u)
                 {
                     _pendingApiSuspiciousCount++;
+                    _pendingNewApiSuspiciousEvents++;
                 }
             }
         }
@@ -1475,6 +1955,40 @@ internal sealed partial class SandboxDetectionPipeline
                 if (signals[i].Severity >= TelemetrySignalSeverity.High)
                 {
                     _pendingSignalHighCriticalCount++;
+                }
+            }
+        }
+
+        if (batch.StructuredEtwEvents is { Count: > 0 } structuredEtw)
+        {
+            for (int i = 0; i < structuredEtw.Count; i++)
+            {
+                TelemetryStructuredEtwEvent etw = structuredEtw[i];
+                if (etw.Kind is TelemetryStructuredEtwKind.ServiceEvent
+                    or TelemetryStructuredEtwKind.TaskEvent
+                    or TelemetryStructuredEtwKind.WmiSubscription
+                    or TelemetryStructuredEtwKind.BitsNotify)
+                {
+                    _pendingNewPersistenceWrites++;
+                }
+                else if (etw.Kind == TelemetryStructuredEtwKind.BitsTransfer)
+                {
+                    _pendingNewExecutableDrops++;
+                    _pendingNewNonBrowserExternalEndpoints++;
+                }
+            }
+        }
+
+        if (batch.ScriptBlobs is { Count: > 0 } scriptBlobs)
+        {
+            _pendingNewScriptOrAmsiEvents += scriptBlobs.Count;
+            for (int i = 0; i < scriptBlobs.Count; i++)
+            {
+                IReadOnlyList<string> tokens = DetectionEventAdapter.ExtractScriptZone2Tokens(scriptBlobs[i].Content);
+                for (int t = 0; t < tokens.Count; t++)
+                {
+                    string safeToken = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(tokens[t]);
+                    AddBoundedUniqueZone2Item(_zone2ScriptTokens, safeToken, maxChars: 120);
                 }
             }
         }
@@ -1494,7 +2008,11 @@ internal sealed partial class SandboxDetectionPipeline
         DateTimeOffset timestampUtc,
         string? leadActor,
         int leadPid,
-        bool isStrong)
+        bool isStrong,
+        IReadOnlyList<string>? evidenceSummaries = null,
+        string? groupTitle = null,
+        string? benignContext = null,
+        string? maliciousContext = null)
     {
         DateTimeOffset normalizedTs = timestampUtc == default ? DateTimeOffset.UtcNow : timestampUtc.ToUniversalTime();
         if (_sessionFindings.TryGetValue(findingId, out DetectionFindingDto? existing))
@@ -1514,11 +2032,18 @@ internal sealed partial class SandboxDetectionPipeline
                 LeadActor = !string.IsNullOrWhiteSpace(leadActor) ? leadActor : existing.LeadActor,
                 LeadPid = leadPid > 0 ? leadPid : existing.LeadPid,
                 IsStrong = existing.IsStrong || isStrong,
+                EvidenceSummaries = MergeEvidenceSummaries(existing.EvidenceSummaries, evidenceSummaries),
+                GroupTitle = !string.IsNullOrWhiteSpace(groupTitle) ? groupTitle : existing.GroupTitle,
+                BenignContext = !string.IsNullOrWhiteSpace(benignContext) ? benignContext : existing.BenignContext,
+                MaliciousContext = !string.IsNullOrWhiteSpace(maliciousContext) ? maliciousContext : existing.MaliciousContext,
             };
             _sessionFindings[findingId] = updated;
             return updated;
         }
 
+        IReadOnlyList<string>? boundedEvidence = evidenceSummaries is { Count: > 0 }
+            ? MergeEvidenceSummaries(null, evidenceSummaries)
+            : null;
         var created = new DetectionFindingDto(
             FindingId: findingId,
             BootSeq: _bootSeq,
@@ -1536,9 +2061,52 @@ internal sealed partial class SandboxDetectionPipeline
             LastUtc: normalizedTs,
             LeadActor: leadActor,
             LeadPid: Math.Max(0, leadPid),
-            IsStrong: isStrong);
+            IsStrong: isStrong,
+            EvidenceSummaries: boundedEvidence,
+            GroupTitle: groupTitle,
+            BenignContext: benignContext,
+            MaliciousContext: maliciousContext);
+        if (_sessionFindings.Count >= MaxSessionFindings)
+        {
+            EvictLowestPrioritySessionFinding();
+        }
+
         _sessionFindings[findingId] = created;
         return created;
+    }
+
+    private void EvictLowestPrioritySessionFinding()
+    {
+        string? victimId = null;
+        TelemetrySignalSeverity victimSeverity = TelemetrySignalSeverity.Critical;
+        bool victimHostVerified = true;
+        DateTimeOffset victimLastUtc = DateTimeOffset.MaxValue;
+
+        foreach (KeyValuePair<string, DetectionFindingDto> pair in _sessionFindings)
+        {
+            DetectionFindingDto candidate = pair.Value;
+            bool candHostVerified = candidate.TrustLevel == TelemetryTrustLevel.HostVerified;
+
+            bool isBetterVictim = victimId is null
+                || (victimHostVerified && !candHostVerified)
+                || (victimHostVerified == candHostVerified && candidate.Severity < victimSeverity)
+                || (victimHostVerified == candHostVerified
+                    && candidate.Severity == victimSeverity
+                    && candidate.LastUtc < victimLastUtc);
+            if (isBetterVictim)
+            {
+                victimId = pair.Key;
+                victimSeverity = candidate.Severity;
+                victimHostVerified = candHostVerified;
+                victimLastUtc = candidate.LastUtc;
+            }
+        }
+
+        if (victimId is not null)
+        {
+            _ = _sessionFindings.Remove(victimId);
+            _ = _sessionJuliusFindings.Remove(victimId);
+        }
     }
 
     private static bool IsHostSignalCoveredByAstaMatches(
@@ -1552,23 +2120,27 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        string? expectedRuleId = mappedSignalCode switch
+        // Check ALL matched rules' CoversHostSignals first so multiple host-integrity rules
+        // covering the same signal code (e.g. ShellcodeStaticPrimitives) all suppress fallback duplicates.
+        foreach (string matchedRuleId in matchedHostSignalRuleIds)
         {
-            "HostNetworkMismatch" or "VpnTrafficMismatch" or "UnreportedGuestConnection" =>
-                "Specific.HostVerified.NetworkMismatch",
-            "GuestAgentDiskTampered" or "GuestAgentBinaryModified" or "HookDllTampered" =>
-                "Specific.HostVerified.AgentBinaryTampered",
-            "DnsTunnelingBlocked" or "HostNetworkMismatchTampering" or "HostWfpBlockedExfil"
-                or "WfpBlockedExfilAttempt" or "WfpIsolationBreachAttempt" =>
-                "Specific.HostVerified.WfpIsolationBypassAttempt",
-            "HostUnmappedPeDetected" or "PeMemoryUnmapperMaliciousPayload" or "ReflectivePeExtracted" =>
-                "Specific.HostVerified.UnmappedPeMemoryPayload",
-            _ => null,
-        };
+            if (RuleCatalogMetadata.TryGet(matchedRuleId, out RuleCatalogEntry? entry)
+                && entry?.CoversHostSignals is { Count: > 0 } covered)
+            {
+                for (int i = 0; i < covered.Count; i++)
+                {
+                    if (string.Equals(covered[i], mappedSignalCode, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
 
-        if (expectedRuleId is not null)
+        if (RuleCatalogMetadata.TryGetHostSignalRule(mappedSignalCode, out RuleCatalogEntry? expectedEntry)
+            && expectedEntry is not null)
         {
-            return matchedHostSignalRuleIds.Contains(expectedRuleId);
+            return matchedHostSignalRuleIds.Contains(expectedEntry.RuleId);
         }
 
         return candidateCount == 1 && anyHostSignalMatched;
@@ -1619,6 +2191,11 @@ internal sealed partial class SandboxDetectionPipeline
     {
         if (!_processRollups.TryGetValue(instanceKey, out ProcessRollupAccumulator? acc))
         {
+            if (_processRollups.Count >= MaxProcessRollups)
+            {
+                EvictLowPriorityProcessRollups();
+            }
+
             acc = new ProcessRollupAccumulator();
             _processRollups[instanceKey] = acc;
         }
@@ -1639,6 +2216,28 @@ internal sealed partial class SandboxDetectionPipeline
         dirtyKeys.Add(instanceKey);
     }
 
+    private void EvictLowPriorityProcessRollups()
+    {
+        const int BatchSize = 128;
+        var candidates = new List<(string Key, TelemetrySignalSeverity Sev, int Count)>(_processRollups.Count);
+        foreach (KeyValuePair<string, ProcessRollupAccumulator> pair in _processRollups)
+        {
+            candidates.Add((pair.Key, pair.Value.MaxSeverity, pair.Value.TotalCount));
+        }
+
+        candidates.Sort(static (a, b) =>
+        {
+            int sevCmp = a.Sev.CompareTo(b.Sev);
+            return sevCmp != 0 ? sevCmp : a.Count.CompareTo(b.Count);
+        });
+
+        int toRemove = Math.Min(BatchSize, candidates.Count);
+        for (int i = 0; i < toRemove; i++)
+        {
+            _ = _processRollups.Remove(candidates[i].Key);
+        }
+    }
+
     private void ResetPendingSliceAccumulators()
     {
         _pendingSliceFindings.Clear();
@@ -1651,11 +2250,1096 @@ internal sealed partial class SandboxDetectionPipeline
         _pendingBlockedNetworkCount = 0;
         _pendingApiSuspiciousCount = 0;
         _pendingSignalHighCriticalCount = 0;
+        _pendingNewUntrustedOrLolBinProcesses = 0;
+        _pendingNewNonBrowserProcesses = 0;
+        _pendingNewExecutableDrops = 0;
+        _pendingNewPersistenceWrites = 0;
+        _pendingNewNonBrowserExternalEndpoints = 0;
+        _pendingNewBlockedNetworkEvents = 0;
+        _pendingNewScriptOrAmsiEvents = 0;
+        _pendingNewApiSuspiciousEvents = 0;
+        _pendingNewNonCacheFileMutations = 0;
+        _pendingNewFindingOccurrences = 0;
+        _pendingHostEgressDeltaBytes = 0L;
+        _pendingHostEgressSubstantive = false;
         _pendingHasHostVerifiedTamper = false;
         _pendingHasHighSeverityHit = false;
         _pendingIsPartial = false;
         _pendingIsCriticalPartial = false;
         _pendingGapReason = null;
+    }
+
+    private double ComputeActiveDeltaSinceLastSlice(long nowMonoTimestamp)
+    {
+        if (!_lastActiveSliceTimestamp.HasValue)
+        {
+            return 0.0;
+        }
+
+        double rawDelta = Stopwatch.GetElapsedTime(_lastActiveSliceTimestamp.Value, nowMonoTimestamp).TotalSeconds;
+        return double.IsFinite(rawDelta) ? Math.Clamp(rawDelta, 0.0, MaxActiveStepPerBatchSeconds) : 0.0;
+    }
+
+    private bool HasPendingSemanticDeltaActivity() =>
+        _pendingNewUntrustedOrLolBinProcesses > 0
+        || _pendingNewNonBrowserProcesses > 0
+        || _pendingNewExecutableDrops > 0
+        || _pendingNewPersistenceWrites > 0
+        || _pendingNewNonBrowserExternalEndpoints > 0
+        || _pendingNewBlockedNetworkEvents > 0
+        || _pendingNewScriptOrAmsiEvents > 0
+        || _pendingNewApiSuspiciousEvents > 0
+        || _pendingNewNonCacheFileMutations > 0
+        || _pendingNewFindingOccurrences > 0;
+
+    private bool IsEarlyBaselineSubstantiveFlushDue(double activeDeltaSinceLastSlice)
+    {
+        if (_juliusState.HasCompletedEarlyBaseline)
+        {
+            return false;
+        }
+
+        bool hasSubstantiveWork = _pendingSliceFindings.Count > 0
+            || _pendingApiSuspiciousCount > 0
+            || _pendingRegistryPersistenceCount > 0
+            || _pendingNetworkExternalCount > 0
+            || _pendingBlockedNetworkCount > 0
+            || _pendingHasHostVerifiedTamper
+            || _pendingHostEgressSubstantive
+            || _pendingNewUntrustedOrLolBinProcesses > 0
+            || _pendingNewExecutableDrops > 0
+            || _pendingNewPersistenceWrites > 0
+            || _pendingNewNonBrowserExternalEndpoints > 0
+            || _pendingNewScriptOrAmsiEvents > 0;
+        if (!hasSubstantiveWork)
+        {
+            return false;
+        }
+
+        double projectedElapsed = _juliusState.ActiveElapsedSec + activeDeltaSinceLastSlice;
+        return projectedElapsed >= EarlyBaselineFlushSeconds
+            && (_nextSliceIndex == 0 || activeDeltaSinceLastSlice >= EarlyBaselineFlushSeconds);
+    }
+
+    private long PruneAndComputeHcnEgressRolling60s(DateTimeOffset nowUtc)
+    {
+        DateTimeOffset ts = nowUtc == default ? DateTimeOffset.UtcNow : nowUtc.ToUniversalTime();
+        while (_hcnEgressWindow.Count > 0)
+        {
+            (DateTimeOffset oldestTs, long _) = _hcnEgressWindow.Peek();
+            if ((ts - oldestTs) > s_hcnEgressRollingWindow || oldestTs > ts)
+            {
+                _ = _hcnEgressWindow.Dequeue();
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        long rolling60s = 0L;
+        foreach ((DateTimeOffset _, long bytes) in _hcnEgressWindow)
+        {
+            rolling60s = checked(rolling60s + bytes);
+        }
+
+        _lastHcnEgressRolling60sBytes = rolling60s;
+        return rolling60s;
+    }
+
+    private JuliusSemanticDeltaSummary BuildPendingSemanticDeltaSummary(DateTimeOffset nowUtc) =>
+        new(
+            NewUntrustedOrLolBinProcesses: _pendingNewUntrustedOrLolBinProcesses,
+            NewNonBrowserProcesses: _pendingNewNonBrowserProcesses,
+            NewExecutableDrops: _pendingNewExecutableDrops,
+            NewPersistenceWrites: _pendingNewPersistenceWrites,
+            NewNonBrowserExternalEndpoints: _pendingNewNonBrowserExternalEndpoints,
+            NewBlockedNetworkEvents: _pendingNewBlockedNetworkEvents,
+            NewScriptOrAmsiEvents: _pendingNewScriptOrAmsiEvents,
+            NewApiSuspiciousEvents: _pendingNewApiSuspiciousEvents,
+            NewNonCacheFileMutations: _pendingNewNonCacheFileMutations,
+            NewFindingOccurrences: _pendingNewFindingOccurrences,
+            HostEgressBytesInLast60s: PruneAndComputeHcnEgressRolling60s(nowUtc));
+
+    private void TrackWorkloadLifetime(TelemetryProcessRecord proc)
+    {
+        if (proc.ProcessId <= 4)
+        {
+            return;
+        }
+
+        string leaf = TrustDampingPolicy.ExtractFileName(proc.ImagePath ?? proc.ImageName);
+        if (string.Equals(leaf, "Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(leaf, "hev-socks5-tunnel.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        bool isAlive = proc.IsAlive && !proc.ExitedAtUtc.HasValue;
+        DateTimeOffset? exitUtc = proc.ExitedAtUtc?.ToUniversalTime();
+        (int Pid, ulong StartKey) key = (proc.ProcessId, proc.ProcessStartKey);
+        if (_trackedWorkloads.Count >= MaxTrackedWorkloads && !_trackedWorkloads.ContainsKey(key))
+        {
+            // Evict expired/oldest exited processes first, and only if still at hard capacity
+            // evict a bounded batch of oldest live start keys so memory stays strictly O(1).
+            PruneTrackedWorkloadsForCapacity(DateTimeOffset.UtcNow);
+        }
+
+        _trackedWorkloads[key] = new TrackedWorkloadLifetime(isAlive, exitUtc);
+    }
+
+    private void PruneTrackedWorkloadsForCapacity(DateTimeOffset nowUtc)
+    {
+        List<(int Pid, ulong StartKey)>? expiredExited = null;
+        List<((int Pid, ulong StartKey) Key, DateTimeOffset ExitedAtUtc)>? recentExited = null;
+
+        foreach (KeyValuePair<(int Pid, ulong StartKey), TrackedWorkloadLifetime> kv in _trackedWorkloads)
+        {
+            if (kv.Value.IsAlive)
+            {
+                continue;
+            }
+
+            DateTimeOffset exitedAt = kv.Value.ExitedAtUtc ?? DateTimeOffset.MinValue;
+            if (nowUtc - exitedAt > s_recentWorkloadExitWindow)
+            {
+                expiredExited ??= [];
+                expiredExited.Add(kv.Key);
+            }
+            else
+            {
+                recentExited ??= [];
+                recentExited.Add((kv.Key, exitedAt));
+            }
+        }
+
+        if (expiredExited is { Count: > 0 })
+        {
+            for (int i = 0; i < expiredExited.Count; i++)
+            {
+                _trackedWorkloads.Remove(expiredExited[i]);
+            }
+
+            if (_trackedWorkloads.Count < MaxTrackedWorkloads)
+            {
+                return;
+            }
+        }
+
+        if (recentExited is { Count: > 0 })
+        {
+            recentExited.Sort(static (a, b) => a.ExitedAtUtc.CompareTo(b.ExitedAtUtc));
+            int removeCount = Math.Min(TrackedWorkloadEvictBatch, recentExited.Count);
+            for (int i = 0; i < removeCount; i++)
+            {
+                _trackedWorkloads.Remove(recentExited[i].Key);
+            }
+
+            if (_trackedWorkloads.Count < MaxTrackedWorkloads)
+            {
+                return;
+            }
+        }
+
+        // All remaining entries are live: evict a bounded batch of the oldest live start keys
+        // so sustained 1,024+ live-process fork storms cannot cause unbounded growth or O(N) churn.
+        if (_trackedWorkloads.Count >= MaxTrackedWorkloads)
+        {
+            var liveKeys = new List<(int Pid, ulong StartKey)>(_trackedWorkloads.Count);
+            foreach ((int Pid, ulong StartKey) k in _trackedWorkloads.Keys)
+            {
+                liveKeys.Add(k);
+            }
+
+            liveKeys.Sort(static (a, b) =>
+            {
+                int skCmp = a.StartKey.CompareTo(b.StartKey);
+                return skCmp != 0 ? skCmp : a.Pid.CompareTo(b.Pid);
+            });
+
+            int removeCount = Math.Min(TrackedWorkloadEvictBatch, liveKeys.Count);
+            for (int i = 0; i < removeCount; i++)
+            {
+                _trackedWorkloads.Remove(liveKeys[i]);
+            }
+        }
+    }
+
+    private bool HasActiveTrackedUserWorkloadAt(DateTimeOffset nowUtc)
+    {
+        if (_trackedWorkloads.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (TrackedWorkloadLifetime life in _trackedWorkloads.Values)
+        {
+            if (life.IsAlive)
+            {
+                return true;
+            }
+
+            if (life.ExitedAtUtc.HasValue)
+            {
+                TimeSpan sinceExit = nowUtc - life.ExitedAtUtc.Value;
+                if (sinceExit >= TimeSpan.FromSeconds(-5) && sinceExit <= s_recentWorkloadExitWindow)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void IndexBatchEventsForEvidenceAndZone2(
+        List<OpenEvent> events,
+        ref Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq,
+        ref Dictionary<(string EventName, int Pid), OpenEvent>? batchZeroSeqEvents,
+        ref HashSet<long>? unbackedApiSequences)
+    {
+        for (int i = 0; i < events.Count; i++)
+        {
+            OpenEvent ev = events[i];
+            if (ev.Event == "api.call"
+                && ev.Sequence > 0
+                && ev.Fields.TryGetValue("trust", out string? trustToken)
+                && string.Equals(trustToken, "other", StringComparison.Ordinal))
+            {
+                unbackedApiSequences ??= [];
+                unbackedApiSequences.Add(ev.Sequence);
+            }
+
+            if (ev.Sequence > 0)
+            {
+                bool isSignal = string.Equals(ev.Event, "api.signal", StringComparison.Ordinal);
+                (bool IsSignal, long Sequence) seqKey = (isSignal, ev.Sequence);
+                batchEventsBySeq ??= new Dictionary<(bool IsSignal, long Sequence), OpenEvent>(Math.Min(events.Count, 1024));
+                batchEventsBySeq[seqKey] = ev;
+                StoreRecentRawEventBySequence(seqKey, ev);
+            }
+            else
+            {
+                batchZeroSeqEvents ??= [];
+                batchZeroSeqEvents[(ev.Event, ev.ProcessId)] = ev;
+            }
+
+            if (ev.Event == "process.start" && ev.ProcessId > 0)
+            {
+                RecordProcessStartRingEntry(ev);
+            }
+
+            RecordEventIntoZone2ActivityBuckets(ev);
+        }
+    }
+
+    private void StoreRecentRawEventBySequence((bool IsSignal, long Sequence) key, OpenEvent ev)
+    {
+        if (!_recentRawEventsBySeq.ContainsKey(key))
+        {
+            while (_redactedEventSeqOrder.Count >= MaxRedactedEventRingEntries)
+            {
+                (bool IsSignal, long Sequence) evicted = _redactedEventSeqOrder.Dequeue();
+                _ = _recentRawEventsBySeq.Remove(evicted);
+                _ = _redactedEventSummariesBySeq.Remove(evicted);
+            }
+
+            _redactedEventSeqOrder.Enqueue(key);
+        }
+        else
+        {
+            _ = _redactedEventSummariesBySeq.Remove(key);
+        }
+
+        _recentRawEventsBySeq[key] = ev;
+    }
+
+    private string? ResolveLazyRedactedSnippet(
+        bool isSignal,
+        long sequence,
+        Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq)
+    {
+        (bool IsSignal, long Sequence) key = (isSignal, sequence);
+        if (_redactedEventSummariesBySeq.TryGetValue(key, out string? cached))
+        {
+            return cached;
+        }
+
+        OpenEvent? rawEvent = null;
+        if (batchEventsBySeq is not null && batchEventsBySeq.TryGetValue(key, out OpenEvent? batchEv))
+        {
+            rawEvent = batchEv;
+        }
+        else if (_recentRawEventsBySeq.TryGetValue(key, out OpenEvent? ringEv))
+        {
+            rawEvent = ringEv;
+        }
+
+        if (rawEvent is null)
+        {
+            return null;
+        }
+
+        string formatted = FormatRedactedEventSnippet(rawEvent);
+        if (formatted.Length > 0 && _recentRawEventsBySeq.ContainsKey(key))
+        {
+            _redactedEventSummariesBySeq[key] = formatted;
+        }
+
+        return formatted.Length > 0 ? formatted : null;
+    }
+
+    private void RecordProcessStartRingEntry(OpenEvent ev)
+    {
+        ev.Fields.TryGetValue("process", out string? rawProc);
+        ev.Fields.TryGetValue("imagePath", out string? rawPath);
+        ev.Fields.TryGetValue("commandLine", out string? rawCmd);
+
+        ProcessTreeResolution tree = _adapter.ResolveTreeGroup(ev.ProcessId, ev.ProcessStartKey, ev.TrustLevel);
+        string procName = TelemetryContextRedactor.RedactAndSanitizeForZone2(
+            !string.IsNullOrWhiteSpace(rawProc) ? rawProc : tree.LeadActor,
+            maxChars: 48,
+            _mappedHostPathPrefixes,
+            useHeadTailTruncation: false,
+            _contextRedactor);
+        if (procName.Length == 0)
+        {
+            procName = string.Create(CultureInfo.InvariantCulture, $"pid-{ev.ProcessId}");
+        }
+
+        string dirBucket = ClassifyDirectoryBucket(rawPath);
+        string? redactedCmd = !string.IsNullOrWhiteSpace(rawCmd)
+            ? TelemetryContextRedactor.RedactAndSanitizeForZone2(
+                rawCmd,
+                maxChars: 160,
+                _mappedHostPathPrefixes,
+                useHeadTailTruncation: true,
+                _contextRedactor)
+            : null;
+        if (redactedCmd is { Length: 0 })
+        {
+            redactedCmd = null;
+        }
+
+        ProcessTrustSnapshot? trust = _processTrustTable.TryGetProcessTrust(ev.ProcessId, ev.ProcessStartKey);
+        bool isBrowser = IsBrowserActorProcess(procName, trust);
+        bool isUntrustedOrLolBin = TrustDampingPolicy.IsLolBin(procName)
+            || (trust is not null && (trust.IsLolBin || trust.IsMixedTrustLineage || !trust.SignatureValid));
+
+        (int Pid, ulong StartKey) key = (ev.ProcessId, ev.ProcessStartKey);
+        if (_processStartRingByKey.TryGetValue(key, out RedactedProcessStartEntry existingEntry))
+        {
+            redactedCmd ??= existingEntry.RedactedCommandLine;
+        }
+        else
+        {
+            while (_processStartRingOrder.Count >= MaxProcessStartRingEntries)
+            {
+                (int Pid, ulong StartKey) oldest = _processStartRingOrder.Dequeue();
+                _ = _processStartRingByKey.Remove(oldest);
+                if (oldest.StartKey != 0UL)
+                {
+                    _ = _processStartRingByStartKey.Remove(oldest.StartKey);
+                }
+            }
+
+            _processStartRingOrder.Enqueue(key);
+        }
+
+        var entry = new RedactedProcessStartEntry(
+            ProcessId: ev.ProcessId,
+            ProcessStartKey: ev.ProcessStartKey,
+            ParentProcessId: ev.ParentProcessId,
+            ClusterId: tree.ExecutionTreeGroup,
+            ProcessName: procName,
+            DirBucket: dirBucket,
+            RedactedCommandLine: redactedCmd,
+            IsBrowser: isBrowser,
+            IsUntrustedOrLolBin: isUntrustedOrLolBin);
+        _processStartRingByKey[key] = entry;
+        if (ev.ProcessStartKey != 0UL)
+        {
+            _processStartRingByStartKey[ev.ProcessStartKey] = key;
+        }
+    }
+
+    private string FormatRedactedEventSnippet(OpenEvent ev)
+    {
+        string Redact(string? raw, int maxChars = 110) =>
+            TelemetryContextRedactor.RedactAndSanitizeForZone2(
+                raw,
+                maxChars,
+                _mappedHostPathPrefixes,
+                useHeadTailTruncation: true,
+                _contextRedactor);
+
+        IReadOnlyDictionary<string, string> f = ev.Fields;
+        string rawSummary;
+        switch (ev.Event)
+        {
+            case "process.start":
+            {
+                f.TryGetValue("process", out string? proc);
+                f.TryGetValue("commandLine", out string? cmd);
+                rawSummary = !string.IsNullOrWhiteSpace(cmd)
+                    ? $"proc:{proc ?? "unknown"} cmd={cmd}"
+                    : $"proc:{proc ?? "unknown"}";
+                break;
+            }
+
+            case "file.create":
+            case "file.write":
+            case "file.delete":
+            case "file.read":
+            case "disk.file":
+            {
+                f.TryGetValue("path", out string? path);
+                rawSummary = $"{ev.Event}:{path}";
+                break;
+            }
+
+            case "file.rename":
+            {
+                f.TryGetValue("oldPath", out string? oldPath);
+                f.TryGetValue("path", out string? newPath);
+                rawSummary = !string.IsNullOrWhiteSpace(oldPath)
+                    ? $"file.rename:{oldPath}->{newPath}"
+                    : $"file.rename:{newPath}";
+                break;
+            }
+
+            case "registry.set":
+            case "registry.delete":
+            case "registry.createKey":
+            case "registry.deleteKey":
+            case "disk.registry":
+            {
+                f.TryGetValue("key", out string? key);
+                f.TryGetValue("value", out string? val);
+                f.TryGetValue("data", out string? data);
+                rawSummary = !string.IsNullOrWhiteSpace(val)
+                    ? (!string.IsNullOrWhiteSpace(data) ? $"{ev.Event}:{key}\\{val}={data}" : $"{ev.Event}:{key}\\{val}")
+                    : $"{ev.Event}:{key}";
+                break;
+            }
+
+            case "network.observe":
+            {
+                f.TryGetValue("protocol", out string? proto);
+                f.TryGetValue("domain", out string? domain);
+                f.TryGetValue("endpoint", out string? ep);
+                ushort port = f.TryGetValue("port", out string? portStr)
+                    && ushort.TryParse(portStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort p)
+                    ? p
+                    : (ushort)0;
+                bool blocked = f.TryGetValue("blocked", out string? blk) && string.Equals(blk, "true", StringComparison.Ordinal);
+                string sanitizedDest = TelemetryContextRedactor.SanitizeNetworkDestinationForZone2(
+                    !string.IsNullOrWhiteSpace(domain) ? domain : ep,
+                    port,
+                    blocked,
+                    _mappedHostPathPrefixes,
+                    _contextRedactor);
+                return blocked ? $"net:{proto ?? "TCP"} {sanitizedDest} [blocked]" : $"net:{proto ?? "TCP"} {sanitizedDest}";
+            }
+
+            case "dns.query":
+            {
+                f.TryGetValue("domain", out string? domain);
+                f.TryGetValue("dnsQueryType", out string? qtype);
+                string safeDomain = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(domain);
+                rawSummary = !string.IsNullOrWhiteSpace(qtype) ? $"dns:{safeDomain} qtype={qtype}" : $"dns:{safeDomain}";
+                break;
+            }
+
+            case "api.call":
+            case "api.signal":
+            {
+                f.TryGetValue("api", out string? api);
+                string? rawRemoteUrl = f.GetValueOrDefault("remoteUrl");
+                string? sanitizedUrl = !string.IsNullOrWhiteSpace(rawRemoteUrl)
+                    ? TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(rawRemoteUrl)
+                    : null;
+                string? rawDomain = f.GetValueOrDefault("domain");
+                string? sanitizedDomain = !string.IsNullOrWhiteSpace(rawDomain)
+                    ? TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(rawDomain)
+                    : null;
+                string? argHint = f.GetValueOrDefault("path")
+                    ?? sanitizedUrl
+                    ?? sanitizedDomain
+                    ?? f.GetValueOrDefault("pipeName")
+                    ?? f.GetValueOrDefault("driverName")
+                    ?? f.GetValueOrDefault("serviceName")
+                    ?? f.GetValueOrDefault("module")
+                    ?? f.GetValueOrDefault("clsid")
+                    ?? f.GetValueOrDefault("privilegeName")
+                    ?? f.GetValueOrDefault("hookType")
+                    ?? f.GetValueOrDefault("tag");
+                rawSummary = !string.IsNullOrWhiteSpace(argHint) ? $"api:{api} ({argHint})" : $"api:{api}";
+                break;
+            }
+
+            case "script.observe":
+            {
+                f.TryGetValue("scriptKind", out string? kind);
+                f.TryGetValue("contentTags", out string? tags);
+                f.TryGetValue("path", out string? path);
+                rawSummary = !string.IsNullOrWhiteSpace(tags)
+                    ? $"script({kind ?? "script"}):tags={tags}"
+                    : $"script({kind ?? "script"}):{path ?? "inline"}";
+                break;
+            }
+
+            case "wmi.query":
+            case "wmi.exec":
+            case "wmi.subscription":
+            {
+                f.TryGetValue("wmiClass", out string? cls);
+                f.TryGetValue("commandLine", out string? cmd);
+                f.TryGetValue("wmiQuery", out string? q);
+                rawSummary = $"{ev.Event}:{cls} {cmd ?? q}".Trim();
+                break;
+            }
+
+            case "service.event":
+            {
+                f.TryGetValue("action", out string? act);
+                f.TryGetValue("serviceName", out string? svc);
+                f.TryGetValue("imagePath", out string? img);
+                rawSummary = $"svc({act}):{svc} {img}".Trim();
+                break;
+            }
+
+            case "task.event":
+            {
+                f.TryGetValue("action", out string? act);
+                f.TryGetValue("taskName", out string? task);
+                f.TryGetValue("commandLine", out string? cmd);
+                rawSummary = $"task({act}):{task} {cmd}".Trim();
+                break;
+            }
+
+            case "process.access":
+            case "thread.context":
+            {
+                f.TryGetValue("action", out string? act);
+                f.TryGetValue("targetProcess", out string? target);
+                f.TryGetValue("accessMask", out string? mask);
+                rawSummary = $"{ev.Event}({act}):{target} {mask}".Trim();
+                break;
+            }
+
+            case "bits.event":
+            {
+                f.TryGetValue("action", out string? act);
+                f.TryGetValue("remoteUrl", out string? url);
+                f.TryGetValue("localPath", out string? local);
+                string safeUrl = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(url);
+                rawSummary = $"bits({act}):{safeUrl}->{local}";
+                break;
+            }
+
+            case "object.create":
+            {
+                f.TryGetValue("kind", out string? kind);
+                f.TryGetValue("pipeName", out string? pipe);
+                f.TryGetValue("name", out string? name);
+                rawSummary = $"obj({kind}):{pipe ?? name}";
+                break;
+            }
+
+            case "module.load":
+            {
+                f.TryGetValue("path", out string? path);
+                rawSummary = $"mod:{path}";
+                break;
+            }
+
+            case "host.signal":
+            {
+                f.TryGetValue("signal", out string? sig);
+                f.TryGetValue("summary", out string? sum);
+                rawSummary = !string.IsNullOrWhiteSpace(sum) ? $"host:{sig} {sum}" : $"host:{sig}";
+                break;
+            }
+
+            default:
+                return string.Empty;
+        }
+
+        return Redact(rawSummary, maxChars: 136);
+    }
+
+    private void RecordEventIntoZone2ActivityBuckets(OpenEvent ev)
+    {
+        IReadOnlyDictionary<string, string> f = ev.Fields;
+        switch (ev.Event)
+        {
+            case "network.observe":
+            {
+                f.TryGetValue("domain", out string? domain);
+                f.TryGetValue("endpoint", out string? ep);
+                if (string.IsNullOrWhiteSpace(domain) && string.IsNullOrWhiteSpace(ep))
+                {
+                    break;
+                }
+
+                ushort port = f.TryGetValue("port", out string? portStr)
+                    && ushort.TryParse(portStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort p)
+                    ? p
+                    : (ushort)0;
+                bool blocked = f.TryGetValue("blocked", out string? blk) && string.Equals(blk, "true", StringComparison.Ordinal);
+                string formatted = TelemetryContextRedactor.SanitizeNetworkDestinationForZone2(
+                    !string.IsNullOrWhiteSpace(domain) ? domain : ep,
+                    port,
+                    blocked,
+                    _mappedHostPathPrefixes,
+                    _contextRedactor);
+                AddBoundedUniqueZone2Item(_zone2NetworkEndpoints, formatted, maxChars: 72);
+                break;
+            }
+
+            case "dns.query":
+            {
+                if (f.TryGetValue("domain", out string? domain) && !string.IsNullOrWhiteSpace(domain))
+                {
+                    string safeDns = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts("dns:" + domain);
+                    AddBoundedUniqueZone2Item(_zone2NetworkEndpoints, safeDns, maxChars: 72);
+                }
+
+                break;
+            }
+
+            case "file.read":
+            {
+                if (f.TryGetValue("path", out string? readPath)
+                    && !string.IsNullOrWhiteSpace(readPath)
+                    && IsSensitiveZone2ReadPath(readPath))
+                {
+                    AddBoundedUniqueZone2Item(_zone2NotableFiles, "read:" + readPath, maxChars: 136);
+                }
+
+                break;
+            }
+
+            case "file.create":
+            case "file.write":
+            case "file.rename":
+            case "disk.file":
+            {
+                if (f.TryGetValue("path", out string? path) && !string.IsNullOrWhiteSpace(path))
+                {
+                    string ext = Path.GetExtension(path);
+                    bool notable = (ext.Length > 0 && s_executableDropExtensions.Contains(ext))
+                        || path.Contains(@"\Startup\", StringComparison.OrdinalIgnoreCase)
+                        || path.Contains(@"\System32\Tasks\", StringComparison.OrdinalIgnoreCase)
+                        || (f.TryGetValue("isPeHeader", out string? pe) && string.Equals(pe, "true", StringComparison.Ordinal));
+                    if (notable)
+                    {
+                        AddBoundedUniqueZone2Item(_zone2NotableFiles, path, maxChars: 136);
+                    }
+
+                    if (path.Contains(@"\Startup\", StringComparison.OrdinalIgnoreCase)
+                        || path.Contains(@"\System32\Tasks\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddBoundedUniqueZone2Item(_zone2PersistenceWrites, "file:" + path, maxChars: 136);
+                    }
+                }
+
+                break;
+            }
+
+            case "registry.set":
+            case "disk.registry":
+            {
+                if (f.TryGetValue("isPersistence", out string? persist)
+                    && string.Equals(persist, "true", StringComparison.Ordinal)
+                    && f.TryGetValue("key", out string? key))
+                {
+                    f.TryGetValue("value", out string? val);
+                    AddBoundedUniqueZone2Item(
+                        _zone2PersistenceWrites,
+                        !string.IsNullOrWhiteSpace(val) ? $"reg:{key}\\{val}" : $"reg:{key}",
+                        maxChars: 136);
+                }
+
+                break;
+            }
+
+            case "service.event":
+            {
+                if (f.TryGetValue("serviceName", out string? svc) && !string.IsNullOrWhiteSpace(svc))
+                {
+                    f.TryGetValue("imagePath", out string? img);
+                    AddBoundedUniqueZone2Item(
+                        _zone2PersistenceWrites,
+                        !string.IsNullOrWhiteSpace(img) ? $"svc:{svc}={img}" : $"svc:{svc}",
+                        maxChars: 136);
+                }
+
+                break;
+            }
+
+            case "task.event":
+            {
+                if (f.TryGetValue("taskName", out string? task) && !string.IsNullOrWhiteSpace(task))
+                {
+                    f.TryGetValue("commandLine", out string? cmd);
+                    AddBoundedUniqueZone2Item(
+                        _zone2PersistenceWrites,
+                        !string.IsNullOrWhiteSpace(cmd) ? $"task:{task}={cmd}" : $"task:{task}",
+                        maxChars: 136);
+                }
+
+                break;
+            }
+
+            case "wmi.subscription":
+            {
+                if (f.TryGetValue("wmiClass", out string? cls) && !string.IsNullOrWhiteSpace(cls))
+                {
+                    AddBoundedUniqueZone2Item(_zone2PersistenceWrites, "wmi:" + cls, maxChars: 136);
+                }
+
+                break;
+            }
+
+            case "bits.event":
+            {
+                f.TryGetValue("remoteUrl", out string? url);
+                f.TryGetValue("localPath", out string? local);
+                if (!string.IsNullOrWhiteSpace(url))
+                {
+                    string safeBits = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts("bits:" + url);
+                    AddBoundedUniqueZone2Item(_zone2NetworkEndpoints, safeBits, maxChars: 72);
+                }
+
+                if (!string.IsNullOrWhiteSpace(local))
+                {
+                    AddBoundedUniqueZone2Item(_zone2NotableFiles, "bits:" + local, maxChars: 136);
+                }
+
+                break;
+            }
+
+            case "script.observe":
+            {
+                if (f.TryGetValue("contentTags", out string? tags) && !string.IsNullOrWhiteSpace(tags))
+                {
+                    AddBoundedUniqueZone2Item(_zone2ScriptTokens, "tags:" + tags, maxChars: 120);
+                }
+
+                break;
+            }
+        }
+    }
+
+    private static bool IsSensitiveZone2ReadPath(string path) =>
+        path.Contains(@"\.ssh\", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\.aws\", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\.kube\", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\Login Data", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\Local State", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\Cookies", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("password", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("wallet", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("seed_phrase", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("recovery", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".kdbx", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".pem", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".ppk", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".ovpn", StringComparison.OrdinalIgnoreCase);
+
+    private void AddBoundedUniqueZone2Item(List<string> bucket, string rawValue, int maxChars)
+    {
+        string clean = TelemetryContextRedactor.RedactAndSanitizeForZone2(
+            rawValue,
+            maxChars,
+            _mappedHostPathPrefixes,
+            useHeadTailTruncation: true,
+            _contextRedactor);
+        if (clean.Length == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < bucket.Count; i++)
+        {
+            if (string.Equals(bucket[i], clean, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        if (bucket.Count >= MaxZone2ActivityItemsPerBucket)
+        {
+            bucket.RemoveAt(0);
+        }
+
+        bucket.Add(clean);
+    }
+
+    private bool IsMatchUnbackedApiCaller(OpenMatch match, HashSet<long>? unbackedApiSequences)
+    {
+        if (unbackedApiSequences is null || unbackedApiSequences.Count == 0)
+        {
+            return false;
+        }
+
+        // api.signal uses an independent 1-based sequence counter; never match it against api.call sequences.
+        bool isSignalMatch = string.Equals(match.Hit.Event, "api.signal", StringComparison.Ordinal);
+        if (!isSignalMatch && match.Hit.Sequence > 0 && unbackedApiSequences.Contains(match.Hit.Sequence))
+        {
+            return true;
+        }
+
+        if (match.Hit.ActivitySequences is { Length: > 0 } seqs)
+        {
+            for (int i = 0; i < seqs.Length; i++)
+            {
+                if (unbackedApiSequences.Contains(seqs[i]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private List<string>? ResolveEvidenceSnippetsForMatch(
+        OpenMatch match,
+        ulong resolvedStartKey,
+        Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq,
+        Dictionary<(string EventName, int Pid), OpenEvent>? batchZeroSeqEvents)
+    {
+        List<string>? snippets = null;
+
+        void AddSnippet(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return;
+            }
+
+            snippets ??= new List<string>(3);
+            if (snippets.Count >= 3 || snippets.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            snippets.Add(candidate);
+        }
+
+        // 1. Cross-batch / multi-step sequence and activityGraph evidence via ActivitySequences (O(1) lazy redaction).
+        if (match.Hit.ActivitySequences is { Length: > 0 } activitySeqs)
+        {
+            for (int i = 0; i < activitySeqs.Length; i++)
+            {
+                long seq = activitySeqs[i];
+                if (seq > 0)
+                {
+                    AddSnippet(
+                        ResolveLazyRedactedSnippet(isSignal: false, seq, batchEventsBySeq)
+                        ?? ResolveLazyRedactedSnippet(isSignal: true, seq, batchEventsBySeq));
+                }
+            }
+        }
+
+        // 2. Process-graph evidence via GraphProcessStartKeys (O(1) lookup in 256-entry process.start ring).
+        if (match.Hit.GraphProcessStartKeys is { Count: > 0 } graphKeys)
+        {
+            for (int i = 0; i < graphKeys.Count; i++)
+            {
+                ulong key = graphKeys[i];
+                if (key != 0UL
+                    && _processStartRingByStartKey.TryGetValue(key, out (int Pid, ulong StartKey) procKey)
+                    && _processStartRingByKey.TryGetValue(procKey, out RedactedProcessStartEntry procEntry))
+                {
+                    string procSnippet = !string.IsNullOrWhiteSpace(procEntry.RedactedCommandLine)
+                        ? $"proc:{procEntry.ProcessName} cmd={procEntry.RedactedCommandLine}"
+                        : $"proc:{procEntry.ProcessName} ({procEntry.DirBucket})";
+                    AddSnippet(procSnippet);
+                }
+            }
+        }
+
+        // 3. Single-event sequenced match lookup (O(1) lazy redaction, isolated by api.signal vs operation namespace).
+        bool isSignalDirect = string.Equals(match.Hit.Event, "api.signal", StringComparison.Ordinal);
+        if (match.Hit.Sequence > 0)
+        {
+            AddSnippet(ResolveLazyRedactedSnippet(isSignalDirect, match.Hit.Sequence, batchEventsBySeq));
+        }
+
+        // 4. Fallback for Sequence == 0 events (process.start, host.signal, disk.file, disk.registry, host network).
+        if ((snippets is null || snippets.Count == 0)
+            && batchZeroSeqEvents is not null
+            && batchZeroSeqEvents.TryGetValue((match.Hit.Event, match.ProcessId), out OpenEvent? zeroSeqEvent))
+        {
+            AddSnippet(FormatRedactedEventSnippet(zeroSeqEvent));
+        }
+
+        if ((snippets is null || snippets.Count == 0)
+            && match.ProcessId > 0
+            && resolvedStartKey != 0UL
+            && _processStartRingByKey.TryGetValue((match.ProcessId, resolvedStartKey), out RedactedProcessStartEntry fallbackProc))
+        {
+            string procSnippet = !string.IsNullOrWhiteSpace(fallbackProc.RedactedCommandLine)
+                ? $"proc:{fallbackProc.ProcessName} cmd={fallbackProc.RedactedCommandLine}"
+                : $"proc:{fallbackProc.ProcessName} ({fallbackProc.DirBucket})";
+            AddSnippet(procSnippet);
+        }
+
+        return snippets;
+    }
+
+    private static IReadOnlyList<string>? MergeEvidenceSummaries(
+        IReadOnlyList<string>? existing,
+        IReadOnlyList<string>? incoming)
+    {
+        if (incoming is null or { Count: 0 })
+        {
+            return existing;
+        }
+
+        var merged = existing is { Count: > 0 }
+            ? new List<string>(Math.Min(MaxEvidenceSnippetsPerFinding, existing.Count + incoming.Count))
+            : new List<string>(Math.Min(MaxEvidenceSnippetsPerFinding, incoming.Count));
+
+        if (existing is { Count: > 0 })
+        {
+            for (int i = 0; i < existing.Count && merged.Count < MaxEvidenceSnippetsPerFinding; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(existing[i]))
+                {
+                    merged.Add(existing[i]);
+                }
+            }
+        }
+
+        for (int i = 0; i < incoming.Count && merged.Count < MaxEvidenceSnippetsPerFinding; i++)
+        {
+            string candidate = incoming[i];
+            if (!string.IsNullOrWhiteSpace(candidate)
+                && !merged.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            {
+                merged.Add(candidate);
+            }
+        }
+
+        return merged.Count > 0 ? merged : existing;
+    }
+
+    private JuliusUntrustedContextDigest? BuildZone2UntrustedContextDigest(string? worstClusterId)
+    {
+        var procEntries = new List<JuliusUntrustedProcessEntry>(Math.Min(16, _processStartRingByKey.Count));
+        if (_processStartRingByKey.Count > 0)
+        {
+            var orderedProcs = new List<RedactedProcessStartEntry>(_processStartRingByKey.Values);
+            orderedProcs.Sort((a, b) =>
+            {
+                bool aWorst = !string.IsNullOrEmpty(worstClusterId)
+                    && string.Equals(a.ClusterId, worstClusterId, StringComparison.Ordinal);
+                bool bWorst = !string.IsNullOrEmpty(worstClusterId)
+                    && string.Equals(b.ClusterId, worstClusterId, StringComparison.Ordinal);
+                if (aWorst != bWorst)
+                {
+                    return bWorst.CompareTo(aWorst);
+                }
+
+                if (a.IsUntrustedOrLolBin != b.IsUntrustedOrLolBin)
+                {
+                    return b.IsUntrustedOrLolBin.CompareTo(a.IsUntrustedOrLolBin);
+                }
+
+                if (a.IsBrowser != b.IsBrowser)
+                {
+                    return a.IsBrowser.CompareTo(b.IsBrowser);
+                }
+
+                bool aHasCmd = !string.IsNullOrWhiteSpace(a.RedactedCommandLine);
+                bool bHasCmd = !string.IsNullOrWhiteSpace(b.RedactedCommandLine);
+                if (aHasCmd != bHasCmd)
+                {
+                    return bHasCmd.CompareTo(aHasCmd);
+                }
+
+                return b.ProcessId.CompareTo(a.ProcessId);
+            });
+
+            for (int i = 0; i < orderedProcs.Count && procEntries.Count < 16; i++)
+            {
+                RedactedProcessStartEntry p = orderedProcs[i];
+                procEntries.Add(new JuliusUntrustedProcessEntry(
+                    ProcessId: p.ProcessId,
+                    ParentProcessId: p.ParentProcessId,
+                    ClusterId: p.ClusterId,
+                    ProcessName: p.ProcessName,
+                    DirBucket: p.DirBucket,
+                    CommandLineSnippet: p.RedactedCommandLine));
+            }
+        }
+
+        var ruleEvidence = new List<JuliusUntrustedRuleEvidenceEntry>(16);
+        if (_sessionFindings.Count > 0)
+        {
+            var orderedFindings = new List<DetectionFindingDto>(_sessionFindings.Values);
+            orderedFindings.Sort(static (a, b) =>
+            {
+                int cmp = b.Severity.CompareTo(a.Severity);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+
+                cmp = b.IsStrong.CompareTo(a.IsStrong);
+                return cmp != 0 ? cmp : b.Occurrences.CompareTo(a.Occurrences);
+            });
+
+            for (int i = 0; i < orderedFindings.Count && ruleEvidence.Count < 16; i++)
+            {
+                DetectionFindingDto f = orderedFindings[i];
+                if (f.EvidenceSummaries is { Count: > 0 } evList)
+                {
+                    string safeRuleId = f.Layer == CoreAstaRuleLayer.Custom ? "custom.rule" : f.RuleId;
+                    ruleEvidence.Add(new JuliusUntrustedRuleEvidenceEntry(
+                        RuleId: safeRuleId,
+                        ClusterId: f.ExecutionTreeGroup,
+                        EvidenceSnippets: evList));
+                }
+            }
+        }
+
+        if (procEntries.Count == 0
+            && ruleEvidence.Count == 0
+            && _zone2NetworkEndpoints.Count == 0
+            && _zone2NotableFiles.Count == 0
+            && _zone2PersistenceWrites.Count == 0
+            && _zone2ScriptTokens.Count == 0)
+        {
+            return null;
+        }
+
+        return new JuliusUntrustedContextDigest(
+            Processes: procEntries,
+            RuleEvidence: ruleEvidence,
+            NetworkEndpoints: _zone2NetworkEndpoints.Count > 0 ? [.. _zone2NetworkEndpoints] : null,
+            NotableFiles: _zone2NotableFiles.Count > 0 ? [.. _zone2NotableFiles] : null,
+            PersistenceWrites: _zone2PersistenceWrites.Count > 0 ? [.. _zone2PersistenceWrites] : null,
+            ScriptTokens: _zone2ScriptTokens.Count > 0 ? [.. _zone2ScriptTokens] : null);
+    }
+
+    private static bool IsBrowserOrTempCachePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        return path.Contains(@"\Cache\", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"\Code Cache\", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"\GPUCache\", StringComparison.OrdinalIgnoreCase)
+            || path.Contains(@"\cache2\", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
     }
 
     private static IReadOnlyList<string> UnionAttckIds(
@@ -1808,6 +3492,17 @@ internal sealed partial class SandboxDetectionPipeline
         IReadOnlyList<string>? attckIds = entry is { AttackIds.Count: > 0 }
             ? entry.AttackIds
             : fallbackAttckIds;
+        string? primaryTactic = entry?.PrimaryTactic
+            ?? (attckIds is { Count: > 0 } ? RuleCatalogMetadata.ResolveAttackTactic(attckIds[0]) : null);
+        string? ruleRole = entry is not null
+            ? (entry.Role == RuleRole.Profile ? "BenignProfile" : "Observation")
+            : null;
+        int? hardCeilingCap = coreLayer != CoreAstaRuleLayer.Custom
+            && entry is not null
+            && entry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling
+            ? entry.HardCeilingCap
+            : null;
+        bool isRedline = coreLayer != CoreAstaRuleLayer.Custom && (entry?.IsRedline ?? false);
 
         return new JuliusFindingInput(
             RuleId: ruleId,
@@ -1827,7 +3522,11 @@ internal sealed partial class SandboxDetectionPipeline
             Title: title,
             BaseWeight: baseWeight,
             BenignContributions: benignContributions,
-            MaliciousContributions: maliciousContributions);
+            MaliciousContributions: maliciousContributions,
+            PrimaryTactic: primaryTactic,
+            RuleRole: ruleRole,
+            IsRedline: isRedline,
+            HardCeilingCap: hardCeilingCap);
     }
 
     private static JuliusFindingInput ConvertFindingDtoToJuliusInput(DetectionFindingDto dto)
@@ -1860,11 +3559,13 @@ internal sealed partial class SandboxDetectionPipeline
         return match.Severity switch
         {
             "malicious" => trustLevel == TelemetryTrustLevel.HostVerified
-                || match.CatalogEntry.HardCeilingCap <= JuliusScoringEngine.HardCeilingKillChain
+                || match.CatalogEntry.HardCeilingCap <= JuliusScoringEngine.HardCeilingPhase34Corroborated
                     ? TelemetrySignalSeverity.Critical
                     : TelemetrySignalSeverity.High,
-            "suspicious" => match.Layer is MatcherAstaRuleLayer.Specific or MatcherAstaRuleLayer.ApiHook
-                || match.CatalogEntry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling
+            "suspicious" => !match.CatalogEntry.IsLowConfidenceNoise
+                && (match.Layer == MatcherAstaRuleLayer.Specific
+                    || match.CatalogEntry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling
+                    || (match.Layer == MatcherAstaRuleLayer.ApiHook && match.CatalogEntry.IsStrong))
                     ? TelemetrySignalSeverity.High
                     : TelemetrySignalSeverity.Medium,
             _ => TelemetrySignalSeverity.Info,

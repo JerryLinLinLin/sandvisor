@@ -1,0 +1,2695 @@
+{
+  "locale": "ja-JP",
+  "packs": {
+    "benign-profiles": {
+      "name": "良性ワークロードプロファイル",
+      "description": "正規のインストーラー、アップデーター、ブラウザー、開発ツール、ユーティリティ、オフィスソフトの活動を識別する情報プロファイル。"
+    },
+    "windows-baseline": {
+      "name": "Windows 挙動ベースライン検出",
+      "description": "永続化、サービス・タスク操作、LOLBin、スクリプト、WMI、偵察バースト、セキュリティ設定改ざん、DLL ハイジャックを検出します。"
+    },
+    "threat-behaviors": {
+      "name": "脅威挙動インジケーター検出",
+      "description": "ランサムウェア、認証情報・Kerberos 攻撃、マイニング、ワーム・SMB 横展開、C2・DNS トンネリング・データ持ち出し、Office マクロ、ブラウザー悪用、未署名ドライバーを検出します。"
+    },
+    "api-hooks": {
+      "name": "深層ユーザーモード API・フック検出",
+      "description": "プロセス内 API フックとランタイム信号により、インジェクション、解析回避、AMSI/ETW 改ざん、トークン悪用、名前付きパイプ、隠密通信を検出します。"
+    },
+    "kill-chains": {
+      "name": "多段階キルチェーン検出",
+      "description": "認証情報窃取、ランサムウェア、注入、マイニング、横展開、バックドアを複数イベント相関とアクティビティグラフで高精度に検出します。"
+    },
+    "host-integrity": {
+      "name": "ホスト検証済み整合性・オフライン差分",
+      "description": "ホスト側で検証された WFP/VPN 隔離警告、サンドボックス監視エージェント改ざん、未マップメモリ PE 抽出、オフライン VHDX・レジストリ差分、署名異常を検出します。"
+    }
+  },
+  "groups": {
+    "SV.Benign.Installer.Engine": {
+      "groupTitle": "ソフトウェアインストーラー実行",
+      "benignContext": "デスクトップソフトの導入時に標準インストール基盤が展開とセットアップを行います。",
+      "maliciousContext": "正規インストーラーを装って不正ペイロードを同梱する手口にも悪用される場合があります。"
+    },
+    "SV.Benign.Installer.Registration": {
+      "groupTitle": "アプリケーション導入登録",
+      "benignContext": "正規インストーラーは Program Files への配置、スタートメニュー作成、アンインストール情報やサービスの登録を行います。",
+      "maliciousContext": "永続化を図るマルウェアが正規導入を装って登録先を悪用するケースもあります。"
+    },
+    "SV.Benign.Updater.Activity": {
+      "groupTitle": "ソフトウェア更新およびパッケージ保守",
+      "benignContext": "OS やアプリのアップデーターは定期的に更新マニフェストを確認し、新しいビルドを適用します。",
+      "maliciousContext": "更新設定の改ざんやアップデーター名の偽装が外向き通信の隠蔽に使われることがあります。"
+    },
+    "SV.Benign.Browser.Engine": {
+      "groupTitle": "Web ブラウザー実行時の活動",
+      "benignContext": "最新のブラウザーはマルチプロセス描画、プロファイルキャッシュ更新、一時ダウンロード拡張子の作成を行います。",
+      "maliciousContext": "不正拡張機能や乗っ取りが発生した場合、異常な子プロセス起動を伴うことがあります。"
+    },
+    "SV.Benign.Browser.Config": {
+      "groupTitle": "ブラウザー統合および設定",
+      "benignContext": "ブラウザーや Web 連携アプリは URL プロトコル、プロキシ設定、添付ポリシー、補助拡張を登録します。",
+      "maliciousContext": "アドウェアや中間者ツールが同意なくプロキシやハンドラーを書き換える場合があります。"
+    },
+    "SV.Benign.Developer.Toolchain": {
+      "groupTitle": "ソフトウェア開発ツールチェーン",
+      "benignContext": "開発者は日常的にコンパイラー、ビルドツール、パッケージ管理、バージョン管理、IDE を実行します。",
+      "maliciousContext": "環境寄生型攻撃で標準の csc.exe や msbuild.exe がペイロード生成に悪用されることがあります。"
+    },
+    "SV.Benign.Developer.Workspace": {
+      "groupTitle": "開発ワークスペースと診断設定",
+      "benignContext": "開発環境ではビルド成果物の出力、ローカルダンプ設定、スクリプト設定、ローカル Web 管理が行われます。",
+      "maliciousContext": "未信頼バイナリと組み合わせてプロファイラー変数やスクリプト設定が悪用される場合があります。"
+    },
+    "SV.Benign.Utility.DesktopTools": {
+      "groupTitle": "デスクトップユーティリティアプリ",
+      "benignContext": "日常的な Windows ツールには圧縮展開、ファイル検索、メディア再生、テキスト編集、PDF 閲覧、システム監視が含まれます。",
+      "maliciousContext": "正規ツール自体が悪用されることは稀ですが、改ざん配布版に不正処理が同梱される場合があります。"
+    },
+    "SV.Benign.Utility.Operations": {
+      "groupTitle": "一般的なユーティリティのファイル・システム操作",
+      "benignContext": "ツール類は一時展開、JSON/INI 設定保存、ローカルキャッシュ更新、ハードウェアや表示情報の照会を日常的に行います。",
+      "maliciousContext": "単独のハードウェア照会や一時展開は無害ですが、解析回避や不正ペイロードを伴う場合は注意が必要です。"
+    },
+    "SV.Benign.Office.Suite": {
+      "groupTitle": "オフィス文書の編集と印刷",
+      "benignContext": "オフィススイートはロックファイル（~$*）作成、一時ファイル経由の安全な保存、履歴更新、印刷スプールを行います。",
+      "maliciousContext": "悪性文書は通常の編集と異なり、スクリプトやシェルの起動、外部テンプレート取得を伴います。"
+    },
+    "SV.Persist.Autostart.HighRisk": {
+      "groupTitle": "高リスクなログオン・自動起動永続化",
+      "benignContext": "企業ポリシーや旧管理スクリプトが使うこともありますが、通常インストーラーは標準 Run キーを使います。",
+      "maliciousContext": "ポリシー Run・Winlogon Load・Active Setup・RunOnceEx・スタートアップリネーム等で永続化を図ります。"
+    },
+    "SV.Persist.Logon.Hijack": {
+      "groupTitle": "Winlogon シェル・通知・ログオン乗っ取り",
+      "benignContext": "キオスク端末や特殊管理エージェント以外が Winlogon 構成を書き換えることは稀です。",
+      "maliciousContext": "Winlogon Shell・Userinit・Notify・スクリーンセーバーの改ざんでログオン毎の潜伏実行を実現します。"
+    },
+    "SV.Persist.Boot.Hijack": {
+      "groupTitle": "ブート・Session Manager・SafeBoot 改ざん",
+      "benignContext": "ディスク暗号化やシステム修復ツールが BootExecute や BCD を変更する場合があります。",
+      "maliciousContext": "BootExecute・SubSystems・SafeBoot・テスト署名有効化により起動初期の永続化や署名検証弱体化を図ります。"
+    },
+    "SV.Persist.Service.Suspicious": {
+      "groupTitle": "不審な Windows サービス作成・変更",
+      "benignContext": "正規インストーラーのサービスは Program Files や System32 の署名済みバイナリを指定します。",
+      "maliciousContext": "一時フォルダー・シェル・ServiceDll 乗っ取り・障害回復コマンド等を指すサービスで権限昇格・永続化を図ります。"
+    },
+    "SV.Persist.Task.Suspicious": {
+      "groupTitle": "不審なスケジュールタスク登録",
+      "benignContext": "正規アップデーターのタスクは Program Files 配下の署名済みバイナリを対象とします。",
+      "maliciousContext": "schtasks や PowerShell・XML 直接配置で一時領域やスクリプトを定期実行する永続化を仕掛けます。"
+    },
+    "SV.Persist.Auth.Intercept": {
+      "groupTitle": "LSA 認証パッケージ・資格情報プロバイダー乗っ取り",
+      "benignContext": "エンタープライズ SSO やスマートカード製品が署名済み LSA モジュールを登録する場合があります。",
+      "maliciousContext": "不正な LSA パッケージ・パスワードフィルター・Netsh ヘルパー登録により LSASS 内での永続化や平文資格情報窃取を行います。"
+    },
+    "SV.Persist.DllHijack.Registry": {
+      "groupTitle": "レジストリ経由の DLL 注入・実行乗っ取り",
+      "benignContext": "デバッガーや互換性診断ツールが IFEO や AppVerifier を構成する場合があります。",
+      "maliciousContext": "AppInit_DLLs・KnownDLLs・IFEO・SilentProcessExit・HKCU COM 乗っ取り等で正規プロセスへ不正 DLL を読み込ませます。"
+    },
+    "SV.PrivEsc.Uac.Hijack": {
+      "groupTitle": "UAC 自動昇格レジストリ・MSI ポリシー乗っ取り",
+      "benignContext": "通常アプリが HKCU の ms-settings・mscfile・sdclt や AlwaysInstallElevated を書き換えることはありません。",
+      "maliciousContext": "自動昇格バイナリのコマンド乗っ取りや高権限 MSI ポリシー悪用による典型的な UAC バイパス手法です。"
+    },
+    "SV.Persist.Handler.Hijack": {
+      "groupTitle": "ファイル関連付け・AutoRun・プロファイラー乗っ取り",
+      "benignContext": "開発環境で PowerShell プロファイルやプロファイラー設定を使う場合があります。",
+      "maliciousContext": "拡張子関連付け・システム環境変数・COR_PROFILER・CMD AutoRun・AppCertDlls を悪用して不正実行を潜伏させます。"
+    },
+    "SV.Exec.LolBin.Proxy": {
+      "groupTitle": "署名済み標準バイナリの代理実行（LOLBin）",
+      "benignContext": "管理スクリプトや旧インストーラーがローカル正規ファイルに対し rundll32 等を使う場合があります。",
+      "maliciousContext": "mshta・rundll32・regsvr32・certutil・bitsadmin・mavinject 等を悪用して制御を回避しペイロードを実行します。"
+    },
+    "SV.Exec.LolBin.LivingOffLand": {
+      "groupTitle": "補助的な環境寄生型（LOLBin）代理実行",
+      "benignContext": "開発ビルドでの msbuild 実行や管理用 forfiles 実行など正当な用途も存在します。",
+      "maliciousContext": "msbuild インラインタスク、forfiles、pcalua、wmic XSL、cmstp 等を用いて検知回避や親プロセス偽装を行います。"
+    },
+    "SV.Exec.LolBin.ScriptHost": {
+      "groupTitle": "不審なスクリプトインタープリター起動",
+      "benignContext": "管理用スクリプトが非対話オプションで PowerShell や WScript を起動する場合があります。",
+      "maliciousContext": "エンコード PowerShell・ダウンロードクレードル・一時スクリプト実行・非表示 conhost 等は典型的な展開手法です。"
+    },
+    "SV.Script.PowerShell.Malicious": {
+      "groupTitle": "悪性 PowerShell スクリプトブロック内容",
+      "benignContext": "通常の管理スクリプトに AMSI/ETW 無効化や反射ロード、過度な難読化は含まれません。",
+      "maliciousContext": "スクリプトブロック解析で AMSI/ETW 回避・反射ロード・ダウンロード実行・資格情報ダンプ・難読化を検出しました。"
+    },
+    "SV.Script.Engine.Suspicious": {
+      "groupTitle": "不審な AMSI・VBScript・JScript・HTA・バッチ内容",
+      "benignContext": "旧式の管理スクリプトが単純な WScript.Shell を呼ぶことはありますが、難読化や防御停止は含みません。",
+      "maliciousContext": "AMSI タグやスクリプト内容から ActiveX ドロッパー、HTA、キャレット難読化、Defender 無効化を検出します。"
+    },
+    "SV.Wmi.Exec.Suspicious": {
+      "groupTitle": "不審な WMI 実行・セキュリティ照会",
+      "benignContext": "企業の構成管理ツールが WMI クラスを照会する場合があります。",
+      "maliciousContext": "Win32_Process 作成、シャドウコピー削除、リモート WMI 実行、ウイルス対策製品照会に悪用されます。"
+    },
+    "SV.Wmi.Persist.Subscription": {
+      "groupTitle": "WMI 永続イベントサブスクリプション永続化",
+      "benignContext": "一般的なデスクトップ端末で正規アプリが WMI 永続コンシューマーを登録することは稀です。",
+      "maliciousContext": "__EventFilter・EventConsumer・Binding 登録によるファイルレスな SYSTEM 権限永続化を検出します。"
+    },
+    "SV.Discovery.Burst.System": {
+      "groupTitle": "システム・アカウント・ネットワーク偵察バースト",
+      "benignContext": "サポート診断スクリプトが一連の確認コマンドを実行する場合があります。",
+      "maliciousContext": "短時間での複数偵察コマンド連続実行（whoami・net・ipconfig・nltest 等）は侵害後の環境把握に特徴的です。"
+    },
+    "SV.Discovery.Wmi.Recon": {
+      "groupTitle": "仮想環境・サンドボックス検知および WMI 列挙",
+      "benignContext": "ハードウェア確認やライセンス機構が BIOS や OS 情報を WMI で参照する場合があります。",
+      "maliciousContext": "仮想環境判定やセキュリティ製品把握のために WMI クラス・VM レジストリ・ドメイン信頼関係を照会します。"
+    },
+    "SV.Defense.Defender.Tamper": {
+      "groupTitle": "Defender・SmartScreen・HVCI 防御設定の改ざん",
+      "benignContext": "通常のデスクトップアプリが Defender 除外追加、リアルタイム保護無効化、HVCI/SmartScreen 停止を行うことはありません。",
+      "maliciousContext": "ホスト側の保護機能を弱体化させ、ペイロード実行や BYOVD 攻撃の妨げを取り除きます。"
+    },
+    "SV.Defense.Logging.Tamper": {
+      "groupTitle": "イベントログ・Sysmon・ETW・監査ポリシーの妨害",
+      "benignContext": "通常アプリが wevtutil でログ消去、.evtx 削除、Sysmon/ETW や監査設定の無効化を行うことはありません。",
+      "maliciousContext": "証拠隠滅と監視妨害のためイベントログ・PowerShell ログ・ETW チャネル・監査ポリシーを無効化します。"
+    },
+    "SV.Defense.Firewall.Lockout": {
+      "groupTitle": "ファイアウォール無効化および管理ツールロックアウト",
+      "benignContext": "通常アプリがファイアウォール全体停止やタスクマネージャー・レジストリエディター無効化を行うことはありません。",
+      "maliciousContext": "バックドア通信許可のためのファイアウォール無効化や、対処妨害のための管理ツール無効化を検出します。"
+    },
+    "SV.Observe.Persistence.Info": {
+      "groupTitle": "通常の自動起動領域の変更観測（情報レベル）",
+      "benignContext": "正規アプリや同期ツール、インストーラーも Run キーやスタートアップ、タスクを作成します。",
+      "maliciousContext": "単独ではスコアに影響しませんが、他の不審挙動と併せて確認するための調査用コンテキストです。"
+    },
+    "SV.Observe.Recon.Info": {
+      "groupTitle": "一般的なシステム照会観測（情報レベル）",
+      "benignContext": "管理ツールや開発環境で whoami・ipconfig・systeminfo や URL 引数が実行されることがあります。",
+      "maliciousContext": "スコアには影響しない情報レベルの記録としてタイムライン調査に活用されます。"
+    },
+    "SV.Observe.System.Info": {
+      "groupTitle": "一般的なシステム構成変更の観測（情報レベル）",
+      "benignContext": "開発用プロキシや企業ツール、OS 更新がルート証明書・RDP・BITS・WMI ホストを操作する場合があります。",
+      "maliciousContext": "スコアに影響しない監査用記録であり、良性割引（ルート証明書追加など）は一切付与されません。"
+    },
+    "SV.Ransomware.Recovery.Command": {
+      "groupTitle": "システム復旧・バックアップ阻害コマンド",
+      "benignContext": "計画保守以外で通常アプリがシャドウコピー削除やブート復旧無効化を行うことはありません。",
+      "maliciousContext": "ランサムウェアが暗号化前にシャドウコピー・バックアップ・USN ジャーナル・復旧設定を破壊します。"
+    },
+    "SV.Ransomware.FileRate.Burst": {
+      "groupTitle": "ユーザー文書の高頻度上書き・改名・削除バースト",
+      "benignContext": "一括編集や同期クライアントが複数ファイルを触ることはありますが、既存文書の連続上書きや未知拡張子付与は稀です。",
+      "maliciousContext": "スライディングウィンドウ監視により高速・低速ランサムウェアの一括改変・暗号化拡張子付与・大量削除を検出します。"
+    },
+    "SV.Ransomware.Rename.Evasion": {
+      "groupTitle": "ランサムウェア拡張子変更・回避・サービス停止",
+      "benignContext": "アップグレード時に一部サービスを停止することはありますが、文書への暗号化拡張子付与や一斉停止は異常です。",
+      "maliciousContext": "既知ランサムウェア拡張子、.tmp/.bak 改名回避、壁紙改ざん、バックアップ/DB サービス停止を検出します。"
+    },
+    "SV.Ransomware.Note.Disk": {
+      "groupTitle": "身代金メモ配置・ワイパー・空き領域消去",
+      "benignContext": "通常アプリが複数フォルダーへ復号案内メモを配置したり cipher /w や MBR 直接アクセスを行うことはありません。",
+      "maliciousContext": "身代金メモの拡散、復元阻止のための空き領域消去、生ディスク・MBR 破壊行為を検出します。"
+    },
+    "SV.Creds.Browser.Store": {
+      "groupTitle": "非所有プロセスによるブラウザー資格情報・拡張ストア参照",
+      "benignContext": "正規ブラウザーは自身のプロファイルのみ参照し、他アプリが Login Data や key4.db を読み取ることはありません。",
+      "maliciousContext": "インフォスティーラーがパスワード・Cookie・セッション保存先を直接読み取り、ABE 機構を悪用します。"
+    },
+    "SV.Creds.Lsass.Dump": {
+      "groupTitle": "LSASS ダンプおよび SAM・NTDS ハイブ抽出",
+      "benignContext": "通常アプリが SAM 書込、LSASS メモリ読取アクセス、procdump/comsvcs/reg save による資格情報抽出を行うことはありません。",
+      "maliciousContext": "LSASS メモリ・SAM/SYSTEM/SECURITY ハイブ・NTDS.dit を標的とする高リスクな認証情報ダンプです。"
+    },
+    "SV.Creds.Secrets.Harvest": {
+      "groupTitle": "秘密鍵・DPAPI マスター鍵・ウォレット・トークン収集",
+      "benignContext": "開発ツールやウォレット・チャットアプリは自身の設定のみ参照します。",
+      "maliciousContext": "WDigest 平文有効化や DPAPI 鍵、SSH/クラウド秘密鍵、暗号資産ウォレット、チャットトークンの収集を検出します。"
+    },
+    "SV.Creds.Kerberos.Domain": {
+      "groupTitle": "Kerberos チケット悪用とオフライン認証情報取得",
+      "benignContext": "管理者が klist で確認することはありますが、SPN 大量取得やチケット抽出ツールの実行は異常です。",
+      "maliciousContext": "Kerberoasting、Rubeus 系ツール、シャドウコピー経由のハイブ参照、LSASS ダンプ出力を検出します。"
+    },
+    "SV.Miner.Activity.Strong": {
+      "groupTitle": "暗号資産マイニングの高確度兆候",
+      "benignContext": "ベンチマークや動画変換は高 CPU になってもマイナー引数・Stratum ポート・マイニングプール DNS を伴いません。",
+      "maliciousContext": "マイナー引数、Stratum 接続、プール DNS 照会、XMRig 設定配置、持続的な高 CPU 負荷から不正採掘を検出します。"
+    },
+    "SV.Miner.Activity.Info": {
+      "groupTitle": "GPU 演算・高 CPU 負荷の観測（情報レベル）",
+      "benignContext": "ゲーム、機械学習、ビルド、動画変換ツールは OpenCL/CUDA 読込や高 CPU 負荷を普通に起こします。",
+      "maliciousContext": "スコアには影響しない観測データとしてマイニングキルチェーンの相関に活用します。"
+    },
+    "SV.Worm.Smb.Spread": {
+      "groupTitle": "SMB 管理共有・LAN ワーム拡散",
+      "benignContext": "通常アプリが内部スキャン、ADMIN$/C$ への実行体配置、PsExec/Impacket 実行、リムーバブル媒体複製を行うことはありません。",
+      "maliciousContext": "内部横展開スキャン、SMB 管理共有展開、PsExec/Impacket 手法、外部メディア感染を検出します。"
+    },
+    "SV.Worm.Lateral.Exec": {
+      "groupTitle": "リモートサービス・WinRM・RDP・SSH・パイプ横展開",
+      "benignContext": "管理目的で WinRM や SSH を使う場合はありますが、サンドボックス内サンプルからの遠隔実行は極めて不審です。",
+      "maliciousContext": "リモート sc 実行、WinRM、RDP/SSH 転送、DCOM 横展開、不審な名前付きパイプ通信を検出します。"
+    },
+    "SV.C2.Channel.Abuse": {
+      "groupTitle": "隠密 C2 チャネル（Paste・Webhook・DDNS・Tor・生 IP）",
+      "benignContext": "開発用途で Gist や Webhook をテストする場合がありますが、通常アプリの挙動としては不自然です。",
+      "maliciousContext": "ペーストサイト、Discord/Telegram Webhook、DDNS、Tor、ngrok 等トンネル、DoH 回避、生 IP 非標準ポート通信を検出します。"
+    },
+    "SV.C2.Dns.Tunneling": {
+      "groupTitle": "DNS トンネリング・DGA バースト・DoH 回避",
+      "benignContext": "CDN 等が長い TXT 照会を行うことはありますが、連続する異常長サブドメインや大量 NXDOMAIN は不審です。",
+      "maliciousContext": "極長サブドメイン、TXT/NULL トンネル、NXDOMAIN バースト（DGA）、直接 UDP/53、非ブラウザー DoH を検出します。"
+    },
+    "SV.C2.Exfil.Transfer": {
+      "groupTitle": "データ一時収集・クラウド同期・CLI アップロード・共有読取",
+      "benignContext": "ユーザー操作のバックアップで curl や rclone を使う場合はありますが、未知プロセスによる実行は持ち出しの兆候です。",
+      "maliciousContext": "CLI アップロード、rclone 持ち出し、一時アーカイブ連発、非ブラウザー大量送信、ライブ共有 共有の一括読取を検出します。"
+    },
+    "SV.C2.Rmm.Tools": {
+      "groupTitle": "RMM ツールおよびリバーストンネル悪用",
+      "benignContext": "正規のサポート業務で RMM ツールや SSH 転送を使う場合もありますが、一時領域からの無断展開は高リスクです。",
+      "maliciousContext": "AnyDesk・RustDesk・ScreenConnect・chisel・frp・plink・netcat による持続的遠隔操作やトンネル構築を検出します。"
+    },
+    "SV.Office.Execution.Abuse": {
+      "groupTitle": "Office からの不審な子プロセス起動・DDE・悪用挙動",
+      "benignContext": "通常の Office 文書閲覧・編集で cmd・PowerShell・wscript・mshta・数式エディターが起動することはありません。",
+      "maliciousContext": "悪性マクロ・DDE・MSDT・数式エディター悪用によるシェル・LOLBin・WMI 起動を検出します。"
+    },
+    "SV.Office.Tamper.Persistence": {
+      "groupTitle": "Office マクロ保護弱体化とアドイン永続化",
+      "benignContext": "正規アドインは管理配布され、VBA 警告無効化や保護ビュー停止を伴いません。",
+      "maliciousContext": "マクロ保護低下、保護ビュー無効化、外部テンプレート読込、Startup/XLL/WLL・COM アドイン永続化、実行体投下を検出します。"
+    },
+    "SV.Browser.Abuse.Credential": {
+      "groupTitle": "ブラウザーデバッグ悪用・ABE 回避・強制拡張機能導入",
+      "benignContext": "開発者がテスト目的で --remote-debugging-port を使う場合はありますが、不審な起動元ではセッション窃取に使われます。",
+      "maliciousContext": "デバッグポート悪用、ヘッドレス抽出、未パック拡張読込、ExtensionInstallForcelist、ショートカット改ざんを検出します。"
+    },
+    "SV.Browser.Abuse.Session": {
+      "groupTitle": "ブラウザープロファイル窃取・なりすまし・ポリシー乗っ取り",
+      "benignContext": "正規ブラウザーは標準パスから起動し、自身のプロファイルを外部へ複製することはありません。",
+      "maliciousContext": "プロファイル複製、非標準パスでのブラウザー名偽装、プロセスアクセス、ホームページ・ポリシー改ざんを検出します。"
+    },
+    "SV.Driver.Byovd.Abuse": {
+      "groupTitle": "BYOVD 脆弱ドライバー・未署名カーネルドライバー悪用",
+      "benignContext": "古いハードウェア監視ツールが旧ドライバーを含む例はありますが、通常は脆弱ドライバーの読み込みは危険です。",
+      "maliciousContext": "既知 BYOVD 脆弱ドライバーの配置・読込、未署名ドライバー読込、一時パスからのドライバーサービス登録を検出します。"
+    },
+    "SV.Driver.Module.Anomaly": {
+      "groupTitle": "未署名 DLL サイドロードおよび不審モジュール読込",
+      "benignContext": "ポータブルアプリが自身の未署名 DLL を読み込む場合もありますが、一時領域や外部媒体からの読込は高リスクです。",
+      "maliciousContext": "Temp・AppData・Public・リムーバブル媒体からの未署名 DLL 読込やシステム DLL のバージョン低下を検出します。"
+    },
+    "SV.Hook.Inject.Signal": {
+      "groupTitle": "クロスプロセス注入シグナル",
+      "benignContext": "他プロセスへのコード書込やイメージ置換は通常デバッガーや専用プロファイラーに限られます。",
+      "maliciousContext": "フックがリモート PE 注入、ホローイング、PoolParty、ゴースティング、スレッド乗っ取りを検出しました。"
+    },
+    "SV.Hook.Integrity.Critical": {
+      "groupTitle": "監視・AMSI・ETW 整合性への重大な改ざん",
+      "benignContext": "通常アプリが AMSI/ETW 関数へのパッチ、フックリング破壊、コールバック改ざん、監視プロセス攻撃を行うことはありません。",
+      "maliciousContext": "フック・AMSI・ETW・監視エージェントを無力化しようとする明確な防御回避行為です。"
+    },
+    "SV.Hook.Integrity.Evasion": {
+      "groupTitle": "アンチデバッグ・システムコール回避・診断改ざん",
+      "benignContext": "一部の保護パッカーや DRM・アンチチートがデバッガー隠蔽や診断設定の変更を行う場合があります。",
+      "maliciousContext": "マルウェアが解析回避のためにスレッド隠蔽、コード保護変更、コールスタック偽装、トレース停止を悪用します。"
+    },
+    "SV.Hook.Recovery.Critical": {
+      "groupTitle": "プロセス内リカバリ・ジャーナル破壊フック",
+      "benignContext": "正規バックアップやディスク保守ツールが計画保守で VSS やボリューム制御 API を使う場合があります。",
+      "maliciousContext": "ランサムウェアが復旧阻止と証跡消去のため VSS 削除・USN ジャーナル削除・直接ボリューム制御を行います。"
+    },
+    "SV.Hook.Creds.Critical": {
+      "groupTitle": "LSASS ダンプおよび高権限認証情報アクセスフック",
+      "benignContext": "診断ダンプツールや権限付き管理ツールが SeDebugPrivilege 有効化や保護プロセス検査を行う場合があります。",
+      "maliciousContext": "認証情報窃取ツールが LSASS メモリ読取・MiniDumpWriteDump・特権昇格で資格情報を抽出します。"
+    },
+    "SV.Hook.Creds.Collection": {
+      "groupTitle": "ブラウザー認証情報・DPAPI・資格情報ストアフック",
+      "benignContext": "ブラウザーや同期クライアント、パスワード管理アプリは自身の DPAPI や資格情報ストアを利用します。",
+      "maliciousContext": "インフォスティーラーが DPAPI 連続復号、ABE 悪用、資格情報列挙、他ブラウザー保存先の参照を行います。"
+    },
+    "SV.Hook.Input.Surveillance": {
+      "groupTitle": "キーロガー・クリップボード監視・画面キャプチャーフック",
+      "benignContext": "ホットキー支援、リモート支援、アクセシビリティ、スクリーンショットアプリは入力フックや画面取得を行います。",
+      "maliciousContext": "スパイウェアや RAT がグローバルフック、キー状態ポーリング、クリップボード改ざん、連続画面取得を行います。"
+    },
+    "SV.Hook.Inject.Primitives": {
+      "groupTitle": "プロセス内ステルス実行・注入プリミティブフック",
+      "benignContext": "JIT エンジンやデバッガー、ファイバー利用ライブラリが VEH 登録やファイバー切替を行うことがあります。",
+      "maliciousContext": "ローダーが VEH ハードウェアブレークポイント、NtContinue 転送、ファイバー実行、TxF 取引、未マップ呼出を悪用します。"
+    },
+    "SV.Hook.PrivEsc.TokenDriver": {
+      "groupTitle": "トークン偽装・ドライバー制御・アカウント管理フック",
+      "benignContext": "管理ツールやシステムサービスはトークン調整、署名済みドライバー制御、ローカルアカウント管理を行う場合があります。",
+      "maliciousContext": "侵害後ツールがトークン偽装、パイプ偽装、ドライバー読込/解除、管理者アカウント追加で権限昇格と防御無効化を図ります。"
+    },
+    "SV.Hook.Service.AnsiPipe": {
+      "groupTitle": "サービス制御・名前付きパイプ・COM・プロセス内 WMI フック",
+      "benignContext": "インストーラーや管理クライアントは正規にサービス・名前付きパイプ・COM・WMI を利用します。",
+      "maliciousContext": "マルウェアが ANSI サービス API、C2 名前付きパイプ、昇格 COM モニカー、WbemExecMethod を悪用します。"
+    },
+    "SV.Hook.Network.Covert": {
+      "groupTitle": "隠密通信・マイニング・SMB・ダウンロード API フック",
+      "benignContext": "ブラウザーやアップデーターは通常 WinINet・WinHTTP・WebSocket・QUIC・SMB を使用します。",
+      "maliciousContext": "インプラントやワームが Stratum 送信、SMB 管理共有接続、内部スキャン、ANSI ダウンローダー、WebSocket/QUIC C2 を使用します。"
+    },
+    "SV.Hook.Ransomware.Crypto": {
+      "groupTitle": "大量暗号化・Restart Manager・破壊的ファイルフック",
+      "benignContext": "バックアップやアーカイブ、インストーラーが暗号化やロック解除（Restart Manager）、隠し属性設定を行う場合があります。",
+      "maliciousContext": "ランサムウェアが大量対称暗号化、Restart Manager 終了、隠し/システム属性悪用、連続ファイル削除を組み合わせます。"
+    },
+    "SV.Hook.Office.ScriptAmsi": {
+      "groupTitle": "Office DLL 読込・AMSI 内容・CLR・スクリプトフック",
+      "benignContext": "正規の Office アドインや .NET アプリはランタイム読込や AMSI スキャンを通過します。",
+      "maliciousContext": "悪性文書やファイルレスローダーが Office での不審 DLL 読込、高リスク AMSI タグ、メモリ展開・CLR 起動を行います。"
+    },
+    "SV.Hook.Observe.Info": {
+      "groupTitle": "情報レベルのランタイムフック観測",
+      "benignContext": "JIT コンパイラーやブラウザー、標準ツールはメモリ保護遷移やセクション参照、証明書確認を日常的に行います。",
+      "maliciousContext": "単独では悪性の根拠になりませんが、後続の攻撃チェーンと相関させる重要な観測情報となります。"
+    },
+    "SV.Chain.Stealer.BrowserHook": {
+      "groupTitle": "ブラウザー認証情報窃取キルチェーン（フック裏付け）",
+      "benignContext": "正規ブラウザーは自身のプロファイルのみ参照します。他プロセスが資格情報 DB 読取後に DPAPI 復号することはありません。",
+      "maliciousContext": "非所有プロセスによるブラウザー認証情報読取・DPAPI/NSS/ABE 復号・外部送信の一連の窃取行為です。"
+    },
+    "SV.Chain.Stealer.BrowserEtw": {
+      "groupTitle": "認証情報・ウォレット窃取キルチェーン（ETW 単独相関）",
+      "benignContext": "通常アプリが他ブラウザー認証情報や暗号資産ウォレット・チャットトークン読取直後に外部通信・一時圧縮を行うことはありません。",
+      "maliciousContext": "ユーザーモードフックを回避する Go/Rust 製スティーラーも含め、カーネル ETW の相関だけで確実に検出します。"
+    },
+    "SV.Chain.Stealer.VaultExfil": {
+      "groupTitle": "資格情報ストア・秘密鍵・トークン流出チェーン",
+      "benignContext": "正規ツール以外が Windows Vault、SSH/クラウド秘密鍵、DPAPI マスター鍵、ウォレットを読み取って外部送信することはありません。",
+      "maliciousContext": "機密ストア参照とアーカイブ化・外部送信を組み合わせた多段階の認証情報流出チェーンです。"
+    },
+    "SV.Chain.Stealer.AccessSoft": {
+      "groupTitle": "認証情報参照・クリップボード一時保存シーケンス",
+      "benignContext": "パスワード移行ツールやクリップボード支援アプリがユーザー操作で参照する場合があります。",
+      "maliciousContext": "外部送信や未信頼プロセスとの関連付けにより認証情報収集を裏付ける中信頼度チェーンです。"
+    },
+    "SV.Chain.Creds.LsassKill": {
+      "groupTitle": "LSASS・SAM ハイブダンプキルチェーン",
+      "benignContext": "通常アプリが防御妨害後に LSASS へアクセスしダンプファイルを書き出したり SAM を送信することはありません。",
+      "maliciousContext": "LSASS アクセス・防御回避・ダンプ出力またはハイブ流出を結び付けた高確度な資格情報奪取チェーンです。"
+    },
+    "SV.Chain.Creds.DumpTools": {
+      "groupTitle": "標準ツール悪用による認証情報ダンプ",
+      "benignContext": "計画保守以外で comsvcs.dll MiniDump や SAM/SYSTEM エクスポートが実行されることはありません。",
+      "maliciousContext": "comsvcs.dll、reg save、ntdsutil IFM、シャドウコピー経由のオフラインハッシュ抽出を検出します。"
+    },
+    "SV.Chain.Ransomware.Kill": {
+      "groupTitle": "ランサムウェア暗号化・復旧破壊キルチェーン",
+      "benignContext": "正規アプリがシャドウコピーや USN 削除の直後にユーザー文書を暗号化・改名・削除することはありません。",
+      "maliciousContext": "復旧阻害または暗号化 API とユーザー文書破壊・拡張子変更・身代金メモ配置を結ぶ高確度チェーンです。"
+    },
+    "SV.Chain.Ransomware.Soft": {
+      "groupTitle": "補助ランサムウェア解除・ロックアウトチェーン",
+      "benignContext": "アップデーターが Restart Manager でロック中アプリを終了する場合があります。",
+      "maliciousContext": "ロック解除後の文書上書きや身代金メモとツール無効化の連鎖でランサムウェア挙動を裏付けます。"
+    },
+    "SV.Chain.Inject.Kill": {
+      "groupTitle": "ファイルレス・リモート注入キルチェーン",
+      "benignContext": "通常アプリがエンコード PowerShell・CLR 読込・直接システムコール・VEH 等をリモート注入へ連鎖させることはありません。",
+      "maliciousContext": "回避手法とリモート書込・ホローイング・PoolParty・リモートスレッド起動を結ぶ確定的な注入チェーンです。"
+    },
+    "SV.Chain.Inject.Stage": {
+      "groupTitle": "スクリプト投下・回避ステージングチェーン",
+      "benignContext": "開発用セットアップスクリプトが一時領域へツールを配置して実行する場合があります。",
+      "maliciousContext": "旧スクリプトホスト・AMSI/ETW 回避・未マップ領域から実行ファイルを展開・起動する高リスク連鎖です。"
+    },
+    "SV.Chain.Dropper.Workflow": {
+      "groupTitle": "文書・ブラウザー・LNK マルウェア展開ワークフロー",
+      "benignContext": "Office・PDF・チャットアプリや外部メディアの LNK から難読化シェルが起動し実行体配置や永続化を行うことはありません。",
+      "maliciousContext": "初期侵入アプリから一時領域へのペイロード投下・永続化・横展開へ至る高精度ワークフローを検出します。"
+    },
+    "SV.Chain.Dropper.Soft": {
+      "groupTitle": "スクリプト起因の展開・永続化シーケンス",
+      "benignContext": "管理用 PowerShell や自動導入スクリプトが一時補助ツールやタスクを配置する場合があります。",
+      "maliciousContext": "スクリプトからの実行体配置・タスク登録・DLL サイドロードを相関させる中信頼度チェーンです。"
+    },
+    "SV.Chain.PrivEsc.Uac": {
+      "groupTitle": "UAC バイパス・トークン・サービス・BYOVD 権限昇格チェーン",
+      "benignContext": "正規アプリは UAC 同意画面を用い、ms-settings/mscfile 乗っ取りや脆弱ドライバー読込で昇格しません。",
+      "maliciousContext": "レジストリ乗っ取り＋自動昇格、トークン偽装＋プロセス起動、BYOVD による防御停止の連鎖を検出します。"
+    },
+    "SV.Chain.Miner.Kill": {
+      "groupTitle": "暗号資産マイニングキルチェーン",
+      "benignContext": "動画変換やビルドは高負荷になっても Stratum プール通信やマイニング引数を伴いません。",
+      "maliciousContext": "Stratum ポート・JSON-RPC・GPU 演算ライブラリ・プール DNS と持続的な高 CPU 負荷を相関検出します。"
+    },
+    "SV.Chain.Worm.LateralKill": {
+      "groupTitle": "SMB・WMI・認証情報利用の横展開キルチェーン",
+      "benignContext": "通常アプリが内部 LAN スキャン後に ADMIN$/C$ へ実行体を配置しリモートサービスやタスクを起動することはありません。",
+      "maliciousContext": "内部探索・SMB 管理共有展開・リモート実行・認証情報窃取後拡散を結ぶ確実な横展開チェーンです。"
+    },
+    "SV.Chain.Backdoor.Kill": {
+      "groupTitle": "バックドア・リバースシェル・防御回避 C2 チェーン",
+      "benignContext": "通常アプリが ETW 改ざん、Defender 無効化、キーロガー設置、シェルからの生ソケット通信を連鎖させることはありません。",
+      "maliciousContext": "防御無効化・リバースシェル・未マップビーコン・キーロガーと永続化・外部 C2 送信を結ぶ高精度チェーンです。"
+    },
+    "SV.Host.Network.Breach": {
+      "groupTitle": "ホスト検証済みネットワーク隔離違反",
+      "benignContext": "通常のサンドボックスアプリはサンドボックス計測の回避、クラウドメタデータ探索、ホスト側ファイアウォール違反を起こしません。",
+      "maliciousContext": "サンドボックス外部から WFP/VPN 隔離違反、内部探索、計測回避の通信を確実に裏付けます。"
+    },
+    "SV.Host.Agent.Tamper": {
+      "groupTitle": "ホスト検証済み監視エージェント改ざん",
+      "benignContext": "通常のソフトウェアがサンドボックス監視エージェントやフック通信路を変更・破壊することはありません。",
+      "maliciousContext": "解析回避のために監視基盤を無力化しようとする明確な妨害行為を示します。"
+    },
+    "SV.Host.Memory.Payload": {
+      "groupTitle": "ホスト検証済みメモリ内未マップペイロード",
+      "benignContext": "通常アプリはファイル裏付けのある実行イメージから動作し、直接システムコールや API ハッシュ探索を含む未マップ PE を展開しません。",
+      "maliciousContext": "ホスト側検査により反射ロード PE、ホローイング、高度な回避プリミティブを含むシェルコードを確認しました。"
+    },
+    "SV.Host.Disk.Ransomware": {
+      "groupTitle": "ホスト検証済みオフラインディスクランサムウェア差分",
+      "benignContext": "通常の文書編集で多数の文書ヘッダー破壊、高エントロピー化、身代金メモの一斉配置は起こりません。",
+      "maliciousContext": "サンドボックス外のオフライン VHDX 比較により改ざん不能な一括暗号化・ヘッダー破壊・大量削除を確認しました。"
+    },
+    "SV.Host.Disk.SystemTamper": {
+      "groupTitle": "ホスト検証済みシステム改ざん・偽装 PE 差分",
+      "benignContext": "Windows 更新では有効な署名と新バージョンが維持され、通常の文書や画像ファイルに PE ヘッダーは含まれません。",
+      "maliciousContext": "オフライン VHDX 検査で未署名 System32 改ざん、バージョン低下、文書偽装 PE を検出しました。"
+    },
+    "SV.Host.Disk.Persistence": {
+      "groupTitle": "ホスト検証済みオフライン永続化アーティファクト",
+      "benignContext": "通常インストーラーは未署名カーネルドライバーや高リスクな Winlogon/IFEO 乗っ取りを残しません。",
+      "maliciousContext": "オフライン VHDX とハイブ差分により再起動後も残留する永続化インプラントを確認しました。"
+    },
+    "SV.Host.Signature.Anomaly": {
+      "groupTitle": "ホスト検証済み Authenticode 署名・TOCTOU 異常",
+      "benignContext": "正規の署名済みソフトは起動から実行中までハッシュが一致し、信頼された認証局へ連鎖します。",
+      "maliciousContext": "ホスト側の独立検証により署名改ざん、実行時 TOCTOU 差し替え、不正ルート署名、失効証明書を検出しました。"
+    },
+    "HookCoincidence.Injection": {
+      "groupTitle": "バッチ横断リモートプロセス注入ペア",
+      "benignContext": "デバッガーやクラッシュ解析エージェントが別プロセスへアタッチする極めて限られたケース以外では発生しません。",
+      "maliciousContext": "他プロセスへの仮想メモリ書き込みと 500ms 以内のリモートスレッド・APC 実行を組み合わせた典型的な注入手法です。"
+    }
+  },
+  "rules": {
+    "SV.Benign.Installer.Msiexec": {
+      "title": "Windows Installer パッケージの実行",
+      "description": "ローカルの MSI/MSP パッケージをインストール・修復・更新するために msiexec.exe が起動されました。"
+    },
+    "SV.Benign.Installer.NsisUnpack": {
+      "title": "NSIS 一時展開ディレクトリへの書き込み",
+      "description": "インストーラーが標準の NSIS 一時ディレクトリ（ns*.tmp）にセットアップ資産を展開しました。"
+    },
+    "SV.Benign.Installer.InnoSetup": {
+      "title": "Inno Setup 一時ランタイムの作成",
+      "description": "インストーラーがユーザー一時フォルダーに標準の Inno Setup 一時実行ファイル（is-*.tmp）を展開しました。"
+    },
+    "SV.Benign.Installer.WixBurn": {
+      "title": "WiX Burn パッケージキャッシュへの書き込み",
+      "description": "WiX Burn ブートストラッパーが標準の Package Cache にインストール資産を配置しました。"
+    },
+    "SV.Benign.Installer.DeploymentServicing": {
+      "title": "Windows 展開・保守ツールの起動",
+      "description": "DISM や PkgMgr などの展開・保守ユーティリティが機能やパッケージ構成のため起動しました。"
+    },
+    "SV.Benign.Installer.UninstallKey": {
+      "title": "アンインストール情報のレジストリ登録",
+      "description": "プロセスが Windows の標準的なアンインストール管理キーにアプリ情報を書き込みました。"
+    },
+    "SV.Benign.Installer.StartMenuShortcut": {
+      "title": "スタートメニューショートカットの作成",
+      "description": "プロセスが Windows のスタートメニュー配下にアプリの .lnk ショートカットを作成しました。"
+    },
+    "SV.Benign.Installer.ProgramFilesWrite": {
+      "title": "Program Files へのアプリファイル配置",
+      "description": "プロセスが Program Files 配下に複数のアプリケーションファイルを配置しました。"
+    },
+    "SV.Benign.Installer.ShellIntegration": {
+      "title": "シェル拡張・コンテキストメニュー登録",
+      "description": "エクスプローラーのシェル拡張、コンテキストメニュー、または COM サーバーが登録されました。"
+    },
+    "SV.Benign.Installer.ServiceOrFirewallReg": {
+      "title": "標準ファイアウォール規則・サービス説明の登録",
+      "description": "インストーラーが通常のアプリ用ファイアウォール規則またはサービス表示情報を登録しました。"
+    },
+    "SV.Benign.Updater.WindowsUpdatePolicy": {
+      "title": "Windows Update ソース・保守ポリシーの設定",
+      "description": "Windows Update の参照先または保守構成レジストリキーが書き込まれました。"
+    },
+    "SV.Benign.Updater.AutoUpdatePolicy": {
+      "title": "自動更新スケジュールポリシーの設定",
+      "description": "自動更新の通知やインストールスケジュール設定が書き込まれました。"
+    },
+    "SV.Benign.Updater.RebootPolicy": {
+      "title": "更新再起動スケジュール状態の更新",
+      "description": "Windows Update Orchestrator が再起動待機やメンテナンス時間帯の情報を更新しました。"
+    },
+    "SV.Benign.Updater.BrowserUpdater": {
+      "title": "正規ブラウザー更新サービスの起動",
+      "description": "Google・Edge・Mozilla・Brave の公式更新ヘルパーが標準インストール先から起動しました。"
+    },
+    "SV.Benign.Updater.PackageManager": {
+      "title": "Windows パッケージマネージャーの実行",
+      "description": "WinGet・Chocolatey・Scoop が管理対象パッケージの確認・導入・更新のため実行されました。"
+    },
+    "SV.Benign.Updater.SquirrelVelopack": {
+      "title": "Squirrel / Velopack アプリ更新ツールの実行",
+      "description": "デスクトップアプリが LocalAppData 配下の Update.exe による自己更新を実行しました。"
+    },
+    "SV.Benign.Updater.StoreServicing": {
+      "title": "Microsoft Store / AppX 保守処理",
+      "description": "Windows の AppX 展開サービスまたは Store 導入エージェントが通常のパッケージ保守を行いました。"
+    },
+    "SV.Benign.Updater.SoftwareDistWrite": {
+      "title": "SoftwareDistribution キャッシュの更新",
+      "description": "システム更新サービスが Windows\\SoftwareDistribution 配下に更新データを書き込みました。"
+    },
+    "SV.Benign.Browser.ChromiumLaunch": {
+      "title": "Chromium 系ブラウザーの起動",
+      "description": "Edge・Chrome・Brave・Opera・Vivaldi が標準インストールパスから起動しました。"
+    },
+    "SV.Benign.Browser.FirefoxLaunch": {
+      "title": "Mozilla Firefox の起動",
+      "description": "Firefox が標準の Program Files インストール先から起動しました。"
+    },
+    "SV.Benign.Browser.WebView2Host": {
+      "title": "組み込み Edge WebView2 ランタイムの起動",
+      "description": "デスクトップアプリ内の Web UI 描画のため Edge WebView2 ホストが起動しました。"
+    },
+    "SV.Benign.Browser.CacheProfileWrite": {
+      "title": "ブラウザーキャッシュファイルの更新",
+      "description": "ブラウザーがプロファイル配下の HTTP・GPU・コードキャッシュを更新しました。"
+    },
+    "SV.Benign.Browser.DownloadTempSuffix": {
+      "title": "ブラウザー一時ダウンロード名の確定",
+      "description": "ブラウザーが .crdownload や .part などの一時ダウンロードファイルを最終名に変更しました。"
+    },
+    "SV.Benign.Browser.ProtocolHandler": {
+      "title": "HTTP/HTTPS プロトコルハンドラーの登録",
+      "description": "HTTP または HTTPS の URL 関連付けキーがレジストリに書き込まれました。"
+    },
+    "SV.Benign.Browser.AttachmentPolicy": {
+      "title": "添付ファイルゾーンポリシーの設定",
+      "description": "Windows 添付ファイルマネージャーのゾーン保存ポリシーが更新されました。"
+    },
+    "SV.Benign.Browser.ProxyConfig": {
+      "title": "Windows インターネットプロキシ設定の更新",
+      "description": "Windows の Internet Settings 配下のプロキシまたは自動構成設定が更新されました。"
+    },
+    "SV.Benign.Browser.HelperExtensionReg": {
+      "title": "ブラウザー補助オブジェクト・ネイティブメッセージ登録",
+      "description": "ブラウザー補助オブジェクトまたはネイティブメッセージングホストが登録されました。"
+    },
+    "SV.Benign.Developer.CompilerInvoke": {
+      "title": "言語コンパイラーの起動",
+      "description": "csc・cl・clang・gcc・rustc・go・javac などの標準コンパイラーがコード生成のため起動しました。"
+    },
+    "SV.Benign.Developer.BuildRunner": {
+      "title": "ビルドシステムの起動",
+      "description": "MSBuild・dotnet・CMake・Ninja・Gradle などのビルドツールがプロジェクト構築のため起動しました。"
+    },
+    "SV.Benign.Developer.PackageManager": {
+      "title": "開発向けパッケージマネージャーの実行",
+      "description": "npm・pip・NuGet・pnpm・yarn・uv・conda などのパッケージ管理ツールが実行されました。"
+    },
+    "SV.Benign.Developer.VersionControl": {
+      "title": "バージョン管理クライアントの実行",
+      "description": "Git・GitHub CLI・Subversion がソースリポジトリの操作・同期のため実行されました。"
+    },
+    "SV.Benign.Developer.IdeLaunch": {
+      "title": "統合開発環境（IDE）の起動",
+      "description": "Visual Studio・VS Code・JetBrains 製 IDE がサンドボックス内で起動しました。"
+    },
+    "SV.Benign.Developer.SourceArtifactWrite": {
+      "title": "コンパイル中間成果物・シンボル出力",
+      "description": ".obj・.pdb・.pyc・.class・.rlib などのビルド中間ファイルやデバッグシンボルが書き込まれました。"
+    },
+    "SV.Benign.Developer.CrashDumpConfig": {
+      "title": "ローカルクラッシュダンプ設定",
+      "description": "Windows エラー報告の LocalDumps 診断フォルダー設定が書き込まれました。"
+    },
+    "SV.Benign.Developer.ScriptPolicyWrite": {
+      "title": "PowerShell モジュールパス・実行設定の更新",
+      "description": "PowerShell のモジュール検索パスやローカル実行設定キーが更新されました。"
+    },
+    "SV.Benign.Developer.ProfilerEnvConfig": {
+      "title": "ユーザー PATH・SDK 環境変数の更新",
+      "description": "HKCU\\Environment 配下のユーザー PATH または開発 SDK 環境変数が更新されました。"
+    },
+    "SV.Benign.Developer.WebServerAdmin": {
+      "title": "ローカル開発 Web サーバーの起動",
+      "description": "Node・Python・IIS Express・appcmd などのローカル開発サーバーや管理ツールが起動しました。"
+    },
+    "SV.Benign.Utility.ArchiverTool": {
+      "title": "アーカイブ管理ツールの起動",
+      "description": "7-Zip・WinRAR・Bandizip・PeaZip などの定番圧縮展開ユーティリティが起動しました。"
+    },
+    "SV.Benign.Utility.FileManagerSearch": {
+      "title": "ファイル管理・検索ユーティリティの起動",
+      "description": "Everything・Total Commander・WizTree などのファイル検索・ディスク分析ツールが起動しました。"
+    },
+    "SV.Benign.Utility.MediaPlayerViewer": {
+      "title": "メディアプレイヤー・画像ビューアーの起動",
+      "description": "VLC・mpv・PotPlayer・foobar2000・IrfanView などのメディア再生・閲覧ツールが起動しました。"
+    },
+    "SV.Benign.Utility.TextNotesEditor": {
+      "title": "テキスト・ノートエディターの起動",
+      "description": "メモ帳・Notepad++・Sublime Text・Obsidian・Typora などのテキスト編集ツールが起動しました。"
+    },
+    "SV.Benign.Utility.PdfViewerLaunch": {
+      "title": "PDF ビューアーの起動",
+      "description": "SumatraPDF・Foxit PDF Reader・Adobe Acrobat などの PDF 閲覧アプリが起動しました。"
+    },
+    "SV.Benign.Utility.SystemUtilitySuite": {
+      "title": "システム補助・ハードウェア確認ツールの起動",
+      "description": "PowerToys・Process Explorer・HWiNFO・CPU-Z・Rufus などのシステム系ユーティリティが起動しました。"
+    },
+    "SV.Benign.Utility.ScreenshotCaptureApp": {
+      "title": "スクリーンショットツールの起動",
+      "description": "Snipping Tool・ShareX・Flameshot・Greenshot・Snipaste などの画面キャプチャーツールが起動しました。"
+    },
+    "SV.Benign.Utility.ClipboardLauncherTool": {
+      "title": "ランチャー・クリップボード管理ツールの起動",
+      "description": "Ditto・Listary・Flow Launcher・AutoHotkey などの操作支援ツールが起動しました。"
+    },
+    "SV.Benign.Utility.ArchiveExtractTemp": {
+      "title": "アーカイブツールによる一時展開",
+      "description": "正規の圧縮展開ツールが閲覧や展開のためユーザー一時フォルダーにファイルを展開しました。"
+    },
+    "SV.Benign.Utility.UserSettingsIniJson": {
+      "title": "AppData 配下へのアプリ設定保存",
+      "description": "アプリケーションが AppData 配下に設定ファイル（.ini/.json/.xml/.toml/.cfg）を保存しました。"
+    },
+    "SV.Benign.Utility.LocalAppDataCache": {
+      "title": "ローカルログ・キャッシュファイルの更新",
+      "description": "アプリケーションが LocalAppData 配下に通常の実行ログやキャッシュを書き込みました。"
+    },
+    "SV.Benign.Utility.DownloadFolderSave": {
+      "title": "ピクチャ・ビデオフォルダーへのメディア保存",
+      "description": "デスクトップアプリが画像・動画・音声ファイルをユーザーメディアフォルダーに保存しました。"
+    },
+    "SV.Benign.Utility.HardwareInfoQuery": {
+      "title": "システムツールによる WMI ハードウェア照会",
+      "description": "正規のシステムユーティリティが機器情報表示のため WMI のシステム・ハードウェアクラスを照会しました。"
+    },
+    "SV.Benign.Utility.DisplayAudioConfig": {
+      "title": "表示・テーマ・オーディオ設定の更新",
+      "description": "HKCU 配下のデスクトップテーマ、DPI スケーリング、または音声ミキサー設定が更新されました。"
+    },
+    "SV.Benign.Utility.TrayAppPrefWrite": {
+      "title": "HKCU\\Software へのアプリ設定保存",
+      "description": "デスクトップユーティリティが HKCU\\Software 配下にユーザーごとの動作設定を保存しました。"
+    },
+    "SV.Benign.Office.SuiteLaunch": {
+      "title": "Microsoft Office アプリの起動",
+      "description": "Word・Excel・PowerPoint・Outlook・OneNote がインストール先から起動しました。"
+    },
+    "SV.Benign.Office.AltSuiteLaunch": {
+      "title": "WPS Office・LibreOffice の起動",
+      "description": "オフィス文書の閲覧・編集のため WPS Office または LibreOffice が起動しました。"
+    },
+    "SV.Benign.Office.OwnerLockCreate": {
+      "title": "オフィス文書ロックファイルの作成",
+      "description": "オフィスアプリが文書を開く際に標準のロックファイル（~$* または .~lock.*）を作成しました。"
+    },
+    "SV.Benign.Office.StandardDocSave": {
+      "title": "オフィスアプリによる標準文書の保存",
+      "description": "オフィススイートが標準形式の文書（.docx/.xlsx/.pptx/.odt/.rtf 等）を保存しました。"
+    },
+    "SV.Benign.Office.AtomicTempSave": {
+      "title": "オフィス文書の一時保存リネーム",
+      "description": "オフィスアプリが一時保存ファイル（.tmp）を対象文書パスへ安全にリネームしました。"
+    },
+    "SV.Benign.Office.TemplateNormal": {
+      "title": "オフィス既定テンプレートの更新",
+      "description": "オフィスアプリがユーザー既定の Normal.dotm またはテンプレート設定を更新しました。"
+    },
+    "SV.Benign.Office.RecentDocsMru": {
+      "title": "オフィス最近使った文書履歴の更新",
+      "description": "オフィスアプリがファイル閲覧・保存後にレジストリの最近使用したファイル履歴（MRU）を更新しました。"
+    },
+    "SV.Benign.Office.PrintSpool": {
+      "title": "オフィス文書の印刷スプール作成",
+      "description": "オフィスアプリまたは印刷スプーラーが印刷ジョブ用ファイル（.spl/.shd）を作成しました。"
+    },
+    "SV.Persist.Autostart.PolicyRunKey": {
+      "title": "Explorer ポリシー自動起動（Policies\\Run）の書込",
+      "description": "Explorer\\Policies\\Run 配下にログオン時自動実行エントリが書き込まれました。"
+    },
+    "SV.Persist.Autostart.LegacyWinlogonLoad": {
+      "title": "旧式 Windows NT Load/Run 自動起動値の設定",
+      "description": "Windows NT\\CurrentVersion\\Windows の Load または Run 値が書き込まれました。"
+    },
+    "SV.Persist.Autostart.StartupScriptRename": {
+      "title": "Startup フォルダーへのスクリプト・実行体リネーム配置",
+      "description": "作成監視を避ける形でスクリプト・実行ファイルがスタートアップ配下へリネーム配置されました。"
+    },
+    "SV.Persist.Autostart.TerminalInitialProgram": {
+      "title": "Terminal Server InitialProgram の設定",
+      "description": "リモートセッション開始時に自動実行される InitialProgram が設定されました。"
+    },
+    "SV.Persist.Autostart.ActiveSetupStub": {
+      "title": "Active Setup StubPath 永続化エントリの書込",
+      "description": "ユーザーログオン時に Explorer が実行する Active Setup StubPath が書き込まれました。"
+    },
+    "SV.Persist.Autostart.RunOnceExDll": {
+      "title": "RunOnceEx DLL・コマンド自動起動の設定",
+      "description": "Explorer から直接 DLL やコマンドを実行できる RunOnceEx キーが書き込まれました。"
+    },
+    "SV.Persist.Logon.CustomShellPolicy": {
+      "title": "カスタムシェルポリシー（Policies\\System\\Shell）の書込",
+      "description": "既定デスクトップシェルを差し替える Policies\\System\\Shell が書き込まれました。"
+    },
+    "SV.Persist.Logon.WinlogonExtensions": {
+      "title": "Winlogon 拡張・ヘルパー設定の書込",
+      "description": "Winlogon の GPExtensions またはログオンヘルパー設定が書き込まれました。"
+    },
+    "SV.Persist.Logon.WinlogonNotify": {
+      "title": "Winlogon Notify 通知パッケージの登録",
+      "description": "ログオン・ログオフ時に実行される Winlogon\\Notify パッケージが書き込まれました。"
+    },
+    "SV.Persist.Logon.WinlogonUserinit": {
+      "title": "Winlogon Userinit ログオン連鎖の変更",
+      "description": "ユーザーログオン時に実行される Winlogon の Userinit 値が変更されました。"
+    },
+    "SV.Persist.Logon.WinlogonShellModify": {
+      "title": "Winlogon Shell 値の変更",
+      "description": "explorer.exe の代わりに別プログラムを起動させる Winlogon\\Shell 値が変更されました。"
+    },
+    "SV.Persist.Logon.ScreensaverHijack": {
+      "title": "スクリーンセーバー実行ファイル（SCRNSAVE.EXE）の乗っ取り",
+      "description": "アイドル時に任意プログラムを起動する SCRNSAVE.EXE 設定が変更されました。"
+    },
+    "SV.Persist.Boot.SessionManagerExec": {
+      "title": "Session Manager BootExecute の改ざん",
+      "description": "Win32 起動前にネイティブ実行される BootExecute / SetupExecute が変更されました。"
+    },
+    "SV.Persist.Boot.SessionSubsystem": {
+      "title": "Session Manager SubSystems 定義の変更",
+      "description": "Windows サブシステム起動を制御する Session Manager\\SubSystems が変更されました。"
+    },
+    "SV.Persist.Boot.VerificationProgram": {
+      "title": "BootVerificationProgram の設定",
+      "description": "起動検証時に実行される BootVerificationProgram キーが書き込まれました。"
+    },
+    "SV.Persist.Boot.SafeBootAlternateShell": {
+      "title": "SafeBoot AlternateShell の変更",
+      "description": "セーフモード起動時の代替シェル設定（SafeBoot\\AlternateShell）が変更されました。"
+    },
+    "SV.Persist.Boot.SafeBootServiceDelete": {
+      "title": "SafeBoot サービス構成の変更・削除",
+      "description": "セーフモードで稼働するサービスを制御する SafeBoot\\Minimal/Network が改変されました。"
+    },
+    "SV.Persist.Boot.BcdTestSigning": {
+      "title": "bcdedit によるテスト署名有効化・整合性検査無効化",
+      "description": "未署名ドライバー読込等を可能にする bcdedit testsigning/nointegritychecks が実行されました。"
+    },
+    "SV.Persist.Service.ScCreateCmd": {
+      "title": "sc.exe による新規 Windows サービス作成",
+      "description": "sc.exe create と binPath= 引数によるサービス作成が実行されました。"
+    },
+    "SV.Persist.Service.ScConfigBinPath": {
+      "title": "sc.exe config による既存サービス実行パスの変更",
+      "description": "既存サービスの binPath を書き換える sc.exe config が実行されました。"
+    },
+    "SV.Persist.Service.UserPathImagePath": {
+      "title": "サービス ImagePath にユーザー領域・シェルを設定",
+      "description": "サービスの ImagePath に Temp/AppData/Public または cmd/PowerShell が設定されました。"
+    },
+    "SV.Persist.Service.KernelDriverType": {
+      "title": "不審パスのカーネルドライバーサービス登録",
+      "description": "ユーザー領域や一時フォルダーの .sys を指すドライバーサービスが登録されました。"
+    },
+    "SV.Persist.Service.FailureCommand": {
+      "title": "サービス障害時回復コマンド（FailureCommand）の設定",
+      "description": "サービス異常終了時に任意コマンドを実行させる FailureCommand が設定されました。"
+    },
+    "SV.Persist.Service.ServiceDllHijack": {
+      "title": "非 System32 パスへの Svchost ServiceDll 設定",
+      "description": "svchost 経由で不正 DLL を実行させる非標準パスの ServiceDll 値が設定されました。"
+    },
+    "SV.Persist.Service.EtwSuspiciousCreate": {
+      "title": "ETW で不審パスの Windows サービス作成を検出",
+      "description": "SCM ETW がユーザー領域やスクリプト実行を含む新規サービス作成を記録しました。"
+    },
+    "SV.Persist.Task.SchtasksScript": {
+      "title": "スクリプト・LOLBin を実行する schtasks タスク作成",
+      "description": "cmd・PowerShell・mshta・wscript・rundll32 等を実行するスケジュールタスクが作成されました。"
+    },
+    "SV.Persist.Task.SchtasksTempPath": {
+      "title": "一時・ユーザー領域を標的とする schtasks タスク作成",
+      "description": "Temp・AppData・Public 配下のファイルを実行するタスクが schtasks で作成されました。"
+    },
+    "SV.Persist.Task.SchtasksSystem": {
+      "title": "SYSTEM・最高権限でのスケジュールタスク作成",
+      "description": "/ru SYSTEM や /rl HIGHEST を指定した高権限タスクが schtasks で作成されました。"
+    },
+    "SV.Persist.Task.PowerShellRegister": {
+      "title": "PowerShell コマンドレットによるタスク登録",
+      "description": "Register-ScheduledTask / New-ScheduledTaskAction によるタスク永続化が実行されました。"
+    },
+    "SV.Persist.Task.HiddenTreeRegistry": {
+      "title": "タスクスケジューラー SD 値削除によるゴーストタスク隠蔽",
+      "description": "TaskCache\\Tree の SD 値を削除してタスク一覧から隠蔽する手口を検出しました。"
+    },
+    "SV.Persist.Task.EtwSuspiciousRegister": {
+      "title": "ETW で不審なスケジュールタスク登録を検出",
+      "description": "Task Scheduler ETW がスクリプトや一時フォルダー実行を含むタスク登録を記録しました。"
+    },
+    "SV.Persist.Task.AtJobLegacy": {
+      "title": "旧式 at.exe によるスケジュール登録",
+      "description": "非推奨の at.exe を用いたスケジュール実行登録を検出しました。"
+    },
+    "SV.Persist.Auth.LsaPackages": {
+      "title": "LSA Authentication Packages の変更",
+      "description": "LSASS 内に任意 DLL を読み込ませる Authentication Packages が書き込まれました。"
+    },
+    "SV.Persist.Auth.SecurityProviders": {
+      "title": "Security Support Providers（SSP）リストの変更",
+      "description": "認証情報取得に悪用される LSA Security Packages / SecurityProviders が書き込まれました。"
+    },
+    "SV.Persist.Auth.LsaExtensions": {
+      "title": "LSA OSConfig Security Packages の書込",
+      "description": "追加の SSP を読み込む Control\\Lsa\\OSConfig\\Security Packages が変更されました。"
+    },
+    "SV.Persist.Auth.CredentialProvider": {
+      "title": "Windows 資格情報プロバイダーキーの新規登録",
+      "description": "対話ログオン時の資格情報を傍受し得る Credential Providers キーが作成されました。"
+    },
+    "SV.Persist.Auth.PasswordFilter": {
+      "title": "LSA Notification Packages（パスワードフィルター）の変更",
+      "description": "パスワード変更時の平文取得に悪用される Notification Packages が書き込まれました。"
+    },
+    "SV.Persist.Auth.NetshHelperDll": {
+      "title": "Netsh ヘルパー DLL による永続化登録",
+      "description": "netsh 実行時に任意 DLL を読み込ませる Netsh ヘルパー登録を検出しました。"
+    },
+    "SV.Persist.DllHijack.AppInitDlls": {
+      "title": "AppInit_DLLs グローバル注入設定の書込",
+      "description": "GUI プロセス全般へ任意 DLL を読み込ませる AppInit_DLLs 設定が書き込まれました。"
+    },
+    "SV.Persist.DllHijack.KnownDlls": {
+      "title": "Session Manager KnownDLLs マッピングの変更",
+      "description": "システム全体の DLL 解決先を左右する KnownDLLs キーが変更されました。"
+    },
+    "SV.Persist.DllHijack.IfeoDebugger": {
+      "title": "IFEO Debugger による実行イメージ乗っ取り",
+      "description": "Image File Execution Options の Debugger 値によるプロセス起動乗っ取りが設定されました。"
+    },
+    "SV.Persist.DllHijack.AppVerifier": {
+      "title": "Application Verifier VerifierDlls の設定",
+      "description": "IFEO 配下に VerifierDlls を設定して対象アプリへ任意 DLL を読み込ませる設定です。"
+    },
+    "SV.Persist.DllHijack.BitsNotify": {
+      "title": "BITS サービス設定・通知コマンドの改変",
+      "description": "BITS サービス構成または通知実行設定の書き換えを検出しました。"
+    },
+    "SV.Persist.DllHijack.CryptSipProvider": {
+      "title": "暗号 SIP 署名検証プロバイダーの改ざん",
+      "description": "Authenticode 検証をバイパスし得る CryptSIPDllVerifyIndirectData 設定が書き込まれました。"
+    },
+    "SV.Persist.DllHijack.ComInprocHkcu": {
+      "title": "HKCU COM InprocServer32 によるユーザー領域ハイジャック",
+      "description": "HKCU\\Software\\Classes\\CLSID の COM サーバー参照先が Temp/AppData/Public に書き換えられました。"
+    },
+    "SV.Persist.DllHijack.SilentProcessExit": {
+      "title": "SilentProcessExit MonitorProcess 永続化の設定",
+      "description": "対象プロセス終了時に別プログラムを自動起動させる SilentProcessExit が設定されました。"
+    },
+    "SV.PrivEsc.Uac.MsSettingsDelegate": {
+      "title": "ms-settings DelegateExecute の UAC バイパス改ざん",
+      "description": "fodhelper 等の UAC バイパスに使われる ms-settings\\DelegateExecute が書き込まれました。"
+    },
+    "SV.PrivEsc.Uac.MsSettingsCommand": {
+      "title": "ms-settings シェルオープンコマンドの改ざん",
+      "description": "HKCU\\Software\\Classes\\ms-settings\\Shell\\Open\\command に実行コマンドが設定されました。"
+    },
+    "SV.PrivEsc.Uac.FodhelperClassHijack": {
+      "title": "CurVer・AppX クラス乗っ取りによる UAC バイパス",
+      "description": "fodhelper・wsreset 悪用のため CurVer または AppX クラスキーが書き込まれました。"
+    },
+    "SV.PrivEsc.Uac.EventvwrMscfile": {
+      "title": "mscfile シェルコマンド乗っ取り（eventvwr UAC 回避）",
+      "description": "eventvwr.exe の自動昇格を悪用する HKCU\\Software\\Classes\\mscfile が書き込まれました。"
+    },
+    "SV.PrivEsc.Uac.SdcltFolderHijack": {
+      "title": "Folder・App Paths 乗っ取り（sdclt UAC 回避）",
+      "description": "sdclt.exe 悪用のため Folder コマンドまたは App Paths\\control.exe が書き込まれました。"
+    },
+    "SV.PrivEsc.Uac.AlwaysInstallElevated": {
+      "title": "AlwaysInstallElevated ポリシーの有効化",
+      "description": "任意の MSI を SYSTEM 権限で実行可能にする AlwaysInstallElevated=1 が設定されました。"
+    },
+    "SV.Persist.Handler.ExeAssocHijack": {
+      "title": "実行・スクリプトファイル関連付けの乗っ取り",
+      "description": "exefile・batfile・cmdfile 等の shell\\open\\command 関連付けが書き換えられました。"
+    },
+    "SV.Persist.Handler.SystemEnvHijack": {
+      "title": "重要環境変数（ComSpec/PATHEXT/windir）の改ざん",
+      "description": "実行ファイル解決や UAC バイパスに悪用される ComSpec・PATHEXT・windir が書き換えられました。"
+    },
+    "SV.Persist.Handler.CorProfilerHijack": {
+      "title": ".NET COR_PROFILER 環境変数ハイジャック",
+      "description": "全 .NET プロセス起動時に任意 DLL を読み込ませる COR_PROFILER 環境変数が設定されました。"
+    },
+    "SV.Persist.Handler.PowerShellProfile": {
+      "title": "PowerShell プロファイル（profile.ps1）への永続化書込",
+      "description": "PowerShell 起動毎に自動実行される profile.ps1 ファイルが作成・変更されました。"
+    },
+    "SV.Persist.Handler.CmdAutoRun": {
+      "title": "Command Processor AutoRun の設定",
+      "description": "cmd.exe 起動のたびに隠しコマンドを実行させる AutoRun 値が設定されました。"
+    },
+    "SV.Persist.Handler.AppCertDlls": {
+      "title": "AppCertDlls グローバルフックの登録",
+      "description": "CreateProcess 呼び出し時に任意 DLL を注入する Session Manager\\AppCertDlls が設定されました。"
+    },
+    "SV.Exec.LolBin.MshtaRemoteOrScript": {
+      "title": "mshta.exe によるリモート URL・インラインスクリプト実行",
+      "description": "mshta.exe が外部 URL、javascript/vbscript、またはユーザー領域の HTA を実行しました。"
+    },
+    "SV.Exec.LolBin.Rundll32Suspicious": {
+      "title": "rundll32.exe によるユーザー領域 DLL・スクリプト代理実行",
+      "description": "rundll32.exe が一時領域 DLL や javascript: URI、代理エクスポートを実行しました。"
+    },
+    "SV.Exec.LolBin.Regsvr32Scrobj": {
+      "title": "regsvr32.exe による scrobj.dll・リモートスクリプトレット実行",
+      "description": "regsvr32.exe が scrobj.dll またはリモート URL 引数でスクリプトレットを実行しました。"
+    },
+    "SV.Exec.LolBin.CertutilDownloadDecode": {
+      "title": "certutil.exe による外部ファイル取得・デコード",
+      "description": "certutil.exe が -urlcache・-decode 等のオプションでファイル取得や復号を行いました。"
+    },
+    "SV.Exec.LolBin.BitsadminTransfer": {
+      "title": "bitsadmin.exe による外部転送・通知コマンド設定",
+      "description": "bitsadmin.exe が /transfer・/addfile・/setnotifycmdline オプションで実行されました。"
+    },
+    "SV.Exec.LolBin.MsiexecRemoteUrl": {
+      "title": "msiexec.exe によるリモート URL パッケージ実行",
+      "description": "msiexec.exe が外部 HTTP/HTTPS URL の MSI パッケージを実行しようとしました。"
+    },
+    "SV.Exec.LolBin.MavInjectProcess": {
+      "title": "MavInject /INJECTRUNNING によるプロセス DLL 注入",
+      "description": "MavInject.exe が /INJECTRUNNING スイッチで他プロセスへ DLL 注入を行いました。"
+    },
+    "SV.Exec.LolBin.InstallUtilRegasm": {
+      "title": "InstallUtil・RegAsm・RegSvcs によるユーザー領域アセンブリ実行",
+      "description": "署名済み .NET ツールが Temp/AppData/Public 配下のアセンブリを実行しました。"
+    },
+    "SV.Exec.LolBin.MsbuildInlineTask": {
+      "title": "MSBuild による一時・公共領域プロジェクトの実行",
+      "description": "Temp/AppData/Public 配下のファイルを MSBuild.exe で実行するインラインタスク手法を検出しました。"
+    },
+    "SV.Exec.LolBin.ForfilesProxy": {
+      "title": "forfiles.exe による間接コマンド実行",
+      "description": "forfiles.exe /c を用いてシェルやスクリプトを間接起動する回避手法を検出しました。"
+    },
+    "SV.Exec.LolBin.PcaluaProxy": {
+      "title": "pcalua.exe -a による代理実行",
+      "description": "プロセス系譜を隠蔽するため pcalua.exe -a で別実行体を起動しました。"
+    },
+    "SV.Exec.LolBin.WmicProcessCall": {
+      "title": "wmic process call create によるプロセス起動",
+      "description": "WmiPrvSE 経由で親プロセスを切り離してコマンドを起動する wmic process call create を検出しました。"
+    },
+    "SV.Exec.LolBin.WmicXslRemote": {
+      "title": "wmic /format による XSL スクリプト実行",
+      "description": "wmic.exe /format: で外部 URL や一時領域の XSL スクリプトを実行しました。"
+    },
+    "SV.Exec.LolBin.CmstpInf": {
+      "title": "cmstp.exe によるサイレント INF プロファイル実行",
+      "description": "アプリ制御や UAC 回避に使われる cmstp.exe のサイレント INF 実行を検出しました。"
+    },
+    "SV.Exec.LolBin.InfDefaultInstall": {
+      "title": "InfDefaultInstall によるユーザー領域 INF 実行",
+      "description": "Temp/AppData/Public 配下の INF を実行する InfDefaultInstall.exe を検出しました。"
+    },
+    "SV.Exec.LolBin.SyncAppvPublishing": {
+      "title": "SyncAppvPublishingServer による PowerShell 代理実行",
+      "description": "システム付属の SyncAppvPublishingServer を介した PowerShell 実行を検出しました。"
+    },
+    "SV.Exec.LolBin.ScriptHostTemp": {
+      "title": "WScript/CScript による一時・ユーザー領域スクリプト実行",
+      "description": "Temp・AppData・Public 配下の VBS/JS/WSF スクリプトが WScript/CScript で実行されました。"
+    },
+    "SV.Exec.LolBin.PowerShellEncoded": {
+      "title": "PowerShell の Base64 エンコードコマンド起動",
+      "description": "-enc / -EncodedCommand または FromBase64String 付きの PowerShell 起動を検出しました。"
+    },
+    "SV.Exec.LolBin.PowerShellDownloadCradle": {
+      "title": "PowerShell ダウンロード実行クレードル",
+      "description": "外部取得（DownloadString/IWR 等）と実行を組み合わせた PowerShell コマンドを検出しました。"
+    },
+    "SV.Exec.LolBin.PowerShellHiddenBypass": {
+      "title": "非表示ウィンドウ＋ExecutionPolicy Bypass の PowerShell 起動",
+      "description": "-w hidden と -ep bypass を併用した PowerShell 起動を検出しました。"
+    },
+    "SV.Exec.LolBin.CmdChainedDownload": {
+      "title": "cmd.exe によるダウンロードと実行の連鎖コマンド",
+      "description": "cmd.exe が curl/certutil でのダウンロードと実行を連結して実行しました。"
+    },
+    "SV.Exec.LolBin.ConhostHeadless": {
+      "title": "conhost.exe --headless による非表示実行",
+      "description": "コンソール画面を出さずにコマンドを実行する conhost.exe --headless を検出しました。"
+    },
+    "SV.Script.Ps.AmsiBypassContent": {
+      "title": "PowerShell スクリプトブロック内の AMSI 回避コード",
+      "description": "AmsiUtils・amsiInitFailed・AmsiScanBuffer を狙う AMSI 無効化コードを検出しました。"
+    },
+    "SV.Script.Ps.EtwBypassContent": {
+      "title": "PowerShell スクリプトブロック内の ETW・ログ回避コード",
+      "description": "PSEtwLogProvider 無効化や EtwEventWrite パッチを試みるスクリプト内容を検出しました。"
+    },
+    "SV.Script.Ps.ReflectiveAssemblyLoad": {
+      "title": "PowerShell の反射ロード・メモリ確保コード",
+      "description": "Assembly::Load や VirtualAlloc 等を用いたファイルレス実行スクリプトを検出しました。"
+    },
+    "SV.Script.Ps.DownloadExecuteCradle": {
+      "title": "スクリプト内の外部ダウンロード＋動的評価コード",
+      "description": "WebClient/IWR で外部コードを取得し Invoke-Expression 等で実行する内容を検出しました。"
+    },
+    "SV.Script.Ps.HeavyObfuscation": {
+      "title": "高度に難読化・圧縮されたスクリプトブロック",
+      "description": "Base64 復号と GZip/DeflateStream 展開を組み合わせた難読化スクリプトを検出しました。"
+    },
+    "SV.Script.Ps.CredentialDumpScript": {
+      "title": "資格情報ダンプ・Kerberoast 関連スクリプト内容",
+      "description": "MiniDumpWriteDump・sekurlsa・Kerberos チケット抽出等を含むスクリプト内容を検出しました。"
+    },
+    "SV.Script.Engine.AmsiHighRiskTags": {
+      "title": "AMSI スクリプトテレメトリの高リスク内容タグ",
+      "description": "script.observe の contentTags に回避・シェルコード・ダウンロード実行タグが検出されました。"
+    },
+    "SV.Script.Engine.VbsShellExec": {
+      "title": "VBScript/WSH の XMLHTTP ダウンロード＋シェル実行",
+      "description": "MSXML2.XMLHTTP・ADODB.Stream と WScript.Shell を組み合わせたスクリプトを検出しました。"
+    },
+    "SV.Script.Engine.JsActiveXDropper": {
+      "title": "JScript の ActiveXObject ドロッパー構文",
+      "description": "ActiveXObject で WScript.Shell や XMLHTTP を悪用する JScript を検出しました。"
+    },
+    "SV.Script.Engine.HtaInlineScript": {
+      "title": "HTA インラインスクリプトによるシェル起動",
+      "description": "HTA スクリプト内で PowerShell・cmd.exe・WScript.Shell を実行する内容を検出しました。"
+    },
+    "SV.Script.Engine.BatchCaretObfuscation": {
+      "title": "キャレット（^）によるバッチ・CMD 難読化",
+      "description": "p^o^w^e^r^s^h^e^l^l 等のキャレット挿入や環境変数展開でコマンドを隠蔽しています。"
+    },
+    "SV.Script.Engine.ScriptDisableDefender": {
+      "title": "スクリプト内の Defender 無効化・除外設定",
+      "description": "Set-MpPreference や Add-MpPreference で保護を弱体化させるスクリプト内容を検出しました。"
+    },
+    "SV.Wmi.Exec.Win32ProcessCreate": {
+      "title": "WMI Win32_Process.Create によるプロセス起動",
+      "description": "WMI ETW が Win32_Process.Create メソッドによるプロセス生成を検出しました。"
+    },
+    "SV.Wmi.Exec.ShadowCopyDelete": {
+      "title": "WMI Win32_ShadowCopy 削除の実行",
+      "description": "WMI 経由の Win32_ShadowCopy 削除呼び出しを検出しました。"
+    },
+    "SV.Wmi.Exec.RemoteNodeExec": {
+      "title": "リモートホストへの WMI 遠隔コマンド実行",
+      "description": "/node: 指定またはリモート WMI 名前空間による横展開実行を検出しました。"
+    },
+    "SV.Wmi.Exec.SecurityProductQuery": {
+      "title": "WMI SecurityCenter2 によるセキュリティ製品照会",
+      "description": "AntiVirusProduct・FirewallProduct 等の導入製品を WMI で列挙しました。"
+    },
+    "SV.Wmi.Exec.PowerShellCimExec": {
+      "title": "PowerShell Invoke-WmiMethod / Invoke-CimMethod 実行",
+      "description": "PowerShell が WMI/CIM 経由で Win32_Process.Create を呼び出しました。"
+    },
+    "SV.Wmi.Persist.EventFilter": {
+      "title": "WMI 永続 __EventFilter の作成",
+      "description": "ファイルレス永続化のトリガーとなる WMI __EventFilter が登録されました。"
+    },
+    "SV.Wmi.Persist.CommandLineConsumer": {
+      "title": "WMI CommandLineEventConsumer の登録",
+      "description": "SYSTEM 権限で任意コマンドを実行する CommandLineEventConsumer が登録されました。"
+    },
+    "SV.Wmi.Persist.ActiveScriptConsumer": {
+      "title": "WMI ActiveScriptEventConsumer の登録",
+      "description": "VBScript/JScript を埋め込み実行する ActiveScriptEventConsumer が登録されました。"
+    },
+    "SV.Wmi.Persist.FilterToConsumerBinding": {
+      "title": "WMI __FilterToConsumerBinding の登録",
+      "description": "イベントフィルターと実行コンシューマーを接続する __FilterToConsumerBinding が登録されました。"
+    },
+    "SV.Discovery.Burst.ReconCommands": {
+      "title": "30 秒以内の複数偵察コマンド連続実行",
+      "description": "30 秒以内に 4 種類以上のシステム・ネットワーク偵察ツールが連続起動されました。"
+    },
+    "SV.Discovery.Burst.AdDomainEnum": {
+      "title": "Active Directory ドメイン・信頼関係・管理者列挙",
+      "description": "net /domain・nltest・dsquery による AD ドメイン構造や管理者グループ列挙を検出しました。"
+    },
+    "SV.Discovery.Burst.NetworkShareEnum": {
+      "title": "ネットワーク共有・Wi-Fi 鍵・ARP 構成の列挙",
+      "description": "net view・net share・netsh wlan key=clear による共有・無線プロファイル探索を検出しました。"
+    },
+    "SV.Discovery.Burst.AccountGroupEnum": {
+      "title": "ローカルアカウント・特権・管理者グループの列挙",
+      "description": "whoami /priv・/all や net localgroup administrators による権限確認を検出しました。"
+    },
+    "SV.Discovery.Burst.SecurityToolQuery": {
+      "title": "fltmc 等によるセキュリティフィルター・サービス列挙",
+      "description": "fltmc filters や tasklist /svc による保護ドライバー・サービス探索を検出しました。"
+    },
+    "SV.Discovery.Burst.VaultCmdkeyList": {
+      "title": "cmdkey /list による保存済み資格情報の一覧取得",
+      "description": "cmdkey.exe /list による Windows 資格情報マネージャーの列挙を検出しました。"
+    },
+    "SV.Discovery.Wmi.VmAntiAnalysis": {
+      "title": "WMI による仮想環境・サンドボックス判定照会",
+      "description": "仮想環境検出に使われる Win32_BIOS・ComputerSystem・DiskDrive・温度センサー照会を検出しました。"
+    },
+    "SV.Discovery.Wmi.ProcessServiceEnum": {
+      "title": "WMI によるプロセス・サービス一覧列挙",
+      "description": "Win32_Process または Win32_Service への WMI クエリを検出しました。"
+    },
+    "SV.Discovery.Wmi.NetworkShareEnum": {
+      "title": "WMI による共有・ログオンユーザー・ネットワーク列挙",
+      "description": "Win32_Share・Win32_LoggedOnUser・ネットワーク構成の WMI 照会を検出しました。"
+    },
+    "SV.Discovery.Wmi.LogicalDiskEnum": {
+      "title": "WMI による論理ドライブ・シャドウコピー照会",
+      "description": "Win32_LogicalDisk や Win32_ShadowCopy への WMI クエリを検出しました。"
+    },
+    "SV.Discovery.Wmi.RegQueryVmKeys": {
+      "title": "reg.exe による仮想環境レジストリキー照会",
+      "description": "VMware・VirtualBox・Hyper-V・BIOS 関連キーの reg query を検出しました。"
+    },
+    "SV.Discovery.Wmi.PowerShellSysRecon": {
+      "title": "PowerShell によるセキュリティ状態・AD 偵察",
+      "description": "Get-MpComputerStatus・Get-MpPreference・Get-ADUser 等の偵察コマンドレット実行を検出しました。"
+    },
+    "SV.Defense.Defender.ExclusionAdd": {
+      "title": "Windows Defender 除外パス・プロセスの追加",
+      "description": "Add-MpPreference やレジストリ操作で Defender のスキャン除外が追加されました。"
+    },
+    "SV.Defense.Defender.RealtimeDisableCmd": {
+      "title": "PowerShell・MpCmdRun による Defender 無効化",
+      "description": "Set-MpPreference でのリアルタイム保護停止や MpCmdRun での定義削除が実行されました。"
+    },
+    "SV.Defense.Defender.RegistryDisable": {
+      "title": "レジストリ操作による Windows Defender 無効化・除外",
+      "description": "DisableAntiSpyware・DisableRealtimeMonitoring・Exclusions へのレジストリ書込を検出しました。"
+    },
+    "SV.Defense.Defender.SmartScreenDisable": {
+      "title": "レジストリによる Windows SmartScreen 無効化",
+      "description": "ダウンロード警告を無効化する SmartScreen オフ設定が書き込まれました。"
+    },
+    "SV.Defense.Defender.HvciIntegrityOff": {
+      "title": "メモリ整合性（HVCI）のレジストリ無効化",
+      "description": "カーネル保護を弱体化させる HypervisorEnforcedCodeIntegrity\\Enabled=0 が書き込まれました。"
+    },
+    "SV.Defense.Defender.DriverBlocklistOff": {
+      "title": "脆弱ドライバーブロックリストの無効化",
+      "description": "BYOVD 攻撃の妨げとなる VulnerableDriverBlocklistEnable を 0 に書き換えました。"
+    },
+    "SV.Defense.Defender.TamperProtectionOff": {
+      "title": "Defender 改ざん防止（TamperProtection）の無効化試行",
+      "description": "TamperProtection または Windows セキュリティセンター無効化設定への書込を検出しました。"
+    },
+    "SV.Defense.Logging.WevtutilClearLog": {
+      "title": "wevtutil・PowerShell によるイベントログ消去",
+      "description": "wevtutil cl または Clear-EventLog による監査ログ消去コマンドが実行されました。"
+    },
+    "SV.Defense.Logging.SysmonLogDelete": {
+      "title": "Sysmon Operational イベントログの削除要求",
+      "description": "Sysmon Operational .evtx ログファイルに対する削除要求を検出しました。"
+    },
+    "SV.Defense.Logging.SysmonChannelDisable": {
+      "title": "Sysmon Operational チャネルの無効化・削除",
+      "description": "Sysmon Operational イベントチャネルの無効化またはキー削除を検出しました。"
+    },
+    "SV.Defense.Logging.EtwLogDelete": {
+      "title": "Security・Kernel EventTracing ログの削除要求",
+      "description": "Security.evtx または Kernel EventTracing .evtx ファイルの削除要求を検出しました。"
+    },
+    "SV.Defense.Logging.EtwChannelDisable": {
+      "title": "Kernel EventTracing・AutoLogger の無効化",
+      "description": "Kernel-EventTracing チャネルまたは ETW AutoLogger の無効化書込を検出しました。"
+    },
+    "SV.Defense.Logging.PowerShellLoggingOff": {
+      "title": "PowerShell スクリプトブロック・モジュールログの無効化",
+      "description": "ScriptBlockLogging または ModuleLogging ポリシーが 0 に設定されました。"
+    },
+    "SV.Defense.Logging.AuditPolicyDisable": {
+      "title": "auditpol による Windows 監査ポリシーの無効化・消去",
+      "description": "auditpol.exe の /clear・/remove・disable により監査設定が無効化されました。"
+    },
+    "SV.Defense.Firewall.NetshDisable": {
+      "title": "netsh によるファイアウォール無効化・許可ルール追加",
+      "description": "netsh advfirewall でファイアウォール停止またはインバウンド許可規則が追加されました。"
+    },
+    "SV.Defense.Firewall.ProfileRegistryOff": {
+      "title": "レジストリによるファイアウォールプロファイル無効化",
+      "description": "FirewallPolicy の EnableFirewall が 0 に書き換えられました。"
+    },
+    "SV.Defense.Lockout.TaskMgrRestrict": {
+      "title": "タスクマネージャー無効化（DisableTaskMgr=1）",
+      "description": "ユーザーの対処を妨害するため DisableTaskMgr=1 が設定されました。"
+    },
+    "SV.Defense.Lockout.RegeditRestrict": {
+      "title": "レジストリエディター無効化（DisableRegistryTools=1）",
+      "description": "永続化削除を妨害するため DisableRegistryTools=1 が設定されました。"
+    },
+    "SV.Defense.Lockout.ShellDesktopRestrict": {
+      "title": "コマンドプロンプト・コントロールパネル・デスクトップの制限",
+      "description": "DisableCMD・NoControlPanel・NoDesktop により操作環境がロックアウトされました。"
+    },
+    "SV.Defense.Lockout.PairedToolsRestrict": {
+      "title": "1 分以内の複数システム管理ツール連続無効化",
+      "description": "同一プロセスが 60 秒以内に複数の管理ツール無効化ポリシーを連続設定しました。"
+    },
+    "SV.Observe.Persist.RunKeyWrite": {
+      "title": "標準 Run / RunOnce キーへの書き込み",
+      "description": "標準の CurrentVersion\\Run または RunOnce キーに値が書き込まれました。"
+    },
+    "SV.Observe.Persist.StartupFolderWrite": {
+      "title": "スタートアップフォルダーへのファイル書込",
+      "description": "ユーザーまたは共通のスタートアップフォルダーにファイルが作成・更新されました。"
+    },
+    "SV.Observe.Persist.TaskFileModify": {
+      "title": "タスクスケジューラー保存ファイルの変更",
+      "description": "Windows\\System32\\Tasks 配下のタスクファイルが作成・変更されました。"
+    },
+    "SV.Observe.Persist.HostsFileModify": {
+      "title": "Windows hosts ファイルの更新",
+      "description": "Windows\\System32\\drivers\\etc\\hosts ファイルが書き換えられました。"
+    },
+    "SV.Observe.Recon.IdentityWhoami": {
+      "title": "whoami によるユーザー情報照会",
+      "description": "現在のユーザーアカウント確認のため whoami.exe が起動しました。"
+    },
+    "SV.Observe.Recon.NetworkConfig": {
+      "title": "ネットワーク確認ユーティリティの起動",
+      "description": "ipconfig・netstat・route・nslookup がローカルネットワーク確認のため起動しました。"
+    },
+    "SV.Observe.Recon.SystemInventory": {
+      "title": "システム構成確認コマンドの起動",
+      "description": "systeminfo・hostname・tasklist がシステム概要の確認のため起動しました。"
+    },
+    "SV.Observe.Recon.CommandLineUrl": {
+      "title": "コマンドラインに HTTP/HTTPS URL を含む起動",
+      "description": "http:// または https:// URL を引数に含むプロセスが起動しました。"
+    },
+    "SV.Observe.System.RootCertWrite": {
+      "title": "信頼されたルート証明書ストアへの書込（中立記録）",
+      "description": "SystemCertificates\\Root への書き込みを観測しました（良性割引は付与されません）。"
+    },
+    "SV.Observe.System.RdpConfigWrite": {
+      "title": "リモートデスクトップ（RDP）構成キーの書込",
+      "description": "Terminal Server の RDP 設定キーが書き換えられました。"
+    },
+    "SV.Observe.System.BitsJobObserve": {
+      "title": "BITS バックグラウンド転送ジョブの観測",
+      "description": "BITS ETW がバックグラウンド転送ジョブを記録しました。"
+    },
+    "SV.Observe.System.WmiHostLaunch": {
+      "title": "WMI プロバイダーホストまたはクライアントの起動",
+      "description": "WMI クエリ処理のため wmiprvse.exe または wmic.exe が起動しました。"
+    },
+    "SV.Ransomware.Recovery.VssAdminDelete": {
+      "title": "vssadmin.exe によるシャドウコピー削除・縮小",
+      "description": "vssadmin.exe で delete shadows または resize shadowstorage が実行されました。"
+    },
+    "SV.Ransomware.Recovery.WmicShadowDelete": {
+      "title": "wmic.exe によるシャドウコピー削除",
+      "description": "wmic.exe shadowcopy delete によるスナップショット削除が実行されました。"
+    },
+    "SV.Ransomware.Recovery.PsShadowDelete": {
+      "title": "PowerShell Win32_ShadowCopy によるシャドウコピー削除",
+      "description": "PowerShell が Win32_ShadowCopy の削除メソッドを実行しました。"
+    },
+    "SV.Ransomware.Recovery.BcdeditDisable": {
+      "title": "bcdedit による Windows 自動復旧の無効化",
+      "description": "bcdedit.exe が recoveryenabled no または bootstatuspolicy ignoreallfailures を設定しました。"
+    },
+    "SV.Ransomware.Recovery.WbadminCatalogWipe": {
+      "title": "wbadmin.exe によるバックアップカタログ削除",
+      "description": "wbadmin.exe でバックアップカタログまたはシステム状態バックアップの削除が実行されました。"
+    },
+    "SV.Ransomware.Recovery.FsutilUsnDelete": {
+      "title": "fsutil.exe による NTFS USN ジャーナル削除",
+      "description": "fsutil.exe usn deletejournal によるボリューム変更履歴の消去が実行されました。"
+    },
+    "SV.Ransomware.Rate.SlowDocOverwrite": {
+      "title": "既存ユーザー文書の高速上書きバースト（15 秒間 20 件）",
+      "description": "15 秒以内に 20 件以上の既存ユーザー文書への上書きが発生しました。"
+    },
+    "SV.Ransomware.Rate.SustainedDocOverwrite": {
+      "title": "既存ユーザー文書の持続的上書き（60 秒間 35 件）",
+      "description": "60 秒以内に 35 件以上の既存ユーザー文書への上書きが発生しました。"
+    },
+    "SV.Ransomware.Rate.FastSuffixAppend": {
+      "title": "ユーザー文書への高速拡張子付加リネーム（10 秒間 8 件）",
+      "description": "10 秒以内に 8 件以上の文書へ未知拡張子を付加するリネームが発生しました。"
+    },
+    "SV.Ransomware.Rate.SustainedSuffixAppend": {
+      "title": "ユーザー文書への持続的拡張子付加リネーム（60 秒間 20 件）",
+      "description": "60 秒以内に 20 件以上の文書へ未知拡張子を付加するリネームが発生しました。"
+    },
+    "SV.Ransomware.Rate.InnerExtWriteBurst": {
+      "title": "二重拡張子による暗号化文書作成バースト（30 秒間 15 件）",
+      "description": "report.docx.locked 形式の二重拡張子ファイル書き込みが 30 秒以内に 15 件発生しました。"
+    },
+    "SV.Ransomware.Rate.MassDocDeleteBurst": {
+      "title": "60 秒以内のユーザー文書 20 件大量削除",
+      "description": "単一プロセスが 60 秒以内に 20 件以上のユーザー文書を削除しました。"
+    },
+    "SV.Ransomware.Rename.SlowExtChange": {
+      "title": "20 件以上のユーザー文書拡張子変更バースト",
+      "description": "60 秒以内に 20 件以上のユーザー文書が異なる拡張子へリネームされました。"
+    },
+    "SV.Ransomware.Rename.TempExtEvasion": {
+      "title": ".bak/.tmp/.temp への連続文書リネーム回避",
+      "description": "検知回避のため 60 秒以内に 10 件以上の文書を .bak/.tmp/.temp へ変更しました。"
+    },
+    "SV.Ransomware.Rename.KnownExtension": {
+      "title": "既知ランサムウェア拡張子ファイルの連続作成",
+      "description": "ユーザーフォルダーで既知ランサムウェア由来の拡張子ファイルが 3 件以上作成されました。"
+    },
+    "SV.Ransomware.Rename.SystemRestoreDisable": {
+      "title": "レジストリによるシステムの復元無効化（DisableSR=1）",
+      "description": "復元ポイント利用を阻止する SystemRestore\\DisableSR=1 が設定されました。"
+    },
+    "SV.Ransomware.Rename.WallpaperChange": {
+      "title": "一時領域画像へのデスクトップ壁紙変更",
+      "description": "身代金告知に使われる一時・公共領域画像への Wallpaper レジストリ変更を検出しました。"
+    },
+    "SV.Ransomware.Rename.StopBackupDbService": {
+      "title": "データベース・バックアップ・VSS サービスの強制停止",
+      "description": "暗号化前のファイルロック解除を狙った DB・バックアップ・VSS サービス停止コマンドを検出しました。"
+    },
+    "SV.Ransomware.Note.MultiDirBurst": {
+      "title": "複数ユーザーフォルダーへの身代金メモ一斉配置",
+      "description": "60 秒以内に 3 つ以上のユーザーフォルダーへ復号案内メモが作成されました。"
+    },
+    "SV.Ransomware.Note.HighRiskName": {
+      "title": "明確な身代金メモファイル名の作成",
+      "description": "デスクトップやドキュメント配下に HOW_TO_DECRYPT 等の典型的な身代金メモが作成されました。"
+    },
+    "SV.Ransomware.Disk.DiskCryptorTool": {
+      "title": "DiskCryptor・BitLocker による強制全ディスク暗号化",
+      "description": "dcrypt/dccon や manage-bde -on を悪用したボリューム全体の強制暗号化コマンドを検出しました。"
+    },
+    "SV.Ransomware.Disk.RawPhysicalDrive": {
+      "title": "PhysicalDrive0・MBR 破壊または diskpart clean の実行",
+      "description": "ブートセクターやパーティション破壊につながる PhysicalDrive0 参照や diskpart clean を検出しました。"
+    },
+    "SV.Ransomware.Disk.CipherWipeFreeSpace": {
+      "title": "cipher /w・sdelete による空き領域の完全消去",
+      "description": "削除済みファイルの復元を阻止する cipher /w または sdelete の実行を検出しました。"
+    },
+    "SV.Ransomware.Disk.RecycleBinPurge": {
+      "title": "コマンドラインによるごみ箱の強制消去",
+      "description": "Clear-RecycleBin や $Recycle.Bin 削除によりユーザー復旧を妨害しました。"
+    },
+    "SV.Creds.Browser.ChromeStoreRead": {
+      "title": "非所有プロセスによる Chrome 認証情報ファイル読取",
+      "description": "正規 Chrome 以外のプロセスが Login Data または Local State を読み取りました。"
+    },
+    "SV.Creds.Browser.EdgeStoreRead": {
+      "title": "非所有プロセスによる Edge 認証情報ファイル読取",
+      "description": "正規 Edge 以外のプロセスが Login Data または Local State を読み取りました。"
+    },
+    "SV.Creds.Browser.FirefoxStoreRead": {
+      "title": "非所有プロセスによる Firefox 認証情報ファイル読取",
+      "description": "正規 Firefox 以外のプロセスが logins.json または key4.db を読み取りました。"
+    },
+    "SV.Creds.Browser.ChromiumCookiesRead": {
+      "title": "非所有プロセスによるブラウザー Cookies DB 読取",
+      "description": "正規ブラウザー以外のプロセスがセッション乗っ取りを狙い Cookies DB を読み取りました。"
+    },
+    "SV.Creds.Browser.AltChromiumStoreRead": {
+      "title": "非所有プロセスによる Brave・Opera・Vivaldi 資格情報読取",
+      "description": "正規ブラウザー以外のプロセスが Brave・Opera・Vivaldi の Login Data/Local State を読み取りました。"
+    },
+    "SV.Creds.Browser.ExtensionWalletRead": {
+      "title": "非ブラウザープロセスによる暗号資産拡張機能データ読取",
+      "description": "MetaMask・Phantom 等のブラウザーウォレット拡張ストレージが別プロセスから読み取られました。"
+    },
+    "SV.Creds.Lsass.SamHiveWrite": {
+      "title": "Windows SAM ハイブファイルへの直接書込要求",
+      "description": "Windows\\System32\\config\\SAM に対する直接書き込み要求を検出しました。"
+    },
+    "SV.Creds.Lsass.EtwProcessAccess": {
+      "title": "ETW で lsass.exe への高権限アクセスを検出",
+      "description": "非システムプロセスが lsass.exe へメモリ読取・全権限アクセスを要求しました。"
+    },
+    "SV.Creds.Lsass.ProcdumpCmd": {
+      "title": "ProcDump 等による LSASS メモリダンプ実行",
+      "description": "lsass を対象とした procdump 等のメモリダンプコマンドを検出しました。"
+    },
+    "SV.Creds.Lsass.DumpFileCreated": {
+      "title": "LSASS メモリダンプファイルの作成",
+      "description": "Temp・Public・AppData 配下に lsass を含む .dmp/.mdmp ファイルが作成されました。"
+    },
+    "SV.Creds.Lsass.RegSaveHiveCmd": {
+      "title": "コマンドラインによる SAM・SECURITY・SYSTEM ハイブ保存",
+      "description": "reg save/export によりローカル認証情報ハイブが出力されました。"
+    },
+    "SV.Creds.Lsass.SamFileRead": {
+      "title": "SAM・SECURITY・RegBack ハイブファイルの直接読取",
+      "description": "System32\\config または RegBack 配下の SAM/SECURITY ファイルが読み取られました。"
+    },
+    "SV.Creds.Secrets.WdigestPlaintext": {
+      "title": "WDigest 平文パスワードキャッシュ有効化（UseLogonCredential=1）",
+      "description": "LSASS 内に平文パスワードを保持させる WDigest\\UseLogonCredential=1 が設定されました。"
+    },
+    "SV.Creds.Secrets.DpapiMasterKeyRead": {
+      "title": "DPAPI Protect・Credentials フォルダーの直接読取",
+      "description": "非システムプロセスがユーザーの DPAPI 保護鍵・資格情報フォルダーを読み取りました。"
+    },
+    "SV.Creds.Secrets.SshCloudKeyRead": {
+      "title": "非 CLI プロセスによる SSH・クラウド秘密鍵の読取",
+      "description": "SSH/Git/クラウド CLI 以外が .ssh/id_*・.aws・.kube・.azure の資格情報を読み取りました。"
+    },
+    "SV.Creds.Secrets.CryptoWalletRead": {
+      "title": "デスクトップ暗号資産ウォレットファイルの読取",
+      "description": "Exodus・Electrum・Atomic・wallet.dat 等の暗号資産ウォレットファイルが読み取られました。"
+    },
+    "SV.Creds.Secrets.ChatTokenStoreRead": {
+      "title": "非所有プロセスによる Discord・Telegram トークン読取",
+      "description": "Discord・Telegram 以外のプロセスが leveldb や tdata セッション情報を読み取りました。"
+    },
+    "SV.Creds.Kerberos.SpnTicketRequest": {
+      "title": "PowerShell による Kerberoasting SPN チケット要求",
+      "description": "KerberosRequestorSecurityToken 等で TGS チケットを抽出する Kerberoasting を検出しました。"
+    },
+    "SV.Creds.Kerberos.TicketToolCli": {
+      "title": "Kerberos チケット操作ツールのコマンド引数",
+      "description": "asktgt・kerberoast・asreproast・sekurlsa 等の Kerberos 攻撃コマンドを検出しました。"
+    },
+    "SV.Creds.Kerberos.KlistDumpTickets": {
+      "title": "klist による Kerberos チケットキャッシュ列挙",
+      "description": "klist.exe でキャッシュ済み TGT・チケット・セッション情報が照会されました。"
+    },
+    "SV.Creds.Kerberos.ShadowCopyMount": {
+      "title": "シンボリックリンクによるボリュームシャドウコピー露出",
+      "description": "ロックされた資格情報ファイルへアクセスするため HarddiskVolumeShadowCopy へのリンクが作成されました。"
+    },
+    "SV.Creds.Kerberos.VaultBackupFile": {
+      "title": "無人インストール設定ファイル（Unattend.xml）の読取",
+      "description": "管理者パスワードが含まれ得る Unattend.xml・Sysprep.xml が読み取られました。"
+    },
+    "SV.Miner.Activity.CliFlags": {
+      "title": "暗号資産マイナー固有のコマンドライン引数",
+      "description": "--donate-level・stratum+tcp://・--algo rx/0 等の明確なマイニング引数で起動されました。"
+    },
+    "SV.Miner.Activity.StratumPort": {
+      "title": "外部 Stratum マイニングプールポートへの接続",
+      "description": "外部ホストの定番マイニングポート（3333/4444/5555/7777/14433/14444）へ接続しました。"
+    },
+    "SV.Miner.Activity.PoolDomainDns": {
+      "title": "既知暗号資産マイニングプールドメインの DNS 照会",
+      "description": "2miners・supportxmr・nanopool・f2pool・hashvault 等のマイニングプール名が解決されました。"
+    },
+    "SV.Miner.Activity.XmrigConfigDrop": {
+      "title": "ユーザー領域への XMRig 等マイナー構成ファイル配置",
+      "description": "Temp/AppData/Public 配下に xmrig 等のマイナー実行体・設定ファイルが作成されました。"
+    },
+    "SV.Miner.Activity.ExtremeCpuSustained": {
+      "title": "単一プロセスによる極端な高 CPU 使用率の継続（6 回連続）",
+      "description": "単一プロセスが 2 分間にわたり 6 回連続で 85% 以上の CPU 負荷を維持しました。"
+    },
+    "SV.Miner.Observe.GpuDllHook": {
+      "title": "API フックによる OpenCL・CUDA ライブラリ読込観測",
+      "description": "LoadLibrary/LdrLoadDll 経由で opencl.dll または nvcuda.dll が読み込まれました。"
+    },
+    "SV.Miner.Observe.GpuModuleLoad": {
+      "title": "モジュール読込イベントでの GPU 演算 DLL 観測",
+      "description": "module.load イベントで opencl.dll または nvcuda.dll の読み込みを記録しました。"
+    },
+    "SV.Miner.Observe.SustainedHighCpu": {
+      "title": "持続的な高 CPU 負荷（70% 以上×3 回）を観測",
+      "description": "単一プロセスで 70% 以上の CPU 使用率が 3 サンプル連続で観測されました。"
+    },
+    "SV.Miner.Observe.AltMiningPort": {
+      "title": "補助マイニング・ノードポートへの外部接続観測",
+      "description": "外部の 8333・9999・18080・18081 ポートへの接続を観測しました。"
+    },
+    "SV.Miner.Observe.CrossDriveExeCopy": {
+      "title": "セカンダリ・外部ドライブへの実行ファイル作成観測",
+      "description": "C: 以外のドライブ（D:〜Z:）に実行ファイルが作成されました。"
+    },
+    "SV.Worm.Smb.LanScanBurst": {
+      "title": "内部 RFC1918 ホスト 5 台以上への横展開ポートスキャン",
+      "description": "60 秒以内に 5 台以上の内部ホストの 135/139/445/3389 ポートへ接続試行しました。"
+    },
+    "SV.Worm.Smb.AdminShareCreate": {
+      "title": "リモート SMB 管理共有（ADMIN$/C$/IPC$）へのファイル作成",
+      "description": "UNC パス経由でリモートホストの ADMIN$・C$・IPC$ 共有にファイルを作成しました。"
+    },
+    "SV.Worm.Smb.AdminShareExecWrite": {
+      "title": "リモート SMB 管理共有への実行ファイル・スクリプト書込",
+      "description": "リモート ADMIN$/C$ 共有に実行体・DLL・スクリプトが書き込まれました。"
+    },
+    "SV.Worm.Smb.NetUseAdminShare": {
+      "title": "net use によるリモート管理共有への接続",
+      "description": "net.exe でリモートホストの ADMIN$・C$・IPC$ 共有への接続が実行されました。"
+    },
+    "SV.Worm.Smb.PsExecTool": {
+      "title": "PsExec・PAExec によるリモート実行",
+      "description": "リモートホスト（\\\\*）または PSEXESVC を対象とした PsExec/PAExec 実行を検出しました。"
+    },
+    "SV.Worm.Smb.ImpacketExecPattern": {
+      "title": "Impacket（smbexec・wmiexec）特有の横展開コマンドパターン",
+      "description": "ADMIN$\\__ への出力リダイレクトや cmd /Q /c 等 Impacket 特有の横展開挙動を検出しました。"
+    },
+    "SV.Worm.Smb.RemovableAutorun": {
+      "title": "外部ドライブへの autorun.inf ワームファイル作成",
+      "description": "D:〜Z: ドライブ直下に自動実行ワーム用の autorun.inf が作成されました。"
+    },
+    "SV.Worm.Lateral.RemoteScService": {
+      "title": "sc.exe \\\\リモートホスト による遠隔サービス操作",
+      "description": "sc.exe でリモートホスト上のサービス作成・変更・起動が行われました。"
+    },
+    "SV.Worm.Lateral.WinRmExec": {
+      "title": "WinRM・PowerShell リモートによる横展開実行",
+      "description": "winrs.exe または Invoke-Command -ComputerName による遠隔実行を検出しました。"
+    },
+    "SV.Worm.Lateral.RdpShadowOrTunnel": {
+      "title": "RDP セッション乗っ取り・netsh ポートプロキシ設定",
+      "description": "tscon・mstsc /shadow や netsh portproxy によるピボット設定を検出しました。"
+    },
+    "SV.Worm.Lateral.SshPivotFlags": {
+      "title": "SSH・Plink によるリバース・SOCKS トンネル構築",
+      "description": "ssh.exe/plink.exe に -R/-D/-L 転送オプションを指定したトンネル構築を検出しました。"
+    },
+    "SV.Worm.Lateral.DcomExec": {
+      "title": "PowerShell DCOM リモートオブジェクト起動による横展開",
+      "description": "MMC20.Application や ShellWindows を用いた DCOM 横展開コマンドを検出しました。"
+    },
+    "SV.Worm.Lateral.NamedPipeObject": {
+      "title": "不審な C2・横展開向け名前付きパイプのカーネル観測",
+      "description": "横展開ツールや C2 ビーコンに特有の命名パターンを持つ名前付きパイプ作成を検出しました。"
+    },
+    "SV.Worm.Lateral.RemoteTaskSchtasks": {
+      "title": "schtasks /s によるリモートホスト上のタスク作成・実行",
+      "description": "他ホストを対象とした schtasks /s /create または /run を検出しました。"
+    },
+    "SV.C2.Channel.PasteSiteFetch": {
+      "title": "非ブラウザープロセスによるペーストサイト参照",
+      "description": "C2 設定やペイロード配布に悪用される pastebin 等へ非ブラウザープロセスがアクセスしました。"
+    },
+    "SV.C2.Channel.WebhookExfil": {
+      "title": "非チャットアプリによる Discord Webhook・Telegram API 通信",
+      "description": "インフォスティーラーのデータ送信に多用される Telegram Bot API・Discord Webhook への通信を検出しました。"
+    },
+    "SV.C2.Channel.DynamicDns": {
+      "title": "非ブラウザープロセスによる Dynamic DNS（DDNS）解決",
+      "description": "RAT 等が C2 に多用する duckdns・no-ip・ddns.net 等の DDNS 名が解決されました。"
+    },
+    "SV.C2.Channel.TorOnionProxy": {
+      "title": "Tor プロキシポート（9050/9150）・.onion 通信を検出",
+      "description": "Tor SOCKS ポート接続または .onion・tor2web ドメイン参照を検出しました。"
+    },
+    "SV.C2.Channel.CloudTunnel": {
+      "title": "非ブラウザーによる公開トンネルサービス（ngrok 等）接続",
+      "description": "ngrok・trycloudflare・serveo・localtunnel 等の公開リバーストンネルへの通信を検出しました。"
+    },
+    "SV.C2.Channel.RawIpNonStdPort": {
+      "title": "非ブラウザープロセスによる外部生 IP・非標準ポート通信",
+      "description": "DNS 解決を伴わず外部生 IP の非標準ポートへ接続しました。"
+    },
+    "SV.C2.Channel.KnownDohBypass": {
+      "title": "非ブラウザープロセスによる公開 DoH リゾルバー利用",
+      "description": "OS の DNS 監視を回避するため非ブラウザープロセスが既知の DoH リゾルバーへ通信しました。"
+    },
+    "SV.C2.Dns.LongSubdomainQuery": {
+      "title": "異常長サブドメインの DNS トンネリングバースト",
+      "description": "非ブラウザープロセスが 60 秒以内に 120 文字超の異なる DNS 照会を 5 回以上行いました。"
+    },
+    "SV.C2.Dns.TxtNullBurst": {
+      "title": "DNS TXT・NULL レコードの連続照会バースト",
+      "description": "非システムプロセスが 60 秒以内に 10 件以上の異なる TXT/NULL DNS 照会を行いました。"
+    },
+    "SV.C2.Dns.HighNxdomainDga": {
+      "title": "高頻度 NXDOMAIN 失敗バースト（DGA 兆候）",
+      "description": "非ブラウザープロセスで 60 秒以内に 15 件以上の異なる NXDOMAIN（9003）が発生しました。"
+    },
+    "SV.C2.Dns.DirectExternalUdp53": {
+      "title": "OS リゾルバーを迂回した外部 UDP/53 直接通信",
+      "description": "非システムプロセスが外部 IP の 53 番ポートへ直接 DNS 通信を行いました。"
+    },
+    "SV.C2.Dns.HexEncodedLabel": {
+      "title": "16 進数エンコードラベルを含む DNS 照会",
+      "description": "32 文字以上の 16 進数サブドメインを用いた DNS 持ち出しパターンを検出しました。"
+    },
+    "SV.C2.Dns.UncommonQtype": {
+      "title": "非標準 DNS レコード種別（ANY/MX/CNAME）の連続照会",
+      "description": "非システムプロセスが 60 秒以内に 8 件以上の ANY/MX/CNAME 照会を行いました。"
+    },
+    "SV.C2.Dns.ScriptDnsLookup": {
+      "title": "Resolve-DnsName・nslookup による TXT レコードペイロード取得",
+      "description": "TXT レコード取得によるステージングに使われる Resolve-DnsName / nslookup コマンドを検出しました。"
+    },
+    "SV.C2.Exfil.CurlUpload": {
+      "title": "curl.exe によるローカルファイル外部アップロード",
+      "description": "curl.exe の -F・-T・--upload-file 等によるデータ送信を検出しました。"
+    },
+    "SV.C2.Exfil.ArchiveStagingBurst": {
+      "title": "コマンドライン圧縮によるユーザー文書のアーカイブ化",
+      "description": "7z・tar・Compress-Archive がユーザー文書を一時領域へ圧縮しました。"
+    },
+    "SV.C2.Exfil.LargeNonBrowserSend": {
+      "title": "非ブラウザープロセスによる大容量外部送信（10MB 以上）",
+      "description": "非ブラウザープロセスが単一接続で 10MB 以上のデータを外部送信しました。"
+    },
+    "SV.C2.Exfil.FtpCliUpload": {
+      "title": "スクリプトモードでの FTP・SFTP 外部転送",
+      "description": "ftp.exe -s: や pscp/winscp による自動ファイル送信を検出しました。"
+    },
+    "SV.C2.Exfil.RcloneCloudExfil": {
+      "title": "rclone 等クラウド同期ツールによるデータ持ち出し",
+      "description": "二重恐喝ランサムウェア等で多用される rclone copy/sync の実行を検出しました。"
+    },
+    "SV.C2.Exfil.BitsRemoteTransfer": {
+      "title": "BITS によるユーザー領域へのリモートファイル取得",
+      "description": "BITS ETW が外部 URL から Temp・AppData・Public への保存を記録しました。"
+    },
+    "SV.C2.Exfil.Plan9ShareBulkRead": {
+      "title": "ライブ共有 ホスト共有フォルダーの大量一括読取",
+      "description": "30 秒以内にマウント済み ライブ共有 共有から 25 件以上のファイルが読み取られました。"
+    },
+    "SV.C2.Rmm.AnyDeskTeamViewer": {
+      "title": "ユーザー領域からのポータブル AnyDesk・TeamViewer 起動",
+      "description": "Program Files 外の一時・ダウンロード領域から AnyDesk/TeamViewer が起動しました。"
+    },
+    "SV.C2.Rmm.RustDeskMeshAgent": {
+      "title": "RustDesk・MeshAgent 等の RMM エージェント起動",
+      "description": "RustDesk・MeshAgent・AnyViewer 等の遠隔管理エージェントが起動されました。"
+    },
+    "SV.C2.Rmm.ScreenConnectAtera": {
+      "title": "ScreenConnect・Atera・SimpleHelp RMM クライアント起動",
+      "description": "ScreenConnect・Atera・SimpleHelp などの商用 RMM エージェント起動を検出しました。"
+    },
+    "SV.C2.Rmm.ChiselFrpSocks": {
+      "title": "Chisel・FRP・Ligolo・Cloudflared リバーストンネル実行",
+      "description": "chisel・frpc・ligolo・ngrok・cloudflared によるリバースプロキシ構築を検出しました。"
+    },
+    "SV.C2.Rmm.PlinkNonInteractive": {
+      "title": "Plink によるパスワード埋め込み・自動トンネル構築",
+      "description": "plink.exe が -pw とポート転送引数で非対話 SSH トンネルを起動しました。"
+    },
+    "SV.C2.Rmm.NetcatSocatShell": {
+      "title": "Netcat・Ncat・Socat によるシェルバインド実行",
+      "description": "nc・ncat・socat の -e/-c/EXEC 引数によるリバース・バインドシェルを検出しました。"
+    },
+    "SV.Office.Exec.SpawnShell": {
+      "title": "Office アプリからの cmd.exe・PowerShell 起動",
+      "description": "Word・Excel・PowerPoint・Outlook 等が cmd.exe または PowerShell を子プロセス起動しました。"
+    },
+    "SV.Office.Exec.SpawnScriptHost": {
+      "title": "Office アプリからの WScript・CScript・MSHTA 起動",
+      "description": "Office プロセスが wscript.exe・cscript.exe・mshta.exe を子プロセス起動しました。"
+    },
+    "SV.Office.Exec.SpawnLolBin": {
+      "title": "Office アプリからの LOLBin（rundll32・certutil 等）起動",
+      "description": "Office プロセスが rundll32・regsvr32・certutil・bitsadmin・curl を子プロセス起動しました。"
+    },
+    "SV.Office.Exec.DdeFormula": {
+      "title": "Office DDE 数式によるコマンド実行",
+      "description": "Office から DDE 数式経由のコマンド実行パターンが検出されました。"
+    },
+    "SV.Office.Exec.EquationEditor": {
+      "title": "旧式数式エディター（EQNEDT32.EXE）の実行",
+      "description": "RTF 脆弱性攻撃に強く関連する EQNEDT32.EXE の起動または子プロセス生成を検出しました。"
+    },
+    "SV.Office.Exec.MsdtFollina": {
+      "title": "Office からの msdt.exe（PCWDiagnostic）起動",
+      "description": "Office からの msdt.exe 起動または PCWDiagnostic 悪用引数を検出しました。"
+    },
+    "SV.Office.Exec.WmiChildSpawn": {
+      "title": "Office プロセスによる WMI Win32_Process 起動",
+      "description": "Office プロセスがプロセスツリー切り離しのため WMI Win32_Process.Create を呼び出しました。"
+    },
+    "SV.Office.Tamper.VbaSecurityOff": {
+      "title": "Office VBA マクロ保護設定の弱体化（VBAWarnings/AccessVBOM）",
+      "description": "全マクロ許可（VBAWarnings=1）または VBA プロジェクトアクセス許可（AccessVBOM=1）が設定されました。"
+    },
+    "SV.Office.Tamper.ProtectedViewOff": {
+      "title": "Office 保護ビューのレジストリ無効化",
+      "description": "インターネット文書や添付ファイル向けの Office 保護ビューが無効化されました。"
+    },
+    "SV.Office.Tamper.RemoteTemplateFetch": {
+      "title": "Office アプリによる外部テンプレート取得（テンプレート注入）",
+      "description": "Word や Excel が外部サーバーへテンプレート取得通信を行いました。"
+    },
+    "SV.Office.Tamper.StartupAddinDrop": {
+      "title": "Office STARTUP・XLSTART への永続アドイン配置",
+      "description": "Office 起動毎に自動読込される STARTUP/XLSTART 配下にマクロテンプレートやアドインが配置されました。"
+    },
+    "SV.Office.Tamper.XllWllDrop": {
+      "title": "ネイティブ Office アドイン（.xll/.wll）の配置",
+      "description": "ネイティブコードを実行する .xll/.wll アドインが一時・ユーザー領域に作成されました。"
+    },
+    "SV.Office.Tamper.ComAddinRegistry": {
+      "title": "Office COM アドイン・Outlook WebView 永続化登録",
+      "description": "Office Addins LoadBehavior または Outlook WebView URL による永続化が設定されました。"
+    },
+    "SV.Office.Tamper.MacroDropExecutable": {
+      "title": "Office アプリによる実行ファイル・スクリプトの書出",
+      "description": "Word・Excel・PowerPoint・Outlook がユーザー領域へ実行ファイル・DLL・スクリプトを出力しました。"
+    },
+    "SV.Browser.Abuse.RemoteDebugPort": {
+      "title": "ブラウザーの --remote-debugging-port 起動（セッション窃取手口）",
+      "description": "ABE 回避による Cookie 取得等で悪用される --remote-debugging-port 付き起動を検出しました。"
+    },
+    "SV.Browser.Abuse.HeadlessDumpFlag": {
+      "title": "ヘッドレスモードでのユーザープロファイル指定起動",
+      "description": "--headless と --user-data-dir を併用したサイレント起動を検出しました。"
+    },
+    "SV.Browser.Abuse.LoadUnpackedExt": {
+      "title": "--load-extension による未パック拡張機能のサイドロード",
+      "description": "ブラウザー起動引数 --load-extension によるローカル拡張の強制読み込みを検出しました。"
+    },
+    "SV.Browser.Abuse.ExtensionForcelist": {
+      "title": "レジストリポリシーによるブラウザー拡張機能の強制導入",
+      "description": "ExtensionInstallForcelist 等のポリシーキーによる拡張機能の強制登録を検出しました。"
+    },
+    "SV.Browser.Abuse.ShortcutHijack": {
+      "title": "ブラウザーショートカット（.lnk）の改ざん",
+      "description": "起動引数注入を狙ったデスクトップ・タスクバーのブラウザー .lnk 変更を検出しました。"
+    },
+    "SV.Browser.Abuse.AbeServiceProbe": {
+      "title": "非ブラウザープロセスによる elevation_service 悪用試行",
+      "description": "Chromium ABE 回避を狙った elevation_service.exe への不正アクセスを検出しました。"
+    },
+    "SV.Browser.Session.ProfileCopyOut": {
+      "title": "コマンドラインによるブラウザープロファイル複製",
+      "description": "シェルコマンドがブラウザーの User Data や Login Data をコピーしようとしました。"
+    },
+    "SV.Browser.Session.CookieTempCopy": {
+      "title": "非ブラウザープロセスによる一時領域への資格情報コピー作成",
+      "description": "Temp や Public 配下に Login Data・Local State・Cookies の複製ファイルが作成されました。"
+    },
+    "SV.Browser.Session.MasqueradePath": {
+      "title": "非標準パスからのブラウザー名なりすまし起動",
+      "description": "Temp・Roaming・Public 配下から chrome.exe・msedge.exe・firefox.exe が起動されました。"
+    },
+    "SV.Browser.Session.PolicyHijack": {
+      "title": "ブラウザー保護ポリシー（SafeBrowsing 等）の弱体化",
+      "description": "SafeBrowsing 無効化や ExtensionSettings 改ざんのレジストリ変更を検出しました。"
+    },
+    "SV.Browser.Session.BrowserKillBeforeTheft": {
+      "title": "DB ロック解除を狙った taskkill によるブラウザー強制終了",
+      "description": "Cookies/Login Data のロックを解除するため taskkill でブラウザーを強制終了しました。"
+    },
+    "SV.Browser.Session.WebAuthDataRead": {
+      "title": "非所有プロセスによるブラウザー Web Data 読取",
+      "description": "自動入力や決済情報を含む Chromium の Web Data ファイルが別プロセスから読み取られました。"
+    },
+    "SV.Driver.Byovd.KnownVulnLoad": {
+      "title": "既知の脆弱 BYOVD ドライバーの読み込みを検出",
+      "description": "防御無効化や権限昇格に悪用される既知の脆弱カーネルドライバーが読み込まれました。"
+    },
+    "SV.Driver.Byovd.KnownVulnDrop": {
+      "title": "既知の脆弱 BYOVD ドライバーのディスク配置",
+      "description": "既知の BYOVD 脆弱ドライバー名に一致する .sys ファイルが作成されました。"
+    },
+    "SV.Driver.Byovd.UnsignedKernelLoad": {
+      "title": "未署名・無効署名の .sys カーネルドライバー読込",
+      "description": "有効なデジタル署名を持たない .sys ドライバーの読み込みを検出しました。"
+    },
+    "SV.Driver.Byovd.TempPathService": {
+      "title": "一時・ユーザー領域からのカーネルドライバーサービス登録",
+      "description": "Temp・AppData・Public 配下の .sys を指すカーネルドライバーサービスが登録されました。"
+    },
+    "SV.Driver.Byovd.ScCreateKernelCmd": {
+      "title": "sc.exe type= kernel によるカーネルドライバーサービス作成",
+      "description": "sc.exe create type= kernel で新規カーネルドライバーサービスが作成されました。",
+      "benignContext": "古いハードウェア監視ツールが旧ドライバーを含む例はありますが、通常は脆弱ドライバーの読み込みは危険です。",
+      "maliciousContext": "既知 BYOVD 脆弱ドライバーの配置・読込、未署名ドライバー読込、一時パスからのドライバーサービス登録を検出します。"
+    },
+    "SV.Driver.Byovd.SystemDriversDrop": {
+      "title": "非インストーラーによる System32\\drivers への .sys 配置",
+      "description": "通常保守プロセス以外が Windows\\System32\\drivers 配下に .sys ファイルを作成しました。",
+      "benignContext": "古いハードウェア監視ツールが旧ドライバーを含む例はありますが、通常は脆弱ドライバーの読み込みは危険です。",
+      "maliciousContext": "既知 BYOVD 脆弱ドライバーの配置・読込、未署名ドライバー読込、一時パスからのドライバーサービス登録を検出します。"
+    },
+    "SV.Driver.Module.UnsignedTempDll": {
+      "title": "Temp ディレクトリからの未署名 DLL 読み込み",
+      "description": "Temp 配下の未署名 DLL が読み込まれました（サイドロードや一時展開に多用されます）。"
+    },
+    "SV.Driver.Module.UnsignedPublicDll": {
+      "title": "Users\\Public・ProgramData からの未署名 DLL 読込",
+      "description": "DLL サイドロードで悪用されやすい Public・ProgramData 配下から未署名 DLL が読み込まれました。"
+    },
+    "SV.Driver.Module.SignedHostTempDll": {
+      "title": "Windows システムプロセスによるユーザー領域未署名 DLL 読込",
+      "description": "システム実行ファイルが Temp/AppData/Public から未署名 DLL を読み込みました（サイドロード兆候）。"
+    },
+    "SV.Driver.Module.RemovableMediaDll": {
+      "title": "リムーバブルメディアからの DLL モジュール読込",
+      "description": "プロセスがリムーバブルドライブから直接 DLL を読み込みました。"
+    },
+    "SV.Driver.Module.SystemDllDowngrade": {
+      "title": "旧バージョンへダウングレードされたシステム DLL の読込",
+      "description": "ベースライン OS より古い FileVersion を持つシステム DLL が読み込まれました。"
+    },
+    "SV.Driver.Module.SuspiciousClrLoad": {
+      "title": "ネイティブ Windows バイナリによる .NET CLR DLL 読込",
+      "description": "notepad・rundll32・regsvr32・svchost 等のネイティブバイナリが clr.dll/mscoree.dll を読み込みました。"
+    },
+    "SV.Hook.Inject.RemotePe": {
+      "title": "他プロセスへの PE ヘッダー書込をフック検出",
+      "description": "フックが別プロセスの仮想メモリへの PE イメージヘッダー書き込みを検出しました。"
+    },
+    "SV.Hook.Inject.ProcessHollowing": {
+      "title": "プロセスホローイングの挙動をフック検出",
+      "description": "サスペンド起動・セクション解除・イメージ置換から成るホローイングを検出しました。"
+    },
+    "SV.Hook.Inject.WaitingThreadHijack": {
+      "title": "待機スレッド乗っ取りをフック検出",
+      "description": "他プロセスの待機スレッドのスタック戻り先書き換えを検出しました。"
+    },
+    "SV.Hook.Inject.EarlyCascade": {
+      "title": "Early Cascade インジェクションをフック検出",
+      "description": "サスペンド子プロセスのローダー初期化前にポインターを書き換える注入を検出しました。"
+    },
+    "SV.Hook.Inject.PoolParty": {
+      "title": "PoolParty リモートスレッドプール注入をフック検出",
+      "description": "他プロセスの Worker Factory やスレッドプールを操作する注入を検出しました。"
+    },
+    "SV.Hook.Inject.ProcessGhosting": {
+      "title": "プロセスゴースティング（削除保留イメージ）をフック検出",
+      "description": "削除保留マーク済みファイルからセクションを作成しプロセス化する手法を検出しました。"
+    },
+    "SV.Hook.Inject.ProcessHerpaderping": {
+      "title": "プロセスハーパダーピングをフック検出",
+      "description": "セクションマップ後にディスク上の実行ファイルを上書きして検査を欺く手法を検出しました。"
+    },
+    "SV.Hook.Integrity.EtwEventWritePatched": {
+      "title": "ETW EventWrite 関数のメモリ改ざんをフック検出",
+      "description": "テレメトリ抑制を目的とした EtwEventWrite 等のメモリパッチを検出しました。"
+    },
+    "SV.Hook.Integrity.AmsiTampered": {
+      "title": "AMSI スキャン関数の改ざんをフック検出",
+      "description": "amsi.dll のスキャン処理に対するメモリ改変または無効化を検出しました。"
+    },
+    "SV.Hook.Integrity.EtwSessionTamper": {
+      "title": "ETW セッション改ざんをフック検出",
+      "description": "稼働中の ETW セッション停止やプロバイダー削除の試行を検出しました。"
+    },
+    "SV.Hook.Integrity.HookTampered": {
+      "title": "API フックの改ざん・アンフックを検出",
+      "description": "自己保護機能が稼働中 API フックトランポリンの上書き・解除を検出しました。"
+    },
+    "SV.Hook.Integrity.HookRingTampered": {
+      "title": "フックリングバッファ整合性違反を検出",
+      "description": "フック用リングバッファへの不正書き込みまたは保護変更を検出しました。"
+    },
+    "SV.Hook.Integrity.InstrumentationTampered": {
+      "title": "プロセス計測コールバックの改ざんを検出",
+      "description": "NtSetInformationProcess による計測コールバックの解除・置換試行を検出しました。"
+    },
+    "SV.Hook.Integrity.AgentOpenProcess": {
+      "title": "監視エージェントへのプロセスアクセス試行を検出",
+      "description": "フックが監視エージェントプロセスへの高権限ハンドル取得試行を捕捉しました。"
+    },
+    "SV.Hook.Integrity.AgentTerminate": {
+      "title": "監視エージェント終了試行をフック検出",
+      "description": "フックが監視エージェントプロセスの強制終了試行を捕捉しました。"
+    },
+    "SV.Hook.Evasion.UnhookProtectText": {
+      "title": "システム DLL コード領域への書込許可変更",
+      "description": "システム DLL の実行コードセクションを書込可能にする保護変更（アンフック前兆）を検出しました。"
+    },
+    "SV.Hook.Evasion.DotNetEtwTampered": {
+      "title": ".NET CLR の ETW 診断トレース改ざん",
+      "description": ".NET ランタイムの ETW トレース機能を無効化・変更する操作を検出しました。"
+    },
+    "SV.Hook.Evasion.AntiDebugHideThread": {
+      "title": "ThreadHideFromDebugger によるアンチデバッグ",
+      "description": "デバッガー接続を遮断するため ThreadHideFromDebugger が設定されました。"
+    },
+    "SV.Hook.Evasion.CallStackSpoofedSyscall": {
+      "title": "コールスタック偽装システムコールを検出",
+      "description": "戻り先アドレス鎖が偽装された直接または間接システムコールを検出しました。"
+    },
+    "SV.Hook.Evasion.AmsiMemoryProtect": {
+      "title": "amsi.dll への NtProtectVirtualMemory 保護変更",
+      "description": "インメモリ AMSI パッチの前段階となる amsi.dll のメモリ保護変更を検出しました。"
+    },
+    "SV.Hook.Evasion.EtwTraceControlStop": {
+      "title": "非システムプロセスによる ControlTraceW / StopTraceW 実行",
+      "description": "非システム呼び出し元が ETW トレースセッションの停止または変更を試みました。"
+    },
+    "SV.Hook.Recovery.VssShadowDelete": {
+      "title": "シャドウコピー削除 API 呼び出しを検出",
+      "description": "VSS インターフェース経由のボリュームシャドウコピー削除要求を検出しました。"
+    },
+    "SV.Hook.Recovery.UsnJournalDelete": {
+      "title": "NtFsControlFile による NTFS USN ジャーナル削除",
+      "description": "NTFS 変更履歴を消去する FSCTL_DELETE_USN_JOURNAL 制御コードが発行されました。"
+    },
+    "SV.Hook.Recovery.DirectVolumeIoControl": {
+      "title": "非システムプロセスによる生ボリューム制御 IOCTL",
+      "description": "非システムプロセスが NtDeviceIoControlFile でボリュームロック・マウント解除等の低水準 IOCTL を発行しました。"
+    },
+    "SV.Hook.Creds.DumpSignal": {
+      "title": "認証情報ダンプシグナルをフック検出",
+      "description": "LSASS や SAM 機密を標的とする高確度の認証情報ダンプ挙動を検出しました。"
+    },
+    "SV.Hook.Creds.LsassMemoryAccess": {
+      "title": "LSASS へのプロセスオープン・読取・MiniDump API",
+      "description": "LSASS を標的とした NtOpenProcess・NtReadVirtualMemory・MiniDumpWriteDump が呼び出されました。"
+    },
+    "SV.Hook.Creds.SamSecurityHiveOpen": {
+      "title": "SAM・SECURITY レジストリハイブへの直接ハンドル取得",
+      "description": "非システムプロセスが SAM・SECURITY・LSA Secrets キーへのハンドル取得を試みました。"
+    },
+    "SV.Hook.Creds.SeDebugPrivilegeEnable": {
+      "title": "NtAdjustPrivilegesToken による SeDebugPrivilege 等の有効化",
+      "description": "非システムプロセスが自身のトークンで SeDebugPrivilege・SeLoadDriverPrivilege 等の特権を有効化しました。"
+    },
+    "SV.Hook.Creds.ChromiumAbeAttempt": {
+      "title": "Chromium App-Bound Encryption（ABE）復号試行を検出",
+      "description": "Chromium ABE 鍵を狙う IElevator COM 復号要求をフックで捕捉しました。"
+    },
+    "SV.Hook.Creds.DpapiDecryptBurst": {
+      "title": "非システムプロセスによる DPAPI/CNG 連続復号バースト",
+      "description": "30 秒以内に 15 回以上の DPAPI/CNG 機密復号呼び出しが非システムプロセスから発生しました。"
+    },
+    "SV.Hook.Creds.VaultEnumApi": {
+      "title": "Windows 資格情報マネージャー・Vault の API 列挙",
+      "description": "非ブラウザー・非システムプロセスが CredEnumerateW や VaultEnumerateItems 等で保存済み資格情報を列挙しました。"
+    },
+    "SV.Hook.Creds.BrowserStoreOpenApi": {
+      "title": "非所有プロセスが NtCreateFile でブラウザー認証情報 DB を参照",
+      "description": "正規ブラウザー以外のプロセスが NtCreateFile/NtOpenFile で認証情報保存先を開きました。"
+    },
+    "SV.Hook.Creds.ClipboardHarvestBurst": {
+      "title": "GetClipboardData によるクリップボード連続読取",
+      "description": "非システムプロセスが 30 秒間に 10 回以上クリップボード内容を取得しました。"
+    },
+    "SV.Hook.Input.KeyloggerSignal": {
+      "title": "グローバル入力フック（キーロガー）の設置を検出",
+      "description": "システム全体を対象とする WH_KEYBOARD_LL 等のグローバル入力フック設置を検出しました。"
+    },
+    "SV.Hook.Input.AnsiKeyloggerHook": {
+      "title": "ANSI 版 SetWindowsHookExA によるグローバルフック設置",
+      "description": "従来の ANSI API（SetWindowsHookExA）でキーボード監視フックが登録されました。"
+    },
+    "SV.Hook.Input.AsyncKeyStateBurst": {
+      "title": "GetAsyncKeyState の高頻度キーポーリング",
+      "description": "非システムプロセスが 10 秒以内に 50 回以上 GetAsyncKeyState をポーリングしました。"
+    },
+    "SV.Hook.Input.ScreenCaptureBurst": {
+      "title": "BitBlt による連続デスクトップ画面キャプチャー",
+      "description": "非システムプロセスが 30 秒以内に 8 回以上 BitBlt による画面取得を実行しました。"
+    },
+    "SV.Hook.Input.ClipboardHijackSet": {
+      "title": "クリップボード読取直後の書き換え（クリッパー挙動）",
+      "description": "非システムプロセスがクリップボード取得後 5 秒以内に内容を上書きしました。"
+    },
+    "SV.Hook.Inject.UnbackedSensitiveCall": {
+      "title": "未マップメモリからのリモート注入 API 実行",
+      "description": "ファイル裏付けのない実行メモリからリモート書込・スレッド作成・APC・コンテキスト変更が呼び出されました。"
+    },
+    "SV.Hook.Inject.VehHardwareBreakpoint": {
+      "title": "VEH 登録とハードウェアブレークポイント（DR0-DR3）併用",
+      "description": "パッチレス AMSI/ETW 回避等で悪用される VEH 登録とデバッグレジスタ設定の組み合わせを検出しました。"
+    },
+    "SV.Hook.Inject.NtContinueRedirect": {
+      "title": "NtContinue / NtContinueEx による実行コンテキスト切替",
+      "description": "未マップ領域から NtContinue/NtContinueEx による制御フロー転送が呼び出されました。"
+    },
+    "SV.Hook.Inject.FiberShellcodeExec": {
+      "title": "Windows ファイバーによる未マップ領域シェルコード実行",
+      "description": "スレッドのファイバー化と CreateFiber/SwitchToFiber による未マップ領域への遷移を検出しました。"
+    },
+    "SV.Hook.Inject.TransactedHollowing": {
+      "title": "NTFS トランザクション作成・セクション生成・ロールバック",
+      "description": "Process Doppelganging に典型的な TxF トランザクション作成からロールバックの連鎖を検出しました。"
+    },
+    "SV.Hook.Inject.RemoteSectionMap": {
+      "title": "他プロセスへのリモートセクションマッピング",
+      "description": "非システムプロセスが NtMapViewOfSection 等で他プロセス空間にセクションをマップしました。"
+    },
+    "SV.Hook.Inject.ProcessDebugAttach": {
+      "title": "NtDebugActiveProcess による他プロセスへのデバッグ接続",
+      "description": "非システムプロセスが他プロセスへ NtDebugActiveProcess でデバッガー接続を試みました。"
+    },
+    "SV.Hook.PrivEsc.TokenImpersonation": {
+      "title": "トークン偽装・複製 API の呼び出し",
+      "description": "非システムプロセスが ImpersonateLoggedOnUser・SetThreadToken・DuplicateTokenEx で別権限の偽装を行いました。"
+    },
+    "SV.Hook.PrivEsc.NamedPipeImpersonate": {
+      "title": "名前付きパイプクライアントのトークン偽装",
+      "description": "Potato 系権限昇格の核心手法である ImpersonateNamedPipeClient が非システムプロセスから呼ばれました。"
+    },
+    "SV.Hook.PrivEsc.CreateProcessAsUser": {
+      "title": "別トークンでのプロセス起動 API",
+      "description": "非システムプロセスが CreateProcessAsUserW・CreateProcessWithLogonW で別ユーザー権限のプロセスを起動しました。"
+    },
+    "SV.Hook.PrivEsc.NtLoadDriver": {
+      "title": "NtLoadDriver によるカーネルドライバー直接読込",
+      "description": "BYOVD やルートキットで用いられる NtLoadDriver の直接呼び出しを検出しました。"
+    },
+    "SV.Hook.PrivEsc.NtUnloadDriver": {
+      "title": "NtUnloadDriver によるカーネルドライバー解除試行",
+      "description": "セキュリティフィルタードライバー等の無効化に使われる NtUnloadDriver の呼び出しを検出しました。"
+    },
+    "SV.Hook.PrivEsc.NetUserAdminAdd": {
+      "title": "NetApi32 によるローカルユーザー追加・グループ昇格",
+      "description": "バックドアアカウント作成や管理者グループ追加につながる NetUserAdd・NetLocalGroupAddMembers を検出しました。"
+    },
+    "SV.Hook.Service.AnsiCreateModify": {
+      "title": "ANSI 版 API による Windows サービス作成・変更",
+      "description": "CreateServiceA または ChangeServiceConfigA によるサービス登録・構成変更を検出しました。"
+    },
+    "SV.Hook.Service.WideCreateModify": {
+      "title": "CreateServiceW による不審パスのサービス登録・変更",
+      "description": "非システムプロセスがユーザー領域やシェルを指すサービスを CreateServiceW 等で作成・変更しました。"
+    },
+    "SV.Hook.Service.DeleteServiceApi": {
+      "title": "DeleteService API によるサービス削除",
+      "description": "非システムプロセスが DeleteService で既存 Windows サービスの削除を試みました。"
+    },
+    "SV.Hook.Service.SuspiciousNamedPipe": {
+      "title": "不審な C2・横展開向け名前付きパイプの作成",
+      "description": "侵害後ツールや SMB ビーコンに特徴的な名前付きパイプの作成・接続を検出しました。"
+    },
+    "SV.Hook.Service.ComElevatedMoniker": {
+      "title": "昇格 COM モニカーまたは高リスク DCOM CLSID の起動",
+      "description": "非システムプロセスが CoGetObject や CoCreateInstanceEx で昇格用 COM オブジェクトを起動しました。"
+    },
+    "SV.Hook.Service.InProcessWmiExec": {
+      "title": "WbemExecMethod によるプロセス内 WMI メソッド実行",
+      "description": "wmic.exe を使わず COM 経由で直接 WbemExecMethod を呼び出しました。"
+    },
+    "SV.Hook.Network.StratumJsonRpc": {
+      "title": "ソケット送信フックで Stratum JSON-RPC 採掘通信を検出",
+      "description": "ソケット送信時に Stratum マイニングプロトコル（mining.subscribe 等）を検出しました。"
+    },
+    "SV.Hook.Network.SmbAdminShareMount": {
+      "title": "WNetAddConnection2W による SMB 管理共有接続",
+      "description": "リモートホストの ADMIN$・C$・IPC$ 管理共有への接続をフックで検出しました。"
+    },
+    "SV.Hook.Network.LanConnectBurst": {
+      "title": "内部 LAN 横展開ポートへのソケット接続バースト",
+      "description": "60 秒以内に 5 台以上の内部ホストの 135/139/445/3389 ポートへの接続試行を検出しました。"
+    },
+    "SV.Hook.Network.AnsiHttpDownload": {
+      "title": "ANSI 版 WinINet・URLDownloadToFileA による通信",
+      "description": "ネイティブドロッパー等で頻用される ANSI 版 WinINet または URLDownloadToFileA の呼び出しを検出しました。"
+    },
+    "SV.Hook.Network.UrlDownloadToFile": {
+      "title": "URLDownloadToFileW による一時領域への直接ダウンロード",
+      "description": "非システムプロセスが URLDownloadToFileW で Temp/AppData/Public 配下へファイルを保存しました。"
+    },
+    "SV.Hook.Network.WebSocketOrQuicUnbacked": {
+      "title": "未マップ領域からの WebSocket・QUIC ストリーム送信",
+      "description": "未マップ実行メモリから WinHTTP WebSocket または MsQuic 経由の送信を検出しました。"
+    },
+    "SV.Hook.Ransomware.CryptoEncryptBurst": {
+      "title": "非システムプロセスによる大量対称暗号化 API バースト",
+      "description": "非システムプロセスが 30 秒以内に 100 回以上の BCryptEncrypt/CryptEncrypt を実行しました。"
+    },
+    "SV.Hook.Ransomware.RestartManagerShutdown": {
+      "title": "Restart Manager によるファイルロック解除シャットダウン",
+      "description": "RmStartSession に続いて 30 秒以内に RmShutdown を呼び出し、ロック中のアプリを終了させました。"
+    },
+    "SV.Hook.Ransomware.HiddenSystemFileAttr": {
+      "title": "SetFileAttributesW による隠し・システム属性付与",
+      "description": "非システムプロセスが Temp/AppData/Public のファイルに隠し・システム属性を設定しました。"
+    },
+    "SV.Hook.Ransomware.DeleteFileBurstApi": {
+      "title": "ユーザー領域での連続ファイル削除 API バースト",
+      "description": "非システムプロセスが 30 秒以内に 20 件以上のユーザー領域パスを DeleteFileW/NtDeleteFile で削除しました。"
+    },
+    "SV.Hook.Office.SuspiciousDllLoad": {
+      "title": "Office プロセスによるスクリプト・CLR・通信 DLL の動的読込",
+      "description": "Office プロセスが vbscript.dll・mscoree.dll・urlmon.dll 等の不審なモジュールを動的に読み込みました。"
+    },
+    "SV.Hook.Script.AmsiMaliciousContentTag": {
+      "title": "AMSI フックが高リスクスクリプト内容タグを検出",
+      "description": "AmsiScanBuffer/AmsiScanString の検査対象から AMSI 回避・反射ロード・ダウンロード実行等の高リスクタグが検出されました。"
+    },
+    "SV.Hook.Script.UnmanagedClrHost": {
+      "title": "未マップ・ネイティブ領域からの .NET CLR 初期化",
+      "description": "メモリ内 .NET アセンブリ実行の前段階となる CLRCreateInstance 等の呼び出しを検出しました。"
+    },
+    "SV.Hook.Script.InProcessActiveScript": {
+      "title": "プロセス内 VBScript・JScript エンジンの動的実行",
+      "description": "ActiveScriptParseText や JsRunScript によるインプロセス動的スクリプト実行を検出しました。"
+    },
+    "SV.Hook.Script.UnbackedDecompress": {
+      "title": "未マップ領域からの RtlDecompressBuffer メモリ展開",
+      "description": "未マップ実行領域が RtlDecompressBuffer 系 API でステージペイロードをメモリ展開しました。"
+    },
+    "SV.Hook.Observe.AntiVmRootDevice": {
+      "title": "デバイス・仮想環境照会をフック観測",
+      "description": "仮想化デバイスやファームウェア関連パスの参照を観測しました。"
+    },
+    "SV.Hook.Observe.KnownDllsNtdllOpen": {
+      "title": "KnownDlls\\ntdll.dll セクション参照を観測",
+      "description": "プロセスによる \\KnownDlls\\ntdll.dll セクションオープンを観測しました。"
+    },
+    "SV.Hook.Observe.RwToRxUnpack": {
+      "title": "メモリ保護の書込可能から実行可能への遷移",
+      "description": "JIT コンパイラーやアンパッカーで見られる RW→RX メモリ保護変更を観測しました。"
+    },
+    "SV.Hook.Observe.DotNetInMemoryAssembly": {
+      "title": "メモリ内 .NET アセンブリ読込を観測",
+      "description": "ディスクを介さずメモリバイト列から .NET アセンブリが読み込まれました。"
+    },
+    "SV.Hook.Observe.RogueRootCertInstall": {
+      "title": "ルート証明書ストアへの追加要求を観測",
+      "description": "Windows ルート証明書ストアへの証明書登録要求を観測しました。"
+    },
+    "SV.Hook.Observe.ComWmiLateralOrExec": {
+      "title": "COM・WMI 実行呼び出しを観測",
+      "description": "プロセスによる COM または WMI 実行インターフェース呼び出しを観測しました。"
+    },
+    "SV.Hook.Observe.ComTaskScheduler": {
+      "title": "タスクスケジューラー COM 操作を観測",
+      "description": "プロセスがタスクスケジューラーの COM インターフェースを呼び出しました。"
+    },
+    "SV.Hook.Observe.ScreenCapture": {
+      "title": "画面キャプチャー操作を観測",
+      "description": "デスクトップ画面のグラフィック取得操作をフックで観測しました。"
+    },
+    "SV.Hook.Observe.DirectSyscall": {
+      "title": "直接システムコールを観測",
+      "description": "ntdll/win32u 外からの直接 syscall 実行を観測しました（Go バイナリ等でも発生します）。"
+    },
+    "SV.Hook.Observe.IndirectSyscall": {
+      "title": "間接システムコールを観測",
+      "description": "外部コードから ntdll 内の syscall 命令へ直接分岐する間接システムコールを観測しました。"
+    },
+    "SV.Hook.Observe.AgentPipeProbed": {
+      "title": "監視リソースへの参照を観測",
+      "description": "テレメトリ基盤に関連するパスやパイプへの照会を観測しました。"
+    },
+    "SV.Hook.Observe.CircuitBreakerTripped": {
+      "title": "フックレート制限サーキットブレーカー作動",
+      "description": "異常な高頻度 API 呼び出しに対し、プロセス保護用のフック制限が作動しました。"
+    },
+    "SV.Chain.Stealer.ChromeCredDpapi": {
+      "title": "Chromium 認証情報読取後の DPAPI 復号",
+      "description": "非所有プロセスが Chrome・Brave・Opera の認証情報読取後 60 秒以内に DPAPI 復号を実行しました。"
+    },
+    "SV.Chain.Stealer.ChromeCredDpapiExfil": {
+      "title": "Chromium 認証情報窃取チェーン（読取→DPAPI→外部送信）",
+      "description": "非所有プロセスが Chromium 認証情報を読取・DPAPI 復号し 120 秒以内に外部送信しました。"
+    },
+    "SV.Chain.Stealer.EdgeCredDpapi": {
+      "title": "Microsoft Edge 認証情報読取後の DPAPI 復号",
+      "description": "非 Edge プロセスが Edge 資格情報 DB 読取後 60 秒以内に DPAPI 復号を実行しました。"
+    },
+    "SV.Chain.Stealer.EdgeCredDpapiExfil": {
+      "title": "Edge 認証情報窃取チェーン（読取→DPAPI→外部送信）",
+      "description": "非 Edge プロセスが Edge 認証情報を読取・DPAPI 復号し外部送信しました。"
+    },
+    "SV.Chain.Stealer.FirefoxNssOrExfil": {
+      "title": "Firefox 認証情報読取後の NSS 復号または外部送信",
+      "description": "非 Firefox プロセスが logins.json/key4.db 読取後 60 秒以内に PK11_Decrypt または送信 API を実行しました。"
+    },
+    "SV.Chain.Stealer.ChromiumAbeThenExfil": {
+      "title": "Chromium ABE バイパス後の外部データ送信",
+      "description": "Chromium ABE 復号シグナル発生後 120 秒以内に外部送信が行われました。"
+    },
+    "SV.Chain.Stealer.EtwBrowserCredExfil": {
+      "title": "ETW 単独相関：ブラウザー認証情報読取後の外部ネットワーク通信",
+      "description": "API フック非依存で、非所有プロセスがブラウザー資格情報読取後 120 秒以内に外部接続しました。"
+    },
+    "SV.Chain.Stealer.EtwBrowserCredArchive": {
+      "title": "ETW 単独相関：ブラウザー認証情報読取後のアーカイブ生成",
+      "description": "非所有プロセスがブラウザー認証情報を読み取った後 120 秒以内に一時領域へ圧縮書庫を作成しました。"
+    },
+    "SV.Chain.Stealer.EtwWalletExfil": {
+      "title": "ETW 単独相関：暗号資産ウォレット読取後の外部通信",
+      "description": "暗号資産ウォレットファイルを読み取った後 120 秒以内に外部ホストへ接続しました。"
+    },
+    "SV.Chain.Stealer.EtwChatTokenExfil": {
+      "title": "ETW 単独相関：チャットセッショントークン読取後の外部通信",
+      "description": "非所有プロセスが Discord/Telegram トークン保存先を読取後 120 秒以内に外部通信しました。"
+    },
+    "SV.Chain.Stealer.VaultOrCredManagerExfil": {
+      "title": "Windows 資格情報マネージャー列挙後の圧縮または外部送信",
+      "description": "非ブラウザープロセスが資格情報ストアを列挙後 60 秒以内に外部送信または一時圧縮を行いました。"
+    },
+    "SV.Chain.Stealer.WalletArchiveStaging": {
+      "title": "暗号資産ウォレット参照後のアーカイブ作成",
+      "description": "暗号資産ウォレット読取後 120 秒以内に圧縮アーカイブが作成されました。"
+    },
+    "SV.Chain.Stealer.DiscordTokenApiExfil": {
+      "title": "Discord トークン読取後の外部送信 API 実行",
+      "description": "Discord 以外のプロセスが leveldb トークンを読取後 60 秒以内に送信 API を呼び出しました。"
+    },
+    "SV.Chain.Stealer.SshAwsKubeKeyExfil": {
+      "title": "非 CLI プロセスによる SSH・AWS・Kube 鍵読取と外部送信",
+      "description": "SSH/Git/クラウド CLI 以外のプロセスが秘密鍵・クラウド資格情報を読取後に外部送信しました。"
+    },
+    "SV.Chain.Stealer.DpapiMasterKeyExfil": {
+      "title": "DPAPI マスター鍵読取後の圧縮または外部送信",
+      "description": "非システムプロセスが DPAPI Protect マスター鍵を読取後 120 秒以内に圧縮または外部送信しました。"
+    },
+    "SV.Chain.Stealer.BrowserCopyThenExfil": {
+      "title": "ブラウザー DB 読取・一時コピー・外部送信チェーン",
+      "description": "非所有プロセスがブラウザー DB を一時コピーし 120 秒以内に外部送信しました。"
+    },
+    "SV.Chain.Stealer.BrowserCredFileAccess": {
+      "title": "非所有プロセスによるブラウザー認証情報 DB 読取",
+      "description": "正規ブラウザー以外のプロセスが Chrome・Edge・Brave・Opera・Firefox の認証情報ファイルを読み取りました。"
+    },
+    "SV.Chain.Stealer.DpapiArchiveExfil": {
+      "title": "認証情報参照・DPAPI 復号・アーカイブ・送信の連鎖",
+      "description": "非システムプロセスが資格情報参照、DPAPI 復号、書庫作成、外部通信を連続実行しました。"
+    },
+    "SV.Chain.Stealer.ClipboardBurstExfil": {
+      "title": "クリップボード取得後の外部送信シーケンス",
+      "description": "非システムプロセスが GetClipboardData 実行後 60 秒以内に外部送信を行いました。"
+    },
+    "SV.Chain.Stealer.ScriptVaultReadStage": {
+      "title": "スクリプトホストによる認証情報読取と一時ファイル作成",
+      "description": "PowerShell・WScript・CMD が資格情報ディレクトリを読取後に一時領域へ出力しました。"
+    },
+    "SV.Chain.Creds.LsassMiniDumpWrite": {
+      "title": "LSASS メモリダンプ API 後のダンプファイル書出",
+      "description": "LSASS 向け MiniDumpWriteDump またはメモリ読取後 30 秒以内に一時領域へダンプファイルが出力されました。"
+    },
+    "SV.Chain.Creds.LsassDumpWithEvasion": {
+      "title": "防御改ざん直後の LSASS メモリ参照・ダンプ",
+      "description": "AMSI/ETW/フック改ざんシグナル発生後 60 秒以内に LSASS メモリへアクセスしました。"
+    },
+    "SV.Chain.Creds.SamHiveReadThenExfil": {
+      "title": "SAM・SECURITY ハイブ読取後の外部送信",
+      "description": "非システムプロセスが SAM/SYSTEM/SECURITY ハイブを読取後 120 秒以内に外部送信しました。"
+    },
+    "SV.Chain.Creds.EtwProcessAccessLsassDump": {
+      "title": "ETW 相関：LSASS プロセスアクセス後のダンプ書出",
+      "description": "ETW で lsass.exe への高権限アクセスを検出した 30 秒以内にダンプファイルが作成されました。"
+    },
+    "SV.Chain.Creds.ComsvcsMiniDump": {
+      "title": "rundll32 comsvcs.dll MiniDump による LSASS ダンプ",
+      "description": "LSASS メモリダンプに使われる rundll32 comsvcs.dll MiniDump（または #24）が実行されました。"
+    },
+    "SV.Chain.Creds.RegSaveSamSystem": {
+      "title": "reg.exe による SAM・SYSTEM・SECURITY ハイブのエクスポート",
+      "description": "資格情報ハッシュを含む HKLM\\SAM・SYSTEM・SECURITY を reg save で保存しました。"
+    },
+    "SV.Chain.Creds.NtdsUtilIfm": {
+      "title": "ntdsutil IFM による Active Directory NTDS ダンプ",
+      "description": "NTDS.dit 資格情報データベースを抽出する ntdsutil IFM コマンドが実行されました。"
+    },
+    "SV.Chain.Creds.ShadowSymlinkSamCopy": {
+      "title": "ボリュームシャドウコピー経由の SAM/SYSTEM 抽出",
+      "description": "ファイルロック回避のため HarddiskVolumeShadowCopy から SAM/SYSTEM をコピーしようとしました。"
+    },
+    "SV.Chain.Ransomware.VssDeleteThenRename": {
+      "title": "シャドウコピー削除後のユーザー文書拡張子変更",
+      "description": "シャドウコピー削除コマンドの実行後 5 分以内にユーザー文書の拡張子が書き換えられました。"
+    },
+    "SV.Chain.Ransomware.VssApiThenDocEncrypt": {
+      "title": "VSS 削除・暗号化 API・ユーザー文書上書きの連鎖",
+      "description": "VSS 削除シグナル、対称暗号化 API、ユーザー文書への書き込みが同一プロセスで連続発生しました。"
+    },
+    "SV.Chain.Ransomware.CryptoApiThenDocRename": {
+      "title": "暗号化 API 後のユーザー文書 5 件以上の拡張子改変",
+      "description": "非システムプロセスが対称暗号化 API 実行後、2 分以内に 5 件のユーザー文書の拡張子を変更しました。"
+    },
+    "SV.Chain.Ransomware.UsnDeleteThenRename": {
+      "title": "USN ジャーナル削除後のユーザー文書拡張子変更",
+      "description": "FSCTL_DELETE_USN_JOURNAL の実行後 3 分以内にユーザー文書の拡張子が変更されました。"
+    },
+    "SV.Chain.Ransomware.RecoveryWipeAndNote": {
+      "title": "復旧機能破壊後の身代金メモ配置",
+      "description": "シャドウコピーや復旧設定を無効化した後 5 分以内にユーザーフォルダーへ身代金メモを作成しました。"
+    },
+    "SV.Chain.Ransomware.StopServiceThenEncrypt": {
+      "title": "バックアップ・DB サービス停止後の文書改変",
+      "description": "バックアップや DB サービスを停止した後 3 分以内にユーザー文書の拡張子改変が発生しました。"
+    },
+    "SV.Chain.Ransomware.CryptoApiThenDocDelete": {
+      "title": "暗号化 API 後のユーザー文書 5 件以上の削除",
+      "description": "対称暗号化 API 呼び出し後 2 分以内に 5 件以上のユーザー文書が削除されました。"
+    },
+    "SV.Chain.Ransomware.RestartManagerOverwrite": {
+      "title": "Restart Manager 終了後のユーザー文書 5 件上書き",
+      "description": "RmShutdown 実行後 2 分以内に 5 件のユーザー文書が上書きされました。"
+    },
+    "SV.Chain.Ransomware.NoteAndToolLockout": {
+      "title": "身代金メモ作成とタスクマネージャー等無効化の併用",
+      "description": "ユーザー領域への身代金メモ配置と管理ツール無効化設定が 2 分以内に連続発生しました。"
+    },
+    "SV.Chain.Ransomware.ArchiveEncryptDelete": {
+      "title": "パスワード付きアーカイブ作成後のユーザー文書削除",
+      "description": "暗号化オプション付きアーカイバー実行後 2 分以内にユーザー文書が削除されました。"
+    },
+    "SV.Chain.Inject.PsEncodedThenInject": {
+      "title": "エンコード PowerShell 起動後のリモート注入",
+      "description": "エンコード引数付き PowerShell 起動後 2 分以内にリモートメモリ書込またはスレッド注入を行いました。"
+    },
+    "SV.Chain.Inject.DotNetReflectiveRemote": {
+      "title": "CLR 初期化後のリモート書込・リモート実行チェーン",
+      "description": "プロセス内 CLR 起動後に他プロセスへの書込とリモートスレッド/APC 起動が連続発生しました。"
+    },
+    "SV.Chain.Inject.HollowingChain": {
+      "title": "プロセスホローイング API 連鎖（作成→置換→再開）",
+      "description": "プロセス作成、セクション解除またはリモート PE 書込、スレッド再開の完全連鎖を検出しました。"
+    },
+    "SV.Chain.Inject.DirectSyscallRemoteWrite": {
+      "title": "直接・間接システムコール後のリモートメモリ注入",
+      "description": "直接/間接システムコール検出後 60 秒以内にリモートメモリ書込またはセクションマップを実行しました。"
+    },
+    "SV.Chain.Inject.PoolPartyChain": {
+      "title": "リモート書込後の PoolParty スレッドプール注入",
+      "description": "他プロセスへのメモリ書き込み後 60 秒以内に PoolParty 注入シグナルが発生しました。"
+    },
+    "SV.Chain.Inject.VehBpThenInjectOrBypass": {
+      "title": "VEH ハードウェアブレークポイント後のスクリプト・注入連鎖",
+      "description": "VEH とデバッグレジスタ設定後 60 秒以内に CLR 読込またはリモート注入が実行されました。"
+    },
+    "SV.Chain.Inject.EtwThreadContextHijack": {
+      "title": "ETW 相関：他プロセスアクセス後のスレッドコンテキスト改ざん",
+      "description": "ETW でリモートプロセスアクセスを検出した 30 秒以内にリモートスレッドコンテキスト変更が発生しました。",
+      "benignContext": "通常アプリがエンコード PowerShell・CLR 読込・直接システムコール・VEH 等をリモート注入へ連鎖させることはありません。",
+      "maliciousContext": "回避手法とリモート書込・ホローイング・PoolParty・リモートスレッド起動を結ぶ確定的な注入チェーンです。"
+    },
+    "SV.Chain.Inject.AmsiPatchThenScriptExec": {
+      "title": "AMSI 改ざん直後のスクリプト・CLR 実行",
+      "description": "AMSI 改ざんシグナル発生後 60 秒以内にスクリプトまたは CLR アセンブリが実行されました。"
+    },
+    "SV.Chain.Inject.ScriptHostDropAndExec": {
+      "title": "旧スクリプトホストによる実行体配置と即時起動",
+      "description": "WScript・CScript・MSHTA が Temp/AppData に実行ファイルを書き込み 5 分以内に起動しました。"
+    },
+    "SV.Chain.Inject.UrlDownloadDropExec": {
+      "title": "URLDownloadToFile 取得直後の子プロセス起動",
+      "description": "URLDownloadToFile によるダウンロード後 2 分以内に一時領域の実行ファイルを起動しました。"
+    },
+    "SV.Chain.Inject.UnbackedAllocRemoteThread": {
+      "title": "RW→RX 展開後のリモートスレッド・APC 起動",
+      "description": "RW→RX メモリ保護変更後 60 秒以内に別プロセスへリモートスレッドまたは APC を投入しました。"
+    },
+    "SV.Chain.Inject.EtwBypassThenDotNet": {
+      "title": "ETW パッチ直後のメモリ内 .NET アセンブリ読込",
+      "description": "ETW 改ざん後に 60 秒以内でメモリ内 .NET アセンブリが読み込まれました。"
+    },
+    "SV.Chain.Dropper.OfficeScriptTempDrop": {
+      "title": "Office・PDF 起動のスクリプトが一時領域へペイロード投下",
+      "description": "Office または PDF ビューアーから起動したスクリプトが 2 分以内に実行体・スクリプトを一時配置しました。"
+    },
+    "SV.Chain.Dropper.BrowserScriptPersist": {
+      "title": "ブラウザー・チャット起動のスクリプトが永続化登録",
+      "description": "ブラウザー・チャットアプリから起動したスクリプトが 2 分以内に自動起動レジストリを書き込みました。"
+    },
+    "SV.Chain.Dropper.OfficeLolBinDownload": {
+      "title": "Office・PDF が外部 URL 付きの標準ツールを起動",
+      "description": "Office や PDF 閲覧アプリがリモート URL を指定した mshta・certutil・curl・PowerShell を起動しました。"
+    },
+    "SV.Chain.Dropper.ObfuscatedPsDownloadDrop": {
+      "title": "難読化 PowerShell による外部取得・実行体配置",
+      "description": "エンコード/非表示 PowerShell が外部接続後に一時領域へ実行ファイルを出力しました。"
+    },
+    "SV.Chain.Dropper.LnkRemovableWmiWorm": {
+      "title": "リムーバブル媒体 LNK 起因の WMI・永続化チェーン",
+      "description": "外部メディア上のショートカットまたはスクリプト起動から WMI 実行と永続化登録へ連鎖しました。"
+    },
+    "SV.Chain.Dropper.ArchiveExtractScriptExec": {
+      "title": "書庫展開直後のスクリプト・LNK 実行チェーン",
+      "description": "アーカイバーが一時領域へスクリプト/LNK を展開した後 2 分以内にスクリプトエンジンが起動されました。"
+    },
+    "SV.Chain.Dropper.MshtaDropPersist": {
+      "title": "MSHTA 実行からの永続化登録チェーン",
+      "description": "mshta.exe がリモートまたはインラインスクリプトを実行後 2 分以内に永続化を登録しました。"
+    },
+    "SV.Chain.Dropper.BitsDownloadExec": {
+      "title": "BITS 転送によるダウンロードと実行チェーン",
+      "description": "BITS ジョブが外部ファイルを取得後 3 分以内に実行ファイルまたは通知コマンドを起動しました。"
+    },
+    "SV.Chain.Dropper.PowerShellDropAndExec": {
+      "title": "PowerShell による一時実行体の配置と起動",
+      "description": "PowerShell が Temp/AppData に実行ファイルを書き込み 5 分以内に起動しました。"
+    },
+    "SV.Chain.Dropper.ArchiveChildTempScript": {
+      "title": "書庫参照スクリプトホストの子シェルが一時スクリプト出力",
+      "description": "書庫を参照したスクリプトホストの子シェルが 2 分以内に一時スクリプトを書き込みました。"
+    },
+    "SV.Chain.Dropper.TempScriptThenTask": {
+      "title": "一時スクリプト配置後のスケジュールタスク登録",
+      "description": "ユーザー領域へスクリプトを作成した 2 分以内にスケジュールタスクが登録されました。"
+    },
+    "SV.Chain.Dropper.BrowserDownloadScript": {
+      "title": "ブラウザーダウンロード直後のスクリプトホスト起動",
+      "description": "ブラウザーが Downloads にスクリプト・HTA・LNK・ISO を保存した直後にスクリプトが起動しました。"
+    },
+    "SV.Chain.Dropper.OfficeMacroPersist": {
+      "title": "Office のスクリプト DLL 読込後の永続化レジストリ書込",
+      "description": "Office プロセスがスクリプト関連 DLL を読み込んだ後 2 分以内に永続化キーを書き込みました。"
+    },
+    "SV.Chain.Dropper.DllDropAndRundll32": {
+      "title": "ユーザー領域への DLL 配置と rundll32・regsvr32 実行",
+      "description": "一時領域へ DLL を配置した 2 分以内に rundll32.exe または regsvr32.exe で実行されました。"
+    },
+    "SV.Chain.PrivEsc.MsSettingsFodhelper": {
+      "title": "ms-settings 乗っ取り後の fodhelper 等自動昇格バイパス",
+      "description": "ms-settings レジストリ改ざん後 60 秒以内に fodhelper.exe または computerdefaults.exe が起動しました。"
+    },
+    "SV.Chain.PrivEsc.EventvwrMscfileChain": {
+      "title": "mscfile・Folder 乗っ取り後の eventvwr・sdclt 起動",
+      "description": "HKCU の mscfile/Folder コマンド改ざん後 60 秒以内に eventvwr.exe または sdclt.exe が起動しました。"
+    },
+    "SV.Chain.PrivEsc.TokenImpersonateSpawn": {
+      "title": "トークン偽装直後の別トークンプロセス起動",
+      "description": "トークン偽装 API の呼び出し後 30 秒以内に別権限で新プロセスを起動しました。"
+    },
+    "SV.Chain.PrivEsc.ServiceBinPathAndStart": {
+      "title": "サービスの ImagePath 改ざんと即時起動",
+      "description": "サービスの実行パスをユーザー領域やシェルへ書き換えた後 60 秒以内に起動しました。"
+    },
+    "SV.Chain.PrivEsc.AlwaysInstallElevatedMsi": {
+      "title": "AlwaysInstallElevated 有効化直後の msiexec 実行",
+      "description": "AlwaysInstallElevated を有効にした後 2 分以内に msiexec.exe を起動しました。"
+    },
+    "SV.Chain.PrivEsc.ByovdThenSecurityKill": {
+      "title": "ドライバー読込直後のセキュリティドライバー解除・妨害",
+      "description": "BYOVD 手法に典型的なドライバー読込と直後のアンロード・エージェント攻撃を検出しました。"
+    },
+    "SV.Chain.Miner.StratumPortHighCpu": {
+      "title": "外部 Stratum プール通信と高 CPU 負荷の相関",
+      "description": "外部 Stratum ポートへの接続と 70% 以上の高 CPU 使用率が 3 分以内に同一プロセスで発生しました。"
+    },
+    "SV.Chain.Miner.StratumRpcHighCpu": {
+      "title": "Stratum JSON-RPC 送信と高 CPU 負荷の相関",
+      "description": "Stratum JSON-RPC 送信後 3 分以内に 70% 以上の高 CPU 負荷が観測されました。"
+    },
+    "SV.Chain.Miner.GpuComputeWithStratum": {
+      "title": "GPU 演算ライブラリ読込後の Stratum プール接続",
+      "description": "opencl.dll や nvcuda.dll の読込後 3 分以内に外部 Stratum プールへ接続しました。"
+    },
+    "SV.Chain.Miner.CliFlagsWithStratum": {
+      "title": "マイニング引数起動後の外部プール接続",
+      "description": "マイナー固有引数で起動したプロセスが 3 分以内に外部プール接続を行いました。"
+    },
+    "SV.Chain.Miner.DropperExtremeCpu": {
+      "title": "一時領域実行体の外部通信と極端な高 CPU 持続",
+      "description": "Temp/AppData 配下の実行ファイルが外部通信後に 85% 以上の高 CPU 負荷を継続しました。"
+    },
+    "SV.Chain.Miner.DnsPoolThenHighCpu": {
+      "title": "マイニングプール DNS 解決後の高 CPU 負荷",
+      "description": "既知マイニングプールドメインの DNS 解決後 3 分以内に 70% 以上の CPU 負荷が続きました。"
+    },
+    "SV.Chain.Worm.LanScanSmbDrop": {
+      "title": "内部 LAN 探索後のリモート SMB 管理共有へのファイル配置",
+      "description": "内部ホストの横展開ポート探索後 3 分以内にリモート ADMIN$/C$/IPC$ 共有へファイルを配置しました。"
+    },
+    "SV.Chain.Worm.SmbMountRemoteService": {
+      "title": "SMB 管理共有接続後のリモートサービス作成・起動",
+      "description": "SMB 管理共有マウント後 2 分以内にサービス作成または起動が実行されました。"
+    },
+    "SV.Chain.Worm.WmiLateralSmbCopy": {
+      "title": "WMI リモート実行と SMB 管理共有コピーの連鎖",
+      "description": "WMI 遠隔実行とリモート SMB 管理共有へのコピーが 3 分以内に連続発生しました。"
+    },
+    "SV.Chain.Worm.SelfReplicatePersist": {
+      "title": "別ドライブへの実行体複製と永続化登録",
+      "description": "D:〜Z: ドライブへ実行ファイルを複製した後 2 分以内に自動起動レジストリを書き込みました。"
+    },
+    "SV.Chain.Worm.SmbDropRemoteTask": {
+      "title": "SMB 管理共有展開後のリモートタスク作成",
+      "description": "リモート SMB 管理共有への実行体配置後 3 分以内にリモートスケジュールタスクを作成しました。"
+    },
+    "SV.Chain.Worm.CredDumpThenSmbSpread": {
+      "title": "LSASS 資格情報奪取後の内部 SMB 横展開",
+      "description": "LSASS アクセス・ダンプ後 5 分以内に SMB 管理共有接続または内部横展開ポート接続が行われました。"
+    },
+    "SV.Chain.Backdoor.ReverseShellChain": {
+      "title": "シェル・エンコード PowerShell による直接外向きソケット接続",
+      "description": "cmd.exe またはエンコード PowerShell が 2 分以内に外部へ直接ソケット接続しました。"
+    },
+    "SV.Chain.Backdoor.PowerShellRawSocket": {
+      "title": "PowerShell による非 HTTP 生ソケット外部接続",
+      "description": "PowerShell が 80/443/53 以外のポートへ直接外部ソケット接続を確立しました。"
+    },
+    "SV.Chain.Backdoor.EtwPatchThenPersist": {
+      "title": "ETW・フック改ざん直後の永続化インストール",
+      "description": "ETW またはフック改ざん後に 2 分以内で自動起動・サービス・タスクの永続化が設定されました。"
+    },
+    "SV.Chain.Backdoor.UnbackedNetworkBeacon": {
+      "title": "未マップ実行メモリからの反復 C2 ビーコン送信",
+      "description": "ファイル裏付けのない実行メモリから 2 分以内に 3 回以上の外向き送信 API が呼ばれました。"
+    },
+    "SV.Chain.Backdoor.GoExecThenTlsC2": {
+      "title": "Go ランタイムのシェル実行と TLS/HTTP C2 通信の相関",
+      "description": "Go バイナリによるシェル/LOLBin 起動と Go TLS/HTTP 通信が 2 分以内に相関しました。",
+      "benignContext": "通常アプリが ETW 改ざん、Defender 無効化、キーロガー設置、シェルからの生ソケット通信を連鎖させることはありません。",
+      "maliciousContext": "防御無効化・リバースシェル・未マップビーコン・キーロガーと永続化・外部 C2 送信を結ぶ高精度チェーンです。"
+    },
+    "SV.Chain.Backdoor.KeyloggerThenExfil": {
+      "title": "グローバルキーロガー設置後の外部送信",
+      "description": "グローバルキーボードフック設置後 2 分以内に外部ネットワーク送信が発生しました。",
+      "benignContext": "通常アプリが ETW 改ざん、Defender 無効化、キーロガー設置、シェルからの生ソケット通信を連鎖させることはありません。",
+      "maliciousContext": "防御無効化・リバースシェル・未マップビーコン・キーロガーと永続化・外部 C2 送信を結ぶ高精度チェーンです。"
+    },
+    "SV.Chain.Backdoor.DefenderDisableThenC2": {
+      "title": "Defender 無効化・除外追加後の外部 C2 通信",
+      "description": "Defender 除外設定やリアルタイム保護無効化の直後に外部ネットワーク接続を行いました。"
+    },
+    "SV.Chain.Backdoor.WmiSubThenOutbound": {
+      "title": "WMI 永続イベント購読の登録と外部通信の相関",
+      "description": "WMI 永続イベントサブスクリプション登録の前後 3 分以内に外部通信が発生しました。"
+    },
+    "SV.Host.Network.TelemetryMismatch": {
+      "title": "ホスト側でサンドボックス未報告の通信不一致を検出",
+      "description": "ホスト側ネットワーク監視がサンドボックス ETW に記録されていない不整合な外向き通信を検出しました。"
+    },
+    "SV.Host.Network.WfpIsolationBreach": {
+      "title": "ホスト WFP による隔離突破・隠密流出の遮断",
+      "description": "ホスト側 WFP が隔離境界で隠密データ持ち出しや DNS トンネリング試行を遮断しました。"
+    },
+    "SV.Host.Network.ImdsMetadataProbe": {
+      "title": "ホスト側でクラウド IMDS（169.254.169.254）探索を検出",
+      "description": "ホスト側ネットワーク監視がクラウドメタデータエンドポイント 169.254.169.254 への接続試行を検出しました。"
+    },
+    "SV.Host.Network.WfpLanScanBurst": {
+      "title": "ホスト WFP が内部 LAN 横展開スキャンを遮断",
+      "description": "ホスト側 WFP が 60 秒以内に 5 台以上の内部ホストの横展開ポートへの探索接続を遮断しました。"
+    },
+    "SV.Host.Network.UnattributedGuestEgress": {
+      "title": "サンドボックス帰属のない外部送信通信をホスト側で検出",
+      "description": "ホスト VPN/WFP ブリッジがサンドボックス側のプロセス報告と一致しない外部通信を観測しました。"
+    },
+    "SV.Host.Network.WfpBlockedBurst": {
+      "title": "ホスト WFP による連続遮断外向き通信バースト",
+      "description": "ホスト側 WFP が複数宛先へのブロック対象外向き通信の連続発生を検知しました。",
+      "benignContext": "通常のサンドボックスアプリはサンドボックス計測の回避、クラウドメタデータ探索、ホスト側ファイアウォール違反を起こしません。",
+      "maliciousContext": "サンドボックス外部から WFP/VPN 隔離違反、内部探索、計測回避の通信を確実に裏付けます。"
+    },
+    "SV.Host.Agent.BinaryTampered": {
+      "title": "ホスト側で GuestAgent またはフック DLL の改ざんを検出",
+      "description": "ホスト整合性検査が GuestAgent またはフック DLL バイナリの改変を確認しました。"
+    },
+    "SV.Host.Agent.ServiceTampered": {
+      "title": "ホスト側で GuestAgent サービス改ざん・死活断絶を検出",
+      "description": "ホスト監視が GuestAgent サービスの不正変更またはテレメトリ心拍の異常停止を検出しました。"
+    },
+    "SV.Host.Agent.HookChannelTampered": {
+      "title": "ホスト側で API フックリング・通信路改ざんを検出",
+      "description": "ホスト側受信検査がユーザーモード API フックのリングバッファまたは転送路の改ざんを検出しました。"
+    },
+    "SV.Host.Agent.EtwWatchdogTamper": {
+      "title": "ホスト監視でサンドボックス ETW セッションの強制停止を検出",
+      "description": "ホスト側ウォッチドッグがサンドボックス内の重要カーネル ETW セッションの強制停止または改ざんを確認しました。"
+    },
+    "SV.Host.Memory.UnmappedPePayload": {
+      "title": "ホスト側でサンドボックスメモリから未マップ PE イメージを抽出",
+      "description": "ホストメモリ抽出機能がサンドボックスプロセス空間からファイル裏付けのない反射ロード PE を取得しました。"
+    },
+    "SV.Host.Memory.Tier2DirectSyscallOrPeb": {
+      "title": "ホスト逆アセンブルがメモリペイロード内の直接システムコール等を検出",
+      "description": "メモリ抽出ペイロードのホスト側逆アセンブルで直接システムコールや PEB 走査命令を確認しました。"
+    },
+    "SV.Host.Memory.Tier2ApiHashOrXorLoop": {
+      "title": "ホスト逆アセンブルがメモリペイロード内の API ハッシュ・XOR 復号を検出",
+      "description": "メモリ抽出データのホスト側解析で API ハッシュ探索、XOR 復号ループ、スタック文字列を確認しました。"
+    },
+    "SV.Host.Memory.HollowedImageMismatch": {
+      "title": "ホスト検証でプロセスホローイングによるイメージ不一致を確認",
+      "description": "ホストメモリ検査により実行中プロセスのメモリイメージがディスク上の PE セクションと一致しないことを確認しました。"
+    },
+    "SV.Host.Memory.AmsiOrEtwBypassScript": {
+      "title": "ホスト静的解析が捕捉スクリプト内の AMSI/ETW 回避コードを検出",
+      "description": "捕捉されたスクリプトバッファのホスト静的解析により明示的な AMSI/ETW 無効化処理を確認しました。"
+    },
+    "SV.Host.Disk.HighEntropyBurst": {
+      "title": "ホストオフライン差分で高エントロピー文書ファイルの急増を検出",
+      "description": "オフライン VHDX 比較で非圧縮形式のユーザーファイル 10 件以上がエントロピー 7.5 以上に変化しました。"
+    },
+    "SV.Host.Disk.DocumentHeaderLostBurst": {
+      "title": "ホストオフライン差分で複数文書のファイルヘッダー破損を検出",
+      "description": "オフライン VHDX 比較により 5 件以上の変更済みユーザー文書で本来のファイルヘッダーが失われたことを確認しました。"
+    },
+    "SV.Host.Disk.MassDocDeletionDiff": {
+      "title": "ホストオフライン差分でユーザー文書の大量削除を確認",
+      "description": "オフライン VHDX 比較によりユーザーフォルダーから 20 件以上の文書が削除されたことを確認しました。"
+    },
+    "SV.Host.Disk.RansomNoteOfflineDiff": {
+      "title": "ホストオフライン差分で複数フォルダーに身代金メモを検出",
+      "description": "オフライン VHDX 検査が 3 つ以上のユーザーフォルダーに配置された復号要求メモを検出しました。"
+    },
+    "SV.Host.Disk.SystemBinaryTamper": {
+      "title": "ホストオフライン差分で Windows システムバイナリ改ざんを検出",
+      "description": "オフライン VHDX 比較で System32/SysWOW64 配下に未署名または不正署名の実行ファイル・DLL が確認されました。"
+    },
+    "SV.Host.Disk.SystemVersionDowngrade": {
+      "title": "ホストオフライン差分で System32 ファイルのバージョン低下を検出",
+      "description": "オフライン VHDX 比較で Windows システムバイナリが旧バージョンへ置き換えられたことを検出しました。"
+    },
+    "SV.Host.Disk.DisguisedPeHeader": {
+      "title": "ホストオフライン差分で文書等に偽装された PE バイナリを検出",
+      "description": "オフライン VHDX 検査が文書・画像・テキスト拡張子でありながら MZ/PE ヘッダーを持つ実行ファイルを検出しました。"
+    },
+    "SV.Host.Disk.PersistenceRegistryHijack": {
+      "title": "ホストオフラインレジストリ差分で高リスク永続化を検出",
+      "description": "オフラインハイブ比較により IFEO・Winlogon・LSA・AppInit_DLLs・SafeBoot の永続化改ざんを確認しました。"
+    },
+    "SV.Host.Disk.UnsignedDriverDrop": {
+      "title": "ホストオフライン差分で未署名カーネルドライバー配置を検出",
+      "description": "オフライン VHDX 比較が Windows\\System32\\drivers 配下への未署名 .sys 展開を確認しました。"
+    },
+    "SV.Host.Disk.TaskOrStartupImplant": {
+      "title": "ホストオフライン差分でスタートアップ・タスク永続化を検出",
+      "description": "オフライン VHDX 検査がスタートアップ配下への未署名実行物や新規タスク登録ファイルを確認しました。"
+    },
+    "SV.Host.Signature.InvalidOrTampered": {
+      "title": "ホスト検証で Authenticode 署名のハッシュ不一致・改ざんを検出",
+      "description": "ホスト側の独立 Authenticode 検証が実行中バイナリの署名ダイジェスト不一致を検出しました。"
+    },
+    "SV.Host.Signature.LiveToctouSwap": {
+      "title": "ホスト検証で起動後の TOCTOU バイナリ差し替えを検出",
+      "description": "プロセス起動時と検証時で実行イメージのハッシュが変化した TOCTOU 差し替えを検出しました。"
+    },
+    "SV.Host.Signature.UntrustedRootSpoof": {
+      "title": "ホスト検証で未信頼ルート・自己署名による偽装署名を検出",
+      "description": "ホスト側 Authenticode 検証が未信頼ルートまたは自己署名による発行者偽装を検出しました。"
+    },
+    "SV.Host.Signature.CertificateRevoked": {
+      "title": "ホスト検証で失効済みコード署名証明書を検出",
+      "description": "ホスト側 Authenticode 検証が失効済みまたは明示的に拒否された署名証明書の使用を確認しました。"
+    },
+    "SV.Host.Signature.OfflineInvalidPe": {
+      "title": "ホストオフライン検査で不正署名の PE ファイルを検出",
+      "description": "オフライン VHDX 検査が破損または改ざんされた Authenticode 署名を持つ PE ファイルを検出しました。"
+    },
+    "HookCoincidence.RemoteInjectionPair": {
+      "title": "バッチ横断のリモートメモリ書込とリモート実行プリミティブ対",
+      "description": "同一ターゲット PID に対し 500ms 以内にリモートメモリ書き込みとリモートスレッド/APC/コンテキスト実行が連続発生しました。"
+    }
+  }
+}

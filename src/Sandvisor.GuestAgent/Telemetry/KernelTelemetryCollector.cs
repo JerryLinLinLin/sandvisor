@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.GuestAgent.Services;
 
@@ -169,6 +171,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
     public const string TraceSessionName = "SysDiagTrace";
     public const int MaxEventsPerCategory = 20_000;
+    public const int MaxStructuredEtwEvents = 16_000;
+    public const int MaxScriptBlobs = 512;
     public const int MaxQueuedFileReads = 2_000;
     public const int MaxDrainEventsPerCategory = 4_000;
     public const int MaxDrainIconsPerBatch = 128;
@@ -196,6 +200,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private const long MaxValidFileTimeTicks = 2_650_467_743_999_999_999L;
 
     private static readonly TimeSpan s_exitedParentGracePeriod = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_excludedInfraPidGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_etwPruneRateLimit = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan s_remoteThreadChildSuppressionWindow = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_breakawayAttributionWindow = TimeSpan.FromMinutes(2);
@@ -244,10 +249,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly List<PendingFileActivation> _pendingFileActivations = [];
     private readonly List<PendingPackageActivation> _pendingPackageActivations = [];
     private readonly ConcurrentDictionary<int, byte> _trackedPidSet = new();
-    private readonly ConcurrentDictionary<int, byte> _excludedInfraPids = new();
+    private readonly ConcurrentDictionary<int, long> _excludedInfraPids = new();
     private readonly ConcurrentDictionary<string, byte> _excludedInfraProcessNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, string?> _processNameCache = new();
     private readonly ConcurrentDictionary<string, string> _dnsCache = new(StringComparer.OrdinalIgnoreCase);
+    private int _excludedInfraPidCount;
 
     // Single-threaded ETW consumer caches (reset only when ETW consumer thread is stopped).
     private readonly TwoGenerationCache<ulong, string> _fileObjects = new(MaxObjectPathCacheEntries);
@@ -260,6 +266,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly RingDeque<TelemetryFileEvent> _fileReadEvents = new(MaxQueuedFileReads);
     private readonly RingDeque<TelemetryRegistryEvent> _registryEvents = new(MaxEventsPerCategory);
     private readonly RingDeque<TelemetryNetworkEvent> _networkEvents = new(MaxEventsPerCategory);
+    private readonly RingDeque<TelemetryStructuredEtwEvent> _structuredEtwEvents = new(MaxStructuredEtwEvents);
+    private readonly RingDeque<TelemetryScriptBlobEvent> _scriptBlobs = new(MaxScriptBlobs);
     private readonly HashSet<string> _attemptedIconPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _pendingIconPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _iconPngByPath = new(StringComparer.OrdinalIgnoreCase);
@@ -519,6 +527,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 TrimRingUpToSequence(_registryEvents, static e => e.Sequence, afterSequence);
                 TrimRingUpToSequence(_networkEvents, static e => e.Sequence, afterSequence);
                 TrimRingUpToSequence(_apiEvents, static e => e.Sequence, afterSequence);
+                TrimRingUpToSequence(_structuredEtwEvents, static e => e.Sequence, afterSequence);
+                TrimRingUpToSequence(_scriptBlobs, static e => e.Sequence, afterSequence);
 
                 if (_lastPolledSignalSequence > 0)
                 {
@@ -548,11 +558,20 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
+            pageWatermark = ComputeCategoryPageWatermark(
+                _structuredEtwEvents,
+                static e => e.Sequence,
+                afterSequence,
+                Math.Min(MaxDrainEventsPerCategory, TelemetryStreamProtocol.MaxStructuredEtwEventsPerBatch),
+                pageWatermark);
+            pageWatermark = ComputeScriptBlobPageWatermarkLocked(afterSequence, pageWatermark);
 
             List<TelemetryFileEvent> files = ReadFilePageLocked(afterSequence, MaxDrainEventsPerCategory, ref pageWatermark);
             List<TelemetryRegistryEvent> registry = SliceRingRange(_registryEvents, static e => e.Sequence, afterSequence, pageWatermark);
             List<TelemetryNetworkEvent> network = SliceRingRange(_networkEvents, static e => e.Sequence, afterSequence, pageWatermark);
             List<TelemetryApiEvent>? apiEvents = SliceRingRangeOrNull(_apiEvents, static e => e.Sequence, afterSequence, pageWatermark);
+            List<TelemetryStructuredEtwEvent>? structuredEtwEvents = SliceRingRangeOrNull(_structuredEtwEvents, static e => e.Sequence, afterSequence, pageWatermark);
+            List<TelemetryScriptBlobEvent>? scriptBlobs = SliceRingRangeOrNull(_scriptBlobs, static e => e.Sequence, afterSequence, pageWatermark);
 
             long? batchProcessRevision = LimitProcessPageLocked(
                 pageWatermark,
@@ -560,6 +579,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 registry,
                 network,
                 apiEvents,
+                structuredEtwEvents,
+                scriptBlobs,
                 ref processesToSend);
 
             List<TelemetrySecuritySignal>? signals = null;
@@ -632,8 +653,52 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 SecuritySignals: signals,
                 HealthMetrics: healthMetrics,
                 CategoryDropDelta: dropDelta,
-                ProcessCpuDeltas: cpuDeltas);
+                ProcessCpuDeltas: cpuDeltas,
+                StructuredEtwEvents: structuredEtwEvents,
+                ScriptBlobs: scriptBlobs);
         }
+    }
+
+    private long ComputeScriptBlobPageWatermarkLocked(long afterSequence, long currentWatermark)
+    {
+        if (_scriptBlobs.Count == 0)
+        {
+            return currentWatermark;
+        }
+
+        int startIdx = _scriptBlobs.UpperBoundBySequence(afterSequence, static b => b.Sequence);
+        if (startIdx >= _scriptBlobs.Count)
+        {
+            return currentWatermark;
+        }
+
+        int count = 0;
+        int totalUtf8Bytes = 0;
+        long lastIncludedSeq = afterSequence;
+        for (int i = startIdx; i < _scriptBlobs.Count; i++)
+        {
+            TelemetryScriptBlobEvent blob = _scriptBlobs[i];
+            if (blob.Sequence > currentWatermark)
+            {
+                break;
+            }
+
+            int blobBytes = string.IsNullOrEmpty(blob.Content)
+                ? 0
+                : Math.Min(Encoding.UTF8.GetByteCount(blob.Content), TelemetryStreamProtocol.MaxScriptBlobUtf8Bytes);
+
+            if (count >= TelemetryStreamProtocol.MaxScriptBlobsPerBatch
+                || (count > 0 && totalUtf8Bytes + blobBytes > TelemetryStreamProtocol.MaxScriptBlobTotalUtf8BytesPerBatch))
+            {
+                return Math.Min(currentWatermark, lastIncludedSeq);
+            }
+
+            count++;
+            totalUtf8Bytes += blobBytes;
+            lastIncludedSeq = blob.Sequence;
+        }
+
+        return currentWatermark;
     }
 
     private static long ComputeCategoryPageWatermark<T>(
@@ -788,6 +853,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         List<TelemetryRegistryEvent> registry,
         List<TelemetryNetworkEvent> network,
         List<TelemetryApiEvent>? apiEvents,
+        List<TelemetryStructuredEtwEvent>? structuredEtwEvents,
+        List<TelemetryScriptBlobEvent>? scriptBlobs,
         ref IReadOnlyList<TelemetryProcessRecord> processes)
     {
         if (watermark >= _sequence || processes.Count == 0)
@@ -816,6 +883,22 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             for (int i = 0; i < apiEvents.Count; i++)
             {
                 through = Math.Max(through, apiEvents[i].TimestampUtc.UtcTicks);
+            }
+        }
+
+        if (structuredEtwEvents is not null)
+        {
+            for (int i = 0; i < structuredEtwEvents.Count; i++)
+            {
+                through = Math.Max(through, structuredEtwEvents[i].TimestampUtc.UtcTicks);
+            }
+        }
+
+        if (scriptBlobs is not null)
+        {
+            for (int i = 0; i < scriptBlobs.Count; i++)
+            {
+                through = Math.Max(through, scriptBlobs[i].TimestampUtc.UtcTicks);
             }
         }
 
@@ -911,7 +994,14 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             return;
         }
 
-        _excludedInfraPids[processId] = 0;
+        if (_excludedInfraPids.TryAdd(processId, 0L))
+        {
+            _ = Interlocked.Increment(ref _excludedInfraPidCount);
+        }
+        else
+        {
+            _excludedInfraPids[processId] = 0L;
+        }
 
         lock (_stateLock)
         {
@@ -941,7 +1031,31 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             return;
         }
 
-        _ = _excludedInfraPids.TryRemove(processId, out _);
+        // Retain the exited infra PID for a 5-second grace TTL so delayed ETW buffer flushes
+        // (such as PowerShell EID 4104 from Defender sync helpers) never self-trigger telemetry.
+        if (_excludedInfraPids.ContainsKey(processId))
+        {
+            _excludedInfraPids[processId] = Stopwatch.GetTimestamp();
+        }
+    }
+
+    private void PruneExpiredExcludedInfraPids()
+    {
+        if (Volatile.Read(ref _excludedInfraPidCount) == 0)
+        {
+            return;
+        }
+
+        foreach (KeyValuePair<int, long> entry in _excludedInfraPids)
+        {
+            if (entry.Value != 0L && Stopwatch.GetElapsedTime(entry.Value) >= s_excludedInfraPidGracePeriod)
+            {
+                if (_excludedInfraPids.TryRemove(entry))
+                {
+                    _ = Interlocked.Decrement(ref _excludedInfraPidCount);
+                }
+            }
+        }
     }
 
     public void AddExcludedInfraProcessName(string? processNameOrPath)
@@ -985,8 +1099,26 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             || _excludedInfraProcessNames.ContainsKey(trimmed);
     }
 
-    private bool IsExcludedProcessId(int processId) =>
-        processId == _currentProcessId || _excludedInfraPids.ContainsKey(processId);
+    internal bool IsExcludedProcessId(int processId)
+    {
+        if (processId == _currentProcessId)
+        {
+            return true;
+        }
+
+        if (Volatile.Read(ref _excludedInfraPidCount) == 0)
+        {
+            return false;
+        }
+
+        if (!_excludedInfraPids.TryGetValue(processId, out long exitedTimestamp))
+        {
+            return false;
+        }
+
+        return exitedTimestamp == 0L
+            || Stopwatch.GetElapsedTime(exitedTimestamp) < s_excludedInfraPidGracePeriod;
+    }
 
     internal async Task WaitForActiveTrackedZeroAsync(
         TimeSpan timeout,
@@ -1107,6 +1239,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         bool isRead = IsFileReadAction(action);
+        bool isTier1SensitiveRead = isRead && IsTier1SensitiveCredentialReadPath(normalizedPath);
         bool canExtract = !isRead
             && (string.Equals(action, "Created", StringComparison.Ordinal)
                 || string.Equals(action, "Modified", StringComparison.Ordinal)
@@ -1133,9 +1266,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 return;
             }
 
-            // Pre-sequence Tier 2 admission shedding: reject FileRead strictly BEFORE assigning
+            // Pre-sequence Tier 2 admission shedding: reject normal FileRead strictly BEFORE assigning
             // a global _sequence number so backpressure/high-water never punches sequence holes.
-            if (isRead && ShouldShedTier2Locked(_fileReadEvents))
+            // Tier-1 credential hive / shadow-copy SAM/SYSTEM/SECURITY/ntds.dit reads bypass shedding
+            // and enter the Tier-1 _fileEvents ring so they are never evicted by normal read churn.
+            if (isRead && !isTier1SensitiveRead && ShouldShedTier2Locked(_fileReadEvents))
             {
                 _fileReadDroppedTotal++;
                 return;
@@ -1148,7 +1283,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             }
 
             long seq = ++_sequence;
-            RingDeque<TelemetryFileEvent> targetRing = isRead ? _fileReadEvents : _fileEvents;
+            RingDeque<TelemetryFileEvent> targetRing = (isRead && !isTier1SensitiveRead) ? _fileReadEvents : _fileEvents;
             bool evicted = targetRing.EnqueueEvicting(new TelemetryFileEvent(
                 Sequence: seq,
                 TimestampUtc: timestamp,
@@ -1165,7 +1300,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
             if (evicted)
             {
-                if (isRead)
+                if (isRead && !isTier1SensitiveRead)
                 {
                     _fileReadDroppedTotal++;
                 }
@@ -1180,7 +1315,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             }
         }
 
-        if (pending >= StreamFlushBatchSizeThreshold)
+        if (isTier1SensitiveRead || pending >= StreamFlushBatchSizeThreshold)
         {
             SignalBulkStreamWakeup();
         }
@@ -1193,7 +1328,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         string? valueData,
         int processId,
         DateTimeOffset? timestampUtc = null,
-        ulong headerStartKey = 0)
+        ulong headerStartKey = 0,
+        long dataSizeBytes = 0)
     {
         if (!IsTelemetryEnabled
             || processId <= 0
@@ -1241,7 +1377,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 ProcessId: processId,
                 IsPersistence: isPersistence,
                 Source: TelemetrySource.LiveKernel,
-                ProcessStartKey: processStartKey));
+                ProcessStartKey: processStartKey,
+                DataSizeBytes: Math.Max(0L, dataSizeBytes)));
 
             if (evicted)
             {
@@ -1276,7 +1413,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         int processId,
         long bytesSent = 0,
         DateTimeOffset? timestampUtc = null,
-        ulong headerStartKey = 0)
+        ulong headerStartKey = 0,
+        ushort sourcePort = 0,
+        string? outcome = null)
     {
         if (!IsTelemetryEnabled
             || processId <= 0
@@ -1312,7 +1451,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 IsBlocked: false,
                 BytesSent: Math.Max(0L, bytesSent),
                 Source: TelemetrySource.LiveKernel,
-                ProcessStartKey: processStartKey));
+                ProcessStartKey: processStartKey,
+                SourcePort: sourcePort,
+                Outcome: outcome));
 
             if (evicted)
             {
@@ -1328,6 +1469,131 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         {
             SignalBulkStreamWakeup();
         }
+    }
+
+    internal void RecordStructuredEtwEvent(
+        TelemetryStructuredEtwKind kind,
+        int processId,
+        ulong headerStartKey,
+        string? processName,
+        string? action,
+        string? target,
+        string? detail,
+        DateTimeOffset timestampUtc,
+        string? extra = null,
+        int targetProcessId = 0,
+        ulong targetProcessStartKey = 0,
+        uint flags = 0,
+        ushort auxPort = 0,
+        byte signatureLevel = 0,
+        byte signatureType = 0,
+        bool wakeImmediately = false)
+    {
+        if (!IsTelemetryEnabled || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        if (processId > 4 && IsExcludedProcessId(processId))
+        {
+            return;
+        }
+
+        string? resolvedName = processName ?? (processId > 4 ? ResolveProcessName(processId) : null);
+        int pending = 0;
+        lock (_stateLock)
+        {
+            ulong effectiveStartKey = headerStartKey;
+            if (processId > 4 && effectiveStartKey == 0ul && _activeStartKeyByPid.TryGetValue(processId, out ulong activeKey))
+            {
+                effectiveStartKey = activeKey;
+            }
+
+            long seq = ++_sequence;
+            bool evicted = _structuredEtwEvents.EnqueueEvicting(new TelemetryStructuredEtwEvent(
+                Sequence: seq,
+                TimestampUtc: timestampUtc,
+                Kind: kind,
+                ProcessId: processId,
+                ProcessStartKey: effectiveStartKey,
+                ProcessName: resolvedName,
+                Action: action,
+                Target: target,
+                Detail: detail,
+                Extra: extra,
+                TargetProcessId: targetProcessId,
+                TargetProcessStartKey: targetProcessStartKey,
+                Flags: flags,
+                AuxPort: auxPort,
+                SignatureLevel: signatureLevel,
+                SignatureType: signatureType));
+
+            if (!evicted)
+            {
+                pending = Interlocked.Increment(ref _pendingStreamEventsCount);
+            }
+        }
+
+        if (wakeImmediately || pending >= StreamFlushBatchSizeThreshold)
+        {
+            SignalBulkStreamWakeup();
+        }
+    }
+
+    internal void RecordScriptBlobEvent(
+        TelemetryScriptBlobKind kind,
+        int processId,
+        ulong headerStartKey,
+        string? processName,
+        string? scriptId,
+        string? contentHashHex,
+        string? pathOrAppName,
+        string content,
+        bool isTruncated,
+        DateTimeOffset timestampUtc)
+    {
+        if (!IsTelemetryEnabled
+            || Volatile.Read(ref _disposed) != 0
+            || string.IsNullOrEmpty(content))
+        {
+            return;
+        }
+
+        if (processId > 4 && IsExcludedProcessId(processId))
+        {
+            return;
+        }
+
+        string? resolvedName = processName ?? (processId > 4 ? ResolveProcessName(processId) : null);
+        lock (_stateLock)
+        {
+            ulong effectiveStartKey = headerStartKey;
+            if (processId > 4 && effectiveStartKey == 0ul && _activeStartKeyByPid.TryGetValue(processId, out ulong activeKey))
+            {
+                effectiveStartKey = activeKey;
+            }
+
+            long seq = ++_sequence;
+            bool evicted = _scriptBlobs.EnqueueEvicting(new TelemetryScriptBlobEvent(
+                Sequence: seq,
+                TimestampUtc: timestampUtc,
+                Kind: kind,
+                ProcessId: processId,
+                ProcessStartKey: effectiveStartKey,
+                ProcessName: resolvedName,
+                ScriptId: scriptId,
+                ContentHashHex: contentHashHex,
+                PathOrAppName: pathOrAppName,
+                Content: content,
+                IsTruncated: isTruncated));
+
+            if (!evicted)
+            {
+                _ = Interlocked.Increment(ref _pendingStreamEventsCount);
+            }
+        }
+
+        SignalBulkStreamWakeup();
     }
 
     internal void RecordDnsResolution(string? queryName, string? queryResults)

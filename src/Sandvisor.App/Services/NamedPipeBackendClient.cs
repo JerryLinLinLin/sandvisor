@@ -262,6 +262,19 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             cancellationToken);
     }
 
+    public Task<IpcResponse> GetRulePackPreviewAsync(
+        string packId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(packId);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetRulePackPreview,
+                RulePackPreview: new GetRulePackPreviewRequest(packId)),
+            cancellationToken);
+    }
+
     public Task<IpcResponse> ToggleRulePackAsync(
         ToggleRulePackRequest request,
         CancellationToken cancellationToken = default)
@@ -739,6 +752,7 @@ public sealed partial class NamedPipeBackendClient : ISandvisorBackendClient, ID
             || string.Equals(command, IpcCommands.GetDetectionAnalysis, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetDetectionReport, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.ListRulePacks, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(command, IpcCommands.GetRulePackPreview, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.ListModelProfiles, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.GetUserAiPreferences, StringComparison.OrdinalIgnoreCase)
             || string.Equals(command, IpcCommands.EnumerateHostAdapters, StringComparison.OrdinalIgnoreCase)

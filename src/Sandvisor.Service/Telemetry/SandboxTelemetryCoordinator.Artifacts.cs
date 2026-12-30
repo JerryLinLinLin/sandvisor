@@ -162,6 +162,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 copiedInBaselineFiles: copiedInBaseline,
                 includeRegistryDiff: true,
                 offlineSignatureInspector: InspectOfflineDiskFileSignature,
+                offlineStaticInspector: InspectOfflineDiskFileStaticCapabilities,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
@@ -182,6 +183,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                     {
                         db.MergeOfflineArtifacts(profile.Name, diff, scannedAtUtc, profile.OwnerSid);
                         pipeline.EnsureHydrated(db);
+                        RecordOfflineStaticProfiles(pipeline, diff);
                         DetectionBatchOutput detectionOutput = pipeline.EvaluateOfflineDiff(
                             diff,
                             scannedAtUtc,

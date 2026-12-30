@@ -154,7 +154,20 @@ public sealed class OpenRuleSet
         OpenGraph? Graph = null,
         string? DistinctBy = null,
         OpenFileRate? FileRate = null,
-        OpenActivityGraph? ActivityGraph = null)
+        OpenActivityGraph? ActivityGraph = null,
+        RuleRole Role = RuleRole.Observation,
+        EventTrustLevel RequiredTrust = EventTrustLevel.GuestReported,
+        string? PrimaryTactic = null,
+        string[]? AttackIds = null,
+        RuleAxisContribution[]? RadarAxes = null,
+        double? BaseWeight = null,
+        int HardCeiling = RuleCatalogMetadata.NoHardCeiling,
+        string[]? CoversHostSignals = null,
+        bool IsRedline = false,
+        bool IsLowConfidenceNoise = false,
+        string? BenignContext = null,
+        string? MaliciousContext = null,
+        Dictionary<string, OpenRuleLocalizedText>? I18n = null)
     {
         internal bool IsSuspiciousOrHigher => Severity is "suspicious" or "malicious";
 
@@ -187,30 +200,64 @@ public sealed class OpenRuleSet
     internal const string DiskFile = "disk.file";
     internal const string DiskRegistry = "disk.registry";
     internal const string ProcessCpu = "process.cpu";
+    internal const string DnsQuery = "dns.query";
+    internal const string WmiQuery = "wmi.query";
+    internal const string WmiExec = "wmi.exec";
+    internal const string WmiSubscription = "wmi.subscription";
+    internal const string ServiceEvent = "service.event";
+    internal const string TaskEvent = "task.event";
+    internal const string ProcessAccess = "process.access";
+    internal const string ThreadContext = "thread.context";
+    internal const string BitsEvent = "bits.event";
 
     private readonly string[] _ids;
     private readonly HashSet<string> _idSet;
     private readonly HashSet<string> _groupKeySet;
     private readonly OpenRule[] _descriptors;
     private readonly EventCategoryMask[] _ruleCategories;
-    private readonly byte[] _canonical;
+    private readonly byte[]? _canonical;
+    private readonly int _encodedByteLength;
     private readonly Dictionary<string, EventPlan> _plans = new(StringComparer.Ordinal);
     private readonly HashSet<int> _apiCorrelations = [];
 
-    private OpenRuleSet(OpenRuleJson.Document document, AstaRuleLayer layer, string? packId)
+    private OpenRuleSet(
+        OpenRuleJson.Document document,
+        AstaRuleLayer layer,
+        string? packId,
+        ReadOnlyMemory<byte>? rawBuiltInUtf8,
+        bool retainCanonical)
     {
         Version = document.Version;
         Layer = layer;
-        PackId = packId;
-        FileRates = OpenFileRatePlan.Compile(document);
+        PackId = packId ?? document.PackId;
+        PackName = document.Name;
+        PackDescription = document.Description;
+        FileRates = OpenFileRatePlan.Compile(document, layer);
         Rule[] rules = document.Rules;
-        _canonical = OpenRuleJson.Encode(document);
-        Sha256 = Convert.ToHexString(SHA256.HashData(_canonical));
+
+        if (retainCanonical || rawBuiltInUtf8 is null)
+        {
+            byte[] encoded = OpenRuleJson.Encode(document);
+            _canonical = encoded;
+            _encodedByteLength = encoded.Length;
+            Sha256 = Convert.ToHexString(SHA256.HashData(encoded));
+        }
+        else
+        {
+            // Built-in embedded packs hash raw embedded UTF-8 directly without retaining duplicate RAM copies.
+            _canonical = null;
+            _encodedByteLength = rawBuiltInUtf8.Value.Length;
+            Sha256 = Convert.ToHexString(SHA256.HashData(rawBuiltInUtf8.Value.Span));
+        }
+
         _ids = Array.ConvertAll(rules, static rule => rule.Id);
         _idSet = new HashSet<string>(_ids, StringComparer.OrdinalIgnoreCase);
         _groupKeySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         _descriptors = new OpenRule[rules.Length];
         _ruleCategories = new EventCategoryMask[rules.Length];
+
+        bool allEnabledProfiles = true;
+        bool allEnabledHostVerified = true;
 
         foreach (Rule rule in rules)
         {
@@ -234,7 +281,20 @@ public sealed class OpenRuleSet
                 layer,
                 rule.IsStateful,
                 rule.IsGraph,
-                categories);
+                categories,
+                rule.Role,
+                rule.RequiredTrust,
+                rule.PrimaryTactic,
+                rule.AttackIds,
+                rule.RadarAxes,
+                rule.BaseWeight,
+                rule.HardCeiling,
+                rule.CoversHostSignals,
+                rule.IsRedline,
+                rule.IsLowConfidenceNoise,
+                rule.BenignContext,
+                rule.MaliciousContext,
+                rule.I18n);
 
             if (!rule.Enabled)
             {
@@ -242,8 +302,11 @@ public sealed class OpenRuleSet
             }
 
             Count++;
+            allEnabledProfiles &= rule.Role == RuleRole.Profile;
+            allEnabledHostVerified &= rule.RequiredTrust == EventTrustLevel.HostVerified;
             UsedCategories |= categories;
-            UsesHostAuditEvents |= (categories & (EventCategoryMask.HostVerified | EventCategoryMask.DiskDiff)) != EventCategoryMask.None;
+            UsesHostAuditEvents |= rule.RequiredTrust == EventTrustLevel.HostVerified
+                || (categories & (EventCategoryMask.HostVerified | EventCategoryMask.DiskDiff)) != EventCategoryMask.None;
 
             if (rule.WithinSeconds > 0 && (rule.Event == ApiCall || rule.After?.Event == ApiCall
                 || rule.Sequence?.Any(static step => step.MatchesEvent(ApiCall) || step.MatchesEvent(ApiSignal)) == true))
@@ -254,16 +317,18 @@ public sealed class OpenRuleSet
             if (rule.FileRate is { } fileRate)
             {
                 EventPlan ratePlan = Plan(rule.Event);
-                ratePlan.Add(rule, ratePlan.UsesRates ? 1 : 8);
+                int perRuleRateCost = FileRates?.PerTrackPatternCost ?? 1;
+                ratePlan.Add(rule, ratePlan.UsesRates ? perRuleRateCost : Math.Max(8, perRuleRateCost));
                 ratePlan.UsesRates = true;
                 if (fileRate.ExcludeCreatedInSession)
                 {
                     EventPlan createPlan = Plan("file.create");
                     if (!createPlan.UsesRates)
                     {
+                        int createCost = Math.Max(1, FileRates?.CreateObserveCost ?? 1);
                         createPlan.UsesRates = true;
-                        createPlan.Cost += 1;
-                        createPlan.SuspiciousCost += 1;
+                        createPlan.Cost += createCost;
+                        createPlan.SuspiciousCost += createCost;
                     }
                 }
 
@@ -344,7 +409,7 @@ public sealed class OpenRuleSet
 
             OpenExpression predicate = rule.Where!;
             UsesDirectLogAccess |= predicate.TargetsLog || rule.After?.Where.TargetsLog == true
-                || (Version == 2 && rule.Except?.TargetsLog == true);
+                || (Version >= 2 && rule.Except?.TargetsLog == true);
             if (Version == 1
                 ? LegacyOptional(rule)
                 : Optional(rule.Event, predicate, rule.Except)
@@ -364,6 +429,9 @@ public sealed class OpenRuleSet
                 Plan(after.Event).AddLead(rule, after.Where.Cost);
             }
         }
+
+        IsProfileOnly = Count > 0 && allEnabledProfiles;
+        IsHostVerifiedOnly = Count > 0 && allEnabledHostVerified;
 
         if (layer == AstaRuleLayer.Custom && GraphCount > MaxCustomGraphs)
         {
@@ -387,6 +455,14 @@ public sealed class OpenRuleSet
     public AstaRuleLayer Layer { get; }
 
     public string? PackId { get; }
+
+    public string? PackName { get; }
+
+    public string? PackDescription { get; }
+
+    public bool IsProfileOnly { get; }
+
+    public bool IsHostVerifiedOnly { get; }
 
     public IReadOnlyList<OpenRule> Rules => _descriptors;
 
@@ -448,17 +524,57 @@ public sealed class OpenRuleSet
     public static OpenRuleSet Parse(
         ReadOnlyMemory<byte> json,
         AstaRuleLayer layer = AstaRuleLayer.Custom,
-        string? packId = null) =>
-        new(OpenRuleJson.Decode(json), layer, packId);
+        string? packId = null)
+    {
+        bool isBuiltIn = layer != AstaRuleLayer.Custom;
+        return new OpenRuleSet(
+            OpenRuleJson.Decode(json, enableAll: false, isBuiltIn: isBuiltIn),
+            layer,
+            packId,
+            rawBuiltInUtf8: isBuiltIn ? json : null,
+            retainCanonical: !isBuiltIn);
+    }
 
     /// <summary>Explicit opt-in. Revalidate costs, selection and digest after enabling optional rules.</summary>
     public static OpenRuleSet ParseWithAllRules(
         ReadOnlyMemory<byte> json,
         AstaRuleLayer layer = AstaRuleLayer.Custom,
-        string? packId = null) =>
-        new(OpenRuleJson.Decode(json, enableAll: true), layer, packId);
+        string? packId = null)
+    {
+        bool isBuiltIn = layer != AstaRuleLayer.Custom;
+        return new OpenRuleSet(
+            OpenRuleJson.Decode(json, enableAll: true, isBuiltIn: isBuiltIn),
+            layer,
+            packId,
+            rawBuiltInUtf8: isBuiltIn ? json : null,
+            retainCanonical: !isBuiltIn);
+    }
 
-    public byte[] Export() => (byte[])_canonical.Clone();
+    internal static OpenRuleSet ParseBuiltInEmbedded(
+        ReadOnlyMemory<byte> rawUtf8,
+        AstaRuleLayer layer,
+        string packId) =>
+        new(
+            OpenRuleJson.Decode(rawUtf8, enableAll: false, isBuiltIn: true),
+            layer,
+            packId,
+            rawBuiltInUtf8: rawUtf8,
+            retainCanonical: false);
+
+    public byte[] Export()
+    {
+        if (_canonical is not null)
+        {
+            return (byte[])_canonical.Clone();
+        }
+
+        if (!string.IsNullOrWhiteSpace(PackId) && BuiltInRulePackRegistry.TryGetDescriptor(PackId, out _))
+        {
+            return BuiltInRulePackRegistry.GetRawUtf8(PackId).ToArray();
+        }
+
+        throw new InvalidOperationException("Built-in rule sets loaded without canonical retention must be exported from BuiltInRulePackRegistry.");
+    }
 
     public OpenRuleSession CreateSession() => new(this);
 
@@ -499,7 +615,7 @@ public sealed class OpenRuleSet
                         $"Custom rule packs may enable at most {MaxCustomGraphs} graphs in total."));
                 }
 
-                if (source.TotalCount > MaxRules || source._canonical.Length > MaxBytes)
+                if (source.TotalCount > MaxRules || source._encodedByteLength > MaxBytes)
                 {
                     throw new InvalidDataException(FormattableString.Invariant(
                         $"Custom rule pack exceeds {MaxRules} rules or {MaxBytes} bytes."));
@@ -551,23 +667,28 @@ public sealed class OpenRuleSet
 
             foreach (string id in source._ids)
             {
-                if (builtInReservedKeys.Contains(id))
+                if (builtInReservedKeys.Contains(id) || IsReservedSyntheticRulePrefix(id))
                 {
                     throw new InvalidDataException(FormattableString.Invariant(
-                        $"Custom rule ID {id} collides with a built-in rule or group key."));
+                        $"Custom rule ID {id} collides with a built-in or reserved system rule identifier."));
                 }
             }
 
             foreach (string groupKey in source._groupKeySet)
             {
-                if (builtInReservedKeys.Contains(groupKey))
+                if (builtInReservedKeys.Contains(groupKey) || IsReservedSyntheticRulePrefix(groupKey))
                 {
                     throw new InvalidDataException(FormattableString.Invariant(
-                        $"Custom group key {groupKey} collides with a built-in rule or group key."));
+                        $"Custom group key {groupKey} collides with a built-in or reserved system group key."));
                 }
             }
         }
     }
+
+    private static bool IsReservedSyntheticRulePrefix(string identifier) =>
+        identifier.StartsWith("HostAudit.", StringComparison.OrdinalIgnoreCase)
+        || identifier.StartsWith("HostSignature.", StringComparison.OrdinalIgnoreCase)
+        || identifier.StartsWith("HookCoincidence.", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Validates a candidate administrator-imported custom pack against all built-in packs
@@ -615,6 +736,12 @@ public sealed class OpenRuleSet
         "object.create" or ObservedObject => EventCategoryMask.KernelObject,
         "module.load" => EventCategoryMask.Module,
         "script.observe" => EventCategoryMask.Script,
+        DnsQuery => EventCategoryMask.Dns,
+        WmiQuery or WmiExec or WmiSubscription => EventCategoryMask.Wmi,
+        ServiceEvent => EventCategoryMask.Service,
+        TaskEvent => EventCategoryMask.Task,
+        ProcessAccess or ThreadContext => EventCategoryMask.ProcessAccess,
+        BitsEvent => EventCategoryMask.Bits,
         HostSignal => EventCategoryMask.HostVerified,
         DiskFile or DiskRegistry => EventCategoryMask.DiskDiff,
         _ => EventCategoryMask.None,
@@ -622,7 +749,9 @@ public sealed class OpenRuleSet
 
     internal static bool KnownEventV2(string name) =>
         KnownEvent(name) || name is "module.load" or "script.observe" or ApiCall or ApiSignal
-            or HostSignal or DiskFile or DiskRegistry or ProcessCpu;
+            or HostSignal or DiskFile or DiskRegistry or ProcessCpu
+            or DnsQuery or WmiQuery or WmiExec or WmiSubscription
+            or ServiceEvent or TaskEvent or ProcessAccess or ThreadContext or BitsEvent;
 
     internal static bool SupportsArtifact(string name) =>
         name.StartsWith("file.", StringComparison.Ordinal)
@@ -636,42 +765,84 @@ public sealed class OpenRuleSet
         || (name is "file.rename" or DiskFile
             && field is "oldFileName" or "oldStem" or "oldDirectory" or "oldExtension" or "oldNameLength" or "oldStream")
         || (name == "file.rename" && field == "extensionChanged")
-        || (name is "process.start" or "script.observe" && field == "commandLength")
+        || (name is "process.start" or "script.observe" or WmiExec or TaskEvent or ServiceEvent or BitsEvent
+            && field == "commandLength")
         || (name == "process.start" && field == "arguments");
 
     // Derived fields must be calculated locally. A replay cannot override just the leaf.
     internal static bool AllowsInput(string name, string field) => name switch
     {
         ApiCall => field is "api" or "category" or "operation" or "outcome" or "trust"
-            or "module" or "tag" or "port" or "endpoint" or "path" or "ioctl" or "flags"
-            or "isRemote" or "isPrivateIp",
-        ApiSignal => field is "api" or "category" or "operation" or "outcome" or "trust" or "source",
+            or "module" or "tag" or "port" or "sourcePort" or "endpoint" or "domain" or "path"
+            or "ioctl" or "flags" or "isRemote" or "isPrivateIp" or "isRawIp" or "isKnownDohResolver"
+            or "isPeHeader" or "process" or "targetProcess" or "accessMask" or "pipeName"
+            or "driverName" or "serviceName" or "taskName" or "wmiClass" or "wmiQuery"
+            or "remoteUrl" or "localPath" or "httpVerb" or "clsid" or "privilegeName"
+            or "fileAttributes" or "hookType" or "isGlobal" or "contentTags" or "scriptKind" or "dataSizeBytes",
+        ApiSignal => field is "api" or "category" or "operation" or "outcome" or "trust" or "source"
+            or "process" or "tag" or "module" or "targetProcess" or "hookType" or "clsid" or "privilegeName",
         HostSignal => field is "signal" or "category" or "severity" or "source" or "summary"
-            or "protocol" or "endpoint" or "port" or "domain" or "path" or "key" or "process" or "reason" or "blocked",
+            or "protocol" or "endpoint" or "port" or "domain" or "path" or "key" or "process"
+            or "reason" or "blocked" or "tag" or "isRawIp" or "isKnownDohResolver"
+            or "unattributedByGuest" or "isPeHeader" or "isSystemVersionDowngrade"
+            or "signatureStatus" or "signatureValid" or "signatureLevel" or "signatureType"
+            or "signer" or "staticCapabilities" or "structuralFlags" or "entropy" or "dataSizeBytes",
         DiskFile => field is "path" or "oldPath" or "action" or "sizeBytes" or "sha256" or "entropy"
             or "fileKind" or "managed" or "originalFileName" or "fileDescription" or "productName"
-            or "isExtractable" or "source" or "process"
-            or "documentHeaderLost" or "signatureStatus" or "signatureValid" or "signer",
+            or "isExtractable" or "source" or "process" or "documentHeaderLost"
+            or "signatureStatus" or "signatureValid" or "signatureLevel" or "signatureType" or "signer"
+            or "isPeHeader" or "isSystemVersionDowngrade" or "fileAttributes"
+            or "staticCapabilities" or "structuralFlags" or "fileVersion" or "productVersion",
         DiskRegistry => field is "key" or "value" or "data" or "action" or "registryType"
-            or "registryNumber" or "dataBytes" or "isPersistence" or "source" or "process",
+            or "registryNumber" or "dataBytes" or "dataSizeBytes" or "isPersistence" or "source"
+            or "process" or "clsid" or "serviceName" or "taskName",
         ProcessCpu => field is "process" or "imagePath" or "cpuPercent" or "sustainedSeconds"
             or "userMs" or "kernelMs" or "sampleMs" or "coreCount" or "workingSetBytes",
+        DnsQuery => field is "process" or "domain" or "dnsQueryType" or "dnsStatus" or "endpoint"
+            or "outcome" or "isRawIp" or "isKnownDohResolver" or "source" or "tag" or "dataSizeBytes",
+        WmiQuery => field is "process" or "wmiClass" or "wmiQuery" or "action" or "target"
+            or "detail" or "outcome" or "namespace",
+        WmiExec => field is "process" or "wmiClass" or "wmiQuery" or "commandLine" or "action"
+            or "target" or "detail" or "outcome" or "targetProcess" or "namespace",
+        WmiSubscription => field is "process" or "wmiClass" or "wmiQuery" or "action" or "target"
+            or "detail" or "commandLine" or "name" or "namespace",
+        ServiceEvent => field is "process" or "serviceName" or "driverName" or "action" or "path"
+            or "imagePath" or "commandLine" or "startType" or "serviceType" or "outcome" or "detail" or "target",
+        TaskEvent => field is "process" or "taskName" or "action" or "path" or "commandLine"
+            or "detail" or "target" or "outcome" or "user",
+        ProcessAccess => field is "process" or "targetProcess" or "accessMask" or "action"
+            or "detail" or "outcome" or "flags" or "tag" or "path",
+        ThreadContext => field is "process" or "targetProcess" or "accessMask" or "action"
+            or "detail" or "outcome" or "flags" or "tag",
+        BitsEvent => field is "process" or "action" or "remoteUrl" or "localPath" or "commandLine"
+            or "jobName" or "detail" or "target" or "outcome" or "domain",
         _ when Allows(name, field) => true,
         "process.start" => field is "creationMethod" or "originalFileName" or "signer" or "signatureStatus"
             or "companyName" or "productName" or "imageSha256" or "integrityLevel" or "fileDescription" or "managed"
             or "imageFolder" or "role" or "fileKind" or "internalName" or "productVersion" or "fileVersion"
-            or "signatureType" or "signatureValid" or "removableVolume" or "systemAccount" or "administrator",
-        "registry.set" => field is "registryType" or "registryNumber" or "dataBytes",
+            or "signatureType" or "signatureValid" or "signatureLevel" or "removableVolume" or "systemAccount"
+            or "administrator" or "parentProcess" or "parentImagePath" or "isPeHeader" or "fileAttributes",
+        "registry.set" => field is "registryType" or "registryNumber" or "dataBytes" or "dataSizeBytes"
+            or "isPersistence" or "clsid",
         "module.load" => field is "path" or "signer" or "signatureStatus" or "originalFileName" or "imageSha256"
-            or "signatureType" or "signatureValid" or "removableVolume",
-        "script.observe" => field is "path" or "interpreter" or "content" or "commandLine",
+            or "signatureType" or "signatureValid" or "signatureLevel" or "removableVolume"
+            or "driverName" or "module" or "isSystemVersionDowngrade" or "isPeHeader" or "targetProcess",
+        "script.observe" => field is "path" or "interpreter" or "content" or "commandLine"
+            or "scriptKind" or "contentTags" or "dataSizeBytes" or "outcome" or "tag" or "remoteUrl",
         "file.read" =>
             field is "sizeBytes" or "sha256" or "fileKind" or "managed" or "originalFileName" or "fileDescription"
-                or "productName" or "productVersion" or "fileVersion" or "isPlan9Share" or "isOwningBrowser",
+                or "productName" or "productVersion" or "fileVersion" or "isPlan9Share" or "isOwningBrowser"
+                or "fileAttributes" or "isPeHeader" or "pipeName",
         "file.write" or "file.create" or "file.delete" or "file.rename" =>
             field is "sizeBytes" or "sha256" or "fileKind" or "managed" or "originalFileName" or "fileDescription"
-                or "productName" or "productVersion" or "fileVersion" or "isPlan9Share",
-        "network.observe" => field is "blocked" or "bytesSent" or "isPrivateIp" or "direction" or "source",
+                or "productName" or "productVersion" or "fileVersion" or "isPlan9Share"
+                or "fileAttributes" or "isPeHeader" or "isSystemVersionDowngrade" or "entropy"
+                or "documentHeaderLost" or "pipeName" or "driverName",
+        "network.observe" => field is "blocked" or "bytesSent" or "isPrivateIp" or "direction" or "source"
+            or "sourcePort" or "outcome" or "isRawIp" or "isKnownDohResolver" or "unattributedByGuest"
+            or "dnsQueryType" or "dnsStatus" or "remoteUrl" or "httpVerb" or "dataSizeBytes" or "tag",
+        "object.create" or ObservedObject => field is "pipeName" or "targetProcess" or "accessMask"
+            or "action" or "path",
         _ => false,
     };
 
@@ -696,6 +867,11 @@ public sealed class OpenRuleSet
     private static EventCategoryMask ComputeRuleCategories(Rule rule)
     {
         EventCategoryMask mask = CategoryOf(rule.Event);
+        if (rule.RequiredTrust == EventTrustLevel.HostVerified)
+        {
+            mask |= EventCategoryMask.HostVerified;
+        }
+
         if (rule.FileRate is not null)
         {
             mask |= EventCategoryMask.FileMutation;

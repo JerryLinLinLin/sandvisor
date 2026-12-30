@@ -6,6 +6,7 @@ using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Detection;
+using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 
 namespace Sandvisor.App.ViewModels;
@@ -14,6 +15,7 @@ public sealed partial class InspectorViewModel
 {
     private DetectionAnalysisResponse? _analysisResponse;
     private string? _loadedAnalysisSandboxId;
+    private string? _loadedAnalysisLanguage;
     private long _loadedAnalysisRevision = -1;
     private CancellationTokenSource? _analysisQueryCts;
     private readonly Dictionary<string, DetectionFindingDto> _analysisFindingsByRuleId = new(StringComparer.OrdinalIgnoreCase);
@@ -247,9 +249,11 @@ public sealed partial class InspectorViewModel
             return;
         }
 
+        string activeLanguage = SandvisorLocalizer.EffectiveLanguage;
         long expectedRev = _summary?.AnalysisRevision ?? -1;
         if (!forceRefresh
             && string.Equals(_loadedAnalysisSandboxId, sandboxId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(_loadedAnalysisLanguage, activeLanguage, StringComparison.OrdinalIgnoreCase)
             && _analysisResponse is not null
             && expectedRev >= 0
             && _loadedAnalysisRevision == expectedRev)
@@ -274,7 +278,7 @@ public sealed partial class InspectorViewModel
         try
         {
             IpcResponse response = await _backend.GetDetectionAnalysisAsync(
-                new DetectionAnalysisRequest(sandboxId),
+                new DetectionAnalysisRequest(sandboxId, LanguageCode: activeLanguage),
                 ct);
 
             if (_disposed
@@ -288,6 +292,7 @@ public sealed partial class InspectorViewModel
             if (response.Success && response.DetectionAnalysis is DetectionAnalysisResponse analysis)
             {
                 _loadedAnalysisSandboxId = sandboxId;
+                _loadedAnalysisLanguage = activeLanguage;
                 _loadedAnalysisRevision = analysis.AnalysisRevision;
                 handedOffToUiEnd = true;
                 RunOnUiThread(() =>
@@ -372,6 +377,41 @@ public sealed partial class InspectorViewModel
         RebuildAnalysisAttckHits(analysis);
         RebuildAnalysisScoreTimeline(analysis);
         NotifyAnalysisVisibilityChanged();
+
+        if (_reportResponse is not null)
+        {
+            RebuildReportFindingsFromAnalysis();
+        }
+
+        if (SelectedDetail is not null)
+        {
+            if (_selectedDetailSourceRecord is DetectionFindingDto openFinding
+                && _analysisFindingsById.TryGetValue(openFinding.FindingId, out DetectionFindingDto? refreshedFinding)
+                && !ReferenceEquals(openFinding, refreshedFinding))
+            {
+                OpenFindingDetail(refreshedFinding);
+            }
+            else if (_selectedDetailSourceRecord is DetectionSliceDriverDto openDriver)
+            {
+                _analysisFindingsByRuleId.TryGetValue(openDriver.RuleId, out DetectionFindingDto? refreshedDriverFinding);
+                if (refreshedDriverFinding is not null)
+                {
+                    OpenSliceDriverDetail(openDriver, refreshedDriverFinding);
+                }
+            }
+            else if (_selectedDetailSourceRecord is DetectionAttckHitDto openAttck
+                && analysis.AttckHits is { Count: > 0 } refreshedHits)
+            {
+                for (int i = 0; i < refreshedHits.Count; i++)
+                {
+                    if (string.Equals(refreshedHits[i].TechniqueId, openAttck.TechniqueId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        OpenAttckHitDetailCore(refreshedHits[i]);
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     private void RebuildAnalysisRadars(DetectionAnalysisResponse analysis)
@@ -536,6 +576,7 @@ public sealed partial class InspectorViewModel
         _analysisSkeletonGate.Reset();
         _analysisResponse = null;
         _loadedAnalysisSandboxId = null;
+        _loadedAnalysisLanguage = null;
         _loadedAnalysisRevision = -1;
         _analysisFindingsByRuleId.Clear();
         _analysisFindingsById.Clear();
@@ -570,6 +611,13 @@ public sealed partial class InspectorViewModel
         if (_analysisResponse is not null)
         {
             ApplyAnalysisResponse(_analysisResponse);
+
+            if (HasSelectedSandbox
+                && IsMonitoringEnabled
+                && !string.Equals(_loadedAnalysisLanguage, SandvisorLocalizer.EffectiveLanguage, StringComparison.OrdinalIgnoreCase))
+            {
+                _ = LoadAnalysisAsync(forceRefresh: true, isBackgroundPrefetch: true);
+            }
         }
         else
         {

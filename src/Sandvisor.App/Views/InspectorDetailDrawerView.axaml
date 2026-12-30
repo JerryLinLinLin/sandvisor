@@ -209,7 +209,8 @@
         </StackPanel>
 
         <!-- Optional Rule / Detection Evidence Section (Analysis Drivers, Report Findings, ATT&CK, Signals) -->
-        <StackPanel Spacing="8"
+        <StackPanel x:Name="DetectionEvidenceSection"
+                    Spacing="8"
                     IsVisible="{Binding SelectedDetail.HasDetectionSection, FallbackValue=False}">
           <TextBlock Classes="SecTitle"
                      Text="{Binding InspectorDetailDetectionEvidenceSection, Source={x:Static loc:Loc.Instance}}" />
@@ -231,6 +232,22 @@
                 <Border Grid.Column="1" Classes="SourceTag Accent" HorizontalAlignment="Left">
                   <TextBlock Text="{Binding SelectedDetail.DetectionRuleLayer, FallbackValue=''}" />
                 </Border>
+              </Grid>
+
+              <Grid ColumnDefinitions="Auto,*"
+                    ColumnSpacing="8"
+                    IsVisible="{Binding SelectedDetail.HasDetectionGroupTitle, FallbackValue=False}">
+                <TextBlock Grid.Column="0"
+                           Classes="PropSub"
+                           Text="{Binding InspectorDetailGroupLabel, Source={x:Static loc:Loc.Instance}}"
+                           VerticalAlignment="Center" />
+                <SelectableTextBlock Grid.Column="1"
+                                     Text="{Binding SelectedDetail.DetectionGroupTitle, FallbackValue=''}"
+                                     FontSize="12"
+                                     FontWeight="Medium"
+                                     Foreground="{DynamicResource InkBrush}"
+                                     TextWrapping="Wrap"
+                                     VerticalAlignment="Center" />
               </Grid>
 
               <Grid ColumnDefinitions="Auto,*"
@@ -268,6 +285,72 @@
                   </ItemsControl.ItemTemplate>
                 </ItemsControl>
               </StackPanel>
+            </StackPanel>
+          </Border>
+
+          <!-- Calm Behavior Context Card (Plain Description + Benign / Malicious Context Rows) -->
+          <Border x:Name="DetectionBehaviorContextCard"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="12,10"
+                  IsVisible="{Binding SelectedDetail.HasDetectionContextCard, FallbackValue=False}">
+            <StackPanel Spacing="9">
+              <SelectableTextBlock Text="{Binding SelectedDetail.DetectionDescription, FallbackValue=''}"
+                                   FontSize="12.5"
+                                   LineHeight="18.5"
+                                   Foreground="{DynamicResource InkBrush}"
+                                   TextWrapping="Wrap"
+                                   IsVisible="{Binding SelectedDetail.HasDetectionDescription, FallbackValue=False}" />
+
+              <Border Height="1"
+                      Background="{DynamicResource LineBrush}"
+                      IsVisible="{Binding SelectedDetail.HasDetectionDescriptionAndContext, FallbackValue=False}" />
+
+              <Grid ColumnDefinitions="Auto,*"
+                    ColumnSpacing="8"
+                    IsVisible="{Binding SelectedDetail.HasDetectionBenignContext, FallbackValue=False}">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="Shield"
+                                  IconSize="14"
+                                  Foreground="{DynamicResource DotOnBrush}"
+                                  VerticalAlignment="Top"
+                                  Margin="0,2,0,0" />
+                <StackPanel Grid.Column="1" Spacing="2">
+                  <TextBlock Text="{Binding InspectorDetailBenignContextLabel, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource DotOnBrush}" />
+                  <SelectableTextBlock Text="{Binding SelectedDetail.DetectionBenignContext, FallbackValue=''}"
+                                       FontSize="12"
+                                       LineHeight="17.5"
+                                       Foreground="{DynamicResource InkSecondaryBrush}"
+                                       TextWrapping="Wrap" />
+                </StackPanel>
+              </Grid>
+
+              <Grid ColumnDefinitions="Auto,*"
+                    ColumnSpacing="8"
+                    IsVisible="{Binding SelectedDetail.HasDetectionMaliciousContext, FallbackValue=False}">
+                <controls:SvgIcon Grid.Column="0"
+                                  Kind="AlertTriangle"
+                                  IconSize="14"
+                                  Foreground="{DynamicResource DotWarnBrush}"
+                                  VerticalAlignment="Top"
+                                  Margin="0,2,0,0" />
+                <StackPanel Grid.Column="1" Spacing="2">
+                  <TextBlock Text="{Binding InspectorDetailMaliciousContextLabel, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="11.5"
+                             FontWeight="Medium"
+                             Foreground="{DynamicResource DotWarnBrush}" />
+                  <SelectableTextBlock Text="{Binding SelectedDetail.DetectionMaliciousContext, FallbackValue=''}"
+                                       FontSize="12"
+                                       LineHeight="17.5"
+                                       Foreground="{DynamicResource InkSecondaryBrush}"
+                                       TextWrapping="Wrap" />
+                </StackPanel>
+              </Grid>
             </StackPanel>
           </Border>
 

@@ -241,6 +241,7 @@ public sealed partial class HcnNetworkManager : IDisposable
         string? liveSubnet = null;
         string? liveGateway = null;
         Guid? liveVSwitchId = tracked?.VSwitchId;
+        string? liveMacAddress = tracked?.MacAddress;
         if (networkConfig.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat)
         {
             if (tracked is not null
@@ -251,11 +252,26 @@ public sealed partial class HcnNetworkManager : IDisposable
             {
                 liveSubnet = tracked.SubnetPrefix;
                 liveGateway = tracked.GatewayAddress;
+                if (string.IsNullOrWhiteSpace(liveMacAddress))
+                {
+                    string epPropsJson = ComputeNetwork.QueryEndpointProperties(endpointHandle, s_defaultQueryJson);
+                    HcnEndpointProperties? epProps = JsonSerializer.Deserialize(
+                        epPropsJson,
+                        HcnJsonContext.Default.HcnEndpointProperties);
+                    liveMacAddress = string.IsNullOrWhiteSpace(epProps?.MacAddress)
+                        ? null
+                        : epProps.MacAddress.Trim();
+                }
             }
             else
             {
-                (liveSubnet, liveGateway, Guid? resolvedVSwitchId) = ResolveLiveEndpointIpv4Topology(endpointHandle, endpointId);
+                (liveSubnet, liveGateway, Guid? resolvedVSwitchId, string? resolvedMacAddress) =
+                    ResolveLiveEndpointIpv4Topology(endpointHandle, endpointId);
                 liveVSwitchId ??= resolvedVSwitchId;
+                if (string.IsNullOrWhiteSpace(liveMacAddress))
+                {
+                    liveMacAddress = resolvedMacAddress;
+                }
             }
 
             if (!liveVSwitchId.HasValue || liveVSwitchId.Value == Guid.Empty)
@@ -308,7 +324,8 @@ public sealed partial class HcnNetworkManager : IDisposable
                 networkConfig,
                 hostIpv4Override: hostIpv4Snapshot,
                 vSwitchId: liveVSwitchId,
-                hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
+                hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot,
+                endpointMacAddress: liveMacAddress);
 
             try
             {
@@ -334,7 +351,8 @@ public sealed partial class HcnNetworkManager : IDisposable
                             previousConfig,
                             hostIpv4Override: hostIpv4Snapshot,
                             vSwitchId: tracked.VSwitchId ?? liveVSwitchId,
-                            hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
+                            hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot,
+                            endpointMacAddress: tracked.MacAddress ?? liveMacAddress);
                     }
                     else
                     {
@@ -356,13 +374,21 @@ public sealed partial class HcnNetworkManager : IDisposable
                 FormatHostIpFingerprint(hostIpv4Snapshot, hostIpv6Snapshot, hostOnLinkSubnetsSnapshot));
             _managedEndpoints.AddOrUpdate(
                 endpointId,
-                _ => new ManagedEndpointState(Guid.Empty, liveSubnet, liveGateway, IsPerSandboxNetwork: false, networkConfig, liveVSwitchId),
+                _ => new ManagedEndpointState(
+                    Guid.Empty,
+                    liveSubnet,
+                    liveGateway,
+                    IsPerSandboxNetwork: false,
+                    networkConfig,
+                    liveVSwitchId,
+                    liveMacAddress),
                 (_, existing) => existing with
                 {
                     SubnetPrefix = liveSubnet ?? existing.SubnetPrefix,
                     GatewayAddress = liveGateway ?? existing.GatewayAddress,
                     NetworkConfig = networkConfig,
                     VSwitchId = liveVSwitchId ?? existing.VSwitchId,
+                    MacAddress = liveMacAddress ?? existing.MacAddress,
                 });
         }
         else
@@ -1436,13 +1462,21 @@ public sealed partial class HcnNetworkManager : IDisposable
                 settingsJson);
             endpointCreated = true;
 
+            // Unconditionally query endpoint properties so we capture the assigned guest MAC address
+            // for Weight-10 MAC-scoped L2 Ethernet WFP IPv6 filtering (and vSwitch fallback if needed).
+            string epPropsJson = ComputeNetwork.QueryEndpointProperties(endpointHandle, s_detailedQueryJson);
+            HcnEndpointProperties? epProps = JsonSerializer.Deserialize(
+                epPropsJson,
+                HcnJsonContext.Default.HcnEndpointProperties);
+            string? resolvedMacAddress = string.IsNullOrWhiteSpace(epProps?.MacAddress)
+                ? null
+                : epProps.MacAddress.Trim();
+
             Guid? resolvedVSwitchId = topology?.NetworkSwitchId;
             if (networkConfig.Mode is NetworkIsolationMode.InternetOnly or NetworkIsolationMode.StandardNat)
             {
                 if (!resolvedVSwitchId.HasValue || resolvedVSwitchId.Value == Guid.Empty)
                 {
-                    string epPropsJson = ComputeNetwork.QueryEndpointProperties(endpointHandle, s_detailedQueryJson);
-                    HcnEndpointProperties? epProps = JsonSerializer.Deserialize(epPropsJson, HcnJsonContext.Default.HcnEndpointProperties);
                     resolvedVSwitchId = TryExtractVSwitchId(epProps?.AdditionalParams)
                         ?? TryExtractVSwitchId(epProps?.Health);
                 }
@@ -1460,7 +1494,8 @@ public sealed partial class HcnNetworkManager : IDisposable
                     networkConfig,
                     hostIpv4Override: hostIpv4Snapshot,
                     vSwitchId: resolvedVSwitchId,
-                    hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot);
+                    hostOnLinkIpv4SubnetsOverride: hostOnLinkSubnetsSnapshot,
+                    endpointMacAddress: resolvedMacAddress);
                 EnsureHostAddressChangeSubscribed(
                     FormatHostIpFingerprint(hostIpv4Snapshot, hostIpv6Snapshot, hostOnLinkSubnetsSnapshot));
             }
@@ -1471,7 +1506,8 @@ public sealed partial class HcnNetworkManager : IDisposable
                 topology?.GatewayAddress,
                 isPerSandboxNetwork,
                 networkConfig,
-                resolvedVSwitchId);
+                resolvedVSwitchId,
+                resolvedMacAddress);
 
             return new HcnEndpointAllocation(endpointId, networkId, endpointName, networkConfig.Mode);
         }
@@ -1493,7 +1529,7 @@ public sealed partial class HcnNetworkManager : IDisposable
         }
     }
 
-    private static (string SubnetPrefix, string GatewayAddress, Guid? VSwitchId) ResolveLiveEndpointIpv4Topology(
+    private static (string SubnetPrefix, string GatewayAddress, Guid? VSwitchId, string? MacAddress) ResolveLiveEndpointIpv4Topology(
         SafeHcnEndpointHandle endpointHandle,
         Guid endpointId)
     {
@@ -1504,6 +1540,9 @@ public sealed partial class HcnNetworkManager : IDisposable
 
         string? liveSubnet = null;
         string? liveGateway = null;
+        string? macAddress = string.IsNullOrWhiteSpace(endpointProps?.MacAddress)
+            ? null
+            : endpointProps.MacAddress.Trim();
         Guid? vSwitchId = TryExtractVSwitchId(endpointProps?.AdditionalParams)
             ?? TryExtractVSwitchId(endpointProps?.Health);
 
@@ -1550,7 +1589,7 @@ public sealed partial class HcnNetworkManager : IDisposable
                 $"Unable to resolve the live IPv4 subnet and gateway address for endpoint '{endpointId}'.");
         }
 
-        return (liveSubnet, liveGateway, vSwitchId);
+        return (liveSubnet, liveGateway, vSwitchId, macAddress);
     }
 
     private static (string SubnetPrefix, string GatewayAddress, Guid? VSwitchId)? TryResolveIpv4NetworkTopology(
@@ -2169,5 +2208,6 @@ public sealed partial class HcnNetworkManager : IDisposable
         string? GatewayAddress,
         bool IsPerSandboxNetwork,
         NetworkProfileConfig? NetworkConfig = null,
-        Guid? VSwitchId = null);
+        Guid? VSwitchId = null,
+        string? MacAddress = null);
 }

@@ -86,6 +86,31 @@ internal static class GuestDrivePath
 {
     private static readonly SearchValues<char> s_invalid = SearchValues.Create(":/\"<>|");
 
+    /// <summary>
+    /// Strips canonical NTFS default-data-stream suffixes (<c>::$DATA</c> or <c>:$DATA</c>)
+    /// that refer to the exact same file body as the bare path, while leaving named alternate
+    /// data streams (e.g. <c>:Zone.Identifier</c>) intact.
+    /// </summary>
+    internal static string StripDefaultDataStream(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return path;
+        }
+
+        if (path.EndsWith("::$DATA", StringComparison.OrdinalIgnoreCase) && path.Length > 7)
+        {
+            return path[..^7];
+        }
+
+        if (path.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase) && path.Length > 6)
+        {
+            return path[..^6];
+        }
+
+        return path;
+    }
+
     internal static string? Normalize(string? path)
     {
         if (path is null)
@@ -93,10 +118,12 @@ internal static class GuestDrivePath
             return null;
         }
 
-        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal))
+        while (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\??\", StringComparison.Ordinal))
         {
             path = path[4..];
         }
+
+        path = StripDefaultDataStream(path);
 
         if (path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\')
         {

@@ -25,6 +25,16 @@ public enum EventTrustLevel
 }
 
 /// <summary>
+/// Semantic role of a compiled rule within the detection pipeline.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter<RuleRole>))]
+public enum RuleRole
+{
+    Observation = 0,
+    Profile = 1,
+}
+
+/// <summary>
 /// Bitmask of telemetry event categories used for category-local gap propagation so bulk shedding
 /// in one category (such as FileRead) never resets unrelated process, hook, or network state machines.
 /// </summary>
@@ -45,8 +55,15 @@ public enum EventCategoryMask
     ProcessCpu = 1 << 10,
     HostVerified = 1 << 11,
     DiskDiff = 1 << 12,
+    Dns = 1 << 13,
+    Wmi = 1 << 14,
+    Service = 1 << 15,
+    Task = 1 << 16,
+    ProcessAccess = 1 << 17,
+    Bits = 1 << 18,
     AllGuest = Process | FileRead | FileMutation | Registry | Network | ApiCall | ApiSignal
-        | KernelObject | Module | Script | ProcessCpu,
+        | KernelObject | Module | Script | ProcessCpu | Dns | Wmi | Service | Task
+        | ProcessAccess | Bits,
     All = AllGuest | HostVerified | DiskDiff,
 }
 
@@ -64,6 +81,16 @@ public enum AstaEvaluationLane
 }
 
 /// <summary>
+/// Optional localized presentation overrides embedded in a custom rule pack.
+/// </summary>
+public sealed record OpenRuleLocalizedText(
+    string? Title = null,
+    string? GroupTitle = null,
+    string? Description = null,
+    string? BenignContext = null,
+    string? MaliciousContext = null);
+
+/// <summary>
 /// Public immutable descriptor for one compiled rule within an <see cref="OpenRuleSet"/>.
 /// </summary>
 public sealed record OpenRule(
@@ -79,7 +106,20 @@ public sealed record OpenRule(
     AstaRuleLayer Layer,
     bool IsStateful,
     bool IsGraph,
-    EventCategoryMask Categories);
+    EventCategoryMask Categories,
+    RuleRole Role = RuleRole.Observation,
+    EventTrustLevel RequiredTrust = EventTrustLevel.GuestReported,
+    string? PrimaryTactic = null,
+    IReadOnlyList<string>? AttackIds = null,
+    IReadOnlyList<RuleAxisContribution>? RadarAxes = null,
+    double? BaseWeight = null,
+    int HardCeiling = RuleCatalogMetadata.NoHardCeiling,
+    IReadOnlyList<string>? CoversHostSignals = null,
+    bool IsRedline = false,
+    bool IsLowConfidenceNoise = false,
+    string? BenignContext = null,
+    string? MaliciousContext = null,
+    IReadOnlyDictionary<string, OpenRuleLocalizedText>? I18n = null);
 
 /// <summary>
 /// Metadata descriptor for an embedded built-in or administrator-imported rule pack.
@@ -94,7 +134,8 @@ public sealed record RulePackDescriptor(
     int TotalRuleCount,
     int EnabledGraphCount,
     bool IsBuiltIn,
-    bool DefaultEnabled);
+    bool DefaultEnabled,
+    string? Description = null);
 
 /// <summary>
 /// Enriched match emitted by <see cref="AstaRuleBatchEvaluator"/> carrying pack provenance,

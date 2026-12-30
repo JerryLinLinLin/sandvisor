@@ -102,7 +102,8 @@ public sealed record TelemetryRegistryEvent(
     int ProcessId,
     bool IsPersistence = false,
     TelemetrySource Source = TelemetrySource.LiveKernel,
-    ulong ProcessStartKey = 0);
+    ulong ProcessStartKey = 0,
+    long DataSizeBytes = 0);
 
 public sealed record TelemetryNetworkEvent(
     long Sequence,
@@ -116,7 +117,84 @@ public sealed record TelemetryNetworkEvent(
     bool IsBlocked = false,
     long BytesSent = 0,
     TelemetrySource Source = TelemetrySource.LiveKernel,
-    ulong ProcessStartKey = 0);
+    ulong ProcessStartKey = 0,
+    ushort SourcePort = 0,
+    ushort DnsQueryType = 0,
+    int DnsStatus = 0,
+    string? Outcome = null);
+
+/// <summary>
+/// Detection-only structured ETW event categories transmitted via SVE2 Tag 10.
+/// </summary>
+public enum TelemetryStructuredEtwKind : byte
+{
+    DnsQuery = 1,
+    WmiQuery = 2,
+    WmiExec = 3,
+    WmiSubscription = 4,
+    NamedPipe = 5,
+    ModuleLoad = 6,
+    TaskEvent = 7,
+    ServiceEvent = 8,
+    ProcessAccess = 9,
+    ThreadContext = 10,
+    ProcessTerminate = 11,
+    SymbolicLink = 12,
+    LoadImageNotify = 13,
+    BitsTransfer = 14,
+    BitsNotify = 15,
+    TcpBind = 16,
+    TcpConnectFail = 17,
+}
+
+/// <summary>
+/// Compact detection-only structured ETW record (SVE2 Tag 10) for high-ROI ETW-Only
+/// visibility without expanding raw SQLite tables.
+/// </summary>
+public sealed record TelemetryStructuredEtwEvent(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    TelemetryStructuredEtwKind Kind,
+    int ProcessId,
+    ulong ProcessStartKey,
+    string? ProcessName,
+    string? Action,
+    string? Target,
+    string? Detail,
+    string? Extra = null,
+    int TargetProcessId = 0,
+    ulong TargetProcessStartKey = 0,
+    uint Flags = 0,
+    ushort AuxPort = 0,
+    byte SignatureLevel = 0,
+    byte SignatureType = 0);
+
+/// <summary>
+/// Detection-only script and AMSI buffer categories transmitted via SVE2 Tag 11
+/// outside the 64 KiB string table.
+/// </summary>
+public enum TelemetryScriptBlobKind : byte
+{
+    PowerShellScriptBlock = 1,
+    PowerShellCoreScriptBlock = 2,
+    AmsiBuffer = 3,
+}
+
+/// <summary>
+/// Bounded comment-stripped UTF-8 script or AMSI content blob (SVE2 Tag 11, &lt;= 32 KiB per blob).
+/// </summary>
+public sealed record TelemetryScriptBlobEvent(
+    long Sequence,
+    DateTimeOffset TimestampUtc,
+    TelemetryScriptBlobKind Kind,
+    int ProcessId,
+    ulong ProcessStartKey,
+    string? ProcessName,
+    string? ScriptId,
+    string? ContentHashHex,
+    string? PathOrAppName,
+    string Content,
+    bool IsTruncated = false);
 
 public sealed record TelemetryProcessCpuDelta(
     int ProcessId,
@@ -330,7 +408,9 @@ public sealed record GuestTelemetryBatch(
     IReadOnlyList<TelemetryHealthMetric>? HealthMetrics = null,
     TelemetryCategoryDropDelta? CategoryDropDelta = null,
     IReadOnlyList<TelemetryProcessCpuDelta>? ProcessCpuDeltas = null,
-    [property: JsonIgnore] IReadOnlyList<GuestProcessImageSignatureEvent>? ProcessImageSignatures = null);
+    [property: JsonIgnore] IReadOnlyList<GuestProcessImageSignatureEvent>? ProcessImageSignatures = null,
+    [property: JsonIgnore] IReadOnlyList<TelemetryStructuredEtwEvent>? StructuredEtwEvents = null,
+    [property: JsonIgnore] IReadOnlyList<TelemetryScriptBlobEvent>? ScriptBlobs = null);
 
 public sealed record GetProcessIconsRequest(
     string SandboxId,

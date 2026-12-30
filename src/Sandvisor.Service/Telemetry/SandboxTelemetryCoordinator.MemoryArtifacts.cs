@@ -13,6 +13,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 using Sandvisor.Service.Diagnostics;
 
@@ -21,6 +22,17 @@ namespace Sandvisor.Service.Orchestration;
 internal sealed partial class SandboxTelemetryCoordinator
 {
     private const int MaxMemoryCaptureDotNetTagLength = 32;
+    // Partition the 64-artifact / 128-attempt / 128 MiB pool so low-priority DotNetAssembly & AmsiFullScript
+    // captures can never consume more than half the quota, preserving 32 slots / 64 MiB strictly for
+    // high-priority injection & unpack captures (RemotePeWrite, HollowedImage, RwToRxUnpack, EarlyCascade, etc.).
+    private const int MaxLowPriorityMemoryArtifactsPerSandbox = 32;
+    private const long MaxLowPriorityMemoryArtifactTotalBytesPerSandbox = 64L * 1024 * 1024;
+    private const int MaxLowPriorityMemoryArtifactAttemptsPerSandbox = 64;
+    private const long MaxLowPriorityMemoryArtifactIngestedBytesPerSandbox = 128L * 1024 * 1024;
+
+    private static bool IsLowPriorityMemoryArtifactReason(uint reason) =>
+        (SvMemoryPayloadReason)reason is SvMemoryPayloadReason.DotNetAssembly
+            or SvMemoryPayloadReason.AmsiFullScript;
 
     internal sealed record MemoryArtifactIngestResult(
         string HostFilePath,
@@ -33,7 +45,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         int SectionCount,
         string? DotNetAssemblyName = null,
         string? DotNetModuleName = null,
-        string? DotNetRuntimeVersion = null);
+        string? DotNetRuntimeVersion = null,
+        StaticCapabilityProfile? StaticProfile = null);
 
     private sealed class InFlightMemoryArtifact : IDisposable
     {
@@ -59,8 +72,12 @@ internal sealed partial class SandboxTelemetryCoordinator
         public HashSet<string> CompletedSha256 { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int CompletedCount;
         public long CompletedBytes;
+        public int LowPriorityCompletedCount;
+        public long LowPriorityCompletedBytes;
         public int AttemptCount;
+        public int LowPriorityAttemptCount;
         public long IngestedChunkBytes;
+        public long LowPriorityIngestedChunkBytes;
 
         public void ClearInFlight()
         {
@@ -157,9 +174,14 @@ internal sealed partial class SandboxTelemetryCoordinator
                 return null;
             }
 
+            bool isLowPriorityReason = IsLowPriorityMemoryArtifactReason(chunk.Reason);
             if (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
                 || state.CompletedBytes + chunk.TotalLength > MaxHostMemoryArtifactTotalBytesPerSandbox
-                || state.IngestedChunkBytes + chunk.ChunkBytes.Length > MaxHostMemoryArtifactIngestedBytesPerSandbox)
+                || state.IngestedChunkBytes + chunk.ChunkBytes.Length > MaxHostMemoryArtifactIngestedBytesPerSandbox
+                || (isLowPriorityReason
+                    && (state.LowPriorityCompletedCount >= MaxLowPriorityMemoryArtifactsPerSandbox
+                        || state.LowPriorityCompletedBytes + chunk.TotalLength > MaxLowPriorityMemoryArtifactTotalBytesPerSandbox
+                        || state.LowPriorityIngestedChunkBytes + chunk.ChunkBytes.Length > MaxLowPriorityMemoryArtifactIngestedBytesPerSandbox)))
             {
                 if (state.InFlight.Remove(safeArtifactId, out InFlightMemoryArtifact? overQuotaEntry))
                 {
@@ -177,12 +199,17 @@ internal sealed partial class SandboxTelemetryCoordinator
                 }
 
                 if (state.AttemptCount >= MaxHostMemoryArtifactAttemptsPerSandbox
-                    || state.InFlight.Count >= MaxInFlightMemoryArtifactsPerSandbox)
+                    || state.InFlight.Count >= MaxInFlightMemoryArtifactsPerSandbox
+                    || (isLowPriorityReason && state.LowPriorityAttemptCount >= MaxLowPriorityMemoryArtifactAttemptsPerSandbox))
                 {
                     return null;
                 }
 
                 state.AttemptCount++;
+                if (isLowPriorityReason)
+                {
+                    state.LowPriorityAttemptCount++;
+                }
                 entry = new InFlightMemoryArtifact
                 {
                     ArtifactId = safeArtifactId,
@@ -214,6 +241,11 @@ internal sealed partial class SandboxTelemetryCoordinator
 
             entry.Stream.Write(chunk.ChunkBytes, 0, chunk.ChunkBytes.Length);
             state.IngestedChunkBytes += chunk.ChunkBytes.Length;
+            if (isLowPriorityReason)
+            {
+                state.LowPriorityIngestedChunkBytes += chunk.ChunkBytes.Length;
+            }
+
             entry.LastActivityTimestamp = nowTimestamp;
 
             if (entry.Stream.Length == entry.TotalLength)
@@ -251,10 +283,14 @@ internal sealed partial class SandboxTelemetryCoordinator
             return null;
         }
 
+        bool completedIsLowPriority = IsLowPriorityMemoryArtifactReason(completed.Reason);
         lock (state.SyncRoot)
         {
             if (state.CompletedCount >= MaxHostMemoryArtifactsPerSandbox
                 || state.CompletedBytes + finalBytes.Length > MaxHostMemoryArtifactTotalBytesPerSandbox
+                || (completedIsLowPriority
+                    && (state.LowPriorityCompletedCount >= MaxLowPriorityMemoryArtifactsPerSandbox
+                        || state.LowPriorityCompletedBytes + finalBytes.Length > MaxLowPriorityMemoryArtifactTotalBytesPerSandbox))
                 || !state.CompletedSha256.Add(actualRawSha256))
             {
                 return null;
@@ -262,6 +298,11 @@ internal sealed partial class SandboxTelemetryCoordinator
 
             state.CompletedCount++;
             state.CompletedBytes += finalBytes.Length;
+            if (completedIsLowPriority)
+            {
+                state.LowPriorityCompletedCount++;
+                state.LowPriorityCompletedBytes += finalBytes.Length;
+            }
         }
 
         string captureDir = GetSandboxMemoryCapturesDirectoryPath(sandboxId);
@@ -279,7 +320,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             dotNetTag);
         if (string.IsNullOrWhiteSpace(hostFilePath))
         {
-            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length);
+            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length, completedIsLowPriority);
             return null;
         }
 
@@ -315,8 +356,20 @@ internal sealed partial class SandboxTelemetryCoordinator
         if (!persisted)
         {
             TryDeleteFileBestEffort(hostFilePath);
-            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length);
+            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length, completedIsLowPriority);
             return null;
+        }
+
+        StaticCapabilityProfile? staticProfile = AnalyzeReconstructedMemoryArtifactBestEffort(
+            finalBytes,
+            hostFilePath,
+            completed.Reason,
+            unmapped.IsPe,
+            completed.ProcessId,
+            completed.ProcessStartKey);
+        if (staticProfile is not null)
+        {
+            RecordStaticCapabilityProfile(sandboxId, staticProfile, sandboxName, ownerSid);
         }
 
         var result = new MemoryArtifactIngestResult(
@@ -330,7 +383,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             SectionCount: unmapped.SectionCount,
             DotNetAssemblyName: unmapped.DotNetAssemblyName,
             DotNetModuleName: unmapped.DotNetModuleName,
-            DotNetRuntimeVersion: unmapped.DotNetRuntimeVersion);
+            DotNetRuntimeVersion: unmapped.DotNetRuntimeVersion,
+            StaticProfile: staticProfile);
 
         if (result.IsPe)
         {
@@ -341,10 +395,62 @@ internal sealed partial class SandboxTelemetryCoordinator
                 completed.ProcessId,
                 completed.Reason,
                 hostFilePath,
-                result);
+                result,
+                staticProfile);
+        }
+
+        // Always evaluate Tier-2 shellcode/syscall/AMSI-script static signals even when IsPe == true
+        // so prepending a fake/minimal PE header onto shellcode or mixed-mode payloads never silences
+        // ShellcodeStaticPrimitives.
+        if (staticProfile is not null)
+        {
+            RecordHostMemoryShellcodePrimitivesSignal(
+                sandboxId,
+                sandboxName,
+                ownerSid,
+                completed.ProcessId,
+                completed.Reason,
+                hostFilePath,
+                result,
+                staticProfile);
         }
 
         return result;
+    }
+
+    private static StaticCapabilityProfile? AnalyzeReconstructedMemoryArtifactBestEffort(
+        byte[] finalBytes,
+        string hostFilePath,
+        uint reason,
+        bool isPe,
+        int processId,
+        ulong processStartKey)
+    {
+        if (finalBytes.Length == 0)
+        {
+            return null;
+        }
+
+        SvMemoryPayloadReason payloadReason = (SvMemoryPayloadReason)reason;
+        StaticArtifactSourceKind sourceKind = payloadReason == SvMemoryPayloadReason.AmsiFullScript
+            ? StaticArtifactSourceKind.MemoryCaptureAmsiScript
+            : (isPe
+                ? StaticArtifactSourceKind.MemoryCapturePe
+                : StaticArtifactSourceKind.MemoryCaptureShellcode);
+
+        try
+        {
+            return StaticIntentAnalyzer.Shared.AnalyzeMemoryBytes(
+                finalBytes,
+                Path.GetFileName(hostFilePath),
+                sourceKind,
+                linkedProcessId: processId > 0 ? processId : null,
+                linkedProcessStartKey: processStartKey);
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or IOException or InvalidDataException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     private static void PurgeExpiredInFlightLocked(SandboxMemoryArtifactState state, long nowTimestamp)
@@ -381,13 +487,19 @@ internal sealed partial class SandboxTelemetryCoordinator
     private static void RollbackCompletedMemoryArtifactQuota(
         SandboxMemoryArtifactState state,
         string rawSha256,
-        int finalBytesLength)
+        int finalBytesLength,
+        bool isLowPriority)
     {
         lock (state.SyncRoot)
         {
             _ = state.CompletedSha256.Remove(rawSha256);
             state.CompletedCount = Math.Max(0, state.CompletedCount - 1);
             state.CompletedBytes = Math.Max(0L, state.CompletedBytes - finalBytesLength);
+            if (isLowPriority)
+            {
+                state.LowPriorityCompletedCount = Math.Max(0, state.LowPriorityCompletedCount - 1);
+                state.LowPriorityCompletedBytes = Math.Max(0L, state.LowPriorityCompletedBytes - finalBytesLength);
+            }
         }
     }
 

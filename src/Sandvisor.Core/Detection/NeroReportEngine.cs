@@ -1,6 +1,4 @@
 using System.Globalization;
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -30,6 +28,7 @@ public sealed partial class NeroReportEngine
     public const int MaxNetworkInPrompt = 24;
     public const int MaxAttckHitsInPrompt = 24;
     public const int MaxRecentSlicesInPrompt = 12;
+    public const int MaxStaticProfilesInPrompt = 8;
 
     private const string ReportJsonSchemaText = """
         {
@@ -77,11 +76,26 @@ public sealed partial class NeroReportEngine
 
     public static JsonElement ReportJsonSchema => s_reportSchemaDocument.RootElement;
 
-    public async Task<NeroReportOutput> GenerateReportAsync(
+    public Task<NeroReportOutput> GenerateReportAsync(
         NeroReportInput input,
         ModelProfileRecord? analysisProfile,
         string? proxyUrl = null,
         bool allowPrivateLanProxy = false,
+        CancellationToken cancellationToken = default) =>
+        GenerateReportAsync(
+            input,
+            analysisProfile,
+            proxyUrl,
+            allowPrivateLanProxy,
+            ownerSid: null,
+            cancellationToken);
+
+    public async Task<NeroReportOutput> GenerateReportAsync(
+        NeroReportInput input,
+        ModelProfileRecord? analysisProfile,
+        string? proxyUrl,
+        bool allowPrivateLanProxy,
+        string? ownerSid,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -107,6 +121,7 @@ public sealed partial class NeroReportEngine
                 ReportJsonSchema,
                 proxyUrl,
                 allowPrivateLanProxy,
+                ownerSid,
                 cancellationToken).ConfigureAwait(false);
 
             NeroReportOutput? validated = TryValidateAndBuildReportOutput(
@@ -254,7 +269,8 @@ public sealed partial class NeroReportEngine
                         redactor,
                         hostPrefixes,
                         stripToLeafStem: false,
-                        maxChars: MaxSanitizedFieldChars);
+                        maxChars: MaxSanitizedFieldChars,
+                        scrubInlineIps: !n.IsBlocked);
                     dest = !n.IsBlocked && IsPrivateOrLinkLocalEndpoint(sanitizedDest)
                         ? "[PRIVATE_LAN_IP]"
                         : sanitizedDest;
@@ -270,6 +286,26 @@ public sealed partial class NeroReportEngine
         }
 
         List<NeroRedactedSliceWire>? recentSlices = SelectTurningPointSlices(input.RecentSlices);
+
+        List<NeroRedactedStaticProfileWire>? staticProfiles = null;
+        if (input.StaticProfiles is { Count: > 0 })
+        {
+            staticProfiles = new List<NeroRedactedStaticProfileWire>(Math.Min(input.StaticProfiles.Count, MaxStaticProfilesInPrompt));
+            for (int i = 0; i < input.StaticProfiles.Count && i < MaxStaticProfilesInPrompt; i++)
+            {
+                NeroStaticProfileHighlight sp = input.StaticProfiles[i];
+                staticProfiles.Add(new NeroRedactedStaticProfileWire(
+                    FileStem: SanitizeTextField(sp.FileStem, redactor, hostPrefixes, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
+                    SourceKind: SanitizeTextField(sp.SourceKind, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 32),
+                    FormatKind: SanitizeTextField(sp.FormatKind, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 24),
+                    MaxEntropy: double.IsFinite(sp.MaxEntropy) ? Math.Round(sp.MaxEntropy, 2, MidpointRounding.AwayFromZero) : 0.0,
+                    RuntimeTag: SanitizeNullableTextField(sp.PackerOrRuntimeTag, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 32),
+                    ImphashMd5: SanitizeNullableTextField(sp.ImphashMd5, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 36),
+                    StructuralFlags: sp.StructuralFlags,
+                    Capabilities: sp.Capabilities,
+                    AttckIds: sp.AttckIds));
+            }
+        }
 
         var wirePayload = new NeroRedactedTelemetryWire(
             SandboxName: SanitizeTextField(input.SandboxName, redactor, hostPrefixes, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
@@ -290,7 +326,8 @@ public sealed partial class NeroReportEngine
             Processes: processes,
             Artifacts: artifacts,
             Network: network,
-            RecentSlices: recentSlices);
+            RecentSlices: recentSlices,
+            StaticProfiles: staticProfiles);
 
         string json = JsonSerializer.Serialize(wirePayload, DetectionWireJsonContext.Default.NeroRedactedTelemetryWire);
         return $"<untrusted_sandbox_telemetry>\n{json}\n</untrusted_sandbox_telemetry>";
@@ -626,6 +663,7 @@ public sealed partial class NeroReportEngine
             "The host_authoritative_score and host_authoritative_verdict are final and cannot be changed. ",
             "Cite ONLY finding_id strings that appear verbatim in the findings array. ",
             "Use plain, clear security terminology without internal codenames. ",
+            "Avoid virtualization jargon such as 'host machine' or 'guest VM' in user-facing prose; refer to the security assessment and the sandbox instead. ",
             "Write all prose strictly in ",
             targetLanguage,
             " and return a single JSON object with keys: ",
@@ -650,7 +688,8 @@ public sealed partial class NeroReportEngine
         DiagnosticRedactor redactor,
         IReadOnlyList<string>? hostPrefixes,
         bool stripToLeafStem,
-        int maxChars)
+        int maxChars,
+        bool scrubInlineIps = true)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -658,20 +697,27 @@ public sealed partial class NeroReportEngine
         }
 
         string candidate = raw.Trim();
+        if (hostPrefixes is { Count: > 0 })
+        {
+            candidate = StripMappedHostPrefixes(candidate, hostPrefixes);
+        }
+
         if (stripToLeafStem)
         {
+            candidate = candidate.TrimEnd('\\', '/');
             int lastSlash = candidate.LastIndexOfAny(['\\', '/']);
             if (lastSlash >= 0 && lastSlash + 1 < candidate.Length)
             {
                 candidate = candidate[(lastSlash + 1)..];
             }
         }
-        else if (hostPrefixes is { Count: > 0 })
-        {
-            candidate = StripMappedHostPrefixes(candidate, hostPrefixes);
-        }
 
         string redacted = redactor.RedactText(candidate);
+        if (scrubInlineIps)
+        {
+            redacted = TelemetryContextRedactor.ScrubInlinePrivateAndImdsIpLiterals(redacted);
+        }
+
         return StripControlAndFormatChars(redacted, maxChars);
     }
 
@@ -680,130 +726,21 @@ public sealed partial class NeroReportEngine
         DiagnosticRedactor redactor,
         IReadOnlyList<string>? hostPrefixes,
         bool stripToLeafStem,
-        int maxChars)
+        int maxChars,
+        bool scrubInlineIps = true)
     {
-        string sanitized = SanitizeTextField(raw, redactor, hostPrefixes, stripToLeafStem, maxChars);
+        string sanitized = SanitizeTextField(raw, redactor, hostPrefixes, stripToLeafStem, maxChars, scrubInlineIps);
         return sanitized.Length == 0 ? null : sanitized;
     }
 
-    private static List<string>? NormalizeHostPrefixes(IReadOnlyList<string>? rawPrefixes)
-    {
-        if (rawPrefixes is null || rawPrefixes.Count == 0)
-        {
-            return null;
-        }
+    private static IReadOnlyList<string>? NormalizeHostPrefixes(IReadOnlyList<string>? rawPrefixes) =>
+        TelemetryContextRedactor.NormalizeMappedHostPrefixes(rawPrefixes);
 
-        var list = new List<string>(rawPrefixes.Count);
-        for (int i = 0; i < rawPrefixes.Count; i++)
-        {
-            string? raw = rawPrefixes[i];
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                continue;
-            }
+    private static string StripMappedHostPrefixes(string text, IReadOnlyList<string> prefixes) =>
+        TelemetryContextRedactor.StripMappedHostPrefixes(text, prefixes);
 
-            string normalized = raw.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
-            if (normalized.Length >= 3)
-            {
-                list.Add(normalized);
-            }
-        }
-
-        if (list.Count == 0)
-        {
-            return null;
-        }
-
-        // Longest prefixes first so nested shared directories strip completely.
-        list.Sort(static (a, b) => b.Length.CompareTo(a.Length));
-        return list;
-    }
-
-    private static string StripMappedHostPrefixes(string text, IReadOnlyList<string> prefixes)
-    {
-        string result = text;
-        for (int i = 0; i < prefixes.Count; i++)
-        {
-            string prefix = prefixes[i];
-            if (result.Contains(prefix, StringComparison.OrdinalIgnoreCase))
-            {
-                result = result.Replace(prefix, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
-            }
-
-            string forwardSlash = prefix.Replace('\\', '/');
-            if (result.Contains(forwardSlash, StringComparison.OrdinalIgnoreCase))
-            {
-                result = result.Replace(forwardSlash, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
-            }
-        }
-
-        return result;
-    }
-
-    private static bool IsPrivateOrLinkLocalEndpoint(string? endpoint)
-    {
-        if (string.IsNullOrWhiteSpace(endpoint))
-        {
-            return false;
-        }
-
-        string candidate = endpoint.Trim();
-        if (candidate.StartsWith('['))
-        {
-            int closeBracket = candidate.IndexOf(']');
-            if (closeBracket > 1)
-            {
-                candidate = candidate[1..closeBracket];
-            }
-        }
-        else
-        {
-            int colon = candidate.LastIndexOf(':');
-            if (colon > 0 && candidate.IndexOf(':') == colon)
-            {
-                candidate = candidate[..colon];
-            }
-        }
-
-        if (!IPAddress.TryParse(candidate, out IPAddress? ip))
-        {
-            return false;
-        }
-
-        if (ip.IsIPv4MappedToIPv6)
-        {
-            ip = ip.MapToIPv4();
-        }
-
-        if (ip.AddressFamily == AddressFamily.InterNetwork)
-        {
-            Span<byte> b = stackalloc byte[4];
-            if (!ip.TryWriteBytes(b, out int written) || written != 4)
-            {
-                return false;
-            }
-
-            return b[0] == 10
-                || b[0] == 127
-                || (b[0] == 172 && b[1] is >= 16 and <= 31)
-                || (b[0] == 192 && b[1] == 168)
-                || (b[0] == 169 && b[1] == 254)
-                || (b[0] == 100 && b[1] is >= 64 and <= 127);
-        }
-
-        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
-        {
-            if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
-            {
-                return true;
-            }
-
-            Span<byte> b = stackalloc byte[16];
-            return ip.TryWriteBytes(b, out int written) && written == 16 && (b[0] & 0xFE) == 0xFC;
-        }
-
-        return false;
-    }
+    private static bool IsPrivateOrLinkLocalEndpoint(string? endpoint) =>
+        TelemetryContextRedactor.IsPrivateOrLinkLocalEndpoint(endpoint);
 
     private static List<NeroRedactedSliceWire>? SelectTurningPointSlices(IReadOnlyList<DetectionSliceDto>? slices)
     {
@@ -908,41 +845,8 @@ public sealed partial class NeroReportEngine
         return StripControlAndFormatChars(text.Trim(), maxChars, preserveNewlines: true);
     }
 
-    private static string StripControlAndFormatChars(string value, int maxChars, bool preserveNewlines = false)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            return string.Empty;
-        }
-
-        int limit = Math.Max(1, maxChars);
-        var sb = new StringBuilder(Math.Min(value.Length, limit));
-        for (int i = 0; i < value.Length && sb.Length < limit; i++)
-        {
-            char c = value[i];
-            if (preserveNewlines && c == '\n')
-            {
-                sb.Append('\n');
-                continue;
-            }
-
-            if (c is '\r' or '\n' or '\t')
-            {
-                sb.Append(' ');
-                continue;
-            }
-
-            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(c);
-            if (category is UnicodeCategory.Control or UnicodeCategory.Format)
-            {
-                continue;
-            }
-
-            sb.Append(c);
-        }
-
-        return sb.ToString().Trim();
-    }
+    private static string StripControlAndFormatChars(string value, int maxChars, bool preserveNewlines = false) =>
+        TelemetryContextRedactor.StripControlAndFormatChars(value, maxChars, preserveNewlines);
 
     private static string StripOptionalMarkdownJsonFence(string text)
     {

@@ -603,33 +603,52 @@ public sealed partial class InspectorViewModel
             }
 
             // Build finding cards from cached analysis findings (prioritizing cited findings first).
-            if (_analysisResponse?.Findings is { Count: > 0 } findings)
-            {
-                HashSet<string> cited = latest.CitedFindingIds is { Count: > 0 }
-                    ? new HashSet<string>(latest.CitedFindingIds, StringComparer.OrdinalIgnoreCase)
-                    : [];
-                var ordered = new List<DetectionFindingDto>(findings);
-                ordered.Sort((a, b) =>
-                {
-                    int citeCmp = cited.Contains(b.FindingId).CompareTo(cited.Contains(a.FindingId));
-                    if (citeCmp != 0)
-                    {
-                        return citeCmp;
-                    }
-
-                    int sevCmp = b.Severity.CompareTo(a.Severity);
-                    return sevCmp != 0 ? sevCmp : b.Occurrences.CompareTo(a.Occurrences);
-                });
-
-                for (int i = 0; i < ordered.Count; i++)
-                {
-                    _allReportFindings.Add(new InspectorReportFindingRow(ordered[i]));
-                }
-            }
+            PopulateReportFindingsFromAnalysis(latest);
         }
 
         ApplyReportRuleFilter();
         NotifyReportPropertiesChanged();
+    }
+
+    private void RebuildReportFindingsFromAnalysis()
+    {
+        if (_reportResponse is not { LatestReport: { } latest })
+        {
+            return;
+        }
+
+        _allReportFindings.Clear();
+        PopulateReportFindingsFromAnalysis(latest);
+        ApplyReportRuleFilter();
+    }
+
+    private void PopulateReportFindingsFromAnalysis(DetectionReportDto latest)
+    {
+        if (_analysisResponse?.Findings is not { Count: > 0 } findings)
+        {
+            return;
+        }
+
+        HashSet<string> cited = latest.CitedFindingIds is { Count: > 0 }
+            ? new HashSet<string>(latest.CitedFindingIds, StringComparer.OrdinalIgnoreCase)
+            : [];
+        var ordered = new List<DetectionFindingDto>(findings);
+        ordered.Sort((a, b) =>
+        {
+            int citeCmp = cited.Contains(b.FindingId).CompareTo(cited.Contains(a.FindingId));
+            if (citeCmp != 0)
+            {
+                return citeCmp;
+            }
+
+            int sevCmp = b.Severity.CompareTo(a.Severity);
+            return sevCmp != 0 ? sevCmp : b.Occurrences.CompareTo(a.Occurrences);
+        });
+
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            _allReportFindings.Add(new InspectorReportFindingRow(ordered[i]));
+        }
     }
 
     private void ApplyReportRuleFilter()

@@ -18,12 +18,8 @@ internal sealed record OpenStep(
     bool SameArtifact,
     OpenStepBranch[]? Alternatives = null)
 {
-    internal int RelationCost => Relation switch
-    {
-        "sameProcess" => 1,
-        "ancestor" or "descendant" => OpenSequenceState.HopBudget,
-        _ => OpenSequenceState.MaxPrefixes,
-    };
+    // Dynamic hop and prefix-scan costs are billed via OpenSequenceState.SearchSteps during evaluation.
+    internal int RelationCost => Relation == "sameProcess" ? 1 : 2;
 
     internal int Cost => (Alternatives is { Length: > 0 } branches
         ? branches.Sum(static branch => branch.Cost)
@@ -54,8 +50,8 @@ internal sealed record OpenStep(
 }
 
 /// <summary>
-/// One epoch of ordered, positive evidence. Keep only the last actor and any file version
-/// needed by the next edge. No path, command or other guest text survives the observation.
+/// One epoch of ordered, positive evidence. Keep only the last actor, step sequences, and any file
+/// version needed by the next edge. No path, command, or other guest text survives the observation.
 /// </summary>
 internal sealed class OpenSequenceState
 {
@@ -63,7 +59,7 @@ internal sealed class OpenSequenceState
 
     private readonly record struct Prefix(int Next, int Pid, ulong Key, ulong Artifact, ulong Version);
 
-    private readonly record struct Window(long First, long Last, long Order);
+    private readonly record struct Window(long First, long Last, long Order, long[] Sequences, ulong[] Actors);
 
     internal const int MaxPrefixes = 64;
     internal const int HopBudget = MaxPrefixes * 32;
@@ -72,13 +68,18 @@ internal sealed class OpenSequenceState
     private readonly Dictionary<int, Dictionary<Prefix, Window>> _pending = [];
     private readonly Dictionary<ulong, ProcessLifetime> _starts = [];
     private long _nextOrder;
+    private int _searchSteps;
     private bool _missing;
 
     internal IReadOnlyDictionary<ulong, ProcessLifetime> Starts => _starts;
 
+    internal int SearchSteps => _searchSteps;
+
     internal bool Partial => HasGap || _missing;
 
     internal bool HasGap { get; private set; }
+
+    internal void Begin() => _searchSteps = 0;
 
     internal void Forget(int ruleIndex) => _pending.Remove(ruleIndex);
 
@@ -130,16 +131,50 @@ internal sealed class OpenSequenceState
         }
         else if (_starts.Count >= MaxStarts)
         {
-            HasGap = true;
-            return false;
+            // Evict the oldest exited (or oldest started) process entry instead of dropping
+            // all subsequent lineage on a 4,096-process fork storm.
+            EvictOldestStart();
         }
 
         _starts[key] = start;
         return lateParent;
     }
 
-    internal bool Observe(int index, OpenStep[] steps, int withinSeconds, OpenEvent item)
+    private void EvictOldestStart()
     {
+        ulong victimKey = 0;
+        bool victimExited = false;
+        long oldestTime = long.MaxValue;
+        foreach ((ulong candidateKey, ProcessLifetime candidate) in _starts)
+        {
+            bool isExited = candidate.Exited.HasValue;
+            long candidateTime = isExited ? candidate.Exited!.Value : candidate.Started;
+            if (victimKey == 0
+                || (isExited && !victimExited)
+                || (isExited == victimExited && candidateTime < oldestTime))
+            {
+                victimKey = candidateKey;
+                victimExited = isExited;
+                oldestTime = candidateTime;
+            }
+        }
+
+        if (victimKey != 0)
+        {
+            _starts.Remove(victimKey);
+        }
+    }
+
+    internal bool Observe(
+        int index,
+        OpenStep[] steps,
+        int withinSeconds,
+        OpenEvent item,
+        out long[]? matchedSequences,
+        out ulong[]? matchedActors)
+    {
+        matchedSequences = null;
+        matchedActors = null;
         _pending.TryGetValue(index, out Dictionary<Prefix, Window>? paths);
         long now = item.TimestampUtc.UtcTicks;
         long earliest = now - withinSeconds * TimeSpan.TicksPerSecond;
@@ -160,14 +195,21 @@ internal sealed class OpenSequenceState
             }
 
             long first = now;
-            if (i > 0 && !TryAdvance(paths!, i, step, item, earliest, out first))
+            long[]? priorSequences = null;
+            ulong[]? priorActors = null;
+            if (i > 0 && !TryAdvance(paths!, i, step, item, earliest, out first, out priorSequences, out priorActors))
             {
                 continue;
             }
 
+            long[] nextSequences = AppendSequence(priorSequences, item.Sequence);
+            ulong[] nextActors = AppendActor(priorActors, item.ProcessStartKey);
+
             if (i == steps.Length - 1)
             {
                 hit = true;
+                matchedSequences = nextSequences;
+                matchedActors = nextActors;
                 continue;
             }
 
@@ -183,10 +225,40 @@ internal sealed class OpenSequenceState
                 _pending.Add(index, paths);
             }
 
-            Save(paths, Key(i + 1, next, item), new Window(first, now, ++_nextOrder), earliest);
+            Save(
+                paths,
+                Key(i + 1, next, item),
+                new Window(first, now, ++_nextOrder, nextSequences, nextActors),
+                earliest);
         }
 
         return hit;
+    }
+
+    private static long[] AppendSequence(long[]? prior, long sequence)
+    {
+        if (prior is null or { Length: 0 })
+        {
+            return [sequence];
+        }
+
+        var next = new long[prior.Length + 1];
+        Array.Copy(prior, next, prior.Length);
+        next[^1] = sequence;
+        return next;
+    }
+
+    private static ulong[] AppendActor(ulong[]? prior, ulong actorKey)
+    {
+        if (prior is null or { Length: 0 })
+        {
+            return [actorKey];
+        }
+
+        var next = new ulong[prior.Length + 1];
+        Array.Copy(prior, next, prior.Length);
+        next[^1] = actorKey;
+        return next;
     }
 
     private bool Matches(OpenStep step, OpenEvent item)
@@ -298,9 +370,13 @@ internal sealed class OpenSequenceState
         OpenStep step,
         OpenEvent item,
         long earliest,
-        out long first)
+        out long first,
+        out long[]? priorSequences,
+        out ulong[]? priorActors)
     {
         first = 0;
+        priorSequences = null;
+        priorActors = null;
         if (step.SameArtifact && !HasVersion(item))
         {
             return false;
@@ -310,6 +386,7 @@ internal sealed class OpenSequenceState
         long now = item.TimestampUtc.UtcTicks;
         if (step.Relation == "sameProcess")
         {
+            _searchSteps++;
             if (!paths.TryGetValue(target, out Window prior))
             {
                 return false;
@@ -322,6 +399,8 @@ internal sealed class OpenSequenceState
             }
 
             first = prior.First;
+            priorSequences = prior.Sequences;
+            priorActors = prior.Actors;
             return true;
         }
 
@@ -330,6 +409,7 @@ internal sealed class OpenSequenceState
         int budget = HopBudget;
         foreach ((Prefix source, Window prior) in paths)
         {
+            _searchSteps++;
             if (source.Next != position || prior.First <= first
                 || (step.Relation != "anyProcess" && source.Key == target.Key)
                 || source.Artifact != target.Artifact || source.Version != target.Version
@@ -353,6 +433,7 @@ internal sealed class OpenSequenceState
                     continue;
                 }
 
+                int budgetBefore = budget;
                 bool? related = step.Relation switch
                 {
                     "child" => ProcessLineage.IsAncestor(previous, current, false, _starts, ref budget),
@@ -361,6 +442,8 @@ internal sealed class OpenSequenceState
                     "ancestor" => ProcessLineage.IsAncestor(current, previous, true, _starts, ref budget),
                     _ => null,
                 };
+                int hopsUsed = Math.Max(0, budgetBefore - Math.Max(0, budget));
+                _searchSteps += hopsUsed;
                 if (related is null && budget < 0)
                 {
                     HasGap = true;
@@ -375,6 +458,8 @@ internal sealed class OpenSequenceState
             }
 
             first = prior.First;
+            priorSequences = prior.Sequences;
+            priorActors = prior.Actors;
         }
 
         return first != 0;

@@ -1,6 +1,9 @@
 using System.Collections.Frozen;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
+using Sandvisor.Matcher.OpenRules;
+using CoreAstaRuleLayer = Sandvisor.Core.Detection.AstaRuleLayer;
 
 namespace Sandvisor.Service.Detection;
 
@@ -30,7 +33,7 @@ internal sealed record TrustDampingContext(
     string? ImagePath,
     string RuleId,
     string GroupKey,
-    AstaRuleLayer Layer,
+    CoreAstaRuleLayer Layer,
     TelemetrySignalSeverity Severity,
     IReadOnlyList<string>? AttckIds = null,
     IReadOnlyList<string>? MaliciousAxes = null,
@@ -68,7 +71,10 @@ internal sealed record ProcessTrustSnapshot(
     bool DampingRevoked,
     GuestImageHeaderMatchState LiveHeaderState,
     HostAuthenticodeAnomalies Anomalies,
-    PeInstallerRuntimeMarker Marker = PeInstallerRuntimeMarker.None);
+    PeInstallerRuntimeMarker Marker = PeInstallerRuntimeMarker.None,
+    StaticCapabilityBits StaticCapabilityBits = StaticCapabilityBits.None,
+    StaticStructuralAnomalies StaticStructuralFlags = StaticStructuralAnomalies.None,
+    StaticCapabilityProfile? StaticProfile = null);
 
 /// <summary>
 /// Scoped Authenticode trust damping policy enforcing:
@@ -159,72 +165,46 @@ internal static class TrustDampingPolicy
         ],
         StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly string[] s_redlineRuleTokens =
-    [
-        "unbacked",
-        "shellcode",
-        "reflective",
-        "directsyscall",
-        "credential",
-        "lsass",
-        "dpapi",
-        "stealer",
-        "samdump",
-        "browsercred",
-        "keylog",
-        "inject",
-        "hollow",
-        "poolparty",
-        "remotethread",
-        "setthreadcontext",
-        "apc",
-        "tamper",
-        "etw",
-        "amsi",
-        "unhook",
-        "defender",
-        "antivm",
-        "ransom",
-        "shadowcopy",
-        "vss",
-        "cryptoencrypt",
-        "restartmanager",
-        "wiper",
-        "lateral",
-        "psexec",
-        "wmiexec",
-        "winrm",
-        "hostsignature",
-    ];
+    private static readonly FrozenSet<string> s_sideloadProneExtensions = new HashSet<string>(
+        [".dll", ".cpl", ".ocx"],
+        StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly string[] s_lowConfidenceNoiseRuleTokens =
-    [
-        "installer",
-        "setup",
-        "updater",
-        "update",
-        "tempdrop",
-        "appdatadrop",
-        "droppedexe",
-        "runkey",
-        "startup",
-        "shortcut",
-        "lnk",
-        "serviceinstall",
-        "taskcreate",
-        "registrypersistence",
-        "filedrop",
-        "browser",
-        "telemetry",
-        "netprobe",
-        "dns",
-        "http",
-        "tls",
-        "archive",
-        "unpack",
-        "write",
-        "exec",
-    ];
+    private static readonly FrozenSet<string> s_knownSystem32SideloadDllNames = new HashSet<string>(
+        [
+            "amsi.dll",
+            "bcryptprimitives.dll",
+            "cryptbase.dll",
+            "cryptsp.dll",
+            "cscapi.dll",
+            "d3d11.dll",
+            "dbgcore.dll",
+            "dbghelp.dll",
+            "dwmapi.dll",
+            "dxgi.dll",
+            "edputil.dll",
+            "linkinfo.dll",
+            "mpclient.dll",
+            "mscms.dll",
+            "msimg32.dll",
+            "netapi32.dll",
+            "ntmarta.dll",
+            "profapi.dll",
+            "propsys.dll",
+            "secur32.dll",
+            "shcore.dll",
+            "sspicli.dll",
+            "textshaping.dll",
+            "urlmon.dll",
+            "userenv.dll",
+            "uxtheme.dll",
+            "version.dll",
+            "winhttp.dll",
+            "wininet.dll",
+            "winmm.dll",
+            "winsta.dll",
+            "wtsapi32.dll",
+        ],
+        StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private static readonly FrozenSet<string> s_localAppDataChromeBinaries = new HashSet<string>(
         ["chrome.exe", "elevation_service.exe", "googleupdate.exe", "chrome_proxy.exe", "chrmstp.exe", "updater.exe"],
@@ -408,6 +388,18 @@ internal static class TrustDampingPolicy
             return true;
         }
 
+        if (RuleCatalogMetadata.TryGet(ruleId, out RuleCatalogEntry? catalogEntry)
+            && catalogEntry is not null)
+        {
+            return catalogEntry.IsRedline;
+        }
+
+        if ((!string.IsNullOrWhiteSpace(ruleId) && ruleId.StartsWith("HostSignature.", StringComparison.OrdinalIgnoreCase))
+            || (!string.IsNullOrWhiteSpace(groupKey) && groupKey.StartsWith("HostSignature", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
         if (attckIds is { Count: > 0 })
         {
             for (int i = 0; i < attckIds.Count; i++)
@@ -440,37 +432,162 @@ internal static class TrustDampingPolicy
             }
         }
 
-        if (ContainsAnyToken(ruleId, s_redlineRuleTokens) || ContainsAnyToken(groupKey, s_redlineRuleTokens))
-        {
-            return true;
-        }
-
         return false;
     }
 
     public static bool IsLowConfidenceNoiseRuleGroup(
         string? ruleId,
         string? groupKey,
-        AstaRuleLayer layer,
+        CoreAstaRuleLayer layer,
         TelemetrySignalSeverity severity)
     {
-        if (layer == AstaRuleLayer.Custom || severity >= TelemetrySignalSeverity.Critical)
+        _ = groupKey;
+        if (layer == CoreAstaRuleLayer.Custom || severity >= TelemetrySignalSeverity.Critical)
         {
             return false;
         }
 
-        if (severity >= TelemetrySignalSeverity.High && layer != AstaRuleLayer.Generic)
+        if (severity >= TelemetrySignalSeverity.High && layer != CoreAstaRuleLayer.Generic)
         {
             return false;
         }
 
-        if (layer == AstaRuleLayer.Generic && severity <= TelemetrySignalSeverity.Medium)
+        if (RuleCatalogMetadata.TryGet(ruleId, out RuleCatalogEntry? catalogEntry)
+            && catalogEntry is not null)
+        {
+            if (catalogEntry.IsRedline)
+            {
+                return false;
+            }
+
+            if (catalogEntry.IsLowConfidenceNoise)
+            {
+                return true;
+            }
+
+            return layer == CoreAstaRuleLayer.Generic
+                && severity <= TelemetrySignalSeverity.Medium
+                && !catalogEntry.IsStrong
+                && catalogEntry.HardCeilingCap >= RuleCatalogMetadata.NoHardCeiling;
+        }
+
+        return layer == CoreAstaRuleLayer.Generic && severity <= TelemetrySignalSeverity.Medium;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> ONLY when <paramref name="modulePath"/> is a sideload-prone
+    /// <c>.dll</c>, <c>.cpl</c>, or <c>.ocx</c> loaded from user-writable, app-local, or shared paths,
+    /// or shadowing a <c>System32</c> DLL name — strictly exempting <c>.pyd</c>/<c>.node</c> native
+    /// extensions under <c>site-packages</c>/<c>node_modules</c> and legitimate OS directories.
+    /// </summary>
+    public static bool IsSideloadProneModule(string? modulePath, string? processImagePath)
+    {
+        if (string.IsNullOrWhiteSpace(modulePath))
+        {
+            return false;
+        }
+
+        string normalized = NormalizePath(modulePath);
+        if (normalized.Length == 0)
+        {
+            return false;
+        }
+
+        string fileName = ExtractFileName(normalized);
+        string ext = Path.GetExtension(fileName);
+        if ((string.Equals(ext, ".pyd", StringComparison.OrdinalIgnoreCase)
+                && normalized.Contains(@"\SITE-PACKAGES\", StringComparison.Ordinal))
+            || (string.Equals(ext, ".node", StringComparison.OrdinalIgnoreCase)
+                && normalized.Contains(@"\NODE_MODULES\", StringComparison.Ordinal)))
+        {
+            return false;
+        }
+
+        if (IsProtectedWindowsSystemDirectory(normalized))
+        {
+            return false;
+        }
+
+        // Any unsigned kernel ModuleLoad outside protected OS directories and outside Program Files
+        // (including custom root dirs like C:\Staging\evil.dat/.drv/.ax/.xll or extensionless PE)
+        // or app-local to a signed process is sideload-prone.
+        bool isProgramFiles = normalized.StartsWith(@"C:\PROGRAM FILES\", StringComparison.Ordinal)
+            || normalized.StartsWith(@"C:\PROGRAM FILES (X86)\", StringComparison.Ordinal);
+        if (!isProgramFiles)
         {
             return true;
         }
 
-        return ContainsAnyToken(ruleId, s_lowConfidenceNoiseRuleTokens)
-            || ContainsAnyToken(groupKey, s_lowConfidenceNoiseRuleTokens);
+        if (IsAppLocalToProcess(normalized, processImagePath))
+        {
+            return true;
+        }
+
+        return s_sideloadProneExtensions.Contains(ext) && IsShadowingSystem32DllName(fileName);
+    }
+
+    private static bool IsProtectedWindowsSystemDirectory(string normalizedUpperPath) =>
+        normalizedUpperPath.StartsWith(@"C:\WINDOWS\SYSTEM32\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\WINDOWS\SYSWOW64\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\WINDOWS\WINSXS\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\WINDOWS\MICROSOFT.NET\", StringComparison.Ordinal);
+
+    private static bool IsUserWritableOrSharedPath(string normalizedUpperPath) =>
+        normalizedUpperPath.StartsWith(@"\\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\SHARED\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\USERS\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\PROGRAMDATA\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\WINDOWS\TEMP\", StringComparison.Ordinal)
+        || normalizedUpperPath.Contains(@"\TEMP\", StringComparison.Ordinal)
+        || (normalizedUpperPath.Length >= 3
+            && char.IsAsciiLetter(normalizedUpperPath[0])
+            && normalizedUpperPath[0] != 'C'
+            && normalizedUpperPath[1] == ':'
+            && normalizedUpperPath[2] == '\\');
+
+    private static bool IsAppLocalToProcess(string normalizedModulePath, string? processImagePath)
+    {
+        if (string.IsNullOrWhiteSpace(processImagePath))
+        {
+            return false;
+        }
+
+        string normalizedProc = NormalizePath(processImagePath);
+        if (normalizedProc.Length == 0 || IsProtectedWindowsSystemDirectory(normalizedProc))
+        {
+            return false;
+        }
+
+        int procSlash = normalizedProc.LastIndexOf('\\');
+        if (procSlash <= 2)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> procDirWithSlash = normalizedProc.AsSpan(0, procSlash + 1);
+        return normalizedModulePath.AsSpan().StartsWith(procDirWithSlash, StringComparison.Ordinal);
+    }
+
+    private static bool IsShadowingSystem32DllName(string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return false;
+        }
+
+        if (s_knownSystem32SideloadDllNames.Contains(fileName))
+        {
+            return true;
+        }
+
+        if (fileName.IndexOfAny(['\\', '/', ':']) >= 0)
+        {
+            return false;
+        }
+
+        string systemDir = Environment.SystemDirectory;
+        return !string.IsNullOrWhiteSpace(systemDir)
+            && File.Exists(Path.Combine(systemDir, fileName));
     }
 
     public static TrustDampingDecision Evaluate(
@@ -499,7 +616,7 @@ internal static class TrustDampingPolicy
             return new TrustDampingDecision(1.0, false, "CrossTacticHighSeverityEvidence", tier, org);
         }
 
-        if (context.Layer == AstaRuleLayer.Custom || context.Severity >= TelemetrySignalSeverity.Critical)
+        if (context.Layer == CoreAstaRuleLayer.Custom || context.Severity >= TelemetrySignalSeverity.Critical)
         {
             return new TrustDampingDecision(1.0, false, "SeverityOrCustomExcluded", tier, org);
         }
@@ -573,9 +690,19 @@ internal static class TrustDampingPolicy
         }
 
         string trimmed = path.Trim().Trim('"').Replace('/', '\\');
-        if (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal))
+        while (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\??\", StringComparison.Ordinal))
         {
             trimmed = trimmed[4..];
+        }
+
+        if (trimmed.EndsWith("::$DATA", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 7)
+        {
+            trimmed = trimmed[..^7];
+        }
+        else if (trimmed.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 6)
+        {
+            trimmed = trimmed[..^6];
         }
 
         return trimmed.ToUpperInvariant();
@@ -605,24 +732,6 @@ internal static class TrustDampingPolicy
             || normalized.Contains(@"\WINDOWS\TEMP\", StringComparison.Ordinal)
             || normalized.Contains(@"\APPDATA\ROAMING\", StringComparison.Ordinal)
             || normalized.Contains(@"\APPDATA\LOCAL\", StringComparison.Ordinal);
-    }
-
-    private static bool ContainsAnyToken(string? text, string[] tokens)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return false;
-        }
-
-        for (int i = 0; i < tokens.Length; i++)
-        {
-            if (text.Contains(tokens[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 }
 
@@ -676,6 +785,9 @@ internal sealed class ProcessTrustTable
         public GuestImageHeaderMatchState LiveHeaderState = GuestImageHeaderMatchState.NotChecked;
         public HostAuthenticodeAnomalies Anomalies = HostAuthenticodeAnomalies.None;
         public PeInstallerRuntimeMarker Marker = PeInstallerRuntimeMarker.None;
+        public StaticCapabilityBits StaticCapabilityBits = StaticCapabilityBits.None;
+        public StaticStructuralAnomalies StaticStructuralFlags = StaticStructuralAnomalies.None;
+        public StaticCapabilityProfile? StaticProfile;
 
         public ProcessTrustSnapshot ToSnapshot() =>
             new(
@@ -696,11 +808,15 @@ internal sealed class ProcessTrustTable
                 DampingRevoked,
                 LiveHeaderState,
                 Anomalies,
-                Marker);
+                Marker,
+                StaticCapabilityBits,
+                StaticStructuralFlags,
+                StaticProfile);
     }
 
     private const int MaxPreSeededEntries = 1024;
     private const int MaxProcessEntries = 4096;
+    private const int MaxStaticProfileEntries = 128;
     private const int MaxAncestorWalkDepth = 8;
 
     private readonly Lock _lock = new();
@@ -708,6 +824,10 @@ internal sealed class ProcessTrustTable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<ProcessKey, ProcessTrustRecord> _byProcessKey = [];
     private readonly Dictionary<int, ProcessKey> _latestKeyByPid = [];
+    private readonly Dictionary<string, StaticCapabilityProfile> _staticProfilesByKey =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, StaticCapabilityProfile> _staticProfilesByGuestPath =
+        new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Resets per-boot tracked process trust state and clears writable pre-seeded launch entries
@@ -737,6 +857,35 @@ internal sealed class ProcessTrustTable
                     _ = _preSeededByGuestPath.Remove(writableToRemove[i]);
                 }
             }
+
+            // Retain pre-launch Host static profiles for surviving immutable read-only mounts; clear per-boot guest hints.
+            List<string>? ephemeralProfileKeys = null;
+            foreach (KeyValuePair<string, StaticCapabilityProfile> pair in _staticProfilesByKey)
+            {
+                if (pair.Value.SourceKind != StaticArtifactSourceKind.PreLaunchMapped)
+                {
+                    ephemeralProfileKeys ??= [];
+                    ephemeralProfileKeys.Add(pair.Key);
+                }
+            }
+
+            if (ephemeralProfileKeys is not null)
+            {
+                for (int i = 0; i < ephemeralProfileKeys.Count; i++)
+                {
+                    _ = _staticProfilesByKey.Remove(ephemeralProfileKeys[i]);
+                }
+            }
+
+            _staticProfilesByGuestPath.Clear();
+            foreach (StaticCapabilityProfile surviving in _staticProfilesByKey.Values)
+            {
+                string normPath = TrustDampingPolicy.NormalizePath(surviving.GuestPathOrArtifactRef);
+                if (normPath.Length > 0)
+                {
+                    _staticProfilesByGuestPath[normPath] = surviving;
+                }
+            }
         }
     }
 
@@ -760,6 +909,100 @@ internal sealed class ProcessTrustTable
             }
 
             _preSeededByGuestPath[normalized] = new PreSeededLaunchEntry(signature, normalized);
+            if (signature.StaticProfile is not null)
+            {
+                RecordStaticCapabilityProfileLocked(signature.StaticProfile);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Records a Host-computed or Guest Tag 12 synthesized <see cref="StaticCapabilityProfile"/>,
+    /// keeping richer Host profiles over lightweight Guest Tag 12 hints and attaching capability
+    /// metadata to matching tracked processes.
+    /// </summary>
+    public void RecordStaticCapabilityProfile(StaticCapabilityProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        lock (_lock)
+        {
+            RecordStaticCapabilityProfileLocked(profile);
+        }
+    }
+
+    public IReadOnlyList<StaticCapabilityProfile> GetStaticCapabilityProfiles(int maxCount = 16)
+    {
+        int cap = Math.Max(1, maxCount);
+        lock (_lock)
+        {
+            if (_staticProfilesByKey.Count == 0)
+            {
+                return [];
+            }
+
+            var ordered = new List<StaticCapabilityProfile>(_staticProfilesByKey.Values);
+            ordered.Sort(static (a, b) =>
+            {
+                int specCmp = b.HasHighSpecificityMaliciousPrimitive.CompareTo(a.HasHighSpecificityMaliciousPrimitive);
+                if (specCmp != 0)
+                {
+                    return specCmp;
+                }
+
+                int hostCmp = (b.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint)
+                    .CompareTo(a.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint);
+                if (hostCmp != 0)
+                {
+                    return hostCmp;
+                }
+
+                int capCmp = b.Capabilities.Count.CompareTo(a.Capabilities.Count);
+                if (capCmp != 0)
+                {
+                    return capCmp;
+                }
+
+                return b.MaxCodeOrContentEntropy.CompareTo(a.MaxCodeOrContentEntropy);
+            });
+
+            return ordered.Count <= cap ? ordered : ordered.GetRange(0, cap);
+        }
+    }
+
+    /// <summary>
+    /// Records a kernel ETW module-load signing signal (<c>SignatureLevel == 1</c> unsigned)
+    /// without overwriting the hosting process's main EXE trust entry. Sets
+    /// <see cref="ProcessTrustSnapshot.IsMixedTrustLineage"/> and revokes trust damping
+    /// (<c>tau = 1.00x</c>) ONLY when <paramref name="kernelSignatureLevel"/> is <c>1</c>
+    /// AND <see cref="TrustDampingPolicy.IsSideloadProneModule"/> matches.
+    /// </summary>
+    public bool RecordLoadedModuleSignal(
+        int processId,
+        ulong processStartKey,
+        string? modulePath,
+        byte kernelSignatureLevel)
+    {
+        if (processId <= 4 || kernelSignatureLevel != 1 || string.IsNullOrWhiteSpace(modulePath))
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            ProcessTrustRecord? rec = TryFindRecordLocked(processId, processStartKey);
+            if (rec is null)
+            {
+                return false;
+            }
+
+            if (!TrustDampingPolicy.IsSideloadProneModule(modulePath, rec.ImagePath))
+            {
+                return false;
+            }
+
+            rec.IsMixedTrustLineage = true;
+            rec.DampingRevoked = true;
+            return true;
         }
     }
 
@@ -779,28 +1022,59 @@ internal sealed class ProcessTrustTable
 
         lock (_lock)
         {
-            if (!_preSeededByGuestPath.TryGetValue(normalized, out PreSeededLaunchEntry? entry)
-                || !entry.Signature.IsWritableCopy
-                || entry.IsInvalidated)
+            string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "GuestWritablePathMutated" : reason;
+            List<string>? invalidatedPaths = null;
+
+            if (_preSeededByGuestPath.TryGetValue(normalized, out PreSeededLaunchEntry? exact)
+                && exact.Signature.IsWritableCopy
+                && !exact.IsInvalidated)
+            {
+                exact.IsInvalidated = true;
+                exact.InvalidationReason = effectiveReason;
+                invalidatedPaths ??= [];
+                invalidatedPaths.Add(exact.NormalizedGuestPath);
+            }
+
+            // Also invalidate any writable pre-seeded entry under a mutated/renamed parent directory
+            // (prevents directory-swap laundering of DropDir -> DropDir_old + EvilDir -> DropDir).
+            string dirPrefix = normalized.EndsWith('\\') ? normalized : string.Concat(normalized, "\\");
+            foreach (PreSeededLaunchEntry candidate in _preSeededByGuestPath.Values)
+            {
+                if (!candidate.IsInvalidated
+                    && candidate.Signature.IsWritableCopy
+                    && candidate.NormalizedGuestPath.StartsWith(dirPrefix, StringComparison.Ordinal))
+                {
+                    candidate.IsInvalidated = true;
+                    candidate.InvalidationReason = effectiveReason;
+                    invalidatedPaths ??= [];
+                    invalidatedPaths.Add(candidate.NormalizedGuestPath);
+                }
+            }
+
+            if (invalidatedPaths is null)
             {
                 return false;
             }
 
-            entry.IsInvalidated = true;
-            entry.InvalidationReason = string.IsNullOrWhiteSpace(reason) ? "GuestWritablePathMutated" : reason;
-
-            // Revoke host-pre-verified trust on any existing process bound to this writable path that
-            // has not been independently verified with a clean Tag 7 result.
+            // Revoke host-pre-verified trust on any existing process bound to invalidated writable paths.
             foreach (ProcessTrustRecord rec in _byProcessKey.Values)
             {
-                if (rec.IsHostPreVerified
-                    && string.Equals(rec.NormalizedImagePath, normalized, StringComparison.Ordinal))
+                if (!rec.IsHostPreVerified || string.IsNullOrEmpty(rec.NormalizedImagePath))
                 {
-                    rec.IsHostPreVerified = false;
-                    rec.SignatureValid = false;
-                    rec.TrustTier = ImageSignatureTrustTier.Unknown;
-                    rec.VerifiedPublisherOrg = null;
-                    rec.DampingRevoked = true;
+                    continue;
+                }
+
+                for (int i = 0; i < invalidatedPaths.Count; i++)
+                {
+                    if (string.Equals(rec.NormalizedImagePath, invalidatedPaths[i], StringComparison.Ordinal))
+                    {
+                        rec.IsHostPreVerified = false;
+                        rec.SignatureValid = false;
+                        rec.TrustTier = ImageSignatureTrustTier.Unknown;
+                        rec.VerifiedPublisherOrg = null;
+                        rec.DampingRevoked = true;
+                        break;
+                    }
                 }
             }
 
@@ -882,6 +1156,15 @@ internal sealed class ProcessTrustTable
                     preSeed.Signature.VerificationResult,
                     isHostPreVerified: true,
                     liveHeaderState: GuestImageHeaderMatchState.NotChecked);
+                if (preSeed.Signature.StaticProfile is not null)
+                {
+                    AttachStaticProfileToRecord(rec, preSeed.Signature.StaticProfile);
+                }
+            }
+            else if (normalizedPath.Length > 0
+                && _staticProfilesByGuestPath.TryGetValue(normalizedPath, out StaticCapabilityProfile? matchedProfile))
+            {
+                AttachStaticProfileToRecord(rec, matchedProfile);
             }
 
             return rec.ToSnapshot();
@@ -889,9 +1172,10 @@ internal sealed class ProcessTrustTable
     }
 
     /// <summary>
-    /// Applies a Host-verified Tag 7 guest image signature event to the process trust table,
-    /// cross-checks against any pre-seeded host launch file (invalidating on hash/size/TOCTOU conflict),
-    /// and returns any synthesized high-confidence <c>T1553.002</c> anomaly descriptors.
+    /// Applies a Host-verified Tag 7/12 guest image signature event to the process trust table,
+    /// handling <see cref="GuestImageKind.LoadedModule"/> and <see cref="GuestImageKind.KernelDriver"/>
+    /// without overwriting main EXE entries, cross-checking against any pre-seeded host launch file,
+    /// and returning any synthesized high-confidence <c>T1553.002</c> anomaly descriptors.
     /// </summary>
     public IReadOnlyList<SignatureAnomalyDescriptor> RecordGuestImageSignature(
         GuestProcessImageSignatureEvent guestEvent,
@@ -899,6 +1183,31 @@ internal sealed class ProcessTrustTable
     {
         ArgumentNullException.ThrowIfNull(guestEvent);
         ArgumentNullException.ThrowIfNull(verification);
+
+        if (guestEvent.ImageKind is GuestImageKind.LoadedModule or GuestImageKind.KernelDriver)
+        {
+            if (guestEvent.ImageKind == GuestImageKind.LoadedModule && guestEvent.ProcessId > 4)
+            {
+                lock (_lock)
+                {
+                    ProcessTrustRecord? hostProc = TryFindRecordLocked(guestEvent.ProcessId, guestEvent.ProcessStartKey);
+                    if (hostProc is not null
+                        && IsConfirmedUntrustedVerification(verification)
+                        && TrustDampingPolicy.IsSideloadProneModule(guestEvent.ImagePath, hostProc.ImagePath))
+                    {
+                        hostProc.IsMixedTrustLineage = true;
+                        hostProc.DampingRevoked = true;
+                    }
+                }
+            }
+
+            return SynthesizeSignatureAnomalyDescriptors(
+                guestEvent.ProcessId,
+                guestEvent.ProcessStartKey,
+                guestEvent.ImagePath,
+                verification,
+                GuestImageHeaderMatchState.NotChecked);
+        }
 
         string normalizedPath = TrustDampingPolicy.NormalizePath(guestEvent.ImagePath);
         HostAuthenticodeVerificationResult effectiveVerification = verification;
@@ -912,6 +1221,16 @@ internal sealed class ProcessTrustTable
                 rec.NormalizedImagePath = normalizedPath;
                 rec.ImageName = TrustDampingPolicy.ExtractFileName(guestEvent.ImagePath);
                 rec.IsLolBin |= TrustDampingPolicy.IsLolBin(rec.ImageName);
+            }
+
+            if (guestEvent.StaticCapabilityBits != StaticCapabilityBits.None)
+            {
+                rec.StaticCapabilityBits |= guestEvent.StaticCapabilityBits;
+            }
+
+            if (guestEvent.StaticStructuralAnomalies != StaticStructuralAnomalies.None)
+            {
+                rec.StaticStructuralFlags |= guestEvent.StaticStructuralAnomalies;
             }
 
             // Cross-check against pre-seeded host launch record if present.
@@ -1049,12 +1368,178 @@ internal sealed class ProcessTrustTable
         }
     }
 
+    private static bool IsConfirmedUntrustedVerification(HostAuthenticodeVerificationResult verification) =>
+        !verification.SignatureValid
+        && verification.TrustTier is ImageSignatureTrustTier.Unsigned
+            or ImageSignatureTrustTier.UntrustedRoot
+            or ImageSignatureTrustTier.Tampered
+            or ImageSignatureTrustTier.Revoked;
+
     private static bool IsConfirmedUntrustedTier(ProcessTrustRecord rec) =>
         !rec.SignatureValid
         && rec.TrustTier is ImageSignatureTrustTier.Unsigned
             or ImageSignatureTrustTier.UntrustedRoot
             or ImageSignatureTrustTier.Tampered
             or ImageSignatureTrustTier.Revoked;
+
+    private void RecordStaticCapabilityProfileLocked(StaticCapabilityProfile profile)
+    {
+        string normalizedPath = TrustDampingPolicy.NormalizePath(profile.GuestPathOrArtifactRef);
+        string key = !string.IsNullOrWhiteSpace(profile.Sha256Hex)
+            ? profile.Sha256Hex.Trim().ToLowerInvariant()
+            : (normalizedPath.Length > 0 ? normalizedPath : $"pid:{profile.LinkedProcessId ?? 0}:{profile.SourceKind}");
+
+        if (_staticProfilesByKey.TryGetValue(key, out StaticCapabilityProfile? existing))
+        {
+            bool existingIsHost = existing.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint;
+            bool incomingIsHost = profile.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint;
+            if (existingIsHost && !incomingIsHost)
+            {
+                // Keep richer Host-computed static analysis profile over lightweight Guest Tag 12 hint,
+                // while still propagating process link if missing.
+                if (existing.LinkedProcessId is null && profile.LinkedProcessId is > 0)
+                {
+                    existing = existing with
+                    {
+                        LinkedProcessId = profile.LinkedProcessId,
+                        LinkedProcessStartKey = profile.LinkedProcessStartKey,
+                    };
+                    _staticProfilesByKey[key] = existing;
+                }
+
+                AttachStaticProfileToMatchingProcessesLocked(existing, normalizedPath);
+                return;
+            }
+        }
+        else if (_staticProfilesByKey.Count >= MaxStaticProfileEntries)
+        {
+            // Enforce strict MaxStaticProfileEntries cap across all source kinds:
+            // Priority 1: non-high-spec GuestLaunchedPeHint
+            // Priority 2: any GuestLaunchedPeHint
+            // Priority 3: non-high-spec Host profile (only for incoming Host profiles)
+            // Priority 4: first key (only when incoming Host profile has high-spec primitives)
+            string? evictNonHighHint = null;
+            string? evictAnyHint = null;
+            string? evictNonHighHost = null;
+            string? evictFirstKey = null;
+
+            foreach (KeyValuePair<string, StaticCapabilityProfile> pair in _staticProfilesByKey)
+            {
+                evictFirstKey ??= pair.Key;
+                bool isHint = pair.Value.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint;
+                if (isHint)
+                {
+                    evictAnyHint ??= pair.Key;
+                    if (!pair.Value.HasHighSpecificityMaliciousPrimitive)
+                    {
+                        evictNonHighHint = pair.Key;
+                        break;
+                    }
+                }
+                else if (!pair.Value.HasHighSpecificityMaliciousPrimitive)
+                {
+                    evictNonHighHost ??= pair.Key;
+                }
+            }
+
+            bool incomingIsHint = profile.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint;
+            string? evictKey = evictNonHighHint
+                ?? (incomingIsHint
+                    ? (profile.HasHighSpecificityMaliciousPrimitive ? evictAnyHint : null)
+                    : (evictAnyHint ?? evictNonHighHost ?? (profile.HasHighSpecificityMaliciousPrimitive ? evictFirstKey : null)));
+
+            if (evictKey is null)
+            {
+                return;
+            }
+
+            if (_staticProfilesByKey.Remove(evictKey, out StaticCapabilityProfile? evictedProfile)
+                && evictedProfile is not null)
+            {
+                string evictedPath = TrustDampingPolicy.NormalizePath(evictedProfile.GuestPathOrArtifactRef);
+                if (evictedPath.Length > 0
+                    && _staticProfilesByGuestPath.TryGetValue(evictedPath, out StaticCapabilityProfile? mapped)
+                    && ReferenceEquals(mapped, evictedProfile))
+                {
+                    _ = _staticProfilesByGuestPath.Remove(evictedPath);
+                }
+            }
+        }
+
+        _staticProfilesByKey[key] = profile;
+        if (normalizedPath.Length > 0)
+        {
+            if (!_staticProfilesByGuestPath.ContainsKey(normalizedPath)
+                && _staticProfilesByGuestPath.Count >= MaxStaticProfileEntries)
+            {
+                string? evictPathKey = null;
+                foreach (KeyValuePair<string, StaticCapabilityProfile> pair in _staticProfilesByGuestPath)
+                {
+                    if (!pair.Value.HasHighSpecificityMaliciousPrimitive
+                        && pair.Value.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint)
+                    {
+                        evictPathKey = pair.Key;
+                        break;
+                    }
+
+                    evictPathKey ??= pair.Key;
+                }
+
+                if (evictPathKey is not null)
+                {
+                    _ = _staticProfilesByGuestPath.Remove(evictPathKey);
+                }
+            }
+
+            if (!_staticProfilesByGuestPath.TryGetValue(normalizedPath, out StaticCapabilityProfile? existingByPath)
+                || existingByPath.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint
+                || profile.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint)
+            {
+                _staticProfilesByGuestPath[normalizedPath] = profile;
+            }
+        }
+
+        AttachStaticProfileToMatchingProcessesLocked(profile, normalizedPath);
+    }
+
+    private void AttachStaticProfileToMatchingProcessesLocked(
+        StaticCapabilityProfile profile,
+        string normalizedPath)
+    {
+        if (profile.LinkedProcessId is > 0 and int pid)
+        {
+            ProcessTrustRecord? rec = TryFindRecordLocked(pid, profile.LinkedProcessStartKey);
+            if (rec is not null)
+            {
+                AttachStaticProfileToRecord(rec, profile);
+            }
+        }
+
+        if (normalizedPath.Length > 0)
+        {
+            foreach (ProcessTrustRecord rec in _byProcessKey.Values)
+            {
+                if (string.Equals(rec.NormalizedImagePath, normalizedPath, StringComparison.Ordinal))
+                {
+                    AttachStaticProfileToRecord(rec, profile);
+                }
+            }
+        }
+    }
+
+    private static void AttachStaticProfileToRecord(ProcessTrustRecord rec, StaticCapabilityProfile profile)
+    {
+        rec.StaticCapabilityBits |= profile.CapabilityBits;
+        rec.StaticStructuralFlags |= profile.StructuralFlags;
+
+        if (rec.StaticProfile is null
+            || (rec.StaticProfile.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint
+                && profile.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint)
+            || (profile.HasHighSpecificityMaliciousPrimitive && !rec.StaticProfile.HasHighSpecificityMaliciousPrimitive))
+        {
+            rec.StaticProfile = profile;
+        }
+    }
 
     private bool ApplyMixedTrustLineageToAncestorsLocked(ProcessTrustRecord child)
     {
@@ -1291,8 +1776,9 @@ internal sealed class ProcessTrustTable
 
         if (_byProcessKey.Count >= MaxProcessEntries)
         {
-            _byProcessKey.Clear();
-            _latestKeyByPid.Clear();
+            // Evict a bounded batch of lowest-risk (non-revoked, non-anomalous, oldest) entries
+            // instead of wiping the entire table on a 4,096-process fork storm.
+            EvictLowRiskProcessEntriesLocked(Math.Max(64, MaxProcessEntries / 8));
         }
 
         var created = new ProcessTrustRecord
@@ -1303,6 +1789,51 @@ internal sealed class ProcessTrustTable
         _byProcessKey[key] = created;
         _latestKeyByPid[processId] = key;
         return created;
+    }
+
+    private void EvictLowRiskProcessEntriesLocked(int countToEvict)
+    {
+        if (_byProcessKey.Count == 0 || countToEvict <= 0)
+        {
+            return;
+        }
+
+        var candidates = new List<(ProcessKey Key, int Priority, ulong Order)>(_byProcessKey.Count);
+        foreach ((ProcessKey key, ProcessTrustRecord rec) in _byProcessKey)
+        {
+            int priority = 0;
+            if (rec.DampingRevoked || rec.IsMixedTrustLineage || rec.Anomalies != HostAuthenticodeAnomalies.None)
+            {
+                priority = 3;
+            }
+            else if (rec.HasHighSeverityCrossTacticEvidence || rec.IsLolBin)
+            {
+                priority = 2;
+            }
+            else if (rec.SignatureValid)
+            {
+                priority = 1;
+            }
+
+            candidates.Add((key, priority, key.ProcessStartKey));
+        }
+
+        candidates.Sort(static (a, b) =>
+        {
+            int p = a.Priority.CompareTo(b.Priority);
+            return p != 0 ? p : a.Order.CompareTo(b.Order);
+        });
+
+        int limit = Math.Min(countToEvict, candidates.Count);
+        for (int i = 0; i < limit; i++)
+        {
+            ProcessKey victim = candidates[i].Key;
+            _byProcessKey.Remove(victim);
+            if (_latestKeyByPid.TryGetValue(victim.ProcessId, out ProcessKey latest) && latest == victim)
+            {
+                _latestKeyByPid.Remove(victim.ProcessId);
+            }
+        }
     }
 
     private ProcessTrustRecord? TryFindRecordLocked(int processId, ulong processStartKey)

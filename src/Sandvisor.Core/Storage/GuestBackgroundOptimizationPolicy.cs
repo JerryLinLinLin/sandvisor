@@ -81,6 +81,10 @@ public static class GuestBackgroundOptimizationPolicy
     private const string DshPoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Dsh";
     private const string EdgePoliciesSubKey = @"SOFTWARE\Policies\Microsoft\Edge";
     private const string EdgeUpdatePoliciesSubKey = @"SOFTWARE\Policies\Microsoft\EdgeUpdate";
+    private const string PowerShellScriptBlockLoggingPoliciesSubKey =
+        @"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging";
+    private const string PowerShellCoreScriptBlockLoggingPoliciesSubKey =
+        @"SOFTWARE\Policies\Microsoft\PowerShellCore\ScriptBlockLogging";
 
     private const string UserCloudContentPoliciesSubKey = @"Software\Policies\Microsoft\Windows\CloudContent";
     private const string UserContentDeliveryManagerSubKey = @"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager";
@@ -99,6 +103,8 @@ public static class GuestBackgroundOptimizationPolicy
         new(TerminalServicesPoliciesSubKey, "RemoteAppLogoffTimeLimit", 3_600_000),
         new(TerminalServerControlSubKey, "RemoteAppEmptySessionDisconnectTimeoutBeforeFirstAppLaunch", 3_600),
         new(OobePoliciesSubKey, "DisablePrivacyExperience", 1),
+        new(PowerShellScriptBlockLoggingPoliciesSubKey, "EnableScriptBlockLogging", 1),
+        new(PowerShellCoreScriptBlockLoggingPoliciesSubKey, "EnableScriptBlockLogging", 1),
     ];
 
     // Optional background service, telemetry, consumer bloat, and auto-update suppressions.

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Service.Detection;
 
 namespace Sandvisor.Service.Orchestration;
@@ -68,24 +69,38 @@ internal sealed partial class SandboxTelemetryCoordinator
         for (int i = 0; i < files.Count; i++)
         {
             PreVerifiedLaunchFileInput input = files[i];
-            if (input is null || string.IsNullOrWhiteSpace(input.GuestPath) || input.Inspection is null)
+            if (input is null || string.IsNullOrWhiteSpace(input.GuestPath))
             {
                 continue;
             }
 
-            if (!input.Inspection.IsPe)
+            string trimmedGuestPath = input.GuestPath.Trim();
+            StaticCapabilityProfile? boundProfile = null;
+            if (input.StaticProfile is not null)
+            {
+                boundProfile = string.Equals(
+                    input.StaticProfile.GuestPathOrArtifactRef,
+                    trimmedGuestPath,
+                    StringComparison.Ordinal)
+                    ? input.StaticProfile
+                    : input.StaticProfile with { GuestPathOrArtifactRef = trimmedGuestPath };
+                trustTable.RecordStaticCapabilityProfile(boundProfile);
+            }
+
+            if (input.Inspection is null || !input.Inspection.IsPe)
             {
                 continue;
             }
 
             HostAuthenticodeVerificationResult verified = _authenticodeVerifier.VerifyStaticInspection(input.Inspection);
             var record = new PreVerifiedLaunchFileSignature(
-                GuestPath: input.GuestPath.Trim(),
+                GuestPath: trimmedGuestPath,
                 ExpectedSizeBytes: input.FileSizeBytes,
                 ExpectedAuthentihashSha256Hex: input.Inspection.AuthentihashSha256Hex,
                 IsWritableCopy: input.IsWritableCopy,
                 VerificationResult: verified,
-                VerifiedAtUtc: verifiedAtUtc);
+                VerifiedAtUtc: verifiedAtUtc,
+                StaticProfile: boundProfile);
 
             string normalizedKey = TrustDampingPolicy.NormalizePath(record.GuestPath);
             if (normalizedKey.Length > 0 && (sandboxMap.Count < MaxPreVerifiedSignaturesPerSandbox || sandboxMap.ContainsKey(normalizedKey)))
@@ -211,6 +226,44 @@ internal sealed partial class SandboxTelemetryCoordinator
                 Signer: verified.SignatureValid ? verified.VerifiedPublisherOrg : null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Host-direct static capability inspection callback for <see cref="VhdxOfflineDiffer.ScanVhdxDiffAsync"/>
+    /// covering both PE images and non-PE scripts/documents/shortcuts on mounted read-only VHDX volumes.
+    /// </summary>
+    internal StaticCapabilityProfile? InspectOfflineDiskFileStaticCapabilities(
+        string mountedFilePath,
+        long fileLength)
+    {
+        if (string.IsNullOrWhiteSpace(mountedFilePath)
+            || fileLength <= 0
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            StaticCapabilityProfile profile = StaticIntentAnalyzer.Shared.AnalyzeFile(
+                mountedFilePath,
+                guestPath: Path.GetFileName(mountedFilePath),
+                sourceKind: StaticArtifactSourceKind.OfflineDiskDrop,
+                allowTier2: false);
+            if (profile.FormatKind == StaticArtifactFormatKind.Unknown
+                && profile.CapabilityBits == StaticCapabilityBits.None
+                && profile.StructuralFlags == StaticStructuralAnomalies.None
+                && profile.Capabilities.Count == 0)
+            {
+                return null;
+            }
+
+            return profile;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or InvalidDataException)
         {
             return null;
         }

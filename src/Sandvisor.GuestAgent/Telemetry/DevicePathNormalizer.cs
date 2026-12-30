@@ -185,6 +185,16 @@ internal sealed class DevicePathNormalizer
             return trimmed;
         }
 
+        if (trimmed.StartsWith(@"\Device\HarddiskVolumeShadowCopy", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (TryNormalizeSystemRootPrefix(trimmed, out string systemRootPath))
+        {
+            return systemRootPath;
+        }
+
         if (deviceMapOverride is not null)
         {
             return ApplyOverrideMap(trimmed, deviceMapOverride);
@@ -221,6 +231,16 @@ internal sealed class DevicePathNormalizer
             return trimmed;
         }
 
+        if (trimmed.StartsWith(@"\Device\HarddiskVolumeShadowCopy", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (TryNormalizeSystemRootPrefix(trimmed, out string systemRootPath))
+        {
+            return systemRootPath;
+        }
+
         if (deviceMapOverride is not null)
         {
             return ApplyOverrideMap(trimmed, deviceMapOverride);
@@ -232,6 +252,32 @@ internal sealed class DevicePathNormalizer
         }
 
         return NormalizeWithSystemCache(trimmed, isNoisyFilePath);
+    }
+
+    private static readonly string s_windowsDirWithSlash = ResolveWindowsDirWithSlash();
+
+    private static string ResolveWindowsDirWithSlash()
+    {
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (string.IsNullOrWhiteSpace(winDir))
+        {
+            return @"C:\Windows\";
+        }
+
+        return string.Concat(winDir.TrimEnd('\\'), @"\");
+    }
+
+    private static bool TryNormalizeSystemRootPrefix(string path, out string normalized)
+    {
+        const string SystemRootPrefix = @"\SystemRoot\";
+        if (path.StartsWith(SystemRootPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = string.Concat(s_windowsDirWithSlash, path.AsSpan(SystemRootPrefix.Length));
+            return true;
+        }
+
+        normalized = path;
+        return false;
     }
 
     public static void RefreshSystemDeviceMappings()
@@ -496,10 +542,10 @@ internal sealed class DevicePathNormalizer
 
     private static string StripDeviceNamespacePrefix(string path)
     {
-        if (path.StartsWith(@"\??\", StringComparison.Ordinal)
+        while (path.StartsWith(@"\??\", StringComparison.Ordinal)
             || path.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
-            return path[4..];
+            path = path[4..];
         }
 
         return path;

@@ -256,6 +256,9 @@ __declspec(noinline) static uint16_t ResolveEtwStopTargetNamePreCall(
   if (qres != 0u && qres != 234u /* ERROR_MORE_DATA */) {
     return 0u;
   }
+  if (query.hdr.wnode_buffer_size > (uint32_t)sizeof(query)) {
+    query.hdr.wnode_buffer_size = (uint32_t)sizeof(query);
+  }
 
   return ReadTracePropertiesLoggerName(&query, out_buf, out_cap);
 }
@@ -630,6 +633,9 @@ typedef HWND(WINAPI* SvGetForegroundWindowFn)(void);
 typedef HHOOK(WINAPI* SvSetWindowsHookExWFn)(_In_ int id_hook, _In_ HOOKPROC fn,
                                              _In_opt_ HINSTANCE mod, _In_ DWORD thread_id);
 
+typedef HHOOK(WINAPI* SvSetWindowsHookExAFn)(_In_ int id_hook, _In_ HOOKPROC fn,
+                                             _In_opt_ HINSTANCE mod, _In_ DWORD thread_id);
+
 typedef SHORT(WINAPI* SvGetAsyncKeyStateFn)(_In_ int vkey);
 
 typedef HANDLE(WINAPI* SvGetClipboardDataFn)(_In_ UINT format);
@@ -662,6 +668,14 @@ typedef PVOID(WINAPI* SvCreateServiceWFn)(_In_ PVOID sc_manager, _In_ LPCWSTR se
                                           _Out_opt_ LPDWORD tag_id, _In_opt_ LPCWSTR dependencies,
                                           _In_opt_ LPCWSTR start_name, _In_opt_ LPCWSTR password);
 
+typedef PVOID(WINAPI* SvCreateServiceAFn)(_In_ PVOID sc_manager, _In_ LPCSTR service_name,
+                                          _In_opt_ LPCSTR display_name, _In_ DWORD desired_access,
+                                          _In_ DWORD service_type, _In_ DWORD start_type,
+                                          _In_ DWORD error_control, _In_opt_ LPCSTR binary_path,
+                                          _In_opt_ LPCSTR load_order_group,
+                                          _Out_opt_ LPDWORD tag_id, _In_opt_ LPCSTR dependencies,
+                                          _In_opt_ LPCSTR start_name, _In_opt_ LPCSTR password);
+
 typedef BOOL(WINAPI* SvChangeServiceConfigWFn)(
     _In_ PVOID service, _In_ DWORD service_type, _In_ DWORD start_type, _In_ DWORD error_control,
     _In_opt_ LPCWSTR binary_path, _In_opt_ LPCWSTR load_order_group, _Out_opt_ LPDWORD tag_id,
@@ -689,6 +703,11 @@ typedef BOOL(WINAPI* SvCreateProcessWithLogonWFn)(
     _In_opt_ LPCWSTR app_name, _Inout_opt_ LPWSTR cmd_line, _In_ DWORD creation_flags,
     _In_opt_ LPVOID env, _In_opt_ LPCWSTR current_dir, _In_ LPSTARTUPINFOW si,
     _Out_ LPPROCESS_INFORMATION pi);
+
+typedef BOOL(WINAPI* SvCreateProcessWithTokenWFn)(
+    _In_ HANDLE token, _In_ DWORD logon_flags, _In_opt_ LPCWSTR app_name,
+    _Inout_opt_ LPWSTR cmd_line, _In_ DWORD creation_flags, _In_opt_ LPVOID env,
+    _In_opt_ LPCWSTR current_dir, _In_ LPSTARTUPINFOW si, _Out_ LPPROCESS_INFORMATION pi);
 
 typedef BOOL(WINAPI* SvCreateProcessAsUserWFn)(
     _In_opt_ HANDLE token, _In_opt_ LPCWSTR app_name, _Inout_opt_ LPWSTR cmd_line,
@@ -774,6 +793,7 @@ static void* g_orig_find_window_w = NULL;
 static void* g_orig_get_foreground_window = NULL;
 static void* g_orig_enum_windows = NULL;
 static void* g_orig_set_windows_hook_ex_w = NULL;
+static void* g_orig_set_windows_hook_ex_a = NULL;
 static void* g_orig_get_async_key_state = NULL;
 static void* g_orig_get_clipboard_data = NULL;
 static void* g_orig_set_clipboard_data = NULL;
@@ -792,6 +812,7 @@ static void* g_orig_create_dxgi_factory2 = NULL;
 static void* g_orig_open_sc_manager_w = NULL;
 static void* g_orig_open_service_w = NULL;
 static void* g_orig_create_service_w = NULL;
+static void* g_orig_create_service_a = NULL;
 static void* g_orig_change_service_config_w = NULL;
 static void* g_orig_start_service_w = NULL;
 static void* g_orig_delete_service = NULL;
@@ -800,6 +821,7 @@ static void* g_orig_stop_trace_w = NULL;
 static void* g_orig_cred_enumerate_w = NULL;
 static void* g_orig_impersonate_logged_on_user = NULL;
 static void* g_orig_create_process_with_logon_w = NULL;
+static void* g_orig_create_process_with_token_w = NULL;
 static void* g_orig_create_process_as_user_w = NULL;
 
 // ---------------------------------------------------------------------------
@@ -1430,7 +1452,9 @@ static HHOOK WINAPI HookSetWindowsHookExW(_In_ int id_hook, _In_ HOOKPROC fn,
   HHOOK h = orig(id_hook, fn, mod, thread_id);
 
   uint32_t slot = 0u;
-  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+  if (SvRingIsActive() &&
+      ((SvRingGetControlFlags() & kSvControlFlagEnableUser32Hook) != 0u) &&
+      SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     const uint64_t aux = ((uint64_t)(uint32_t)id_hook << 32) | (uint64_t)thread_id;
@@ -1440,6 +1464,36 @@ static HHOOK WINAPI HookSetWindowsHookExW(_In_ int id_hook, _In_ HOOKPROC fn,
     (void)SvTlvAddU32(&tlv, 1u, (uint32_t)thread_id);
     (void)SvTlvAddPtr(&tlv, 2u, (const void*)fn);
     SvHookPublishTlvWithCaller(kSvApiSetWindowsHookExW, kSvApiCatInput, 0u, (h != NULL) ? 1 : 0,
+                               &caller, aux, &tlv);
+    if (h != NULL && thread_id == 0u && (id_hook == 13 || id_hook == 2) &&
+        caller.trust_tier >= kSvCallerTrustApp) {
+      (void)SvRingPublishSecuritySignal(kSvSignalKeyloggerOrHook, kSvSeverityHigh, 85u,
+                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return h;
+}
+
+static HHOOK WINAPI HookSetWindowsHookExA(_In_ int id_hook, _In_ HOOKPROC fn,
+                                          _In_opt_ HINSTANCE mod, _In_ DWORD thread_id) {
+  SvSetWindowsHookExAFn orig = (SvSetWindowsHookExAFn)g_orig_set_windows_hook_ex_a;
+  const void* ret_addr = _ReturnAddress();
+  HHOOK h = orig(id_hook, fn, mod, thread_id);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() &&
+      ((SvRingGetControlFlags() & kSvControlFlagEnableUser32Hook) != 0u) &&
+      SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    const uint64_t aux = ((uint64_t)(uint32_t)id_hook << 32) | (uint64_t)thread_id;
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddI32(&tlv, 0u, (int32_t)id_hook);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)thread_id);
+    (void)SvTlvAddPtr(&tlv, 2u, (const void*)fn);
+    SvHookPublishTlvWithCaller(kSvApiSetWindowsHookExA, kSvApiCatInput, 0u, (h != NULL) ? 1 : 0,
                                &caller, aux, &tlv);
     if (h != NULL && thread_id == 0u && (id_hook == 13 || id_hook == 2) &&
         caller.trust_tier >= kSvCallerTrustApp) {
@@ -1675,6 +1729,36 @@ static PVOID WINAPI HookCreateServiceW(_In_ PVOID sc_manager, _In_ LPCWSTR servi
   return res;
 }
 
+static PVOID WINAPI HookCreateServiceA(_In_ PVOID sc_manager, _In_ LPCSTR service_name,
+                                       _In_opt_ LPCSTR display_name, _In_ DWORD desired_access,
+                                       _In_ DWORD service_type, _In_ DWORD start_type,
+                                       _In_ DWORD error_control, _In_opt_ LPCSTR binary_path,
+                                       _In_opt_ LPCSTR load_order_group, _Out_opt_ LPDWORD tag_id,
+                                       _In_opt_ LPCSTR dependencies, _In_opt_ LPCSTR start_name,
+                                       _In_opt_ LPCSTR password) {
+  SvCreateServiceAFn orig = (SvCreateServiceAFn)g_orig_create_service_a;
+  const void* ret_addr = _ReturnAddress();
+  PVOID res = orig(sc_manager, service_name, display_name, desired_access, service_type, start_type,
+                   error_control, binary_path, load_order_group, tag_id, dependencies, start_name,
+                   password);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddAnsiString(&tlv, 0u, service_name, 128u);
+    (void)SvTlvAddAnsiString(&tlv, 1u, binary_path, 224u);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)start_type);
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvHookPublishTlvWithCaller(kSvApiCreateServiceA, kSvApiCatService, 0u, (res != NULL) ? 1 : 0,
+                               &caller, ((uint64_t)service_type << 32) | (uint64_t)start_type,
+                               &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return res;
+}
+
 static BOOL WINAPI HookChangeServiceConfigW(_In_ PVOID service, _In_ DWORD service_type,
                                             _In_ DWORD start_type, _In_ DWORD error_control,
                                             _In_opt_ LPCWSTR binary_path,
@@ -1772,8 +1856,12 @@ static ULONG WINAPI HookControlTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWST
     }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiControlTraceW, kSvApiCatService, 0u, (int32_t)res, &caller,
-                            (uint64_t)control_code, inst, ilen, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddUtf8(&tlv, 0u, inst, ilen);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)control_code);
+    SvHookPublishTlvWithCaller(kSvApiControlTraceW, kSvApiCatService, 0u, (int32_t)res, &caller,
+                               (uint64_t)control_code, &tlv);
     if (control_code == 1u) {  // EVENT_TRACE_CONTROL_STOP
       (void)SvRingPublishSecuritySignal(kSvSignalEtwSessionTamper, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva,
@@ -1892,6 +1980,52 @@ static BOOL WINAPI HookCreateProcessWithLogonW(_In_ LPCWSTR username, _In_opt_ L
   return ok;
 }
 
+static BOOL WINAPI HookCreateProcessWithTokenW(_In_ HANDLE token, _In_ DWORD logon_flags,
+                                               _In_opt_ LPCWSTR app_name,
+                                               _Inout_opt_ LPWSTR cmd_line,
+                                               _In_ DWORD creation_flags, _In_opt_ LPVOID env,
+                                               _In_opt_ LPCWSTR current_dir, _In_ LPSTARTUPINFOW si,
+                                               _Out_ LPPROCESS_INFORMATION pi) {
+  SvCreateProcessWithTokenWFn orig =
+      (SvCreateProcessWithTokenWFn)g_orig_create_process_with_token_w;
+  const void* ret_addr = _ReturnAddress();
+
+  // Capture mutable LPWSTR command line & app name before orig() via leaf SEH helpers.
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  bool pre_captured = false;
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    (void)SvTlvAddWideString(&tlv, 0u, (const uint16_t*)app_name, 160u);
+    (void)SvTlvAddWideString(&tlv, 1u, (const uint16_t*)cmd_line, 224u);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)logon_flags);
+    (void)SvTlvAddU32(&tlv, 3u, (uint32_t)creation_flags);
+    (void)SvTlvAddPtr(&tlv, 4u, token);
+    pre_captured = true;
+    SvReentrancyLeave(slot);
+  }
+
+  const BOOL ok =
+      orig(token, logon_flags, app_name, cmd_line, creation_flags, env, current_dir, si, pi);
+
+  if (pre_captured && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    uint32_t child_pid = 0u;
+    if (ok && pi != NULL) {
+      PROCESS_INFORMATION pi_copy = {0};
+      if (SvSafeCopyBytes(&pi_copy, pi, sizeof(pi_copy))) {
+        child_pid = pi_copy.dwProcessId;
+      }
+    }
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    const uint64_t aux = ((uint64_t)child_pid << 32) | (uint64_t)logon_flags;
+    SvHookPublishTlvWithCaller(kSvApiCreateProcessWithTokenW, kSvApiCatService, 0u, ok ? 1 : 0,
+                               &caller, aux, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
 static BOOL WINAPI HookCreateProcessAsUserW(
     _In_opt_ HANDLE token, _In_opt_ LPCWSTR app_name, _Inout_opt_ LPWSTR cmd_line,
     _In_opt_ LPSECURITY_ATTRIBUTES proc_attrs, _In_opt_ LPSECURITY_ATTRIBUTES thread_attrs,
@@ -1903,15 +2037,19 @@ static BOOL WINAPI HookCreateProcessAsUserW(
                        creation_flags, env, current_dir, si, pi);
 
   uint32_t slot = 0u;
-  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
-    char app[160] = {0};
-    char cmd[224] = {0};
-    const uint16_t alen = SvHookReadWideToUtf8((const uint16_t*)app_name, app, sizeof(app), NULL);
-    const uint16_t clen = SvHookReadWideToUtf8((const uint16_t*)cmd_line, cmd, sizeof(cmd), NULL);
-    SvCallerInfo caller = {0};
-    SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiCreateProcessAsUserW, kSvApiCatService, 0u, ok ? 1 : 0, &caller,
-                            (uint64_t)creation_flags, app, alen, cmd, clen, NULL, 0u);
+  if (token != NULL && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    if (!SvHookIsSandboxDowngradeToken(token)) {
+      char app[160] = {0};
+      char cmd[224] = {0};
+      const uint16_t alen =
+          SvHookReadWideToUtf8((const uint16_t*)app_name, app, sizeof(app), NULL);
+      const uint16_t clen =
+          SvHookReadWideToUtf8((const uint16_t*)cmd_line, cmd, sizeof(cmd), NULL);
+      SvCallerInfo caller = {0};
+      SvClassifyCallerAddress(ret_addr, &caller);
+      SvHookPublishWithCaller(kSvApiCreateProcessAsUserW, kSvApiCatService, 0u, ok ? 1 : 0, &caller,
+                              (uint64_t)creation_flags, app, alen, cmd, clen, NULL, 0u);
+    }
     SvReentrancyLeave(slot);
   }
   return ok;
@@ -2644,6 +2782,8 @@ static const SvHookSpec kSvEvasionUser32Specs[] = {
     {"EnumWindows", "user32!EnumWindows", (void*)HookEnumWindows, &g_orig_enum_windows, false},
     {"SetWindowsHookExW", "user32!SetWindowsHookExW", (void*)HookSetWindowsHookExW,
      &g_orig_set_windows_hook_ex_w, false},
+    {"SetWindowsHookExA", "user32!SetWindowsHookExA", (void*)HookSetWindowsHookExA,
+     &g_orig_set_windows_hook_ex_a, false},
     {"GetAsyncKeyState", "user32!GetAsyncKeyState", (void*)HookGetAsyncKeyState,
      &g_orig_get_async_key_state, false},
     {"GetClipboardData", "user32!GetClipboardData", (void*)HookGetClipboardData,
@@ -2700,6 +2840,8 @@ static const SvHookSpec kSvServiceSpecs[] = {
      false},
     {"CreateServiceW", "sechost!CreateServiceW", (void*)HookCreateServiceW,
      &g_orig_create_service_w, false},
+    {"CreateServiceA", "sechost!CreateServiceA", (void*)HookCreateServiceA,
+     &g_orig_create_service_a, false},
     {"ChangeServiceConfigW", "sechost!ChangeServiceConfigW", (void*)HookChangeServiceConfigW,
      &g_orig_change_service_config_w, false},
     {"StartServiceW", "sechost!StartServiceW", (void*)HookStartServiceW, &g_orig_start_service_w,
@@ -2715,6 +2857,8 @@ static const SvHookSpec kSvServiceSpecs[] = {
      (void*)HookImpersonateLoggedOnUser, &g_orig_impersonate_logged_on_user, false},
     {"CreateProcessWithLogonW", "advapi32!CreateProcessWithLogonW",
      (void*)HookCreateProcessWithLogonW, &g_orig_create_process_with_logon_w, false},
+    {"CreateProcessWithTokenW", "advapi32!CreateProcessWithTokenW",
+     (void*)HookCreateProcessWithTokenW, &g_orig_create_process_with_token_w, false},
     {"CreateProcessAsUserW", "advapi32!CreateProcessAsUserW", (void*)HookCreateProcessAsUserW,
      &g_orig_create_process_as_user_w, false},
 };
@@ -2731,8 +2875,10 @@ _Use_decl_annotations_ void SvHooksEvasionUnhookGetSpecs(SvModuleId mod_id,
     *out_specs = kSvEvasionKernelSpecs;
     *out_count = sizeof(kSvEvasionKernelSpecs) / sizeof(kSvEvasionKernelSpecs[0]);
   } else if (mod_id == kSvModUser32) {
-    *out_specs = kSvEvasionUser32Specs;
-    *out_count = sizeof(kSvEvasionUser32Specs) / sizeof(kSvEvasionUser32Specs[0]);
+    if ((SvRingGetControlFlags() & kSvControlFlagEnableUser32Hook) != 0u) {
+      *out_specs = kSvEvasionUser32Specs;
+      *out_count = sizeof(kSvEvasionUser32Specs) / sizeof(kSvEvasionUser32Specs[0]);
+    }
   } else if (mod_id == kSvModGdi32) {
     *out_specs = kSvEvasionGdi32Specs;
     *out_count = sizeof(kSvEvasionGdi32Specs) / sizeof(kSvEvasionGdi32Specs[0]);

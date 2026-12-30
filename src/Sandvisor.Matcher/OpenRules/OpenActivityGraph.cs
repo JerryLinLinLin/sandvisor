@@ -19,7 +19,11 @@ internal sealed record OpenActivityGraph(string Identity, OpenActivityGraph.Acti
         internal int Cost => 2 + Where.Cost + (Except?.Cost ?? 0);
     }
 
-    internal static OpenActivityGraph Parse(JsonElement value, IReadOnlyDictionary<string, string[]> lists, ref int budget)
+    internal static OpenActivityGraph Parse(
+        JsonElement value,
+        IReadOnlyDictionary<string, string[]> lists,
+        ref int budget,
+        bool isBuiltIn = false)
     {
         ObjectFields(value, "identity", "actions", "edges");
         string identity = Text(Required(value, "identity"), 16);
@@ -67,9 +71,9 @@ internal sealed record OpenActivityGraph(string Identity, OpenActivityGraph.Acti
                 }
             }
 
-            OpenExpression where = OpenExpression.Parse(Required(item, "where"), name, lists, ref budget);
+            OpenExpression where = OpenExpression.Parse(Required(item, "where"), name, lists, ref budget, isBuiltIn);
             OpenExpression? except = item.TryGetProperty("except", out JsonElement skip)
-                ? OpenExpression.Parse(skip, name, lists, ref budget)
+                ? OpenExpression.Parse(skip, name, lists, ref budget, isBuiltIn)
                 : null;
             CheckExclusion(except);
             actions[index++] = new Action(name, actor, file, [.. after], where, except);

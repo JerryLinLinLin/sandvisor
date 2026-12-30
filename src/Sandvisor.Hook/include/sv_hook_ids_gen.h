@@ -9,11 +9,11 @@
 extern "C" {
 #endif
 
-#define kSvGeneratedAbiHash ((uint64_t)0xF9711DA2B89FBBA2ULL)
+#define kSvGeneratedAbiHash ((uint64_t)0x4751589FCFB2F2C3ULL)
 
 enum {
   kSvSpecCategoryCount = 15u,
-  kSvSpecApiCount = 279u,
+  kSvSpecApiCount = 289u,
   kSvSpecSignalCount = 38u,
 };
 
@@ -98,6 +98,10 @@ typedef enum SvApiId {
   kSvApiCreateFiber = 0x013Au,
   kSvApiSwitchToFiber = 0x013Bu,
   kSvApiConvertThreadToFiber = 0x013Cu,
+  kSvApiRtlAddVectoredExceptionHandler = 0x013Du,
+  kSvApiNtUnloadDriver = 0x013Eu,
+  kSvApiNtDuplicateToken = 0x013Fu,
+  kSvApiSetThreadToken = 0x0140u,
   kSvApiNtCreateFile = 0x0201u,
   kSvApiNtOpenFile = 0x0202u,
   kSvApiNtSetInformationFile = 0x0203u,
@@ -128,6 +132,7 @@ typedef enum SvApiId {
   kSvApiVssDeleteSnapshots = 0x021Cu,
   kSvApiNtFsControlFile = 0x021Du,
   kSvApiCopyFile2 = 0x021Eu,
+  kSvApiUrlDownloadToFileA = 0x021Fu,
   kSvApiNtCreateKey = 0x0301u,
   kSvApiNtOpenKey = 0x0302u,
   kSvApiNtOpenKeyEx = 0x0303u,
@@ -226,6 +231,8 @@ typedef enum SvApiId {
   kSvApiMsQuicOpenVersion = 0x061Du,
   kSvApiMsQuicOpen2 = 0x061Eu,
   kSvApiMsQuicStreamSend = 0x061Fu,
+  kSvApiInternetConnectA = 0x0620u,
+  kSvApiHttpSendRequestA = 0x0621u,
   kSvApiAmsiScanBuffer = 0x0701u,
   kSvApiAmsiScanString = 0x0702u,
   kSvApiClrJitCompileMethod = 0x0703u,
@@ -295,6 +302,7 @@ typedef enum SvApiId {
   kSvApiGetClipboardData = 0x0B03u,
   kSvApiSetClipboardData = 0x0B04u,
   kSvApiBitBlt = 0x0B05u,
+  kSvApiSetWindowsHookExA = 0x0B06u,
   kSvApiOpenSCManagerW = 0x0C01u,
   kSvApiOpenServiceW = 0x0C02u,
   kSvApiCreateServiceW = 0x0C03u,
@@ -307,6 +315,8 @@ typedef enum SvApiId {
   kSvApiImpersonateLoggedOnUser = 0x0C0Au,
   kSvApiCreateProcessWithLogonW = 0x0C0Bu,
   kSvApiCreateProcessAsUserW = 0x0C0Cu,
+  kSvApiCreateProcessWithTokenW = 0x0C0Du,
+  kSvApiCreateServiceA = 0x0C0Eu,
   kSvApiGoTlsConnWrite = 0x0D01u,
   kSvApiGoTlsConnRead = 0x0D02u,
   kSvApiGoHttpTransportRoundTrip = 0x0D03u,

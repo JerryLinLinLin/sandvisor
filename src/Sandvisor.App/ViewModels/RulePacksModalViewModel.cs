@@ -14,6 +14,7 @@ namespace Sandvisor.App.ViewModels;
 public sealed partial class RulePackRowViewModel : ObservableObject
 {
     private readonly Func<RulePackRowViewModel, bool, Task> _onToggledAsync;
+    private string? _cachedPreviewJson;
     private bool _suppressToggleCallback;
 
     public RulePackRowViewModel(
@@ -21,6 +22,7 @@ public sealed partial class RulePackRowViewModel : ObservableObject
         Func<RulePackRowViewModel, bool, Task> onToggledAsync)
     {
         Info = info;
+        _cachedPreviewJson = string.IsNullOrWhiteSpace(info.PreviewJson) ? null : info.PreviewJson;
         _onToggledAsync = onToggledAsync;
         _suppressToggleCallback = true;
         try
@@ -43,13 +45,7 @@ public sealed partial class RulePackRowViewModel : ObservableObject
 
     public bool IsCustom => !Info.IsBuiltIn;
 
-    public IconKind Icon => Layer switch
-    {
-        AstaRuleLayer.ApiHook => IconKind.Code,
-        AstaRuleLayer.Specific => IconKind.Zap,
-        AstaRuleLayer.Custom => IconKind.FileText,
-        _ => IconKind.Shield,
-    };
+    public IconKind Icon => ResolvePackIcon(Info);
 
     public string DisplayName => ResolveLocalizedPackName(Info);
 
@@ -67,9 +63,18 @@ public sealed partial class RulePackRowViewModel : ObservableObject
         ? Loc.FormatApp("RulePacks.CountWithGraphTooltipFormat", ActiveRuleCount, TotalRuleCount, Info.GraphRuleCount)
         : Loc.FormatApp("RulePacks.CountTooltipFormat", ActiveRuleCount, TotalRuleCount);
 
-    public string PreviewJsonText => string.IsNullOrWhiteSpace(Info.PreviewJson)
-        ? Loc.Instance.RulePacksJsonPreviewUnavailable
-        : Info.PreviewJson;
+    public bool HasLoadedPreviewJson => !string.IsNullOrWhiteSpace(_cachedPreviewJson ?? Info.PreviewJson);
+
+    public string PreviewJsonText
+    {
+        get
+        {
+            string? preview = _cachedPreviewJson ?? Info.PreviewJson;
+            return string.IsNullOrWhiteSpace(preview)
+                ? Loc.Instance.RulePacksJsonPreviewUnavailable
+                : preview;
+        }
+    }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsDisabled))]
@@ -89,13 +94,27 @@ public sealed partial class RulePackRowViewModel : ObservableObject
     public void UpdateInfo(RulePackInfo updated)
     {
         Info = updated;
+        if (!string.IsNullOrWhiteSpace(updated.PreviewJson))
+        {
+            _cachedPreviewJson = updated.PreviewJson;
+        }
+
         SetEnabledWithoutCallback(updated.IsEnabled);
+        OnPropertyChanged(nameof(Icon));
         OnPropertyChanged(nameof(DisplayName));
         OnPropertyChanged(nameof(InfoTooltip));
         OnPropertyChanged(nameof(ActiveRuleCount));
         OnPropertyChanged(nameof(TotalRuleCount));
         OnPropertyChanged(nameof(RuleCountText));
         OnPropertyChanged(nameof(CountTooltip));
+        OnPropertyChanged(nameof(HasLoadedPreviewJson));
+        OnPropertyChanged(nameof(PreviewJsonText));
+    }
+
+    public void SetPreviewJson(string? previewJson)
+    {
+        _cachedPreviewJson = string.IsNullOrWhiteSpace(previewJson) ? null : previewJson;
+        OnPropertyChanged(nameof(HasLoadedPreviewJson));
         OnPropertyChanged(nameof(PreviewJsonText));
     }
 
@@ -130,6 +149,31 @@ public sealed partial class RulePackRowViewModel : ObservableObject
         _ = _onToggledAsync(this, value);
     }
 
+    internal static IconKind ResolvePackIcon(RulePackInfo info)
+    {
+        if (!info.IsBuiltIn)
+        {
+            return IconKind.FileText;
+        }
+
+        return info.PackId.ToLowerInvariant() switch
+        {
+            "benign-profiles" => IconKind.Package,
+            "windows-baseline" => IconKind.Shield,
+            "threat-behaviors" => IconKind.Activity,
+            "api-hooks" => IconKind.Code,
+            "kill-chains" => IconKind.Zap,
+            "host-integrity" => IconKind.Lock,
+            _ => info.Layer switch
+            {
+                AstaRuleLayer.ApiHook => IconKind.Code,
+                AstaRuleLayer.Specific => IconKind.Zap,
+                AstaRuleLayer.Custom => IconKind.FileText,
+                _ => IconKind.Shield,
+            },
+        };
+    }
+
     internal static string ResolveLocalizedPackName(RulePackInfo info)
     {
         if (!info.IsBuiltIn)
@@ -139,11 +183,12 @@ public sealed partial class RulePackRowViewModel : ObservableObject
 
         return info.PackId.ToLowerInvariant() switch
         {
-            "community" => Loc.Instance.RulePacksPackCommunityName,
-            "system" => Loc.Instance.RulePacksPackSystemName,
-            "monitoring" => Loc.Instance.RulePacksPackMonitoringName,
-            "hooks" => Loc.Instance.RulePacksPackHooksName,
-            "specific" => Loc.Instance.RulePacksPackSpecificName,
+            "benign-profiles" => Loc.Instance.RulePacksPackBenignProfilesName,
+            "windows-baseline" => Loc.Instance.RulePacksPackWindowsBaselineName,
+            "threat-behaviors" => Loc.Instance.RulePacksPackThreatBehaviorsName,
+            "api-hooks" => Loc.Instance.RulePacksPackApiHooksName,
+            "kill-chains" => Loc.Instance.RulePacksPackKillChainsName,
+            "host-integrity" => Loc.Instance.RulePacksPackHostIntegrityName,
             _ => info.Name,
         };
     }
@@ -159,11 +204,12 @@ public sealed partial class RulePackRowViewModel : ObservableObject
 
         return info.PackId.ToLowerInvariant() switch
         {
-            "community" => Loc.Instance.RulePacksPackCommunityTip,
-            "system" => Loc.Instance.RulePacksPackSystemTip,
-            "monitoring" => Loc.Instance.RulePacksPackMonitoringTip,
-            "hooks" => Loc.Instance.RulePacksPackHooksTip,
-            "specific" => Loc.Instance.RulePacksPackSpecificTip,
+            "benign-profiles" => Loc.Instance.RulePacksPackBenignProfilesTip,
+            "windows-baseline" => Loc.Instance.RulePacksPackWindowsBaselineTip,
+            "threat-behaviors" => Loc.Instance.RulePacksPackThreatBehaviorsTip,
+            "api-hooks" => Loc.Instance.RulePacksPackApiHooksTip,
+            "kill-chains" => Loc.Instance.RulePacksPackKillChainsTip,
+            "host-integrity" => Loc.Instance.RulePacksPackHostIntegrityTip,
             _ => !string.IsNullOrWhiteSpace(info.Description) ? info.Description : info.Name,
         };
     }
@@ -178,6 +224,8 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
 
     private int _maxCustomPacks = 4;
     private int _loadGeneration;
+    private int _previewLoadGeneration;
+    private CancellationTokenSource? _previewLoadCts;
     private bool _disposed;
 
     public RulePacksModalViewModel(
@@ -218,6 +266,10 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
     [NotifyPropertyChangedFor(nameof(InspectingPreviewJson))]
     public partial RulePackRowViewModel? InspectingRulePack { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(InspectingPreviewJson))]
+    public partial bool IsLoadingPreview { get; set; }
+
     public bool IsInspectingRulePack => InspectingRulePack is not null;
 
     public bool IsShowingRulePackList => InspectingRulePack is null;
@@ -230,8 +282,9 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
         ? pack.DisplayName
         : Loc.Instance.RulePacksModalTitle;
 
-    public string InspectingPreviewJson => InspectingRulePack?.PreviewJsonText
-        ?? Loc.Instance.RulePacksJsonPreviewUnavailable;
+    public string InspectingPreviewJson => IsLoadingPreview
+        ? Loc.Instance.RulePacksLoadingPreview
+        : (InspectingRulePack?.PreviewJsonText ?? Loc.Instance.RulePacksJsonPreviewUnavailable);
 
     public int CustomPackCount
     {
@@ -263,6 +316,8 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
             return;
         }
 
+        CancelPendingPreviewLoad();
+        IsLoadingPreview = false;
         InspectingRulePack = null;
         await ReloadFromServiceAsync();
     }
@@ -374,6 +429,25 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
     public void Dispose()
     {
         _disposed = true;
+        CancelPendingPreviewLoad();
+    }
+
+    private void CancelPendingPreviewLoad()
+    {
+        Interlocked.Increment(ref _previewLoadGeneration);
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _previewLoadCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
     }
 
     // ---------- Commands ----------
@@ -386,24 +460,97 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
             return;
         }
 
+        CancelPendingPreviewLoad();
+        IsLoadingPreview = false;
         InspectingRulePack = null;
         _closeModal();
     }
 
-    [RelayCommand]
-    private void InspectRulePack(RulePackRowViewModel? pack)
+    [RelayCommand(AllowConcurrentExecutions = true)]
+    private async Task InspectRulePackAsync(RulePackRowViewModel? pack)
     {
-        if (pack is null)
+        if (pack is null || _disposed)
         {
             return;
         }
 
         InspectingRulePack = pack;
+        if (pack.HasLoadedPreviewJson)
+        {
+            CancelPendingPreviewLoad();
+            IsLoadingPreview = false;
+            OnPropertyChanged(nameof(InspectingPreviewJson));
+            return;
+        }
+
+        CancelPendingPreviewLoad();
+        int generation = Volatile.Read(ref _previewLoadGeneration);
+        var cts = new CancellationTokenSource();
+        CancellationTokenSource? prior = Interlocked.Exchange(ref _previewLoadCts, cts);
+        if (prior is not null)
+        {
+            try
+            {
+                prior.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prior.Dispose();
+        }
+
+        CancellationToken ct = cts.Token;
+        IsLoadingPreview = true;
+        try
+        {
+            IpcResponse response = await _backend.GetRulePackPreviewAsync(pack.PackId, ct);
+            if (_disposed
+                || ct.IsCancellationRequested
+                || generation != Volatile.Read(ref _previewLoadGeneration)
+                || !ReferenceEquals(InspectingRulePack, pack))
+            {
+                return;
+            }
+
+            if (response.Success
+                && response.RulePackPreview is { } preview
+                && !string.IsNullOrWhiteSpace(preview.PreviewJson))
+            {
+                pack.SetPreviewJson(preview.PreviewJson);
+            }
+            else if (!response.Success)
+            {
+                AppDiagnostics.Debug("RulePacks", $"GetRulePackPreview failed for '{pack.PackId}': {response.ErrorMessage}");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppDiagnostics.Warning("RulePacks", $"Failed to fetch rule pack preview for '{pack.PackId}': {ex.Message}");
+        }
+        finally
+        {
+            if (Interlocked.CompareExchange(ref _previewLoadCts, null, cts) == cts)
+            {
+                cts.Dispose();
+            }
+
+            if (!_disposed && generation == Volatile.Read(ref _previewLoadGeneration))
+            {
+                IsLoadingPreview = false;
+                OnPropertyChanged(nameof(InspectingPreviewJson));
+            }
+        }
     }
 
     [RelayCommand]
     private void CloseRulePackInspector()
     {
+        CancelPendingPreviewLoad();
+        IsLoadingPreview = false;
         InspectingRulePack = null;
     }
 
@@ -537,12 +684,29 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
         void ApplyOnUi()
         {
             string? inspectingId = InspectingRulePack?.PackId;
+            Dictionary<string, string>? cachedPreviews = null;
+            for (int i = 0; i < RulePacks.Count; i++)
+            {
+                if (RulePacks[i].HasLoadedPreviewJson)
+                {
+                    cachedPreviews ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    cachedPreviews[RulePacks[i].PackId] = RulePacks[i].PreviewJsonText;
+                }
+            }
+
             RulePacks.Clear();
             RulePackRowViewModel? reselected = null;
 
             for (int i = 0; i < packs.Count; i++)
             {
                 var row = new RulePackRowViewModel(packs[i], OnRowToggledAsync);
+                if (!row.HasLoadedPreviewJson
+                    && cachedPreviews is not null
+                    && cachedPreviews.TryGetValue(row.PackId, out string? existingPreview))
+                {
+                    row.SetPreviewJson(existingPreview);
+                }
+
                 RulePacks.Add(row);
                 if (!string.IsNullOrWhiteSpace(inspectingId)
                     && string.Equals(row.PackId, inspectingId, StringComparison.OrdinalIgnoreCase))

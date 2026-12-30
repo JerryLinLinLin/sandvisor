@@ -1,5 +1,11 @@
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 
 namespace Sandvisor.Service.Orchestration;
@@ -8,6 +14,20 @@ internal sealed record OfflineDiskSignatureSnapshot(
     string SignatureStatus,
     bool SignatureValid,
     string? Signer);
+
+internal sealed record OfflineDiskFileDiff(
+    string Path,
+    string Action,
+    long SizeBytes,
+    string? Sha256,
+    double? ShannonEntropy,
+    bool DocumentHeaderLost,
+    bool IsPeHeader,
+    bool IsSystemVersionDowngrade,
+    string? BaselineFileVersion = null,
+    string? ActiveFileVersion = null,
+    OfflineDiskSignatureSnapshot? Signature = null,
+    StaticCapabilityProfile? StaticProfile = null);
 
 internal sealed record OfflineDiffResult(
     IReadOnlyList<TelemetryFileEvent> Files,
@@ -19,7 +39,11 @@ internal sealed record OfflineDiffResult(
     string? GuestAgentServiceTamperDetail = null,
     IReadOnlyDictionary<string, double>? FileEntropiesByPath = null,
     IReadOnlySet<string>? DocumentHeaderLostPaths = null,
-    IReadOnlyDictionary<string, OfflineDiskSignatureSnapshot>? OfflineFileSignaturesByPath = null)
+    IReadOnlyDictionary<string, OfflineDiskSignatureSnapshot>? OfflineFileSignaturesByPath = null,
+    IReadOnlySet<string>? PeHeaderPaths = null,
+    IReadOnlySet<string>? SystemVersionDowngradePaths = null,
+    IReadOnlyDictionary<string, StaticCapabilityProfile>? OfflineStaticProfilesByPath = null,
+    IReadOnlyDictionary<string, OfflineDiskFileDiff>? FileDiffsByPath = null)
 {
     public bool TryGetFileEntropy(string? guestPath, out double entropy)
     {
@@ -53,6 +77,71 @@ internal sealed record OfflineDiffResult(
         signature = null;
         return false;
     }
+
+    public bool IsPeHeader(string? guestPath)
+    {
+        if (string.IsNullOrWhiteSpace(guestPath))
+        {
+            return false;
+        }
+
+        string trimmed = guestPath.Trim();
+        return (PeHeaderPaths is not null && PeHeaderPaths.Contains(trimmed))
+            || (FileDiffsByPath is not null
+                && FileDiffsByPath.TryGetValue(trimmed, out OfflineDiskFileDiff? diff)
+                && diff.IsPeHeader);
+    }
+
+    public bool IsSystemVersionDowngrade(string? guestPath)
+    {
+        if (string.IsNullOrWhiteSpace(guestPath))
+        {
+            return false;
+        }
+
+        string trimmed = guestPath.Trim();
+        return (SystemVersionDowngradePaths is not null && SystemVersionDowngradePaths.Contains(trimmed))
+            || (FileDiffsByPath is not null
+                && FileDiffsByPath.TryGetValue(trimmed, out OfflineDiskFileDiff? diff)
+                && diff.IsSystemVersionDowngrade);
+    }
+
+    public bool TryGetOfflineStaticProfile(string? guestPath, out StaticCapabilityProfile? profile)
+    {
+        if (!string.IsNullOrWhiteSpace(guestPath))
+        {
+            string trimmed = guestPath.Trim();
+            if (OfflineStaticProfilesByPath is not null
+                && OfflineStaticProfilesByPath.TryGetValue(trimmed, out profile))
+            {
+                return true;
+            }
+
+            if (FileDiffsByPath is not null
+                && FileDiffsByPath.TryGetValue(trimmed, out OfflineDiskFileDiff? diff)
+                && diff.StaticProfile is not null)
+            {
+                profile = diff.StaticProfile;
+                return true;
+            }
+        }
+
+        profile = null;
+        return false;
+    }
+
+    public bool TryGetFileDiff(string? guestPath, out OfflineDiskFileDiff? fileDiff)
+    {
+        if (!string.IsNullOrWhiteSpace(guestPath)
+            && FileDiffsByPath is not null
+            && FileDiffsByPath.TryGetValue(guestPath.Trim(), out fileDiff))
+        {
+            return true;
+        }
+
+        fileDiff = null;
+        return false;
+    }
 }
 
 /// <summary>
@@ -62,13 +151,58 @@ internal sealed record OfflineDiffResult(
 /// </summary>
 internal sealed class VhdxOfflineDiffer
 {
-    private readonly record struct BaselineFileEntry(long SizeBytes, DateTime LastWriteTimeUtc);
+    internal readonly record struct BinaryFileVersion(int Major, int Minor, int Build, int Private)
+        : IComparable<BinaryFileVersion>
+    {
+        public int CompareTo(BinaryFileVersion other)
+        {
+            int cmp = Major.CompareTo(other.Major);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            cmp = Minor.CompareTo(other.Minor);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            cmp = Build.CompareTo(other.Build);
+            if (cmp != 0)
+            {
+                return cmp;
+            }
+
+            return Private.CompareTo(other.Private);
+        }
+
+        public override string ToString() =>
+            string.Create(CultureInfo.InvariantCulture, $"{Major}.{Minor}.{Build}.{Private}");
+    }
+
+    private readonly record struct BaselineFileEntry(
+        long SizeBytes,
+        DateTime LastWriteTimeUtc,
+        BinaryFileVersion? FileVersion = null);
+
+    private readonly record struct DiffFilesOutput(
+        List<TelemetryFileEvent> Files,
+        Dictionary<string, double> EntropiesByPath,
+        HashSet<string> DocumentHeaderLostPaths,
+        Dictionary<string, OfflineDiskSignatureSnapshot> SignaturesByPath,
+        HashSet<string> PeHeaderPaths,
+        HashSet<string> SystemVersionDowngradePaths,
+        Dictionary<string, StaticCapabilityProfile> StaticProfilesByPath,
+        Dictionary<string, OfflineDiskFileDiff> FileDiffsByPath);
 
     private const int MaxFileEvents = 5000;
     private const long MaxHashFileBytes = 64L * 1024 * 1024;
     private const long MaxTotalHashedBytes = 512L * 1024 * 1024;
     private const long MaxCopiedInHashFileBytes = 512L * 1024 * 1024;
     private const long MaxTotalCopiedInHashedBytes = 1024L * 1024 * 1024;
+    private const int MaxOfflineStaticInspectorFiles = 64;
+    private const long MaxOfflineStaticInspectorTotalBytes = 32L * 1024 * 1024;
     private const int MaxScannedDirectories = 25_000;
     private const int MaxQueuedPerRoot = 8_192;
     private const int MaxSubdirsPerDirectory = 2_048;
@@ -78,6 +212,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static readonly TimeSpan s_baselineScanTimeout = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan s_activeDiffScanTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan s_offlineStaticInspectorBudget = TimeSpan.FromSeconds(2);
 
     private static readonly EnumerationOptions s_safeEnumOptions = new()
     {
@@ -205,6 +340,7 @@ internal sealed class VhdxOfflineDiffer
         string? guestAgentServiceName = null,
         bool includeRegistryDiff = false,
         Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
+        Func<string, long, StaticCapabilityProfile?>? offlineStaticInspector = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeVhdxPath);
@@ -278,26 +414,20 @@ internal sealed class VhdxOfflineDiffer
         return await Task.Run(
             () =>
             {
-                (
-                    List<TelemetryFileEvent> diffFiles,
-                    Dictionary<string, double> entropiesByPath,
-                    HashSet<string> documentHeaderLostPaths,
-                    Dictionary<string, OfflineDiskSignatureSnapshot> signaturesByPath) = DiffFiles(
+                DiffFilesOutput diffOutput = DiffFiles(
                     activeMount.VolumeRootPath,
                     baselineFiles,
                     createdAfterUtc,
                     additionalExcludedPrefixes,
                     copiedInBaselineFiles,
                     offlineSignatureInspector,
+                    offlineStaticInspector,
                     activeDiffTimeoutCts.Token,
                     cancellationToken);
 
                 return BuildForensicDiffResult(
                     activeMount.VolumeRootPath,
-                    diffFiles,
-                    entropiesByPath,
-                    documentHeaderLostPaths,
-                    signaturesByPath,
+                    diffOutput,
                     baselineRegistrySnapshot,
                     guestAgentExecutablePath,
                     expectedGuestAgentSha256,
@@ -326,6 +456,7 @@ internal sealed class VhdxOfflineDiffer
             guestAgentServiceName: null,
             includeRegistryDiff: false,
             offlineSignatureInspector: null,
+            offlineStaticInspector: null,
             cancellationToken: cancellationToken);
     }
 
@@ -340,6 +471,7 @@ internal sealed class VhdxOfflineDiffer
         string? guestAgentServiceName = null,
         bool includeRegistryDiff = false,
         Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector = null,
+        Func<string, long, StaticCapabilityProfile?>? offlineStaticInspector = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(activeRootDir);
@@ -364,26 +496,20 @@ internal sealed class VhdxOfflineDiffer
         using var activeDiffTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         activeDiffTimeoutCts.CancelAfter(s_activeDiffScanTimeout);
 
-        (
-            List<TelemetryFileEvent> files,
-            Dictionary<string, double> entropiesByPath,
-            HashSet<string> documentHeaderLostPaths,
-            Dictionary<string, OfflineDiskSignatureSnapshot> signaturesByPath) = DiffFiles(
+        DiffFilesOutput diffOutput = DiffFiles(
             activeRootDir,
             baselineFiles,
             createdAfterUtc,
             additionalExcludedPrefixes,
             copiedInBaselineFiles,
             offlineSignatureInspector,
+            offlineStaticInspector,
             activeDiffTimeoutCts.Token,
             cancellationToken);
 
         return BuildForensicDiffResult(
             activeRootDir,
-            files,
-            entropiesByPath,
-            documentHeaderLostPaths,
-            signaturesByPath,
+            diffOutput,
             baselineRegistrySnapshot,
             guestAgentExecutablePath,
             expectedGuestAgentSha256,
@@ -395,10 +521,7 @@ internal sealed class VhdxOfflineDiffer
 
     private static OfflineDiffResult BuildForensicDiffResult(
         string activeVolumeRoot,
-        List<TelemetryFileEvent> files,
-        Dictionary<string, double> entropiesByPath,
-        HashSet<string> documentHeaderLostPaths,
-        Dictionary<string, OfflineDiskSignatureSnapshot> signaturesByPath,
+        DiffFilesOutput diffOutput,
         OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? baselineRegistrySnapshot,
         string? guestAgentExecutablePath,
         string? expectedGuestAgentSha256,
@@ -445,16 +568,20 @@ internal sealed class VhdxOfflineDiffer
         }
 
         return new OfflineDiffResult(
-            Files: files,
+            Files: diffOutput.Files,
             GuestAgentBinaryTampered: binaryTampered,
             GuestAgentBinaryTamperDetail: binaryTamperDetail,
             ObservedGuestAgentSha256: observedSha256,
             RegistryChanges: registryChanges,
             GuestAgentServiceTampered: serviceTampered,
             GuestAgentServiceTamperDetail: serviceTamperDetail,
-            FileEntropiesByPath: entropiesByPath.Count > 0 ? entropiesByPath : null,
-            DocumentHeaderLostPaths: documentHeaderLostPaths.Count > 0 ? documentHeaderLostPaths : null,
-            OfflineFileSignaturesByPath: signaturesByPath.Count > 0 ? signaturesByPath : null);
+            FileEntropiesByPath: diffOutput.EntropiesByPath.Count > 0 ? diffOutput.EntropiesByPath : null,
+            DocumentHeaderLostPaths: diffOutput.DocumentHeaderLostPaths.Count > 0 ? diffOutput.DocumentHeaderLostPaths : null,
+            OfflineFileSignaturesByPath: diffOutput.SignaturesByPath.Count > 0 ? diffOutput.SignaturesByPath : null,
+            PeHeaderPaths: diffOutput.PeHeaderPaths.Count > 0 ? diffOutput.PeHeaderPaths : null,
+            SystemVersionDowngradePaths: diffOutput.SystemVersionDowngradePaths.Count > 0 ? diffOutput.SystemVersionDowngradePaths : null,
+            OfflineStaticProfilesByPath: diffOutput.StaticProfilesByPath.Count > 0 ? diffOutput.StaticProfilesByPath : null,
+            FileDiffsByPath: diffOutput.FileDiffsByPath.Count > 0 ? diffOutput.FileDiffsByPath : null);
     }
 
     private static OfflineRegistryHiveDiffer.VolumeRegistrySnapshot? CaptureRegistrySnapshotBestEffort(
@@ -515,6 +642,7 @@ internal sealed class VhdxOfflineDiffer
             computeEntropy: false,
             extensionForMagicCheck: null,
             cancellationToken,
+            out _,
             out _,
             out _,
             out _);
@@ -692,7 +820,17 @@ internal sealed class VhdxOfflineDiffer
                 (relativePath, fileInfo) =>
                 {
                     string guestPath = ToGuestPath(relativePath);
-                    baselineFiles[guestPath] = new BaselineFileEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc);
+                    BinaryFileVersion? fileVersion = null;
+                    if (IsSystem32OrSysWow64BinaryPath(relativePath)
+                        && TryReadBinaryFileVersion(fileInfo.FullName, out BinaryFileVersion parsedVersion))
+                    {
+                        fileVersion = parsedVersion;
+                    }
+
+                    baselineFiles[guestPath] = new BaselineFileEntry(
+                        fileInfo.Length,
+                        fileInfo.LastWriteTimeUtc,
+                        fileVersion);
                     return true;
                 },
                 additionalExcludedPrefixes,
@@ -708,17 +846,14 @@ internal sealed class VhdxOfflineDiffer
         }
     }
 
-    private static (
-        List<TelemetryFileEvent> Files,
-        Dictionary<string, double> EntropiesByPath,
-        HashSet<string> DocumentHeaderLostPaths,
-        Dictionary<string, OfflineDiskSignatureSnapshot> SignaturesByPath) DiffFiles(
+    private static DiffFilesOutput DiffFiles(
         string activeRootDir,
         Dictionary<string, BaselineFileEntry>? templateFiles,
         DateTimeOffset createdAfterUtc,
         IReadOnlyList<string>? additionalExcludedPrefixes,
         IReadOnlyDictionary<string, CopiedInBaselineEntry>? copiedInBaselineFiles,
         Func<string, OfflineDiskSignatureSnapshot?>? offlineSignatureInspector,
+        Func<string, long, StaticCapabilityProfile?>? offlineStaticInspector,
         CancellationToken scanToken,
         CancellationToken callerToken)
     {
@@ -726,11 +861,18 @@ internal sealed class VhdxOfflineDiffer
         var entropiesByPath = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var documentHeaderLostPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var signaturesByPath = new Dictionary<string, OfflineDiskSignatureSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var peHeaderPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var systemVersionDowngradePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var staticProfilesByPath = new Dictionary<string, StaticCapabilityProfile>(StringComparer.OrdinalIgnoreCase);
+        var fileDiffsByPath = new Dictionary<string, OfflineDiskFileDiff>(StringComparer.OrdinalIgnoreCase);
         long sequence = 0;
         long totalHashedBytes = 0;
         long totalCopiedInHashedBytes = 0;
         long totalSignatureBytes = 0;
         int inspectedSignatureFiles = 0;
+        long totalStaticInspectorBytes = 0;
+        int inspectedStaticFiles = 0;
+        TimeSpan elapsedStaticInspectorTime = TimeSpan.Zero;
         const int MaxOfflineSignatureFiles = 256;
         const long MaxOfflineSignatureTotalBytes = 256L * 1024 * 1024;
         DateTime thresholdUtc = createdAfterUtc.UtcDateTime;
@@ -752,6 +894,7 @@ internal sealed class VhdxOfflineDiffer
                     string? precomputedSha256 = null;
                     double? precomputedEntropy = null;
                     bool precomputedHeaderLost = false;
+                    bool precomputedIsPeHeader = false;
                     bool isSparse = (fileInfo.Attributes & FileAttributes.SparseFile) != 0;
 
                     // Filter unmodified host-copied input files from offline artifacts while still reporting
@@ -777,7 +920,8 @@ internal sealed class VhdxOfflineDiffer
                                     scanToken,
                                     out long copiedHashedBytes,
                                     out precomputedEntropy,
-                                    out precomputedHeaderLost);
+                                    out precomputedHeaderLost,
+                                    out precomputedIsPeHeader);
                                 totalCopiedInHashedBytes += copiedHashedBytes;
 
                                 if (precomputedSha256 is not null
@@ -837,6 +981,7 @@ internal sealed class VhdxOfflineDiffer
                     string? sha256 = precomputedSha256;
                     double? entropy = precomputedEntropy;
                     bool headerLost = precomputedHeaderLost;
+                    bool isPeHeader = precomputedIsPeHeader;
                     if (sha256 is null
                         && !isSparse
                         && fileInfo.Length >= 0
@@ -853,10 +998,12 @@ internal sealed class VhdxOfflineDiffer
                             scanToken,
                             out long hashedBytes,
                             out entropy,
-                            out headerLost);
+                            out headerLost,
+                            out isPeHeader);
                         totalHashedBytes += hashedBytes;
                     }
 
+                    bool effectiveDocumentHeaderLost = false;
                     if (entropy.HasValue)
                     {
                         entropiesByPath[guestPath] = entropy.Value;
@@ -864,33 +1011,114 @@ internal sealed class VhdxOfflineDiffer
                             && headerLost
                             && entropy.Value >= DocumentHeaderLostEntropyThreshold)
                         {
+                            effectiveDocumentHeaderLost = true;
                             documentHeaderLostPaths.Add(guestPath);
                         }
                     }
 
-                    if (offlineSignatureInspector is not null
-                        && !isSparse
-                        && IsSignablePeExtension(extension)
-                        && fileInfo.Length >= 0
-                        && fileInfo.Length <= MaxHashFileBytes
-                        && inspectedSignatureFiles < MaxOfflineSignatureFiles
-                        && totalSignatureBytes + fileInfo.Length <= MaxOfflineSignatureTotalBytes)
+                    if (isPeHeader)
                     {
-                        inspectedSignatureFiles++;
-                        totalSignatureBytes += fileInfo.Length;
-                        try
+                        peHeaderPaths.Add(guestPath);
+                    }
+
+                    bool isSystemVersionDowngrade = false;
+                    string? baselineVersionText = null;
+                    string? activeVersionText = null;
+                    if (string.Equals(action, "Modified", StringComparison.OrdinalIgnoreCase)
+                        && templateFiles is not null
+                        && IsSystem32OrSysWow64BinaryPath(relativePath)
+                        && templateFiles.TryGetValue(guestPath, out BaselineFileEntry versionBaseline)
+                        && versionBaseline.FileVersion.HasValue
+                        && TryReadBinaryFileVersion(fileInfo.FullName, out BinaryFileVersion activeVersion))
+                    {
+                        baselineVersionText = versionBaseline.FileVersion.Value.ToString();
+                        activeVersionText = activeVersion.ToString();
+                        if (activeVersion.CompareTo(versionBaseline.FileVersion.Value) < 0)
                         {
-                            OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(fileInfo.FullName);
-                            if (sig is not null)
-                            {
-                                signaturesByPath[guestPath] = sig;
-                            }
-                        }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-                        {
-                            // Keep offline diff resilient when signature verification cannot inspect a locked or malformed file.
+                            isSystemVersionDowngrade = true;
+                            systemVersionDowngradePaths.Add(guestPath);
                         }
                     }
+
+                    OfflineDiskSignatureSnapshot? fileSignature = null;
+                    if (offlineSignatureInspector is not null
+                        && !isSparse
+                        && (IsSignablePeExtension(extension) || isPeHeader)
+                        && fileInfo.Length >= 0
+                        && fileInfo.Length <= MaxHashFileBytes)
+                    {
+                        if (inspectedSignatureFiles < MaxOfflineSignatureFiles
+                            && totalSignatureBytes + fileInfo.Length <= MaxOfflineSignatureTotalBytes)
+                        {
+                            inspectedSignatureFiles++;
+                            totalSignatureBytes += fileInfo.Length;
+                            try
+                            {
+                                OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(fileInfo.FullName);
+                                if (sig is not null)
+                                {
+                                    fileSignature = sig;
+                                    signaturesByPath[guestPath] = sig;
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+                            {
+                                // Keep offline diff resilient when signature verification cannot inspect a locked or malformed file.
+                            }
+                        }
+                        else
+                        {
+                            fileSignature = new OfflineDiskSignatureSnapshot("SkippedBudget", SignatureValid: false, Signer: null);
+                            signaturesByPath[guestPath] = fileSignature;
+                        }
+                    }
+
+                    StaticCapabilityProfile? staticProfile = null;
+                    if (offlineStaticInspector is not null
+                        && !isSparse
+                        && !scanToken.IsCancellationRequested
+                        && (isPeHeader || IsStaticInspectableExtension(extension))
+                        && fileInfo.Length > 0
+                        && fileInfo.Length <= MaxOfflineStaticInspectorTotalBytes
+                        && inspectedStaticFiles < MaxOfflineStaticInspectorFiles
+                        && totalStaticInspectorBytes + fileInfo.Length <= MaxOfflineStaticInspectorTotalBytes
+                        && elapsedStaticInspectorTime < s_offlineStaticInspectorBudget)
+                    {
+                        inspectedStaticFiles++;
+                        totalStaticInspectorBytes += fileInfo.Length;
+                        long inspectStart = Stopwatch.GetTimestamp();
+                        try
+                        {
+                            StaticCapabilityProfile? inspected = offlineStaticInspector(fileInfo.FullName, fileInfo.Length);
+                            if (inspected is not null)
+                            {
+                                staticProfile = inspected;
+                                staticProfilesByPath[guestPath] = inspected;
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or Win32Exception)
+                        {
+                            // Keep offline diff resilient if static inspection fails on a corrupted/inaccessible file.
+                        }
+                        finally
+                        {
+                            elapsedStaticInspectorTime += Stopwatch.GetElapsedTime(inspectStart);
+                        }
+                    }
+
+                    fileDiffsByPath[guestPath] = new OfflineDiskFileDiff(
+                        Path: guestPath,
+                        Action: action,
+                        SizeBytes: fileInfo.Length,
+                        Sha256: sha256,
+                        ShannonEntropy: entropy,
+                        DocumentHeaderLost: effectiveDocumentHeaderLost,
+                        IsPeHeader: isPeHeader,
+                        IsSystemVersionDowngrade: isSystemVersionDowngrade,
+                        BaselineFileVersion: baselineVersionText,
+                        ActiveFileVersion: activeVersionText,
+                        Signature: fileSignature,
+                        StaticProfile: staticProfile);
 
                     DateTime timestampUtc = DateTime.SpecifyKind(fileInfo.LastWriteTimeUtc, DateTimeKind.Utc);
                     results.Add(new TelemetryFileEvent(
@@ -915,7 +1143,107 @@ internal sealed class VhdxOfflineDiffer
             // Bound offline diff runtime on pathological guest directory trees and return events collected so far.
         }
 
-        return (results, entropiesByPath, documentHeaderLostPaths, signaturesByPath);
+        // Detect deleted baseline user documents so host-verified mass document deletion rules fire reliably.
+        if (templateFiles is not null && !scanToken.IsCancellationRequested && results.Count < MaxFileEvents)
+        {
+            DateTimeOffset deletedTimestamp = DateTimeOffset.UtcNow;
+            foreach ((string baseGuestPath, BaselineFileEntry baseEntry) in templateFiles)
+            {
+                if (scanToken.IsCancellationRequested || results.Count >= MaxFileEvents)
+                {
+                    break;
+                }
+
+                if (fileDiffsByPath.ContainsKey(baseGuestPath)
+                    || !IsDeletedUserDocumentCandidatePath(baseGuestPath))
+                {
+                    continue;
+                }
+
+                string relPath = baseGuestPath.Length > 3 && baseGuestPath[1] == ':' && baseGuestPath[2] == '\\'
+                    ? baseGuestPath[3..]
+                    : baseGuestPath.TrimStart('\\');
+                if (relPath.Length == 0 || ContainsReparsePointInRelativePath(activeRootDir, relPath))
+                {
+                    continue;
+                }
+
+                string activeFullPath = Path.Combine(activeRootDir, relPath);
+                if (File.Exists(activeFullPath))
+                {
+                    continue;
+                }
+
+                fileDiffsByPath[baseGuestPath] = new OfflineDiskFileDiff(
+                    Path: baseGuestPath,
+                    Action: "Deleted",
+                    SizeBytes: baseEntry.SizeBytes,
+                    Sha256: null,
+                    ShannonEntropy: null,
+                    DocumentHeaderLost: false,
+                    IsPeHeader: false,
+                    IsSystemVersionDowngrade: false);
+
+                results.Add(new TelemetryFileEvent(
+                    Sequence: ++sequence,
+                    TimestampUtc: deletedTimestamp,
+                    Action: "Deleted",
+                    Path: baseGuestPath,
+                    ProcessName: null,
+                    ProcessId: 0,
+                    SizeBytes: baseEntry.SizeBytes,
+                    Sha256: null,
+                    CanExtract: false,
+                    Source: TelemetrySource.DiskDiff));
+            }
+        }
+
+        return new DiffFilesOutput(
+            results,
+            entropiesByPath,
+            documentHeaderLostPaths,
+            signaturesByPath,
+            peHeaderPaths,
+            systemVersionDowngradePaths,
+            staticProfilesByPath,
+            fileDiffsByPath);
+    }
+
+    private static bool IsDeletedUserDocumentCandidatePath(string guestPath)
+    {
+        if (string.IsNullOrWhiteSpace(guestPath)
+            || !guestPath.StartsWith(@"C:\Users\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool inUserDocFolder = guestPath.Contains(@"\Desktop\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\Documents\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\OneDrive\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\Pictures\", StringComparison.OrdinalIgnoreCase);
+        if (!inUserDocFolder)
+        {
+            return false;
+        }
+
+        string ext = Path.GetExtension(guestPath);
+        return ext.Equals(".csv", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".db", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".doc", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".odt", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ppt", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".rtf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".sql", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".zip", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool EnumerateTargetFiles(
@@ -1158,6 +1486,94 @@ internal sealed class VhdxOfflineDiffer
             || extension.Equals(".cpl", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".scr", StringComparison.OrdinalIgnoreCase));
 
+    private static bool IsStaticInspectableExtension(string? extension) =>
+        IsSignablePeExtension(extension)
+        || (!string.IsNullOrEmpty(extension)
+            && (extension.Equals(".msi", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".psm1", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".psd1", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".bat", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".vbs", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".vbe", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".js", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".jse", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".hta", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".wsf", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".wsh", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".doc", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".docm", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".xlsm", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".ppt", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".pptm", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".rtf", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase)));
+
+    internal static bool IsSystem32OrSysWow64BinaryPath(string? relativeOrGuestPath)
+    {
+        if (string.IsNullOrWhiteSpace(relativeOrGuestPath))
+        {
+            return false;
+        }
+
+        string normalized = NormalizeGuestPathToVolumeRelative(relativeOrGuestPath);
+        bool inSystemDir = normalized.StartsWith(@"Windows\System32\", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith(@"Windows\SysWOW64\", StringComparison.OrdinalIgnoreCase);
+        return inSystemDir && IsSignablePeExtension(Path.GetExtension(normalized));
+    }
+
+    internal static bool TryReadBinaryFileVersion(string fullFilePath, out BinaryFileVersion version)
+    {
+        version = default;
+        if (string.IsNullOrWhiteSpace(fullFilePath))
+        {
+            return false;
+        }
+
+        // Parse VS_FIXEDFILEINFO purely in managed code over a bounded RT_VERSION read
+        // instead of Win32 FileVersionInfo.GetVersionInfo (FILE_VER_GET_LOCALISED), so
+        // LocalSystem never follows untrusted guest .mui companion symlinks to SMB or host paths.
+        if (!PeStaticInspector.TryReadFixedFileVersion(
+            fullFilePath,
+            out int major,
+            out int minor,
+            out int build,
+            out int revision))
+        {
+            return false;
+        }
+
+        version = new BinaryFileVersion(major, minor, build, revision);
+        return true;
+    }
+
+    internal static bool HasPeHeaderMagic(ReadOnlySpan<byte> leadingBytes)
+    {
+        if (leadingBytes.Length < 0x40
+            || leadingBytes[0] != (byte)'M'
+            || leadingBytes[1] != (byte)'Z')
+        {
+            return false;
+        }
+
+        int peOffset = BinaryPrimitives.ReadInt32LittleEndian(leadingBytes.Slice(0x3C, 4));
+        if (peOffset < 4 || peOffset > leadingBytes.Length - 4)
+        {
+            return false;
+        }
+
+        return leadingBytes[peOffset] == (byte)'P'
+            && leadingBytes[peOffset + 1] == (byte)'E'
+            && leadingBytes[peOffset + 2] == 0
+            && leadingBytes[peOffset + 3] == 0;
+    }
+
     internal static bool IsDocumentMagicDestroyed(string? extension, ReadOnlySpan<byte> header)
     {
         if (string.IsNullOrEmpty(extension) || header.Length < 4)
@@ -1255,11 +1671,13 @@ internal sealed class VhdxOfflineDiffer
         CancellationToken cancellationToken,
         out long bytesReadTotal,
         out double? shannonEntropy,
-        out bool documentHeaderLost)
+        out bool documentHeaderLost,
+        out bool isPeHeader)
     {
         bytesReadTotal = 0;
         shannonEntropy = null;
         documentHeaderLost = false;
+        isPeHeader = false;
         try
         {
             using var stream = new FileStream(
@@ -1272,7 +1690,10 @@ internal sealed class VhdxOfflineDiffer
             using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             Span<long> byteCounts = stackalloc long[256];
             Span<byte> headerBytes = stackalloc byte[8];
+            Span<byte> peLeadingBytes = stackalloc byte[4096];
             int headerLength = 0;
+            int peLeadingLength = 0;
+            bool peCheckedOnFirstChunk = false;
             byte[] buffer = new byte[65536];
             while (true)
             {
@@ -1281,6 +1702,18 @@ internal sealed class VhdxOfflineDiffer
                 if (read <= 0)
                 {
                     break;
+                }
+
+                if (bytesReadTotal == 0 && read >= peLeadingBytes.Length)
+                {
+                    isPeHeader = HasPeHeaderMagic(buffer.AsSpan(0, read));
+                    peCheckedOnFirstChunk = true;
+                }
+                else if (!peCheckedOnFirstChunk && peLeadingLength < peLeadingBytes.Length)
+                {
+                    int toCopyPe = Math.Min(peLeadingBytes.Length - peLeadingLength, read);
+                    buffer.AsSpan(0, toCopyPe).CopyTo(peLeadingBytes[peLeadingLength..]);
+                    peLeadingLength += toCopyPe;
                 }
 
                 if (headerLength < headerBytes.Length)
@@ -1304,6 +1737,11 @@ internal sealed class VhdxOfflineDiffer
                         byteCounts[buffer[i]]++;
                     }
                 }
+            }
+
+            if (!peCheckedOnFirstChunk && peLeadingLength >= 0x40)
+            {
+                isPeHeader = HasPeHeaderMagic(peLeadingBytes[..peLeadingLength]);
             }
 
             if (computeEntropy)

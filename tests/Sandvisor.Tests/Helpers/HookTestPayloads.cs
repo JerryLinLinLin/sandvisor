@@ -439,7 +439,7 @@ internal static class HookTestPayloads
         if (isDotNet)
         {
             int comDirOff = dataDirsOff + (14 * 8);
-            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(comDirOff, 4), 0x2000u);
+            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(comDirOff, 4), 0x2080u);
             BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(comDirOff + 4, 4), 0x48u);
         }
 
@@ -466,6 +466,15 @@ internal static class HookTestPayloads
         img[0x1002] = 0xC0;
         img[0x1003] = 0xC3;
         Encoding.ASCII.GetBytes("SANDVISOR_PE_RDATA_MARKER").CopyTo(img.AsSpan(0x2000));
+        if (isDotNet && totalImageSize >= 0x2140)
+        {
+            // Valid minimal IMAGE_COR20_HEADER (cb = 0x48) at VA 0x2080 pointing to BSJB metadata root at VA 0x2100.
+            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(0x2080, 4), 0x48u);
+            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(0x2088, 4), 0x2100u);
+            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(0x208C, 4), 0x40u);
+            BinaryPrimitives.WriteUInt32LittleEndian(img.AsSpan(0x2100, 4), 0x424A5342u); // BSJB
+        }
+
         return img;
     }
 
@@ -491,7 +500,7 @@ internal static class HookTestPayloads
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 56, 4), 0x4000u);
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 60, 4), 0x0200u);
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 108, 4), 16u);
-        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 112 + (14 * 8), 4), 0x2008u);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 112 + (14 * 8), 4), 0x2080u);
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptOff + 112 + (14 * 8) + 4, 4), 0x48u);
 
         Encoding.ASCII.GetBytes(".text").CopyTo(file.AsSpan(SecTableOff));
@@ -500,6 +509,11 @@ internal static class HookTestPayloads
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(SecTableOff + 16, 4), 0x0400u);
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(SecTableOff + 20, 4), 0x0200u);
         Encoding.ASCII.GetBytes("DOTNET_RAW_FILE_IL_BODY").CopyTo(file.AsSpan(0x0200));
+        // Valid minimal IMAGE_COR20_HEADER (cb = 0x48) at raw 0x0280 (RVA 0x2080) -> BSJB at raw 0x0300 (RVA 0x2100).
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(0x0280, 4), 0x48u);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(0x0288, 4), 0x2100u);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(0x028C, 4), 0x40u);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(0x0300, 4), 0x424A5342u); // BSJB
         return file;
     }
 

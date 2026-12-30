@@ -76,6 +76,7 @@ public sealed class OpenRuleSession
         "companyName", "productName", "imageSha256", "integrityLevel", "fileDescription", "managed", "imageFolder",
         "role", "fileKind", "internalName", "productVersion", "fileVersion",
         "signatureType", "signatureValid", "removableVolume", "systemAccount", "administrator",
+        "signatureLevel", "parentProcess", "parentImagePath",
     ];
 
     private readonly OpenRuleSet _rules;
@@ -518,8 +519,9 @@ public sealed class OpenRuleSession
             {
                 if (_starts.Count >= MaxStarts)
                 {
-                    HasGap = true;
-                    return null;
+                    // Evict the oldest tracked process start so a 4,096-process fork storm can
+                    // never permanently blind subsequent process.start rules.
+                    EvictOldestStartEntry();
                 }
 
                 start = new StartState(item.TimestampUtc.UtcTicks, _gapNumber, fields);
@@ -553,6 +555,8 @@ public sealed class OpenRuleSession
             _activities?.Begin(item);
         }
 
+        _sequences?.Begin();
+
         List<OpenHit>? hits = null;
         IReadOnlyList<Matching.RateTrigger>? rateHits = plan.UsesRates && runProcessTracking
             ? _rates?.Observe(item)
@@ -564,15 +568,24 @@ public sealed class OpenRuleSession
 
         foreach (Rule rule in currentRules)
         {
+            // Enforce rule-level HostVerified provenance boundary inside the session (defense in depth).
+            if (rule.RequiredTrust == EventTrustLevel.HostVerified && effectiveTrust != EventTrustLevel.HostVerified)
+            {
+                continue;
+            }
+
             OpenActivityState.Proof? proof = null;
             ulong[]? witnesses = null;
+            long[]? sequenceNumbers = null;
+            ulong[]? sequenceActors = null;
             bool match = rule switch
             {
                 { ActivityGraph: { } activity } => !enrichment
                     && (proof = _activities!.Observe(rule.Index, activity, rule.WithinSeconds, item)) is not null,
                 { FileRate: not null } => HasRateHit(rateHits, rule.Index),
                 { Graph: { } graph } => _graphs!.Observe(rule.Index, graph, rule.WithinSeconds, item, out witnesses, lineageOnly),
-                { Sequence: { } steps } => !enrichment && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item),
+                { Sequence: { } steps } => !enrichment
+                    && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item, out sequenceNumbers, out sequenceActors),
                 _ => Accept(rule, item, start, enrichment, lead: false)
                     && (rule.WithinSeconds == 0 || Correlate(rule, item, lead: false)),
             };
@@ -595,8 +608,8 @@ public sealed class OpenRuleSession
                 PackId = _rules.PackId,
                 TrustLevel = effectiveTrust,
                 GraphProcessStartKeys = witnesses,
-                ActivityProcessStartKeys = proof?.Actors,
-                ActivitySequences = proof?.Sequences,
+                ActivityProcessStartKeys = proof?.Actors ?? sequenceActors,
+                ActivitySequences = proof?.Sequences ?? sequenceNumbers,
                 ArtifactBinding = rule.ActivityGraph?.Identity,
                 IsSingleEvent = rule.Where is not null && rule.WithinSeconds == 0,
                 Group = rule.Group,
@@ -611,10 +624,16 @@ public sealed class OpenRuleSession
         }
 
         LastSearchSteps += _activities?.SearchSteps ?? 0;
+        LastSearchSteps += _sequences?.SearchSteps ?? 0;
 
         // A record must never serve as its own "after" prerequisite.
         foreach (Rule rule in leadRules)
         {
+            if (rule.RequiredTrust == EventTrustLevel.HostVerified && effectiveTrust != EventTrustLevel.HostVerified)
+            {
+                continue;
+            }
+
             if (Accept(rule, item, start, enrichment, lead: true))
             {
                 Correlate(rule, item, lead: true);
@@ -764,16 +783,40 @@ public sealed class OpenRuleSession
         return false;
     }
 
+    private static readonly System.Buffers.SearchValues<char> s_asciiDigits =
+        System.Buffers.SearchValues.Create("0123456789");
+    private static readonly System.Buffers.SearchValues<char> s_apiDomainChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-");
+    private static readonly System.Buffers.SearchValues<char> s_apiClsidChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFabcdef{}-");
+    private static readonly System.Buffers.SearchValues<char> s_apiMaskChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_|.-");
+    private static readonly System.Buffers.SearchValues<char> s_apiContentTagChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.-,:");
+
     private static bool ValidApiField(string name, string field, string value) => field switch
     {
         "outcome" or "trust" when name == ApiSignal => value == "unknown",
         "outcome" => value is "success" or "failure" or "unknown",
         "trust" => value is "system" or "app" or "other" or "unknown",
-        "isRemote" or "isPrivateIp" => value is "true" or "false",
-        "path" or "endpoint" => value.Length is > 0 and <= 512 && !value.Contains('\0'),
-        "port" => value.Length is > 0 and <= 5 && value.All(char.IsAsciiDigit),
+        "isRemote" or "isPrivateIp" or "isRawIp" or "isKnownDohResolver" or "isPeHeader" or "isGlobal" =>
+            value is "true" or "false",
+        "path" or "endpoint" or "localPath" or "remoteUrl" or "pipeName" or "wmiQuery" =>
+            value.Length is > 0 and <= 512 && !value.Contains('\0'),
+        "domain" => value.Length is > 0 and <= 255
+            && !value.AsSpan().ContainsAnyExcept(s_apiDomainChars),
+        "port" or "sourcePort" => value.Length is > 0 and <= 5
+            && !value.AsSpan().ContainsAnyExcept(s_asciiDigits),
+        "dataSizeBytes" => value.Length is > 0 and <= 20
+            && !value.AsSpan().ContainsAnyExcept(s_asciiDigits),
+        "clsid" => value.Length is > 0 and <= 64
+            && !value.AsSpan().ContainsAnyExcept(s_apiClsidChars),
+        "accessMask" or "fileAttributes" or "flags" => value.Length is > 0 and <= 96
+            && !value.AsSpan().ContainsAnyExcept(s_apiMaskChars),
+        "contentTags" => value.Length is > 0 and <= 256
+            && !value.AsSpan().ContainsAnyExcept(s_apiContentTagChars),
         _ => value.Length is > 0 and <= 96 && value[0] is not ('.' or '-')
-            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-'),
+            && !value.AsSpan().ContainsAnyExcept(s_apiDomainChars),
     };
 
     private static bool CountDistinct(Window state, Rule rule, long nowTicks, long earliest, string value)
@@ -809,9 +852,39 @@ public sealed class OpenRuleSession
         return !alreadyMet && entries.Count == rule.Count;
     }
 
+    private void EvictOldestStartEntry()
+    {
+        if (_starts.Count == 0)
+        {
+            return;
+        }
+
+        (int Pid, ulong Key) victim = default;
+        long oldestTicks = long.MaxValue;
+        bool found = false;
+        foreach (((int Pid, ulong Key) candidateKey, StartState candidateState) in _starts)
+        {
+            if (candidateState.Ticks < oldestTicks)
+            {
+                oldestTicks = candidateState.Ticks;
+                victim = candidateKey;
+                found = true;
+            }
+        }
+
+        if (found)
+        {
+            _starts.Remove(victim);
+            _dirtyStarts.Remove(victim);
+        }
+    }
+
     private bool Correlate(Rule rule, OpenEvent item, bool lead)
     {
-        bool hostAudit = item.IsHostAudit;
+        // Stateful HostVerified rules (e.g. WfpBlockedBurst, WfpLanScanBurst) aggregate sandbox-wide
+        // even after guest-PID attribution so multi-PID spraying cannot split the window and guest
+        // network drops / window floods can never clear or evict Lane 0 HostVerified windows.
+        bool hostAudit = item.IsHostAudit || rule.RequiredTrust == EventTrustLevel.HostVerified;
         if (!hostAudit && (item.ProcessId == 0 || item.ProcessStartKey == 0))
         {
             HasGap = true;

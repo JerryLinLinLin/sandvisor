@@ -1,11 +1,14 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
+using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Detection;
 
 namespace Sandvisor.Service.Orchestration;
@@ -13,9 +16,44 @@ namespace Sandvisor.Service.Orchestration;
 internal sealed partial class SandboxTelemetryCoordinator
 {
     private const int HostCoalesceDelayMs = 100;
+    private const int PendingSliceFlushDelayMs = 5_000;
     private const int MaxCoalescedHostNetworkEvents = 2_048;
     private const int MaxCoalescedHostSecuritySignals = 512;
     private const int MaxProcessIconLookupPaths = 256;
+
+    private sealed class PendingSliceFlushSlot : IDisposable
+    {
+        public Lock SyncRoot { get; } = new();
+
+        public Timer? Timer;
+
+        public bool Armed;
+
+        public bool Disposed;
+
+        public string? LastSandboxName;
+
+        public string? LastOwnerSid;
+
+        public void Dispose()
+        {
+            Timer? timer;
+            lock (SyncRoot)
+            {
+                if (Disposed)
+                {
+                    return;
+                }
+
+                Disposed = true;
+                Armed = false;
+                timer = Timer;
+                Timer = null;
+            }
+
+            timer?.Dispose();
+        }
+    }
 
     private sealed class HostFeedCoalescer : IDisposable
     {
@@ -87,12 +125,211 @@ internal sealed partial class SandboxTelemetryCoordinator
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HostFeedCoalescer> _hostCoalescers =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, PendingSliceFlushSlot> _pendingSliceFlushTimers =
+        new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _stoppedReportGenerationInFlight =
         new(StringComparer.OrdinalIgnoreCase);
 
     internal RulePackManager RulePackManager => _rulePackManager;
 
     internal ModelVaultStore ModelVaultStore => _modelVaultStore;
+
+    public IpcResponse HandleListRulePacks(string requestId, string? languageCode = null)
+    {
+        return new IpcResponse(
+            RequestId: requestId,
+            Success: true,
+            RulePacks: _rulePackManager.ListRulePacks(languageCode));
+    }
+
+    public IpcResponse HandleGetRulePackPreview(
+        string requestId,
+        GetRulePackPreviewRequest? request)
+    {
+        return _rulePackManager.HandleGetRulePackPreview(requestId, request);
+    }
+
+    public void RecordHostHcnEgressBytes(
+        string sandboxId,
+        long incrementalBytes,
+        long totalBytes)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || (incrementalBytes <= 0 && totalBytes <= 0)
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        lock (GetIngestLock(trimmedId))
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (!_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? running) || running is null)
+            {
+                return;
+            }
+
+            string sandboxName = running.Name;
+            string? ownerSid = running.OwnerSid;
+
+            SandboxDetectionPipeline pipeline = GetOrCreatePipeline(trimmedId, sandboxName, ownerSid);
+            if (pipeline.IsFinalized)
+            {
+                return;
+            }
+
+            bool hasPending = pipeline.RecordHostHcnEgressBytes(incrementalBytes, totalBytes, DateTimeOffset.UtcNow);
+            if (hasPending || pipeline.HasPendingSliceWork)
+            {
+                ArmPendingSliceFlushTimerIfNeeded(trimmedId, sandboxName, ownerSid, pipeline);
+            }
+        }
+    }
+
+    internal void SyncMappedHostPathPrefixes(
+        string sandboxId,
+        IReadOnlyList<string>? prefixes)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        lock (GetIngestLock(trimmedId))
+        {
+            if (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline)
+                && !pipeline.IsFinalized)
+            {
+                pipeline.SetMappedHostPathPrefixes(prefixes);
+                List<string>? guestMountPrefixes = CollectRunningSessionPlan9GuestMountPoints(trimmedId);
+                if (guestMountPrefixes is { Count: > 0 })
+                {
+                    pipeline.SyncPlan9SharePrefixes(guestMountPrefixes);
+                }
+            }
+        }
+    }
+
+    internal void RecordStaticCapabilityProfile(
+        string sandboxId,
+        StaticCapabilityProfile profile,
+        string? sandboxName = null,
+        string? ownerSid = null)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || profile is null
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        lock (GetIngestLock(trimmedId))
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline))
+            {
+                if (!pipeline.IsFinalized)
+                {
+                    pipeline.RecordStaticCapabilityProfile(profile);
+                }
+
+                return;
+            }
+
+            if (_runtime.IsRunning(trimmedId)
+                || _preVerifiedLaunchSignatures.ContainsKey(trimmedId)
+                || TryGetProcessTrustTable(trimmedId, out _))
+            {
+                GetOrCreateProcessTrustTable(trimmedId).RecordStaticCapabilityProfile(profile);
+            }
+        }
+    }
+
+    internal void RecordStaticCapabilityProfiles(
+        string sandboxId,
+        IReadOnlyList<StaticCapabilityProfile> profiles,
+        string? sandboxName = null,
+        string? ownerSid = null)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId)
+            || profiles is null or { Count: 0 }
+            || Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return;
+        }
+
+        lock (GetIngestLock(trimmedId))
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline))
+            {
+                if (pipeline.IsFinalized)
+                {
+                    return;
+                }
+
+                for (int i = 0; i < profiles.Count; i++)
+                {
+                    if (profiles[i] is not null)
+                    {
+                        pipeline.RecordStaticCapabilityProfile(profiles[i]);
+                    }
+                }
+
+                return;
+            }
+
+            if (_runtime.IsRunning(trimmedId)
+                || _preVerifiedLaunchSignatures.ContainsKey(trimmedId)
+                || TryGetProcessTrustTable(trimmedId, out _))
+            {
+                ProcessTrustTable trustTable = GetOrCreateProcessTrustTable(trimmedId);
+                for (int i = 0; i < profiles.Count; i++)
+                {
+                    if (profiles[i] is not null)
+                    {
+                        trustTable.RecordStaticCapabilityProfile(profiles[i]);
+                    }
+                }
+            }
+        }
+    }
 
     internal Lock GetIngestLock(string sandboxId) =>
         _ingestLocks.GetOrAdd(sandboxId.Trim(), static _ => new Lock());
@@ -103,21 +340,41 @@ internal sealed partial class SandboxTelemetryCoordinator
         string? ownerSid = null)
     {
         string trimmedId = sandboxId.Trim();
+        bool created = false;
         SandboxDetectionPipeline pipeline = _pipelines.GetOrAdd(
             trimmedId,
-            id => new SandboxDetectionPipeline(
-                id,
-                sandboxName ?? id,
-                ownerSid,
-                _rulePackManager,
-                _modelVaultStore,
-                _modelProtocolClients,
-                _neroReportEngine,
-                _logger,
-                processTrustTable: GetOrCreateProcessTrustTable(id),
-                authenticodeVerifier: _authenticodeVerifier));
+            id =>
+            {
+                created = true;
+                return new SandboxDetectionPipeline(
+                    id,
+                    sandboxName ?? id,
+                    ownerSid,
+                    _rulePackManager,
+                    _modelVaultStore,
+                    _modelProtocolClients,
+                    _neroReportEngine,
+                    _logger,
+                    processTrustTable: GetOrCreateProcessTrustTable(id),
+                    authenticodeVerifier: _authenticodeVerifier);
+            });
 
         pipeline.UpdateMetadata(sandboxName, ownerSid);
+        if (created)
+        {
+            List<string>? runningPrefixes = CollectRunningSessionMappedHostPathPrefixes(trimmedId);
+            if (runningPrefixes is { Count: > 0 })
+            {
+                pipeline.SetMappedHostPathPrefixes(runningPrefixes);
+            }
+
+            List<string>? guestMountPrefixes = CollectRunningSessionPlan9GuestMountPoints(trimmedId);
+            if (guestMountPrefixes is { Count: > 0 })
+            {
+                pipeline.SyncPlan9SharePrefixes(guestMountPrefixes);
+            }
+        }
+
         return pipeline;
     }
 
@@ -265,6 +522,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 {
                     db.MergeOfflineArtifacts(sandboxName, diff, scannedAtUtc, ownerSid);
                     pipeline.EnsureHydrated(db);
+                    RecordOfflineStaticProfiles(pipeline, diff);
                     DetectionBatchOutput output = pipeline.EvaluateOfflineDiff(
                         diff,
                         scannedAtUtc,
@@ -574,7 +832,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 analysisRequest,
                 activeDecisionModelName,
                 isUsingOfflineBaseline,
-                JuliusScoringEngine.DefaultDecisionCallBudget),
+                JuliusScoringEngine.DefaultDecisionCallBudget,
+                ResolveCustomRuleById),
             out DetectionAnalysisResponse analysis,
             ownerSid: ownerSid,
             requireWrite: false);
@@ -915,6 +1174,15 @@ internal sealed partial class SandboxTelemetryCoordinator
         {
             LaunchReservedAsyncDecisionBackfill(sandboxId, sandboxName, ownerSid ?? db.OwnerSid, pipeline, reservedPlan);
         }
+
+        if (pipeline.HasPendingSliceWork)
+        {
+            ArmPendingSliceFlushTimerIfNeeded(sandboxId, sandboxName, ownerSid ?? db.OwnerSid, pipeline);
+        }
+        else
+        {
+            DisarmPendingSliceFlushTimer(sandboxId);
+        }
     }
 
     private void EnqueueCoalescedHostNetworkEvent(
@@ -1103,6 +1371,13 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         lock (GetIngestLock(sandboxId))
         {
+            if (Volatile.Read(ref _disposed) != 0
+                || !_hostCoalescers.TryGetValue(sandboxId, out HostFeedCoalescer? currentCoalescer)
+                || !ReferenceEquals(currentCoalescer, coalescer))
+            {
+                return;
+            }
+
             SandboxDetectionPipeline pipeline = GetOrCreatePipeline(sandboxId, sandboxName, ownerSid);
             long maxStorageBytes = Volatile.Read(ref _maxStorageBytes);
             AsyncDecisionDispatchPlan? reservedPlan = null;
@@ -1162,6 +1437,15 @@ internal sealed partial class SandboxTelemetryCoordinator
                     pipeline.ReleaseReservedDecisionDispatchSlot();
                 }
             }
+
+            if (pipeline.HasPendingSliceWork)
+            {
+                ArmPendingSliceFlushTimerIfNeeded(sandboxId, sandboxName, ownerSid, pipeline);
+            }
+            else
+            {
+                DisarmPendingSliceFlushTimer(sandboxId);
+            }
         }
     }
 
@@ -1172,7 +1456,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         int processId,
         uint reason,
         string hostFilePath,
-        MemoryArtifactIngestResult result)
+        MemoryArtifactIngestResult result,
+        StaticCapabilityProfile? staticProfile = null)
     {
         if (!result.IsPe)
         {
@@ -1187,7 +1472,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             SvMemoryPayloadReason.HollowResumeDiff => true,
             SvMemoryPayloadReason.GhostingImage => true,
             SvMemoryPayloadReason.EarlyCascade => true,
-            SvMemoryPayloadReason.RwToRxUnpack => !result.IsDotNet,
+            SvMemoryPayloadReason.RwToRxUnpack => !result.IsDotNet
+                || staticProfile is { HasHighSpecificityMaliciousPrimitive: true },
             SvMemoryPayloadReason.DotNetAssembly => false,
             SvMemoryPayloadReason.AmsiFullScript => false,
             _ => false,
@@ -1198,6 +1484,12 @@ internal sealed partial class SandboxTelemetryCoordinator
             return;
         }
 
+        var detailBuilder = new StringBuilder(256);
+        detailBuilder.Append(string.Create(
+            CultureInfo.InvariantCulture,
+            $"pid={processId}, reason={payloadReason}, sections={result.SectionCount}, is64={result.Is64Bit}, isDotNet={result.IsDotNet}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"));
+        AppendStaticProfileTagsToDetail(detailBuilder, staticProfile);
+
         var signal = new TelemetrySecuritySignal(
             Sequence: 0,
             TimestampUtc: DateTimeOffset.UtcNow,
@@ -1207,15 +1499,158 @@ internal sealed partial class SandboxTelemetryCoordinator
             TrustLevel: TelemetryTrustLevel.HostVerified,
             Score: 85,
             Summary: "Host memory inspection reconstructed an unbacked PE image from guest memory",
-            Detail: string.Create(
-                CultureInfo.InvariantCulture,
-                $"pid={processId}, reason={payloadReason}, sections={result.SectionCount}, is64={result.Is64Bit}, isDotNet={result.IsDotNet}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"),
+            Detail: detailBuilder.ToString(),
             ProcessName: null,
             ProcessId: 0,
             ProcessStartKey: 0,
             Source: TelemetrySource.HostAudit);
 
         EnqueueCoalescedHostSecuritySignal(sandboxId, sandboxName, ownerSid, signal);
+    }
+
+    private void RecordHostMemoryShellcodePrimitivesSignal(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        int processId,
+        uint reason,
+        string hostFilePath,
+        MemoryArtifactIngestResult result,
+        StaticCapabilityProfile? staticProfile)
+    {
+        if (staticProfile is null)
+        {
+            return;
+        }
+
+        SvMemoryPayloadReason payloadReason = (SvMemoryPayloadReason)reason;
+        if (payloadReason == SvMemoryPayloadReason.DotNetAssembly)
+        {
+            return;
+        }
+
+        if (payloadReason == SvMemoryPayloadReason.AmsiFullScript)
+        {
+            if ((staticProfile.StructuralFlags & StaticStructuralAnomalies.ScriptAmsiOrEtwBypass) == 0
+                && (staticProfile.CapabilityBits & StaticCapabilityBits.ScriptAmsiOrEtwBypass) == 0)
+            {
+                return;
+            }
+
+            var amsiDetail = new StringBuilder(256);
+            amsiDetail.Append(string.Create(
+                CultureInfo.InvariantCulture,
+                $"pid={processId}, reason={payloadReason}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"));
+            AppendStaticProfileTagsToDetail(amsiDetail, staticProfile);
+
+            var amsiSignal = new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                SignalCode: "MemoryAmsiScriptAnalysis",
+                Category: "Memory",
+                Severity: TelemetrySignalSeverity.Critical,
+                TrustLevel: TelemetryTrustLevel.HostVerified,
+                Score: 95,
+                Summary: "Host static analysis detected AMSI or ETW bypass primitives in captured script memory",
+                Detail: amsiDetail.ToString(),
+                ProcessName: null,
+                ProcessId: 0,
+                ProcessStartKey: 0,
+                Source: TelemetrySource.HostAudit);
+
+            EnqueueCoalescedHostSecuritySignal(sandboxId, sandboxName, ownerSid, amsiSignal);
+            return;
+        }
+
+        const StaticStructuralAnomalies ShellcodeTier2Mask =
+            StaticStructuralAnomalies.Tier2DirectSyscall
+            | StaticStructuralAnomalies.Tier2PebAccess
+            | StaticStructuralAnomalies.Tier2ApiHashLoop
+            | StaticStructuralAnomalies.Tier2NzxorLoop
+            | StaticStructuralAnomalies.Tier2StackStrings;
+        if ((staticProfile.StructuralFlags & ShellcodeTier2Mask) == 0)
+        {
+            return;
+        }
+
+        var detailBuilder = new StringBuilder(256);
+        detailBuilder.Append(string.Create(
+            CultureInfo.InvariantCulture,
+            $"pid={processId}, reason={payloadReason}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"));
+        AppendStaticProfileTagsToDetail(detailBuilder, staticProfile);
+
+        var signal = new TelemetrySecuritySignal(
+            Sequence: 0,
+            TimestampUtc: DateTimeOffset.UtcNow,
+            SignalCode: "ShellcodeStaticPrimitives",
+            Category: "Memory",
+            Severity: TelemetrySignalSeverity.Critical,
+            TrustLevel: TelemetryTrustLevel.HostVerified,
+            Score: 95,
+            Summary: "Host static disassembly detected shellcode evasion primitives in captured guest memory",
+            Detail: detailBuilder.ToString(),
+            ProcessName: null,
+            ProcessId: 0,
+            ProcessStartKey: 0,
+            Source: TelemetrySource.HostAudit);
+
+        EnqueueCoalescedHostSecuritySignal(sandboxId, sandboxName, ownerSid, signal);
+    }
+
+    private static void AppendStaticProfileTagsToDetail(
+        StringBuilder detailBuilder,
+        StaticCapabilityProfile? staticProfile)
+    {
+        if (staticProfile is null)
+        {
+            return;
+        }
+
+        if (staticProfile.HasHighSpecificityMaliciousPrimitive)
+        {
+            detailBuilder.Append(", high_spec=1");
+        }
+
+        if (staticProfile.StructuralFlags != StaticStructuralAnomalies.None)
+        {
+            string pipeDelimitedFlags = staticProfile.StructuralFlags
+                .ToString()
+                .Replace(", ", "|", StringComparison.Ordinal);
+            detailBuilder.Append(", structuralFlags=").Append(pipeDelimitedFlags);
+        }
+
+        IReadOnlyList<string> capTags = StaticCapabilityProfile.FormatCompactCapabilityTags(
+            staticProfile.CapabilityBits,
+            staticProfile.StructuralFlags,
+            maxTags: 6);
+        if (capTags.Count > 0)
+        {
+            detailBuilder.Append(", caps=");
+            for (int i = 0; i < capTags.Count; i++)
+            {
+                if (i > 0)
+                {
+                    detailBuilder.Append('|');
+                }
+
+                detailBuilder.Append(capTags[i]);
+            }
+        }
+
+        if (staticProfile.AttckIds is { Count: > 0 } attckIds)
+        {
+            int count = Math.Min(attckIds.Count, 6);
+            detailBuilder.Append(", attck=");
+            for (int i = 0; i < count; i++)
+            {
+                if (i > 0)
+                {
+                    detailBuilder.Append('|');
+                }
+
+                detailBuilder.Append(attckIds[i]);
+            }
+        }
     }
 
     private StopDetectionFinalizationPlan FinalizeDetectionOnPersistentStopLocked(
@@ -1328,8 +1763,15 @@ internal sealed partial class SandboxTelemetryCoordinator
     {
         try
         {
+            string effectiveLanguage = SandvisorLocalizer.EffectiveLanguage;
             DetectionAnalysisResponse analysis = db.GetDetectionAnalysis(
-                new DetectionAnalysisRequest(db.SandboxId, null, MaxSlices: 64, MaxFindings: 128));
+                new DetectionAnalysisRequest(
+                    db.SandboxId,
+                    null,
+                    MaxSlices: 64,
+                    MaxFindings: 128,
+                    LanguageCode: effectiveLanguage),
+                customRuleResolver: ResolveCustomRuleById);
             if (!analysis.HasData)
             {
                 return;
@@ -1377,7 +1819,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 SandboxName: db.SandboxName,
                 BootSeq: analysis.BootSeq,
                 ReportKind: reportKind,
-                LanguageCode: SandvisorLocalizer.EffectiveLanguage,
+                LanguageCode: effectiveLanguage,
                 StrictRedaction: true,
                 FinalSafetyScore: finalScore,
                 LowestSafetyScore: lowestScore,
@@ -1392,7 +1834,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 Kpi: kpi,
                 Findings: analysis.Findings,
                 AttckHits: analysis.AttckHits,
-                RecentSlices: analysis.Slices);
+                RecentSlices: analysis.Slices,
+                StaticProfiles: pipeline.GetStaticProfileHighlights());
 
             NeroReportOutput output = NeroReportEngine.BuildDeterministicFallbackReport(
                 neroInput,
@@ -1420,7 +1863,6 @@ internal sealed partial class SandboxTelemetryCoordinator
                 RecommendedActions: output.RecommendedActions);
 
             _ = db.SaveDetectionReport(reportDto);
-            _ = pipeline;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -1559,6 +2001,15 @@ internal sealed partial class SandboxTelemetryCoordinator
             LogLifecycleReportGenerationWarning(_logger, sandboxId, reportKind, ex);
         }
 
+        if (mappedHostPathPrefixes is { Count: > 0 })
+        {
+            pipeline.SetMappedHostPathPrefixes(mappedHostPathPrefixes);
+        }
+
+        string effectiveReportLanguage = !string.IsNullOrWhiteSpace(languageCode)
+            ? languageCode.Trim()
+            : SandvisorLocalizer.EffectiveLanguage;
+
         return await pipeline.GenerateReportAsync(
             readSnapshot: () =>
             {
@@ -1569,7 +2020,13 @@ internal sealed partial class SandboxTelemetryCoordinator
                     preOpenGuard: null,
                     db => (
                         Analysis: db.GetDetectionAnalysis(
-                            new DetectionAnalysisRequest(sandboxId, requestedBootSeq, MaxSlices: 64, MaxFindings: 128)),
+                            new DetectionAnalysisRequest(
+                                sandboxId,
+                                requestedBootSeq,
+                                MaxSlices: 64,
+                                MaxFindings: 128,
+                                LanguageCode: effectiveReportLanguage),
+                            customRuleResolver: ResolveCustomRuleById),
                         Summary: db.GetSummary(
                             sandboxName,
                             isRunning: reportKind == DetectionReportKind.InterimSnapshot,
@@ -1747,18 +2204,390 @@ internal sealed partial class SandboxTelemetryCoordinator
         return (true, false, null, null, null);
     }
 
-    private void ClearDetectionRuntimeState(string sandboxId)
+    private void ArmPendingSliceFlushTimerIfNeeded(
+        string sandboxId,
+        string? sandboxName,
+        string? ownerSid,
+        SandboxDetectionPipeline pipeline)
     {
-        if (_hostCoalescers.TryRemove(sandboxId, out HostFeedCoalescer? coalescer))
+        if (Volatile.Read(ref _disposed) != 0
+            || pipeline.IsFinalized
+            || !pipeline.HasPendingSliceWork)
         {
-            coalescer.Dispose();
+            return;
         }
 
+        string trimmedId = sandboxId.Trim();
+        PendingSliceFlushSlot slot = _pendingSliceFlushTimers.GetOrAdd(
+            trimmedId,
+            static _ => new PendingSliceFlushSlot());
+        Timer? timerToArm = null;
+
+        lock (slot.SyncRoot)
+        {
+            if (slot.Disposed)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(sandboxName))
+            {
+                slot.LastSandboxName = sandboxName;
+            }
+
+            if (!string.IsNullOrWhiteSpace(ownerSid))
+            {
+                slot.LastOwnerSid = ownerSid;
+            }
+
+            if (slot.Armed)
+            {
+                return;
+            }
+
+            slot.Armed = true;
+            slot.Timer ??= new Timer(
+                static state =>
+                {
+                    (SandboxTelemetryCoordinator coord, string id) = ((SandboxTelemetryCoordinator, string))state!;
+                    coord.FlushPendingSliceIfDueCallback(id);
+                },
+                (this, trimmedId),
+                Timeout.Infinite,
+                Timeout.Infinite);
+            timerToArm = slot.Timer;
+        }
+
+        if (timerToArm is not null)
+        {
+            try
+            {
+                timerToArm.Change(PendingSliceFlushDelayMs, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private void DisarmPendingSliceFlushTimer(string sandboxId)
+    {
+        if (!_pendingSliceFlushTimers.TryGetValue(sandboxId.Trim(), out PendingSliceFlushSlot? slot))
+        {
+            return;
+        }
+
+        lock (slot.SyncRoot)
+        {
+            if (slot.Disposed || !slot.Armed)
+            {
+                return;
+            }
+
+            slot.Armed = false;
+            try
+            {
+                slot.Timer?.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private void FlushPendingSliceIfDueCallback(string sandboxId)
+    {
+        if (Volatile.Read(ref _disposed) != 0
+            || !_pendingSliceFlushTimers.TryGetValue(sandboxId, out PendingSliceFlushSlot? slot))
+        {
+            return;
+        }
+
+        string? sandboxName;
+        string? ownerSid;
+        lock (slot.SyncRoot)
+        {
+            if (slot.Disposed)
+            {
+                return;
+            }
+
+            slot.Armed = false;
+            sandboxName = slot.LastSandboxName;
+            ownerSid = slot.LastOwnerSid;
+        }
+
+        if (!HasSufficientTelemetryDiskSpace())
+        {
+            return;
+        }
+
+        // Preserve strict global lock order: _ingestLock -> SandboxDbSlot.SyncRoot.
         lock (GetIngestLock(sandboxId))
         {
+            if (Volatile.Read(ref _disposed) != 0
+                || !_pipelines.TryGetValue(sandboxId, out SandboxDetectionPipeline? pipeline))
+            {
+                return;
+            }
+
+            if (pipeline.IsFinalized || !pipeline.HasPendingSliceWork)
+            {
+                return;
+            }
+
+            AsyncDecisionDispatchPlan? reservedPlan = null;
+            DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+
+            bool ranWithExistingDb = TryExecuteWithDatabase(
+                sandboxId,
+                fallbackName: sandboxName,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db =>
+                {
+                    pipeline.EnsureHydrated(db);
+                    DetectionBatchOutput? output = null;
+                    if (!pipeline.TryFlushPendingSliceIfDue(nowUtc, out output)
+                        || output is null)
+                    {
+                        return false;
+                    }
+
+                    pipeline.PersistBatchOutput(db, output);
+                    if (output.AsyncDecisionPlan is not null
+                        && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                    {
+                        db.SaveDetectionSessionState(dispatchState!);
+                        reservedPlan = output.AsyncDecisionPlan;
+                    }
+
+                    return true;
+                },
+                out bool flushedExistingDb,
+                ownerSid: ownerSid);
+
+            DetectionBatchOutput? hostOnlyOutput = null;
+            if (!ranWithExistingDb
+                && _runtime.IsRunning(sandboxId)
+                && pipeline.TryFlushPendingSliceIfDue(nowUtc, out hostOnlyOutput)
+                && hostOnlyOutput is not null)
+            {
+                DetectionBatchOutput capturedHostOnlyOutput = hostOnlyOutput;
+                bool persistedHostOnly = TryExecuteWithDatabase(
+                    sandboxId,
+                    fallbackName: sandboxName,
+                    createIfMissing: true,
+                    preOpenGuard: () => _runtime.IsRunning(sandboxId),
+                    db =>
+                    {
+                        pipeline.PersistBatchOutput(db, capturedHostOnlyOutput);
+                        if (capturedHostOnlyOutput.AsyncDecisionPlan is not null
+                            && pipeline.TryReserveDecisionDispatch(capturedHostOnlyOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
+                        {
+                            db.SaveDetectionSessionState(dispatchState!);
+                            reservedPlan = capturedHostOnlyOutput.AsyncDecisionPlan;
+                        }
+
+                        return true;
+                    },
+                    out _,
+                    ownerSid: ownerSid);
+
+                if (reservedPlan is not null && !persistedHostOnly)
+                {
+                    pipeline.ReleaseReservedDecisionDispatchSlot();
+                    reservedPlan = null;
+                }
+            }
+            else if (reservedPlan is not null && (!ranWithExistingDb || !flushedExistingDb))
+            {
+                pipeline.ReleaseReservedDecisionDispatchSlot();
+                reservedPlan = null;
+            }
+
+            if (reservedPlan is not null)
+            {
+                LaunchReservedAsyncDecisionBackfill(sandboxId, sandboxName ?? sandboxId, ownerSid, pipeline, reservedPlan);
+            }
+
+            if (!pipeline.IsFinalized && pipeline.HasPendingSliceWork)
+            {
+                ArmPendingSliceFlushTimerIfNeeded(sandboxId, sandboxName, ownerSid, pipeline);
+            }
+        }
+    }
+
+    private OpenRule? ResolveCustomRuleById(string ruleId)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId))
+        {
+            return null;
+        }
+
+        IReadOnlyList<OpenRuleSet> sets = _rulePackManager.GetActiveRuleSets();
+        for (int s = 0; s < sets.Count; s++)
+        {
+            OpenRuleSet ruleSet = sets[s];
+            if (ruleSet.Layer != Sandvisor.Matcher.OpenRules.AstaRuleLayer.Custom)
+            {
+                continue;
+            }
+
+            IReadOnlyList<OpenRule> rules = ruleSet.Rules;
+            for (int r = 0; r < rules.Count; r++)
+            {
+                if (string.Equals(rules[r].Id, ruleId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return rules[r];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static void RecordOfflineStaticProfiles(
+        SandboxDetectionPipeline pipeline,
+        OfflineDiffResult diff)
+    {
+        if (diff.OfflineStaticProfilesByPath is not { Count: > 0 } profiles)
+        {
+            return;
+        }
+
+        foreach (KeyValuePair<string, StaticCapabilityProfile> pair in profiles)
+        {
+            if (pair.Value is null)
+            {
+                continue;
+            }
+
+            StaticCapabilityProfile bound = string.IsNullOrWhiteSpace(pair.Key)
+                ? pair.Value
+                : pair.Value with { GuestPathOrArtifactRef = pair.Key.Trim() };
+            pipeline.RecordStaticCapabilityProfile(bound);
+        }
+    }
+
+    private List<string>? CollectRunningSessionMappedHostPathPrefixes(string sandboxId)
+    {
+        if (!_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
+            || runningSession is null)
+        {
+            return null;
+        }
+
+        List<string>? prefixes = null;
+        void AddPrefix(string? rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                return;
+            }
+
+            prefixes ??= [];
+            if (!prefixes.Contains(rawPath, StringComparer.OrdinalIgnoreCase))
+            {
+                prefixes.Add(rawPath);
+            }
+        }
+
+        RunningSandboxInfo runningInfo = runningSession.ToRunningInfo();
+        if (runningInfo.ActiveSharedFolders is { Count: > 0 } activeFolders)
+        {
+            for (int i = 0; i < activeFolders.Count; i++)
+            {
+                AddPrefix(activeFolders[i].HostPath);
+            }
+        }
+
+        if (runningInfo.ActiveSessionMounts is { Count: > 0 } activeMounts)
+        {
+            for (int i = 0; i < activeMounts.Count; i++)
+            {
+                AddPrefix(activeMounts[i].HostPath);
+            }
+        }
+
+        IReadOnlyList<ActiveVirtualPlan9Mount> virtualMounts = runningSession.GetVirtualPlan9MountsSnapshot();
+        for (int i = 0; i < virtualMounts.Count; i++)
+        {
+            AddPrefix(virtualMounts[i].HostPath);
+            AddPrefix(virtualMounts[i].ConfiguredHostPath);
+        }
+
+        return prefixes;
+    }
+
+    private List<string>? CollectRunningSessionPlan9GuestMountPoints(string sandboxId)
+    {
+        if (!_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
+            || runningSession is null)
+        {
+            return null;
+        }
+
+        List<string>? guestMounts = null;
+        void AddMount(string? rawMount)
+        {
+            if (string.IsNullOrWhiteSpace(rawMount))
+            {
+                return;
+            }
+
+            guestMounts ??= [];
+            if (!guestMounts.Contains(rawMount, StringComparer.OrdinalIgnoreCase))
+            {
+                guestMounts.Add(rawMount);
+            }
+        }
+
+        RunningSandboxInfo runningInfo = runningSession.ToRunningInfo();
+        if (runningInfo.ActiveSharedFolders is { Count: > 0 } activeFolders)
+        {
+            for (int i = 0; i < activeFolders.Count; i++)
+            {
+                AddMount(activeFolders[i].GuestMountPath);
+            }
+        }
+
+        if (runningInfo.ActiveSessionMounts is { Count: > 0 } activeMounts)
+        {
+            for (int i = 0; i < activeMounts.Count; i++)
+            {
+                AddMount(activeMounts[i].GuestMountPath);
+            }
+        }
+
+        IReadOnlyList<ActiveVirtualPlan9Mount> virtualMounts = runningSession.GetVirtualPlan9MountsSnapshot();
+        for (int i = 0; i < virtualMounts.Count; i++)
+        {
+            AddMount(virtualMounts[i].GuestMountPoint);
+        }
+
+        return guestMounts;
+    }
+
+    private void ClearDetectionRuntimeState(string sandboxId)
+    {
+        lock (GetIngestLock(sandboxId))
+        {
+            if (_hostCoalescers.TryRemove(sandboxId, out HostFeedCoalescer? coalescer))
+            {
+                coalescer.Dispose();
+            }
+
             if (_pipelines.TryRemove(sandboxId, out SandboxDetectionPipeline? removed))
             {
                 removed.MarkFinalized();
+            }
+
+            // Dispose and remove the pending slice flush timer INSIDE GetIngestLock after
+            // pipeline finalization so concurrent ingest/HCN threads cannot re-arm an orphaned timer.
+            if (_pendingSliceFlushTimers.TryRemove(sandboxId, out PendingSliceFlushSlot? flushSlot))
+            {
+                flushSlot.Dispose();
             }
         }
     }
@@ -1779,6 +2608,13 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         _hostCoalescers.Clear();
+
+        foreach (PendingSliceFlushSlot flushSlot in _pendingSliceFlushTimers.Values)
+        {
+            flushSlot.Dispose();
+        }
+
+        _pendingSliceFlushTimers.Clear();
         _pipelines.Clear();
         _preVerifiedLaunchSignatures.Clear();
         _processTrustTables.Clear();

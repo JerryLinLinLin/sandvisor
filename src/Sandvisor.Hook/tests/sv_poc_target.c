@@ -57,6 +57,20 @@ typedef struct TargetSystemFirmwareTableInfo {
 } TargetSystemFirmwareTableInfo;
 
 typedef int(WINAPI* TargetGetSystemMetricsFn)(int index);
+typedef NTSTATUS(NTAPI* TargetNtUnloadDriverFn)(PUNICODE_STRING driver_service_name);
+typedef BOOL(WINAPI* TargetCreateProcessWithTokenWFn)(
+    HANDLE token, DWORD logon_flags, LPCWSTR app_name, LPWSTR cmd_line, DWORD creation_flags,
+    LPVOID env, LPCWSTR current_dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi);
+typedef HRESULT(WINAPI* TargetUrlDownloadToFileAFn)(PVOID caller, LPCSTR url, LPCSTR file_name,
+                                                    DWORD reserved, PVOID callback);
+typedef PVOID(WINAPI* TargetInternetOpenAFn)(LPCSTR agent, DWORD access_type, LPCSTR proxy,
+                                             LPCSTR proxy_bypass, DWORD flags);
+typedef PVOID(WINAPI* TargetInternetConnectAFn)(PVOID h_internet, LPCSTR server_name,
+                                                WORD server_port, LPCSTR username, LPCSTR password,
+                                                DWORD service, DWORD flags, DWORD_PTR context);
+typedef BOOL(WINAPI* TargetHttpSendRequestAFn)(PVOID h_request, LPCSTR headers, DWORD headers_len,
+                                               LPVOID optional, DWORD optional_len);
+typedef BOOL(WINAPI* TargetInternetCloseHandleFn)(PVOID h_internet);
 
 // Dynamic bcrypt.dll function pointers (loaded via LoadLibraryW to test dynamic hooking).
 typedef NTSTATUS(WINAPI* TargetBCryptOpenAlgFn)(PVOID* ph_alg, LPCWSTR alg_id, LPCWSTR impl,
@@ -647,9 +661,155 @@ static int RunDontResolveProbeMode(const wchar_t* dll_path) {
   return 0;
 }
 
+static LONG CALLBACK BenignVehProbeHandler(PEXCEPTION_POINTERS info) {
+  (void)info;
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LRESULT CALLBACK BenignGetMsgHookProc(int code, WPARAM wparam, LPARAM lparam) {
+  return CallNextHookEx(NULL, code, wparam, lparam);
+}
+
+static int RunV4HooksProbeMode(void) {
+  // 1. RtlAddVectoredExceptionHandler: benign app-backed handler + unbacked shellcode handler.
+  PVOID veh_app = AddVectoredExceptionHandler(1u, BenignVehProbeHandler);
+  if (veh_app != NULL) {
+    (void)RemoveVectoredExceptionHandler(veh_app);
+  }
+
+  uint8_t* unbacked_veh =
+      (uint8_t*)VirtualAlloc(NULL, 4096u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (unbacked_veh != NULL) {
+    // Benign stub (xor eax, eax; ret) - registered and immediately removed, never invoked.
+    unbacked_veh[0] = 0x33u;
+    unbacked_veh[1] = 0xC0u;
+    unbacked_veh[2] = 0xC3u;
+    DWORD old_prot = 0u;
+    if (VirtualProtect(unbacked_veh, 4096u, PAGE_EXECUTE_READ, &old_prot)) {
+      PVOID veh_unbacked =
+          AddVectoredExceptionHandler(1u, (PVECTORED_EXCEPTION_HANDLER)unbacked_veh);
+      if (veh_unbacked != NULL) {
+        (void)RemoveVectoredExceptionHandler(veh_unbacked);
+      }
+      (void)VirtualProtect(unbacked_veh, 4096u, PAGE_READWRITE, &old_prot);
+    }
+    VirtualFree(unbacked_veh, 0u, MEM_RELEASE);
+  }
+
+  // 2. NtUnloadDriver: safe non-existent service path + bad-pointer SEH recovery probe.
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  if (ntdll != NULL) {
+    TargetNtUnloadDriverFn fn_unload =
+        (TargetNtUnloadDriverFn)(void*)GetProcAddress(ntdll, "NtUnloadDriver");
+    if (fn_unload != NULL) {
+      const wchar_t* drv_path =
+          L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\SvNoSuchDriverProbe";
+      UNICODE_STRING drv_us = {0};
+      drv_us.Buffer = (PWSTR)drv_path;
+      drv_us.Length = (USHORT)(wcslen(drv_path) * sizeof(wchar_t));
+      drv_us.MaximumLength = (USHORT)(drv_us.Length + sizeof(wchar_t));
+      (void)fn_unload(&drv_us);
+      (void)fn_unload((PUNICODE_STRING)(uintptr_t)0x1234u);
+    }
+  }
+
+  // 3. NtDuplicateToken (via DuplicateTokenEx with SecurityImpersonation) +
+  // 4. SetThreadToken (Pass-1 kernelbase.dll): apply duplicated non-NULL impersonation token
+  //    (matching HookSetThreadToken's non-NULL filter), then cleanly revert to self.
+  HANDLE h_tok = NULL;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &h_tok) &&
+      h_tok != NULL) {
+    HANDLE h_dup = NULL;
+    if (DuplicateTokenEx(h_tok, TOKEN_IMPERSONATE | TOKEN_QUERY, NULL, SecurityImpersonation,
+                         TokenImpersonation, &h_dup) &&
+        h_dup != NULL) {
+      HANDLE cur_thread = GetCurrentThread();
+      (void)SetThreadToken(NULL, h_dup);
+      (void)SetThreadToken(&cur_thread, h_dup);
+      (void)SetThreadToken(NULL, NULL);
+      CloseHandle(h_dup);
+    }
+    CloseHandle(h_tok);
+  }
+
+  // 5. CreateProcessWithTokenW (advapi32.dll): NULL token fails immediately with no side effects.
+  HMODULE advapi32 = LoadLibraryW(L"advapi32.dll");
+  if (advapi32 != NULL) {
+    TargetCreateProcessWithTokenWFn fn_cpwt =
+        (TargetCreateProcessWithTokenWFn)(void*)GetProcAddress(advapi32, "CreateProcessWithTokenW");
+    if (fn_cpwt != NULL) {
+      STARTUPINFOW si = {0};
+      si.cb = sizeof(si);
+      PROCESS_INFORMATION pi = {0};
+      wchar_t cmd_buf[] = L"\"C:\\NonExistent\\sv_cpwt_probe.exe\" --probe";
+      (void)fn_cpwt(NULL, 1u /* LOGON_WITH_PROFILE */, L"C:\\NonExistent\\sv_cpwt_probe.exe",
+                    cmd_buf, 0u, NULL, NULL, &si, &pi);
+    }
+  }
+
+  // 6. SetWindowsHookExA (user32.dll): thread-local WH_GETMESSAGE immediately unhooked.
+  HHOOK hh = SetWindowsHookExA(WH_GETMESSAGE, BenignGetMsgHookProc, NULL, GetCurrentThreadId());
+  if (hh != NULL) {
+    (void)UnhookWindowsHookEx(hh);
+  }
+
+  // 7. CreateServiceA (Pass-1 sechost.dll): NULL SCM handle fails immediately with zero mutation.
+  SC_HANDLE h_svc = CreateServiceA(NULL, "SvProbeServiceA", "SvProbeServiceA", SERVICE_ALL_ACCESS,
+                                   SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                                   SERVICE_ERROR_NORMAL, "C:\\NonExistent\\sv_svc_probe.exe", NULL,
+                                   NULL, NULL, NULL, NULL);
+  if (h_svc != NULL) {
+    CloseServiceHandle(h_svc);
+  }
+
+  // 8. URLDownloadToFileA (urlmon.dll): invalid scheme fails locally with zero network/file I/O.
+  HMODULE urlmon = LoadLibraryW(L"urlmon.dll");
+  if (urlmon != NULL) {
+    TargetUrlDownloadToFileAFn fn_url =
+        (TargetUrlDownloadToFileAFn)(void*)GetProcAddress(urlmon, "URLDownloadToFileA");
+    if (fn_url != NULL) {
+      (void)fn_url(NULL, "invalid://sv-probe.invalid/payload.bin",
+                   "C:\\NonExistent\\sv_dl_probe.bin", 0u, NULL);
+    }
+  }
+
+  // 9 & 10. InternetConnectA + HttpSendRequestA (wininet.dll): zero network packets sent.
+  HMODULE wininet = LoadLibraryW(L"wininet.dll");
+  if (wininet != NULL) {
+    TargetInternetOpenAFn fn_open =
+        (TargetInternetOpenAFn)(void*)GetProcAddress(wininet, "InternetOpenA");
+    TargetInternetConnectAFn fn_conn =
+        (TargetInternetConnectAFn)(void*)GetProcAddress(wininet, "InternetConnectA");
+    TargetHttpSendRequestAFn fn_send =
+        (TargetHttpSendRequestAFn)(void*)GetProcAddress(wininet, "HttpSendRequestA");
+    TargetInternetCloseHandleFn fn_close =
+        (TargetInternetCloseHandleFn)(void*)GetProcAddress(wininet, "InternetCloseHandle");
+    if (fn_open != NULL && fn_conn != NULL && fn_send != NULL && fn_close != NULL) {
+      PVOID h_inet = fn_open("SvProbeAgent/1.0", 1u /* INTERNET_OPEN_TYPE_DIRECT */, NULL, NULL,
+                             0u);
+      if (h_inet != NULL) {
+        PVOID h_conn = fn_conn(h_inet, "sv-probe.invalid", 8443u, NULL, NULL,
+                               3u /* INTERNET_SERVICE_HTTP */, 0u, 0u);
+        char body[] = "body=test";
+        (void)fn_send(NULL, "X-Sv-Probe: 1\r\n", (DWORD)-1L, body, 9u);
+        if (h_conn != NULL) {
+          (void)fn_close(h_conn);
+        }
+        (void)fn_close(h_inet);
+      }
+    }
+  }
+
+  printf("[TARGET pid=%lu arch=%u] V4_HOOKS_PROBE_OK\n", (unsigned long)GetCurrentProcessId(),
+         (unsigned)(sizeof(void*) * 8u));
+  fflush(stdout);
+  return 0;
+}
+
 int wmain(int argc, wchar_t* argv[]) {
   bool is_grandchild = false;
   bool quick_mode = false;
+  bool v4_hooks_mode = false;
   const wchar_t* stealth_hook_dll = NULL;
   const wchar_t* load_probe_dll = NULL;
   const wchar_t* dont_resolve_probe_dll = NULL;
@@ -659,6 +819,8 @@ int wmain(int argc, wchar_t* argv[]) {
       is_grandchild = true;
     } else if (wcscmp(argv[i], L"--quick") == 0) {
       quick_mode = true;
+    } else if (wcscmp(argv[i], L"--v4-hooks") == 0) {
+      v4_hooks_mode = true;
     } else if (wcscmp(argv[i], L"--stealth-probe") == 0 && (i + 1) < argc) {
       stealth_hook_dll = argv[++i];
     } else if (wcscmp(argv[i], L"--load-probe") == 0 && (i + 1) < argc) {
@@ -672,6 +834,9 @@ int wmain(int argc, wchar_t* argv[]) {
 
   if (is_grandchild) {
     return RunGrandchildMode();
+  }
+  if (v4_hooks_mode) {
+    return RunV4HooksProbeMode();
   }
   if (load_probe_dll != NULL) {
     return RunLoadProbeMode(load_probe_dll);

@@ -60,6 +60,18 @@
       ]
     },
     {
+      "id": "0x0B06",
+      "symbol": "SetWindowsHookExA",
+      "api_name": "SetWindowsHookExA",
+      "module": "user32.dll",
+      "category": "Input",
+      "params": [
+        { "slot": 0, "label": "hookType", "wire_type": "I32", "format": "enum:WINDOWS_HOOK_TYPE" },
+        { "slot": 1, "label": "threadId", "wire_type": "U32" },
+        { "slot": 2, "label": "proc", "wire_type": "Ptr" }
+      ]
+    },
+    {
       "id": "0x0C01",
       "symbol": "OpenSCManagerW",
       "api_name": "OpenSCManagerW",
@@ -190,6 +202,32 @@
         { "slot": 0, "label": "app", "wire_type": "Utf8" },
         { "slot": 1, "label": "cmdLine", "wire_type": "Utf8" },
         { "slot": 2, "label": "creationFlags", "wire_type": "U32", "format": "hex" }
+      ]
+    },
+    {
+      "id": "0x0C0D",
+      "symbol": "CreateProcessWithTokenW",
+      "api_name": "CreateProcessWithTokenW",
+      "module": "advapi32.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "app", "wire_type": "Utf8" },
+        { "slot": 1, "label": "cmdLine", "wire_type": "Utf8" },
+        { "slot": 2, "label": "logonFlags", "wire_type": "U32", "format": "hex" },
+        { "slot": 3, "label": "creationFlags", "wire_type": "U32", "format": "hex" },
+        { "slot": 4, "label": "token", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0C0E",
+      "symbol": "CreateServiceA",
+      "api_name": "CreateServiceA",
+      "module": "sechost.dll",
+      "category": "Service",
+      "params": [
+        { "slot": 0, "label": "service", "wire_type": "Utf8" },
+        { "slot": 1, "label": "binaryPath", "wire_type": "Utf8" },
+        { "slot": 2, "label": "startType", "wire_type": "U32", "format": "enum:SERVICE_START_TYPE" }
       ]
     }
   ]

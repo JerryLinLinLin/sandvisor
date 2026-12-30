@@ -91,7 +91,8 @@
       "category": "Memory",
       "params": [
         { "slot": 0, "label": "target", "wire_type": "HandlePid" },
-        { "slot": 1, "label": "base", "wire_type": "Ptr" }
+        { "slot": 1, "label": "base", "wire_type": "Ptr" },
+        { "slot": 2, "label": "isImage", "wire_type": "U32", "format": "bool" }
       ]
     },
     {

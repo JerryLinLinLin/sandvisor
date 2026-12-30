@@ -722,7 +722,9 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 "GENERATEREPORT" =>
                     await _telemetryCoordinator.HandleGenerateReportAsync(requestId, request.DetectionReport, caller, cancellationToken).ConfigureAwait(false),
                 "LISTRULEPACKS" =>
-                    _rulePackManager.HandleListRulePacks(requestId),
+                    _telemetryCoordinator.HandleListRulePacks(requestId, request.ClientLanguage),
+                "GETRULEPACKPREVIEW" =>
+                    _telemetryCoordinator.HandleGetRulePackPreview(requestId, request.RulePackPreview),
                 "TOGGLERULEPACK" => isAdmin
                     ? _rulePackManager.HandleToggleRulePack(requestId, request.ToggleRulePack)
                     : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
@@ -1637,6 +1639,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "GETDETECTIONANALYSIS"
             or "GETDETECTIONREPORT"
             or "LISTRULEPACKS"
+            or "GETRULEPACKPREVIEW"
             or "LISTMODELPROFILES"
             or "GETUSERAIPREFERENCES"
             or "ENUMERATEHOSTADAPTERS"

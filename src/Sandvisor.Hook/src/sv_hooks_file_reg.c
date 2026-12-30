@@ -47,13 +47,16 @@ _Static_assert(offsetof(SvCopyFile2ExtParamsPrefix, progress_routine) ==
 enum {
   kSvFsctlLockVolume = 0x00090018u,
   kSvFsctlDismountVolume = 0x00090020u,
+  kSvFsctlAllowExtendedDasdIo = 0x00090083u,
   kSvFsctlSetSparse = 0x000900C4u,
   kSvFsctlDeleteUsnJournal = 0x000900F8u,
+  kSvFsctlPipeImpersonate = 0x0011001Cu,
 };
 
 static bool IsSuspiciousFsctl(_In_ ULONG code) {
   return code == kSvFsctlDeleteUsnJournal || code == kSvFsctlLockVolume ||
-         code == kSvFsctlDismountVolume || code == kSvFsctlSetSparse;
+         code == kSvFsctlDismountVolume || code == kSvFsctlAllowExtendedDasdIo ||
+         code == kSvFsctlSetSparse || code == kSvFsctlPipeImpersonate;
 }
 
 __declspec(noinline) static bool IsCallbackUnbackedExec(_In_opt_ const void* addr) {
@@ -216,6 +219,10 @@ typedef HRESULT(WINAPI* SvUrlDownloadToFileWFn)(_In_opt_ PVOID caller, _In_ LPCW
                                                 _In_opt_ LPCWSTR file_name, _In_ DWORD reserved,
                                                 _In_opt_ PVOID callback);
 
+typedef HRESULT(WINAPI* SvUrlDownloadToFileAFn)(_In_opt_ PVOID caller, _In_ LPCSTR url,
+                                                _In_opt_ LPCSTR file_name, _In_ DWORD reserved,
+                                                _In_opt_ PVOID callback);
+
 typedef BOOL(WINAPI* SvShGetSpecialFolderPathWFn)(_In_opt_ HWND hwnd, _Out_ LPWSTR path,
                                                   _In_ int csidl, _In_ BOOL create);
 
@@ -281,6 +288,7 @@ static void* g_orig_get_module_handle_w = NULL;
 static void* g_orig_get_proc_address = NULL;
 static void* g_orig_shell_execute_ex_w = NULL;
 static void* g_orig_url_download_to_file_w = NULL;
+static void* g_orig_url_download_to_file_a = NULL;
 static void* g_orig_sh_get_special_folder_w = NULL;
 static void* g_orig_nt_create_transaction = NULL;
 static void* g_orig_nt_rollback_transaction = NULL;
@@ -1144,6 +1152,28 @@ static HRESULT WINAPI HookUrlDownloadToFileW(_In_opt_ PVOID caller_unk, _In_ LPC
   return hr;
 }
 
+static HRESULT WINAPI HookUrlDownloadToFileA(_In_opt_ PVOID caller_unk, _In_ LPCSTR url,
+                                             _In_opt_ LPCSTR file_name, _In_ DWORD reserved,
+                                             _In_opt_ PVOID callback) {
+  SvUrlDownloadToFileAFn orig = (SvUrlDownloadToFileAFn)g_orig_url_download_to_file_a;
+  const void* ret_addr = _ReturnAddress();
+  const HRESULT hr = orig(caller_unk, url, file_name, reserved, callback);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddAnsiString(&tlv, 0u, url, 224u);
+    (void)SvTlvAddAnsiString(&tlv, 1u, file_name, 192u);
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    SvHookPublishTlvWithCaller(kSvApiUrlDownloadToFileA, kSvApiCatNetwork, 0u, (int32_t)hr, &caller,
+                               0u, &tlv);
+    SvReentrancyLeave(slot);
+  }
+  return hr;
+}
+
 static BOOL WINAPI HookShGetSpecialFolderPathW(_In_opt_ HWND hwnd, _Out_ LPWSTR path,
                                                _In_ int csidl, _In_ BOOL create) {
   SvShGetSpecialFolderPathWFn orig = (SvShGetSpecialFolderPathWFn)g_orig_sh_get_special_folder_w;
@@ -1516,6 +1546,8 @@ static const SvHookSpec kSvFileRegShell32Specs[] = {
 static const SvHookSpec kSvFileRegUrlmonSpecs[] = {
     {"URLDownloadToFileW", "urlmon!URLDownloadToFileW", (void*)HookUrlDownloadToFileW,
      &g_orig_url_download_to_file_w, false},
+    {"URLDownloadToFileA", "urlmon!URLDownloadToFileA", (void*)HookUrlDownloadToFileA,
+     &g_orig_url_download_to_file_a, false},
 };
 
 _Use_decl_annotations_ void SvHooksFileRegGetSpecs(SvModuleId mod_id, const SvHookSpec** out_specs,

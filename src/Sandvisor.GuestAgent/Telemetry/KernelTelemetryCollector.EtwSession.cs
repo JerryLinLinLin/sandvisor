@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -62,6 +63,7 @@ public sealed partial class KernelTelemetryCollector
     private const int CriticalRingCapacityBytes = 4 * 1024 * 1024;
     private const int SysProcRingCapacityBytes = 4 * 1024 * 1024;
     private const int BulkRingCapacityBytes = 16 * 1024 * 1024;
+    private const int BulkRingMaxPayloadBytes = 65_535;
     private const int WatchdogRingCapacityBytes = 256 * 1024;
 
     private const ulong KeywordKernelProcess = 0x10ul | 0x20ul; // Process + Thread
@@ -87,9 +89,16 @@ public sealed partial class KernelTelemetryCollector
     private const ulong KeywordAppModelRuntimeProcess = 0x1ul;
     private const ulong KeywordAuditApiCallsAll = 0ul;
     private const ulong KeywordSystemProcessGeneral = 0x1ul;
+    private const ulong KeywordSystemProcessLoader = 0x1000ul; // SYSTEM_PROCESS_KW_LOADER
+    private const ulong KeywordSystemProcessCombined = KeywordSystemProcessGeneral | KeywordSystemProcessLoader;
     private const ulong KeywordEventTracingWatchdog = 0x10ul | 0x20ul; // ETW_KEYWORD_SESSION | ETW_KEYWORD_PROVIDER
     // User-Mode Runtime ETW (NOT Kernel ETW): Microsoft-Windows-DotNETRuntime LoaderKeyword (0x8).
     private const ulong KeywordDotNetRuntimeLoader = 0x8ul;
+    private const ulong KeywordPowerShellAll = 0ul;
+    private const ulong KeywordAmsiAll = 0ul;
+    private const ulong KeywordBitsClientAll = 0ul;
+    // Microsoft-Windows-TCPIP: bit 0x8 (TcpBindEndpointComplete EID 1008) | bit 0x400000000 (TcpConnectTcbFailedRoute/Failure EID 1021/1034).
+    private const ulong KeywordTcpipBindAndConnectFail = 0x0000_0004_0000_0008ul;
 
     private const uint RegCreatedNewKeyDisposition = 1u;
     private const uint MemCommitState = 0x1000u;
@@ -112,25 +121,36 @@ public sealed partial class KernelTelemetryCollector
     private static readonly Guid s_kernelAuditApiCallsProviderId = new("E02A841C-75A3-4FA7-AFC8-AE09CF9B7F23");
     private static readonly Guid s_systemProcessProviderId = new("151F55DC-467D-471F-83B5-5F889D46FF66");
     private static readonly Guid s_classicProcessGuid = new("3D6FA8D0-FE05-11D0-9DDA-00C04FD7BA7C");
+    private static readonly Guid s_classicImageLoadGuid = new("2CB15D1D-5FC1-11D2-ABE1-00A0C911F518");
     private static readonly Guid s_kernelEventTracingProviderId = new("B675EC37-BDB6-4648-BC92-F3FDC74D3CA2");
     // User-Mode Runtime ETW (NOT Kernel ETW): Microsoft-Windows-DotNETRuntime (verified on Win11 26H2).
     private static readonly Guid s_dotNetRuntimeProviderId = new("E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4");
+    private static readonly Guid s_powerShellProviderId = new("A0C1853B-5C40-4B15-8766-3CF1C58F985A");
+    private static readonly Guid s_powerShellCoreProviderId = new("F90714A8-5509-434A-BF6D-B1624C8A19A2");
+    private static readonly Guid s_amsiProviderId = new("2A576B87-09A7-520E-C21A-4942F0271D67");
+    private static readonly Guid s_bitsClientProviderId = new("EF1CC15B-46C1-414E-BB95-E76B077BD51E");
+    private static readonly Guid s_tcpipProviderId = new("2F07E2EE-15DB-40F1-90EF-9D7BA282188A");
 
     private static ReadOnlySpan<ushort> KernelProcessEventIds => [1, 2, 3];
     private static ReadOnlySpan<ushort> KernelFileEventIds => [10, 11, 12, 14, 15, 16, 26, 27, 30];
     private static ReadOnlySpan<ushort> KernelFileShedEventIds => [10, 11, 14, 16, 26, 27, 30];
     private static ReadOnlySpan<ushort> KernelRegistryEventIds => [1, 2, 3, 5, 6, 13];
-    private static ReadOnlySpan<ushort> KernelNetworkEventIds => [12, 28, 42, 58];
-    private static ReadOnlySpan<ushort> DnsClientEventIds => [3008, 3020];
-    private static ReadOnlySpan<ushort> WmiActivityEventIds => [11, 23];
+    // Strictly omit 4-byte EID 17 (TCPv4 Reconnect) — only Connect (12/28), Accept (15/31), and UDP Send (42/58).
+    private static ReadOnlySpan<ushort> KernelNetworkEventIds => [12, 15, 28, 31, 42, 58];
+    private static ReadOnlySpan<ushort> DnsClientEventIds => [3006, 3008, 3020];
+    private static ReadOnlySpan<ushort> WmiActivityEventIds => [11, 22, 23, 5857, 5858, 5859, 5860, 5861];
     private static ReadOnlySpan<ushort> ServicesEventIds => [105, 200, 201, 202, 203, 204, 205];
-    private static ReadOnlySpan<ushort> TaskSchedulerEventIds => [106, 129, 140, 200];
+    private static ReadOnlySpan<ushort> TaskSchedulerEventIds => [106, 129, 140, 141, 200];
     private static ReadOnlySpan<ushort> ShellCoreEventIds => [9707, 9708, 9709, 9710];
     private static ReadOnlySpan<ushort> AppModelRuntimeEventIds => [1];
-    private static ReadOnlySpan<ushort> KernelAuditApiCallsEventIds => [2, 5, 6];
+    private static ReadOnlySpan<ushort> KernelAuditApiCallsEventIds => [1, 2, 3, 4, 5, 6];
     private static ReadOnlySpan<ushort> KernelEventTracingEventIds => [11, 12, 15, 17];
     // User-Mode Runtime ETW (NOT Kernel ETW): ModuleLoad (152) only (153 is ModuleUnload).
     private static ReadOnlySpan<ushort> DotNetRuntimeEventIds => [152];
+    private static ReadOnlySpan<ushort> PowerShellEventIds => [4104];
+    private static ReadOnlySpan<ushort> AmsiEventIds => [1101];
+    private static ReadOnlySpan<ushort> BitsClientEventIds => [3, 4, 6, 59, 60, 16403];
+    private static ReadOnlySpan<ushort> TcpipEventIds => [1008, 1021, 1034];
 
     private EtwUnmanagedRingBuffer? _criticalRing;
     private EtwUnmanagedRingBuffer? _sysProcRing;
@@ -151,7 +171,7 @@ public sealed partial class KernelTelemetryCollector
     {
         _criticalRing ??= new EtwUnmanagedRingBuffer(CriticalRingCapacityBytes);
         _sysProcRing ??= new EtwUnmanagedRingBuffer(SysProcRingCapacityBytes);
-        _bulkRing ??= new EtwUnmanagedRingBuffer(BulkRingCapacityBytes);
+        _bulkRing ??= new EtwUnmanagedRingBuffer(BulkRingCapacityBytes, BulkRingMaxPayloadBytes);
         _watchdogRing ??= new EtwUnmanagedRingBuffer(WatchdogRingCapacityBytes);
     }
 
@@ -175,17 +195,30 @@ public sealed partial class KernelTelemetryCollector
 
     private void DisposeUnmanagedRingsLocked()
     {
-        _criticalRing?.Dispose();
-        _criticalRing = null;
+        bool correlatorAlive = IsCorrelatorActive || _correlatorThread?.IsAlive == true;
+        if (!correlatorAlive && _criticalConsumerThread?.IsAlive != true)
+        {
+            _criticalRing?.Dispose();
+            _criticalRing = null;
+        }
 
-        _sysProcRing?.Dispose();
-        _sysProcRing = null;
+        if (!correlatorAlive && _sysProcConsumerThread?.IsAlive != true)
+        {
+            _sysProcRing?.Dispose();
+            _sysProcRing = null;
+        }
 
-        _bulkRing?.Dispose();
-        _bulkRing = null;
+        if (!correlatorAlive && _bulkConsumerThread?.IsAlive != true)
+        {
+            _bulkRing?.Dispose();
+            _bulkRing = null;
+        }
 
-        _watchdogRing?.Dispose();
-        _watchdogRing = null;
+        if (!correlatorAlive && _watchdogConsumerThread?.IsAlive != true)
+        {
+            _watchdogRing?.Dispose();
+            _watchdogRing = null;
+        }
     }
 
     private unsafe bool StartEtwSessionCore()
@@ -309,7 +342,8 @@ public sealed partial class KernelTelemetryCollector
             s_dnsClientProviderId,
             KeywordDnsClientAll,
             DnsClientEventIds,
-            optionalProvider: false);
+            optionalProvider: false,
+            enableProperty: EventEnablePropertyProcessStartKey);
 
         // Low-volume public ETW breakaway, WMI query, and Tier A audit providers degrade gracefully on stripped SKUs.
         EnableProviderWithEventFilterBestEffort(
@@ -347,6 +381,19 @@ public sealed partial class KernelTelemetryCollector
             s_kernelAuditApiCallsProviderId,
             KeywordAuditApiCallsAll,
             KernelAuditApiCallsEventIds,
+            optionalProvider: true,
+            enableProperty: EventEnablePropertyProcessStartKey);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_bitsClientProviderId,
+            KeywordBitsClientAll,
+            BitsClientEventIds,
+            optionalProvider: true);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_tcpipProviderId,
+            KeywordTcpipBindAndConnectFail,
+            TcpipEventIds,
             optionalProvider: true,
             enableProperty: EventEnablePropertyProcessStartKey);
 
@@ -400,7 +447,7 @@ public sealed partial class KernelTelemetryCollector
         EnableProviderWithEventFilterBestEffort(
             sessionHandle,
             s_systemProcessProviderId,
-            KeywordSystemProcessGeneral,
+            KeywordSystemProcessCombined,
             ReadOnlySpan<ushort>.Empty,
             optionalProvider: true);
 
@@ -510,6 +557,30 @@ public sealed partial class KernelTelemetryCollector
             KeywordKernelRegistry,
             KernelRegistryEventIds,
             optionalProvider: false,
+            enableProperty: EventEnablePropertyProcessStartKey);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_powerShellProviderId,
+            KeywordPowerShellAll,
+            PowerShellEventIds,
+            optionalProvider: true,
+            level: TraceLevelVerbose,
+            enableProperty: EventEnablePropertyProcessStartKey);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_powerShellCoreProviderId,
+            KeywordPowerShellAll,
+            PowerShellEventIds,
+            optionalProvider: true,
+            level: TraceLevelVerbose,
+            enableProperty: EventEnablePropertyProcessStartKey);
+        EnableProviderWithEventFilterBestEffort(
+            sessionHandle,
+            s_amsiProviderId,
+            KeywordAmsiAll,
+            AmsiEventIds,
+            optionalProvider: true,
+            level: TraceLevelInformation,
             enableProperty: EventEnablePropertyProcessStartKey);
     }
 
@@ -748,7 +819,7 @@ public sealed partial class KernelTelemetryCollector
                         EnableProviderWithEventFilterBestEffort(
                             handle,
                             s_systemProcessProviderId,
-                            KeywordSystemProcessGeneral,
+                            KeywordSystemProcessCombined,
                             ReadOnlySpan<ushort>.Empty,
                             optionalProvider: true);
                     }
@@ -1220,25 +1291,54 @@ public sealed partial class KernelTelemetryCollector
         }
 
         uint rawPid = record->EventHeader.ProcessId;
+        int rawPidInt = unchecked((int)rawPid);
+        ushort eventId = record->EventHeader.EventDescriptor.Id;
+        byte version = record->EventHeader.EventDescriptor.Version;
+        byte opcode = record->EventHeader.EventDescriptor.Opcode;
+        byte pointerSize = (record->EventHeader.Flags & EventHeaderFlag32BitHeader) != 0 ? (byte)4 : (byte)8;
 
-        // Zero-allocation ~15 ns L1/L2 PID bitmap pre-filter inside Bulk callback rejects untracked OS chatter.
+        // Zero-allocation ~15 ns L1/L2 PID bitmap + excluded-PID pre-filter inside Bulk callback
+        // rejects untracked OS chatter and excluded infra helpers (e.g. Defender PowerShell sync).
         if (context.Kind == EtwSessionKind.Bulk
-            && !collector._trackedPidBitmap.Contains(unchecked((int)rawPid)))
+            && (collector.IsExcludedProcessId(rawPidInt)
+                || !collector._trackedPidBitmap.Contains(rawPidInt)))
         {
             return;
+        }
+
+        // Classic MOF Image_Load on SysProc session: accept Opcode 10 (Load) ONLY for tracked PIDs
+        // or kernel-space driver loads (rawPid <= 4 && ImageBase >= 0xFFFF800000000000).
+        if (context.Kind == EtwSessionKind.SysProc
+            && record->EventHeader.ProviderId == s_classicImageLoadGuid)
+        {
+            if (opcode != 10
+                || !ShouldAcceptClassicImageLoadInCallback(collector, rawPid, pointerSize, record->UserData, record->UserDataLength))
+            {
+                return;
+            }
         }
 
         // User-Mode Runtime ETW (NOT Kernel ETW): pre-filter untracked processes in ~15 ns
         // so unrelated OS .NET module loads never contend for Critical ring slots.
         if (context.Kind == EtwSessionKind.Critical
             && record->EventHeader.ProviderId == s_dotNetRuntimeProviderId
-            && !collector._trackedPidBitmap.Contains(unchecked((int)rawPid)))
+            && (collector.IsExcludedProcessId(rawPidInt)
+                || !collector._trackedPidBitmap.Contains(rawPidInt)))
         {
             return;
         }
 
-        ushort eventId = record->EventHeader.EventDescriptor.Id;
-        byte version = record->EventHeader.EventDescriptor.Version;
+        // Microsoft-Windows-TCPIP EID 1008 (TcpBind) fires synchronously in the binding process;
+        // EID 1021/1034 fire in kernel/DPC context and MUST be filtered by payload ProcessId in Correlator.
+        if (context.Kind == EtwSessionKind.Critical
+            && eventId == 1008
+            && record->EventHeader.ProviderId == s_tcpipProviderId
+            && (collector.IsExcludedProcessId(rawPidInt)
+                || !collector._trackedPidBitmap.Contains(rawPidInt)))
+        {
+            return;
+        }
+
         bool wakeCorrelatorImmediately = context.Kind == EtwSessionKind.Watchdog;
 
         // Eliminate cross-session Bulk ETW child-process blindness during the 1s Critical flush window:
@@ -1256,14 +1356,13 @@ public sealed partial class KernelTelemetryCollector
                 record->UserDataLength);
         }
 
-        byte pointerSize = (record->EventHeader.Flags & EventHeaderFlag32BitHeader) != 0 ? (byte)4 : (byte)8;
         ulong processStartKey = collector.ExtractProcessStartKey(record);
 
         _ = context.Ring.TryEnqueue(
             in record->EventHeader.ProviderId,
             eventId,
             version,
-            record->EventHeader.EventDescriptor.Opcode,
+            opcode,
             pointerSize,
             flags: 0,
             rawPid,
@@ -1276,6 +1375,40 @@ public sealed partial class KernelTelemetryCollector
         {
             collector.WakeCorrelator();
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe bool ShouldAcceptClassicImageLoadInCallback(
+        KernelTelemetryCollector collector,
+        uint rawHeaderPid,
+        byte pointerSize,
+        byte* userData,
+        ushort userDataLength)
+    {
+        // _WMI_IMAGELOAD_INFORMATION prefix: ImageBase(ptr), ImageSize(ptr), ProcessId(uint32)
+        int minLen = (pointerSize * 2) + sizeof(uint);
+        if (userData is null || userDataLength < minLen)
+        {
+            return false;
+        }
+
+        var prefix = new ReadOnlySpan<byte>(userData, minLen);
+        ulong imageBase = pointerSize == 8
+            ? BinaryPrimitives.ReadUInt64LittleEndian(prefix)
+            : BinaryPrimitives.ReadUInt32LittleEndian(prefix);
+        uint payloadPid = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(pointerSize * 2, sizeof(uint)));
+
+        if ((rawHeaderPid <= 4u || payloadPid <= 4u)
+            && pointerSize == 8
+            && imageBase >= 0xFFFF_8000_0000_0000ul)
+        {
+            return true;
+        }
+
+        int effectivePid = payloadPid != 0u ? unchecked((int)payloadPid) : unchecked((int)rawHeaderPid);
+        return effectivePid > 4
+            && !collector.IsExcludedProcessId(effectivePid)
+            && collector._trackedPidBitmap.Contains(effectivePid);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1299,7 +1432,9 @@ public sealed partial class KernelTelemetryCollector
         var payload = new ReadOnlySpan<byte>(userData, minLength);
         uint childPid = BinaryPrimitives.ReadUInt32LittleEndian(payload);
         int childPidInt = unchecked((int)childPid);
-        if (childPidInt <= 4 || childPidInt == collector._currentProcessId)
+        if (childPidInt <= 4
+            || childPidInt == collector._currentProcessId
+            || collector.IsExcludedProcessId(childPidInt))
         {
             return false;
         }
@@ -1346,19 +1481,19 @@ public sealed partial class KernelTelemetryCollector
         }
         else if (providerId == s_dnsClientProviderId)
         {
-            HandleDnsClientEvent(eventId, payload);
+            HandleDnsClientEvent(eventId, version, headerPid, header.ProcessStartKey, payload, rawTimestamp);
         }
         else if (providerId == s_wmiActivityProviderId)
         {
-            HandleWmiActivityEvent(eventId, payload, rawTimestamp);
+            HandleWmiActivityEvent(eventId, headerPid, payload, rawTimestamp);
         }
         else if (providerId == s_servicesProviderId)
         {
-            HandleServicesEvent(eventId, headerPid, payload);
+            HandleServicesEvent(eventId, headerPid, payload, rawTimestamp);
         }
         else if (providerId == s_taskSchedulerProviderId)
         {
-            HandleTaskSchedulerEvent(eventId, version, headerPid, payload);
+            HandleTaskSchedulerEvent(eventId, version, headerPid, payload, rawTimestamp);
         }
         else if (providerId == s_shellCoreProviderId)
         {
@@ -1370,12 +1505,32 @@ public sealed partial class KernelTelemetryCollector
         }
         else if (providerId == s_kernelAuditApiCallsProviderId)
         {
-            HandleAuditApiCallsEvent(eventId, version, headerPid, header.ProcessStartKey, payload, rawTimestamp);
+            HandleAuditApiCallsEvent(eventId, version, pointerSize, headerPid, header.ProcessStartKey, payload, rawTimestamp);
         }
         else if (providerId == s_dotNetRuntimeProviderId)
         {
             // User-Mode Runtime ETW (NOT Kernel ETW): correlate in-memory .NET module loads.
             HandleDotNetRuntimeEvent(eventId, headerPid, header.ProcessStartKey, payload, rawTimestamp);
+        }
+        else if (providerId == s_powerShellProviderId)
+        {
+            HandlePowerShellScriptBlockEvent(isCore: false, eventId, headerPid, header.ProcessStartKey, payload, rawTimestamp);
+        }
+        else if (providerId == s_powerShellCoreProviderId)
+        {
+            HandlePowerShellScriptBlockEvent(isCore: true, eventId, headerPid, header.ProcessStartKey, payload, rawTimestamp);
+        }
+        else if (providerId == s_amsiProviderId)
+        {
+            HandleAmsiEvent(eventId, headerPid, header.ProcessStartKey, pointerSize, payload, rawTimestamp);
+        }
+        else if (providerId == s_bitsClientProviderId)
+        {
+            HandleBitsClientEvent(eventId, version, headerPid, payload, rawTimestamp);
+        }
+        else if (providerId == s_tcpipProviderId)
+        {
+            HandleTcpipEvent(eventId, version, headerPid, header.ProcessStartKey, pointerSize, payload, rawTimestamp);
         }
     }
 
@@ -1614,12 +1769,13 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                // CRITICAL ORDERING (B4): Evaluate Tier A reverse-monitoring probes BEFORE
-                // s_noisyDevicePrefixes, isDirectory, and FILE_OPEN (disposition == 1) filters!
+                // CRITICAL ORDERING (B4): Evaluate Tier A reverse-monitoring probes and non-allowlisted
+                // named pipe accesses BEFORE s_noisyDevicePrefixes, isDirectory, and FILE_OPEN filters!
                 bool isTrackedPid = headerPid > 0 && !IsExcludedProcessId(headerPid) && _trackedPidSet.ContainsKey(headerPid);
                 if (isTrackedPid)
                 {
                     InspectTierAFileProbe(headerPid, processStartKey, rawFileName, rawTimestamp);
+                    InspectTrackedNamedPipeAccess(headerPid, processStartKey, rawFileName, createOptions, eventId, rawTimestamp);
                 }
 
                 bool isNoisyPrefix = ShouldFilterRawDevicePrefix(rawFileName);
@@ -1640,13 +1796,13 @@ public sealed partial class KernelTelemetryCollector
                 }
 
                 string? action = null;
+                uint disposition = (createOptions >> 24) & 0xFFu;
                 if (eventId == 30)
                 {
                     action = "Created";
                 }
                 else
                 {
-                    uint disposition = (createOptions >> 24) & 0xFFu;
                     if (disposition == 2u) // FILE_CREATE
                     {
                         action = "Created";
@@ -1657,13 +1813,21 @@ public sealed partial class KernelTelemetryCollector
                     }
                 }
 
+                string normalizedPath = NormalizeDevicePath(rawFileName);
+                CacheFilePath(_fileObjects, fileObject, normalizedPath);
+
+                // Tier-1 non-shedding allowlist for shadow-copy credential hives & NTDS reads:
+                // capture FILE_OPEN (1) / FILE_OPEN_IF (3) even when Bulk Read keyword is shed.
+                if (action is null && disposition is 1u or 3u && IsTier1SensitiveCredentialReadPath(normalizedPath))
+                {
+                    action = FileReadAction;
+                }
+
                 if (action is null)
                 {
                     return;
                 }
 
-                string normalizedPath = NormalizeDevicePath(rawFileName);
-                CacheFilePath(_fileObjects, fileObject, normalizedPath);
                 if (ShouldFilterNoisyFilePath(normalizedPath))
                 {
                     return;
@@ -1974,7 +2138,7 @@ public sealed partial class KernelTelemetryCollector
                     || !reader.TryReadUInt32(out uint status)
                     || status != 0
                     || !reader.TryReadUInt32(out uint valueType)
-                    || !reader.TryReadUInt32(out _)) // DataSize
+                    || !reader.TryReadUInt32(out uint dataSize))
                 {
                     return;
                 }
@@ -2000,7 +2164,8 @@ public sealed partial class KernelTelemetryCollector
                         valueData,
                         headerPid,
                         ConvertFileTimeTimestamp(rawTimestamp),
-                        headerStartKey: processStartKey);
+                        headerStartKey: processStartKey,
+                        dataSizeBytes: dataSize);
                 }
 
                 break;
@@ -2057,6 +2222,7 @@ public sealed partial class KernelTelemetryCollector
         long rawTimestamp)
     {
         bool isIpv6;
+        bool isAccept = false;
         string protocol;
         switch (eventId)
         {
@@ -2064,8 +2230,18 @@ public sealed partial class KernelTelemetryCollector
                 isIpv6 = false;
                 protocol = "TCP";
                 break;
+            case 15: // TCP IPv4 Accept
+                isIpv6 = false;
+                isAccept = true;
+                protocol = "TCP";
+                break;
             case 28: // TCP IPv6 Connect
                 isIpv6 = true;
+                protocol = "TCP";
+                break;
+            case 31: // TCP IPv6 Accept
+                isIpv6 = true;
+                isAccept = true;
                 protocol = "TCP";
                 break;
             case 42: // UDP IPv4 Send
@@ -2107,6 +2283,9 @@ public sealed partial class KernelTelemetryCollector
         }
 
         ushort destPort = BinaryPrimitives.ReverseEndianness(rawDestPort);
+        ushort sourcePort = reader.TryReadUInt16(out ushort rawSourcePort)
+            ? BinaryPrimitives.ReverseEndianness(rawSourcePort)
+            : (ushort)0;
         var remoteIp = new IPAddress(destAddrBytes);
         if (remoteIp.IsIPv4MappedToIPv6)
         {
@@ -2120,17 +2299,69 @@ public sealed partial class KernelTelemetryCollector
             effectivePid,
             sizeBytes,
             ConvertFileTimeTimestamp(rawTimestamp),
-            headerStartKey: effectivePid == headerPid ? headerStartKey : 0ul);
+            headerStartKey: effectivePid == headerPid ? headerStartKey : 0ul,
+            sourcePort: sourcePort,
+            outcome: isAccept ? "Accept" : null);
     }
 
-    private void HandleDnsClientEvent(ushort eventId, ReadOnlySpan<byte> payload)
+    internal void HandleDnsClientEvent(
+        ushort eventId,
+        byte version,
+        int headerPid,
+        ulong headerStartKey,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
     {
         var reader = new EtwPayloadReader(payload);
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+
+        if (eventId == 3006)
+        {
+            // QueryName(str), QueryType(4), QueryOptions(8), ServerList(str), IsNetworkQuery(4), ...
+            if (!reader.TryReadUnicodeString(out string queryName)
+                || !reader.TryReadUInt32(out uint queryType)
+                || !reader.TrySkip(8))
+            {
+                return;
+            }
+
+            _ = reader.TryReadUnicodeString(out string serverList);
+            _ = reader.TryReadUInt32(out uint isNetworkQuery);
+
+            string cleanDomain = queryName.Trim().TrimEnd('.');
+            if (cleanDomain.Length == 0)
+            {
+                return;
+            }
+
+            if (headerPid > 4
+                && !IsExcludedProcessId(headerPid)
+                && (_trackedPidSet.ContainsKey(headerPid) || _trackedPidBitmap.Contains(headerPid)))
+            {
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.DnsQuery,
+                    headerPid,
+                    headerStartKey,
+                    processName: null,
+                    action: "Query",
+                    target: cleanDomain,
+                    detail: string.IsNullOrWhiteSpace(serverList) ? null : TruncatePreview(serverList),
+                    timestamp,
+                    extra: string.Create(CultureInfo.InvariantCulture, $"Type={queryType}, NetQuery={isNetworkQuery}"),
+                    flags: 0u,
+                    auxPort: (ushort)Math.Min(queryType, ushort.MaxValue));
+            }
+
+            return;
+        }
+
         if (eventId == 3008)
         {
-            // QueryName (UnicodeString), QueryType (4), QueryOptions (8), QueryStatus (4), QueryResults (UnicodeString)
+            // QueryName(str), QueryType(4), QueryOptions(8), QueryStatus(4), QueryResults(str)
             if (!reader.TryReadUnicodeString(out string queryName)
-                || !reader.TrySkip(16)
+                || !reader.TryReadUInt32(out uint queryType)
+                || !reader.TrySkip(8)
+                || !reader.TryReadUInt32(out uint queryStatus)
                 || !reader.TryReadUnicodeString(out string queryResults))
             {
                 return;
@@ -2138,81 +2369,400 @@ public sealed partial class KernelTelemetryCollector
 
             _ = Interlocked.Increment(ref _totalKernelNetworkEventsObserved);
             RecordDnsResolution(queryName, queryResults);
+
+            string cleanDomain = queryName.Trim().TrimEnd('.');
+            if (cleanDomain.Length > 0
+                && headerPid > 4
+                && !IsExcludedProcessId(headerPid)
+                && (_trackedPidSet.ContainsKey(headerPid) || _trackedPidBitmap.Contains(headerPid)))
+            {
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.DnsQuery,
+                    headerPid,
+                    headerStartKey,
+                    processName: null,
+                    action: "QueryCompleted",
+                    target: cleanDomain,
+                    detail: string.IsNullOrWhiteSpace(queryResults) ? null : TruncatePreview(queryResults),
+                    timestamp,
+                    extra: string.Create(CultureInfo.InvariantCulture, $"Type={queryType}, Status={queryStatus}"),
+                    flags: queryStatus,
+                    auxPort: (ushort)Math.Min(queryType, ushort.MaxValue));
+            }
         }
         else if (eventId == 3020)
         {
-            // QueryName (UnicodeString), QueryType (4), NetworkIndex (4), InterfaceIndex (4), Status (4), QueryResults (UnicodeString)
+            // v0: QueryName(str), QueryType(4), NetworkIndex(4), InterfaceIndex(4), Status(4), QueryResults(str)
+            // v1+: ..., ClientPID(4)
             if (!reader.TryReadUnicodeString(out string queryName)
-                || !reader.TrySkip(16)
+                || !reader.TryReadUInt32(out uint queryType)
+                || !reader.TrySkip(8)
+                || !reader.TryReadUInt32(out uint queryStatus)
                 || !reader.TryReadUnicodeString(out string queryResults))
             {
                 return;
             }
 
+            uint rawClientPid = 0u;
+            if (version >= 1)
+            {
+                _ = reader.TryReadUInt32(out rawClientPid);
+            }
+
             _ = Interlocked.Increment(ref _totalKernelNetworkEventsObserved);
             RecordDnsResolution(queryName, queryResults);
+
+            int effectivePid = rawClientPid > 4u ? unchecked((int)rawClientPid) : headerPid;
+            string cleanDomain = queryName.Trim().TrimEnd('.');
+            if (cleanDomain.Length > 0
+                && effectivePid > 4
+                && !IsExcludedProcessId(effectivePid)
+                && (_trackedPidSet.ContainsKey(effectivePid) || _trackedPidBitmap.Contains(effectivePid)))
+            {
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.DnsQuery,
+                    effectivePid,
+                    effectivePid == headerPid ? headerStartKey : 0ul,
+                    processName: null,
+                    action: "CacheResponse",
+                    target: cleanDomain,
+                    detail: string.IsNullOrWhiteSpace(queryResults) ? null : TruncatePreview(queryResults),
+                    timestamp,
+                    extra: string.Create(CultureInfo.InvariantCulture, $"Type={queryType}, Status={queryStatus}"),
+                    flags: queryStatus,
+                    auxPort: (ushort)Math.Min(queryType, ushort.MaxValue));
+            }
         }
     }
 
-    private void HandleWmiActivityEvent(ushort eventId, ReadOnlySpan<byte> payload, long rawTimestamp)
+    internal void HandleWmiActivityEvent(ushort eventId, int headerPid, ReadOnlySpan<byte> payload, long rawTimestamp)
     {
-        if (eventId == 11)
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
+        var reader = new EtwPayloadReader(payload);
+
+        switch (eventId)
         {
-            // Event 11 (IWbemServices::ExecQuery):
-            // CorrelationId(str), GroupOperationId(4), OperationId(4), Operation(str),
-            // ClientMachine(str), ClientMachineFQDN(str), User(str), ClientProcessId(4), ...
-            // MUST filter by payload ClientProcessId, NEVER EventHeader.ProcessId (svchost.exe)!
-            var reader11 = new EtwPayloadReader(payload);
-            if (!reader11.TryReadUnicodeString(out _)
-                || !reader11.TrySkip(8)
-                || !reader11.TryReadUnicodeString(out string operation)
-                || !reader11.TryReadUnicodeString(out _)
-                || !reader11.TryReadUnicodeString(out _)
-                || !reader11.TryReadUnicodeString(out _)
-                || !reader11.TryReadUInt32(out uint rawQueryClientPid))
+            case 11:
             {
+                // Event 11 (IWbemServices::ExecQuery):
+                // CorrelationId(str), GroupOperationId(4), OperationId(4), Operation(str),
+                // ClientMachine(str), ClientMachineFQDN(str), User(str), ClientProcessId(4),
+                // ClientProcessCreationTime(8), NamespaceName(str), IsLocal(4)
+                // MUST filter by payload ClientProcessId, NEVER EventHeader.ProcessId (svchost.exe)!
+                if (!reader.TryReadUnicodeString(out _)
+                    || !reader.TrySkip(8)
+                    || !reader.TryReadUnicodeString(out string operation)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string user)
+                    || !reader.TryReadUInt32(out uint rawQueryClientPid))
+                {
+                    return;
+                }
+
+                string namespaceName = string.Empty;
+                uint isLocal = 1u;
+                if (reader.TrySkip(8))
+                {
+                    _ = reader.TryReadUnicodeString(out namespaceName);
+                    _ = reader.TryReadUInt32(out isLocal);
+                }
+
+                int clientPid = unchecked((int)rawQueryClientPid);
+                InspectTierAWmiQuery(clientPid, operation, rawTimestamp);
+                InspectBroadenedWmiQuery(clientPid, namespaceName, operation, user, isLocal, timestamp);
                 return;
             }
 
-            InspectTierAWmiQuery(unchecked((int)rawQueryClientPid), operation, rawTimestamp);
-            return;
-        }
+            case 22:
+            {
+                // Event 22 (IWbemServices::ExecMethod):
+                // CorrelationId(str), GroupOperationId(4), OperationId(4), ClassName(str), MethodName(str),
+                // ImplementationClass(str), ClientMachine(str), ClientMachineFQDN(str), User(str),
+                // ClientProcessId(4), ClientProcessCreationTime(8), NamespaceName(str), IsLocal(4)
+                if (!reader.TryReadUnicodeString(out _)
+                    || !reader.TrySkip(8)
+                    || !reader.TryReadUnicodeString(out string className)
+                    || !reader.TryReadUnicodeString(out string methodName)
+                    || !reader.TryReadUnicodeString(out string implClass)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string user)
+                    || !reader.TryReadUInt32(out uint rawClientPid))
+                {
+                    return;
+                }
 
-        if (eventId != 23)
-        {
-            return;
-        }
+                string namespaceName = string.Empty;
+                uint isLocal = 1u;
+                if (reader.TrySkip(8))
+                {
+                    _ = reader.TryReadUnicodeString(out namespaceName);
+                    _ = reader.TryReadUInt32(out isLocal);
+                }
 
-        // Event 23: CorrelationId(str), GroupOperationId(4), OperationId(4), Commandline(str),
-        //           CreatedProcessId(4), CreatedProcessCreationTime(8), ClientMachine(str),
-        //           ClientMachineFQDN(str), User(str), ClientProcessId(4)
-        var reader = new EtwPayloadReader(payload);
-        if (!reader.TryReadUnicodeString(out _)
-            || !reader.TrySkip(8)
-            || !reader.TryReadUnicodeString(out string commandLine)
-            || !reader.TryReadUInt32(out uint rawCreatedPid)
-            || !reader.TrySkip(8)
-            || !reader.TryReadUnicodeString(out _)
-            || !reader.TryReadUnicodeString(out _)
-            || !reader.TryReadUnicodeString(out _)
-            || !reader.TryReadUInt32(out uint rawClientPid))
-        {
-            return;
-        }
+                int clientPid = unchecked((int)rawClientPid);
+                if (clientPid > 4
+                    && !IsExcludedProcessId(clientPid)
+                    && (_trackedPidSet.ContainsKey(clientPid) || _trackedPidBitmap.Contains(clientPid)))
+                {
+                    string target = string.IsNullOrWhiteSpace(methodName)
+                        ? className
+                        : string.Concat(className, ".", methodName);
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.WmiExec,
+                        clientPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "ExecMethod",
+                        target: TruncatePreview(target),
+                        detail: string.IsNullOrWhiteSpace(namespaceName) ? null : TruncatePreview(namespaceName),
+                        timestamp,
+                        extra: string.IsNullOrWhiteSpace(implClass) ? (string.IsNullOrWhiteSpace(user) ? null : TruncatePreview(user)) : TruncatePreview(implClass),
+                        flags: isLocal);
+                }
 
-        RecordWmiCreatedProcess(
-            unchecked((int)rawClientPid),
-            unchecked((int)rawCreatedPid),
-            commandLine);
+                return;
+            }
+
+            case 23:
+            {
+                // Event 23: CorrelationId(str), GroupOperationId(4), OperationId(4), Commandline(str),
+                //           CreatedProcessId(4), CreatedProcessCreationTime(8), ClientMachine(str),
+                //           ClientMachineFQDN(str), User(str), ClientProcessId(4),
+                //           ClientProcessCreationTime(8), IsLocal(4)
+                if (!reader.TryReadUnicodeString(out _)
+                    || !reader.TrySkip(8)
+                    || !reader.TryReadUnicodeString(out string commandLine)
+                    || !reader.TryReadUInt32(out uint rawCreatedPid)
+                    || !reader.TrySkip(8)
+                    || !reader.TryReadUnicodeString(out string clientMachine)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string user)
+                    || !reader.TryReadUInt32(out uint rawClientPid))
+                {
+                    return;
+                }
+
+                uint isLocal = 1u;
+                if (reader.TrySkip(8))
+                {
+                    _ = reader.TryReadUInt32(out isLocal);
+                }
+
+                int clientPid = unchecked((int)rawClientPid);
+                int createdPid = unchecked((int)rawCreatedPid);
+                RecordWmiCreatedProcess(clientPid, createdPid, commandLine);
+
+                if ((clientPid > 4
+                        && !IsExcludedProcessId(clientPid)
+                        && (_trackedPidSet.ContainsKey(clientPid) || _trackedPidBitmap.Contains(clientPid)))
+                    || (createdPid > 4
+                        && !IsExcludedProcessId(createdPid)
+                        && _trackedPidSet.ContainsKey(createdPid)))
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.WmiExec,
+                        clientPid > 4 ? clientPid : headerPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "ProcessCreate",
+                        target: TruncatePreview(commandLine),
+                        detail: string.IsNullOrWhiteSpace(clientMachine) ? null : TruncatePreview(clientMachine),
+                        timestamp,
+                        extra: string.IsNullOrWhiteSpace(user) ? null : TruncatePreview(user),
+                        targetProcessId: createdPid,
+                        targetProcessStartKey: createdPid > 4 ? ResolveActiveStartKey(createdPid) : 0ul,
+                        flags: isLocal,
+                        wakeImmediately: true);
+                }
+
+                return;
+            }
+
+            case 5857:
+            {
+                // ProviderName(str), Code(4), HostProcess(str), ProcessID(4), ProviderPath(str)
+                if (!reader.TryReadUnicodeString(out string providerName)
+                    || !reader.TryReadUInt32(out uint code)
+                    || !reader.TryReadUnicodeString(out string hostProcess)
+                    || !reader.TryReadUInt32(out uint rawProviderPid)
+                    || !reader.TryReadUnicodeString(out string providerPath))
+                {
+                    return;
+                }
+
+                int providerPid = unchecked((int)rawProviderPid);
+                bool nonSystemProvider = !string.IsNullOrWhiteSpace(providerPath)
+                    && !IsUnderAnchoredWindowsSystemDirectory(providerPath);
+                bool tracked = providerPid > 4
+                    && !IsExcludedProcessId(providerPid)
+                    && (_trackedPidSet.ContainsKey(providerPid) || _trackedPidBitmap.Contains(providerPid));
+                if (tracked || nonSystemProvider)
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.WmiExec,
+                        providerPid > 4 ? providerPid : headerPid,
+                        headerStartKey: 0ul,
+                        processName: string.IsNullOrWhiteSpace(hostProcess) ? null : Path.GetFileName(hostProcess.Trim()),
+                        action: "ProviderStart",
+                        target: TruncatePreview(providerName),
+                        detail: string.IsNullOrWhiteSpace(providerPath) ? null : TruncatePreview(providerPath),
+                        timestamp,
+                        extra: string.IsNullOrWhiteSpace(hostProcess) ? null : TruncatePreview(hostProcess),
+                        targetProcessId: providerPid,
+                        flags: code);
+                }
+
+                return;
+            }
+
+            case 5858:
+            {
+                // Id(str), ClientMachine(str), User(str), ClientProcessId(4), Component(str), Operation(str), ResultCode(4), PossibleCause(str)
+                if (!reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string user)
+                    || !reader.TryReadUInt32(out uint rawClientPid)
+                    || !reader.TryReadUnicodeString(out string component)
+                    || !reader.TryReadUnicodeString(out string operation)
+                    || !reader.TryReadUInt32(out uint resultCode))
+                {
+                    return;
+                }
+
+                _ = reader.TryReadUnicodeString(out string possibleCause);
+                int clientPid = unchecked((int)rawClientPid);
+                if (clientPid > 4
+                    && !IsExcludedProcessId(clientPid)
+                    && (_trackedPidSet.ContainsKey(clientPid) || _trackedPidBitmap.Contains(clientPid)))
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.WmiQuery,
+                        clientPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "OperationError",
+                        target: string.IsNullOrWhiteSpace(component) ? null : TruncatePreview(component),
+                        detail: string.IsNullOrWhiteSpace(operation) ? null : TruncatePreview(operation),
+                        timestamp,
+                        extra: string.IsNullOrWhiteSpace(possibleCause) ? (string.IsNullOrWhiteSpace(user) ? null : TruncatePreview(user)) : TruncatePreview(possibleCause),
+                        flags: resultCode);
+                }
+
+                return;
+            }
+
+            case 5859:
+            {
+                // NamespaceName(str), Query(str), User(str), processid(4), providerName(str), queryid(4), PossibleCause(str)
+                if (!reader.TryReadUnicodeString(out string namespaceName)
+                    || !reader.TryReadUnicodeString(out string query)
+                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUInt32(out uint rawClientPid)
+                    || !reader.TryReadUnicodeString(out string providerName)
+                    || !reader.TryReadUInt32(out uint queryId))
+                {
+                    return;
+                }
+
+                int clientPid = unchecked((int)rawClientPid);
+                bool isSubscriptionNs = namespaceName.Contains("subscription", StringComparison.OrdinalIgnoreCase);
+                bool tracked = clientPid > 4
+                    && !IsExcludedProcessId(clientPid)
+                    && (_trackedPidSet.ContainsKey(clientPid) || _trackedPidBitmap.Contains(clientPid));
+                if (tracked || isSubscriptionNs)
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.WmiSubscription,
+                        clientPid > 4 ? clientPid : headerPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "EventFilter",
+                        target: TruncatePreview(namespaceName),
+                        detail: TruncatePreview(query),
+                        timestamp,
+                        extra: string.IsNullOrWhiteSpace(providerName) ? null : TruncatePreview(providerName),
+                        flags: queryId,
+                        wakeImmediately: isSubscriptionNs);
+                }
+
+                return;
+            }
+
+            case 5860:
+            {
+                // NamespaceName(str), Query(str), User(str), processid(4), MachineName(str), PossibleCause(str)
+                if (!reader.TryReadUnicodeString(out string namespaceName)
+                    || !reader.TryReadUnicodeString(out string query)
+                    || !reader.TryReadUnicodeString(out string user)
+                    || !reader.TryReadUInt32(out uint rawClientPid))
+                {
+                    return;
+                }
+
+                int clientPid = unchecked((int)rawClientPid);
+                if (clientPid > 4
+                    && !IsExcludedProcessId(clientPid)
+                    && (_trackedPidSet.ContainsKey(clientPid) || _trackedPidBitmap.Contains(clientPid)))
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.WmiSubscription,
+                        clientPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "TempSubscription",
+                        target: TruncatePreview(namespaceName),
+                        detail: TruncatePreview(query),
+                        timestamp,
+                        extra: string.IsNullOrWhiteSpace(user) ? null : TruncatePreview(user));
+                }
+
+                return;
+            }
+
+            case 5861:
+            {
+                // Permanent WMI Event Consumer persistence (FilterToConsumerBinding):
+                // Namespace(str), ESS(str), CONSUMER(str), PossibleCause(str)
+                // UNCONDITIONALLY emit without PID gating (emitted by WmiPrvSE / svchost).
+                if (!reader.TryReadUnicodeString(out string namespaceName)
+                    || !reader.TryReadUnicodeString(out string ess)
+                    || !reader.TryReadUnicodeString(out string consumer))
+                {
+                    return;
+                }
+
+                _ = reader.TryReadUnicodeString(out string possibleCause);
+                string target = string.IsNullOrWhiteSpace(ess)
+                    ? namespaceName
+                    : string.Concat(namespaceName, "::", ess);
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.WmiSubscription,
+                    headerPid,
+                    headerStartKey: 0ul,
+                    processName: ResolveProcessName(headerPid),
+                    action: "PermanentSubscription",
+                    target: TruncatePreview(target),
+                    detail: TruncatePreview(consumer),
+                    timestamp,
+                    extra: string.IsNullOrWhiteSpace(possibleCause) ? null : TruncatePreview(possibleCause),
+                    wakeImmediately: true);
+                return;
+            }
+        }
     }
 
-    private void HandleServicesEvent(ushort eventId, int headerPid, ReadOnlySpan<byte> payload)
+    internal void HandleServicesEvent(ushort eventId, int headerPid, ReadOnlySpan<byte> payload, long rawTimestamp)
     {
         var reader = new EtwPayloadReader(payload);
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
         if (eventId == 105)
         {
             // Event 105: ExecutionPhase(4), CurrentState(4), StartType(4), PID(4), ServiceName(str), ImageName(str)
-            if (!reader.TrySkip(12)
+            if (!reader.TrySkip(4)
+                || !reader.TryReadUInt32(out uint currentState)
+                || !reader.TryReadUInt32(out uint startType)
                 || !reader.TryReadUInt32(out uint rawServicePid)
                 || !reader.TryReadUnicodeString(out string serviceName))
             {
@@ -2220,11 +2770,46 @@ public sealed partial class KernelTelemetryCollector
             }
 
             _ = reader.TryReadUnicodeString(out string imageName);
-            HandleServiceStarted(unchecked((int)rawServicePid), serviceName, imageName);
+            int servicePid = unchecked((int)rawServicePid);
+            HandleServiceStarted(servicePid, serviceName, imageName);
+
+            bool shouldEmit = (servicePid > 4 && !IsExcludedProcessId(servicePid) && _trackedPidSet.ContainsKey(servicePid))
+                || startType is 0u or 1u;
+            if (!shouldEmit && !string.IsNullOrWhiteSpace(serviceName))
+            {
+                string trimmedSvc = serviceName.Trim();
+                lock (_stateLock)
+                {
+                    shouldEmit = _trackedServiceClients.ContainsKey(trimmedSvc)
+                        || _seededWatchedServiceNames.Contains(trimmedSvc);
+                }
+            }
+
+            if (shouldEmit)
+            {
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.ServiceEvent,
+                    servicePid > 4 ? servicePid : headerPid,
+                    headerStartKey: 0ul,
+                    processName: null,
+                    action: "ServiceStart",
+                    target: serviceName.Trim(),
+                    detail: string.IsNullOrWhiteSpace(imageName) ? null : TruncatePreview(imageName.Trim()),
+                    timestamp,
+                    extra: string.Create(CultureInfo.InvariantCulture, $"State={currentState}"),
+                    targetProcessId: servicePid,
+                    targetProcessStartKey: servicePid > 4 ? ResolveActiveStartKey(servicePid) : 0ul,
+                    flags: startType);
+            }
+
             return;
         }
 
         string? clientServiceName = null;
+        string? detail = null;
+        string? extra = null;
+        string action = "ServiceEvent";
+        uint eventFlags = 0u;
         ulong clientStartKey = 0ul;
         uint rawClientPid = 0u;
 
@@ -2233,26 +2818,32 @@ public sealed partial class KernelTelemetryCollector
             case 200:
                 // ServiceName(str), DisplayName(str), ControlCode(4), ClientProcessStartKey(8), ClientProcessId(4)
                 if (!reader.TryReadUnicodeString(out clientServiceName)
-                    || !reader.TryReadUnicodeString(out _)
-                    || !reader.TrySkip(4)
+                    || !reader.TryReadUnicodeString(out string displayName)
+                    || !reader.TryReadUInt32(out uint controlCode)
                     || !reader.TryReadUInt64(out clientStartKey)
                     || !reader.TryReadUInt32(out rawClientPid))
                 {
                     return;
                 }
 
+                action = "ServiceControl";
+                detail = string.IsNullOrWhiteSpace(displayName) ? null : TruncatePreview(displayName);
+                eventFlags = controlCode;
                 break;
 
             case 201:
                 // ServiceName(str), NewStartType(4), ClientProcessStartKey(8), ClientProcessId(4)
                 if (!reader.TryReadUnicodeString(out clientServiceName)
-                    || !reader.TrySkip(4)
+                    || !reader.TryReadUInt32(out uint newStartType)
                     || !reader.TryReadUInt64(out clientStartKey)
                     || !reader.TryReadUInt32(out rawClientPid))
                 {
                     return;
                 }
 
+                action = "ServiceStartTypeChanged";
+                detail = string.Create(CultureInfo.InvariantCulture, $"NewStartType={newStartType}");
+                eventFlags = newStartType;
                 break;
 
             case 202:
@@ -2260,20 +2851,27 @@ public sealed partial class KernelTelemetryCollector
             case 204:
                 // ServiceName(str), NewValueName/ServiceHostName(str), ClientProcessStartKey(8), ClientProcessId(4)
                 if (!reader.TryReadUnicodeString(out clientServiceName)
-                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string changedVal)
                     || !reader.TryReadUInt64(out clientStartKey)
                     || !reader.TryReadUInt32(out rawClientPid))
                 {
                     return;
                 }
 
+                action = eventId switch
+                {
+                    202 => "ServiceImagePathChanged",
+                    203 => "ServiceConfigChanged",
+                    _ => "ServiceHostChanged",
+                };
+                detail = string.IsNullOrWhiteSpace(changedVal) ? null : TruncatePreview(changedVal);
                 break;
 
             case 205:
                 // ServiceName(str), LoadOrderGroup(str), SvchostGroup(str), 3*Boolean(12), ClientProcessStartKey(8), ClientProcessId(4)
                 if (!reader.TryReadUnicodeString(out clientServiceName)
-                    || !reader.TryReadUnicodeString(out _)
-                    || !reader.TryReadUnicodeString(out _)
+                    || !reader.TryReadUnicodeString(out string loadOrderGroup)
+                    || !reader.TryReadUnicodeString(out string svchostGroup)
                     || !reader.TrySkip(12)
                     || !reader.TryReadUInt64(out clientStartKey)
                     || !reader.TryReadUInt32(out rawClientPid))
@@ -2281,58 +2879,234 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
+                action = "ServiceCreated";
+                detail = string.IsNullOrWhiteSpace(loadOrderGroup) ? null : TruncatePreview(loadOrderGroup);
+                extra = string.IsNullOrWhiteSpace(svchostGroup) ? null : TruncatePreview(svchostGroup);
                 break;
         }
 
         int clientPid = rawClientPid > 0 ? unchecked((int)rawClientPid) : headerPid;
         if (!string.IsNullOrWhiteSpace(clientServiceName) && clientPid > 4)
         {
-            RecordServiceClientAttribution(clientServiceName, clientPid, clientStartKey);
+            ulong normalizedStartKey = NormalizeKernelProcessStartKey(clientStartKey);
+            RecordServiceClientAttribution(clientServiceName, clientPid, normalizedStartKey);
+
+            bool clientTracked = !IsExcludedProcessId(clientPid)
+                && (_trackedPidSet.ContainsKey(clientPid) || _trackedPidBitmap.Contains(clientPid));
+            if (!clientTracked)
+            {
+                lock (_stateLock)
+                {
+                    clientTracked = IsTrackedParentLocked(clientPid, normalizedStartKey);
+                }
+            }
+
+            if (clientTracked)
+            {
+                RecordStructuredEtwEvent(
+                    TelemetryStructuredEtwKind.ServiceEvent,
+                    clientPid,
+                    normalizedStartKey,
+                    processName: null,
+                    action: action,
+                    target: clientServiceName.Trim(),
+                    detail: detail,
+                    timestamp,
+                    extra: extra,
+                    flags: eventFlags,
+                    wakeImmediately: eventId is 202 or 205);
+            }
         }
     }
 
-    private void HandleTaskSchedulerEvent(ushort eventId, byte version, int headerPid, ReadOnlySpan<byte> payload)
+    internal void HandleTaskSchedulerEvent(
+        ushort eventId,
+        byte version,
+        int headerPid,
+        ReadOnlySpan<byte> payload,
+        long rawTimestamp)
     {
         var reader = new EtwPayloadReader(payload);
+        DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
         switch (eventId)
         {
             case 106: // TaskRegistered: TaskName(str), UserContext(str)
             case 140: // TaskUpdated: TaskName(str), UserName(str)
-                if (reader.TryReadUnicodeString(out string registeredTaskName)
-                    && !string.IsNullOrWhiteSpace(registeredTaskName))
+            {
+                if (!reader.TryReadUnicodeString(out string registeredTaskName)
+                    || string.IsNullOrWhiteSpace(registeredTaskName))
                 {
-                    RecordScheduledTaskRegisteredOrUpdated(registeredTaskName, headerPid);
+                    return;
+                }
+
+                _ = reader.TryReadUnicodeString(out string userContext);
+                RecordScheduledTaskRegisteredOrUpdated(registeredTaskName, headerPid);
+
+                string normalizedTask = NormalizeScheduledTaskName(registeredTaskName);
+                bool nonWindowsTask = !normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase);
+                int attributedPid = ResolveTaskAttributionPid(normalizedTask, headerPid);
+                bool callerTracked = attributedPid > 4
+                    && !IsExcludedProcessId(attributedPid)
+                    && (_trackedPidSet.ContainsKey(attributedPid) || _trackedPidBitmap.Contains(attributedPid));
+
+                if (nonWindowsTask || callerTracked)
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.TaskEvent,
+                        attributedPid > 4 ? attributedPid : headerPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: eventId == 106 ? "TaskRegistered" : "TaskUpdated",
+                        target: normalizedTask,
+                        detail: string.IsNullOrWhiteSpace(userContext) ? null : TruncatePreview(userContext),
+                        timestamp,
+                        wakeImmediately: nonWindowsTask);
                 }
 
                 break;
+            }
+
+            case 141: // TaskDeleted: TaskName(str), UserName(str)
+            {
+                if (!reader.TryReadUnicodeString(out string deletedTaskName)
+                    || string.IsNullOrWhiteSpace(deletedTaskName))
+                {
+                    return;
+                }
+
+                _ = reader.TryReadUnicodeString(out string userName);
+                string normalizedTask = NormalizeScheduledTaskName(deletedTaskName);
+                bool nonWindowsTask = !normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase);
+                int attributedPid = ResolveTaskAttributionPid(normalizedTask, headerPid);
+                bool callerTracked = attributedPid > 4
+                    && !IsExcludedProcessId(attributedPid)
+                    && (_trackedPidSet.ContainsKey(attributedPid) || _trackedPidBitmap.Contains(attributedPid));
+
+                if (nonWindowsTask || callerTracked)
+                {
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.TaskEvent,
+                        attributedPid > 4 ? attributedPid : headerPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "TaskDeleted",
+                        target: normalizedTask,
+                        detail: string.IsNullOrWhiteSpace(userName) ? null : TruncatePreview(userName),
+                        timestamp);
+                }
+
+                break;
+            }
 
             case 129: // CreatedTaskProcess: TaskName(str), Path(str), ProcessID(4), Priority(4)
-                if (reader.TryReadUnicodeString(out string startedTaskName)
-                    && reader.TryReadUnicodeString(out string actionPath)
-                    && reader.TryReadUInt32(out uint rawTaskPid))
+            {
+                if (!reader.TryReadUnicodeString(out string startedTaskName)
+                    || !reader.TryReadUnicodeString(out string actionPath)
+                    || !reader.TryReadUInt32(out uint rawTaskPid))
                 {
-                    HandleScheduledTaskProcessStarted(
-                        startedTaskName,
-                        actionPath,
-                        unchecked((int)rawTaskPid));
+                    return;
+                }
+
+                int taskPid = unchecked((int)rawTaskPid);
+                HandleScheduledTaskProcessStarted(startedTaskName, actionPath, taskPid);
+
+                string normalizedTask = NormalizeScheduledTaskName(startedTaskName);
+                bool nonWindowsTask = !normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase);
+                bool taskTracked = taskPid > 4 && !IsExcludedProcessId(taskPid) && _trackedPidSet.ContainsKey(taskPid);
+                if (nonWindowsTask || taskTracked)
+                {
+                    int creatorPid = ResolveTaskAttributionPid(normalizedTask, headerPid);
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.TaskEvent,
+                        creatorPid > 4 ? creatorPid : taskPid,
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "TaskProcessCreated",
+                        target: normalizedTask,
+                        detail: string.IsNullOrWhiteSpace(actionPath) ? null : TruncatePreview(actionPath),
+                        timestamp,
+                        targetProcessId: taskPid,
+                        targetProcessStartKey: taskPid > 4 ? ResolveActiveStartKey(taskPid) : 0ul);
                 }
 
                 break;
+            }
 
             case 200: // ActionStarted: TaskName(str), ActionName(str), TaskInstanceId(16), [EnginePID(4) in v1+]
-                if (version >= 1
-                    && reader.TryReadUnicodeString(out string actionTaskName)
-                    && reader.TryReadUnicodeString(out string actionExe)
-                    && reader.TrySkip(16)
-                    && reader.TryReadUInt32(out uint rawEnginePid))
+            {
+                if (!reader.TryReadUnicodeString(out string actionTaskName)
+                    || !reader.TryReadUnicodeString(out string actionExe)
+                    || !reader.TrySkip(16))
                 {
-                    _ = actionTaskName;
-                    _ = actionExe;
-                    _ = rawEnginePid;
+                    return;
+                }
+
+                uint rawEnginePid = 0u;
+                if (version >= 1)
+                {
+                    _ = reader.TryReadUInt32(out rawEnginePid);
+                }
+
+                string normalizedTask = NormalizeScheduledTaskName(actionTaskName);
+                if (string.IsNullOrEmpty(normalizedTask))
+                {
+                    return;
+                }
+
+                bool nonWindowsTask = !normalizedTask.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase);
+                int creatorPid = ResolveTaskAttributionPid(normalizedTask, headerPid);
+                bool isTrackedTask;
+                lock (_stateLock)
+                {
+                    isTrackedTask = _trackedScheduledTasks.ContainsKey(normalizedTask)
+                        || _seededWatchedScheduledTaskNames.Contains(normalizedTask);
+                }
+
+                if (nonWindowsTask || isTrackedTask)
+                {
+                    int enginePid = unchecked((int)rawEnginePid);
+                    RecordStructuredEtwEvent(
+                        TelemetryStructuredEtwKind.TaskEvent,
+                        creatorPid > 4 ? creatorPid : (enginePid > 4 ? enginePid : headerPid),
+                        headerStartKey: 0ul,
+                        processName: null,
+                        action: "ActionStarted",
+                        target: normalizedTask,
+                        detail: string.IsNullOrWhiteSpace(actionExe) ? null : TruncatePreview(actionExe),
+                        timestamp,
+                        targetProcessId: enginePid > 4 ? enginePid : 0);
                 }
 
                 break;
+            }
         }
+    }
+
+    private int ResolveTaskAttributionPid(string normalizedTaskName, int headerPid)
+    {
+        lock (_stateLock)
+        {
+            if (_trackedScheduledTasks.TryGetValue(normalizedTaskName, out ScheduledTaskAttribution attribution)
+                && attribution.CreatorProcessId > 4)
+            {
+                return attribution.CreatorProcessId;
+            }
+
+            if (headerPid > 4 && !IsExcludedProcessId(headerPid) && IsTrackedParentLocked(headerPid, parentStartKey: 0))
+            {
+                return headerPid;
+            }
+
+            if (_recentSchtasksCreatorPid > 4
+                && _recentSchtasksTimestamp != 0
+                && Stopwatch.GetElapsedTime(_recentSchtasksTimestamp) <= TimeSpan.FromSeconds(10)
+                && !normalizedTaskName.StartsWith(@"Microsoft\Windows\", StringComparison.OrdinalIgnoreCase))
+            {
+                return _recentSchtasksCreatorPid;
+            }
+        }
+
+        return headerPid;
     }
 
     private void HandleShellCoreEvent(ushort eventId, int headerPid, ReadOnlySpan<byte> payload)
@@ -2711,6 +3485,19 @@ public sealed partial class KernelTelemetryCollector
             return true;
         }
 
+        public bool TryReadByte(out byte value)
+        {
+            if (Remaining < 1)
+            {
+                value = 0;
+                return false;
+            }
+
+            value = _data[_offset];
+            _offset++;
+            return true;
+        }
+
         public bool TryReadUInt16(out ushort value)
         {
             if (Remaining < sizeof(ushort))
@@ -2721,6 +3508,19 @@ public sealed partial class KernelTelemetryCollector
 
             value = BinaryPrimitives.ReadUInt16LittleEndian(_data.Slice(_offset, sizeof(ushort)));
             _offset += sizeof(ushort);
+            return true;
+        }
+
+        public bool TryReadInt32(out int value)
+        {
+            if (Remaining < sizeof(int))
+            {
+                value = 0;
+                return false;
+            }
+
+            value = BinaryPrimitives.ReadInt32LittleEndian(_data.Slice(_offset, sizeof(int)));
+            _offset += sizeof(int);
             return true;
         }
 
