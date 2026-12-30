@@ -246,6 +246,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         // closing and deleting SQLite so a concurrent 100ms coalescer tick cannot recreate an
         // orphaned <id>.db after deletion.
         ClearDetectionRuntimeState(trimmedId);
+        ClearPreVerifiedLaunchSignatures(trimmedId);
 
         while (true)
         {
@@ -302,6 +303,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             _pollCursors.TryRemove(trimmedId, out _);
             ClearMemoryArtifactState(trimmedId);
             ClearDetectionRuntimeState(trimmedId);
+            ClearPreVerifiedLaunchSignatures(trimmedId);
             _archivedOverviewCache.TryRemove(trimmedId, out _);
 
             TryDeleteSandboxMemoryCapturesDirectory(trimmedId);
@@ -347,9 +349,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         // Clear detection runtime state (disposing coalescer timers and removing _pipelines under
         // _ingestLock) BEFORE closing SQLite so zero concurrent backfills mutate the closed/copied DB.
+        ProcessTrustTable? capturedTrustTable = null;
         if (clearRuntimeState)
         {
+            _ = TryGetProcessTrustTable(trimmedId, out capturedTrustTable);
             ClearDetectionRuntimeState(trimmedId);
+            ClearPreVerifiedLaunchSignatures(trimmedId);
         }
 
         CloseAndRetireDatabaseSlotOnStop(trimmedId);
@@ -384,7 +389,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             capturedPlan.SandboxName,
                             capturedPlan.OwnerSid,
                             DetectionReportKind.Final,
-                            detectionToken).ConfigureAwait(false);
+                            detectionToken,
+                            trustTableOverride: capturedTrustTable).ConfigureAwait(false);
                     }
                 },
                 CancellationToken.None);
@@ -467,9 +473,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         // Clear detection runtime state BEFORE closing SQLite so zero concurrent backfills mutate
         // the closed or forensic-copied DB.
+        ProcessTrustTable? capturedTrustTable = null;
         if (clearRuntimeState)
         {
+            _ = TryGetProcessTrustTable(trimmedId, out capturedTrustTable);
             ClearDetectionRuntimeState(trimmedId);
+            ClearPreVerifiedLaunchSignatures(trimmedId);
         }
 
         CloseAndRetireDatabaseSlotOnStop(trimmedId);
@@ -489,7 +498,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     capturedName,
                     capturedOwnerSid,
                     DetectionReportKind.Final,
-                    reportDetectionToken),
+                    reportDetectionToken,
+                    trustTableOverride: capturedTrustTable),
                 CancellationToken.None);
         }
     }
@@ -611,6 +621,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         FlushHostFeedSynchronously(trimmedId);
         _pollCursors.TryRemove(trimmedId, out _);
         ClearMemoryArtifactState(trimmedId);
+        // Evict cached pipeline (clearing pre-reboot PID/LSASS maps) and reset the shared
+        // ProcessTrustTable in place so Boot 2 pipelines stay bound to the same table instance
+        // while preserving immutable read-only Plan 9 mount pre-seeds.
+        ClearDetectionRuntimeState(trimmedId);
+        ResetPreVerifiedLaunchSignaturesForReboot(trimmedId);
 
         _ = TryExecuteWithDatabase(
             trimmedId,
@@ -1047,6 +1062,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         || (effectiveBatch.Network is { Count: > 0 })
                         || (effectiveBatch.ApiEvents is { Count: > 0 })
                         || (effectiveBatch.SecuritySignals is { Count: > 0 })
+                        || (effectiveBatch.ProcessImageSignatures is { Count: > 0 })
                         || (effectiveBatch.HealthMetrics is { Count: > 0 })
                         || (effectiveBatch.ProcessIconsBase64 is { Count: > 0 })
                         || (effectiveBatch.ProcessCpuDeltas is { Count: > 0 })

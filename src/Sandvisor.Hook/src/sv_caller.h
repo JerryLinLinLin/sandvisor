@@ -1,6 +1,7 @@
 #ifndef SANDVISOR_HOOK_SRC_SV_CALLER_H_
 #define SANDVISOR_HOOK_SRC_SV_CALLER_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -50,6 +51,14 @@ void SvClassifyCallerAddress(_In_opt_ const void* return_address, _Out_ SvCaller
 // Classifies return_address directly without stack walking (safe inside JIT/CLR callbacks).
 void SvClassifyCallerAddressNoWalk(_In_opt_ const void* return_address,
                                    _Out_ SvCallerInfo* out_info);
+
+// Cross-architecture (x64 & x86) lock-free CLR JIT AllocationBase tracking table.
+// Tracks verified CLR JIT code heap allocations so managed frames classify as App
+// (not UnbackedExec) and x64 Syscall IC Layer 2 recognizes managed P/Invoke stubs.
+bool SvCallerHasClrJitAllocBases(void);
+bool SvCallerIsClrJitAllocBase(_In_ uint64_t alloc_base);
+void SvCallerRegisterClrJitAllocBase(_In_opt_ const void* alloc_base);
+void SvCallerRevokeClrJitAllocBase(_In_opt_ const void* alloc_base);
 
 #ifdef __cplusplus
 }

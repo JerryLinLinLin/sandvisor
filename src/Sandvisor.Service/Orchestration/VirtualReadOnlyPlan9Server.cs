@@ -21,7 +21,8 @@ internal sealed record DetachedVirtualPlan9Entry(
     long InitialLength,
     DateTime CreationTimeUtc,
     DateTime LastWriteTimeUtc,
-    DateTime LastAccessTimeUtc);
+    DateTime LastAccessTimeUtc,
+    PeStaticInspectionResult? PreInspection = null);
 
 /// <summary>
 /// Per-VM authenticated, strictly read-only 9P2000.L virtual file server for host-to-sandbox
@@ -43,7 +44,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             long initialLength,
             DateTime creationTimeUtc,
             DateTime lastWriteTimeUtc,
-            DateTime lastAccessTimeUtc)
+            DateTime lastAccessTimeUtc,
+            PeStaticInspectionResult? preInspection)
         {
             EntryId = entryId;
             VirtualFileName = virtualFileName;
@@ -54,6 +56,7 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             CreationTimeUtc = creationTimeUtc;
             LastWriteTimeUtc = lastWriteTimeUtc;
             LastAccessTimeUtc = lastAccessTimeUtc;
+            PreInspection = preInspection;
         }
 
         private long _cachedLength;
@@ -73,6 +76,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         public DateTime LastWriteTimeUtc { get; }
 
         public DateTime LastAccessTimeUtc { get; }
+
+        public PeStaticInspectionResult? PreInspection { get; }
 
         public P9Qid Qid => new(P9QidType.File, Version: 0, Path: QidPath);
 
@@ -347,7 +352,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         long initialLength,
         DateTime creationTimeUtc,
         DateTime lastWriteTimeUtc,
-        DateTime lastAccessTimeUtc)
+        DateTime lastAccessTimeUtc,
+        PeStaticInspectionResult? preInspection = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(shareAccessName);
@@ -362,6 +368,18 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             || trimmedFileName is "." or "..")
         {
             throw new ArgumentException($"Virtual file name '{virtualFileName}' must be a single filename.", nameof(virtualFileName));
+        }
+
+        // Pre-inspect PE static layout & Authenticode directly through the already caller-impersonated
+        // pinned non-reparse SafeFileHandle (4 KB fast-path for unsigned/non-PE files; zero raw host opens).
+        PeStaticInspectionResult? effectivePreInspection = preInspection;
+        if (effectivePreInspection is null && !pinnedHandle.IsInvalid && !pinnedHandle.IsClosed)
+        {
+            PeStaticInspectionResult inspected = PeStaticInspector.InspectHandle(pinnedHandle, initialLength);
+            if (inspected.IsPe)
+            {
+                effectivePreInspection = inspected;
+            }
         }
 
         PinnedVirtualFileEntry? displaced = null;
@@ -387,7 +405,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                 initialLength: initialLength,
                 creationTimeUtc: creationTimeUtc,
                 lastWriteTimeUtc: lastWriteTimeUtc,
-                lastAccessTimeUtc: lastAccessTimeUtc);
+                lastAccessTimeUtc: lastAccessTimeUtc,
+                preInspection: effectivePreInspection);
 
             share.EntriesByName[trimmedFileName] = entry;
             share.RootVersion++;
@@ -395,6 +414,46 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
         }
 
         displaced?.DisposeHandle();
+    }
+
+    internal bool TryGetPreInspection(
+        string shareAccessName,
+        string entryId,
+        out PeStaticInspectionResult? preInspection,
+        out long fileLength)
+    {
+        preInspection = null;
+        fileLength = 0;
+        if (string.IsNullOrWhiteSpace(shareAccessName) || string.IsNullOrWhiteSpace(entryId))
+        {
+            return false;
+        }
+
+        string normalizedShare = NormalizeShareName(shareAccessName);
+        lock (_sharesLock)
+        {
+            if (!_shares.TryGetValue(normalizedShare, out VirtualShareTable? share))
+            {
+                return false;
+            }
+
+            foreach (PinnedVirtualFileEntry entry in share.EntriesByName.Values)
+            {
+                if (string.Equals(entry.EntryId, entryId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (entry.PreInspection is null)
+                    {
+                        return false;
+                    }
+
+                    preInspection = entry.PreInspection;
+                    fileLength = entry.TryGetLength(out long len) ? len : entry.PreInspection.FileSizeBytes;
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     public void AddDetachedEntry(DetachedVirtualPlan9Entry entry)
@@ -409,7 +468,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
             entry.InitialLength,
             entry.CreationTimeUtc,
             entry.LastWriteTimeUtc,
-            entry.LastAccessTimeUtc);
+            entry.LastAccessTimeUtc,
+            entry.PreInspection);
     }
 
     /// <summary>
@@ -447,7 +507,8 @@ internal sealed partial class VirtualReadOnlyPlan9Server : IAsyncDisposable
                                 InitialLength: currentLength,
                                 CreationTimeUtc: entry.CreationTimeUtc,
                                 LastWriteTimeUtc: entry.LastWriteTimeUtc,
-                                LastAccessTimeUtc: entry.LastAccessTimeUtc));
+                                LastAccessTimeUtc: entry.LastAccessTimeUtc,
+                                PreInspection: entry.PreInspection));
                         }
                     }
 

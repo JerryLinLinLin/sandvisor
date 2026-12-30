@@ -86,14 +86,24 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.autostart",
+      "group": "Behmon.B.autostart.suspicious",
       "title": "Explorer startup policy entry set",
       "description": "A process wrote an entry in the policy list of programs that Explorer runs at sign-in.",
-      "groupTitle": "Programs and files at sign-in",
+      "groupTitle": "High-risk sign-in persistence",
       "where": {
-        "key|equals": [
-          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
-          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+              "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
         ]
       }
     },
@@ -121,18 +131,32 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.autostart",
+      "group": "Behmon.B.autostart.suspicious",
       "title": "Legacy Windows startup value set",
-      "description": "A process wrote a Run or Load command in the Windows compatibility settings.",
-      "groupTitle": "Programs and files at sign-in",
+      "description": "A process wrote a nonempty Run or Load command in the Windows compatibility settings.",
+      "groupTitle": "High-risk sign-in persistence",
       "where": {
-        "key|equals": [
-          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
-          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
-        ],
-        "value|equals": [
-          "Run",
-          "Load"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
+              "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "Run",
+              "Load"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
         ]
       }
     },
@@ -287,10 +311,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.jokeware",
+      "group": "Behmon.B.jokeware.restrict",
       "title": "Task Manager restriction requested",
       "description": "The current user policy value selects a restriction on access to Task Manager.",
-      "groupTitle": "Access to desktop controls and system tools",
+      "groupTitle": "Desktop and system tool restrictions",
       "where": {
         "key|equals": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
         "value|equals": "DisableTaskMgr",
@@ -319,10 +343,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.jokeware",
+      "group": "Behmon.B.jokeware.restrict",
       "title": "Registry Editor restriction requested",
       "description": "The current user policy value selects a restriction on access to Registry Editor.",
-      "groupTitle": "Access to desktop controls and system tools",
+      "groupTitle": "Desktop and system tool restrictions",
       "where": {
         "key|equals": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
         "value|equals": "DisableRegistryTools",
@@ -354,10 +378,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.jokeware",
+      "group": "Behmon.B.jokeware.restrict",
       "title": "Command Prompt restriction requested",
       "description": "The current user policy value selects a restriction on the use of the command processor.",
-      "groupTitle": "Access to desktop controls and system tools",
+      "groupTitle": "Desktop and system tool restrictions",
       "where": {
         "key|equals": "HKCU\\Software\\Policies\\Microsoft\\Windows\\System",
         "value|equals": "DisableCMD",
@@ -392,10 +416,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.jokeware",
+      "group": "Behmon.B.jokeware.restrict",
       "title": "Desktop restriction requested",
       "description": "The current user policy value selects a restriction on desktop items or the desktop context menu.",
-      "groupTitle": "Access to desktop controls and system tools",
+      "groupTitle": "Desktop and system tool restrictions",
       "where": {
         "key|equals": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
         "value|equals": [
@@ -447,10 +471,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.jokeware",
+      "group": "Behmon.B.jokeware.restrict",
       "title": "Control Panel restriction requested",
       "description": "The current user policy value selects a restriction on access to Control Panel and Settings.",
-      "groupTitle": "Access to desktop controls and system tools",
+      "groupTitle": "Desktop and system tool restrictions",
       "where": {
         "key|equals": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer",
         "value|equals": "NoControlPanel",
@@ -543,16 +567,38 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.logon",
+      "group": "Behmon.B.logon.hijack",
       "title": "Custom user interface policy written",
-      "description": "A process set the policy that specifies a shell for the user session.",
-      "groupTitle": "Windows sign-in and session configuration",
+      "description": "A process set a nonempty non-default policy specifying a custom shell for the user session.",
+      "groupTitle": "High-risk sign-in shell or extension hijack",
       "where": {
-        "key|equals": [
-          "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
-        ],
-        "value|equals": "Shell"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+              "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Shell"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "explorer.exe",
+          "C:\\Windows\\explorer.exe"
+        ]
       }
     },
     {
@@ -560,19 +606,33 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.logon",
+      "group": "Behmon.B.logon.hijack",
       "title": "Winlogon extension setting written",
-      "description": "A process wrote a registry value for a legacy sign-in module, application setup or a Winlogon system process.",
-      "groupTitle": "Windows sign-in and session configuration",
+      "description": "A process wrote a nonempty registry value for a legacy sign-in module, application setup or a Winlogon system process.",
+      "groupTitle": "High-risk sign-in shell or extension hijack",
       "where": {
-        "key|equals": [
-          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
-          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
-        ],
-        "value|equals": [
-          "GinaDLL",
-          "AppSetup",
-          "System"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+              "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "GinaDLL",
+              "AppSetup",
+              "System"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
         ]
       }
     },
@@ -581,16 +641,30 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.logon",
+      "group": "Behmon.B.logon.hijack",
       "title": "Winlogon notification module set",
-      "description": "A legacy Winlogon notification package received a library name.",
-      "groupTitle": "Windows sign-in and session configuration",
+      "description": "A legacy Winlogon notification package received a nonempty library name.",
+      "groupTitle": "High-risk sign-in shell or extension hijack",
       "where": {
-        "key|startsWith": [
-          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Notify\\",
-          "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Notify\\"
-        ],
-        "value|equals": "DLLName"
+        "all": [
+          {
+            "field": "key",
+            "op": "startsWith",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Notify\\",
+              "HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Notify\\"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "DLLName"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -632,16 +706,30 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.logon",
+      "group": "Behmon.B.logon.hijack",
       "title": "Remote session startup command set",
-      "description": "A process configured the initial application for a Remote Desktop session.",
-      "groupTitle": "Windows sign-in and session configuration",
+      "description": "A process configured a nonempty initial application for a Remote Desktop session.",
+      "groupTitle": "High-risk sign-in shell or extension hijack",
       "where": {
-        "key|equals": [
-          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
-          "HKLM\\Software\\Policies\\Microsoft\\Windows NT\\Terminal Services"
-        ],
-        "value|equals": "InitialProgram"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
+              "HKLM\\Software\\Policies\\Microsoft\\Windows NT\\Terminal Services"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "InitialProgram"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -649,16 +737,38 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.boot",
+      "group": "Behmon.B.boot.hijack",
       "title": "Session Manager command list written",
-      "description": "A process set a command list used during system or session initialization.",
-      "groupTitle": "Boot and session initialization",
+      "description": "A process set a nonempty non-default command list used during system or session initialization.",
+      "groupTitle": "Boot and session initialization hijack",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager",
-        "value|equals": [
-          "BootExecute",
-          "SetupExecute",
-          "Execute"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "BootExecute",
+              "SetupExecute",
+              "Execute"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "autocheck autochk *",
+          "autocheck autochk *\\0"
         ]
       }
     },
@@ -667,17 +777,31 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.boot",
+      "group": "Behmon.B.boot.hijack",
       "title": "Session subsystem definition set",
       "description": "A process wrote a subsystem command or a subsystem selection list.",
-      "groupTitle": "Boot and session initialization",
+      "groupTitle": "Boot and session initialization hijack",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\SubSystems",
-        "value|equals": [
-          "Windows",
-          "Required",
-          "Optional",
-          "Posix"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\SubSystems"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "Windows",
+              "Required",
+              "Optional",
+              "Posix"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
         ]
       }
     },
@@ -686,13 +810,27 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.boot",
+      "group": "Behmon.B.boot.hijack",
       "title": "Boot verification program set",
-      "description": "A process set the image path of the program that reports successful startup.",
-      "groupTitle": "Boot and session initialization",
+      "description": "A process set a nonempty image path for the program that reports successful startup.",
+      "groupTitle": "Boot and session initialization hijack",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\BootVerificationProgram",
-        "value|equals": "ImagePath"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\BootVerificationProgram"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ImagePath"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -700,13 +838,35 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.boot",
+      "group": "Behmon.B.boot.hijack",
       "title": "Safe Mode shell setting written",
-      "description": "A process wrote the alternate shell command for Safe Mode.",
-      "groupTitle": "Boot and session initialization",
+      "description": "A process wrote a nonempty non-default alternate shell command for Safe Mode.",
+      "groupTitle": "Boot and session initialization hijack",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot",
-        "value|equals": "AlternateShell"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "AlternateShell"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "cmd.exe",
+          "C:\\Windows\\System32\\cmd.exe"
+        ]
       }
     },
     {
@@ -763,16 +923,45 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.authentication",
+      "group": "Behmon.B.authentication.tamper",
       "title": "LSA package list written",
-      "description": "A process set the list of authentication, security or notification packages for the Local Security Authority.",
-      "groupTitle": "Authentication modules and network providers",
+      "description": "A process set a nonempty non-default list of authentication, security or notification packages for the Local Security Authority.",
+      "groupTitle": "Authentication and credential provider tampering",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa",
-        "value|equals": [
-          "Authentication Packages",
-          "Security Packages",
-          "Notification Packages"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "Authentication Packages",
+              "Security Packages",
+              "Notification Packages"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "msv1_0",
+          "msv1_0\\0",
+          "scecli",
+          "scecli\\0",
+          "\"\"",
+          "kerberos",
+          "wdigest",
+          "tspkg",
+          "pku2u"
         ]
       }
     },
@@ -781,13 +970,35 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.authentication",
+      "group": "Behmon.B.authentication.tamper",
       "title": "Security provider list set",
-      "description": "A process wrote the library list used by the Windows security provider interface.",
-      "groupTitle": "Authentication modules and network providers",
+      "description": "A process wrote a nonempty non-default library list used by the Windows security provider interface.",
+      "groupTitle": "Authentication and credential provider tampering",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders",
-        "value|equals": "SecurityProviders"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecurityProviders"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "SecurityProviders"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "credssp.dll",
+          "msapsspc.dll, schannel.dll, digest.dll, msnsspc.dll"
+        ]
       }
     },
     {
@@ -795,13 +1006,27 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.authentication",
+      "group": "Behmon.B.authentication.tamper",
       "title": "Additional LSA security packages set",
-      "description": "A process set the list of supplemental security packages in the LSA operating system configuration.",
-      "groupTitle": "Authentication modules and network providers",
+      "description": "A process set a nonempty list of supplemental security packages in the LSA operating system configuration.",
+      "groupTitle": "Authentication and credential provider tampering",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\OSConfig",
-        "value|equals": "Security Packages"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\OSConfig"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Security Packages"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -809,10 +1034,10 @@
       "event": "registry.createKey",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.authentication",
+      "group": "Behmon.B.authentication.tamper",
       "title": "Sign-in provider registration created",
       "description": "A new key appeared under credential providers, their filters or providers available before sign-in.",
-      "groupTitle": "Authentication modules and network providers",
+      "groupTitle": "Authentication and credential provider tampering",
       "where": {
         "key|startsWith": [
           "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\",
@@ -933,24 +1158,42 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.execution",
+      "group": "Behmon.B.execution.hijack",
       "title": "Executable launch command written",
-      "description": "A process wrote a command setting for launching an executable, a command file or a batch file.",
-      "groupTitle": "Program launch settings and library registration",
+      "description": "A process wrote a nonempty non-default command setting for launching an executable, a command file or a batch file.",
+      "groupTitle": "Executable launch and DLL load hijacking",
       "where": {
-        "key|equals": [
-          "HKLM\\Software\\Classes\\exefile\\shell\\open\\command",
-          "HKLM\\Software\\Classes\\comfile\\shell\\open\\command",
-          "HKLM\\Software\\Classes\\batfile\\shell\\open\\command",
-          "HKLM\\Software\\Classes\\cmdfile\\shell\\open\\command",
-          "HKCU\\Software\\Classes\\exefile\\shell\\open\\command",
-          "HKCU\\Software\\Classes\\comfile\\shell\\open\\command",
-          "HKCU\\Software\\Classes\\batfile\\shell\\open\\command",
-          "HKCU\\Software\\Classes\\cmdfile\\shell\\open\\command",
-          "HKCR\\exefile\\shell\\open\\command",
-          "HKCR\\comfile\\shell\\open\\command",
-          "HKCR\\batfile\\shell\\open\\command",
-          "HKCR\\cmdfile\\shell\\open\\command"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\Software\\Classes\\exefile\\shell\\open\\command",
+              "HKLM\\Software\\Classes\\comfile\\shell\\open\\command",
+              "HKLM\\Software\\Classes\\batfile\\shell\\open\\command",
+              "HKLM\\Software\\Classes\\cmdfile\\shell\\open\\command",
+              "HKCU\\Software\\Classes\\exefile\\shell\\open\\command",
+              "HKCU\\Software\\Classes\\comfile\\shell\\open\\command",
+              "HKCU\\Software\\Classes\\batfile\\shell\\open\\command",
+              "HKCU\\Software\\Classes\\cmdfile\\shell\\open\\command",
+              "HKCR\\exefile\\shell\\open\\command",
+              "HKCR\\comfile\\shell\\open\\command",
+              "HKCR\\batfile\\shell\\open\\command",
+              "HKCR\\cmdfile\\shell\\open\\command"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "\"%1\" %*",
+          "\"%1\"%*"
         ]
       }
     },
@@ -1003,19 +1246,65 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.execution",
+      "group": "Behmon.B.execution.hijack",
       "title": "AppInit configuration written",
-      "description": "A write concerned the shared library list or loading policy for AppInit.",
-      "groupTitle": "Program launch settings and library registration",
+      "description": "A process registered nonempty AppInit DLLs, enabled LoadAppInit_DLLs, or disabled signature enforcement.",
+      "groupTitle": "Executable launch and DLL load hijacking",
       "where": {
-        "key|equals": [
-          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
-          "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
-        ],
-        "value|equals": [
-          "AppInit_DLLs",
-          "LoadAppInit_DLLs",
-          "RequireSignedAppInit_DLLs"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
+              "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Windows"
+            ]
+          },
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "AppInit_DLLs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "notEmpty"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "LoadAppInit_DLLs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "equals",
+                    "value": "0x00000001 (1)"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "RequireSignedAppInit_DLLs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "equals",
+                    "value": "0x00000000 (0)"
+                  }
+                ]
+              }
+            ]
+          }
         ]
       }
     },
@@ -1024,12 +1313,22 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.execution",
+      "group": "Behmon.B.execution.hijack",
       "title": "Known DLL mapping written",
-      "description": "A process wrote a registration in the system list of known libraries.",
-      "groupTitle": "Program launch settings and library registration",
+      "description": "A process wrote a nonempty registration in the system list of known libraries.",
+      "groupTitle": "Executable launch and DLL load hijacking",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\KnownDLLs"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\KnownDLLs"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -1037,16 +1336,30 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.execution",
+      "group": "Behmon.B.execution.hijack",
       "title": "Application Verifier library list set",
-      "description": "A process set the verifier library list for an image in its execution options.",
-      "groupTitle": "Program launch settings and library registration",
+      "description": "A process set a nonempty verifier library list for an image in its execution options.",
+      "groupTitle": "Executable launch and DLL load hijacking",
       "where": {
-        "key|startsWith": [
-          "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
-          "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
-        ],
-        "value|equals": "VerifierDlls"
+        "all": [
+          {
+            "field": "key",
+            "op": "startsWith",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
+              "HKLM\\Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "VerifierDlls"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -1107,13 +1420,35 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.execution",
+      "group": "Behmon.B.execution.hijack",
       "title": "Background transfer service module set",
-      "description": "A process set the service library path for the Background Intelligent Transfer Service.",
-      "groupTitle": "Program launch settings and library registration",
+      "description": "A process set a nonempty non-default service library path for the Background Intelligent Transfer Service.",
+      "groupTitle": "Executable launch and DLL load hijacking",
       "where": {
-        "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BITS\\Parameters",
-        "value|equals": "ServiceDll"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\BITS\\Parameters"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ServiceDll"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "%SystemRoot%\\System32\\qmgr.dll",
+          "C:\\Windows\\System32\\qmgr.dll"
+        ]
       }
     },
     {
@@ -1121,16 +1456,30 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.execution",
+      "group": "Behmon.B.execution.hijack",
       "title": "Cryptographic operation library set",
-      "description": "A process wrote a library name for a registered object identifier operation in Windows cryptographic services.",
-      "groupTitle": "Program launch settings and library registration",
+      "description": "A process wrote a nonempty library name for a registered object identifier operation in Windows cryptographic services.",
+      "groupTitle": "Executable launch and DLL load hijacking",
       "where": {
-        "key|startsWith": [
-          "HKLM\\Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\",
-          "HKLM\\Software\\Wow6432Node\\Microsoft\\Cryptography\\OID\\EncodingType 0\\"
-        ],
-        "value|equals": "Dll"
+        "all": [
+          {
+            "field": "key",
+            "op": "startsWith",
+            "value": [
+              "HKLM\\Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\",
+              "HKLM\\Software\\Wow6432Node\\Microsoft\\Cryptography\\OID\\EncodingType 0\\"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Dll"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -1152,10 +1501,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.security",
+      "group": "Behmon.B.security.disable",
       "title": "Memory integrity set to zero",
       "description": "The recorded value requests that Windows turn off Memory integrity. Other policies may affect the result.",
-      "groupTitle": "Kernel protections and security logging",
+      "groupTitle": "Kernel protection and security logging disabled",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
         "value|equals": "Enabled",
@@ -1181,10 +1530,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.security",
+      "group": "Behmon.B.security.disable",
       "title": "Vulnerable driver blocklist set to zero",
       "description": "The recorded value requests that Windows turn off Vulnerable driver blocklist. Other policies may affect the result.",
-      "groupTitle": "Kernel protections and security logging",
+      "groupTitle": "Kernel protection and security logging disabled",
       "where": {
         "key|equals": "HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Config",
         "value|equals": "VulnerableDriverBlocklistEnable",
@@ -1213,10 +1562,10 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.security",
+      "group": "Behmon.B.security.disable",
       "title": "PowerShell script block logging set to zero",
       "description": "The recorded value requests that Windows turn off PowerShell script block logging. Other policies may affect the result.",
-      "groupTitle": "Kernel protections and security logging",
+      "groupTitle": "Kernel protection and security logging disabled",
       "where": {
         "key|equals": [
           "HKLM\\Software\\Policies\\Microsoft\\Windows\\PowerShell\\ScriptBlockLogging",
@@ -1977,19 +2326,43 @@
       "event": "registry.set",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.environment",
+      "group": "Behmon.B.environment.hijack",
       "title": "Windows system environment path set",
-      "description": "A process set a Windows directory or command interpreter variable in the user or machine environment.",
-      "groupTitle": "Process environment variables",
+      "description": "A process set a nonempty non-default Windows directory or command interpreter variable in the user or machine environment.",
+      "groupTitle": "System environment variable hijacking",
       "where": {
-        "key|equals": [
-          "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
-          "HKCU\\Environment"
-        ],
-        "value|equals": [
-          "SystemRoot",
-          "windir",
-          "ComSpec"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": [
+              "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+              "HKCU\\Environment"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "SystemRoot",
+              "windir",
+              "ComSpec"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "equals",
+        "value": [
+          "C:\\Windows",
+          "%SystemRoot%",
+          "C:\\Windows\\system32\\cmd.exe",
+          "%SystemRoot%\\system32\\cmd.exe"
         ]
       }
     },
@@ -2187,10 +2560,10 @@
       "event": "file.rename",
       "severity": "suspicious",
       "enabled": true,
-      "group": "Behmon.B.startupscript",
+      "group": "Behmon.B.startupscript.renamed",
       "title": "Script renamed to a Startup path",
       "description": "A rename with a recorded source path placed a script directly in a user or shared Startup folder.",
-      "groupTitle": "Script activity near startup changes",
+      "groupTitle": "Script moved into Startup folder",
       "where": {
         "path|windowsPath": [
           "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",

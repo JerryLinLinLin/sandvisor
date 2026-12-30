@@ -489,6 +489,7 @@ static const SvKnownModuleEntry kSvKnownModules[] = {
     {kSvModOle32, "ole32.dll", 9u},
     {kSvModCombase, "combase.dll", 11u},
     {kSvModDbghelp, "dbghelp.dll", 11u},
+    {kSvModDbghelp, "dbgcore.dll", 11u},
     {kSvModNetApi32, "netapi32.dll", 12u},
     {kSvModMpr, "mpr.dll", 7u},
     {kSvModOpenSsl, "ssleay32.dll", 12u},
@@ -611,9 +612,17 @@ __declspec(noinline) static void SnapshotNtdllDataSections(_In_ PVOID ntdll_base
     }
 
     const bool is_exec = (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u;
-    const bool is_data = (sec.Characteristics & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA |
-                                                 IMAGE_SCN_CNT_UNINITIALIZED_DATA)) != 0u;
-    if (is_exec || !is_data || sec.VirtualAddress == 0u || sec.VirtualAddress >= image_size) {
+    size_t sec_name_len = 0u;
+    while (sec_name_len < IMAGE_SIZEOF_SHORT_NAME && sec.Name[sec_name_len] != 0u) {
+      ++sec_name_len;
+    }
+    // Match ntdll .data and .mrdata explicitly without filtering .mrdata by IMAGE_SCN_MEM_WRITE
+    // (.mrdata is read-only on disk and toggled RW transiently by LdrpProtectMrdata).
+    const bool is_target_data =
+        SvAsciiEqualsIgnoreCase((const char*)sec.Name, sec_name_len, ".data", 5u) ||
+        SvAsciiEqualsIgnoreCase((const char*)sec.Name, sec_name_len, ".mrdata", 7u);
+    if (is_exec || !is_target_data || sec.VirtualAddress == 0u ||
+        sec.VirtualAddress >= image_size) {
       continue;
     }
 

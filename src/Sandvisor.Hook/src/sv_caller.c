@@ -19,10 +19,13 @@
 enum {
   kSvCallerCacheSize = 128u,
   kSvCallerCacheNameCap = 64u,
+  kSvCallerClrJitAllocSlots = 32u,
 };
 
 _Static_assert((kSvCallerCacheSize & (kSvCallerCacheSize - 1u)) == 0u,
                "kSvCallerCacheSize must be a power of 2");
+_Static_assert((kSvCallerClrJitAllocSlots & (kSvCallerClrJitAllocSlots - 1u)) == 0u,
+               "kSvCallerClrJitAllocSlots must be a power of 2");
 
 typedef struct SvCallerCacheEntry {
   volatile uint32_t seq;  // Seqlock generation: even = stable, odd = writer active
@@ -42,6 +45,89 @@ static SvCallerCacheEntry g_caller_cache[kSvCallerCacheSize];
 static volatile uint32_t g_caller_cache_next_slot = 0u;
 static volatile uint32_t g_caller_cache_write_lock = 0u;
 static volatile uint32_t g_unload_generation = 0u;
+
+static volatile uint64_t g_clr_jit_alloc_bases[kSvCallerClrJitAllocSlots];
+static volatile uint32_t g_clr_jit_alloc_cursor = 0u;
+static volatile uint32_t g_clr_jit_alloc_count = 0u;
+static volatile uint32_t g_clr_jit_write_lock = 0u;
+
+bool SvCallerHasClrJitAllocBases(void) {
+  return SvAtomicLoadU32(&g_clr_jit_alloc_count) != 0u;
+}
+
+_Use_decl_annotations_ bool SvCallerIsClrJitAllocBase(uint64_t alloc_base) {
+  if (alloc_base < 0x10000ULL || SvAtomicLoadU32(&g_clr_jit_alloc_count) == 0u) {
+    return false;
+  }
+  for (uint32_t i = 0u; i < kSvCallerClrJitAllocSlots; ++i) {
+    if (SvAtomicLoadU64(&g_clr_jit_alloc_bases[i]) == alloc_base) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Maintains strict invariant `g_clr_jit_alloc_count >= live_nonzero_slots` under a leaf
+// writer lock so lock-free readers (SvCallerIsClrJitAllocBase) never observe transient zero
+// counts or missed revocations, and concurrent inserts never allocate duplicate slots.
+_Use_decl_annotations_ void SvCallerRegisterClrJitAllocBase(const void* alloc_base) {
+  const uint64_t base_va = (uint64_t)(uintptr_t)alloc_base;
+  if (base_va < 0x10000ULL) {
+    return;
+  }
+
+  while (SvAtomicCompareExchangeU32(&g_clr_jit_write_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+
+  uint32_t empty_idx = kSvCallerClrJitAllocSlots;
+  bool exists = false;
+  for (uint32_t i = 0u; i < kSvCallerClrJitAllocSlots; ++i) {
+    const uint64_t cur = SvAtomicLoadU64(&g_clr_jit_alloc_bases[i]);
+    if (cur == base_va) {
+      exists = true;
+      break;
+    }
+    if (empty_idx == kSvCallerClrJitAllocSlots && cur == 0u) {
+      empty_idx = i;
+    }
+  }
+
+  if (!exists) {
+    if (empty_idx < kSvCallerClrJitAllocSlots) {
+      (void)SvAtomicIncrementU32(&g_clr_jit_alloc_count);
+      SvAtomicMemoryBarrier();
+      SvAtomicStoreU64(&g_clr_jit_alloc_bases[empty_idx], base_va);
+    } else {
+      const uint32_t slot = (SvAtomicIncrementU32(&g_clr_jit_alloc_cursor) - 1u) &
+                            (kSvCallerClrJitAllocSlots - 1u);
+      SvAtomicStoreU64(&g_clr_jit_alloc_bases[slot], base_va);
+    }
+  }
+
+  SvAtomicStoreU32(&g_clr_jit_write_lock, 0u);
+}
+
+_Use_decl_annotations_ void SvCallerRevokeClrJitAllocBase(const void* alloc_base) {
+  const uint64_t base_va = (uint64_t)(uintptr_t)alloc_base;
+  if (base_va < 0x10000ULL || SvAtomicLoadU32(&g_clr_jit_alloc_count) == 0u) {
+    return;
+  }
+
+  while (SvAtomicCompareExchangeU32(&g_clr_jit_write_lock, 1u, 0u) != 0u) {
+    SvCpuRelax();
+  }
+
+  for (uint32_t i = 0u; i < kSvCallerClrJitAllocSlots; ++i) {
+    if (SvAtomicLoadU64(&g_clr_jit_alloc_bases[i]) == base_va) {
+      SvAtomicStoreU64(&g_clr_jit_alloc_bases[i], 0u);
+      SvAtomicMemoryBarrier();
+      (void)SvAtomicDecrementU32(&g_clr_jit_alloc_count);
+    }
+  }
+
+  SvAtomicStoreU32(&g_clr_jit_write_lock, 0u);
+}
 
 static void LockCallerCacheWriters(void) {
   while (SvAtomicCompareExchangeU32(&g_caller_cache_write_lock, 1u, 0u) != 0u) {
@@ -427,8 +513,18 @@ static bool ClassifySingleAddress(_In_opt_ const void* addr, _Out_ SvCallerInfo*
   }
 
   // Unbacked MEM_PRIVATE / MEM_MAPPED executable regions are NEVER cached so dynamic shellcode
-  // is always classified kSvCallerTrustUnbackedExec immediately.
+  // is always classified kSvCallerTrustUnbackedExec immediately, except verified CLR JIT code
+  // heap AllocationBases (tracked cross-architecture) which classify as kSvCallerTrustApp.
   if ((mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED) && IsExecutableProtection(mbi.Protect)) {
+    if (mbi.AllocationBase != NULL &&
+        SvCallerIsClrJitAllocBase((uint64_t)(uintptr_t)mbi.AllocationBase)) {
+      out_info->trust_tier = (uint32_t)kSvCallerTrustApp;
+      out_info->caller_rva = 0u;
+      out_info->module_base = (uintptr_t)mbi.AllocationBase;
+      memcpy(out_info->caller_module, "<clrjit>", 8u);
+      out_info->module_len = 8u;
+      return true;
+    }
     out_info->trust_tier = (uint32_t)kSvCallerTrustUnbackedExec;
     out_info->caller_rva = 0u;
     memcpy(out_info->caller_module, "<unbacked>", 10u);

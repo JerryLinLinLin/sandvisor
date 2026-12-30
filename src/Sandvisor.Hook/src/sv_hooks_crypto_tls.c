@@ -1574,11 +1574,6 @@ static DWORD WINAPI HookVaultEnumerateVaults(_In_ DWORD flags, _Out_ DWORD* coun
     (void)SvTlvAddU32(&tlv, 1u, cnt);
     SvHookPublishTlvWithCaller(kSvApiVaultEnumerateVaults, kSvApiCatCryptoTls, 0u, (int32_t)res,
                                &caller, (uint64_t)cnt, &tlv);
-    if (res == 0u && cnt > 0u && caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 90u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt, NULL,
-                                        0u);
-    }
     SvReentrancyLeave(slot);
   }
   return res;
@@ -1605,11 +1600,6 @@ static DWORD WINAPI HookVaultEnumerateItems(_In_ PVOID vault_handle, _In_ DWORD 
     (void)SvTlvAddU32(&tlv, 2u, cnt);
     SvHookPublishTlvWithCaller(kSvApiVaultEnumerateItems, kSvApiCatCryptoTls, 0u, (int32_t)res,
                                &caller, (uint64_t)cnt, &tlv);
-    if (res == 0u && cnt > 0u && caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 92u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt, NULL,
-                                        0u);
-    }
     SvReentrancyLeave(slot);
   }
   return res;
@@ -1639,11 +1629,6 @@ static DWORD WINAPI HookVaultGetItem(_In_ PVOID vault_handle, _In_ const GUID* s
     }
     SvHookPublishTlvWithCaller(kSvApiVaultGetItem, kSvApiCatCryptoTls, 0u, (int32_t)res, &caller,
                                (uint64_t)flags, &tlv);
-    if (res == 0u && caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 95u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)flags, NULL,
-                                        0u);
-    }
     SvReentrancyLeave(slot);
   }
   return res;
@@ -1677,12 +1662,6 @@ static LONG WINAPI HookNCryptUnprotectSecret(_Out_opt_ PVOID* ph_descriptor, _In
     (void)SvTlvAddU32(&tlv, 1u, (uint32_t)flags);
     SvHookPublishTlvWithCaller(kSvApiNCryptUnprotectSecret, kSvApiCatCryptoTls, 0u, (int32_t)st,
                                &caller, (uint64_t)dec_len, &tlv);
-    if (st == 0 && (flags & kSvNCryptUnprotectNoDecryptFlag) == 0u &&
-        caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 88u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)dec_len,
-                                        NULL, 0u);
-    }
     SvReentrancyLeave(slot);
   }
   return st;
@@ -1761,11 +1740,6 @@ static BOOL WINAPI HookCredReadDomainCredentialsW(_In_ const void* target_info, 
     (void)SvTlvAddU32(&tlv, 2u, cnt);
     SvHookPublishTlvWithCaller(kSvApiCredReadDomainCredentialsW, kSvApiCatCryptoTls, 0u, ok ? 1 : 0,
                                &caller, (uint64_t)cnt, &tlv);
-    if (ok && caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 88u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)cnt, NULL,
-                                        0u);
-    }
     SvReentrancyLeave(slot);
   }
   return ok;

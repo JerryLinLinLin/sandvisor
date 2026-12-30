@@ -86,6 +86,7 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly List<JuliusFindingInput> _pendingSliceFindings = [];
     private readonly List<JuliusBackfillSliceRecord> _backfillHistory = [];
     private readonly HashSet<string> _observedBenignFeatures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> _offlineFileEntropiesByPath = new(StringComparer.OrdinalIgnoreCase);
 
     private string _sandboxName;
     private string? _ownerSid;
@@ -124,7 +125,9 @@ internal sealed partial class SandboxDetectionPipeline
         ModelProtocolClients protocolClients,
         NeroReportEngine neroReportEngine,
         ILogger? logger = null,
-        Func<long>? timestampProvider = null)
+        Func<long>? timestampProvider = null,
+        ProcessTrustTable? processTrustTable = null,
+        HostAuthenticodeVerifier? authenticodeVerifier = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(rulePackManager);
@@ -141,9 +144,12 @@ internal sealed partial class SandboxDetectionPipeline
         _neroReportEngine = neroReportEngine;
         _logger = logger ?? NullLogger.Instance;
         _timestampProvider = timestampProvider ?? Stopwatch.GetTimestamp;
+        _processTrustTable = processTrustTable ?? new ProcessTrustTable();
+        _authenticodeVerifier = authenticodeVerifier;
 
         _bootSeq = 1;
         _adapter = new DetectionEventAdapter(_bootSeq);
+        _adapter.AttachVerifiedLocalAppDataBrowserChecker(IsHostVerifiedLocalAppDataBrowser);
         _ruleSelectionRevision = _rulePackManager.SelectionRevision;
         _evaluator = new AstaRuleBatchEvaluator(_rulePackManager.GetActiveRuleSets());
         _juliusState = new JuliusStateSnapshot(BootSeq: _bootSeq);
@@ -191,6 +197,10 @@ internal sealed partial class SandboxDetectionPipeline
         }
     }
 
+    public void RegisterPlan9SharePrefix(string prefix) => _adapter.RegisterPlan9SharePrefix(prefix);
+
+    public void SyncPlan9SharePrefixes(IEnumerable<string>? prefixes) => _adapter.SyncPlan9SharePrefixes(prefixes);
+
     /// <summary>
     /// Hydrates in-memory <c>Asta</c> markers, <c>Julius</c> scoring state, prior findings,
     /// and slice index from <paramref name="db"/> if not yet restored or if <c>boot_seq</c> advanced.
@@ -210,12 +220,19 @@ internal sealed partial class SandboxDetectionPipeline
             _ruleSelectionRevision = currentRuleRev;
             _evaluator = new AstaRuleBatchEvaluator(_rulePackManager.GetActiveRuleSets());
             _adapter.ResetForBoot(_bootSeq);
+            if (bootChanged)
+            {
+                _processTrustTable.ResetForNewBoot();
+            }
+
             ResetPendingSliceAccumulators();
             _sessionFindings.Clear();
             _sessionJuliusFindings.Clear();
             _backfillHistory.Clear();
             _observedBenignFeatures.Clear();
             _processRollups.Clear();
+            _offlineFileEntropiesByPath.Clear();
+            _offlineFileSignaturesByPath.Clear();
             _finalized = false;
             _lastActiveSliceTimestamp = null;
 
@@ -309,6 +326,8 @@ internal sealed partial class SandboxDetectionPipeline
     {
         ArgumentNullException.ThrowIfNull(batch);
 
+        List<SignatureAnomalyDescriptor>? signatureAnomalies = PreEvaluateGuestBatchTrust(batch);
+
         EventCategoryMask gapMask = _adapter.ComputePreBatchGapMask(batch);
         var events = new List<OpenEvent>();
         var coincidences = new List<HookCoincidenceSignal>();
@@ -322,8 +341,10 @@ internal sealed partial class SandboxDetectionPipeline
             gapMask,
             coincidences,
             batchNow,
-            forceFlushSlice: _nextSliceIndex == 0 && (events.Count > 0 || coincidences.Count > 0),
-            isFinalEvaluation: false);
+            forceFlushSlice: (_nextSliceIndex == 0 && (events.Count > 0 || coincidences.Count > 0))
+                || (signatureAnomalies is { Count: > 0 }),
+            isFinalEvaluation: false,
+            signatureAnomalies: signatureAnomalies);
     }
 
     public DetectionBatchOutput EvaluateHostFeedBatch(
@@ -394,6 +415,28 @@ internal sealed partial class SandboxDetectionPipeline
         bool isFinalEvaluation)
     {
         ArgumentNullException.ThrowIfNull(diff);
+
+        if (diff.FileEntropiesByPath is { Count: > 0 } entropies)
+        {
+            foreach (KeyValuePair<string, double> pair in entropies)
+            {
+                if (!string.IsNullOrWhiteSpace(pair.Key) && double.IsFinite(pair.Value))
+                {
+                    _offlineFileEntropiesByPath[pair.Key.Trim()] = pair.Value;
+                }
+            }
+        }
+
+        if (diff.OfflineFileSignaturesByPath is { Count: > 0 } offlineSigs)
+        {
+            foreach (KeyValuePair<string, OfflineDiskSignatureSnapshot> pair in offlineSigs)
+            {
+                if (!string.IsNullOrWhiteSpace(pair.Key) && pair.Value is not null)
+                {
+                    _offlineFileSignaturesByPath[pair.Key.Trim()] = pair.Value;
+                }
+            }
+        }
 
         var events = new List<OpenEvent>();
         _adapter.AdaptOfflineDiff(diff, scannedAtUtc, events);
@@ -490,7 +533,11 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        if (_juliusState.DecisionCallsUsed >= JuliusScoringEngine.DefaultDecisionCallBudget)
+        int windowCallsUsed = JuliusScoringEngine.CountCallsInSlidingWindow(
+            _juliusState.RecentDecisionCallElapsedSecs,
+            _juliusState.ActiveElapsedSec,
+            _juliusState.DecisionCallsUsed);
+        if (windowCallsUsed >= JuliusScoringEngine.DefaultDecisionCallBudget)
         {
             return false;
         }
@@ -508,11 +555,17 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
+        List<double> updatedRecentCalls = JuliusScoringEngine.AppendAndPruneSlidingWindowCall(
+            _juliusState.RecentDecisionCallElapsedSecs,
+            _juliusState.ActiveElapsedSec,
+            JuliusScoringEngine.DefaultDecisionCallBudget);
+
         _juliusState = _juliusState with
         {
             DecisionCallsUsed = checked(_juliusState.DecisionCallsUsed + 1),
             LastDecisionRequestElapsedSec = _juliusState.ActiveElapsedSec,
             HasUsedFirstCriticalBypass = _juliusState.HasUsedFirstCriticalBypass || plan.TriggeredFirstCriticalBypass,
+            RecentDecisionCallElapsedSecs = updatedRecentCalls,
         };
         stateToPersist = _juliusState;
         return true;
@@ -749,7 +802,8 @@ internal sealed partial class SandboxDetectionPipeline
         string? languageCode,
         string? modelProfileIdOverride,
         bool enforceInterimCooldown,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<string>? mappedHostPathPrefixes = null)
     {
         ArgumentNullException.ThrowIfNull(readSnapshot);
         ArgumentNullException.ThrowIfNull(saveReport);
@@ -830,7 +884,7 @@ internal sealed partial class SandboxDetectionPipeline
                 HasOfflineScan: summary.HasOfflineScan,
                 IsForensicHold: summary.IsForensicHoldActive);
 
-            List<NeroProcessHighlight> processHighlights = BuildProcessHighlights(summary.GraphProcesses);
+            List<NeroProcessHighlight> processHighlights = BuildProcessHighlights(summary.GraphProcesses, analysis.Findings, analysis.BootSeq);
             List<NeroArtifactHighlight> artifactHighlights = BuildArtifactHighlights(summary.GraphFiles);
             List<NeroNetworkHighlight> networkHighlights = BuildNetworkHighlights(summary.GraphNetwork);
 
@@ -866,7 +920,8 @@ internal sealed partial class SandboxDetectionPipeline
                             ProcessHighlights: processHighlights,
                             ArtifactHighlights: artifactHighlights,
                             NetworkHighlights: networkHighlights,
-                            RecentSlices: analysis.Slices);
+                            RecentSlices: analysis.Slices,
+                            MappedHostPathPrefixes: mappedHostPathPrefixes);
 
                         return _neroReportEngine.GenerateReportAsync(
                             neroInput,
@@ -933,11 +988,12 @@ internal sealed partial class SandboxDetectionPipeline
         DateTimeOffset batchTimestampUtc,
         bool forceFlushSlice,
         bool isFinalEvaluation,
-        List<DirectHostSignalCandidate>? directHostCandidates = null)
+        List<DirectHostSignalCandidate>? directHostCandidates = null,
+        List<SignatureAnomalyDescriptor>? signatureAnomalies = null)
     {
         AstaBatchEvaluationResult evalResult = _evaluator.EvaluateBatch(events, preBatchGaps);
 
-        var updatedFindings = new List<DetectionFindingDto>();
+        var updatedFindingsById = new Dictionary<string, DetectionFindingDto>(StringComparer.Ordinal);
         var dirtyRollupKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var matchedHostSignalRuleIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool anyHostSignalMatched = false;
@@ -983,7 +1039,7 @@ internal sealed partial class SandboxDetectionPipeline
                 tree.LeadActor,
                 match.ProcessId,
                 match.CatalogEntry.IsStrong);
-            updatedFindings.Add(dto);
+            updatedFindingsById[dto.FindingId] = dto;
 
             JuliusFindingInput juliusFinding = BuildJuliusFindingInputFromMatch(
                 match,
@@ -991,6 +1047,18 @@ internal sealed partial class SandboxDetectionPipeline
                 severity,
                 trustLevel,
                 tree);
+            double? dampingMultiplier = EvaluatePostMatchTrustDamping(
+                match,
+                coreLayer,
+                severity,
+                trustLevel,
+                tree,
+                juliusFinding);
+            if (dampingMultiplier.HasValue)
+            {
+                juliusFinding = juliusFinding with { TrustDampingMultiplier = dampingMultiplier };
+            }
+
             _pendingSliceFindings.Add(juliusFinding);
             _sessionJuliusFindings[findingId] = juliusFinding with { Occurrences = dto.Occurrences };
 
@@ -1014,7 +1082,12 @@ internal sealed partial class SandboxDetectionPipeline
             for (int i = 0; i < coincidences.Count; i++)
             {
                 HookCoincidenceSignal sig = coincidences[i];
+                _ = RuleCatalogMetadata.TryGet(sig.RuleId, out RuleCatalogEntry? catalogEntry);
                 string findingId = BuildFindingId(_bootSeq, CoreAstaRuleLayer.ApiHook, sig.GroupKey, sig.ExecutionTreeGroup);
+                IReadOnlyList<string> effectiveAttckIds = catalogEntry is { AttackIds.Count: > 0 }
+                    ? catalogEntry.AttackIds
+                    : sig.AttckIds;
+                bool effectiveIsStrong = catalogEntry?.IsStrong ?? sig.IsStrong;
                 DetectionFindingDto dto = MergeFinding(
                     findingId,
                     CoreAstaRuleLayer.ApiHook,
@@ -1025,25 +1098,28 @@ internal sealed partial class SandboxDetectionPipeline
                     TelemetryTrustLevel.GuestReported,
                     sig.Title,
                     sig.Detail,
-                    sig.AttckIds,
+                    effectiveAttckIds,
                     sig.TimestampUtc,
                     sig.LeadActor,
                     sig.ProcessId,
-                    sig.IsStrong);
-                updatedFindings.Add(dto);
+                    effectiveIsStrong);
+                updatedFindingsById[dto.FindingId] = dto;
 
-                var juliusInput = new JuliusFindingInput(
-                    RuleId: sig.RuleId,
-                    GroupKey: sig.GroupKey,
-                    ExecutionTreeGroup: sig.ExecutionTreeGroup,
-                    Layer: CoreAstaRuleLayer.ApiHook,
-                    Severity: sig.Severity,
-                    TrustLevel: TelemetryTrustLevel.GuestReported,
-                    Occurrences: 1,
-                    IsStrong: sig.IsStrong,
-                    AttckIds: sig.AttckIds,
-                    MaliciousAxes: sig.MaliciousAxes,
-                    Title: sig.Title);
+                JuliusFindingInput juliusInput = BuildJuliusFindingInputFromCatalog(
+                    ruleId: sig.RuleId,
+                    groupKey: sig.GroupKey,
+                    executionTreeGroup: sig.ExecutionTreeGroup,
+                    coreLayer: CoreAstaRuleLayer.ApiHook,
+                    severity: sig.Severity,
+                    trustLevel: TelemetryTrustLevel.GuestReported,
+                    occurrences: 1,
+                    isCrossProcess: false,
+                    title: sig.Title,
+                    entry: catalogEntry,
+                    fallbackAttckIds: sig.AttckIds,
+                    fallbackMaliciousAxes: sig.MaliciousAxes,
+                    fallbackIsStrong: sig.IsStrong,
+                    fallbackCeiling30: false);
                 _pendingSliceFindings.Add(juliusInput);
                 _sessionJuliusFindings[findingId] = juliusInput with { Occurrences = dto.Occurrences };
                 _pendingHasHighSeverityHit = true;
@@ -1087,7 +1163,7 @@ internal sealed partial class SandboxDetectionPipeline
                     direct.LeadActor,
                     direct.LeadPid,
                     direct.IsStrong);
-                updatedFindings.Add(merged);
+                updatedFindingsById[merged.FindingId] = merged;
 
                 var juliusInput = new JuliusFindingInput(
                     RuleId: direct.RuleId,
@@ -1098,12 +1174,19 @@ internal sealed partial class SandboxDetectionPipeline
                     TrustLevel: TelemetryTrustLevel.HostVerified,
                     Occurrences: 1,
                     IsStrong: true,
-                    IsIrreversibleCeiling30: direct.Severity == TelemetrySignalSeverity.Critical,
+                    IsIrreversibleCeiling30: string.Equals(candidate.Signal.Category, "Tamper", StringComparison.OrdinalIgnoreCase),
                     Title: direct.Title);
                 _pendingSliceFindings.Add(juliusInput);
                 _sessionJuliusFindings[merged.FindingId] = juliusInput with { Occurrences = merged.Occurrences };
             }
         }
+
+        // 3b. Emit high-confidence T1553.002 findings from Host Authenticode / live TOCTOU verification.
+        AppendSignatureAnomalyFindings(signatureAnomalies, batchTimestampUtc, updatedFindingsById, dirtyRollupKeys);
+
+        List<DetectionFindingDto> updatedFindings = updatedFindingsById.Count > 0
+            ? [.. updatedFindingsById.Values]
+            : [];
 
         // 4. Track genuine coverage gaps / capacity evictions / budget shedding (for Julius anti-evasion & report metadata).
         if (evalResult.AnyPartial || evalResult.BudgetShed)
@@ -1215,7 +1298,8 @@ internal sealed partial class SandboxDetectionPipeline
                 ApiSuspiciousCount: _pendingApiSuspiciousCount,
                 SignalHighCriticalCount: _pendingSignalHighCriticalCount,
                 HasHostVerifiedTamper: _pendingHasHostVerifiedTamper,
-                IsFinalEvaluation: isFinalEvaluation);
+                IsFinalEvaluation: isFinalEvaluation,
+                ProcessContexts: BuildJuliusProcessContexts());
 
             double? prevLastDecisionRequestElapsedSec = _juliusState.LastDecisionRequestElapsedSec;
 
@@ -1271,7 +1355,8 @@ internal sealed partial class SandboxDetectionPipeline
                 HadAnyAstaSuspicious: hadAnyAstaSusp,
                 HadSpecificApiOrHostSuspicious: finalState.HasSpecificOrApiOrHostSuspiciousHit,
                 OriginalSlice: finalSlice,
-                IsFinalEvaluation: isFinalEvaluation));
+                IsFinalEvaluation: isFinalEvaluation,
+                ActivePrimaryMaliciousAxes: JuliusScoringEngine.CountActivePrimaryMaliciousAxes(finalState.PrimaryMaliciousAxisRisk)));
             if (_backfillHistory.Count > MaxRetainedBackfillSlices)
             {
                 _backfillHistory.RemoveRange(0, _backfillHistory.Count - MaxRetainedBackfillSlices);
@@ -1414,14 +1499,15 @@ internal sealed partial class SandboxDetectionPipeline
         DateTimeOffset normalizedTs = timestampUtc == default ? DateTimeOffset.UtcNow : timestampUtc.ToUniversalTime();
         if (_sessionFindings.TryGetValue(findingId, out DetectionFindingDto? existing))
         {
+            bool promotePresentation = severity >= existing.Severity;
             DetectionFindingDto updated = existing with
             {
-                RuleId = ruleId,
+                RuleId = promotePresentation ? ruleId : existing.RuleId,
                 Severity = severity > existing.Severity ? severity : existing.Severity,
                 TrustLevel = trustLevel < existing.TrustLevel ? trustLevel : existing.TrustLevel,
-                Title = !string.IsNullOrWhiteSpace(title) ? title : existing.Title,
-                Detail = !string.IsNullOrWhiteSpace(detail) ? detail : existing.Detail,
-                AttckIds = attckIds.Count > 0 ? attckIds : existing.AttckIds,
+                Title = promotePresentation && !string.IsNullOrWhiteSpace(title) ? title : existing.Title,
+                Detail = promotePresentation && !string.IsNullOrWhiteSpace(detail) ? detail : existing.Detail,
+                AttckIds = UnionAttckIds(existing.AttckIds, attckIds),
                 Occurrences = checked(existing.Occurrences + 1),
                 FirstUtc = normalizedTs < existing.FirstUtc ? normalizedTs : existing.FirstUtc,
                 LastUtc = normalizedTs > existing.LastUtc ? normalizedTs : existing.LastUtc,
@@ -1473,7 +1559,7 @@ internal sealed partial class SandboxDetectionPipeline
             "GuestAgentDiskTampered" or "GuestAgentBinaryModified" or "HookDllTampered" =>
                 "Specific.HostVerified.AgentBinaryTampered",
             "DnsTunnelingBlocked" or "HostNetworkMismatchTampering" or "HostWfpBlockedExfil"
-                or "WfpBlockedBurst" or "WfpBlockedExfilAttempt" or "WfpIsolationBreachAttempt" =>
+                or "WfpBlockedExfilAttempt" or "WfpIsolationBreachAttempt" =>
                 "Specific.HostVerified.WfpIsolationBypassAttempt",
             "HostUnmappedPeDetected" or "PeMemoryUnmapperMaliciousPayload" or "ReflectivePeExtracted" =>
                 "Specific.HostVerified.UnmappedPeMemoryPayload",
@@ -1572,75 +1658,202 @@ internal sealed partial class SandboxDetectionPipeline
         _pendingGapReason = null;
     }
 
+    private static IReadOnlyList<string> UnionAttckIds(
+        IReadOnlyList<string> existing,
+        IReadOnlyList<string> incoming)
+    {
+        if (incoming.Count == 0)
+        {
+            return existing;
+        }
+
+        if (existing.Count == 0)
+        {
+            return incoming;
+        }
+
+        List<string>? merged = null;
+        for (int i = 0; i < incoming.Count; i++)
+        {
+            string candidate = incoming[i];
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                continue;
+            }
+
+            bool present = false;
+            for (int j = 0; j < existing.Count; j++)
+            {
+                if (string.Equals(existing[j], candidate, StringComparison.OrdinalIgnoreCase))
+                {
+                    present = true;
+                    break;
+                }
+            }
+
+            if (!present && merged is not null)
+            {
+                for (int j = 0; j < merged.Count; j++)
+                {
+                    if (string.Equals(merged[j], candidate, StringComparison.OrdinalIgnoreCase))
+                    {
+                        present = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!present)
+            {
+                merged ??= [.. existing];
+                merged.Add(candidate);
+            }
+        }
+
+        return merged ?? existing;
+    }
+
     private static JuliusFindingInput BuildJuliusFindingInputFromMatch(
         OpenMatch match,
         CoreAstaRuleLayer coreLayer,
         TelemetrySignalSeverity severity,
         TelemetryTrustLevel trustLevel,
-        ProcessTreeResolution tree)
+        ProcessTreeResolution tree) =>
+        BuildJuliusFindingInputFromCatalog(
+            ruleId: match.RuleId,
+            groupKey: match.GroupKey,
+            executionTreeGroup: tree.ExecutionTreeGroup,
+            coreLayer: coreLayer,
+            severity: severity,
+            trustLevel: trustLevel,
+            occurrences: 1,
+            isCrossProcess: tree.IsCrossProcess,
+            title: match.Hit.Title,
+            entry: match.CatalogEntry);
+
+    private static JuliusFindingInput BuildJuliusFindingInputFromCatalog(
+        string ruleId,
+        string groupKey,
+        string executionTreeGroup,
+        CoreAstaRuleLayer coreLayer,
+        TelemetrySignalSeverity severity,
+        TelemetryTrustLevel trustLevel,
+        int occurrences,
+        bool isCrossProcess,
+        string? title,
+        RuleCatalogEntry? entry,
+        IReadOnlyList<string>? fallbackAttckIds = null,
+        IReadOnlyList<string>? fallbackMaliciousAxes = null,
+        bool fallbackIsStrong = false,
+        bool fallbackCeiling30 = false)
     {
-        RuleCatalogEntry entry = match.CatalogEntry;
         List<string>? benignAxes = null;
         List<string>? maliciousAxes = null;
+        List<JuliusAxisContribution>? benignContributions = null;
+        List<JuliusAxisContribution>? maliciousContributions = null;
 
-        for (int i = 0; i < entry.Contributions.Count; i++)
+        if (entry is not null)
         {
-            BehaviorAxis axis = entry.Contributions[i].Axis;
-            string axisKey = MapBehaviorAxisKey(axis);
-            if (RuleCatalogMetadata.IsBenignAxis(axis))
+            for (int i = 0; i < entry.Contributions.Count; i++)
             {
-                benignAxes ??= [];
-                if (!benignAxes.Contains(axisKey, StringComparer.Ordinal))
+                RuleAxisContribution contribution = entry.Contributions[i];
+                string axisKey = MapBehaviorAxisKey(contribution.Axis);
+                var juliusContribution = new JuliusAxisContribution(
+                    axisKey,
+                    contribution.Points,
+                    contribution.IsStrong,
+                    contribution.IsPrimary);
+                if (RuleCatalogMetadata.IsBenignAxis(contribution.Axis))
                 {
-                    benignAxes.Add(axisKey);
+                    benignAxes ??= [];
+                    if (!benignAxes.Contains(axisKey, StringComparer.Ordinal))
+                    {
+                        benignAxes.Add(axisKey);
+                    }
+
+                    benignContributions ??= [];
+                    benignContributions.Add(juliusContribution);
                 }
-            }
-            else
-            {
-                maliciousAxes ??= [];
-                if (!maliciousAxes.Contains(axisKey, StringComparer.Ordinal))
+                else
                 {
-                    maliciousAxes.Add(axisKey);
+                    maliciousAxes ??= [];
+                    if (!maliciousAxes.Contains(axisKey, StringComparer.Ordinal))
+                    {
+                        maliciousAxes.Add(axisKey);
+                    }
+
+                    maliciousContributions ??= [];
+                    maliciousContributions.Add(juliusContribution);
                 }
             }
         }
+        else if (fallbackMaliciousAxes is { Count: > 0 })
+        {
+            maliciousAxes = [.. fallbackMaliciousAxes];
+        }
 
         bool ceiling30 = coreLayer != CoreAstaRuleLayer.Custom
-            && (entry.HardCeilingCap <= JuliusScoringEngine.HardCeilingKillChain
-                || (trustLevel == TelemetryTrustLevel.HostVerified && severity == TelemetrySignalSeverity.Critical));
-        bool ceiling45 = !ceiling30
+            && (entry is not null
+                ? entry.HardCeilingCap <= JuliusScoringEngine.HardCeilingKillChain
+                : fallbackCeiling30);
+        bool ceiling45 = coreLayer != CoreAstaRuleLayer.Custom
+            && !ceiling30
+            && entry is not null
             && entry.HardCeilingCap <= JuliusScoringEngine.HardCeilingIrreversibleEvasion;
 
+        double? baseWeight = entry is not null && coreLayer != CoreAstaRuleLayer.Custom
+            ? entry.BaseWeight
+            : null;
+        bool isStrong = entry?.IsStrong ?? fallbackIsStrong;
+        IReadOnlyList<string>? attckIds = entry is { AttackIds.Count: > 0 }
+            ? entry.AttackIds
+            : fallbackAttckIds;
+
         return new JuliusFindingInput(
-            RuleId: match.RuleId,
-            GroupKey: match.GroupKey,
-            ExecutionTreeGroup: tree.ExecutionTreeGroup,
+            RuleId: ruleId,
+            GroupKey: groupKey,
+            ExecutionTreeGroup: executionTreeGroup,
             Layer: coreLayer,
             Severity: severity,
             TrustLevel: trustLevel,
-            Occurrences: 1,
-            IsStrong: entry.IsStrong,
+            Occurrences: occurrences,
+            IsStrong: isStrong,
             IsIrreversibleCeiling30: ceiling30,
             IsIrreversibleCeiling45: ceiling45,
-            IsCrossProcess: tree.IsCrossProcess,
-            AttckIds: entry.AttackIds,
+            IsCrossProcess: isCrossProcess,
+            AttckIds: attckIds,
             BenignAxes: benignAxes,
             MaliciousAxes: maliciousAxes,
-            Title: match.Hit.Title);
+            Title: title,
+            BaseWeight: baseWeight,
+            BenignContributions: benignContributions,
+            MaliciousContributions: maliciousContributions);
     }
 
-    private static JuliusFindingInput ConvertFindingDtoToJuliusInput(DetectionFindingDto dto) =>
-        new(
-            RuleId: dto.RuleId,
-            GroupKey: dto.GroupKey,
-            ExecutionTreeGroup: dto.ExecutionTreeGroup,
-            Layer: dto.Layer,
-            Severity: dto.Severity,
-            TrustLevel: dto.TrustLevel,
-            Occurrences: dto.Occurrences,
-            IsStrong: dto.IsStrong,
-            AttckIds: dto.AttckIds,
-            Title: dto.Title);
+    private static JuliusFindingInput ConvertFindingDtoToJuliusInput(DetectionFindingDto dto)
+    {
+        RuleCatalogEntry? entry = null;
+        if (dto.Layer != CoreAstaRuleLayer.Custom)
+        {
+            _ = RuleCatalogMetadata.TryGet(dto.RuleId, out entry);
+        }
+
+        return BuildJuliusFindingInputFromCatalog(
+            ruleId: dto.RuleId,
+            groupKey: dto.GroupKey,
+            executionTreeGroup: dto.ExecutionTreeGroup,
+            coreLayer: dto.Layer,
+            severity: dto.Severity,
+            trustLevel: dto.TrustLevel,
+            occurrences: dto.Occurrences,
+            isCrossProcess: false,
+            title: dto.Title,
+            entry: entry,
+            fallbackAttckIds: dto.AttckIds,
+            fallbackMaliciousAxes: null,
+            fallbackIsStrong: dto.IsStrong,
+            fallbackCeiling30: false);
+    }
 
     private static TelemetrySignalSeverity MapMatchSeverity(OpenMatch match, TelemetryTrustLevel trustLevel)
     {
@@ -1707,37 +1920,54 @@ internal sealed partial class SandboxDetectionPipeline
         return maxTs == DateTimeOffset.MinValue ? DateTimeOffset.UtcNow : maxTs;
     }
 
-    private static List<NeroProcessHighlight> BuildProcessHighlights(IReadOnlyList<TelemetryProcessRecord> processes)
+    private List<NeroProcessHighlight> BuildProcessHighlights(
+        IReadOnlyList<TelemetryProcessRecord> processes,
+        IReadOnlyList<DetectionFindingDto> findings,
+        int bootSeq)
     {
+        var findingCountsByPid = new Dictionary<int, int>();
+        for (int i = 0; i < findings.Count; i++)
+        {
+            DetectionFindingDto finding = findings[i];
+            if (finding.LeadPid > 0 && finding.Severity >= TelemetrySignalSeverity.Low)
+            {
+                findingCountsByPid[finding.LeadPid] = findingCountsByPid.GetValueOrDefault(finding.LeadPid) + Math.Max(1, finding.Occurrences);
+            }
+        }
+
         var list = new List<NeroProcessHighlight>(processes.Count);
         for (int i = 0; i < processes.Count; i++)
         {
             TelemetryProcessRecord p = processes[i];
-            list.Add(new NeroProcessHighlight(
-                ProcessId: p.ProcessId,
-                ImageStem: p.ImageName,
-                Depth: p.IsTrackedRoot ? 0 : 1,
-                IsAlive: p.IsAlive,
-                ExitCode: p.ExitCode,
-                SignalCount: 0));
+            int signalCount = 0;
+            if (p.ProcessId > 0)
+            {
+                DateTimeOffset started = p.StartedAtUtc == default ? DateTimeOffset.UtcNow : p.StartedAtUtc.ToUniversalTime();
+                string instanceKey = p.ProcessStartKey > 0
+                    ? string.Create(CultureInfo.InvariantCulture, $"b:{bootSeq}:k:{p.ProcessStartKey}")
+                    : string.Create(CultureInfo.InvariantCulture, $"b:{bootSeq}:p:{p.ProcessId}:{started.UtcTicks}");
+                if (_processRollups.TryGetValue(instanceKey, out ProcessRollupAccumulator? rollup))
+                {
+                    signalCount = rollup.TotalCount;
+                }
+                else
+                {
+                    signalCount = findingCountsByPid.GetValueOrDefault(p.ProcessId);
+                }
+            }
+
+            list.Add(EnrichProcessHighlightWithTrust(p, signalCount));
         }
 
         return list;
     }
 
-    private static List<NeroArtifactHighlight> BuildArtifactHighlights(IReadOnlyList<TelemetryFileEvent> files)
+    private List<NeroArtifactHighlight> BuildArtifactHighlights(IReadOnlyList<TelemetryFileEvent> files)
     {
         var list = new List<NeroArtifactHighlight>(files.Count);
         for (int i = 0; i < files.Count; i++)
         {
-            TelemetryFileEvent f = files[i];
-            list.Add(new NeroArtifactHighlight(
-                FileNameStem: Path.GetFileName(f.Path),
-                InitialAction: f.Action,
-                SizeBytes: f.SizeBytes,
-                Sha256Prefix: f.Sha256 is { Length: >= 12 } ? f.Sha256[..12] : f.Sha256,
-                ShannonEntropy: null,
-                IsFromDiskScan: f.Source == TelemetrySource.DiskDiff));
+            list.Add(EnrichArtifactHighlightWithSignature(files[i]));
         }
 
         return list;

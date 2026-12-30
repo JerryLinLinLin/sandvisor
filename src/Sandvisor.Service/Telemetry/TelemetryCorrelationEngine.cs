@@ -303,7 +303,7 @@ internal static class TelemetryCorrelationEngine
             return null;
         }
 
-        string trimmed = rawKeyPath.Trim().Trim('"', '\'').Replace('/', '\\');
+        string trimmed = rawKeyPath.Trim().Trim('"', '\'');
         while (trimmed.Contains("\\\\", StringComparison.Ordinal))
         {
             trimmed = trimmed.Replace("\\\\", "\\", StringComparison.Ordinal);
@@ -349,13 +349,24 @@ internal static class TelemetryCorrelationEngine
                 ReadOnlySpan<char> sidSegment = afterUser.AsSpan(0, slash);
                 string rest = afterUser[(slash + 1)..];
                 trimmed = sidSegment.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase)
-                    ? @"HKU\" + afterUser
+                    ? @"HKCU\Software\Classes\" + rest
                     : @"HKCU\" + rest;
             }
             else
             {
                 trimmed = @"HKU\" + afterUser;
             }
+        }
+
+        const string ControlSetPrefix = @"HKLM\SYSTEM\ControlSet";
+        if (trimmed.Length >= ControlSetPrefix.Length + 3
+            && trimmed.StartsWith(ControlSetPrefix, StringComparison.OrdinalIgnoreCase)
+            && char.IsAsciiDigit(trimmed[ControlSetPrefix.Length])
+            && char.IsAsciiDigit(trimmed[ControlSetPrefix.Length + 1])
+            && char.IsAsciiDigit(trimmed[ControlSetPrefix.Length + 2])
+            && (trimmed.Length == ControlSetPrefix.Length + 3 || trimmed[ControlSetPrefix.Length + 3] == '\\'))
+        {
+            trimmed = string.Concat(@"HKLM\SYSTEM\CurrentControlSet", trimmed[(ControlSetPrefix.Length + 3)..]);
         }
 
         return trimmed;

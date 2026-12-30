@@ -59,14 +59,17 @@ internal sealed partial class OpenExpression
                     writer.WriteBoolean("caseSensitive", sensitive);
                 }
 
-                if (_list is not null)
+                if (_term.Operator != "notEmpty")
                 {
-                    writer.WriteString("list", _list);
-                }
-                else
-                {
-                    writer.WritePropertyName("value");
-                    WriteChoices(writer, _term.Choices);
+                    if (_list is not null)
+                    {
+                        writer.WriteString("list", _list);
+                    }
+                    else
+                    {
+                        writer.WritePropertyName("value");
+                        WriteChoices(writer, _term.Choices);
+                    }
                 }
 
                 break;
@@ -133,6 +136,13 @@ internal sealed partial class OpenExpression
             string op = Text(Required(obj, "op"), 32);
             bool hasValue = obj.TryGetProperty("value", out JsonElement value);
             bool hasList = obj.TryGetProperty("list", out JsonElement list);
+            bool? sensitive = obj.TryGetProperty("caseSensitive", out JsonElement flag) ? flag.GetBoolean() : null;
+            if (op == "notEmpty")
+            {
+                Require(!hasValue && !hasList && !sensitive.HasValue, "notEmpty does not take a value, list, or caseSensitive option.");
+                return Leaf(name, field, op, [], null, null, ref leaves, ref budget);
+            }
+
             Require(hasValue != hasList, "A condition needs exactly one literal or named list.");
             string? listName = hasList ? Text(list, 64) : null;
             string[] choices = listName is null
@@ -140,7 +150,6 @@ internal sealed partial class OpenExpression
                 : lists.TryGetValue(listName, out string[]? values)
                     ? values
                     : throw new InvalidDataException("Unknown named list.");
-            bool? sensitive = obj.TryGetProperty("caseSensitive", out JsonElement flag) ? flag.GetBoolean() : null;
             return Leaf(name, field, op, choices, listName, sensitive, ref leaves, ref budget);
         }
 
@@ -155,6 +164,7 @@ internal sealed partial class OpenExpression
             int split = property.IndexOf('|', StringComparison.Ordinal);
             string field = split < 0 ? property : property[..split];
             string op = split < 0 ? "equals" : property[(split + 1)..];
+            Require(op != "notEmpty", "notEmpty requires structured condition syntax.");
             OpenExpression leaf = Leaf(name, field, op, ReadChoices(entry.Value), null, null, ref leaves, ref budget);
             Require(names.Add(leaf._term!.Name), "Duplicate field condition.");
             entries.Add(leaf);
@@ -176,12 +186,15 @@ internal sealed partial class OpenExpression
         ref int budget)
     {
         Require(AllowsV2(name, field), "Field is not defined for this event.");
-        Require(--leaves >= 0 && choices.Length > 0, "Invalid condition size.");
+        Require(--leaves >= 0 && (op == "notEmpty" ? choices.Length == 0 : choices.Length > 0), "Invalid condition size.");
         // Charge every reference, including repeated uses of a named list.
         budget -= Charge(op, choices.Length);
         Require(budget >= 0, "Condition budget exceeded.");
         switch (op)
         {
+            case "notEmpty":
+                Require(list is null && !sensitive.HasValue, "notEmpty does not take a list or caseSensitive option.");
+                break;
             case "equals" or "startsWith" or "endsWith" or "contains":
                 break;
             case "windowsPath":

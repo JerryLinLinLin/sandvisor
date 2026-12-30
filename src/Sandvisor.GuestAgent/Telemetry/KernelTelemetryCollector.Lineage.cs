@@ -782,6 +782,7 @@ public sealed partial class KernelTelemetryCollector
         ulong inspectStartKey = 0ul;
         DateTimeOffset inspectTimestamp = DateTimeOffset.UtcNow;
         bool shouldNotifySelfPromoted = false;
+        bool shouldEnqueueImageSignature = false;
         ulong notifySelfStartKey = 0ul;
         List<(int Pid, ulong StartKey)>? promotedAliveDescendants = null;
 
@@ -990,10 +991,14 @@ public sealed partial class KernelTelemetryCollector
                 _activeStartKeyByPid[processId] = effectiveStartKey;
                 _ = _recentlyExitedTrackedPids.Remove(processId);
                 _ = _recentlyExitedHeadlessExecPids.Remove(processId);
-                if (!suppressLateAttach && !wasAlreadyTracked && !IsNoisyOrInfraProcess(effectiveImageName))
+                if (!IsNoisyOrInfraProcess(effectiveImageName))
                 {
-                    shouldNotifySelfPromoted = true;
+                    shouldEnqueueImageSignature = true;
                     notifySelfStartKey = effectiveStartKey;
+                    if (!suppressLateAttach && !wasAlreadyTracked)
+                    {
+                        shouldNotifySelfPromoted = true;
+                    }
                 }
             }
             else
@@ -1033,6 +1038,12 @@ public sealed partial class KernelTelemetryCollector
         if (shouldNotifySelfPromoted)
         {
             NotifyTrackedProcessPromoted(processId, notifySelfStartKey);
+        }
+        else if (shouldEnqueueImageSignature)
+        {
+            // Root processes registered with suppressLateAttach=true still need SVE2 Tag 7 image
+            // signature & live PEB anti-TOCTOU verification without triggering Late-Attach hooks.
+            OnTrackedProcessPromotedForImageSignature(processId, notifySelfStartKey);
         }
 
         if (promotedAliveDescendants is not null)
@@ -1721,6 +1732,12 @@ public sealed partial class KernelTelemetryCollector
         if (shouldNotifyPromoted)
         {
             NotifyTrackedProcessPromoted(processId, processStartKey);
+        }
+        else if (!isNoisyImage)
+        {
+            // Covers root processes registered with suppressLateAttach=true (or whose ImagePath
+            // arrived on ETW ProcessStart after initial registration); deduplicated by instanceKey.
+            OnTrackedProcessPromotedForImageSignature(processId, processStartKey);
         }
 
         if (promotedAliveDescendants is not null)
@@ -2607,7 +2624,7 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private string? ResolveProcessName(int processId)
+    internal string? ResolveProcessName(int processId)
     {
         if (processId <= 0)
         {

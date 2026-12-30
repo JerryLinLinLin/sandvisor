@@ -79,6 +79,9 @@ enum {
   kSvSnapFlagSyncWait = 1u,
   kSvSnapFlagResolveHandlePid = 2u,
   kSvSnapFlagCheckBackingFile = 4u,
+  kSvSnapFlagLowConfidenceCheck = 8u,
+  kSvSnapFlagAuxIsSetPc = 16u,
+  kSvSnapFlagBaseIsSetRcx = 32u,
 };
 
 typedef enum SvSignalSeverity {

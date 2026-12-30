@@ -395,6 +395,21 @@ public sealed record ModelCredentialVaultDocument(
 
 // ---------- Julius Scoring & Dual Radar Domain Models ----------
 
+public sealed record JuliusAxisContribution(
+    string Axis,
+    int Points,
+    bool IsStrong = false,
+    bool IsPrimary = false);
+
+public sealed record JuliusProcessContextSummary(
+    string TrustTier,
+    string? VerifiedPublisherOrg,
+    string DirBucket,
+    string Marker,
+    bool IsLolBin = false,
+    bool IsMixedTrust = false,
+    string? SignatureAnomalies = null);
+
 public sealed record JuliusFindingInput(
     string RuleId,
     string GroupKey,
@@ -410,7 +425,11 @@ public sealed record JuliusFindingInput(
     IReadOnlyList<string>? AttckIds = null,
     IReadOnlyList<string>? BenignAxes = null,
     IReadOnlyList<string>? MaliciousAxes = null,
-    string? Title = null);
+    string? Title = null,
+    double? BaseWeight = null,
+    IReadOnlyList<JuliusAxisContribution>? BenignContributions = null,
+    IReadOnlyList<JuliusAxisContribution>? MaliciousContributions = null,
+    double? TrustDampingMultiplier = null);
 
 public sealed record JuliusSliceInput(
     int SliceIndex,
@@ -431,7 +450,8 @@ public sealed record JuliusSliceInput(
     int ApiSuspiciousCount = 0,
     int SignalHighCriticalCount = 0,
     bool HasHostVerifiedTamper = false,
-    bool IsFinalEvaluation = false);
+    bool IsFinalEvaluation = false,
+    IReadOnlyList<JuliusProcessContextSummary>? ProcessContexts = null);
 
 public sealed record JuliusStateSnapshot(
     int BootSeq = 1,
@@ -458,7 +478,10 @@ public sealed record JuliusStateSnapshot(
     IReadOnlyList<DetectionRadarAxisDto>? CurrentBenignRadar = null,
     IReadOnlyList<DetectionRadarAxisDto>? CurrentMaliciousRadar = null,
     bool HasUsedFirstCriticalBypass = false,
-    IReadOnlyDictionary<string, double>? ObservedRadarRuleAxisBoosts = null);
+    IReadOnlyDictionary<string, double>? ObservedRadarRuleAxisBoosts = null,
+    IReadOnlyDictionary<string, double>? LowConfidencePrimaryAxisRisk = null,
+    IReadOnlyDictionary<string, double>? PrimaryMaliciousAxisRisk = null,
+    IReadOnlyList<double>? RecentDecisionCallElapsedSecs = null);
 
 public sealed record JuliusModelAnswer(
     double BenignProbability,
@@ -489,7 +512,8 @@ public sealed record JuliusBackfillSliceRecord(
     bool HadAnyAstaSuspicious,
     bool HadSpecificApiOrHostSuspicious,
     DetectionSliceDto OriginalSlice,
-    bool IsFinalEvaluation = false);
+    bool IsFinalEvaluation = false,
+    int ActivePrimaryMaliciousAxes = 0);
 
 public sealed record JuliusBackfillResult(
     JuliusStateSnapshot UpdatedState,
@@ -503,7 +527,13 @@ public sealed record NeroProcessHighlight(
     int Depth,
     bool IsAlive,
     int? ExitCode = null,
-    int SignalCount = 0);
+    int SignalCount = 0,
+    string? SignatureStatus = null,
+    string? VerifiedPublisher = null,
+    string? InstallerMarker = null,
+    string? SignatureAnomalies = null,
+    string? ImagePath = null,
+    string? CommandLineSnippet = null);
 
 public sealed record NeroArtifactHighlight(
     string FileNameStem,
@@ -511,7 +541,9 @@ public sealed record NeroArtifactHighlight(
     long SizeBytes,
     string? Sha256Prefix = null,
     double? ShannonEntropy = null,
-    bool IsFromDiskScan = false);
+    bool IsFromDiskScan = false,
+    string? SignatureStatus = null,
+    string? VerifiedPublisher = null);
 
 public sealed record NeroNetworkHighlight(
     string Protocol,
@@ -543,7 +575,8 @@ public sealed record NeroReportInput(
     IReadOnlyList<NeroProcessHighlight>? ProcessHighlights = null,
     IReadOnlyList<NeroArtifactHighlight>? ArtifactHighlights = null,
     IReadOnlyList<NeroNetworkHighlight>? NetworkHighlights = null,
-    IReadOnlyList<DetectionSliceDto>? RecentSlices = null);
+    IReadOnlyList<DetectionSliceDto>? RecentSlices = null,
+    IReadOnlyList<string>? MappedHostPathPrefixes = null);
 
 public sealed record NeroReportOutput(
     string ExecutiveSummary,
@@ -693,7 +726,16 @@ internal sealed record NeroRedactedTelemetryWire(
     [property: JsonPropertyName("findings")] IReadOnlyList<NeroRedactedFindingWire> Findings,
     [property: JsonPropertyName("processes")] IReadOnlyList<NeroRedactedProcessWire> Processes,
     [property: JsonPropertyName("artifacts")] IReadOnlyList<NeroRedactedArtifactWire> Artifacts,
-    [property: JsonPropertyName("network")] IReadOnlyList<NeroRedactedNetworkWire> Network);
+    [property: JsonPropertyName("network")] IReadOnlyList<NeroRedactedNetworkWire> Network,
+    [property: JsonPropertyName("recent_slices")] IReadOnlyList<NeroRedactedSliceWire>? RecentSlices = null);
+
+internal sealed record NeroRedactedSliceWire(
+    [property: JsonPropertyName("slice_index")] int SliceIndex,
+    [property: JsonPropertyName("active_elapsed_sec")] double ActiveElapsedSec,
+    [property: JsonPropertyName("safety_score")] int SafetyScore,
+    [property: JsonPropertyName("safety_delta")] int SafetyDelta,
+    [property: JsonPropertyName("source")] string Source,
+    [property: JsonPropertyName("is_partial")] bool IsPartial);
 
 internal sealed record NeroRedactedAttckWire(
     [property: JsonPropertyName("technique_id")] string TechniqueId,
@@ -718,14 +760,22 @@ internal sealed record NeroRedactedProcessWire(
     [property: JsonPropertyName("image_stem")] string ImageStem,
     [property: JsonPropertyName("depth")] int Depth,
     [property: JsonPropertyName("is_alive")] bool IsAlive,
-    [property: JsonPropertyName("signal_count")] int SignalCount);
+    [property: JsonPropertyName("signal_count")] int SignalCount,
+    [property: JsonPropertyName("signature_status")] string? SignatureStatus = null,
+    [property: JsonPropertyName("verified_publisher")] string? VerifiedPublisher = null,
+    [property: JsonPropertyName("installer_marker")] string? InstallerMarker = null,
+    [property: JsonPropertyName("signature_anomalies")] string? SignatureAnomalies = null,
+    [property: JsonPropertyName("image_path")] string? ImagePath = null,
+    [property: JsonPropertyName("command_line")] string? CommandLine = null);
 
 internal sealed record NeroRedactedArtifactWire(
     [property: JsonPropertyName("file_stem")] string FileStem,
     [property: JsonPropertyName("action")] string Action,
     [property: JsonPropertyName("size_bytes")] long SizeBytes,
     [property: JsonPropertyName("shannon_entropy")] double? ShannonEntropy,
-    [property: JsonPropertyName("from_disk_scan")] bool FromDiskScan);
+    [property: JsonPropertyName("from_disk_scan")] bool FromDiskScan,
+    [property: JsonPropertyName("signature_status")] string? SignatureStatus = null,
+    [property: JsonPropertyName("verified_publisher")] string? VerifiedPublisher = null);
 
 internal sealed record NeroRedactedNetworkWire(
     [property: JsonPropertyName("protocol")] string Protocol,
@@ -798,6 +848,8 @@ internal sealed record NeroLlmResponseWire(
 [JsonSerializable(typeof(Dictionary<string, double>))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(IReadOnlyList<string>))]
+[JsonSerializable(typeof(List<double>))]
+[JsonSerializable(typeof(IReadOnlyList<double>))]
 public sealed partial class DetectionJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(

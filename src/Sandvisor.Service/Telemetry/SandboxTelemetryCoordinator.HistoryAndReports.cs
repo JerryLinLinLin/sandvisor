@@ -108,6 +108,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         ClearDetectionRuntimeState(trimmedId);
+        ClearPreVerifiedLaunchSignatures(trimmedId);
 
         bool archived = false;
         while (true)

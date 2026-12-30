@@ -30,7 +30,235 @@ enum {
   kSvObjectTypeInformationClass = 2u,
   kSvObjectTypesInformationClass = 3u,
   kSvSetupDiEnumRateLimitSlot = 12u,
+  kSvGdiObjDc = 3u,
+  kSvGdiObjMemDc = 10u,
+  kSvRopSrcCopy = 0x00CC0020u,
+  kSvRopMask24 = 0x00FFFFFFu,
 };
+
+// Minimal Windows EVENT_TRACE_PROPERTIES header layout for safe cross-arch LoggerNameOffset reads.
+typedef struct SvEventTraceProperties {
+  uint32_t wnode_buffer_size;
+  uint32_t wnode_provider_id;
+  uint64_t wnode_historical_context;
+  int64_t wnode_timestamp;
+  GUID wnode_guid;
+  uint32_t wnode_client_context;
+  uint32_t wnode_flags;
+  uint32_t buffer_size;
+  uint32_t minimum_buffers;
+  uint32_t maximum_buffers;
+  uint32_t maximum_file_size;
+  uint32_t log_file_mode;
+  uint32_t flush_timer;
+  uint32_t enable_flags;
+  int32_t age_limit;
+  uint32_t number_of_buffers;
+  uint32_t free_buffers;
+  uint32_t events_lost;
+  uint32_t buffers_written;
+  uint32_t log_buffers_lost;
+  uint32_t real_time_buffers_lost;
+  uintptr_t logger_thread_id;
+  uint32_t log_file_name_offset;
+  uint32_t logger_name_offset;
+} SvEventTraceProperties;
+
+#if defined(_M_AMD64)
+_Static_assert(offsetof(SvEventTraceProperties, logger_name_offset) == 0x74u,
+               "x64 EVENT_TRACE_PROPERTIES.LoggerNameOffset must be +0x74");
+#else
+_Static_assert(offsetof(SvEventTraceProperties, logger_name_offset) == 0x70u,
+               "x86 EVENT_TRACE_PROPERTIES.LoggerNameOffset must be +0x70");
+#endif
+_Static_assert(sizeof(SvEventTraceProperties) == 0x78u,
+               "EVENT_TRACE_PROPERTIES size must be 0x78 on both x64 and x86");
+
+typedef DWORD(WINAPI* SvGetObjectTypeFn)(_In_ HGDIOBJ h);
+typedef HWND(WINAPI* SvWindowFromDcFn)(_In_ HDC hdc);
+typedef HWND(WINAPI* SvGetDesktopWindowFn)(void);
+
+static void* volatile g_fn_gdi32_get_object_type = NULL;
+static void* volatile g_fn_user32_window_from_dc = NULL;
+static void* volatile g_fn_user32_get_desktop_window = NULL;
+
+__declspec(noinline) static PVOID ResolveLoadedDllExport(_In_z_ PCWSTR dll_name,
+                                                         _In_z_ const char* export_name) {
+  UNICODE_STRING mod_us = {0};
+  RtlInitUnicodeString(&mod_us, dll_name);
+  PVOID mod_base = NULL;
+  if (!NT_SUCCESS(LdrGetDllHandle(NULL, NULL, &mod_us, &mod_base)) || mod_base == NULL) {
+    return NULL;
+  }
+  SvPeExportInfo exp = {0};
+  if (!SvPeGetExportInfo(mod_base, &exp)) {
+    return NULL;
+  }
+  return SvPeResolveExport(mod_base, &exp, export_name);
+}
+
+__declspec(noinline) static bool IsDesktopScreenCaptureBitBlt(_In_opt_ HDC hdc_dst,
+                                                              _In_opt_ HDC hdc_src) {
+  if (hdc_dst == NULL || hdc_src == NULL) {
+    return false;
+  }
+
+  SvGetObjectTypeFn fn_get_obj_type =
+      (SvGetObjectTypeFn)SvAtomicLoadPtr(&g_fn_gdi32_get_object_type);
+  if (fn_get_obj_type == NULL) {
+    PVOID resolved = ResolveLoadedDllExport(L"gdi32.dll", "GetObjectType");
+    if (resolved != NULL) {
+      SvAtomicStorePtr(&g_fn_gdi32_get_object_type, resolved);
+      fn_get_obj_type = (SvGetObjectTypeFn)resolved;
+    }
+  }
+
+  SvWindowFromDcFn fn_window_from_dc =
+      (SvWindowFromDcFn)SvAtomicLoadPtr(&g_fn_user32_window_from_dc);
+  if (fn_window_from_dc == NULL) {
+    PVOID resolved = ResolveLoadedDllExport(L"user32.dll", "WindowFromDC");
+    if (resolved != NULL) {
+      SvAtomicStorePtr(&g_fn_user32_window_from_dc, resolved);
+      fn_window_from_dc = (SvWindowFromDcFn)resolved;
+    }
+  }
+
+  SvGetDesktopWindowFn fn_get_desktop =
+      (SvGetDesktopWindowFn)SvAtomicLoadPtr(&g_fn_user32_get_desktop_window);
+  if (fn_get_desktop == NULL) {
+    PVOID resolved = ResolveLoadedDllExport(L"user32.dll", "GetDesktopWindow");
+    if (resolved != NULL) {
+      SvAtomicStorePtr(&g_fn_user32_get_desktop_window, resolved);
+      fn_get_desktop = (SvGetDesktopWindowFn)resolved;
+    }
+  }
+
+  // Fail closed to no signal if any helper export is unresolved.
+  if (fn_get_obj_type == NULL || fn_window_from_dc == NULL || fn_get_desktop == NULL) {
+    return false;
+  }
+
+  if (fn_get_obj_type((HGDIOBJ)hdc_src) != kSvGdiObjDc ||
+      fn_get_obj_type((HGDIOBJ)hdc_dst) != kSvGdiObjMemDc) {
+    return false;
+  }
+
+  HWND src_hwnd = fn_window_from_dc(hdc_src);
+  return (src_hwnd == NULL) || (src_hwnd == fn_get_desktop());
+}
+
+__declspec(noinline) static uint16_t ReadTracePropertiesLoggerName(
+    _In_opt_ const void* properties, _Out_writes_bytes_to_(out_cap, return) char* out_buf,
+    _In_ size_t out_cap) {
+  if (properties == NULL || out_buf == NULL || out_cap == 0u) {
+    return 0u;
+  }
+
+  SvEventTraceProperties props = {0};
+  if (!SvSafeCopyBytes(&props, properties, sizeof(props))) {
+    return 0u;
+  }
+
+  const uint32_t min_header_bytes =
+      (uint32_t)(offsetof(SvEventTraceProperties, logger_name_offset) + sizeof(uint32_t));
+  const uint32_t buf_size = props.wnode_buffer_size;
+  const uint32_t name_off = props.logger_name_offset;
+  if (buf_size < min_header_bytes || buf_size > 65536u || name_off < min_header_bytes ||
+      name_off >= buf_size) {
+    return 0u;
+  }
+
+  const uint32_t avail_bytes = buf_size - name_off;
+  if (avail_bytes < (uint32_t)sizeof(uint16_t)) {
+    return 0u;
+  }
+
+  const uintptr_t base_va = (uintptr_t)properties;
+  if (base_va + (uintptr_t)name_off <= base_va) {
+    return 0u;
+  }
+
+  size_t max_chars = (size_t)(avail_bytes / (uint32_t)sizeof(uint16_t));
+  if (max_chars > 128u) {
+    max_chars = 128u;
+  }
+
+  uint16_t wide_tmp[128] = {0};
+  size_t wide_chars = 0u;
+  const uint16_t* name_ptr = (const uint16_t*)(base_va + (uintptr_t)name_off);
+  if (!SvSafeReadWideString(name_ptr, wide_tmp, max_chars, &wide_chars, NULL) ||
+      wide_chars == 0u) {
+    return 0u;
+  }
+
+  return (uint16_t)SvUtf16ToUtf8(wide_tmp, wide_chars, out_buf, out_cap, NULL);
+}
+
+static bool IsGuidZero(_In_ const GUID* g) {
+  const uint8_t* p = (const uint8_t*)g;
+  uint8_t acc = 0u;
+  for (size_t i = 0u; i < sizeof(GUID); ++i) {
+    acc |= p[i];
+  }
+  return acc == 0u;
+}
+
+static bool IsSystemTraceControlGuid(_In_ const GUID* g) {
+  // {9E814AAD-3204-11D2-9A82-006008A86939} (NT Kernel Logger)
+  static const GUID kSystemTraceGuid = {
+      0x9E814AADu, 0x3204u, 0x11D2u, {0x9Au, 0x82u, 0x00u, 0x60u, 0x08u, 0xA8u, 0x69u, 0x39u}};
+  return memcmp(g, &kSystemTraceGuid, sizeof(GUID)) == 0;
+}
+
+__declspec(noinline) static uint16_t ResolveEtwStopTargetNamePreCall(
+    _In_ ULONG64 trace_handle, _In_opt_ const void* properties,
+    _In_opt_ void* control_trace_fn_raw,
+    _Out_writes_bytes_to_(out_cap, return) char* out_buf, _In_ size_t out_cap) {
+  typedef ULONG(WINAPI * LocalControlTraceWFn)(_In_ ULONG64, _In_opt_ LPCWSTR, _Inout_ PVOID,
+                                               _In_ ULONG);
+  if (properties == NULL || out_buf == NULL || out_cap <= 1u) {
+    return 0u;
+  }
+
+  SvEventTraceProperties props = {0};
+  if (!SvSafeCopyBytes(&props, properties, sizeof(props))) {
+    return 0u;
+  }
+
+  if (IsSystemTraceControlGuid(&props.wnode_guid)) {
+    static const char kKernelLogger[] = "NT Kernel Logger";
+    size_t written = 0u;
+    while (written + 1u < out_cap && kKernelLogger[written] != '\0') {
+      out_buf[written] = kKernelLogger[written];
+      written++;
+    }
+    out_buf[written] = '\0';
+    return (uint16_t)written;
+  }
+
+  if (control_trace_fn_raw == NULL || (trace_handle == 0u && IsGuidZero(&props.wnode_guid))) {
+    return 0u;
+  }
+
+  // Read-only EVENT_TRACE_CONTROL_QUERY (0) into a small stack buffer (~632 B) resolves
+  // the session name even when the caller passes a bare 0x78-byte buffer or gets ACCESS_DENIED.
+  struct {
+    SvEventTraceProperties hdr;
+    uint16_t name_buf[256];
+  } query = {0};
+  query.hdr.wnode_buffer_size = (uint32_t)sizeof(query);
+  query.hdr.wnode_guid = props.wnode_guid;
+  query.hdr.wnode_flags = 0x00020000u;  // WNODE_FLAG_TRACED_GUID
+  query.hdr.logger_name_offset = (uint32_t)sizeof(SvEventTraceProperties);
+
+  LocalControlTraceWFn control_trace_fn = (LocalControlTraceWFn)control_trace_fn_raw;
+  const ULONG qres = control_trace_fn(trace_handle, NULL, &query, 0u);
+  if (qres != 0u && qres != 234u /* ERROR_MORE_DATA */) {
+    return 0u;
+  }
+
+  return ReadTracePropertiesLoggerName(&query, out_buf, out_cap);
+}
 
 static volatile uint32_t g_last_reported_tampered_hooks = 0u;
 static volatile uint32_t g_etw_tamper_mask = 0u;
@@ -746,7 +974,7 @@ static NTSTATUS NTAPI HookNtSetInformationThread(_In_ HANDLE thread, _In_ ULONG 
     (void)SvTlvAddU32(&tlv, 3u, (uint32_t)length);
     SvHookPublishTlvWithCaller(kSvApiNtSetInformationThread, kSvApiCatAntiEvasion, 0u,
                                (int32_t)status, &caller, (uint64_t)info_class, &tlv);
-    if (info_class == 17u) {
+    if (info_class == 17u && NT_SUCCESS(status) && caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugHideThread, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva, (uint64_t)info_class,
                                         NULL, 0u);
@@ -1213,7 +1441,7 @@ static HHOOK WINAPI HookSetWindowsHookExW(_In_ int id_hook, _In_ HOOKPROC fn,
     (void)SvTlvAddPtr(&tlv, 2u, (const void*)fn);
     SvHookPublishTlvWithCaller(kSvApiSetWindowsHookExW, kSvApiCatInput, 0u, (h != NULL) ? 1 : 0,
                                &caller, aux, &tlv);
-    if ((id_hook == 13 || id_hook == 14 || id_hook == 2) &&
+    if (h != NULL && thread_id == 0u && (id_hook == 13 || id_hook == 2) &&
         caller.trust_tier >= kSvCallerTrustApp) {
       (void)SvRingPublishSecuritySignal(kSvSignalKeyloggerOrHook, kSvSeverityHigh, 85u,
                                         caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
@@ -1307,7 +1535,8 @@ static BOOL WINAPI HookBitBlt(_In_ HDC hdc, _In_ int x, _In_ int y, _In_ int cx,
       (void)SvTlvAddI32(&tlv, 3u, (int32_t)cy);
       (void)SvTlvAddU32(&tlv, 4u, (uint32_t)rop);
       SvHookPublishTlvWithCaller(kSvApiBitBlt, kSvApiCatInput, 0u, ok ? 1 : 0, &caller, aux, &tlv);
-      if (cx >= 320 && cy >= 200) {
+      if (ok && cx >= 320 && cy >= 200 && ((rop & kSvRopMask24) == kSvRopSrcCopy) &&
+          IsDesktopScreenCaptureBitBlt(hdc, hdc_src)) {
         (void)SvRingPublishSecuritySignal(kSvSignalScreenCapture, kSvSeverityMedium, 70u,
                                           caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
       }
@@ -1517,13 +1746,30 @@ static ULONG WINAPI HookControlTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWST
                                       _Inout_ PVOID properties, _In_ ULONG control_code) {
   SvControlTraceWFn orig = (SvControlTraceWFn)g_orig_control_trace_w;
   const void* ret_addr = _ReturnAddress();
+  char pre_inst[128] = {0};
+  uint16_t pre_ilen = 0u;
+  if (control_code == 1u && instance_name == NULL && properties != NULL && SvRingIsActive()) {
+    uint32_t pre_slot = 0u;
+    if (SvReentrancyEnter(&pre_slot)) {
+      pre_ilen = ResolveEtwStopTargetNamePreCall(trace_handle, properties, g_orig_control_trace_w,
+                                                 pre_inst, sizeof(pre_inst));
+      SvReentrancyLeave(pre_slot);
+    }
+  }
+
   const ULONG res = orig(trace_handle, instance_name, properties, control_code);
 
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     char inst[128] = {0};
-    const uint16_t ilen =
-        SvHookReadWideToUtf8((const uint16_t*)instance_name, inst, sizeof(inst), NULL);
+    uint16_t ilen = SvHookReadWideToUtf8((const uint16_t*)instance_name, inst, sizeof(inst), NULL);
+    if (ilen == 0u && properties != NULL) {
+      ilen = ReadTracePropertiesLoggerName(properties, inst, sizeof(inst));
+    }
+    if (ilen == 0u && pre_ilen > 0u) {
+      memcpy(inst, pre_inst, pre_ilen);
+      ilen = pre_ilen;
+    }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     SvHookPublishWithCaller(kSvApiControlTraceW, kSvApiCatService, 0u, (int32_t)res, &caller,
@@ -1542,13 +1788,30 @@ static ULONG WINAPI HookStopTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWSTR i
                                    _Inout_ PVOID properties) {
   SvStopTraceWFn orig = (SvStopTraceWFn)g_orig_stop_trace_w;
   const void* ret_addr = _ReturnAddress();
+  char pre_inst[128] = {0};
+  uint16_t pre_ilen = 0u;
+  if (instance_name == NULL && properties != NULL && SvRingIsActive()) {
+    uint32_t pre_slot = 0u;
+    if (SvReentrancyEnter(&pre_slot)) {
+      pre_ilen = ResolveEtwStopTargetNamePreCall(trace_handle, properties, g_orig_control_trace_w,
+                                                 pre_inst, sizeof(pre_inst));
+      SvReentrancyLeave(pre_slot);
+    }
+  }
+
   const ULONG res = orig(trace_handle, instance_name, properties);
 
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     char inst[128] = {0};
-    const uint16_t ilen =
-        SvHookReadWideToUtf8((const uint16_t*)instance_name, inst, sizeof(inst), NULL);
+    uint16_t ilen = SvHookReadWideToUtf8((const uint16_t*)instance_name, inst, sizeof(inst), NULL);
+    if (ilen == 0u && properties != NULL) {
+      ilen = ReadTracePropertiesLoggerName(properties, inst, sizeof(inst));
+    }
+    if (ilen == 0u && pre_ilen > 0u) {
+      memcpy(inst, pre_inst, pre_ilen);
+      ilen = pre_ilen;
+    }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     SvHookPublishWithCaller(kSvApiStopTraceW, kSvApiCatService, 0u, (int32_t)res, &caller,
@@ -1575,11 +1838,6 @@ static BOOL WINAPI HookCredEnumerateW(_In_opt_ LPCWSTR filter, _In_ DWORD flags,
     SvClassifyCallerAddress(ret_addr, &caller);
     SvHookPublishWithCaller(kSvApiCredEnumerateW, kSvApiCatService, 0u, ok ? 1 : 0, &caller,
                             (uint64_t)flags, flt, flen, NULL, 0u, NULL, 0u);
-    if (caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityHigh, 85u,
-                                        caller.trust_tier, caller.caller_rva, (uint64_t)flags, NULL,
-                                        0u);
-    }
     SvReentrancyLeave(slot);
   }
   return ok;

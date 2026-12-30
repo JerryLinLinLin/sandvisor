@@ -430,8 +430,8 @@ public static partial class OpenRuleJson
         bool hasWindow = item.TryGetProperty("withinSeconds", out _);
         Require(name != ApiSignal || !hasWindow, "API signals support only single-event rules.");
         Require(
-            !(hasCount && hasAfter) && hasWindow == (hasCount || hasAfter),
-            "A time window needs exactly one of count or after.");
+            (version >= 2 || !(hasCount && hasAfter)) && hasWindow == (hasCount || hasAfter),
+            "A time window requires count or after.");
         int count = hasCount ? Integer(item, "count") : 0;
         string? distinct = item.TryGetProperty("distinctBy", out JsonElement field) ? Text(field, 32) : null;
         Require(distinct is null || (hasCount && AllowsV2(name, distinct)), "A distinct field needs a count and a valid field.");

@@ -1,6 +1,9 @@
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Models;
 
@@ -8,21 +11,25 @@ namespace Sandvisor.Core.Detection;
 
 /// <summary>
 /// Evidence-grounded sandbox analysis report generator (<c>Nero</c>).
-/// Strips raw command lines, Hook TLS plaintext, clipboard, and raw file bytes; redacts remaining
-/// stems through <see cref="DiagnosticRedactor"/>; removes Unicode Control/Format characters;
-/// wraps telemetry inside <c>&lt;untrusted_sandbox_telemetry&gt;</c>; validates LLM JSON schema and
-/// <c>cited_finding_ids</c> strictly against host session findings; keeps <c>FinalSafetyScore</c>
-/// and <c>Verdict</c> host-authoritative; and provides a localized deterministic fallback report.
+/// Enforces Host-PII redaction in all modes (always stripping host usernames, mapped Plan 9 host
+/// prefixes, API keys/tokens, and non-blocked private LAN IPs), optionally redacting in-sandbox
+/// paths, command lines, details, and remote domains in Strict mode; removes Unicode Control/Format
+/// characters; wraps telemetry inside <c>&lt;untrusted_sandbox_telemetry&gt;</c> with HTML-safe JSON
+/// escaping; validates LLM JSON schema, <c>cited_finding_ids</c>, and strips URLs/shell commands
+/// from <c>recommended_actions</c>; keeps <c>FinalSafetyScore</c> and <c>Verdict</c> host-authoritative;
+/// and provides a localized deterministic fallback report.
 /// </summary>
-public sealed class NeroReportEngine
+public sealed partial class NeroReportEngine
 {
     public const int MaxSanitizedFieldChars = 128;
+    public const int MaxBalancedDetailChars = 256;
     public const int MaxFindingIdChars = 260;
     public const int MaxFindingsInPrompt = 48;
     public const int MaxProcessesInPrompt = 24;
     public const int MaxArtifactsInPrompt = 24;
     public const int MaxNetworkInPrompt = 24;
     public const int MaxAttckHitsInPrompt = 24;
+    public const int MaxRecentSlicesInPrompt = 12;
 
     private const string ReportJsonSchemaText = """
         {
@@ -143,6 +150,7 @@ public sealed class NeroReportEngine
 
         var redactor = new DiagnosticRedactor();
         bool strict = input.StrictRedaction;
+        IReadOnlyList<string>? hostPrefixes = NormalizeHostPrefixes(input.MappedHostPathPrefixes);
 
         var findings = new List<NeroRedactedFindingWire>(Math.Min(input.Findings.Count, MaxFindingsInPrompt));
         for (int i = 0; i < input.Findings.Count && i < MaxFindingsInPrompt; i++)
@@ -151,7 +159,7 @@ public sealed class NeroReportEngine
             var attckList = new List<string>(f.AttckIds.Count);
             for (int a = 0; a < f.AttckIds.Count && a < 8; a++)
             {
-                string cleanAttck = SanitizeTextField(f.AttckIds[a], redactor, stripToLeafStem: false, maxChars: 24);
+                string cleanAttck = SanitizeTextField(f.AttckIds[a], redactor, hostPrefixes, stripToLeafStem: false, maxChars: 24);
                 if (cleanAttck.Length > 0)
                 {
                     attckList.Add(cleanAttck);
@@ -161,15 +169,15 @@ public sealed class NeroReportEngine
             findings.Add(new NeroRedactedFindingWire(
                 FindingId: NormalizeFindingId(f.FindingId),
                 Layer: f.Layer.ToString(),
-                RuleId: SanitizeTextField(f.RuleId, redactor, stripToLeafStem: false, maxChars: 80),
+                RuleId: SanitizeTextField(f.RuleId, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 80),
                 Severity: f.Severity.ToString(),
                 TrustLevel: f.TrustLevel.ToString(),
-                Title: SanitizeTextField(f.Title, redactor, stripToLeafStem: false, maxChars: MaxSanitizedFieldChars),
+                Title: SanitizeTextField(f.Title, redactor, hostPrefixes, stripToLeafStem: false, maxChars: MaxSanitizedFieldChars),
                 Detail: strict
                     ? null
-                    : SanitizeNullableTextField(f.Detail, redactor, stripToLeafStem: false, maxChars: MaxSanitizedFieldChars),
+                    : SanitizeNullableTextField(f.Detail, redactor, hostPrefixes, stripToLeafStem: false, maxChars: MaxBalancedDetailChars),
                 Occurrences: Math.Max(1, f.Occurrences),
-                LeadActor: SanitizeNullableTextField(f.LeadActor, redactor, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
+                LeadActor: SanitizeNullableTextField(f.LeadActor, redactor, hostPrefixes, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
                 AttckIds: attckList));
         }
 
@@ -178,8 +186,8 @@ public sealed class NeroReportEngine
         {
             DetectionAttckHitDto hit = input.AttckHits[i];
             attckHits.Add(new NeroRedactedAttckWire(
-                TechniqueId: SanitizeTextField(hit.TechniqueId, redactor, stripToLeafStem: false, maxChars: 24),
-                Tactic: SanitizeNullableTextField(hit.Tactic, redactor, stripToLeafStem: false, maxChars: 48),
+                TechniqueId: SanitizeTextField(hit.TechniqueId, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 24),
+                Tactic: SanitizeNullableTextField(hit.Tactic, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 48),
                 MaxSeverity: hit.MaxSeverity.ToString(),
                 FindingCount: hit.FindingCount));
         }
@@ -192,10 +200,20 @@ public sealed class NeroReportEngine
                 NeroProcessHighlight p = input.ProcessHighlights[i];
                 processes.Add(new NeroRedactedProcessWire(
                     Pid: p.ProcessId,
-                    ImageStem: SanitizeTextField(p.ImageStem, redactor, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
+                    ImageStem: SanitizeTextField(p.ImageStem, redactor, hostPrefixes, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
                     Depth: p.Depth,
                     IsAlive: p.IsAlive,
-                    SignalCount: p.SignalCount));
+                    SignalCount: p.SignalCount,
+                    SignatureStatus: SanitizeNullableTextField(p.SignatureStatus, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 32),
+                    VerifiedPublisher: SanitizeNullableTextField(p.VerifiedPublisher, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 64),
+                    InstallerMarker: SanitizeNullableTextField(p.InstallerMarker, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 24),
+                    SignatureAnomalies: SanitizeNullableTextField(p.SignatureAnomalies, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 96),
+                    ImagePath: strict
+                        ? null
+                        : SanitizeNullableTextField(p.ImagePath, redactor, hostPrefixes, stripToLeafStem: false, maxChars: MaxBalancedDetailChars),
+                    CommandLine: strict
+                        ? null
+                        : SanitizeNullableTextField(p.CommandLineSnippet, redactor, hostPrefixes, stripToLeafStem: false, maxChars: MaxBalancedDetailChars)));
             }
         }
 
@@ -206,13 +224,15 @@ public sealed class NeroReportEngine
             {
                 NeroArtifactHighlight a = input.ArtifactHighlights[i];
                 artifacts.Add(new NeroRedactedArtifactWire(
-                    FileStem: SanitizeTextField(a.FileNameStem, redactor, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
-                    Action: SanitizeTextField(a.InitialAction, redactor, stripToLeafStem: false, maxChars: 32),
+                    FileStem: SanitizeTextField(a.FileNameStem, redactor, hostPrefixes, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
+                    Action: SanitizeTextField(a.InitialAction, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 32),
                     SizeBytes: Math.Max(0L, a.SizeBytes),
                     ShannonEntropy: a.ShannonEntropy.HasValue && double.IsFinite(a.ShannonEntropy.Value)
                         ? Math.Round(a.ShannonEntropy.Value, 2, MidpointRounding.AwayFromZero)
                         : null,
-                    FromDiskScan: a.IsFromDiskScan));
+                    FromDiskScan: a.IsFromDiskScan,
+                    SignatureStatus: SanitizeNullableTextField(a.SignatureStatus, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 32),
+                    VerifiedPublisher: SanitizeNullableTextField(a.VerifiedPublisher, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 64)));
             }
         }
 
@@ -222,11 +242,26 @@ public sealed class NeroReportEngine
             for (int i = 0; i < input.NetworkHighlights.Count && i < MaxNetworkInPrompt; i++)
             {
                 NeroNetworkHighlight n = input.NetworkHighlights[i];
-                string? dest = strict
-                    ? (n.IsBlocked ? "[BLOCKED_DEST]" : "[EXTERNAL_DEST]")
-                    : SanitizeNullableTextField(n.SanitizedDestination, redactor, stripToLeafStem: false, maxChars: MaxSanitizedFieldChars);
+                string? dest;
+                if (strict)
+                {
+                    dest = n.IsBlocked ? "[BLOCKED_DEST]" : "[EXTERNAL_DEST]";
+                }
+                else
+                {
+                    string? sanitizedDest = SanitizeNullableTextField(
+                        n.SanitizedDestination,
+                        redactor,
+                        hostPrefixes,
+                        stripToLeafStem: false,
+                        maxChars: MaxSanitizedFieldChars);
+                    dest = !n.IsBlocked && IsPrivateOrLinkLocalEndpoint(sanitizedDest)
+                        ? "[PRIVATE_LAN_IP]"
+                        : sanitizedDest;
+                }
+
                 network.Add(new NeroRedactedNetworkWire(
-                    Protocol: SanitizeTextField(n.Protocol, redactor, stripToLeafStem: false, maxChars: 16),
+                    Protocol: SanitizeTextField(n.Protocol, redactor, hostPrefixes, stripToLeafStem: false, maxChars: 16),
                     Port: n.RemotePort,
                     IsBlocked: n.IsBlocked,
                     Destination: dest,
@@ -234,8 +269,10 @@ public sealed class NeroReportEngine
             }
         }
 
+        List<NeroRedactedSliceWire>? recentSlices = SelectTurningPointSlices(input.RecentSlices);
+
         var wirePayload = new NeroRedactedTelemetryWire(
-            SandboxName: SanitizeTextField(input.SandboxName, redactor, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
+            SandboxName: SanitizeTextField(input.SandboxName, redactor, hostPrefixes, stripToLeafStem: true, maxChars: MaxSanitizedFieldChars),
             ReportKind: input.ReportKind.ToString(),
             HostAuthoritativeScore: Math.Clamp(input.FinalSafetyScore, 0, 100),
             LowestSafetyScore: Math.Clamp(input.LowestSafetyScore, 0, 100),
@@ -244,7 +281,7 @@ public sealed class NeroReportEngine
             HardCeiling: Math.Clamp(input.HardCeiling, 0, 100),
             ActiveElapsedSec: Math.Round(Math.Max(0.0, input.ActiveElapsedSec), 1, MidpointRounding.AwayFromZero),
             HasCoverageGap: input.HasCoverageGap,
-            CoverageGapReason: SanitizeNullableTextField(input.CoverageGapReason, redactor, stripToLeafStem: false, maxChars: MaxSanitizedFieldChars),
+            CoverageGapReason: SanitizeNullableTextField(input.CoverageGapReason, redactor, hostPrefixes, stripToLeafStem: false, maxChars: MaxSanitizedFieldChars),
             Kpi: input.Kpi,
             BenignRadar: input.BenignRadarAxes,
             MaliciousRadar: input.MaliciousRadarAxes,
@@ -252,7 +289,8 @@ public sealed class NeroReportEngine
             Findings: findings,
             Processes: processes,
             Artifacts: artifacts,
-            Network: network);
+            Network: network,
+            RecentSlices: recentSlices);
 
         string json = JsonSerializer.Serialize(wirePayload, DetectionWireJsonContext.Default.NeroRedactedTelemetryWire);
         return $"<untrusted_sandbox_telemetry>\n{json}\n</untrusted_sandbox_telemetry>";
@@ -400,7 +438,7 @@ public sealed class NeroReportEngine
         {
             for (int i = 0; i < parsed.RecommendedActions.Count && actions.Count < 6; i++)
             {
-                string action = SanitizeModelProse(parsed.RecommendedActions[i], maxChars: 240);
+                string action = SanitizeRecommendedAction(parsed.RecommendedActions[i], maxChars: 240);
                 if (!string.IsNullOrWhiteSpace(action))
                 {
                     actions.Add(action);
@@ -610,6 +648,7 @@ public sealed class NeroReportEngine
     private static string SanitizeTextField(
         string? raw,
         DiagnosticRedactor redactor,
+        IReadOnlyList<string>? hostPrefixes,
         bool stripToLeafStem,
         int maxChars)
     {
@@ -627,6 +666,10 @@ public sealed class NeroReportEngine
                 candidate = candidate[(lastSlash + 1)..];
             }
         }
+        else if (hostPrefixes is { Count: > 0 })
+        {
+            candidate = StripMappedHostPrefixes(candidate, hostPrefixes);
+        }
 
         string redacted = redactor.RedactText(candidate);
         return StripControlAndFormatChars(redacted, maxChars);
@@ -635,12 +678,225 @@ public sealed class NeroReportEngine
     private static string? SanitizeNullableTextField(
         string? raw,
         DiagnosticRedactor redactor,
+        IReadOnlyList<string>? hostPrefixes,
         bool stripToLeafStem,
         int maxChars)
     {
-        string sanitized = SanitizeTextField(raw, redactor, stripToLeafStem, maxChars);
+        string sanitized = SanitizeTextField(raw, redactor, hostPrefixes, stripToLeafStem, maxChars);
         return sanitized.Length == 0 ? null : sanitized;
     }
+
+    private static List<string>? NormalizeHostPrefixes(IReadOnlyList<string>? rawPrefixes)
+    {
+        if (rawPrefixes is null || rawPrefixes.Count == 0)
+        {
+            return null;
+        }
+
+        var list = new List<string>(rawPrefixes.Count);
+        for (int i = 0; i < rawPrefixes.Count; i++)
+        {
+            string? raw = rawPrefixes[i];
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string normalized = raw.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
+            if (normalized.Length >= 3)
+            {
+                list.Add(normalized);
+            }
+        }
+
+        if (list.Count == 0)
+        {
+            return null;
+        }
+
+        // Longest prefixes first so nested shared directories strip completely.
+        list.Sort(static (a, b) => b.Length.CompareTo(a.Length));
+        return list;
+    }
+
+    private static string StripMappedHostPrefixes(string text, IReadOnlyList<string> prefixes)
+    {
+        string result = text;
+        for (int i = 0; i < prefixes.Count; i++)
+        {
+            string prefix = prefixes[i];
+            if (result.Contains(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                result = result.Replace(prefix, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
+            }
+
+            string forwardSlash = prefix.Replace('\\', '/');
+            if (result.Contains(forwardSlash, StringComparison.OrdinalIgnoreCase))
+            {
+                result = result.Replace(forwardSlash, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        return result;
+    }
+
+    private static bool IsPrivateOrLinkLocalEndpoint(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return false;
+        }
+
+        string candidate = endpoint.Trim();
+        if (candidate.StartsWith('['))
+        {
+            int closeBracket = candidate.IndexOf(']');
+            if (closeBracket > 1)
+            {
+                candidate = candidate[1..closeBracket];
+            }
+        }
+        else
+        {
+            int colon = candidate.LastIndexOf(':');
+            if (colon > 0 && candidate.IndexOf(':') == colon)
+            {
+                candidate = candidate[..colon];
+            }
+        }
+
+        if (!IPAddress.TryParse(candidate, out IPAddress? ip))
+        {
+            return false;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            Span<byte> b = stackalloc byte[4];
+            if (!ip.TryWriteBytes(b, out int written) || written != 4)
+            {
+                return false;
+            }
+
+            return b[0] == 10
+                || b[0] == 127
+                || (b[0] == 172 && b[1] is >= 16 and <= 31)
+                || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 169 && b[1] == 254)
+                || (b[0] == 100 && b[1] is >= 64 and <= 127);
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
+            {
+                return true;
+            }
+
+            Span<byte> b = stackalloc byte[16];
+            return ip.TryWriteBytes(b, out int written) && written == 16 && (b[0] & 0xFE) == 0xFC;
+        }
+
+        return false;
+    }
+
+    private static List<NeroRedactedSliceWire>? SelectTurningPointSlices(IReadOnlyList<DetectionSliceDto>? slices)
+    {
+        if (slices is null || slices.Count == 0)
+        {
+            return null;
+        }
+
+        var selectedIndices = new SortedSet<int> { 0, slices.Count - 1 };
+        int minScore = int.MaxValue;
+        int minIndex = 0;
+
+        for (int i = 0; i < slices.Count; i++)
+        {
+            DetectionSliceDto s = slices[i];
+            if (s.SafetyScore < minScore)
+            {
+                minScore = s.SafetyScore;
+                minIndex = i;
+            }
+
+            if (i > 0)
+            {
+                DetectionSliceDto prev = slices[i - 1];
+                bool verdictChanged = JuliusScoringEngine.ClassifyVerdict(s.SafetyScore)
+                    != JuliusScoringEngine.ClassifyVerdict(prev.SafetyScore);
+                if (verdictChanged || Math.Abs(s.SafetyDelta) >= 8 || string.Equals(s.Source, "decision_model", StringComparison.Ordinal))
+                {
+                    selectedIndices.Add(i);
+                }
+            }
+        }
+
+        selectedIndices.Add(minIndex);
+
+        var result = new List<NeroRedactedSliceWire>(Math.Min(selectedIndices.Count, MaxRecentSlicesInPrompt));
+        if (selectedIndices.Count <= MaxRecentSlicesInPrompt)
+        {
+            foreach (int idx in selectedIndices)
+            {
+                result.Add(ToSliceWire(slices[idx]));
+            }
+
+            return result;
+        }
+
+        // Preserve first, lowest, and most recent turning points within cap.
+        int[] ordered = [.. selectedIndices];
+        var keep = new SortedSet<int> { ordered[0], minIndex, ordered[^1] };
+        for (int i = ordered.Length - 2; i >= 1 && keep.Count < MaxRecentSlicesInPrompt; i--)
+        {
+            keep.Add(ordered[i]);
+        }
+
+        foreach (int idx in keep)
+        {
+            result.Add(ToSliceWire(slices[idx]));
+        }
+
+        return result;
+    }
+
+    private static NeroRedactedSliceWire ToSliceWire(DetectionSliceDto s) =>
+        new(
+            SliceIndex: s.SliceIndex,
+            ActiveElapsedSec: Math.Round(Math.Max(0.0, s.ActiveElapsedSec), 1, MidpointRounding.AwayFromZero),
+            SafetyScore: Math.Clamp(s.SafetyScore, 0, 100),
+            SafetyDelta: s.SafetyDelta,
+            Source: string.IsNullOrWhiteSpace(s.Source) ? "offline" : s.Source,
+            IsPartial: s.IsPartial);
+
+    private static string SanitizeRecommendedAction(string? text, int maxChars)
+    {
+        string prose = SanitizeModelProse(text, maxChars);
+        if (prose.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        // Reject recommended actions containing external URLs or executable shell command injections.
+        if (ExternalUrlInActionRegex().IsMatch(prose) || ShellCommandInActionRegex().IsMatch(prose))
+        {
+            return string.Empty;
+        }
+
+        return prose;
+    }
+
+    [GeneratedRegex("(?i)\\b(?:https?|ftp|file)://\\S+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: 500)]
+    private static partial Regex ExternalUrlInActionRegex();
+
+    [GeneratedRegex("(?i)(?:\\b(?:cmd(?:\\.exe)?\\s+/[ck]|(?:powershell|pwsh)(?:\\.exe)?\\s+(?:[-/][a-z]|invoke-|new-object\\b|start-process\\b|iex\\b|irm\\b)|mshta(?:\\.exe)?\\s+(?:https?:|javascript:|vbscript:|file:|\\\\\\\\|[A-Za-z]:\\\\|\\S+\\.(?:hta|sct|wsf|js|vbs)\\b)|certutil(?:\\.exe)?\\s+[-/]|(?:curl(?:\\.exe)?|wget)\\s+(?:-[A-Za-z]|https?://|ftp://)|(?:irm|iex)\\s+(?:https?://|\\(|\\$|['\"])|reg(?:\\.exe)?\\s+(?:add|delete)\\s+|schtasks(?:\\.exe)?\\s+/create\\b)|\\|\\s*(?:iex|sh|bash|powershell|pwsh)\\b)", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: 500)]
+    private static partial Regex ShellCommandInActionRegex();
 
     private static string SanitizeModelProse(string? text, int maxChars)
     {

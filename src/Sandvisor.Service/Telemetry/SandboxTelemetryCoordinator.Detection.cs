@@ -113,7 +113,9 @@ internal sealed partial class SandboxTelemetryCoordinator
                 _modelVaultStore,
                 _modelProtocolClients,
                 _neroReportEngine,
-                _logger));
+                _logger,
+                processTrustTable: GetOrCreateProcessTrustTable(id),
+                authenticodeVerifier: _authenticodeVerifier));
 
         pipeline.UpdateMetadata(sandboxName, ownerSid);
         return pipeline;
@@ -122,9 +124,12 @@ internal sealed partial class SandboxTelemetryCoordinator
     private SandboxDetectionPipeline CreateTransientPipeline(
         string sandboxId,
         string? sandboxName = null,
-        string? ownerSid = null)
+        string? ownerSid = null,
+        ProcessTrustTable? trustTableOverride = null)
     {
         string trimmedId = sandboxId.Trim();
+        ProcessTrustTable? resolvedTrust = trustTableOverride
+            ?? (TryGetProcessTrustTable(trimmedId, out ProcessTrustTable? existingTrust) ? existingTrust : null);
         return new SandboxDetectionPipeline(
             trimmedId,
             string.IsNullOrWhiteSpace(sandboxName) ? trimmedId : sandboxName.Trim(),
@@ -133,7 +138,9 @@ internal sealed partial class SandboxTelemetryCoordinator
             _modelVaultStore,
             _modelProtocolClients,
             _neroReportEngine,
-            _logger);
+            _logger,
+            processTrustTable: resolvedTrust,
+            authenticodeVerifier: _authenticodeVerifier);
     }
 
     /// <summary>
@@ -1163,10 +1170,30 @@ internal sealed partial class SandboxTelemetryCoordinator
         string sandboxName,
         string? ownerSid,
         int processId,
+        uint reason,
         string hostFilePath,
         MemoryArtifactIngestResult result)
     {
         if (!result.IsPe)
+        {
+            return;
+        }
+
+        SvMemoryPayloadReason payloadReason = (SvMemoryPayloadReason)reason;
+        bool isAnomalousPeCapture = payloadReason switch
+        {
+            SvMemoryPayloadReason.RemotePeWrite => true,
+            SvMemoryPayloadReason.HollowedImage => true,
+            SvMemoryPayloadReason.HollowResumeDiff => true,
+            SvMemoryPayloadReason.GhostingImage => true,
+            SvMemoryPayloadReason.EarlyCascade => true,
+            SvMemoryPayloadReason.RwToRxUnpack => !result.IsDotNet,
+            SvMemoryPayloadReason.DotNetAssembly => false,
+            SvMemoryPayloadReason.AmsiFullScript => false,
+            _ => false,
+        };
+
+        if (!isAnomalousPeCapture)
         {
             return;
         }
@@ -1182,7 +1209,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             Summary: "Host memory inspection reconstructed an unbacked PE image from guest memory",
             Detail: string.Create(
                 CultureInfo.InvariantCulture,
-                $"pid={processId}, sections={result.SectionCount}, is64={result.Is64Bit}, isDotNet={result.IsDotNet}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"),
+                $"pid={processId}, reason={payloadReason}, sections={result.SectionCount}, is64={result.Is64Bit}, isDotNet={result.IsDotNet}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"),
             ProcessName: null,
             ProcessId: 0,
             ProcessStartKey: 0,
@@ -1406,7 +1433,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         string sandboxName,
         string? ownerSid,
         DetectionReportKind reportKind,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProcessTrustTable? trustTableOverride = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
         {
@@ -1430,7 +1458,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         {
             // Never insert a brand-new cached pipeline into _pipelines for a stopped sandbox.
             SandboxDetectionPipeline pipeline = existing
-                ?? CreateTransientPipeline(trimmedId, sandboxName, ownerSid);
+                ?? CreateTransientPipeline(trimmedId, sandboxName, ownerSid, trustTableOverride);
             _ = await GenerateReportWithDatabaseAsync(
                 trimmedId,
                 sandboxName,
@@ -1459,7 +1487,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
     }
 
-    private Task<(bool Accepted, string? ErrorCode, string? ErrorMessage, DetectionReportDto? Report)>
+    private async Task<(bool Accepted, string? ErrorCode, string? ErrorMessage, DetectionReportDto? Report)>
         GenerateReportWithDatabaseAsync(
             string sandboxId,
             string sandboxName,
@@ -1472,7 +1500,66 @@ internal sealed partial class SandboxTelemetryCoordinator
             bool enforceInterimCooldown,
             CancellationToken cancellationToken)
     {
-        return pipeline.GenerateReportAsync(
+        List<string>? mappedHostPathPrefixes = null;
+        void AddHostPrefix(string? rawHostPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawHostPath))
+            {
+                return;
+            }
+
+            mappedHostPathPrefixes ??= [];
+            if (!mappedHostPathPrefixes.Contains(rawHostPath, StringComparer.OrdinalIgnoreCase))
+            {
+                mappedHostPathPrefixes.Add(rawHostPath);
+            }
+        }
+
+        if (_runtime.TryGetRunningSession(sandboxId.Trim(), out ActiveSandboxSession? runningSession)
+            && runningSession is not null)
+        {
+            RunningSandboxInfo runningInfo = runningSession.ToRunningInfo();
+            if (runningInfo.ActiveSharedFolders is { Count: > 0 } activeFolders)
+            {
+                for (int i = 0; i < activeFolders.Count; i++)
+                {
+                    AddHostPrefix(activeFolders[i].HostPath);
+                }
+            }
+
+            if (runningInfo.ActiveSessionMounts is { Count: > 0 } activeMounts)
+            {
+                for (int i = 0; i < activeMounts.Count; i++)
+                {
+                    AddHostPrefix(activeMounts[i].HostPath);
+                }
+            }
+        }
+
+        try
+        {
+            SandboxProfile? profile = await _configStore
+                .GetSandboxAsync(sandboxId.Trim(), cancellationToken)
+                .ConfigureAwait(false);
+            if (profile?.SharedFolders is { Count: > 0 } folders)
+            {
+                for (int i = 0; i < folders.Count; i++)
+                {
+                    AddHostPrefix(folders[i].HostPath);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // Best-effort lookup; DiagnosticRedactor still strips host user profiles & credentials.
+            LogLifecycleReportGenerationWarning(_logger, sandboxId, reportKind, ex);
+        }
+
+        return await pipeline.GenerateReportAsync(
             readSnapshot: () =>
             {
                 if (!TryExecuteWithDatabase(
@@ -1521,7 +1608,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             languageCode: languageCode,
             modelProfileIdOverride: modelProfileIdOverride,
             enforceInterimCooldown: enforceInterimCooldown,
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            mappedHostPathPrefixes: mappedHostPathPrefixes).ConfigureAwait(false);
     }
 
     private void LaunchReservedAsyncDecisionBackfill(
@@ -1692,6 +1780,8 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         _hostCoalescers.Clear();
         _pipelines.Clear();
+        _preVerifiedLaunchSignatures.Clear();
+        _processTrustTables.Clear();
         _stoppedReportGenerationInFlight.Clear();
         _ingestLocks.Clear();
         _detectionCts.Dispose();

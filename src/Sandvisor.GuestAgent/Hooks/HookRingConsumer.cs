@@ -49,7 +49,6 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private const uint StatusAccessViolation = 0xC0000005u;
     private const uint StatusStackBufferOverrun = 0xC0000409u;
     private const uint StatusHeapCorruption = 0xC0000374u;
-    private const uint StatusAccessDenied = 0xC0000022u;
 
     private const uint HookOpenProcessDangerousAccessMask =
         0x0001u // PROCESS_TERMINATE
@@ -58,10 +57,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         | 0x0010u // PROCESS_VM_READ
         | 0x0020u // PROCESS_VM_WRITE
         | 0x0040u // PROCESS_DUP_HANDLE
+        | 0x0100u // PROCESS_SET_QUOTA
+        | 0x0200u // PROCESS_SET_INFORMATION
         | 0x0800u // PROCESS_SUSPEND_RESUME
         | 0x00010000u // DELETE
         | 0x00040000u // WRITE_DAC
-        | 0x00080000u; // WRITE_OWNER
+        | 0x00080000u // WRITE_OWNER
+        | 0x10000000u // GENERIC_ALL
+        | 0x40000000u; // GENERIC_WRITE
 
     private static readonly TimeSpan s_circuitBreakerWindow = TimeSpan.FromSeconds(10);
     private static readonly long s_fastDrainCooldownTicks = Stopwatch.Frequency * 2L;
@@ -869,6 +872,22 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 targetProcessId = unchecked((int)packedChildPid);
             }
         }
+        else if (string.Equals(apiName, "NtOpenProcess", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "NtReadVirtualMemory", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "MiniDumpWriteDump", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryExtractTargetPidFromArgs(argsSummary, out int resolvedTargetPid) && resolvedTargetPid > 4)
+            {
+                targetProcessId = resolvedTargetPid;
+                string? targetName = _telemetryCollector.ResolveProcessName(resolvedTargetPid);
+                if (string.Equals(targetName, "lsass.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    detail = string.IsNullOrWhiteSpace(detail)
+                        ? "target=lsass.exe"
+                        : string.Concat(detail, " target=lsass.exe");
+                }
+            }
+        }
         else if (string.Equals(apiName, "WinHttpConnect", StringComparison.OrdinalIgnoreCase)
             || string.Equals(apiName, "InternetConnectW", StringComparison.OrdinalIgnoreCase)
             || string.Equals(apiName, "InternetConnectA", StringComparison.OrdinalIgnoreCase))
@@ -1004,10 +1023,9 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             return;
         }
 
-        bool isAccessDenied = unchecked((uint)rec.NtStatusOrRet) == StatusAccessDenied;
         bool hasDangerousAccess = (desiredAccess & HookOpenProcessDangerousAccessMask) != 0u
             || (desiredAccess == 0u && !string.IsNullOrWhiteSpace(argsSummary) && HasDangerousProcessAccessText(argsSummary));
-        if (!hasDangerousAccess && !isAccessDenied)
+        if (!hasDangerousAccess)
         {
             return;
         }
@@ -1198,10 +1216,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         return argsSummary.Contains("PROCESS_ALL_ACCESS", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("GENERIC_ALL", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("GENERIC_WRITE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_TERMINATE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_VM_WRITE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_VM_OPERATION", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_CREATE_THREAD", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_SET_INFORMATION", StringComparison.OrdinalIgnoreCase)
+            || argsSummary.Contains("PROCESS_SET_QUOTA", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_SUSPEND_RESUME", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("PROCESS_DUP_HANDLE", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("WRITE_DAC", StringComparison.OrdinalIgnoreCase)
@@ -1209,9 +1231,69 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             || argsSummary.Contains("DELETE", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool TryExtractTargetPidFromArgs(string? argsSummary, out int pid)
+    {
+        pid = 0;
+        if (string.IsNullOrWhiteSpace(argsSummary))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> span = argsSummary.AsSpan();
+        int idx = span.IndexOf("targetPid=", StringComparison.OrdinalIgnoreCase);
+        int start;
+        if (idx >= 0)
+        {
+            start = idx + "targetPid=".Length;
+        }
+        else
+        {
+            idx = span.IndexOf("pid=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            start = idx + "pid=".Length;
+        }
+
+        int end = start;
+        while (end < span.Length && char.IsAsciiDigit(span[end]))
+        {
+            end++;
+        }
+
+        return end > start
+            && int.TryParse(span[start..end], NumberStyles.Integer, CultureInfo.InvariantCulture, out pid)
+            && pid > 0;
+    }
+
     private static string TruncateText(string value, int maxLength)
     {
         return value.Length <= maxLength ? value : value[..maxLength];
+    }
+
+    internal bool IsProtectedEtwSessionTamperTarget(string? rawSessionName)
+    {
+        if (string.IsNullOrWhiteSpace(rawSessionName))
+        {
+            return false;
+        }
+
+        string trimmed = rawSessionName.Trim();
+        if (_telemetryCollector.IsOwnedEtwSessionName(trimmed))
+        {
+            return true;
+        }
+
+        return string.Equals(trimmed, "EventLog-Security", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Defender", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "NT Kernel Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Circular Kernel Context Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Microsoft-Windows-Threat-Intelligence", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "EventLog-System", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "EventLog-Application", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "DiagLog", StringComparison.OrdinalIgnoreCase);
     }
 
     private bool ParseAndDispatchSecuritySignal(HookedProcessSession session, ReadOnlySpan<byte> frame)
@@ -1228,6 +1310,12 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         string? rawDetail = DecodeBoundedUtf8(frame.Slice(headerBytes + bodyBytes, sig.DetailLen));
+        if ((SvSignalCode)sig.SignalCodeId == SvSignalCode.EtwSessionTamper
+            && !IsProtectedEtwSessionTamperTarget(rawDetail))
+        {
+            return true;
+        }
+
         (string signalCode, string category, string defaultSummary) =
             HookAbiMetadata.ResolveSignalMetadata((SvSignalCode)sig.SignalCodeId);
         TelemetrySignalSeverity severity = HookAbiMetadata.MapSignalSeverity((SvSignalSeverity)sig.Severity);

@@ -28,6 +28,7 @@ internal sealed partial class GuestControlClient
         string? dataRootPath = null,
         Action<CopiedInBaselineFile>? onFileCopied = null,
         Action<long, long>? onProgress = null,
+        Action<PreVerifiedLaunchFileInput>? onPreVerifiedFile = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostFilePath);
@@ -81,8 +82,14 @@ internal sealed partial class GuestControlClient
 
         long bytesCopied = 0;
         string sha256Hex;
+        PeStaticInspectionResult? preInspection = null;
         await using (fileStream)
         {
+            if (onPreVerifiedFile is not null)
+            {
+                preInspection = TryInspectPinnedStreamBestEffort(fileStream);
+            }
+
             onProgress?.Invoke(0, fileLength);
             sha256Hex = await SendFileFromStreamAsync(
                 runtimeVmId,
@@ -100,6 +107,14 @@ internal sealed partial class GuestControlClient
 
         onProgress?.Invoke(bytesCopied, bytesCopied);
         onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, bytesCopied, lastWriteTimeUtc, sha256Hex));
+        if (onPreVerifiedFile is not null && preInspection is { IsPe: true })
+        {
+            onPreVerifiedFile(new PreVerifiedLaunchFileInput(
+                guestDestinationPath,
+                bytesCopied,
+                preInspection,
+                IsWritableCopy: true));
+        }
     }
 
     public async Task<string> SendFileFromStreamAsync(
@@ -217,6 +232,7 @@ internal sealed partial class GuestControlClient
         string? callerUserProfilePath = null,
         Action<int, int, long, long>? onProgress = null,
         Action<CopiedInBaselineFile>? onFileCopied = null,
+        Action<PreVerifiedLaunchFileInput>? onPreVerifiedFile = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostDirectoryPath);
@@ -317,6 +333,7 @@ internal sealed partial class GuestControlClient
                     long bytesCopied = 0;
                     int filesCompleted = 0;
                     long lastProgressTick = Environment.TickCount64;
+                    long remainingPreVerifyHashBudget = PeStaticInspector.DefaultSandboxHashBudgetBytes;
 
                     for (int i = 0; i < filesToCopy.Count; i++)
                     {
@@ -345,6 +362,10 @@ internal sealed partial class GuestControlClient
                                 FileTransferChunkBytes,
                                 isAsync: false);
 
+                            PeStaticInspectionResult? preInspection = onPreVerifiedFile is not null
+                                ? TryInspectPinnedStreamBestEffort(fileStream, ref remainingPreVerifyHashBudget)
+                                : null;
+
                             (long written, string sha256Hex) = await SendFileOverControlStreamAsync(
                                 stream,
                                 fileStream,
@@ -367,6 +388,15 @@ internal sealed partial class GuestControlClient
 
                             filesCompleted++;
                             onFileCopied?.Invoke(new CopiedInBaselineFile(guestFilePath, written, lastWriteUtc, sha256Hex));
+                            if (onPreVerifiedFile is not null && preInspection is { IsPe: true })
+                            {
+                                onPreVerifiedFile(new PreVerifiedLaunchFileInput(
+                                    guestFilePath,
+                                    written,
+                                    preInspection,
+                                    IsWritableCopy: true));
+                            }
+
                             onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
                         }
                     }
@@ -836,6 +866,49 @@ internal sealed partial class GuestControlClient
         }
 
         return chunk;
+    }
+
+    internal static PeStaticInspectionResult? TryInspectPinnedStreamBestEffort(Stream pinnedStream)
+    {
+        long budget = PeStaticInspector.MaxFileHashBytes;
+        return TryInspectPinnedStreamBestEffort(pinnedStream, ref budget);
+    }
+
+    internal static PeStaticInspectionResult? TryInspectPinnedStreamBestEffort(
+        Stream pinnedStream,
+        ref long remainingHashBudgetBytes)
+    {
+        if (pinnedStream is null || !pinnedStream.CanRead || !pinnedStream.CanSeek)
+        {
+            return null;
+        }
+
+        long originalPosition = pinnedStream.Position;
+        try
+        {
+            PeStaticInspectionResult inspected = PeStaticInspector.InspectStream(
+                pinnedStream,
+                ref remainingHashBudgetBytes,
+                yieldEvery1MiB: false);
+            return inspected.IsPe ? inspected : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (pinnedStream.CanSeek)
+                {
+                    pinnedStream.Position = originalPosition;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+            }
+        }
     }
 
     internal static void EnsureHostFreeSpaceReserve(string destinationPath, long minimumReserveBytes)

@@ -23,6 +23,24 @@ static HANDLE g_data_ready_event = NULL;
 static HANDLE g_inject_ack_event = NULL;
 static volatile uint32_t g_ring_ready = 0u;
 static volatile uint32_t g_memory_snapshots_emitted = 0u;
+__declspec(align(8)) static volatile uint64_t g_last_ring_timestamp_filetime = 0u;
+
+// Returns a strictly monotonic UTC FILETIME (100 ns resolution) across all records emitted by this
+// process's ring buffer so rapid same-tick api.call -> api.signal (and api.signal -> api.call)
+// pairs preserve exact causal ordering despite NtQuerySystemTime's 15.625 ms tick granularity.
+static uint64_t QueryMonotonicRingFiletime(void) {
+  LARGE_INTEGER sys_time = {0};
+  (void)NtQuerySystemTime(&sys_time);
+  const uint64_t raw = (sys_time.QuadPart > 0) ? (uint64_t)sys_time.QuadPart : 1u;
+
+  for (;;) {
+    const uint64_t prev = SvAtomicLoadU64(&g_last_ring_timestamp_filetime);
+    const uint64_t next = (raw > prev) ? raw : (prev + 1u);
+    if (SvAtomicCompareExchangeU64(&g_last_ring_timestamp_filetime, next, prev) == prev) {
+      return next;
+    }
+  }
+}
 
 static uint32_t AlignUp8(_In_ uint32_t value) {
   return (value + 7u) & ~7u;
@@ -376,11 +394,10 @@ static bool PublishApiEventInternal(
   SvApiEventRecord* body = (SvApiEventRecord*)(slot_bytes + sizeof(SvRingRecordHeader));
   uint8_t* payload = slot_bytes + sizeof(SvRingRecordHeader) + sizeof(SvApiEventRecord);
 
-  LARGE_INTEGER sys_time = {0};
-  (void)NtQuerySystemTime(&sys_time);
+  const uint64_t timestamp_filetime = QueryMonotonicRingFiletime();
   const uint64_t seq = SvAtomicIncrementU64(&g_data_header->committed_seq);
 
-  body->timestamp_filetime = (uint64_t)sys_time.QuadPart;
+  body->timestamp_filetime = timestamp_filetime;
   body->tid = SvGetCurrentThreadId();
   body->api_id = (uint32_t)api_id;
   body->category = (uint16_t)category;
@@ -564,11 +581,10 @@ _Use_decl_annotations_ bool SvRingPublishMemoryPayload(SvMemoryPayloadReason rea
     memset(slot_bytes + written_total, 0, record_size - written_total);
   }
 
-  LARGE_INTEGER sys_time = {0};
-  (void)NtQuerySystemTime(&sys_time);
+  const uint64_t timestamp_filetime = QueryMonotonicRingFiletime();
   const uint64_t seq = SvAtomicIncrementU64(&g_data_header->committed_seq);
 
-  body->timestamp_filetime = (uint64_t)sys_time.QuadPart;
+  body->timestamp_filetime = timestamp_filetime;
   body->tid = SvGetCurrentThreadId();
   body->reason = (uint32_t)reason;
   body->base_address = base_address;
@@ -641,8 +657,7 @@ _Use_decl_annotations_ bool SvRingRequestMemorySnapshot(uint32_t target_pid, uin
     return false;
   }
 
-  LARGE_INTEGER sys_time = {0};
-  (void)NtQuerySystemTime(&sys_time);
+  const uint64_t timestamp_filetime = QueryMonotonicRingFiletime();
 
   SvMemorySnapshotRequest* slot = &g_data_header->snap_slots[claimed_idx];
   slot->base_address = base_address;
@@ -652,7 +667,7 @@ _Use_decl_annotations_ bool SvRingRequestMemorySnapshot(uint32_t target_pid, uin
   slot->reason = reason;
   slot->flags = flags;
   slot->caller_tid = SvGetCurrentThreadId();
-  slot->timestamp_filetime = (uint64_t)sys_time.QuadPart;
+  slot->timestamp_filetime = timestamp_filetime;
   slot->reserved0 = (uint64_t)ticket;
 
   // Release-store even ready_seq so MemorySnapshotWorker observes all fields before claiming.
@@ -727,11 +742,10 @@ _Use_decl_annotations_ bool SvRingPublishSecuritySignal(SvSignalCode signal_code
   SvSecuritySignalRecord* body = (SvSecuritySignalRecord*)(slot_bytes + sizeof(SvRingRecordHeader));
   uint8_t* payload = slot_bytes + sizeof(SvRingRecordHeader) + sizeof(SvSecuritySignalRecord);
 
-  LARGE_INTEGER sys_time = {0};
-  (void)NtQuerySystemTime(&sys_time);
+  const uint64_t timestamp_filetime = QueryMonotonicRingFiletime();
   const uint64_t seq = SvAtomicIncrementU64(&g_data_header->committed_seq);
 
-  body->timestamp_filetime = (uint64_t)sys_time.QuadPart;
+  body->timestamp_filetime = timestamp_filetime;
   body->tid = SvGetCurrentThreadId();
   body->signal_code_id = (uint32_t)signal_code;
   body->severity = (uint16_t)severity;

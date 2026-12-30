@@ -1088,8 +1088,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             return;
         }
 
+        bool isDelete = string.Equals(action, "Deleted", StringComparison.OrdinalIgnoreCase);
         string normalizedPath = NormalizeDevicePath(rawPath);
-        if (ShouldFilterNoisyFilePath(normalizedPath))
+        if (ShouldFilterNoisyFilePath(normalizedPath, isDelete))
         {
             return;
         }

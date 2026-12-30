@@ -62,7 +62,7 @@ public sealed partial class AiModelOptionItem : ObservableObject
 public sealed partial class SettingsViewModel
 {
     private readonly List<ModelProfileSummaryDto> _loadedModelProfiles = [];
-    private UserAiPreferencesDto _loadedAiPreferences = new(null, null, StrictRedaction: true, ModelProxyUrl: null);
+    private UserAiPreferencesDto _loadedAiPreferences = new(null, null, StrictRedaction: false, ModelProxyUrl: null);
     private bool _hasLoadedRulePacksSummary;
     private bool _hasLoadedDetectionModels;
     private int _enabledRulePackCount;

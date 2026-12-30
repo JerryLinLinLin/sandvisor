@@ -174,6 +174,16 @@ typedef NTSTATUS(WINAPI* OptCallNtPowerInformationFn)(ULONG info_level, PVOID in
 typedef BOOLEAN(WINAPI* OptGetPwrCapabilitiesFn)(PSYSTEM_POWER_CAPABILITIES spc);
 typedef HRESULT(WINAPI* OptCreateDxgiFactory1Fn)(const GUID* riid, PVOID* pp_factory);
 typedef BOOL(WINAPI* OptGetPhysicallyInstalledSystemMemoryFn)(PULONGLONG total_memory_kb);
+typedef BOOL(WINAPI* OptMiniDumpWriteDumpFn)(HANDLE h_process, DWORD process_id, HANDLE h_file,
+                                             DWORD dump_type, PVOID exception_param,
+                                             PVOID user_stream_param, PVOID callback_param);
+typedef HDC(WINAPI* OptCreateCompatibleDcFn)(HDC hdc);
+typedef HBITMAP(WINAPI* OptCreateCompatibleBitmapFn)(HDC hdc, int cx, int cy);
+typedef HGDIOBJ(WINAPI* OptSelectObjectFn)(HDC hdc, HGDIOBJ h);
+typedef BOOL(WINAPI* OptBitBltFn)(HDC hdc, int x, int y, int cx, int cy, HDC hdc_src, int x1,
+                                  int y1, DWORD rop);
+typedef BOOL(WINAPI* OptDeleteObjectFn)(HGDIOBJ ho);
+typedef BOOL(WINAPI* OptDeleteDcFn)(HDC hdc);
 
 #if defined(_M_AMD64)
 typedef ULONG(NTAPI* OptDirectProcNumFn)(void);
@@ -380,7 +390,8 @@ static void ExercisePoolPartyPrimitives(void) {
     }
   }
 
-  // 1g. PoolParty V1 WorkerFactory probe (safe invalid handle — exercises hook & signal cleanly)
+  // 1g. PoolParty V1 WorkerFactory probe (safe invalid handle — exercises hook cleanly; must NOT
+  //     emit PoolPartyInjection because the handle is not a remote-duplicated TpWorkerFactory).
   typedef NTSTATUS(NTAPI * OptNtQueryWorkerFactoryFn)(HANDLE worker_factory, ULONG info_class,
                                                       PVOID info, ULONG info_len, PULONG ret_len);
   OptNtQueryWorkerFactoryFn fn_query_wf =
@@ -390,6 +401,171 @@ static void ExercisePoolPartyPrimitives(void) {
     ULONG wf_ret = 0u;
     (void)fn_query_wf((HANDLE)(uintptr_t)0xBAD0u, 7u, wf_buf, (ULONG)sizeof(wf_buf), &wf_ret);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1b: Positive Remote-Handle PoolParty + Cross-Process MiniDump Probes
+// ---------------------------------------------------------------------------
+
+static void ExerciseMiniDumpAgainstTarget(HANDLE target_process, DWORD target_pid,
+                                          const wchar_t* tag) {
+  HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
+  if (dbghelp == NULL) {
+    return;
+  }
+  OptMiniDumpWriteDumpFn fn_minidump =
+      (OptMiniDumpWriteDumpFn)(void*)GetProcAddress(dbghelp, "MiniDumpWriteDump");
+  if (fn_minidump == NULL) {
+    return;
+  }
+
+  wchar_t dump_tmp[MAX_PATH] = {0};
+  if (!CreateTempProbeFile(tag, dump_tmp)) {
+    return;
+  }
+  HANDLE h_file = CreateFileW(dump_tmp, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h_file != INVALID_HANDLE_VALUE) {
+    (void)fn_minidump(target_process, target_pid, h_file, 0u /* MiniDumpNormal */, NULL, NULL,
+                      NULL);
+    CloseHandle(h_file);
+  }
+  (void)DeleteFileW(dump_tmp);
+}
+
+static void ExerciseRemotePoolPartyAndCrossProcessMiniDump(void) {
+  wchar_t self_path[MAX_PATH] = {0};
+  const DWORD path_len = GetModuleFileNameW(NULL, self_path, MAX_PATH);
+  if (path_len == 0u || path_len >= MAX_PATH) {
+    return;
+  }
+
+  const DWORD self_pid = GetCurrentProcessId();
+  wchar_t ready_name[96] = {0};
+  wchar_t stop_name[96] = {0};
+  if (swprintf_s(ready_name, 96, L"Local\\SvOptAReady_%lu", (unsigned long)self_pid) <= 0 ||
+      swprintf_s(stop_name, 96, L"Local\\SvOptAStop_%lu", (unsigned long)self_pid) <= 0) {
+    return;
+  }
+
+  HANDLE h_ready = CreateEventW(NULL, TRUE, FALSE, ready_name);
+  HANDLE h_stop = CreateEventW(NULL, TRUE, FALSE, stop_name);
+  if (h_ready == NULL || h_stop == NULL) {
+    if (h_ready != NULL) {
+      CloseHandle(h_ready);
+    }
+    if (h_stop != NULL) {
+      CloseHandle(h_stop);
+    }
+    return;
+  }
+
+  wchar_t cmd_line[MAX_PATH + 256] = {0};
+  if (swprintf_s(cmd_line, MAX_PATH + 256, L"\"%s\" --dummy-child %s %s", self_path, ready_name,
+                 stop_name) <= 0) {
+    CloseHandle(h_ready);
+    CloseHandle(h_stop);
+    return;
+  }
+
+  STARTUPINFOW si = {0};
+  si.cb = (DWORD)sizeof(si);
+  PROCESS_INFORMATION pi = {0};
+  if (CreateProcessW(self_path, cmd_line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si,
+                     &pi)) {
+    (void)WaitForSingleObject(h_ready, 5000u);
+
+    // 1. Positive remote-handle PoolParty probe: duplicate an IoCompletion handle into the
+    //    dummy child and back via NtDuplicateObject, then invoke NtSetIoCompletion on it.
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    OptNtSetIoCompletionFn fn_set_iocp =
+        (ntdll != NULL) ? (OptNtSetIoCompletionFn)(void*)GetProcAddress(ntdll, "NtSetIoCompletion")
+                        : NULL;
+    HANDLE h_local_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0u, 1u);
+    if (fn_set_iocp != NULL && h_local_iocp != NULL) {
+      HANDLE h_in_child = NULL;
+      if (DuplicateHandle(GetCurrentProcess(), h_local_iocp, pi.hProcess, &h_in_child, 0u, FALSE,
+                          DUPLICATE_SAME_ACCESS) &&
+          h_in_child != NULL) {
+        HANDLE h_remote_dup = NULL;
+        if (DuplicateHandle(pi.hProcess, h_in_child, GetCurrentProcess(), &h_remote_dup, 0u, FALSE,
+                            DUPLICATE_SAME_ACCESS) &&
+            h_remote_dup != NULL) {
+          (void)fn_set_iocp(h_remote_dup, (PVOID)(uintptr_t)0x3333u, NULL, 0, 0u);
+          CloseHandle(h_remote_dup);
+        }
+        (void)DuplicateHandle(pi.hProcess, h_in_child, NULL, NULL, 0u, FALSE,
+                              DUPLICATE_CLOSE_SOURCE);
+      }
+      CloseHandle(h_local_iocp);
+    }
+
+    // 2. Positive cross-process MiniDumpWriteDump probe against the benign dummy child.
+    ExerciseMiniDumpAgainstTarget(pi.hProcess, pi.dwProcessId, L"minidump_remote");
+
+    (void)SetEvent(h_stop);
+    if (WaitForSingleObject(pi.hProcess, 5000u) != WAIT_OBJECT_0) {
+      (void)TerminateProcess(pi.hProcess, 0u);
+      (void)WaitForSingleObject(pi.hProcess, 2000u);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+
+  CloseHandle(h_ready);
+  CloseHandle(h_stop);
+}
+
+// ---------------------------------------------------------------------------
+// Negative BitBlt Probe (Window DC <-> MemDC Double-Buffering, Zero ScreenCapture FP)
+// ---------------------------------------------------------------------------
+
+static void ExerciseDoubleBufferedWindowBitBlt(void) {
+  HMODULE gdi32 = LoadLibraryW(L"gdi32.dll");
+  if (gdi32 == NULL) {
+    return;
+  }
+  OptCreateCompatibleDcFn fn_compat_dc =
+      (OptCreateCompatibleDcFn)(void*)GetProcAddress(gdi32, "CreateCompatibleDC");
+  OptCreateCompatibleBitmapFn fn_compat_bmp =
+      (OptCreateCompatibleBitmapFn)(void*)GetProcAddress(gdi32, "CreateCompatibleBitmap");
+  OptSelectObjectFn fn_select_obj =
+      (OptSelectObjectFn)(void*)GetProcAddress(gdi32, "SelectObject");
+  OptBitBltFn fn_bitblt = (OptBitBltFn)(void*)GetProcAddress(gdi32, "BitBlt");
+  OptDeleteObjectFn fn_delete_obj =
+      (OptDeleteObjectFn)(void*)GetProcAddress(gdi32, "DeleteObject");
+  OptDeleteDcFn fn_delete_dc = (OptDeleteDcFn)(void*)GetProcAddress(gdi32, "DeleteDC");
+  if (fn_compat_dc == NULL || fn_compat_bmp == NULL || fn_select_obj == NULL || fn_bitblt == NULL ||
+      fn_delete_obj == NULL || fn_delete_dc == NULL) {
+    return;
+  }
+
+  HWND hwnd = CreateWindowExW(0u, L"STATIC", L"SvOptADoubleBuffer", WS_POPUP, 0, 0, 400, 300, NULL,
+                              NULL, GetModuleHandleW(NULL), NULL);
+  if (hwnd == NULL) {
+    return;
+  }
+
+  HDC hdc_win = GetDC(hwnd);
+  if (hdc_win != NULL) {
+    HDC hdc_mem = fn_compat_dc(hdc_win);
+    if (hdc_mem != NULL) {
+      HBITMAP hbmp = fn_compat_bmp(hdc_win, 400, 300);
+      if (hbmp != NULL) {
+        HGDIOBJ prev_obj = fn_select_obj(hdc_mem, hbmp);
+        // Both directions with 400x300 SRCCOPY against an app window DC (not desktop DC):
+        // must log BitBlt API events and emit ZERO ScreenCapture signals.
+        (void)fn_bitblt(hdc_mem, 0, 0, 400, 300, hdc_win, 0, 0, 0x00CC0020u /* SRCCOPY */);
+        (void)fn_bitblt(hdc_win, 0, 0, 400, 300, hdc_mem, 0, 0, 0x00CC0020u /* SRCCOPY */);
+        (void)fn_select_obj(hdc_mem, prev_obj);
+        (void)fn_delete_obj(hbmp);
+      }
+      (void)fn_delete_dc(hdc_mem);
+    }
+    (void)ReleaseDC(hwnd, hdc_win);
+  }
+  (void)DestroyWindow(hwnd);
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,11 +1517,90 @@ static bool ExerciseX64SyscallAndSehDetection(void) {
 
 #endif  // defined(_M_AMD64)
 
+static void ExerciseNegativeFpOnlyProbes(void) {
+  // 1. Local-handle PoolParty primitives -> MUST NOT emit PoolPartyInjection.
+  ExercisePoolPartyPrimitives();
+
+  // 2. Self-process MiniDumpWriteDump -> MUST NOT emit CredentialDump.
+  ExerciseMiniDumpAgainstTarget(GetCurrentProcess(), GetCurrentProcessId(), L"minidump_self");
+
+  // 3. VaultEnumerateVaults + CredEnumerateW + NCryptUnprotectSecret -> MUST NOT emit
+  //    CredentialDump.
+  HMODULE vaultcli = LoadLibraryW(L"vaultcli.dll");
+  if (vaultcli != NULL) {
+    OptVaultEnumerateVaultsFn fn_enum_vaults =
+        (OptVaultEnumerateVaultsFn)(void*)GetProcAddress(vaultcli, "VaultEnumerateVaults");
+    OptVaultFreeFn fn_vault_free = (OptVaultFreeFn)(void*)GetProcAddress(vaultcli, "VaultFree");
+    if (fn_enum_vaults != NULL) {
+      DWORD vault_count = 0u;
+      GUID* vaults = NULL;
+      if (fn_enum_vaults(0u, &vault_count, &vaults) == ERROR_SUCCESS && vaults != NULL &&
+          fn_vault_free != NULL) {
+        (void)fn_vault_free(vaults);
+      }
+    }
+  }
+
+  DWORD cred_count = 0u;
+  PCREDENTIALW* creds = NULL;
+  if (CredEnumerateW(NULL, 0u, &cred_count, &creds) && creds != NULL) {
+    CredFree(creds);
+  }
+
+  HMODULE ncrypt = LoadLibraryW(L"ncrypt.dll");
+  if (ncrypt != NULL) {
+    OptNCryptUnprotectSecretFn fn_unprot =
+        (OptNCryptUnprotectSecretFn)(void*)GetProcAddress(ncrypt, "NCryptUnprotectSecret");
+    const BYTE dummy_data[16] = {'S', 'V', 'N', 'E', 'G', 'F', 'P', 'T',
+                                 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    if (fn_unprot != NULL) {
+      BYTE* out_plain = NULL;
+      ULONG out_len = 0u;
+      if (fn_unprot(NULL, 0u, dummy_data, sizeof(dummy_data), NULL, NULL, &out_plain, &out_len) ==
+              0 &&
+          out_plain != NULL) {
+        LocalFree(out_plain);
+      }
+    }
+  }
+
+  // 4. Double-buffered window BitBlt (windowDC <-> memDC) -> MUST NOT emit ScreenCapture.
+  ExerciseDoubleBufferedWindowBitBlt();
+}
+
 // ---------------------------------------------------------------------------
 // Entry Point
 // ---------------------------------------------------------------------------
 
-int wmain(void) {
+int wmain(int argc, wchar_t** argv) {
+  if (argc >= 4 && wcscmp(argv[1], L"--dummy-child") == 0) {
+    HANDLE h_ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[2]);
+    HANDLE h_stop = OpenEventW(SYNCHRONIZE, FALSE, argv[3]);
+    if (h_ready != NULL) {
+      (void)SetEvent(h_ready);
+      CloseHandle(h_ready);
+    }
+    if (h_stop != NULL) {
+      (void)WaitForSingleObject(h_stop, 8000u);
+      CloseHandle(h_stop);
+    } else {
+      Sleep(500u);
+    }
+    return 0;
+  }
+
+  if (argc >= 2 && wcscmp(argv[1], L"--negative-fp-only") == 0) {
+    printf("[OPT-A pid=%lu arch=%u] starting negative-FP verification...\n",
+           (unsigned long)GetCurrentProcessId(), (unsigned)(sizeof(void*) * 8u));
+    fflush(stdout);
+    ExerciseNegativeFpOnlyProbes();
+    Sleep(100u);
+    printf("[OPT-A pid=%lu arch=%u] NEGATIVE_FP_ONLY_OK\n", (unsigned long)GetCurrentProcessId(),
+           (unsigned)(sizeof(void*) * 8u));
+    fflush(stdout);
+    return 0;
+  }
+
   printf("[OPT-A pid=%lu arch=%u] starting Option A + Phase 4/5 verification...\n",
          (unsigned long)GetCurrentProcessId(), (unsigned)(sizeof(void*) * 8u));
   fflush(stdout);
@@ -1353,9 +1608,15 @@ int wmain(void) {
   printf("[OPT-A] stage: poolparty\n");
   fflush(stdout);
   ExercisePoolPartyPrimitives();
+  printf("[OPT-A] stage: remote_poolparty_and_minidump\n");
+  fflush(stdout);
+  ExerciseRemotePoolPartyAndCrossProcessMiniDump();
   printf("[OPT-A] stage: fibers_callbacks\n");
   fflush(stdout);
   ExerciseFibersAndCallbacks();
+  printf("[OPT-A] stage: double_buffered_bitblt\n");
+  fflush(stdout);
+  ExerciseDoubleBufferedWindowBitBlt();
   printf("[OPT-A] stage: ransomware_fsctl\n");
   fflush(stdout);
   ExerciseRansomwarePrecursorsAndFsctl();

@@ -57,7 +57,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     ];
 
     public UserAiPreferencesDto UserAiPreferences { get; set; } =
-        new(null, null, StrictRedaction: true, ModelProxyUrl: null);
+        new(null, null, StrictRedaction: false, ModelProxyUrl: null);
 
     public event Action<bool>? ConnectionStateChanged;
 

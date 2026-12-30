@@ -6063,10 +6063,10 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             UnifiedBehaviorEventDto page2Only = Assert.Single(keysetPage2.Items);
             Assert.True(page2Only.UnifiedSeq < keysetPage1.Items[^1].UnifiedSeq);
 
-            // Round 1 F5 Regression: _Classes hive preserves HKU\<SID>_Classes, non-TLV RegSetValueExW parses positional valueName,
-            // and TryExtractNamedField enforces delimiter boundaries (filename=foo does not match name=)!
+            // _Classes hive canonicalizes to HKCU\Software\Classes (aligned with KernelTelemetryCollector & DetectionEventAdapter),
+            // non-TLV RegSetValueExW parses positional valueName, and TryExtractNamedField enforces delimiter boundaries!
             Assert.Equal(
-                @"HKU\S-1-5-21-123-1001_Classes\ms-settings\Shell\Open\command",
+                @"HKCU\Software\Classes\ms-settings\Shell\Open\command",
                 TelemetryCorrelationEngine.NormalizeRegistryKeyPath(@"\REGISTRY\USER\S-1-5-21-123-1001_Classes\ms-settings\Shell\Open\command"));
             Assert.Null(TelemetryCorrelationEngine.TryExtractNamedField("filename=foo.txt, skip=1", "name"));
             Assert.Null(TelemetryCorrelationEngine.TryExtractNamedField("filename=foo.txt, skip=1", "ip"));

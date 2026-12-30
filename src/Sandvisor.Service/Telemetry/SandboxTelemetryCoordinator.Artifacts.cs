@@ -161,6 +161,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 exclusionPrefixes,
                 copiedInBaselineFiles: copiedInBaseline,
                 includeRegistryDiff: true,
+                offlineSignatureInspector: InspectOfflineDiskFileSignature,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
             DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
