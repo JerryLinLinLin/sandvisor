@@ -333,6 +333,9 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
     private const int Ipv6UnicastIf = 31;
     private const int SioUdpConnReset = unchecked((int)0x9800000C);
     private const int RelayBufferSize = 65536;
+    private const int TcpPeekBufferSize = 4096;
+    private const long TcpBytesUpdateWatermark = 65_536L;
+    private const long MaxTcpBytesUpdateStep = 4L * 1024L * 1024L;
     private const int MaxDnsMappingsPerSession = 256;
     private const int MaxConcurrentUdpSessions = 64;
     private const ushort StandardDnsPort = 53;
@@ -344,11 +347,391 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
     private static readonly TimeSpan s_hvSocketConnectTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan s_tcpConnectTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_tcpPeekTimeout = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_dnsResolveTimeout = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan s_adapterCacheTtl = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan s_killSwitchPollInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_dnsMappingTtl = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_udpReplyWriteTimeout = TimeSpan.FromSeconds(10);
+
+    private static readonly byte[][] s_httpVerbs =
+    [
+        "GET "u8.ToArray(),
+        "POST "u8.ToArray(),
+        "PUT "u8.ToArray(),
+        "HEAD "u8.ToArray(),
+        "DELETE "u8.ToArray(),
+        "PATCH "u8.ToArray(),
+        "OPTIONS "u8.ToArray(),
+        "CONNECT "u8.ToArray(),
+        "TRACE "u8.ToArray(),
+    ];
+
+    internal enum TcpPeekParseResult
+    {
+        NeedMoreData = 0,
+        Matched = 1,
+        NotMatched = 2,
+    }
+
+    private enum TcpPeekMode
+    {
+        PendingChunk1 = 0,
+        Tls = 1,
+        Http = 2,
+        TcpDns = 3,
+        Done = 4,
+    }
+
+    private sealed class TcpStreamTelemetryState : IDisposable
+    {
+        private readonly HostVpnTunnelBridge _bridge;
+        private readonly string _defaultProtocol;
+        private readonly string _remoteEndpoint;
+        private readonly ushort _remotePort;
+        private readonly string? _fallbackDomain;
+        private readonly bool _isTcpDnsPort;
+        private readonly Lock _lock = new();
+
+        private Timer? _timeoutTimer;
+        private byte[]? _peekBuffer;
+        private int _peekLength;
+        private TcpPeekMode _peekMode;
+        private bool _initialEmitted;
+        private bool _closed;
+        private string _emittedProtocol;
+        private string? _emittedDomain;
+        private long _streamBytesSent;
+        private long _lastReportedBytesSent;
+        private long _nextBytesWatermark = TcpBytesUpdateWatermark;
+
+        public TcpStreamTelemetryState(
+            HostVpnTunnelBridge bridge,
+            string defaultProtocol,
+            string remoteEndpoint,
+            ushort remotePort,
+            string? fallbackDomain,
+            bool isTcpDnsPort)
+        {
+            _bridge = bridge;
+            _defaultProtocol = defaultProtocol;
+            _remoteEndpoint = remoteEndpoint;
+            _remotePort = remotePort;
+            _fallbackDomain = fallbackDomain;
+            _isTcpDnsPort = isTcpDnsPort;
+            _emittedProtocol = defaultProtocol;
+            _emittedDomain = fallbackDomain;
+            _peekMode = TcpPeekMode.PendingChunk1;
+        }
+
+        public void StartTimeout()
+        {
+            lock (_lock)
+            {
+                if (_closed || _initialEmitted || _timeoutTimer is not null)
+                {
+                    return;
+                }
+
+                _timeoutTimer = new Timer(
+                    static state => ((TcpStreamTelemetryState)state!).OnTimeoutElapsed(),
+                    this,
+                    dueTime: (int)s_tcpPeekTimeout.TotalMilliseconds,
+                    period: Timeout.Infinite);
+            }
+        }
+
+        public void OnChunkSent(ReadOnlySpan<byte> chunk)
+        {
+            Timer? timerToDispose = null;
+            byte[]? bufferToReturn = null;
+            bool shouldEmitInitial = false;
+            string initialProtocol = _defaultProtocol;
+            string? initialDomain = _fallbackDomain;
+            long bytesUpdateDelta = 0;
+            string updateProtocol = _defaultProtocol;
+            string? updateDomain = _fallbackDomain;
+
+            lock (_lock)
+            {
+                _streamBytesSent += chunk.Length;
+
+                if (!_initialEmitted && chunk.Length > 0)
+                {
+                    if (_peekMode == TcpPeekMode.PendingChunk1)
+                    {
+                        if (_isTcpDnsPort)
+                        {
+                            _peekMode = TcpPeekMode.TcpDns;
+                        }
+                        else if (chunk[0] == 0x16)
+                        {
+                            _peekMode = TcpPeekMode.Tls;
+                        }
+                        else if (CouldStartWithHttpVerb(chunk))
+                        {
+                            _peekMode = TcpPeekMode.Http;
+                        }
+                        else
+                        {
+                            _peekMode = TcpPeekMode.Done;
+                        }
+                    }
+
+                    if (_peekMode != TcpPeekMode.Done)
+                    {
+                        _peekBuffer ??= ArrayPool<byte>.Shared.Rent(TcpPeekBufferSize);
+                        int copyLen = Math.Min(chunk.Length, TcpPeekBufferSize - _peekLength);
+                        if (copyLen > 0)
+                        {
+                            chunk[..copyLen].CopyTo(_peekBuffer.AsSpan(_peekLength, copyLen));
+                            _peekLength += copyLen;
+                        }
+
+                        ReadOnlySpan<byte> peekSpan = _peekBuffer.AsSpan(0, _peekLength);
+                        TcpPeekParseResult parseResult;
+                        string? parsedHost;
+                        switch (_peekMode)
+                        {
+                            case TcpPeekMode.Tls:
+                                parseResult = TryParseTlsClientHelloSni(peekSpan, out parsedHost);
+                                break;
+                            case TcpPeekMode.Http:
+                                parseResult = TryParseHttpHostHeader(peekSpan, out parsedHost);
+                                break;
+                            case TcpPeekMode.TcpDns:
+                                parseResult = TryParseTcpDnsQuestionName(peekSpan, out parsedHost);
+                                break;
+                            default:
+                                parseResult = TcpPeekParseResult.NotMatched;
+                                parsedHost = null;
+                                break;
+                        }
+
+                        if (parseResult == TcpPeekParseResult.Matched && !string.IsNullOrWhiteSpace(parsedHost))
+                        {
+                            string resolvedProtocol = _peekMode == TcpPeekMode.TcpDns ? "DNS" : _defaultProtocol;
+                            FinishInitialLocked(
+                                resolvedProtocol,
+                                parsedHost,
+                                out timerToDispose,
+                                out bufferToReturn);
+                            shouldEmitInitial = true;
+                            initialProtocol = _emittedProtocol;
+                            initialDomain = _emittedDomain;
+                        }
+                        else if (parseResult == TcpPeekParseResult.NotMatched || _peekLength >= TcpPeekBufferSize)
+                        {
+                            FinishInitialLocked(
+                                _defaultProtocol,
+                                _fallbackDomain,
+                                out timerToDispose,
+                                out bufferToReturn);
+                            shouldEmitInitial = true;
+                            initialProtocol = _emittedProtocol;
+                            initialDomain = _emittedDomain;
+                        }
+                    }
+                    else
+                    {
+                        FinishInitialLocked(
+                            _defaultProtocol,
+                            _fallbackDomain,
+                            out timerToDispose,
+                            out bufferToReturn);
+                        shouldEmitInitial = true;
+                        initialProtocol = _emittedProtocol;
+                        initialDomain = _emittedDomain;
+                    }
+                }
+
+                if (_initialEmitted && _streamBytesSent >= _nextBytesWatermark)
+                {
+                    long delta = _streamBytesSent - _lastReportedBytesSent;
+                    if (delta > 0)
+                    {
+                        _lastReportedBytesSent = _streamBytesSent;
+                        _nextBytesWatermark = ComputeNextWatermark(_streamBytesSent);
+                        bytesUpdateDelta = delta;
+                        updateProtocol = _emittedProtocol;
+                        updateDomain = _emittedDomain;
+                    }
+                }
+            }
+
+            if (bufferToReturn is not null)
+            {
+                ArrayPool<byte>.Shared.Return(bufferToReturn);
+            }
+
+            timerToDispose?.Dispose();
+
+            if (shouldEmitInitial)
+            {
+                _bridge.EmitHostNetworkEventBestEffort(
+                    protocol: initialProtocol,
+                    remoteEndpoint: _remoteEndpoint,
+                    domainName: initialDomain,
+                    remotePort: _remotePort,
+                    isBlocked: false,
+                    bytesSent: 0);
+            }
+
+            if (bytesUpdateDelta > 0)
+            {
+                _bridge.EmitHostNetworkEventBestEffort(
+                    protocol: updateProtocol,
+                    remoteEndpoint: _remoteEndpoint,
+                    domainName: updateDomain,
+                    remotePort: _remotePort,
+                    isBlocked: false,
+                    bytesSent: bytesUpdateDelta,
+                    outcome: "bytes_update");
+            }
+        }
+
+        public void OnStreamClosed()
+        {
+            Timer? timerToDispose;
+            byte[]? bufferToReturn;
+            bool emitInitial = false;
+            long initialBytes = 0;
+            long closeUpdateDelta = 0;
+            string protocol;
+            string? domain;
+
+            lock (_lock)
+            {
+                if (_closed)
+                {
+                    return;
+                }
+
+                _closed = true;
+                if (!_initialEmitted)
+                {
+                    FinishInitialLocked(
+                        _defaultProtocol,
+                        _fallbackDomain,
+                        out timerToDispose,
+                        out bufferToReturn);
+                    emitInitial = true;
+                    initialBytes = _streamBytesSent;
+                    _lastReportedBytesSent = _streamBytesSent;
+                    protocol = _emittedProtocol;
+                    domain = _emittedDomain;
+                }
+                else
+                {
+                    timerToDispose = _timeoutTimer;
+                    _timeoutTimer = null;
+                    bufferToReturn = _peekBuffer;
+                    _peekBuffer = null;
+                    protocol = _emittedProtocol;
+                    domain = _emittedDomain;
+                    if (_streamBytesSent > _lastReportedBytesSent)
+                    {
+                        closeUpdateDelta = _streamBytesSent - _lastReportedBytesSent;
+                        _lastReportedBytesSent = _streamBytesSent;
+                    }
+                }
+            }
+
+            if (bufferToReturn is not null)
+            {
+                ArrayPool<byte>.Shared.Return(bufferToReturn);
+            }
+
+            timerToDispose?.Dispose();
+
+            if (emitInitial)
+            {
+                _bridge.EmitHostNetworkEventBestEffort(
+                    protocol: protocol,
+                    remoteEndpoint: _remoteEndpoint,
+                    domainName: domain,
+                    remotePort: _remotePort,
+                    isBlocked: false,
+                    bytesSent: initialBytes);
+            }
+            else if (closeUpdateDelta > 0)
+            {
+                _bridge.EmitHostNetworkEventBestEffort(
+                    protocol: protocol,
+                    remoteEndpoint: _remoteEndpoint,
+                    domainName: domain,
+                    remotePort: _remotePort,
+                    isBlocked: false,
+                    bytesSent: closeUpdateDelta,
+                    outcome: "bytes_update");
+            }
+        }
+
+        public void Dispose() => OnStreamClosed();
+
+        private void OnTimeoutElapsed()
+        {
+            Timer? timerToDispose;
+            byte[]? bufferToReturn;
+            string protocol;
+            string? domain;
+
+            lock (_lock)
+            {
+                if (_initialEmitted)
+                {
+                    return;
+                }
+
+                FinishInitialLocked(
+                    _defaultProtocol,
+                    _fallbackDomain,
+                    out timerToDispose,
+                    out bufferToReturn);
+                protocol = _emittedProtocol;
+                domain = _emittedDomain;
+            }
+
+            if (bufferToReturn is not null)
+            {
+                ArrayPool<byte>.Shared.Return(bufferToReturn);
+            }
+
+            timerToDispose?.Dispose();
+
+            _bridge.EmitHostNetworkEventBestEffort(
+                protocol: protocol,
+                remoteEndpoint: _remoteEndpoint,
+                domainName: domain,
+                remotePort: _remotePort,
+                isBlocked: false,
+                bytesSent: 0);
+        }
+
+        private void FinishInitialLocked(
+            string protocol,
+            string? domain,
+            out Timer? timerToDispose,
+            out byte[]? bufferToReturn)
+        {
+            _initialEmitted = true;
+            _peekMode = TcpPeekMode.Done;
+            _emittedProtocol = protocol;
+            _emittedDomain = domain;
+            timerToDispose = _timeoutTimer;
+            _timeoutTimer = null;
+            bufferToReturn = _peekBuffer;
+            _peekBuffer = null;
+        }
+
+        private static long ComputeNextWatermark(long currentBytes)
+        {
+            long next = currentBytes < MaxTcpBytesUpdateStep
+                ? Math.Min(MaxTcpBytesUpdateStep, Math.Max(TcpBytesUpdateWatermark * 4L, currentBytes * 4L))
+                : currentBytes + MaxTcpBytesUpdateStep;
+            return next <= currentBytes ? currentBytes + TcpBytesUpdateWatermark : next;
+        }
+    }
 
     private readonly Func<CancellationToken, Task<Stream>> _transportFactory;
     private readonly Func<string?, string?, ResolvedHostVpnAdapter?> _adapterResolver;
@@ -362,6 +745,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
     private readonly Lock _networkEventsLock = new();
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly ConcurrentDictionary<long, Socket> _activeSockets = new();
+    private readonly HostDnsResolutionTable _dnsResolutionTable = new();
 
     private string? _vpnAdapterId;
     private string? _vpnAdapterName;
@@ -458,6 +842,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
     public int ActiveOutboundSocketCount => _activeSockets.Count;
 
+    internal HostDnsResolutionTable DnsResolutionTable => _dnsResolutionTable;
+
     public void Start()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -505,6 +891,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
 
         AbortAllActiveConnections();
+        _dnsResolutionTable.Clear();
         _ = GetOrRefreshAdapterState();
 
         if (_logger is not null && _logger.IsEnabled(LogLevel.Information))
@@ -945,9 +1332,19 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             isDnsQuery = true;
         }
 
+        bool isTcpDnsPort = isDnsQuery || targetPort == StandardDnsPort || targetPort == _dnsPortOverride;
+        string? initialDomain = ResolveInitialDomainName(request.DomainName, targetIp);
+
         // IPv6 leak guard & IPv4 presence check.
         if (targetIp.AddressFamily == AddressFamily.InterNetworkV6 && !SupportsIpv6(adapter))
         {
+            EmitHostNetworkEventBestEffort(
+                protocol: isDnsQuery ? "DNS" : "TCP",
+                remoteEndpoint: targetIp.ToString(),
+                domainName: initialDomain,
+                remotePort: targetPort,
+                isBlocked: true,
+                bytesSent: 0);
             await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNetworkUnreachable, bridgeToken)
                 .ConfigureAwait(false);
             return;
@@ -965,7 +1362,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             EmitHostNetworkEventBestEffort(
                 protocol: isDnsQuery ? "DNS" : "TCP",
                 remoteEndpoint: targetIp.ToString(),
-                domainName: string.IsNullOrWhiteSpace(request.DomainName) ? null : request.DomainName.Trim(),
+                domainName: initialDomain,
                 remotePort: targetPort,
                 isBlocked: true,
                 bytesSent: 0);
@@ -999,24 +1396,32 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             }
             catch (OperationCanceledException) when (!bridgeToken.IsCancellationRequested)
             {
+                EmitHostNetworkEventBestEffort(
+                    protocol: isDnsQuery ? "DNS" : "TCP",
+                    remoteEndpoint: targetIp.ToString(),
+                    domainName: initialDomain,
+                    remotePort: targetPort,
+                    isBlocked: false,
+                    bytesSent: 0,
+                    outcome: "failed");
                 await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyHostUnreachable, bridgeToken)
                     .ConfigureAwait(false);
                 return;
             }
             catch (SocketException ex)
             {
+                EmitHostNetworkEventBestEffort(
+                    protocol: isDnsQuery ? "DNS" : "TCP",
+                    remoteEndpoint: targetIp.ToString(),
+                    domainName: initialDomain,
+                    remotePort: targetPort,
+                    isBlocked: false,
+                    bytesSent: 0,
+                    outcome: "failed");
                 byte replyCode = MapSocketErrorToSocksReply(ex.SocketErrorCode);
                 await SendReplyBestEffortAsync(muxStream, replyCode, bridgeToken).ConfigureAwait(false);
                 return;
             }
-
-            EmitHostNetworkEventBestEffort(
-                protocol: isDnsQuery ? "DNS" : "TCP",
-                remoteEndpoint: targetIp.ToString(),
-                domainName: string.IsNullOrWhiteSpace(request.DomainName) ? null : request.DomainName.Trim(),
-                remotePort: targetPort,
-                isBlocked: false,
-                bytesSent: 0);
 
             // Never echo the host VPN adapter's local IP or ephemeral source port back to the guest.
             IPAddress zeroBindAddr = targetIp.AddressFamily == AddressFamily.InterNetworkV6
@@ -1029,9 +1434,19 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 0,
                 bridgeToken).ConfigureAwait(false);
 
+            using TcpStreamTelemetryState? telemetryState = _onHostNetworkEvent is not null
+                ? new TcpStreamTelemetryState(
+                    this,
+                    defaultProtocol: isDnsQuery ? "DNS" : "TCP",
+                    remoteEndpoint: targetIp.ToString(),
+                    remotePort: targetPort,
+                    fallbackDomain: initialDomain,
+                    isTcpDnsPort: isTcpDnsPort)
+                : null;
+
             using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(bridgeToken);
-            Task streamToSocket = RelayMuxToTcpSocketAsync(muxStream, outboundSocket, relayCts);
-            Task socketToStream = RelayTcpSocketToMuxAsync(outboundSocket, muxStream, relayCts);
+            Task streamToSocket = RelayMuxToTcpSocketAsync(muxStream, outboundSocket, relayCts, telemetryState);
+            Task socketToStream = RelayTcpSocketToMuxAsync(outboundSocket, muxStream, relayCts, isTcpDnsPort);
 
             await Task.WhenAll(streamToSocket, socketToStream).ConfigureAwait(false);
         }
@@ -1160,9 +1575,25 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 {
                     bool isDnsPort = targetPort == StandardDnsPort || targetPort == _dnsPortOverride;
                     isDnsQuery = isDnsPort && IsPlausibleDnsQueryPayload(payloadBuffer.AsSpan(0, datagram.PayloadLength));
+                }
 
+                string? udpDomain = string.IsNullOrWhiteSpace(datagram.DestinationDomain)
+                    ? (isDnsQuery
+                        ? TryExtractDnsQuestionName(payloadBuffer.AsSpan(0, datagram.PayloadLength))
+                        : ResolveInitialDomainName(null, targetIp))
+                    : datagram.DestinationDomain.Trim();
+
+                if (!isVirtualDnsRewrite)
+                {
                     if (targetIp.AddressFamily == AddressFamily.InterNetworkV6 && !SupportsIpv6(adapter))
                     {
+                        EmitHostNetworkEventBestEffort(
+                            protocol: isDnsQuery ? "DNS" : "UDP",
+                            remoteEndpoint: targetIp.ToString(),
+                            domainName: udpDomain,
+                            remotePort: targetPort,
+                            isBlocked: true,
+                            bytesSent: datagram.PayloadLength);
                         continue;
                     }
 
@@ -1172,10 +1603,6 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     }
                 }
 
-                string? udpDomain = string.IsNullOrWhiteSpace(datagram.DestinationDomain)
-                    ? (isDnsQuery ? TryExtractDnsQuestionName(payloadBuffer.AsSpan(0, datagram.PayloadLength)) : null)
-                    : datagram.DestinationDomain.Trim();
-
                 if (!_allowLoopbackForTests && policy.IsBlocked(targetIp, isDnsQuery))
                 {
                     EmitHostNetworkEventBestEffort(
@@ -1184,7 +1611,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                         domainName: udpDomain,
                         remotePort: targetPort,
                         isBlocked: true,
-                        bytesSent: 0);
+                        bytesSent: datagram.PayloadLength);
                     continue;
                 }
 
@@ -1407,6 +1834,11 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     }
                 }
 
+                if (wasVirtualDnsRewrite || sourcePort == StandardDnsPort || sourcePort == _dnsPortOverride)
+                {
+                    _ = TryIndexDnsResponseRecords(payloadSlice.Span, _dnsResolutionTable);
+                }
+
                 using var writeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 writeTimeoutCts.CancelAfter(s_udpReplyWriteTimeout);
                 try
@@ -1612,6 +2044,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     Interlocked.Add(ref _totalBytesReceived.Value, recv.ReceivedBytes);
                 }
 
+                _ = TryIndexDnsResponseRecords(packet, _dnsResolutionTable);
+
                 // Authoritative response for our transaction ID (including NXDOMAIN / empty answer):
                 // return immediately instead of waiting for the full 4-second timeout.
                 return ParseFirstAddressFromDnsResponse(packet, txId);
@@ -1774,13 +2208,669 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         return null;
     }
 
+    private string? ResolveInitialDomainName(string? explicitDomain, IPAddress targetIp)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitDomain))
+        {
+            string trimmed = explicitDomain.Trim();
+            if (!IPAddress.TryParse(trimmed, out _))
+            {
+                return trimmed;
+            }
+        }
+
+        return _dnsResolutionTable.TryGetLatestDomain(targetIp, out string? cachedDomain)
+            ? cachedDomain
+            : null;
+    }
+
+    internal static int TryIndexDnsResponseRecords(
+        ReadOnlySpan<byte> response,
+        HostDnsResolutionTable table)
+    {
+        ArgumentNullException.ThrowIfNull(table);
+
+        if (response.Length < 12)
+        {
+            return 0;
+        }
+
+        ushort flags = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(2, 2));
+        // Require QR=1 (response) and RCODE=0 (NOERROR).
+        if ((flags & 0x8000) == 0 || (flags & 0x000F) != 0)
+        {
+            return 0;
+        }
+
+        ushort qdCount = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(4, 2));
+        ushort anCount = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(6, 2));
+        if (anCount == 0 || qdCount > 16 || anCount > 64)
+        {
+            return 0;
+        }
+
+        Span<char> questionChars = stackalloc char[255];
+        int questionLen = 0;
+        int offset = 12;
+        for (int i = 0; i < qdCount; i++)
+        {
+            if (i == 0)
+            {
+                if (!TryReadDnsName(response, ref offset, questionChars, out questionLen))
+                {
+                    return 0;
+                }
+            }
+            else if (!TrySkipDnsName(response, ref offset))
+            {
+                return 0;
+            }
+
+            if (offset + 4 > response.Length)
+            {
+                return 0;
+            }
+
+            offset += 4; // QTYPE + QCLASS
+        }
+
+        string? questionDomain = null;
+        Span<char> ownerChars = stackalloc char[255];
+        int recorded = 0;
+
+        for (int i = 0; i < anCount; i++)
+        {
+            if (!TryReadDnsName(response, ref offset, ownerChars, out int ownerLen)
+                || offset + 10 > response.Length)
+            {
+                break;
+            }
+
+            ushort type = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(offset, 2));
+            ushort @class = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(offset + 2, 2));
+            ushort rdLength = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(offset + 8, 2));
+            offset += 10;
+
+            if (offset + rdLength > response.Length)
+            {
+                break;
+            }
+
+            if (@class == 1 && ((type == 1 && rdLength == 4) || (type == 28 && rdLength == 16)))
+            {
+                var resolvedIp = new IPAddress(response.Slice(offset, rdLength));
+
+                if (ownerLen > 0
+                    && (questionLen == 0
+                        || !ownerChars[..ownerLen].Equals(questionChars[..questionLen], StringComparison.OrdinalIgnoreCase)))
+                {
+                    table.Record(resolvedIp, new string(ownerChars[..ownerLen]));
+                }
+
+                if (questionLen > 0)
+                {
+                    questionDomain ??= new string(questionChars[..questionLen]);
+                    table.Record(resolvedIp, questionDomain);
+                }
+
+                recorded++;
+            }
+
+            offset += rdLength;
+        }
+
+        return recorded;
+    }
+
+    private static bool TryReadDnsName(
+        ReadOnlySpan<byte> packet,
+        ref int offset,
+        Span<char> destination,
+        out int charCount)
+    {
+        charCount = 0;
+        int current = offset;
+        bool jumped = false;
+        int jumps = 0;
+
+        for (int guard = 0; guard < 128; guard++)
+        {
+            if (current < 0 || current >= packet.Length)
+            {
+                return false;
+            }
+
+            byte len = packet[current];
+            if (len == 0)
+            {
+                if (!jumped)
+                {
+                    offset = current + 1;
+                }
+
+                return true;
+            }
+
+            if ((len & 0xC0) == 0xC0)
+            {
+                if (current + 2 > packet.Length || ++jumps > 8)
+                {
+                    return false;
+                }
+
+                int pointer = ((len & 0x3F) << 8) | packet[current + 1];
+                if (pointer >= packet.Length)
+                {
+                    return false;
+                }
+
+                if (!jumped)
+                {
+                    offset = current + 2;
+                    jumped = true;
+                }
+
+                current = pointer;
+                continue;
+            }
+
+            if ((len & 0xC0) != 0)
+            {
+                return false;
+            }
+
+            current++;
+            if (current + len > packet.Length)
+            {
+                return false;
+            }
+
+            int needed = (charCount > 0 ? 1 : 0) + len;
+            if (charCount + needed > destination.Length || charCount + needed > 253)
+            {
+                return false;
+            }
+
+            if (charCount > 0)
+            {
+                destination[charCount++] = '.';
+            }
+
+            for (int i = 0; i < len; i++)
+            {
+                byte b = packet[current + i];
+                if (b is < 0x21 or > 0x7E)
+                {
+                    return false;
+                }
+
+                destination[charCount++] = (char)(b is >= (byte)'A' and <= (byte)'Z' ? b + 32 : b);
+            }
+
+            current += len;
+        }
+
+        return false;
+    }
+
+    internal static TcpPeekParseResult TryParseTcpDnsQuestionName(
+        ReadOnlySpan<byte> data,
+        out string? questionName)
+    {
+        questionName = null;
+        if (data.Length < 2)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        ushort messageLength = BinaryPrimitives.ReadUInt16BigEndian(data[..2]);
+        if (messageLength < 12 || messageLength > TcpPeekBufferSize - 2)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (data.Length < 2 + messageLength)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        ReadOnlySpan<byte> dnsMessage = data.Slice(2, messageLength);
+        if (!IsPlausibleDnsQueryPayload(dnsMessage))
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        questionName = TryExtractDnsQuestionName(dnsMessage);
+        return string.IsNullOrWhiteSpace(questionName)
+            ? TcpPeekParseResult.NotMatched
+            : TcpPeekParseResult.Matched;
+    }
+
+    internal static TcpPeekParseResult TryParseTlsClientHelloSni(
+        ReadOnlySpan<byte> data,
+        out string? serverName)
+    {
+        serverName = null;
+        if (data.Length < 5)
+        {
+            return data.Length == 0 || data[0] == 0x16
+                ? TcpPeekParseResult.NeedMoreData
+                : TcpPeekParseResult.NotMatched;
+        }
+
+        if (data[0] != 0x16 || data[1] != 0x03 || data[2] > 0x04)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        ushort firstRecordLength = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(3, 2));
+        if (firstRecordLength == 0 || firstRecordLength > 16_384)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        // Fast zero-copy path for standard single-record TLS ClientHello (including PQ X25519MLKEM768
+        // ClientHellos split across multiple TCP segments within one ~1.8 KB TLS handshake record).
+        if (data.Length <= 5 + firstRecordLength)
+        {
+            return TryParseTlsClientHelloHandshake(data[5..], out serverName);
+        }
+
+        // Reassemble multi-record fragmented TLS handshake records up to TcpPeekBufferSize.
+        Span<byte> reassembled = stackalloc byte[TcpPeekBufferSize];
+        int assembledLen = 0;
+        int recordOffset = 0;
+        bool sawNonHandshakeRecord = false;
+        while (recordOffset + 5 <= data.Length && assembledLen < TcpPeekBufferSize)
+        {
+            if (data[recordOffset] != 0x16 || data[recordOffset + 1] != 0x03 || data[recordOffset + 2] > 0x04)
+            {
+                sawNonHandshakeRecord = true;
+                break;
+            }
+
+            int recLen = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(recordOffset + 3, 2));
+            if (recLen == 0 || recLen > 16_384)
+            {
+                return TcpPeekParseResult.NotMatched;
+            }
+
+            int payloadStart = recordOffset + 5;
+            int available = Math.Min(recLen, data.Length - payloadStart);
+            int toCopy = Math.Min(available, TcpPeekBufferSize - assembledLen);
+            if (toCopy > 0)
+            {
+                data.Slice(payloadStart, toCopy).CopyTo(reassembled.Slice(assembledLen, toCopy));
+                assembledLen += toCopy;
+            }
+
+            if (available < recLen)
+            {
+                break;
+            }
+
+            recordOffset = payloadStart + recLen;
+        }
+
+        TcpPeekParseResult result = TryParseTlsClientHelloHandshake(reassembled[..assembledLen], out serverName);
+        return result == TcpPeekParseResult.NeedMoreData && sawNonHandshakeRecord
+            ? TcpPeekParseResult.NotMatched
+            : result;
+    }
+
+    private static TcpPeekParseResult TryParseTlsClientHelloHandshake(
+        ReadOnlySpan<byte> hs,
+        out string? serverName)
+    {
+        serverName = null;
+        if (hs.Length < 4)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        // HandshakeType 0x01 = ClientHello.
+        if (hs[0] != 0x01)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        int handshakeLength = (hs[1] << 16) | (hs[2] << 8) | hs[3];
+        if (handshakeLength < 38 || handshakeLength > 65_535)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        int handshakeEnd = 4 + handshakeLength;
+        int pos = 4;
+
+        // Legacy client version (2) + Random (32) + SessionId length (1).
+        if (pos + 35 > hs.Length)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        pos += 34;
+        int sessionIdLen = hs[pos++];
+        if (pos + sessionIdLen > handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (pos + sessionIdLen > hs.Length)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        pos += sessionIdLen;
+
+        // Cipher suites.
+        if (pos + 2 > handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (pos + 2 > hs.Length)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        int cipherSuitesLen = BinaryPrimitives.ReadUInt16BigEndian(hs.Slice(pos, 2));
+        pos += 2;
+        if (cipherSuitesLen == 0 || (cipherSuitesLen & 1) != 0 || pos + cipherSuitesLen > handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (pos + cipherSuitesLen > hs.Length)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        pos += cipherSuitesLen;
+
+        // Compression methods.
+        if (pos + 1 > handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (pos + 1 > hs.Length)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        int compressionMethodsLen = hs[pos++];
+        if (compressionMethodsLen == 0 || pos + compressionMethodsLen > handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (pos + compressionMethodsLen > hs.Length)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        pos += compressionMethodsLen;
+
+        // Extensions block.
+        if (pos == handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (pos + 2 > handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        if (pos + 2 > hs.Length)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        int extensionsTotalLen = BinaryPrimitives.ReadUInt16BigEndian(hs.Slice(pos, 2));
+        pos += 2;
+        int extensionsEnd = pos + extensionsTotalLen;
+        if (extensionsEnd > handshakeEnd)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        while (pos < extensionsEnd)
+        {
+            if (pos + 4 > extensionsEnd)
+            {
+                return TcpPeekParseResult.NotMatched;
+            }
+
+            if (pos + 4 > hs.Length)
+            {
+                return TcpPeekParseResult.NeedMoreData;
+            }
+
+            ushort extType = BinaryPrimitives.ReadUInt16BigEndian(hs.Slice(pos, 2));
+            ushort extLen = BinaryPrimitives.ReadUInt16BigEndian(hs.Slice(pos + 2, 2));
+            pos += 4;
+
+            if (pos + extLen > extensionsEnd)
+            {
+                return TcpPeekParseResult.NotMatched;
+            }
+
+            if (pos + extLen > hs.Length)
+            {
+                return TcpPeekParseResult.NeedMoreData;
+            }
+
+            if (extType == 0x0000) // server_name (SNI)
+            {
+                if (extLen < 5)
+                {
+                    return TcpPeekParseResult.NotMatched;
+                }
+
+                ushort listLen = BinaryPrimitives.ReadUInt16BigEndian(hs.Slice(pos, 2));
+                int listPos = pos + 2;
+                int listEnd = Math.Min(pos + extLen, listPos + listLen);
+                while (listPos + 3 <= listEnd)
+                {
+                    byte nameType = hs[listPos];
+                    ushort nameLen = BinaryPrimitives.ReadUInt16BigEndian(hs.Slice(listPos + 1, 2));
+                    listPos += 3;
+                    if (listPos + nameLen > listEnd)
+                    {
+                        return TcpPeekParseResult.NotMatched;
+                    }
+
+                    if (nameType == 0x00 && nameLen is > 0 and <= 253)
+                    {
+                        ReadOnlySpan<byte> nameBytes = hs.Slice(listPos, nameLen);
+                        if (TryNormalizeAsciiHostname(nameBytes, out string? parsedSni))
+                        {
+                            serverName = parsedSni;
+                            return TcpPeekParseResult.Matched;
+                        }
+                    }
+
+                    listPos += nameLen;
+                }
+
+                return TcpPeekParseResult.NotMatched;
+            }
+
+            pos += extLen;
+        }
+
+        return TcpPeekParseResult.NotMatched;
+    }
+
+    internal static bool CouldStartWithHttpVerb(ReadOnlySpan<byte> data)
+    {
+        if (data.Length == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < s_httpVerbs.Length; i++)
+        {
+            ReadOnlySpan<byte> verb = s_httpVerbs[i];
+            int compareLen = Math.Min(data.Length, verb.Length);
+            if (data[..compareLen].SequenceEqual(verb[..compareLen]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static TcpPeekParseResult TryParseHttpHostHeader(
+        ReadOnlySpan<byte> data,
+        out string? hostName)
+    {
+        hostName = null;
+        if (data.Length == 0)
+        {
+            return TcpPeekParseResult.NeedMoreData;
+        }
+
+        if (!CouldStartWithHttpVerb(data))
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        int firstNewLine = data.IndexOf((byte)'\n');
+        if (firstNewLine < 0)
+        {
+            return data.Length >= 512 ? TcpPeekParseResult.NotMatched : TcpPeekParseResult.NeedMoreData;
+        }
+
+        ReadOnlySpan<byte> requestLine = data[..firstNewLine];
+        if (requestLine.Length > 0 && requestLine[^1] == (byte)'\r')
+        {
+            requestLine = requestLine[..^1];
+        }
+
+        if (requestLine.IndexOf(" HTTP/"u8) < 0)
+        {
+            return TcpPeekParseResult.NotMatched;
+        }
+
+        int lineStart = firstNewLine + 1;
+        while (lineStart < data.Length)
+        {
+            int relNewLine = data[lineStart..].IndexOf((byte)'\n');
+            if (relNewLine < 0)
+            {
+                return TcpPeekParseResult.NeedMoreData;
+            }
+
+            ReadOnlySpan<byte> line = data.Slice(lineStart, relNewLine);
+            if (line.Length > 0 && line[^1] == (byte)'\r')
+            {
+                line = line[..^1];
+            }
+
+            if (line.Length == 0)
+            {
+                // Reached end of HTTP header block without a Host: header.
+                return TcpPeekParseResult.NotMatched;
+            }
+
+            if (line.Length >= 5
+                && (line[0] is (byte)'H' or (byte)'h')
+                && (line[1] is (byte)'O' or (byte)'o')
+                && (line[2] is (byte)'S' or (byte)'s')
+                && (line[3] is (byte)'T' or (byte)'t')
+                && line[4] == (byte)':')
+            {
+                ReadOnlySpan<byte> value = line[5..];
+                while (value.Length > 0 && value[0] is (byte)' ' or (byte)'\t')
+                {
+                    value = value[1..];
+                }
+
+                while (value.Length > 0 && value[^1] is (byte)' ' or (byte)'\t')
+                {
+                    value = value[..^1];
+                }
+
+                // Strip optional :port suffix (skipping bracketed IPv6 literals).
+                if (value.Length > 0 && value[0] == (byte)'[')
+                {
+                    return TcpPeekParseResult.NotMatched;
+                }
+
+                int colon = value.LastIndexOf((byte)':');
+                if (colon > 0)
+                {
+                    value = value[..colon];
+                }
+
+                if (TryNormalizeAsciiHostname(value, out string? parsedHost))
+                {
+                    hostName = parsedHost;
+                    return TcpPeekParseResult.Matched;
+                }
+
+                return TcpPeekParseResult.NotMatched;
+            }
+
+            lineStart += relNewLine + 1;
+        }
+
+        return TcpPeekParseResult.NeedMoreData;
+    }
+
+    private static bool TryNormalizeAsciiHostname(
+        ReadOnlySpan<byte> rawBytes,
+        [NotNullWhen(true)] out string? hostName)
+    {
+        hostName = null;
+        while (rawBytes.Length > 0 && rawBytes[^1] == (byte)'.')
+        {
+            rawBytes = rawBytes[..^1];
+        }
+
+        if (rawBytes.Length == 0 || rawBytes.Length > 253)
+        {
+            return false;
+        }
+
+        Span<char> chars = stackalloc char[rawBytes.Length];
+        for (int i = 0; i < rawBytes.Length; i++)
+        {
+            byte b = rawBytes[i];
+            bool valid = (b is >= (byte)'a' and <= (byte)'z')
+                || (b is >= (byte)'A' and <= (byte)'Z')
+                || (b is >= (byte)'0' and <= (byte)'9')
+                || b is (byte)'-' or (byte)'.' or (byte)'_';
+            if (!valid)
+            {
+                return false;
+            }
+
+            chars[i] = (char)(b is >= (byte)'A' and <= (byte)'Z' ? b + 32 : b);
+        }
+
+        string candidate = new(chars);
+        if (IPAddress.TryParse(candidate, out _))
+        {
+            return false;
+        }
+
+        hostName = candidate;
+        return true;
+    }
+
     private void EmitHostNetworkEventBestEffort(
         string protocol,
         string remoteEndpoint,
         string? domainName,
         ushort remotePort,
         bool isBlocked,
-        long bytesSent)
+        long bytesSent,
+        string? outcome = null)
     {
         Action<TelemetryNetworkEvent>? callback = _onHostNetworkEvent;
         if (callback is null)
@@ -1801,7 +2891,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 ProcessId: 0,
                 IsBlocked: isBlocked,
                 BytesSent: bytesSent,
-                Source: TelemetrySource.HostNetwork));
+                Source: TelemetrySource.HostNetwork,
+                Outcome: outcome));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -2057,8 +3148,10 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
     private async Task RelayMuxToTcpSocketAsync(
         VpnMuxStream muxStream,
         Socket socket,
-        CancellationTokenSource relayCts)
+        CancellationTokenSource relayCts,
+        TcpStreamTelemetryState? telemetryState = null)
     {
+        telemetryState?.StartTimeout();
         byte[] buffer = ArrayPool<byte>.Shared.Rent(RelayBufferSize);
         try
         {
@@ -2084,6 +3177,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     break;
                 }
 
+                // Always forward every chunk immediately so server-first protocols (SSH/SMTP)
+                // and fragmented PQ TLS ClientHellos never stall or deadlock.
                 int sent = 0;
                 while (sent < read)
                 {
@@ -2100,6 +3195,8 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     sent += n;
                     Interlocked.Add(ref _totalBytesSent.Value, n);
                 }
+
+                telemetryState?.OnChunkSent(buffer.AsSpan(0, read));
             }
         }
         catch (OperationCanceledException)
@@ -2112,6 +3209,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
         finally
         {
+            telemetryState?.OnStreamClosed();
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
@@ -2119,9 +3217,13 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
     private async Task RelayTcpSocketToMuxAsync(
         Socket socket,
         VpnMuxStream muxStream,
-        CancellationTokenSource relayCts)
+        CancellationTokenSource relayCts,
+        bool parseTcpDnsResponse = false)
     {
         byte[] buffer = ArrayPool<byte>.Shared.Rent(RelayBufferSize);
+        byte[]? tcpDnsRespBuffer = null;
+        int tcpDnsRespLen = 0;
+        bool tcpDnsRespDone = !parseTcpDnsResponse;
         try
         {
             while (true)
@@ -2140,6 +3242,40 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 await muxStream.WriteAsync(buffer.AsMemory(0, read), relayCts.Token)
                     .ConfigureAwait(false);
                 Interlocked.Add(ref _totalBytesReceived.Value, read);
+
+                if (!tcpDnsRespDone)
+                {
+                    tcpDnsRespBuffer ??= ArrayPool<byte>.Shared.Rent(TcpPeekBufferSize);
+                    int toCopy = Math.Min(read, TcpPeekBufferSize - tcpDnsRespLen);
+                    if (toCopy > 0)
+                    {
+                        buffer.AsSpan(0, toCopy).CopyTo(tcpDnsRespBuffer.AsSpan(tcpDnsRespLen, toCopy));
+                        tcpDnsRespLen += toCopy;
+                    }
+
+                    if (tcpDnsRespLen >= 2)
+                    {
+                        ushort dnsMsgLen = BinaryPrimitives.ReadUInt16BigEndian(tcpDnsRespBuffer.AsSpan(0, 2));
+                        if (dnsMsgLen < 12 || dnsMsgLen > TcpPeekBufferSize - 2)
+                        {
+                            tcpDnsRespDone = true;
+                        }
+                        else if (tcpDnsRespLen >= 2 + dnsMsgLen)
+                        {
+                            _ = TryIndexDnsResponseRecords(
+                                tcpDnsRespBuffer.AsSpan(2, dnsMsgLen),
+                                _dnsResolutionTable);
+                            tcpDnsRespDone = true;
+                        }
+                    }
+
+                    if (tcpDnsRespDone || tcpDnsRespLen >= TcpPeekBufferSize)
+                    {
+                        tcpDnsRespDone = true;
+                        ArrayPool<byte>.Shared.Return(tcpDnsRespBuffer);
+                        tcpDnsRespBuffer = null;
+                    }
+                }
             }
         }
         catch (OperationCanceledException)
@@ -2152,6 +3288,11 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
         finally
         {
+            if (tcpDnsRespBuffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(tcpDnsRespBuffer);
+            }
+
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }

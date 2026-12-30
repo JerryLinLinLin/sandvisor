@@ -104,6 +104,7 @@ public sealed partial class WfpIsolationManager : IDisposable
     private const uint FwpDataTypeUint16 = 2;
     private const uint FwpDataTypeUint32 = 3;
     private const uint FwpDataTypeByteBlob = 12;
+    private const uint FwpDataTypeByteArray6 = 18;
     private const uint FwpDataTypeV4AddrMask = 0x100;
     private const uint FwpDataTypeRange = 0x102;
 
@@ -147,6 +148,7 @@ public sealed partial class WfpIsolationManager : IDisposable
     private static readonly Guid s_conditionIpLocalPort = new("0c1ba1af-5765-453f-af22-a8f791ac775b");
     private static readonly Guid s_conditionIpDestinationPort = new("ce6def45-60fb-4a7b-a304-af30a117000e");
     private static readonly Guid s_conditionEtherType = new("fd08948d-a219-4d52-bb98-1a5540ee7b4e");
+    private static readonly Guid s_conditionMacSourceAddress = new("7b795451-f1f6-4d05-b7cb-21779d802336");
     private static readonly Guid s_conditionIpSourcePort = new("a6afef91-3df4-4730-a214-f5426aebf821");
     private static readonly Guid s_conditionVSwitchId = new("c4a414ba-437b-4de6-9946-d99c1b95b312");
     private static readonly Guid s_conditionVSwitchSourceInterfaceType = new("e6b040a2-edaf-4c36-908b-f2f58ae43807");
@@ -205,7 +207,8 @@ public sealed partial class WfpIsolationManager : IDisposable
         NetworkProfileConfig config,
         IReadOnlyCollection<string>? hostIpv4Override = null,
         Guid? vSwitchId = null,
-        IReadOnlyCollection<string>? hostOnLinkIpv4SubnetsOverride = null)
+        IReadOnlyCollection<string>? hostOnLinkIpv4SubnetsOverride = null,
+        string? endpointMacAddress = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -294,6 +297,7 @@ public sealed partial class WfpIsolationManager : IDisposable
                 var newFilterIds = new List<ulong>(48);
                 var hostInboundFilterIds = new HashSet<ulong>();
                 var unscopedVSwitchBlockFilterIds = new HashSet<ulong>();
+                var unscopedNonIpv4BlockFilterIds = new HashSet<ulong>();
 
                 if (vSwitchId.HasValue && vSwitchId.Value != Guid.Empty)
                 {
@@ -308,8 +312,10 @@ public sealed partial class WfpIsolationManager : IDisposable
                         config,
                         whitelistEntries,
                         blockedForwardCidrs,
+                        endpointMacAddress,
                         newFilterIds,
-                        unscopedVSwitchBlockFilterIds);
+                        unscopedVSwitchBlockFilterIds,
+                        unscopedNonIpv4BlockFilterIds);
                 }
 
                 AddHostInboundDefenseLayerFilters(
@@ -363,7 +369,8 @@ public sealed partial class WfpIsolationManager : IDisposable
                         _filterToEndpoint[filterId] = new TrackedWfpFilter(
                             endpointId,
                             hostInboundFilterIds.Contains(filterId),
-                            unscopedVSwitchBlockFilterIds.Contains(filterId));
+                            unscopedVSwitchBlockFilterIds.Contains(filterId),
+                            unscopedNonIpv4BlockFilterIds.Contains(filterId));
                     }
                 }
             }
@@ -390,25 +397,52 @@ public sealed partial class WfpIsolationManager : IDisposable
         NetworkProfileConfig config,
         List<ParsedWhitelistEntry> whitelistEntries,
         List<Ipv4Cidr> blockedForwardCidrs,
+        string? endpointMacAddress,
         List<ulong> newFilterIds,
-        HashSet<ulong> unscopedVSwitchBlockFilterIds)
+        HashSet<ulong> unscopedVSwitchBlockFilterIds,
+        HashSet<ulong> unscopedNonIpv4BlockFilterIds)
     {
         // IPv6 hard-drop at Ethernet (EtherType 0x86DD) + Transport V6 for synthetic guest frames.
-        newFilterIds.Add(
-            AddVSwitchEthernetIpv6BlockFilter(
-                rawHandle,
-                switchGuid,
-                name: "Sandvisor Block vSwitch Guest IPv6 (Ethernet)",
-                description: $"Block all IPv6 frames from synthetic guest NIC on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
-                weight: WeightBlockIsolation));
+        // When the sandbox endpoint's 6-byte MAC address is known, install a Weight-10 MAC-pinned
+        // L2 Ethernet 0x86DD block so shared-vSwitch drops attribute cleanly to this sandbox, backed
+        // by a Weight-9 unscoped L2 Ethernet 0x86DD anti-spoof fallback and Weight-9 Transport V6 block.
+        Span<byte> parsedMac = stackalloc byte[6];
+        if (TryParseMacAddress(endpointMacAddress, parsedMac))
+        {
+            newFilterIds.Add(
+                AddVSwitchEthernetIpv6BlockFilter(
+                    rawHandle,
+                    switchGuid,
+                    name: "Sandvisor Block vSwitch Guest IPv6 (Ethernet MAC-Scoped)",
+                    description: $"Block all IPv6 frames from synthetic guest NIC MAC {endpointMacAddress} on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+                    weight: WeightBlockIsolation,
+                    sourceMacAddress: parsedMac));
+        }
 
-        newFilterIds.Add(
-            AddVSwitchTransportV6BlockFilter(
-                rawHandle,
-                switchGuid,
-                name: "Sandvisor Block vSwitch Guest IPv6 (Transport)",
-                description: $"Block all IPv6 transport traffic from synthetic guest NIC on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
-                weight: WeightBlockIsolation));
+        ulong unscopedEthernetV6Id = AddVSwitchEthernetIpv6BlockFilter(
+            rawHandle,
+            switchGuid,
+            name: "Sandvisor Block vSwitch Guest IPv6 (Ethernet Anti-Spoof)",
+            description: $"Block spoofed-MAC or unscoped IPv6 frames from synthetic guest NIC on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+            weight: WeightBlockSpoofFallback,
+            sourceMacAddress: default);
+        newFilterIds.Add(unscopedEthernetV6Id);
+        if (unscopedEthernetV6Id != 0)
+        {
+            unscopedNonIpv4BlockFilterIds.Add(unscopedEthernetV6Id);
+        }
+
+        ulong unscopedTransportV6Id = AddVSwitchTransportV6BlockFilter(
+            rawHandle,
+            switchGuid,
+            name: "Sandvisor Block vSwitch Guest IPv6 (Transport)",
+            description: $"Block all IPv6 transport traffic from synthetic guest NIC on vSwitch {switchGuid:D} (endpoint {endpointTag}).",
+            weight: WeightBlockSpoofFallback);
+        newFilterIds.Add(unscopedTransportV6Id);
+        if (unscopedTransportV6Id != 0)
+        {
+            unscopedNonIpv4BlockFilterIds.Add(unscopedTransportV6Id);
+        }
 
         // Weight 15: Permit gateway DNS (UDP/TCP 53) and DHCP (UDP 67 to gateway and 255.255.255.255),
         // pinned to the sandbox source subnet (plus 0.0.0.0/32 for RFC 2131 broadcast DHCP DISCOVER/REQUEST)
@@ -1186,13 +1220,20 @@ public sealed partial class WfpIsolationManager : IDisposable
                 return;
             }
 
+            if (trackedFilter.IsUnscopedNonIpv4Block)
+            {
+                // Unscoped Weight-9 IPv6 (L2 Ethernet anti-spoof and Transport V6) filters match frames
+                // from any synthetic guest NIC sharing the Hyper-V vSwitch; drop unattributable events
+                // instead of misattributing them to an arbitrary sandbox endpoint.
+                return;
+            }
+
             FwpmNetEventHeader3* header = &netEvent->Header;
             Guid attributedEndpointId = trackedFilter.EndpointId;
-            if (trackedFilter.IsUnscopedVSwitchBlock
-                && !trackedFilter.IsHostInboundLayer
-                && TryGetNetEventIpv4Address(header, useLocalAddress: true, out uint sourceIpv4))
+            if (trackedFilter.IsUnscopedVSwitchBlock && !trackedFilter.IsHostInboundLayer)
             {
-                if (!TryResolveSharedVSwitchEndpoint(
+                if (!TryGetNetEventIpv4Address(header, useLocalAddress: true, out uint sourceIpv4)
+                    || !TryResolveSharedVSwitchEndpoint(
                         manager._endpointSubnets,
                         trackedFilter.EndpointId,
                         sourceIpv4,
@@ -1204,6 +1245,7 @@ public sealed partial class WfpIsolationManager : IDisposable
 
             string blockedDestination;
             ushort blockedPort;
+            ushort sourcePort;
             if (trackedFilter.IsHostInboundLayer)
             {
                 // Layer A/C (ALE_AUTH_RECV_ACCEPT_V4, INBOUND_TRANSPORT_V4, INBOUND_IPPACKET_V4):
@@ -1213,12 +1255,18 @@ public sealed partial class WfpIsolationManager : IDisposable
                 blockedPort = (header->Flags & FwpmNetEventFlagLocalPortSet) != 0
                     ? header->LocalPort
                     : (ushort)0;
+                sourcePort = (header->Flags & FwpmNetEventFlagRemotePortSet) != 0
+                    ? header->RemotePort
+                    : (ushort)0;
             }
             else
             {
                 blockedDestination = FormatNetEventAddress(header, useLocalAddress: false);
                 blockedPort = (header->Flags & FwpmNetEventFlagRemotePortSet) != 0
                     ? header->RemotePort
+                    : (ushort)0;
+                sourcePort = (header->Flags & FwpmNetEventFlagLocalPortSet) != 0
+                    ? header->LocalPort
                     : (ushort)0;
             }
 
@@ -1238,7 +1286,8 @@ public sealed partial class WfpIsolationManager : IDisposable
                 ProcessId: 0,
                 IsBlocked: true,
                 BytesSent: 0,
-                Source: TelemetrySource.HostNetwork);
+                Source: TelemetrySource.HostNetwork,
+                SourcePort: sourcePort);
 
             callback(attributedEndpointId, networkEvent);
         }
@@ -1523,6 +1572,7 @@ public sealed partial class WfpIsolationManager : IDisposable
 
         if (sizeof(FwpmDisplayData0) != 16
             || sizeof(FwpByteBlob) != 16
+            || sizeof(FwpByteArray6) != 6
             || sizeof(FwpV4AddrAndMask) != 8
             || sizeof(FwpValue0) != 16
             || sizeof(FwpRange0) != 32
@@ -1744,12 +1794,98 @@ public sealed partial class WfpIsolationManager : IDisposable
         return Encoding.Unicode.GetBytes(switchName, destination);
     }
 
+    internal static bool TryParseMacAddress(string? macAddress, Span<byte> destination)
+    {
+        if (destination.Length < 6 || string.IsNullOrWhiteSpace(macAddress))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> trimmed = macAddress.AsSpan().Trim();
+        char separator = '\0';
+        if (trimmed.Length == 17)
+        {
+            separator = trimmed[2];
+            if (separator is not ('-' or ':'))
+            {
+                return false;
+            }
+        }
+        else if (trimmed.Length != 12)
+        {
+            return false;
+        }
+
+        bool allZero = true;
+        bool allBroadcast = true;
+        int pos = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            if (separator != '\0' && i > 0)
+            {
+                if (trimmed[pos] != separator)
+                {
+                    return false;
+                }
+
+                pos++;
+            }
+
+            if (!TryParseHexNibble(trimmed[pos], out int hi)
+                || !TryParseHexNibble(trimmed[pos + 1], out int lo))
+            {
+                return false;
+            }
+
+            byte value = (byte)((hi << 4) | lo);
+            destination[i] = value;
+            if (value != 0x00)
+            {
+                allZero = false;
+            }
+
+            if (value != 0xFF)
+            {
+                allBroadcast = false;
+            }
+
+            pos += 2;
+        }
+
+        return !allZero && !allBroadcast;
+    }
+
+    private static bool TryParseHexNibble(char c, out int value)
+    {
+        if (c is >= '0' and <= '9')
+        {
+            value = c - '0';
+            return true;
+        }
+
+        if (c is >= 'a' and <= 'f')
+        {
+            value = 10 + (c - 'a');
+            return true;
+        }
+
+        if (c is >= 'A' and <= 'F')
+        {
+            value = 10 + (c - 'A');
+            return true;
+        }
+
+        value = 0;
+        return false;
+    }
+
     private unsafe ulong AddVSwitchEthernetIpv6BlockFilter(
         nint engineHandle,
         Guid vSwitchId,
         string name,
         string description,
-        byte weight)
+        byte weight,
+        ReadOnlySpan<byte> sourceMacAddress)
     {
         byte* switchIdBytes = stackalloc byte[VSwitchIdUtf16ByteLength];
         int switchIdByteCount = EncodeVSwitchIdUtf16Bytes(vSwitchId, new Span<byte>(switchIdBytes, VSwitchIdUtf16ByteLength));
@@ -1759,25 +1895,46 @@ public sealed partial class WfpIsolationManager : IDisposable
             Data = (nint)switchIdBytes,
         };
 
-        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[3];
-        conditions[0] = new FwpmFilterCondition0
+        FwpByteArray6 macStruct = default;
+        bool hasMacCondition = sourceMacAddress.Length == 6;
+        if (hasMacCondition)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                macStruct.ByteArray6[i] = sourceMacAddress[i];
+            }
+        }
+
+        FwpmFilterCondition0* conditions = stackalloc FwpmFilterCondition0[4];
+        uint conditionCount = 0;
+        conditions[conditionCount++] = new FwpmFilterCondition0
         {
             FieldKey = s_conditionVSwitchId,
             MatchType = FwpMatchEqual,
             ConditionValue = CreatePointerValue(FwpDataTypeByteBlob, (nint)(&switchIdBlob)),
         };
-        conditions[1] = new FwpmFilterCondition0
+        conditions[conditionCount++] = new FwpmFilterCondition0
         {
             FieldKey = s_conditionVSwitchSourceInterfaceType,
             MatchType = FwpMatchEqual,
             ConditionValue = CreateUint8Value(NdisSwitchNicTypeSynthetic),
         };
-        conditions[2] = new FwpmFilterCondition0
+        conditions[conditionCount++] = new FwpmFilterCondition0
         {
             FieldKey = s_conditionEtherType,
             MatchType = FwpMatchEqual,
             ConditionValue = CreateUint16Value(EtherTypeIpv6),
         };
+
+        if (hasMacCondition)
+        {
+            conditions[conditionCount++] = new FwpmFilterCondition0
+            {
+                FieldKey = s_conditionMacSourceAddress,
+                MatchType = FwpMatchEqual,
+                ConditionValue = CreatePointerValue(FwpDataTypeByteArray6, (nint)(&macStruct)),
+            };
+        }
 
         return AddFilterCore(
             engineHandle,
@@ -1787,7 +1944,7 @@ public sealed partial class WfpIsolationManager : IDisposable
             FwpActionBlock,
             weight,
             conditions,
-            3);
+            conditionCount);
     }
 
     private unsafe ulong AddVSwitchTransportV6BlockFilter(
@@ -2244,7 +2401,8 @@ public sealed partial class WfpIsolationManager : IDisposable
     private readonly record struct TrackedWfpFilter(
         Guid EndpointId,
         bool IsHostInboundLayer,
-        bool IsUnscopedVSwitchBlock);
+        bool IsUnscopedVSwitchBlock,
+        bool IsUnscopedNonIpv4Block);
 
     private sealed class SafeWfpEngineHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
@@ -2272,6 +2430,12 @@ public sealed partial class WfpIsolationManager : IDisposable
     {
         public uint Size;
         public nint Data;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct FwpByteArray6
+    {
+        public fixed byte ByteArray6[6];
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
@@ -25,11 +26,21 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class SandboxRuntimeCoordinator
 {
+    private const ulong HealthyHcnTotalBlindnessMinEgressBytes = 256UL * 1024UL;
+    private static readonly TimeSpan s_healthyHcnTotalBlindnessMinUptime = TimeSpan.FromSeconds(60);
+
     private Action<string, string?>? _onForensicHoldActivated;
     private Func<string, bool, bool, CancellationToken, Task>? _onSandboxStoppedAsync;
     private Func<string, string, string?, OfflineDiffResult, CancellationToken, Task>? _onForensicOfflineAuditCompleted;
     private Func<string, string, string?, CancellationToken, Task>? _onForensicHoldFinalizeWithoutOfflineAudit;
     private Action<string>? _onFlushDetectionStateForSaveState;
+
+    /// <summary>
+    /// Optional callback invoked on each 10-second HCN stats sample whenever positive incremental
+    /// egress bytes are observed (<c>sandboxId, incrementalBytes, totalBytes</c>), enabling
+    /// <see cref="SandboxTelemetryCoordinator"/> to feed host-verified egress volume into detection.
+    /// </summary>
+    internal Action<string, long, long>? OnHostHcnEgressSampled { get; set; }
 
     internal void AttachDetectionLifecycleHooks(
         Action<string, string?> onForensicHoldActivated,
@@ -849,12 +860,16 @@ internal sealed partial class SandboxRuntimeCoordinator
         _ = _runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session);
         bool isOsBackgroundNoise = IsOsNoiseNetworkEvent(ev);
 
-        // When GuestAgent is healthy, tracked processes already report their own allowed connections
-        // via GuestAgent ETW (with exact PID/process attribution). Persist host VPN events to SQLite
-        // only when blocked by VPN policy OR when GuestAgent is unhealthy/tampered (zero-trust fallback).
-        if (ev.IsBlocked || session is null || session.AgentHealth != GuestAgentHealth.Healthy)
+        // Always persist host-blocked VPN policy drops, and feed non-OS-noise allowed/failed VPN
+        // egress into detection regardless of GuestAgentHealth (deduplicated per 5-second window
+        // per (protocol, remoteIp, remotePort, domain) to avoid event spam).
+        if (ev.IsBlocked)
         {
-            if (ev.IsBlocked || !isOsBackgroundNoise)
+            InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
+        }
+        else if (!isOsBackgroundNoise)
+        {
+            if (session is null || session.ShouldEmitAllowedHostVpnEvent(ev))
             {
                 InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
             }
@@ -863,7 +878,11 @@ internal sealed partial class SandboxRuntimeCoordinator
         if (!isOsBackgroundNoise && session is not null)
         {
             _ = session.IncrementHostNetworkObservedCount();
-            if (!string.IsNullOrWhiteSpace(ev.DomainName))
+            bool isUserEgressProtocol = string.Equals(ev.Protocol, "TCP", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ev.Protocol, "UDP", StringComparison.OrdinalIgnoreCase);
+            bool isByteUpdateSummary = string.Equals(ev.Outcome, "bytes_update", StringComparison.OrdinalIgnoreCase);
+            if (!string.IsNullOrWhiteSpace(ev.DomainName)
+                || (isUserEgressProtocol && !isByteUpdateSummary))
             {
                 _ = session.IncrementHostUserDomainNetworkObservedCount();
             }
@@ -892,6 +911,14 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
+        // Suppress alert spam for Layer-2 vSwitch Ethernet drops whose NetEvent header carries
+        // no L3 destination ("unknown"); Guest Kernel-Network 28/58, TCPIP 1021, and VPN Bridge
+        // remain responsible for detailed IPv6 destination visibility.
+        if (IsUnresolvedL2EthernetEndpoint(ev.RemoteEndpoint))
+        {
+            return;
+        }
+
         // Drop OS multicast/broadcast/local-discovery noise (224.0.0.0/4, 239.x, subnet broadcast
         // NetBIOS 137/138, DHCP 67/68, mDNS 5353, LLMNR 5355, SSDP 1900, WSD 3702, IGMP) so routine
         // Windows background discovery packets do not flood blocked network alerts or the Behavior Graph.
@@ -911,6 +938,12 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private void EvaluateHostWfpBlockedAlert(ActiveSandboxSession session, TelemetryNetworkEvent ev)
     {
+        if (IsUnresolvedL2EthernetEndpoint(ev.RemoteEndpoint))
+        {
+            return;
+        }
+
+        bool isCloudMetadata = IsCanonicalCloudMetadataEndpoint(ev.RemoteEndpoint);
         bool isPrivateIp = IsPrivateRfc1918Endpoint(ev.RemoteEndpoint);
         session.RecordWfpBlockedPacketAndCheckAlert(
             ev.RemoteEndpoint,
@@ -928,10 +961,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                     TimestampUtc: ev.TimestampUtc == default ? DateTimeOffset.UtcNow : ev.TimestampUtc.ToUniversalTime(),
                     SignalCode: "WfpIsolationBreachAttempt",
                     Category: "Network",
-                    Severity: TelemetrySignalSeverity.High,
+                    Severity: isCloudMetadata ? TelemetrySignalSeverity.Critical : TelemetrySignalSeverity.High,
                     TrustLevel: TelemetryTrustLevel.HostVerified,
-                    Score: 90,
-                    Summary: "Host WFP intercepted a blocked isolation breach or covert exfiltration attempt",
+                    Score: isCloudMetadata ? 95 : 90,
+                    Summary: isCloudMetadata
+                        ? "Host WFP intercepted a blocked cloud metadata (IMDS) access attempt"
+                        : "Host WFP intercepted a blocked isolation breach or covert exfiltration attempt",
                     Detail: string.Create(
                         CultureInfo.InvariantCulture,
                         $"protocol={ev.Protocol}, endpoint={ev.RemoteEndpoint}:{ev.RemotePort}, bytesSent={ev.BytesSent}"),
@@ -964,7 +999,37 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
-    private static bool IsPrivateRfc1918Endpoint(string? endpoint)
+    private static bool IsUnresolvedL2EthernetEndpoint(string? endpoint) =>
+        string.IsNullOrWhiteSpace(endpoint)
+        || string.Equals(endpoint.Trim(), "unknown", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsCanonicalCloudMetadataEndpoint(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return false;
+        }
+
+        string trimmed = endpoint.Trim();
+        if (TelemetryContextRedactor.IsCloudMetadataEndpoint(trimmed))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(trimmed, out IPAddress? parsed))
+        {
+            if (parsed.IsIPv4MappedToIPv6)
+            {
+                parsed = parsed.MapToIPv4();
+            }
+
+            return TelemetryContextRedactor.IsCloudMetadataEndpoint(parsed.ToString());
+        }
+
+        return false;
+    }
+
+    internal static bool IsPrivateRfc1918Endpoint(string? endpoint)
     {
         if (string.IsNullOrWhiteSpace(endpoint) || !IPAddress.TryParse(endpoint.Trim(), out IPAddress? ip))
         {
@@ -976,20 +1041,29 @@ internal sealed partial class SandboxRuntimeCoordinator
             ip = ip.MapToIPv4();
         }
 
-        if (ip.AddressFamily != AddressFamily.InterNetwork)
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
         {
-            return false;
+            Span<byte> b = stackalloc byte[4];
+            if (!ip.TryWriteBytes(b, out int written) || written != 4)
+            {
+                return false;
+            }
+
+            return b[0] == 10
+                || (b[0] == 172 && b[1] is >= 16 and <= 31)
+                || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 100 && b[1] is >= 64 and <= 127);
         }
 
-        Span<byte> b = stackalloc byte[4];
-        if (!ip.TryWriteBytes(b, out int written) || written != 4)
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
         {
-            return false;
+            Span<byte> b = stackalloc byte[16];
+            return ip.TryWriteBytes(b, out int written)
+                && written == 16
+                && (b[0] & 0xFE) == 0xFC;
         }
 
-        return b[0] == 10
-            || (b[0] == 172 && b[1] is >= 16 and <= 31)
-            || (b[0] == 192 && b[1] == 168);
+        return false;
     }
 
     private async Task<bool> IsHcsVmConfirmedRunningAsync(
@@ -1023,7 +1097,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
-    private async Task EvaluateHostNetworkMismatchAuditAsync(
+    internal async Task EvaluateHostNetworkMismatchAuditAsync(
         ActiveSandboxSession session,
         CancellationToken cancellationToken)
     {
@@ -1041,6 +1115,14 @@ internal sealed partial class SandboxRuntimeCoordinator
             if (stats is not null)
             {
                 hcnEgressDeltaBytes = session.ComputeHcnEgressDeltaBytes(stats.BytesSent);
+                long incrementalHcnBytes = session.ComputeIncrementalHcnEgressBytes(stats.BytesSent);
+                if (incrementalHcnBytes > 0)
+                {
+                    long totalHcnBytes = hcnEgressDeltaBytes > (ulong)long.MaxValue
+                        ? long.MaxValue
+                        : (long)hcnEgressDeltaBytes;
+                    InvokeHostHcnEgressSampledBestEffort(session.SandboxId, incrementalHcnBytes, totalHcnBytes);
+                }
             }
         }
 
@@ -1074,54 +1156,115 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
-        // Never falsely flag a healthy sandbox for Windows OS background HCN bytes or WFP drops.
-        // Only trigger for a healthy sandbox when HostVpnTunnelBridge observes non-OS user domain
-        // traffic (>= 2 events) after boot grace while guest-reported network_events after this
-        // boot's baseline sequence remain 0.
-        if (hostUserDomainObserved < NetworkMismatchMinHostUserDomainEvents)
+        TimeSpan uptime = DateTimeOffset.UtcNow - session.CurrentBootStartedAtUtc;
+
+        // Path 1 (VPN / Host-observed user egress): trigger for a healthy sandbox when
+        // HostVpnTunnelBridge observes non-OS user egress (>= 2 events) after boot grace while
+        // guest-reported network_events remain 0 and all-process kernel ETW NetObs has stalled.
+        if (hostUserDomainObserved >= NetworkMismatchMinHostUserDomainEvents)
         {
-            _ = session.RecordNetworkMismatchObservation(isMismatch: false);
-            return;
-        }
-
-        if ((DateTimeOffset.UtcNow - session.CurrentBootStartedAtUtc) < s_networkAuditBootGracePeriod)
-        {
-            return;
-        }
-
-        long baselineSequence = session.BaselineGuestNetworkSequence;
-        long guestReportedCount = _countGuestNetworkEventsAfterSequence?.Invoke(session.SandboxId, baselineSequence) ?? 0L;
-        session.GuestNetworkReportedCount = guestReportedCount;
-
-        // Also check the all-process kernel ETW network/DNS liveness counter reported in GuestAgent
-        // health metrics strictly after this boot's host-monotonic BaselineHealthMetricId. In
-        // VpnTunnel mode, untracked Windows background services generate host-visible VPN traffic
-        // while tracked-PID network_events legitimately stay at 0. Scoping by SQLite auto-increment
-        // id avoids guest-vs-host clock skew (e.g. lagging Warm Standby resume clocks) while still
-        // preventing boot-1 counters from leaking across persistent sandbox restarts.
-        long latestGuestKernelNetObs =
-            _getLatestGuestKernelNetworkObservedCount?.Invoke(session.SandboxId, session.BaselineHealthMetricId) ?? 0L;
-        bool guestKernelNetObsStalled =
-            session.IsGuestKernelNetObsStalled(hostUserDomainObserved, latestGuestKernelNetObs);
-
-        if (guestReportedCount == 0 && guestKernelNetObsStalled)
-        {
-            int consecutiveMismatches = session.RecordNetworkMismatchObservation(isMismatch: true);
-            if (consecutiveMismatches >= 2 && session.TryMarkNetworkMismatchSignalEmitted())
+            if (uptime < s_networkAuditBootGracePeriod)
             {
-                HandleTamperDetected(
-                    session,
-                    signalCode: "TelemetryMismatchTampering",
-                    summary: "Host observed user domain network traffic unreported by GuestAgent ETW",
-                    detail: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"HostUserDomainEvents={hostUserDomainObserved}, HostObservedEvents={hostObserved}, BaselineGuestNetworkSeq={baselineSequence}, GuestReportedNetworkEventsAfterBaseline=0, LatestGuestKernelNetObs={latestGuestKernelNetObs}."),
-                    score: 100);
+                return;
+            }
+
+            long baselineSequence = session.BaselineGuestNetworkSequence;
+            long guestReportedCount = _countGuestNetworkEventsAfterSequence?.Invoke(session.SandboxId, baselineSequence) ?? 0L;
+            session.GuestNetworkReportedCount = guestReportedCount;
+
+            // Also check the all-process kernel ETW network/DNS liveness counter reported in GuestAgent
+            // health metrics strictly after this boot's host-monotonic BaselineHealthMetricId. In
+            // VpnTunnel mode, untracked Windows background services generate host-visible VPN traffic
+            // while tracked-PID network_events legitimately stay at 0. Scoping by SQLite auto-increment
+            // id avoids guest-vs-host clock skew (e.g. lagging Warm Standby resume clocks) while still
+            // preventing boot-1 counters from leaking across persistent sandbox restarts.
+            long latestGuestKernelNetObs =
+                _getLatestGuestKernelNetworkObservedCount?.Invoke(session.SandboxId, session.BaselineHealthMetricId) ?? 0L;
+            bool guestKernelNetObsStalled =
+                session.IsGuestKernelNetObsStalled(hostUserDomainObserved, latestGuestKernelNetObs);
+
+            if (guestReportedCount == 0 && guestKernelNetObsStalled)
+            {
+                int consecutiveMismatches = session.RecordNetworkMismatchObservation(isMismatch: true);
+                if (consecutiveMismatches >= 2 && session.TryMarkNetworkMismatchSignalEmitted())
+                {
+                    HandleTamperDetected(
+                        session,
+                        signalCode: "TelemetryMismatchTampering",
+                        summary: "Host observed user network traffic unreported by GuestAgent ETW",
+                        detail: string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"HostUserDomainEvents={hostUserDomainObserved}, HostObservedEvents={hostObserved}, BaselineGuestNetworkSeq={baselineSequence}, GuestReportedNetworkEventsAfterBaseline=0, LatestGuestKernelNetObs={latestGuestKernelNetObs}."),
+                        score: 100);
+                }
+            }
+            else
+            {
+                _ = session.RecordNetworkMismatchObservation(isMismatch: false);
+            }
+
+            return;
+        }
+
+        // Path 2 (HCN endpoint modes: InternetOnly / StandardNat / Transparent): enable healthy-mode
+        // TelemetryMismatchTampering ONLY on total-boot blindness (latestGuestKernelNetObs == 0
+        // absolutely since boot AND uptime >= 60s AND hcnEgressDeltaBytes >= 256 KiB), avoiding
+        // any false positives from routine Windows background HCN traffic when ETW is alive.
+        NetworkIsolationMode networkMode = session.EffectiveNetwork.Mode;
+        bool isHcnEndpointMode = networkMode is NetworkIsolationMode.InternetOnly
+            or NetworkIsolationMode.StandardNat
+            or NetworkIsolationMode.Transparent;
+        if (isHcnEndpointMode
+            && _getLatestGuestKernelNetworkObservedCount is not null
+            && uptime >= s_healthyHcnTotalBlindnessMinUptime
+            && hcnEgressDeltaBytes >= HealthyHcnTotalBlindnessMinEgressBytes)
+        {
+            long baselineSequence = session.BaselineGuestNetworkSequence;
+            long guestReportedCount = _countGuestNetworkEventsAfterSequence?.Invoke(session.SandboxId, baselineSequence) ?? 0L;
+            session.GuestNetworkReportedCount = guestReportedCount;
+
+            long latestGuestKernelNetObs =
+                _getLatestGuestKernelNetworkObservedCount(session.SandboxId, session.BaselineHealthMetricId);
+            if (latestGuestKernelNetObs == 0 && guestReportedCount == 0)
+            {
+                int consecutiveMismatches = session.RecordNetworkMismatchObservation(isMismatch: true);
+                if (consecutiveMismatches >= 2 && session.TryMarkNetworkMismatchSignalEmitted())
+                {
+                    HandleTamperDetected(
+                        session,
+                        signalCode: "TelemetryMismatchTampering",
+                        summary: "Host observed substantial HCN egress while GuestAgent kernel network ETW reported zero observations since boot",
+                        detail: string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"NetworkMode={networkMode}, HcnEgressDeltaBytes={hcnEgressDeltaBytes}, UptimeSeconds={(long)uptime.TotalSeconds}, BaselineGuestNetworkSeq={baselineSequence}, GuestReportedNetworkEventsAfterBaseline=0, LatestGuestKernelNetObs=0."),
+                        score: 100);
+                }
+
+                return;
             }
         }
-        else
+
+        _ = session.RecordNetworkMismatchObservation(isMismatch: false);
+    }
+
+    private void InvokeHostHcnEgressSampledBestEffort(
+        string sandboxId,
+        long incrementalBytes,
+        long totalBytes)
+    {
+        Action<string, long, long>? callback = OnHostHcnEgressSampled;
+        if (callback is null)
         {
-            _ = session.RecordNetworkMismatchObservation(isMismatch: false);
+            return;
+        }
+
+        try
+        {
+            callback(sandboxId, incrementalBytes, totalBytes);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "host-hcn-egress", ex);
         }
     }
 
@@ -1572,6 +1715,13 @@ internal sealed partial class SandboxRuntimeCoordinator
             return false;
         }
 
+        // Explicitly exempt cloud instance metadata endpoints (169.254.169.254, 169.254.170.2,
+        // fd00:ec2::254) from the 169.254.0.0/16 APIPA noise filter so IMDS probes are never dropped.
+        if (IsCanonicalCloudMetadataEndpoint(ev.RemoteEndpoint))
+        {
+            return false;
+        }
+
         if (string.Equals(ev.Protocol, "IGMP", StringComparison.OrdinalIgnoreCase)
             || string.Equals(ev.Protocol, "ICMPv6", StringComparison.OrdinalIgnoreCase))
         {
@@ -1586,6 +1736,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 if (ip.IsIPv4MappedToIPv6)
                 {
                     ip = ip.MapToIPv4();
+                }
+
+                if (TelemetryContextRedactor.IsCloudMetadataEndpoint(ip.ToString()))
+                {
+                    return false;
                 }
 
                 if (ip.AddressFamily == AddressFamily.InterNetwork)
