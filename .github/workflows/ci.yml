@@ -143,6 +143,43 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  sfx-build-and-verify:
+    name: Build & Verify Sandvisor.Sfx (Zero-CRT C17)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build & Verify Sandvisor.Sfx (C17 + LZMA2 + PE Gate)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Sfx\scripts\Build-Sfx.ps1 -Configuration Release -BuildTests
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Sfx.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+          $sfxTests = (Resolve-Path -LiteralPath 'src\Sandvisor.Sfx\out\Release\sv_sfx_tests.exe').Path
+          Write-Host '==> Running native C17 Sandvisor.Sfx test suite...'
+          & $sfxTests
+          if ($LASTEXITCODE -ne 0) {
+            throw "sv_sfx_tests.exe failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Upload SFX Smoke Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sfx-smoke-artifact
+          path: src/Sandvisor.Sfx/out/Release/sv_sfx_smoke.exe
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     name: Build Solution (Release)
     needs: changes
@@ -299,7 +336,7 @@ jobs:
 
   test:
     name: Regression Tests (Shard ${{ matrix.shard }})
-    needs: [changes, hook-build-and-verify, build]
+    needs: [changes, hook-build-and-verify, sfx-build-and-verify, build]
     if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 15
@@ -326,6 +363,12 @@ jobs:
         with:
           name: hook-release-artifacts
           path: src/Sandvisor.Hook/out/Release
+
+      - name: Download SFX Smoke Artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: sfx-smoke-artifact
+          path: src/Sandvisor.Sfx/out/Release
 
       - name: Verify Prebuilt Auxiliary Assemblies & Freshness
         shell: pwsh
@@ -434,7 +477,7 @@ jobs:
 
   ci-gate:
     name: ci-gate
-    needs: [changes, hook-build-and-verify, build, test, aot-smoke]
+    needs: [changes, hook-build-and-verify, sfx-build-and-verify, build, test, aot-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -445,6 +488,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
           HOOK_RESULT: ${{ needs.hook-build-and-verify.result }}
+          SFX_RESULT: ${{ needs.sfx-build-and-verify.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           TEST_RESULT: ${{ needs.test.result }}
           AOT_RESULT: ${{ needs.aot-smoke.result }}
@@ -471,6 +515,10 @@ jobs:
               echo "Hook build and verification failed or was unexpectedly skipped ($HOOK_RESULT)."
               exit 1
             fi
+            if [ "$SFX_RESULT" != "success" ]; then
+              echo "SFX build and verification failed or was unexpectedly skipped ($SFX_RESULT)."
+              exit 1
+            fi
             if [ "$BUILD_RESULT" != "success" ]; then
               echo "Solution build failed or was unexpectedly skipped ($BUILD_RESULT)."
               exit 1
@@ -480,7 +528,7 @@ jobs:
               exit 1
             fi
           else
-            for pair in "hook-build-and-verify:$HOOK_RESULT" "build:$BUILD_RESULT" "test:$TEST_RESULT"; do
+            for pair in "hook-build-and-verify:$HOOK_RESULT" "sfx-build-and-verify:$SFX_RESULT" "build:$BUILD_RESULT" "test:$TEST_RESULT"; do
               name="${pair%%:*}"
               res="${pair#*:}"
               if [ "$res" != "skipped" ] && [ "$res" != "success" ]; then
@@ -500,4 +548,4 @@ jobs:
             exit 1
           fi
 
-          echo "CI gate passed (hook: $HOOK_RESULT, build: $BUILD_RESULT, test: $TEST_RESULT, aot-smoke: $AOT_RESULT)."
+          echo "CI gate passed (hook: $HOOK_RESULT, sfx: $SFX_RESULT, build: $BUILD_RESULT, test: $TEST_RESULT, aot-smoke: $AOT_RESULT)."

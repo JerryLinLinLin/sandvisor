@@ -3,6 +3,9 @@
     <OutputType>Exe</OutputType>
     <PublishAot>true</PublishAot>
     <IsAotCompatible>true</IsAotCompatible>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetricsSupport>false</MetricsSupport>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Sandvisor.Service</RootNamespace>
   </PropertyGroup>

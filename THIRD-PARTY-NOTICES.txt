@@ -104,6 +104,14 @@ Zydis (x86/x86-64 Disassembler Library, embedded in Sandvisor.Hook)
 - Note: Unmodified official amalgamated Zydis v4.1.0 decoder is statically
   compiled into Sandvisor.Hook.x64.dll and Sandvisor.Hook.x86.dll.
 
+7-Zip / LZMA SDK (LZMA2 Decompression/Compression Engine, embedded in Sandvisor.Sfx)
+- License: Public Domain
+- Author: Igor Pavlov
+- Source: https://github.com/ip7z/7zip (LZMA SDK 26.07)
+- Note: Unmodified official LZMA SDK 26.07 C decoder subset is statically
+  compiled into the standalone Sandvisor installer bootstrapper; the encoder
+  subset is used solely at build time and is not distributed.
+
 ================================================================================
 3. Build & Test-Only Dependencies (Not Distributed in Release Installers)
 ================================================================================

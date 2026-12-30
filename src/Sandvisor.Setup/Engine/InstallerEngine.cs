@@ -57,7 +57,8 @@ internal sealed record InstallRequest(
     bool CreateDesktopShortcut = true,
     bool EnableAutoStart = true,
     bool IsUpdate = false,
-    bool PersistMachineWideContextMenuOptOut = false);
+    bool PersistMachineWideContextMenuOptOut = false,
+    bool SfxStaged = false);
 
 internal sealed record UninstallRequest(
     string InstallDirectory,
@@ -96,9 +97,11 @@ internal sealed partial class InstallerEngine
     public static string CurrentVersion { get; } = ResolveCurrentVersion();
     public const string DefaultInstallDirectory = @"C:\Program Files\Sandvisor";
     public const string DefaultDataRoot = SandvisorConstants.DefaultDataRoot;
-    public const string EmbeddedPayloadResourceName = "Sandvisor.Setup.payload.zip";
+    public const string EmbeddedManifestResourceName = "Sandvisor.Setup.manifest.sha256";
     public const string InstalledSetupFileName = "Sandvisor-Setup.exe";
     public const string CliExecutableFileName = "sandvisor.exe";
+
+    private const string SfxStagingDirectoryPrefix = "Sandvisor-Sfx-";
 
     private const string LegacyCliFileName = "sandvisor-cli.exe";
     private const string CliProcessName = "sandvisor";
@@ -220,9 +223,9 @@ internal sealed partial class InstallerEngine
             IsServiceInstalled: isServiceInstalled);
     }
 
-    public static bool HasEmbeddedPayload()
+    public static bool HasEmbeddedManifest()
     {
-        return typeof(InstallerEngine).Assembly.GetManifestResourceInfo(EmbeddedPayloadResourceName) is not null;
+        return typeof(InstallerEngine).Assembly.GetManifestResourceInfo(EmbeddedManifestResourceName) is not null;
     }
 
     public static bool IsRunningFromDirectory(string directory)
@@ -968,13 +971,18 @@ internal sealed partial class InstallerEngine
             Report(progress, 15, SetupStep.ExtractingFiles);
             IReadOnlyList<string> stagedRelativePaths = await StagePayloadAsync(
                 request.PayloadDirectory,
+                request.SfxStaged,
                 stagingDir,
                 request.IsUpdate,
                 cancellationToken).ConfigureAwait(false);
 
             Report(progress, 32, SetupStep.VerifyingIntegrity);
-            await VerifyStagedPayloadAsync(stagingDir, request.PayloadDirectory, stagedRelativePaths, cancellationToken)
-                .ConfigureAwait(false);
+            await VerifyStagedPayloadAsync(
+                stagingDir,
+                request.PayloadDirectory,
+                request.SfxStaged,
+                stagedRelativePaths,
+                cancellationToken).ConfigureAwait(false);
 
             // Only after staging and SHA-256 verification succeed do we claim/harden installDir.
             DirectoryAclHelper.EnsureInstallReadableDirectoryRootAtomically(

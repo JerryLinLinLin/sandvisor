@@ -15,6 +15,18 @@ public static class DirectoryAclHelper
     private const int MinimumBinaryAclLength = 8;
     private const string TrustedInstallerSidValue = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     private const uint Win32GenericAllMask = 0x10000000u;
+    private const uint Win32GenericWriteMask = 0x40000000u;
+    private const uint NonAdminWriteOrControlRightsMask =
+        (uint)(FileSystemRights.WriteData
+            | FileSystemRights.AppendData
+            | FileSystemRights.WriteAttributes
+            | FileSystemRights.WriteExtendedAttributes
+            | FileSystemRights.Delete
+            | FileSystemRights.DeleteSubdirectoriesAndFiles
+            | FileSystemRights.ChangePermissions
+            | FileSystemRights.TakeOwnership)
+        | Win32GenericWriteMask
+        | Win32GenericAllMask;
     private const uint DangerousRootAncestorRightsMask =
         (uint)(FileSystemRights.DeleteSubdirectoriesAndFiles
             | FileSystemRights.ChangePermissions
@@ -265,6 +277,139 @@ public static class DirectoryAclHelper
             throw new UnauthorizedAccessException(
                 $"Directory '{fullPath}' is not owned by SYSTEM or Administrators.");
         }
+    }
+
+    public static bool IsDirectoryProtectedFromNonAdminWrites(
+        string path,
+        bool requireAdminOnlyRead = false)
+    {
+        return IsDirectoryProtectedFromNonAdminWrites(path, requireAdminOnlyRead, out _);
+    }
+
+    public static bool IsDirectoryProtectedFromNonAdminWrites(
+        string path,
+        bool requireAdminOnlyRead,
+        out string? failureReason)
+    {
+        failureReason = null;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            failureReason = "Directory path is empty.";
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = NormalizePathWithoutTrailingSeparator(Path.GetFullPath(path.Trim().Trim('"')));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            failureReason = $"Invalid directory path '{path}': {ex.Message}";
+            return false;
+        }
+
+        if (!Directory.Exists(fullPath))
+        {
+            failureReason = $"Directory '{fullPath}' does not exist.";
+            return false;
+        }
+
+        if (IsDirectoryReparsePoint(fullPath))
+        {
+            failureReason = $"Directory '{fullPath}' is a reparse point.";
+            return false;
+        }
+
+        try
+        {
+            EnsureSecureInstallDirectoryAncestors(fullPath);
+
+            var directoryInfo = new DirectoryInfo(fullPath);
+            DirectorySecurity security = directoryInfo.GetAccessControl(
+                AccessControlSections.Owner | AccessControlSections.Access);
+            return IsDirectorySecurityProtectedFromNonAdminWrites(
+                security,
+                fullPath,
+                requireAdminOnlyRead,
+                out failureReason);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException or IOException or PrivilegeNotHeldException)
+        {
+            failureReason = ex.Message;
+            return false;
+        }
+    }
+
+    internal static bool IsDirectorySecurityProtectedFromNonAdminWrites(
+        DirectorySecurity security,
+        string displayPath,
+        bool requireAdminOnlyRead,
+        out string? failureReason)
+    {
+        ArgumentNullException.ThrowIfNull(security);
+        failureReason = null;
+
+        if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier ownerSid
+            || !IsPrivilegedInstallTrustee(ownerSid))
+        {
+            failureReason = $"Directory '{displayPath}' is not owned by SYSTEM, Administrators, or TrustedInstaller.";
+            return false;
+        }
+
+        // A NULL or empty DACL grants Everyone FullControl on Windows; always fail closed.
+        var rawSd = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+        if (rawSd.DiscretionaryAcl is null || rawSd.DiscretionaryAcl.Count == 0)
+        {
+            failureReason = $"Directory '{displayPath}' has a NULL or empty discretionary ACL.";
+            return false;
+        }
+
+        AuthorizationRuleCollection rules = security.GetAccessRules(
+            includeExplicit: true,
+            includeInherited: true,
+            targetType: typeof(SecurityIdentifier));
+
+        for (int i = 0; i < rules.Count; i++)
+        {
+            if (rules[i] is not FileSystemAccessRule rule
+                || rule.AccessControlType != AccessControlType.Allow)
+            {
+                continue;
+            }
+
+            if (rule.IdentityReference is not SecurityIdentifier trusteeSid
+                || IsPrivilegedInstallTrustee(trusteeSid))
+            {
+                continue;
+            }
+
+            if (requireAdminOnlyRead)
+            {
+                failureReason = $"Directory '{displayPath}' grants non-privileged access to '{trusteeSid.Value}'.";
+                return false;
+            }
+
+            // On stock Windows install roots such as C:\Program Files, CREATOR OWNER (S-1-3-0)
+            // carries an InheritOnly FullControl template that only applies to the creator of
+            // new children (already restricted to privileged trustees). Never skip InheritOnly
+            // for concrete non-privileged trustees (e.g. Users/Everyone), because children
+            // created inside the directory would inherit non-admin write/control permissions.
+            if ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0
+                && trusteeSid.IsWellKnown(WellKnownSidType.CreatorOwnerSid))
+            {
+                continue;
+            }
+
+            uint rightsMask = unchecked((uint)rule.FileSystemRights);
+            if ((rightsMask & NonAdminWriteOrControlRightsMask) != 0)
+            {
+                failureReason = $"Directory '{displayPath}' grants non-privileged write or control permissions to '{trusteeSid.Value}'.";
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public static string? EnsureAdminOnlyDirectoryAtomically(

@@ -131,6 +131,8 @@ public sealed partial class SetupLoc : ObservableObject
 
     public string ErrorUninstallTitle => Get("Error.UninstallTitle");
 
+    public string ErrorPayloadUnavailable => Get("Error.PayloadUnavailable");
+
     public string RollbackSucceededNote => Get("Error.RollbackSucceededNote");
 
     public string RollbackPartialNote => Get("Error.RollbackPartialNote");

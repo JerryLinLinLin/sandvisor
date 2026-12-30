@@ -15,7 +15,7 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
-        ProcessHardening.HardenDllSearchOrder(excludeApplicationDirectory: InstallerEngine.HasEmbeddedPayload());
+        ProcessHardening.HardenDllSearchOrder(excludeApplicationDirectory: InstallerEngine.HasEmbeddedManifest());
 
         SetupOptions options;
         try
@@ -32,7 +32,7 @@ public static class Program
 
         SetupDiagnosticLog.Info(string.Create(
             CultureInfo.InvariantCulture,
-            $"Sandvisor Setup v{InstallerEngine.CurrentVersion} started (update={options.Update}, silent={options.Silent}, uninstall={options.Uninstall}, worker={options.IsUninstallWorker}, purgeData={options.PurgeData}, waitForPid={options.WaitForPid})."));
+            $"Sandvisor Setup v{InstallerEngine.CurrentVersion} started (update={options.Update}, silent={options.Silent}, uninstall={options.Uninstall}, worker={options.IsUninstallWorker}, sfxStaged={options.SfxStaged}, purgeData={options.PurgeData}, waitForPid={options.WaitForPid})."));
 
         UnhandledExceptionEventHandler unhandledExceptionHandler = (_, eventArgs) =>
         {
@@ -290,7 +290,8 @@ public static class Program
                 CreateDesktopShortcut: createDesktopShortcut,
                 EnableAutoStart: enableAutoStart,
                 IsUpdate: options.Update,
-                PersistMachineWideContextMenuOptOut: persistMachineWideContextMenuOptOut);
+                PersistMachineWideContextMenuOptOut: persistMachineWideContextMenuOptOut,
+                SfxStaged: options.SfxStaged);
 
             engine.InstallAsync(installRequest, progress).GetAwaiter().GetResult();
 

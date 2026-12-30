@@ -183,6 +183,25 @@ jobs:
             throw "Hook ACG Fail-Open verification failed with exit code $LASTEXITCODE."
           }
 
+      - name: Build & Verify Sandvisor.Sfx (Fallback)
+        if: steps.check-ci.outputs.already_passed != 'true'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\src\Sandvisor.Sfx\scripts\Build-Sfx.ps1 -Configuration Release -BuildTests
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Sfx.ps1 failed with exit code $LASTEXITCODE."
+          }
+
+          $sfxTests = (Resolve-Path -LiteralPath 'src\Sandvisor.Sfx\out\Release\sv_sfx_tests.exe').Path
+          & $sfxTests
+          if ($LASTEXITCODE -ne 0) {
+            throw "sv_sfx_tests.exe failed with exit code $LASTEXITCODE."
+          }
+
       - name: Build & Run Regression Suite (Fallback)
         if: steps.check-ci.outputs.already_passed != 'true'
         shell: pwsh
@@ -601,6 +620,7 @@ jobs:
           & .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -StageSupportOnly
 
       - name: Sign & Audit Staged Payload Binaries (Certum SimplySign)
+        id: sign-payload
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
@@ -1047,8 +1067,9 @@ jobs:
             throw "Missing RFC 3161 timestamp counter-signature on 'Sandvisor.ShellExt.msix'."
           }
           Write-Host "  [SIGNED]   ShellExt\Sandvisor.ShellExt.msix | Version=$msixVersion | Signer=$($msixSig.SignerCertificate.Subject) | TSA=$($msixSig.TimeStamperCertificate.Subject)"
+          "expected_thumbprint=$expectedThumbprint" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Pack Signed Payload & Build Setup Installer
+      - name: Build Manifest-Bound Sandvisor-Setup.exe
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
@@ -1056,16 +1077,16 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -PackOnly
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -BuildSetupOnly
           if ($LASTEXITCODE -ne 0) {
-            throw "Build-Installer.ps1 -PackOnly failed with exit code $LASTEXITCODE."
+            throw "Build-Installer.ps1 -BuildSetupOnly failed with exit code $LASTEXITCODE."
           }
 
-      - name: Sign Final Installer & Regenerate SHA256SUMS.txt
-        id: sign-installer
+      - name: Sign & Audit Sandvisor-Setup.exe (Certum SimplySign)
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+          EXPECTED_THUMBPRINT: ${{ steps.sign-payload.outputs.expected_thumbprint }}
           CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
           CERTUM_OTP_SEED: ${{ secrets.CERTUM_OTP_SEED }}
           CERTUM_CARD_NUMBER: ${{ vars.CERTUM_CARD_NUMBER }}
@@ -1075,9 +1096,111 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           $ver = $env:RELEASE_VERSION
+          $expectedThumbprint = ($env:EXPECTED_THUMBPRINT ?? '').Trim()
+          if ([string]::IsNullOrWhiteSpace($expectedThumbprint)) {
+            throw 'Expected signer thumbprint missing from sign-payload step output.'
+          }
+
+          $stagedSetupPath = (Resolve-Path -LiteralPath 'artifacts\installer-work\setup-stage\Sandvisor-Setup.exe').Path
+          $preSig = Get-AuthenticodeSignature -FilePath $stagedSetupPath
+          if ($preSig.Status -ne 'NotSigned') {
+            throw "Staged Sandvisor-Setup.exe unexpectedly had pre-signing status '$($preSig.Status)'."
+          }
+
+          $email = ($env:CERTUM_EMAIL ?? '').Trim()
+          $cleanSeed = (($env:CERTUM_OTP_SEED ?? '').Trim() -replace '\s+', '').ToUpperInvariant()
+          $storePass = "$email|$cleanSeed"
+          Write-Host "::add-mask::$email"
+          Write-Host "::add-mask::$cleanSeed"
+          Write-Host "::add-mask::$storePass"
+
+          $jarPath = Join-Path -Path $env:RUNNER_TEMP -ChildPath "jsign-cache\jsign-$env:JSIGN_VERSION.jar"
+          $tokenCacheDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'jsign-token-cache'
+
+          $env:CERTUM_STOREPASS = $storePass
+          try {
+            $javaArgs = @(
+              "-Djsign.cachedir=$tokenCacheDir",
+              '-jar', $jarPath,
+              '--storetype', 'CERTUMCLOUD',
+              '--storepass', 'env:CERTUM_STOREPASS',
+              '--alg', 'SHA-256',
+              '--tsaurl', 'http://time.certum.pl,http://timestamp.digicert.com',
+              '--tsmode', 'RFC3161',
+              '--tsretries', '3',
+              '--tsretrywait', '5',
+              '--name', "Sandvisor Setup $ver",
+              '--url', 'https://github.com/JerryLinLinLin/sandvisor'
+            )
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CARD_NUMBER)) {
+              $javaArgs += @('--keystore', $env:CERTUM_CARD_NUMBER.Trim())
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:CERTUM_CERT_ALIAS)) {
+              $javaArgs += @('--alias', $env:CERTUM_CERT_ALIAS.Trim())
+            }
+            $javaArgs += $stagedSetupPath
+
+            & java @javaArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "Jsign failed while signing staged Sandvisor-Setup.exe (exit code $LASTEXITCODE)."
+            }
+          } finally {
+            Remove-Item -Path Env:\CERTUM_STOREPASS -ErrorAction SilentlyContinue
+          }
+
+          $sig = Get-AuthenticodeSignature -FilePath $stagedSetupPath
+          if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) {
+            throw "Authenticode verification failed for staged Sandvisor-Setup.exe: Status=$($sig.Status), Message=$($sig.StatusMessage)"
+          }
+          if ($sig.SignerCertificate.Thumbprint -ne $expectedThumbprint) {
+            throw "Signer thumbprint mismatch for staged Sandvisor-Setup.exe: expected '$expectedThumbprint', got '$($sig.SignerCertificate.Thumbprint)'."
+          }
+          if ($null -eq $sig.TimeStamperCertificate) {
+            throw 'Missing RFC 3161 timestamp counter-signature on staged Sandvisor-Setup.exe.'
+          }
+          Write-Host "  [SIGNED]   setup-stage\Sandvisor-Setup.exe | Signer=$($sig.SignerCertificate.Subject) | TSA=$($sig.TimeStamperCertificate.Subject)"
+
+      - name: Pack Solid LZMA2 SFX Installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps1 -Version $env:RELEASE_VERSION -PackOnly -UseStagedSetup
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build-Installer.ps1 -PackOnly -UseStagedSetup failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Sign Final Installer & Regenerate SHA256SUMS.txt
+        id: sign-installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-ci.outputs.version }}
+          EXPECTED_THUMBPRINT: ${{ steps.sign-payload.outputs.expected_thumbprint }}
+          CERTUM_EMAIL: ${{ secrets.CERTUM_EMAIL }}
+          CERTUM_OTP_SEED: ${{ secrets.CERTUM_OTP_SEED }}
+          CERTUM_CARD_NUMBER: ${{ vars.CERTUM_CARD_NUMBER }}
+          CERTUM_CERT_ALIAS: ${{ vars.CERTUM_CERT_ALIAS }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $ver = $env:RELEASE_VERSION
+          $expectedThumbprint = ($env:EXPECTED_THUMBPRINT ?? '').Trim()
+          if ([string]::IsNullOrWhiteSpace($expectedThumbprint)) {
+            throw 'Expected signer thumbprint missing from sign-payload step output.'
+          }
+
           $exeFileName = "Sandvisor-Setup-$ver-win-x64.exe"
           $exePath = (Resolve-Path -LiteralPath "artifacts\installer\$exeFileName").Path
           $sumsPath = 'artifacts\installer\SHA256SUMS.txt'
+
+          $preSig = Get-AuthenticodeSignature -FilePath $exePath
+          if ($preSig.Status -ne 'NotSigned') {
+            throw "Final installer '$exeFileName' unexpectedly had pre-signing status '$($preSig.Status)'."
+          }
 
           # Remove pre-sign checksum so an unsigned checksum cannot survive a signing failure
           if (Test-Path -LiteralPath $sumsPath) {
@@ -1129,6 +1252,9 @@ jobs:
           if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) {
             throw "Authenticode verification failed for '$exeFileName': Status=$($sig.Status), Message=$($sig.StatusMessage)"
           }
+          if ($sig.SignerCertificate.Thumbprint -ne $expectedThumbprint) {
+            throw "Signer thumbprint mismatch for '$exeFileName': expected '$expectedThumbprint', got '$($sig.SignerCertificate.Thumbprint)'."
+          }
           if ($null -eq $sig.TimeStamperCertificate) {
             throw "Missing RFC 3161 timestamp counter-signature on '$exeFileName'."
           }
@@ -1138,6 +1264,12 @@ jobs:
           [System.IO.File]::WriteAllText($sumsPath, "$finalHash  $exeFileName`n", $utf8NoBom)
 
           $vi = (Get-Item -LiteralPath $exePath).VersionInfo
+          if ($vi.ProductName -ne 'Sandvisor' -or
+              $vi.OriginalFilename -ne 'Sandvisor.Setup.dll' -or
+              $vi.InternalName -ne 'Sandvisor.Setup.dll' -or
+              $vi.ProductVersion -ne $ver) {
+            throw "Final installer PE identity mismatch: ProductName='$($vi.ProductName)', OriginalFilename='$($vi.OriginalFilename)', InternalName='$($vi.InternalName)', ProductVersion='$($vi.ProductVersion)' (expected '$ver')."
+          }
           $fileSizeBytes = (Get-Item -LiteralPath $exePath).Length
           $publishedAtUtc = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 

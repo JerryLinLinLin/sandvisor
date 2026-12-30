@@ -50,6 +50,7 @@
   "Complete.RemovedTitle": "Sandvisor を削除しました",
   "Error.InstallTitle": "インストールに失敗しました",
   "Error.UninstallTitle": "アンインストールに失敗しました",
+  "Error.PayloadUnavailable": "この Sandvisor セットアップにはインストールファイルが含まれていません。完全な Sandvisor インストーラーを実行してインストールしてください。",
   "Error.RollbackSucceededNote": "以前の Sandvisor インストール状態を自動的に復元しました。",
   "Error.RollbackPartialNote": "自動ロールバック中にエラーが発生しました。サービスとインストール先フォルダーの状態を確認してください。",
   "Prereq.Title.WindowsVersion": "Windows 11（64 ビット）",

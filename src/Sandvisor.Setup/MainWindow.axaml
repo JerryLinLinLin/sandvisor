@@ -626,6 +626,7 @@
                       Command="{Binding CloseWindowCommand}" />
               <Button Grid.Column="2"
                       Classes="Primary"
+                      IsVisible="{Binding CanRetryFromError}"
                       Content="{Binding Loc.ActionTryAgain}"
                       Command="{Binding BackToReadyCommand}" />
             </Grid>

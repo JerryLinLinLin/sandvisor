@@ -50,6 +50,7 @@
   "Complete.RemovedTitle": "Sandvisor has been removed",
   "Error.InstallTitle": "Installation failed",
   "Error.UninstallTitle": "Uninstall failed",
+  "Error.PayloadUnavailable": "This copy of Sandvisor Setup does not include installation files. Run the full Sandvisor installer to install Sandvisor.",
   "Error.RollbackSucceededNote": "Previous Sandvisor installation was automatically restored.",
   "Error.RollbackPartialNote": "Automatic rollback encountered errors; verify the service and install directory.",
   "Prereq.Title.WindowsVersion": "Windows 11 (64-bit)",

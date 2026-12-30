@@ -137,7 +137,8 @@ internal sealed partial class UpdateProgressViewModel : ObservableObject
                 PayloadDirectory: _options.PayloadDirectory,
                 CreateDesktopShortcut: createDesktopShortcut,
                 IsUpdate: true,
-                PersistMachineWideContextMenuOptOut: persistMachineWideOptOut);
+                PersistMachineWideContextMenuOptOut: persistMachineWideOptOut,
+                SfxStaged: _options.SfxStaged);
 
             var progress = new Progress<SetupProgress>(report =>
             {

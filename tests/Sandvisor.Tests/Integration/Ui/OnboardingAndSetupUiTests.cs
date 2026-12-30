@@ -2306,4 +2306,99 @@ public sealed class OnboardingAndSetupUiTests : AvaloniaUiTestBase
             }
         }
     }
+
+    private static readonly string[] s_sfxStagedSetupArgs = ["--sfx-staged", "--theme", "light"];
+    private static readonly string[] s_defaultLightSetupArgs = ["--theme", "light"];
+
+    [AvaloniaFact]
+    public void SetupViewModelPayloadFreeReleaseLaunchRoutesToUninstallOrStickyError()
+    {
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        Type installedInfoType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstalledVersionInfo", throwOnError: true)!;
+        Type setupVmType = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupViewModel", throwOnError: true)!;
+        Type screenEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupScreen", throwOnError: true)!;
+        Type opModeEnum = setupAssembly.GetType("Sandvisor.Setup.ViewModels.SetupOperationMode", throwOnError: true)!;
+
+        MethodInfo parseMethod = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
+        ConstructorInfo vmCtor = setupVmType.GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            [optionsType, typeof(IHostPrerequisiteProbe), typeof(bool?), installedInfoType])!;
+        Assert.NotNull(vmCtor);
+
+        IHostPrerequisiteProbe probe = FakeHostPrerequisiteProbe.CreateWin11HomeNoVmp();
+        object defaultOpts = parseMethod.Invoke(null, [s_defaultLightSetupArgs])!;
+        object installedInfo = Activator.CreateInstance(installedInfoType, [true, "1.8.0", @"C:\Program Files\Sandvisor", true])!;
+        object notInstalledInfo = Activator.CreateInstance(installedInfoType, [false, null, null, false])!;
+
+        // Installed copy of Sandvisor-Setup.exe launched with no flags -> direct UninstallConfirm (no Back button).
+        object vmInstalled = vmCtor.Invoke([defaultOpts, probe, true, installedInfo]);
+        Assert.Equal(Enum.Parse(screenEnum, "UninstallConfirm"), setupVmType.GetProperty("CurrentScreen")!.GetValue(vmInstalled));
+        Assert.Equal(Enum.Parse(opModeEnum, "Uninstall"), setupVmType.GetProperty("OperationMode")!.GetValue(vmInstalled));
+        Assert.False((bool)setupVmType.GetProperty("CanReturnFromUninstall")!.GetValue(vmInstalled)!);
+
+        // Standalone release Sandvisor-Setup.exe launched without SFX or installed copy -> sticky Error screen.
+        object vmNotInstalled = vmCtor.Invoke([defaultOpts, probe, true, notInstalledInfo]);
+        Assert.Equal(Enum.Parse(screenEnum, "Error"), setupVmType.GetProperty("CurrentScreen")!.GetValue(vmNotInstalled));
+        Assert.False((bool)setupVmType.GetProperty("CanRetryFromError")!.GetValue(vmNotInstalled)!);
+        string englishError = (string)setupVmType.GetProperty("ErrorMessage")!.GetValue(vmNotInstalled)!;
+        Assert.False(string.IsNullOrWhiteSpace(englishError));
+        MethodInfo backToReadyMethod = setupVmType.GetMethod("BackToReady", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        backToReadyMethod.Invoke(vmNotInstalled, null);
+        Assert.Equal(Enum.Parse(screenEnum, "Error"), setupVmType.GetProperty("CurrentScreen")!.GetValue(vmNotInstalled));
+
+        // Switching language live on the payload-free Error screen updates ErrorMessage to the new locale.
+        object locObj = setupVmType.GetProperty("Loc")!.GetValue(vmNotInstalled)!;
+        locObj.GetType().GetMethod("SetLanguage", BindingFlags.Public | BindingFlags.Instance)!.Invoke(locObj, ["zh-CN"]);
+        string zhError = (string)setupVmType.GetProperty("ErrorMessage")!.GetValue(vmNotInstalled)!;
+        Assert.NotEqual(englishError, zhError);
+        Assert.Contains("Sandvisor", zhError, StringComparison.Ordinal);
+
+        // Render the real Setup MainWindow in payload-free Error state and verify the Try Again button is hidden.
+        locObj.GetType().GetMethod("SetLanguage", BindingFlags.Public | BindingFlags.Instance)!.Invoke(locObj, ["en-US"]);
+        Type setupWindowType = setupAssembly.GetType("Sandvisor.Setup.MainWindow", throwOnError: true)!;
+        Window errorWindow = (Window)Activator.CreateInstance(
+            setupWindowType,
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+            binder: null,
+            args: [vmNotInstalled],
+            culture: null)!;
+        errorWindow.Styles.Add(new global::Avalonia.Markup.Xaml.Styling.StyleInclude(new Uri("avares://Sandvisor.Setup/App.axaml"))
+        {
+            Source = new Uri("avares://Sandvisor.Setup/Styles/SetupTheme.axaml"),
+        });
+        errorWindow.Show();
+        try
+        {
+            errorWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light;
+            PumpUi(errorWindow);
+
+            string tryAgainLabel = (string)locObj.GetType().GetProperty("ActionTryAgain")!.GetValue(locObj)!;
+            Button? tryAgainButton = errorWindow
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .FirstOrDefault(b => string.Equals(b.Content?.ToString(), tryAgainLabel, StringComparison.Ordinal));
+            Assert.NotNull(tryAgainButton);
+            Assert.False(tryAgainButton.IsVisible);
+
+            string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                CaptureIfRequested(errorWindow, captureDir, "ui-setup-payload-unavailable-error-light.png", minWidth: 500, minHeight: 400);
+                errorWindow.RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Dark;
+                PumpUi(errorWindow);
+                CaptureIfRequested(errorWindow, captureDir, "ui-setup-payload-unavailable-error-dark.png", minWidth: 500, minHeight: 400);
+            }
+        }
+        finally
+        {
+            errorWindow.Close();
+        }
+
+        // Same release Sandvisor-Setup.exe launched by SFX with --sfx-staged -> normal Ready screen.
+        object sfxGuiOpts = parseMethod.Invoke(null, [s_sfxStagedSetupArgs])!;
+        object vmSfxReady = vmCtor.Invoke([sfxGuiOpts, probe, true, notInstalledInfo]);
+        Assert.Equal(Enum.Parse(screenEnum, "Ready"), setupVmType.GetProperty("CurrentScreen")!.GetValue(vmSfxReady));
+        Assert.True((bool)setupVmType.GetProperty("CanRetryFromError")!.GetValue(vmSfxReady)!);
+    }
 }

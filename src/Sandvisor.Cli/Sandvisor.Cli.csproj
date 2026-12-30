@@ -4,6 +4,9 @@
     <AssemblyName>sandvisor</AssemblyName>
     <PublishAot>true</PublishAot>
     <IsAotCompatible>true</IsAotCompatible>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetricsSupport>false</MetricsSupport>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Sandvisor.Cli</RootNamespace>
   </PropertyGroup>
