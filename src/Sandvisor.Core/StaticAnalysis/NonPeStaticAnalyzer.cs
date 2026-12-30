@@ -808,83 +808,125 @@ public static partial class NonPeStaticAnalyzer
                         if (isRels)
                         {
                             // Stream-scan the entire bounded .rels entry (handles >32 KiB XML comment padding
-                            // and UTF-16LE/UTF-16BE encoded .rels payloads).
+                            // and UTF-16LE/UTF-16BE encoded .rels payloads cleanly across odd DeflateStream reads).
                             bool isSettingsRels = entryPath.EndsWith("settings.xml.rels", StringComparison.OrdinalIgnoreCase);
                             bool sawExternalTarget = false;
                             bool sawSuspiciousRelType = false;
-                            Encoding? detectedEnc = null;
+                            Decoder? decoder = null;
                             string tailCarry = string.Empty;
 
-                            while (true)
+                            // Buffer an initial header probe (at least 64 bytes or EOF) before selecting encoding
+                            // so tiny DeflateStream reads cannot misclassify BOM-less UTF-16LE XML as UTF-8.
+                            int initialBytes = 0;
+                            const int MinProbeBytes = 64;
+                            while (initialBytes < MinProbeBytes && initialBytes < chunkBuf.Length)
                             {
-                                int read = bounded.Read(chunkBuf, 0, chunkBuf.Length);
-                                if (read <= 0)
+                                int n = bounded.Read(chunkBuf, initialBytes, chunkBuf.Length - initialBytes);
+                                if (n <= 0)
                                 {
                                     break;
                                 }
 
-                                totalDecompressedBytes += read;
-                                int decodeOffset = 0;
-                                if (detectedEnc is null)
+                                initialBytes += n;
+                            }
+
+                            char[] charBuf = ArrayPool<char>.Shared.Rent(chunkBuf.Length + 4);
+                            try
+                            {
+                                bool firstChunk = true;
+                                while (true)
                                 {
-                                    if (read >= 2 && chunkBuf[0] == 0xFF && chunkBuf[1] == 0xFE)
+                                    int read;
+                                    if (firstChunk)
                                     {
-                                        detectedEnc = Encoding.Unicode;
-                                        decodeOffset = 2;
-                                    }
-                                    else if (read >= 2 && chunkBuf[0] == 0xFE && chunkBuf[1] == 0xFF)
-                                    {
-                                        detectedEnc = Encoding.BigEndianUnicode;
-                                        decodeOffset = 2;
-                                    }
-                                    else if (LooksLikeUtf16LeXml(chunkBuf.AsSpan(0, read)))
-                                    {
-                                        detectedEnc = Encoding.Unicode;
+                                        firstChunk = false;
+                                        read = initialBytes;
                                     }
                                     else
                                     {
-                                        detectedEnc = Encoding.UTF8;
+                                        read = bounded.Read(chunkBuf, 0, chunkBuf.Length);
                                     }
-                                }
 
-                                int decodeLen = read - decodeOffset;
-                                if (detectedEnc == Encoding.Unicode || detectedEnc == Encoding.BigEndianUnicode)
-                                {
-                                    decodeLen &= ~1;
-                                }
-
-                                if (decodeLen > 0)
-                                {
-                                    string chunkText = detectedEnc.GetString(chunkBuf, decodeOffset, decodeLen);
-                                    string window = tailCarry.Length > 0 ? string.Concat(tailCarry, chunkText) : chunkText;
-                                    if (!sawExternalTarget && OoxmlExternalTargetRegex().IsMatch(window))
+                                    if (read <= 0)
                                     {
-                                        sawExternalTarget = true;
+                                        break;
                                     }
 
-                                    if (!sawSuspiciousRelType
-                                        && (window.Contains("attachedTemplate", StringComparison.OrdinalIgnoreCase)
-                                            || window.Contains("oleObject", StringComparison.OrdinalIgnoreCase)
-                                            || window.Contains("subDocument", StringComparison.OrdinalIgnoreCase)
-                                            || window.Contains("relationships/frame", StringComparison.OrdinalIgnoreCase)))
+                                    totalDecompressedBytes += read;
+                                    int decodeOffset = 0;
+                                    if (decoder is null)
                                     {
-                                        sawSuspiciousRelType = true;
+                                        Encoding detectedEnc;
+                                        if (read >= 2 && chunkBuf[0] == 0xFF && chunkBuf[1] == 0xFE)
+                                        {
+                                            detectedEnc = Encoding.Unicode;
+                                            decodeOffset = 2;
+                                        }
+                                        else if (read >= 2 && chunkBuf[0] == 0xFE && chunkBuf[1] == 0xFF)
+                                        {
+                                            detectedEnc = Encoding.BigEndianUnicode;
+                                            decodeOffset = 2;
+                                        }
+                                        else if (LooksLikeUtf16LeXml(chunkBuf.AsSpan(0, read)))
+                                        {
+                                            detectedEnc = Encoding.Unicode;
+                                        }
+                                        else
+                                        {
+                                            detectedEnc = Encoding.UTF8;
+                                        }
+
+                                        decoder = detectedEnc.GetDecoder();
                                     }
 
-                                    tailCarry = window.Length > 256 ? window[^256..] : window;
-                                }
+                                    int decodeLen = read - decodeOffset;
+                                    if (decodeLen > 0)
+                                    {
+                                        int charCount = decoder.GetChars(
+                                            chunkBuf,
+                                            decodeOffset,
+                                            decodeLen,
+                                            charBuf,
+                                            0,
+                                            flush: false);
+                                        if (charCount > 0)
+                                        {
+                                            string chunkText = new(charBuf, 0, charCount);
+                                            string window = tailCarry.Length > 0 ? string.Concat(tailCarry, chunkText) : chunkText;
+                                            if (!sawExternalTarget && OoxmlExternalTargetRegex().IsMatch(window))
+                                            {
+                                                sawExternalTarget = true;
+                                            }
 
-                                if (sawExternalTarget && (isSettingsRels || sawSuspiciousRelType))
-                                {
-                                    evidence.StructuralFlags |= StaticStructuralAnomalies.OfficeExternalTemplate;
-                                    break;
-                                }
+                                            if (!sawSuspiciousRelType
+                                                && (window.Contains("attachedTemplate", StringComparison.OrdinalIgnoreCase)
+                                                    || window.Contains("oleObject", StringComparison.OrdinalIgnoreCase)
+                                                    || window.Contains("subDocument", StringComparison.OrdinalIgnoreCase)
+                                                    || window.Contains("relationships/frame", StringComparison.OrdinalIgnoreCase)))
+                                            {
+                                                sawSuspiciousRelType = true;
+                                            }
 
-                                if (bounded.LimitReached || stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs)
-                                {
-                                    truncated = true;
-                                    break;
+                                            tailCarry = window.Length > 256 ? window[^256..] : window;
+                                        }
+                                    }
+
+                                    if (sawExternalTarget && (isSettingsRels || sawSuspiciousRelType))
+                                    {
+                                        evidence.StructuralFlags |= StaticStructuralAnomalies.OfficeExternalTemplate;
+                                        break;
+                                    }
+
+                                    if (bounded.LimitReached || stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs)
+                                    {
+                                        truncated = true;
+                                        break;
+                                    }
                                 }
+                            }
+                            finally
+                            {
+                                ArrayPool<char>.Shared.Return(charBuf);
                             }
                         }
                         else

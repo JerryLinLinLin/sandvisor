@@ -507,6 +507,22 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         return cmd.ExecuteScalar() is not null and not DBNull;
     }
 
+    private static bool ColumnExistsOnConnection(SqliteConnection conn, string tableName, string columnName)
+    {
+        using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = $"PRAGMA table_info({tableName});";
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private int ValidateReadOnlySchemaVersionLocked(SqliteConnection conn)
     {
         long userVersion;
@@ -3910,7 +3926,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         {
             Volatile.Write(ref _currentBootSeq, parsedBootSeq);
         }
-        else if (TableExistsOnConnection(conn, "processes"))
+        else if (TableExistsOnConnection(conn, "processes")
+            && ColumnExistsOnConnection(conn, "processes", "boot_seq"))
         {
             using SqliteCommand bootCmd = conn.CreateCommand();
             bootCmd.CommandText = "SELECT COALESCE(MAX(boot_seq), 1) FROM processes;";

@@ -3673,10 +3673,28 @@ public sealed partial class KernelTelemetryCollector
     /// Single-pass PowerShell-aware lexer that strips <c>&lt;# ... #&gt;</c> block comments and
     /// <c># ...</c> single-line/inline comments strictly outside single-quoted strings,
     /// double-quoted strings, and here-strings (<c>@'...'@</c>, <c>@"..."@</c>), while handling
-    /// unquoted backtick escapes and preserving executable <c>$(...)</c> content inside strings.
+    /// PowerShell Unicode smart-quote delimiters, unquoted backtick escapes, token-boundary comment
+    /// rules, and nested <c>$(...)</c> subexpressions inside double-quoted strings.
     /// </summary>
-    private static string StripPowerShellCommentsLexical(string input)
+    internal static string StripPowerShellCommentsLexical(string input)
     {
+        const int MaxSubexprDepth = 16;
+
+        static bool IsSingleQuoteChar(char ch) =>
+            ch is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B';
+
+        static bool IsDoubleQuoteChar(char ch) =>
+            ch is '"' or '\u201C' or '\u201D' or '\u201E';
+
+        static bool CanStartCommentAfter(char prev) =>
+            prev is '\0' or ' ' or '\t' or '\r' or '\n' or ';' or '{' or '}' or '(' or ')' or '|' or '&';
+
+        // Stack tracks enclosing double-quoted string kind (false = regular "...", true = @"..."@)
+        // plus inner parenthesis balance when inside $(...) subexpressions.
+        Span<bool> subexprWasDoubleHere = stackalloc bool[MaxSubexprDepth];
+        Span<int> subexprParenDepth = stackalloc int[MaxSubexprDepth];
+        int subexprDepth = 0;
+
         var sb = new StringBuilder(input.Length);
         int i = 0;
         int len = input.Length;
@@ -3685,6 +3703,7 @@ public sealed partial class KernelTelemetryCollector
         bool inSingleHereString = false;
         bool inDoubleHereString = false;
         bool atLineStart = true;
+        char prevCodeChar = '\0';
 
         while (i < len)
         {
@@ -3697,12 +3716,13 @@ public sealed partial class KernelTelemetryCollector
 
             if (inSingleHereString)
             {
-                if (atLineStart && c == '\'' && i + 1 < len && input[i + 1] == '@')
+                if (atLineStart && IsSingleQuoteChar(c) && i + 1 < len && input[i + 1] == '@')
                 {
-                    sb.Append("'@");
+                    sb.Append(c).Append('@');
                     i += 2;
                     inSingleHereString = false;
                     atLineStart = false;
+                    prevCodeChar = '@';
                     continue;
                 }
 
@@ -3714,12 +3734,47 @@ public sealed partial class KernelTelemetryCollector
 
             if (inDoubleHereString)
             {
-                if (atLineStart && c == '"' && i + 1 < len && input[i + 1] == '@')
+                if (atLineStart && IsDoubleQuoteChar(c) && i + 1 < len && input[i + 1] == '@')
                 {
-                    sb.Append("\"@");
+                    sb.Append(c).Append('@');
                     i += 2;
                     inDoubleHereString = false;
                     atLineStart = false;
+                    prevCodeChar = '@';
+                    continue;
+                }
+
+                if (c == '`' && i + 1 < len)
+                {
+                    sb.Append(c);
+                    char escaped = input[i + 1];
+                    if (escaped != '\0')
+                    {
+                        sb.Append(escaped);
+                    }
+
+                    atLineStart = escaped == '\n';
+                    i += 2;
+                    continue;
+                }
+
+                if (c == '$' && i + 1 < len && input[i + 1] == '(')
+                {
+                    if (subexprDepth >= MaxSubexprDepth)
+                    {
+                        // Fail open on extreme nesting depth so executable payload is never stripped.
+                        sb.Append(input, i, len - i);
+                        break;
+                    }
+
+                    subexprWasDoubleHere[subexprDepth] = true;
+                    subexprParenDepth[subexprDepth] = 1;
+                    subexprDepth++;
+                    inDoubleHereString = false;
+                    sb.Append("$(");
+                    i += 2;
+                    atLineStart = false;
+                    prevCodeChar = '(';
                     continue;
                 }
 
@@ -3732,17 +3787,18 @@ public sealed partial class KernelTelemetryCollector
             if (inSingleQuote)
             {
                 sb.Append(c);
-                if (c == '\'')
+                if (IsSingleQuoteChar(c))
                 {
-                    if (i + 1 < len && input[i + 1] == '\'')
+                    if (i + 1 < len && IsSingleQuoteChar(input[i + 1]))
                     {
-                        sb.Append('\'');
+                        sb.Append(input[i + 1]);
                         i += 2;
                         atLineStart = false;
                         continue;
                     }
 
                     inSingleQuote = false;
+                    prevCodeChar = c;
                 }
 
                 atLineStart = c == '\n';
@@ -3752,9 +3808,9 @@ public sealed partial class KernelTelemetryCollector
 
             if (inDoubleQuote)
             {
-                sb.Append(c);
                 if (c == '`' && i + 1 < len)
                 {
+                    sb.Append(c);
                     char escaped = input[i + 1];
                     if (escaped != '\0')
                     {
@@ -3766,17 +3822,38 @@ public sealed partial class KernelTelemetryCollector
                     continue;
                 }
 
-                if (c == '"')
+                if (c == '$' && i + 1 < len && input[i + 1] == '(')
                 {
-                    if (i + 1 < len && input[i + 1] == '"')
+                    if (subexprDepth >= MaxSubexprDepth)
                     {
-                        sb.Append('"');
+                        sb.Append(input, i, len - i);
+                        break;
+                    }
+
+                    subexprWasDoubleHere[subexprDepth] = false;
+                    subexprParenDepth[subexprDepth] = 1;
+                    subexprDepth++;
+                    inDoubleQuote = false;
+                    sb.Append("$(");
+                    i += 2;
+                    atLineStart = false;
+                    prevCodeChar = '(';
+                    continue;
+                }
+
+                sb.Append(c);
+                if (IsDoubleQuoteChar(c))
+                {
+                    if (i + 1 < len && IsDoubleQuoteChar(input[i + 1]))
+                    {
+                        sb.Append(input[i + 1]);
                         i += 2;
                         atLineStart = false;
                         continue;
                     }
 
                     inDoubleQuote = false;
+                    prevCodeChar = c;
                 }
 
                 atLineStart = c == '\n';
@@ -3795,12 +3872,50 @@ public sealed partial class KernelTelemetryCollector
                 }
 
                 atLineStart = escaped == '\n';
+                prevCodeChar = escaped == '\0' ? c : escaped;
                 i += 2;
                 continue;
             }
 
-            // Here-string start: @' or @" followed only by optional spaces/tabs and a newline.
-            if (c == '@' && i + 1 < len && (input[i + 1] is '\'' or '"'))
+            // Track closing ')' of a $(...) subexpression inside an enclosing double-quoted string.
+            if (subexprDepth > 0)
+            {
+                if (c == '(')
+                {
+                    subexprParenDepth[subexprDepth - 1]++;
+                    sb.Append(c);
+                    atLineStart = false;
+                    prevCodeChar = c;
+                    i++;
+                    continue;
+                }
+
+                if (c == ')')
+                {
+                    subexprParenDepth[subexprDepth - 1]--;
+                    sb.Append(c);
+                    atLineStart = false;
+                    prevCodeChar = c;
+                    i++;
+                    if (subexprParenDepth[subexprDepth - 1] == 0)
+                    {
+                        subexprDepth--;
+                        if (subexprWasDoubleHere[subexprDepth])
+                        {
+                            inDoubleHereString = true;
+                        }
+                        else
+                        {
+                            inDoubleQuote = true;
+                        }
+                    }
+
+                    continue;
+                }
+            }
+
+            // Here-string start: @' or @" (including Unicode smart quotes) followed by optional spaces/tabs and a newline.
+            if (c == '@' && i + 1 < len && (IsSingleQuoteChar(input[i + 1]) || IsDoubleQuoteChar(input[i + 1])))
             {
                 char quote = input[i + 1];
                 int look = i + 2;
@@ -3813,7 +3928,7 @@ public sealed partial class KernelTelemetryCollector
                 {
                     sb.Append(input, i, look - i + 1);
                     i = look + 1;
-                    if (quote == '\'')
+                    if (IsSingleQuoteChar(quote))
                     {
                         inSingleHereString = true;
                     }
@@ -3823,30 +3938,33 @@ public sealed partial class KernelTelemetryCollector
                     }
 
                     atLineStart = true;
+                    prevCodeChar = '\n';
                     continue;
                 }
             }
 
-            if (c == '\'')
+            if (IsSingleQuoteChar(c))
             {
                 inSingleQuote = true;
                 sb.Append(c);
                 atLineStart = false;
+                prevCodeChar = c;
                 i++;
                 continue;
             }
 
-            if (c == '"')
+            if (IsDoubleQuoteChar(c))
             {
                 inDoubleQuote = true;
                 sb.Append(c);
                 atLineStart = false;
+                prevCodeChar = c;
                 i++;
                 continue;
             }
 
-            // Unquoted block comment <# ... #>
-            if (c == '<' && i + 1 < len && input[i + 1] == '#')
+            // Unquoted block comment <# ... #> (only valid at a PowerShell token boundary)
+            if (c == '<' && i + 1 < len && input[i + 1] == '#' && CanStartCommentAfter(prevCodeChar))
             {
                 int closeIdx = input.IndexOf("#>", i + 2, StringComparison.Ordinal);
                 if (closeIdx < 0)
@@ -3859,12 +3977,13 @@ public sealed partial class KernelTelemetryCollector
                 sb.Append(' ');
                 i = closeIdx + 2;
                 atLineStart = false;
+                prevCodeChar = ' ';
                 continue;
             }
 
-            // Unquoted single-line or inline comment '# ...' -> strip to end of line
-            // (neutralizes both full-line and inline 17 KiB comment-padding evasion).
-            if (c == '#')
+            // Unquoted single-line or inline comment '# ...' (only valid at a PowerShell token boundary)
+            // -> strip to end of line to neutralize 17 KiB comment-padding evasion without dropping mid-token '#'.
+            if (c == '#' && CanStartCommentAfter(prevCodeChar))
             {
                 int lineEnd = input.IndexOf('\n', i);
                 if (lineEnd < 0)
@@ -3875,11 +3994,13 @@ public sealed partial class KernelTelemetryCollector
                 sb.Append('\n');
                 i = lineEnd + 1;
                 atLineStart = true;
+                prevCodeChar = '\n';
                 continue;
             }
 
             sb.Append(c);
             atLineStart = c == '\n';
+            prevCodeChar = c;
             i++;
         }
 

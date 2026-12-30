@@ -1393,7 +1393,7 @@
   "RulePacks.PackKillChainsName": "Multi-Step Attack Chains",
   "RulePacks.PackKillChainsTip": "High-confidence multi-step correlations targeting credential stealers, ransomware, silent miners, backdoors, and lateral movement.",
   "RulePacks.PackHostIntegrityName": "Host Integrity Checks",
-  "RulePacks.PackHostIntegrityTip": "Host-verified integrity rules covering digital signature tampering, guest monitoring interference, and unexpected host-observed network egress.",
+  "RulePacks.PackHostIntegrityTip": "Host-verified integrity rules covering digital signature tampering, sandbox monitoring interference, and unexpected host-observed network egress.",
   "RulePacks.PackCustomDefaultTip": "Locally imported custom JSON rule pack validated against schema v2.",
   "RulePacks.JsonPreviewUnavailable": "Rule pack JSON preview is unavailable.",
   "RulePacks.Loading": "Loading rule packs…",

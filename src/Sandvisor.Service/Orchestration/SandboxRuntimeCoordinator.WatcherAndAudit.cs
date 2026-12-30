@@ -857,7 +857,11 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
-        _ = _runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session);
+        if (!_runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session) || session is null)
+        {
+            return;
+        }
+
         bool isOsBackgroundNoise = IsOsNoiseNetworkEvent(ev);
 
         // Always persist host-blocked VPN policy drops, and feed non-OS-noise allowed/failed VPN
@@ -867,15 +871,12 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
         }
-        else if (!isOsBackgroundNoise)
+        else if (!isOsBackgroundNoise && session.ShouldEmitAllowedHostVpnEvent(ev))
         {
-            if (session is null || session.ShouldEmitAllowedHostVpnEvent(ev))
-            {
-                InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
-            }
+            InvokeHostNetworkEventSinkBestEffort(sandboxId, ev);
         }
 
-        if (!isOsBackgroundNoise && session is not null)
+        if (!isOsBackgroundNoise)
         {
             _ = session.IncrementHostNetworkObservedCount();
             bool isUserEgressProtocol = string.Equals(ev.Protocol, "TCP", StringComparison.OrdinalIgnoreCase)

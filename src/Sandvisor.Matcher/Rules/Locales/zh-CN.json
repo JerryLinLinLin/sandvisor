@@ -1829,11 +1829,15 @@
     },
     "SV.Driver.Byovd.ScCreateKernelCmd": {
       "title": "通过 sc.exe type= kernel 创建内核驱动服务",
-      "description": "sc.exe 使用 create 与 type= kernel 参数注册新的内核模式驱动服务。"
+      "description": "sc.exe 使用 create 与 type= kernel 参数注册新的内核模式驱动服务。",
+      "benignContext": "少数旧版硬件工具曾捆绑老旧驱动，但现代 Windows 默认拦截已知易受攻击驱动以防内核提权。",
+      "maliciousContext": "检测加载或落地已知 BYOVD 漏洞驱动、加载未签名内核驱动、在临时目录注册驱动服务及绕过驱动签名校验。"
     },
     "SV.Driver.Byovd.SystemDriversDrop": {
       "title": "非系统维护进程向 System32\\drivers 写入 .sys 驱动",
-      "description": "非安装或系统维护进程直接向 Windows\\System32\\drivers 目录写入内核驱动文件。"
+      "description": "非安装或系统维护进程直接向 Windows\\System32\\drivers 目录写入内核驱动文件。",
+      "benignContext": "少数旧版硬件工具曾捆绑老旧驱动，但现代 Windows 默认拦截已知易受攻击驱动以防内核提权。",
+      "maliciousContext": "检测加载或落地已知 BYOVD 漏洞驱动、加载未签名内核驱动、在临时目录注册驱动服务及绕过驱动签名校验。"
     },
     "SV.Driver.Module.UnsignedTempDll": {
       "title": "从 Temp 临时目录加载未签名 DLL",
@@ -2373,7 +2377,9 @@
     },
     "SV.Chain.Inject.EtwThreadContextHijack": {
       "title": "内核 ETW 链：高权限访问远程进程并篡改其线程上下文",
-      "description": "内核 ETW 捕获进程打开远程进程句柄并在 30 秒内修改目标进程线程上下文。"
+      "description": "内核 ETW 捕获进程打开远程进程句柄并在 30 秒内修改目标进程线程上下文。",
+      "benignContext": "正常桌面应用不会将编码 PowerShell、无文件 CLR 托管、直接系统调用或 VEH 硬件断点与远程进程注入串联。",
+      "maliciousContext": "已证实的加载器攻击链，将防御规避原语与跨进程内存写入、镂空、PoolParty 或远程线程执行串联。"
     },
     "SV.Chain.Inject.AmsiPatchThenScriptExec": {
       "title": "篡改 AMSI 后紧接执行脚本或托管程序集",
@@ -2541,11 +2547,15 @@
     },
     "SV.Chain.Backdoor.GoExecThenTlsC2": {
       "title": "Go 程序执行系统 Shell 命令并与 Go TLS/HTTP C2 通信联动",
-      "description": "Go 进程通过 GoExecCmdStart 拉起 Shell/LOLBin 并与 GoTlsConnWrite/GoHttpTransportRoundTrip 在 2 分钟内关联。"
+      "description": "Go 进程通过 GoExecCmdStart 拉起 Shell/LOLBin 并与 GoTlsConnWrite/GoHttpTransportRoundTrip 在 2 分钟内关联。",
+      "benignContext": "常规应用不会修补 ETW、关闭 Defender、安装全局键盘记录器或从命令行/无映射内存建立原始套接字 C2。",
+      "maliciousContext": "高精度后门与远控攻击链，将防御篡改、反弹 Shell、Go/无映射信标或键盘记录与持久化及外联通信串联。"
     },
     "SV.Chain.Backdoor.KeyloggerThenExfil": {
       "title": "安装全局键盘记录钩子后对外传输数据",
-      "description": "进程安装全局键盘监听钩子并在 2 分钟内向外部网络发送数据。"
+      "description": "进程安装全局键盘监听钩子并在 2 分钟内向外部网络发送数据。",
+      "benignContext": "常规应用不会修补 ETW、关闭 Defender、安装全局键盘记录器或从命令行/无映射内存建立原始套接字 C2。",
+      "maliciousContext": "高精度后门与远控攻击链，将防御篡改、反弹 Shell、Go/无映射信标或键盘记录与持久化及外联通信串联。"
     },
     "SV.Chain.Backdoor.DefenderDisableThenC2": {
       "title": "禁用 Defender 或添加排除路径后外联外部主机",
@@ -2577,7 +2587,9 @@
     },
     "SV.Host.Network.WfpBlockedBurst": {
       "title": "本机 WFP 拦截密集的受阻出站连接爆发",
-      "description": "本机 WFP 防火墙拦截了面向多个目标端点的持续受阻出站连接爆发。"
+      "description": "本机 WFP 防火墙拦截了面向多个目标端点的持续受阻出站连接爆发。",
+      "benignContext": "正常沙盒程序不会绕过沙盒遥测归因、探测云元数据地址或触发本机防火墙阻断阈值。",
+      "maliciousContext": "从沙盒外部权威证实存在违反 WFP/VPN 隔离、扫描内网/云元数据或隐蔽外联的行为。"
     },
     "SV.Host.Agent.BinaryTampered": {
       "title": "本机证实沙盒代理或钩子 DLL 文件遭到篡改",

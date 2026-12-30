@@ -2896,6 +2896,11 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         long bytesSent,
         string? outcome = null)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         Action<TelemetryNetworkEvent>? callback = _onHostNetworkEvent;
         if (callback is null)
         {

@@ -7283,8 +7283,8 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": true,
-      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
       "event": "network.observe",
       "where": {
         "all": [

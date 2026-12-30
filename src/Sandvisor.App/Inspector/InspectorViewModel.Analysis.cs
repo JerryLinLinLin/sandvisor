@@ -399,6 +399,18 @@ public sealed partial class InspectorViewModel
                     OpenSliceDriverDetail(openDriver, refreshedDriverFinding);
                 }
             }
+            else if (_selectedDetailSourceRecord is DetectionAttckHitDto openAttck
+                && analysis.AttckHits is { Count: > 0 } refreshedHits)
+            {
+                for (int i = 0; i < refreshedHits.Count; i++)
+                {
+                    if (string.Equals(refreshedHits[i].TechniqueId, openAttck.TechniqueId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        OpenAttckHitDetailCore(refreshedHits[i]);
+                        break;
+                    }
+                }
+            }
         }
     }
 

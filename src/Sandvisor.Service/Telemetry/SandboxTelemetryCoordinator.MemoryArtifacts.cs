@@ -28,6 +28,7 @@ internal sealed partial class SandboxTelemetryCoordinator
     private const int MaxLowPriorityMemoryArtifactsPerSandbox = 32;
     private const long MaxLowPriorityMemoryArtifactTotalBytesPerSandbox = 64L * 1024 * 1024;
     private const int MaxLowPriorityMemoryArtifactAttemptsPerSandbox = 64;
+    private const long MaxLowPriorityMemoryArtifactIngestedBytesPerSandbox = 128L * 1024 * 1024;
 
     private static bool IsLowPriorityMemoryArtifactReason(uint reason) =>
         (SvMemoryPayloadReason)reason is SvMemoryPayloadReason.DotNetAssembly
@@ -76,6 +77,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         public int AttemptCount;
         public int LowPriorityAttemptCount;
         public long IngestedChunkBytes;
+        public long LowPriorityIngestedChunkBytes;
 
         public void ClearInFlight()
         {
@@ -178,7 +180,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 || state.IngestedChunkBytes + chunk.ChunkBytes.Length > MaxHostMemoryArtifactIngestedBytesPerSandbox
                 || (isLowPriorityReason
                     && (state.LowPriorityCompletedCount >= MaxLowPriorityMemoryArtifactsPerSandbox
-                        || state.LowPriorityCompletedBytes + chunk.TotalLength > MaxLowPriorityMemoryArtifactTotalBytesPerSandbox)))
+                        || state.LowPriorityCompletedBytes + chunk.TotalLength > MaxLowPriorityMemoryArtifactTotalBytesPerSandbox
+                        || state.LowPriorityIngestedChunkBytes + chunk.ChunkBytes.Length > MaxLowPriorityMemoryArtifactIngestedBytesPerSandbox)))
             {
                 if (state.InFlight.Remove(safeArtifactId, out InFlightMemoryArtifact? overQuotaEntry))
                 {
@@ -238,6 +241,11 @@ internal sealed partial class SandboxTelemetryCoordinator
 
             entry.Stream.Write(chunk.ChunkBytes, 0, chunk.ChunkBytes.Length);
             state.IngestedChunkBytes += chunk.ChunkBytes.Length;
+            if (isLowPriorityReason)
+            {
+                state.LowPriorityIngestedChunkBytes += chunk.ChunkBytes.Length;
+            }
+
             entry.LastActivityTimestamp = nowTimestamp;
 
             if (entry.Stream.Length == entry.TotalLength)

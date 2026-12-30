@@ -3081,7 +3081,9 @@ internal sealed partial class SandboxDetectionPipeline
                 long seq = activitySeqs[i];
                 if (seq > 0)
                 {
-                    AddSnippet(ResolveLazyRedactedSnippet(isSignal: false, seq, batchEventsBySeq));
+                    AddSnippet(
+                        ResolveLazyRedactedSnippet(isSignal: false, seq, batchEventsBySeq)
+                        ?? ResolveLazyRedactedSnippet(isSignal: true, seq, batchEventsBySeq));
                 }
             }
         }

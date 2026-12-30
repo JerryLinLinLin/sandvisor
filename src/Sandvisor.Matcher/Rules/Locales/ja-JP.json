@@ -23,7 +23,7 @@
     },
     "host-integrity": {
       "name": "ホスト検証済み整合性・オフライン差分",
-      "description": "ホスト側で検証された WFP/VPN 隔離警告、ゲストエージェント改ざん、未マップメモリ PE 抽出、オフライン VHDX・レジストリ差分、署名異常を検出します。"
+      "description": "ホスト側で検証された WFP/VPN 隔離警告、サンドボックス監視エージェント改ざん、未マップメモリ PE 抽出、オフライン VHDX・レジストリ差分、署名異常を検出します。"
     }
   },
   "groups": {
@@ -459,8 +459,8 @@
     },
     "SV.Host.Network.Breach": {
       "groupTitle": "ホスト検証済みネットワーク隔離違反",
-      "benignContext": "通常のサンドボックスアプリはゲスト計測の回避、クラウドメタデータ探索、ホスト側ファイアウォール違反を起こしません。",
-      "maliciousContext": "ゲスト VM 外部から WFP/VPN 隔離違反、内部探索、計測回避の通信を確実に裏付けます。"
+      "benignContext": "通常のサンドボックスアプリはサンドボックス計測の回避、クラウドメタデータ探索、ホスト側ファイアウォール違反を起こしません。",
+      "maliciousContext": "サンドボックス外部から WFP/VPN 隔離違反、内部探索、計測回避の通信を確実に裏付けます。"
     },
     "SV.Host.Agent.Tamper": {
       "groupTitle": "ホスト検証済み監視エージェント改ざん",
@@ -475,7 +475,7 @@
     "SV.Host.Disk.Ransomware": {
       "groupTitle": "ホスト検証済みオフラインディスクランサムウェア差分",
       "benignContext": "通常の文書編集で多数の文書ヘッダー破壊、高エントロピー化、身代金メモの一斉配置は起こりません。",
-      "maliciousContext": "ゲスト外のオフライン VHDX 比較により改ざん不能な一括暗号化・ヘッダー破壊・大量削除を確認しました。"
+      "maliciousContext": "サンドボックス外のオフライン VHDX 比較により改ざん不能な一括暗号化・ヘッダー破壊・大量削除を確認しました。"
     },
     "SV.Host.Disk.SystemTamper": {
       "groupTitle": "ホスト検証済みシステム改ざん・偽装 PE 差分",
@@ -1829,11 +1829,15 @@
     },
     "SV.Driver.Byovd.ScCreateKernelCmd": {
       "title": "sc.exe type= kernel によるカーネルドライバーサービス作成",
-      "description": "sc.exe create type= kernel で新規カーネルドライバーサービスが作成されました。"
+      "description": "sc.exe create type= kernel で新規カーネルドライバーサービスが作成されました。",
+      "benignContext": "古いハードウェア監視ツールが旧ドライバーを含む例はありますが、通常は脆弱ドライバーの読み込みは危険です。",
+      "maliciousContext": "既知 BYOVD 脆弱ドライバーの配置・読込、未署名ドライバー読込、一時パスからのドライバーサービス登録を検出します。"
     },
     "SV.Driver.Byovd.SystemDriversDrop": {
       "title": "非インストーラーによる System32\\drivers への .sys 配置",
-      "description": "通常保守プロセス以外が Windows\\System32\\drivers 配下に .sys ファイルを作成しました。"
+      "description": "通常保守プロセス以外が Windows\\System32\\drivers 配下に .sys ファイルを作成しました。",
+      "benignContext": "古いハードウェア監視ツールが旧ドライバーを含む例はありますが、通常は脆弱ドライバーの読み込みは危険です。",
+      "maliciousContext": "既知 BYOVD 脆弱ドライバーの配置・読込、未署名ドライバー読込、一時パスからのドライバーサービス登録を検出します。"
     },
     "SV.Driver.Module.UnsignedTempDll": {
       "title": "Temp ディレクトリからの未署名 DLL 読み込み",
@@ -2373,7 +2377,9 @@
     },
     "SV.Chain.Inject.EtwThreadContextHijack": {
       "title": "ETW 相関：他プロセスアクセス後のスレッドコンテキスト改ざん",
-      "description": "ETW でリモートプロセスアクセスを検出した 30 秒以内にリモートスレッドコンテキスト変更が発生しました。"
+      "description": "ETW でリモートプロセスアクセスを検出した 30 秒以内にリモートスレッドコンテキスト変更が発生しました。",
+      "benignContext": "通常アプリがエンコード PowerShell・CLR 読込・直接システムコール・VEH 等をリモート注入へ連鎖させることはありません。",
+      "maliciousContext": "回避手法とリモート書込・ホローイング・PoolParty・リモートスレッド起動を結ぶ確定的な注入チェーンです。"
     },
     "SV.Chain.Inject.AmsiPatchThenScriptExec": {
       "title": "AMSI 改ざん直後のスクリプト・CLR 実行",
@@ -2541,11 +2547,15 @@
     },
     "SV.Chain.Backdoor.GoExecThenTlsC2": {
       "title": "Go ランタイムのシェル実行と TLS/HTTP C2 通信の相関",
-      "description": "Go バイナリによるシェル/LOLBin 起動と Go TLS/HTTP 通信が 2 分以内に相関しました。"
+      "description": "Go バイナリによるシェル/LOLBin 起動と Go TLS/HTTP 通信が 2 分以内に相関しました。",
+      "benignContext": "通常アプリが ETW 改ざん、Defender 無効化、キーロガー設置、シェルからの生ソケット通信を連鎖させることはありません。",
+      "maliciousContext": "防御無効化・リバースシェル・未マップビーコン・キーロガーと永続化・外部 C2 送信を結ぶ高精度チェーンです。"
     },
     "SV.Chain.Backdoor.KeyloggerThenExfil": {
       "title": "グローバルキーロガー設置後の外部送信",
-      "description": "グローバルキーボードフック設置後 2 分以内に外部ネットワーク送信が発生しました。"
+      "description": "グローバルキーボードフック設置後 2 分以内に外部ネットワーク送信が発生しました。",
+      "benignContext": "通常アプリが ETW 改ざん、Defender 無効化、キーロガー設置、シェルからの生ソケット通信を連鎖させることはありません。",
+      "maliciousContext": "防御無効化・リバースシェル・未マップビーコン・キーロガーと永続化・外部 C2 送信を結ぶ高精度チェーンです。"
     },
     "SV.Chain.Backdoor.DefenderDisableThenC2": {
       "title": "Defender 無効化・除外追加後の外部 C2 通信",
@@ -2556,8 +2566,8 @@
       "description": "WMI 永続イベントサブスクリプション登録の前後 3 分以内に外部通信が発生しました。"
     },
     "SV.Host.Network.TelemetryMismatch": {
-      "title": "ホスト側でゲスト未報告の通信不一致を検出",
-      "description": "ホスト側ネットワーク監視がゲスト ETW に記録されていない不整合な外向き通信を検出しました。"
+      "title": "ホスト側でサンドボックス未報告の通信不一致を検出",
+      "description": "ホスト側ネットワーク監視がサンドボックス ETW に記録されていない不整合な外向き通信を検出しました。"
     },
     "SV.Host.Network.WfpIsolationBreach": {
       "title": "ホスト WFP による隔離突破・隠密流出の遮断",
@@ -2572,12 +2582,14 @@
       "description": "ホスト側 WFP が 60 秒以内に 5 台以上の内部ホストの横展開ポートへの探索接続を遮断しました。"
     },
     "SV.Host.Network.UnattributedGuestEgress": {
-      "title": "ゲスト帰属のない外部送信通信をホスト側で検出",
-      "description": "ホスト VPN/WFP ブリッジがゲスト側のプロセス報告と一致しない外部通信を観測しました。"
+      "title": "サンドボックス帰属のない外部送信通信をホスト側で検出",
+      "description": "ホスト VPN/WFP ブリッジがサンドボックス側のプロセス報告と一致しない外部通信を観測しました。"
     },
     "SV.Host.Network.WfpBlockedBurst": {
       "title": "ホスト WFP による連続遮断外向き通信バースト",
-      "description": "ホスト側 WFP が複数宛先へのブロック対象外向き通信の連続発生を検知しました。"
+      "description": "ホスト側 WFP が複数宛先へのブロック対象外向き通信の連続発生を検知しました。",
+      "benignContext": "通常のサンドボックスアプリはサンドボックス計測の回避、クラウドメタデータ探索、ホスト側ファイアウォール違反を起こしません。",
+      "maliciousContext": "サンドボックス外部から WFP/VPN 隔離違反、内部探索、計測回避の通信を確実に裏付けます。"
     },
     "SV.Host.Agent.BinaryTampered": {
       "title": "ホスト側で GuestAgent またはフック DLL の改ざんを検出",
@@ -2592,12 +2604,12 @@
       "description": "ホスト側受信検査がユーザーモード API フックのリングバッファまたは転送路の改ざんを検出しました。"
     },
     "SV.Host.Agent.EtwWatchdogTamper": {
-      "title": "ホスト監視でゲスト ETW セッションの強制停止を検出",
-      "description": "ホスト側ウォッチドッグがゲスト内の重要カーネル ETW セッションの強制停止または改ざんを確認しました。"
+      "title": "ホスト監視でサンドボックス ETW セッションの強制停止を検出",
+      "description": "ホスト側ウォッチドッグがサンドボックス内の重要カーネル ETW セッションの強制停止または改ざんを確認しました。"
     },
     "SV.Host.Memory.UnmappedPePayload": {
-      "title": "ホスト側でゲストメモリから未マップ PE イメージを抽出",
-      "description": "ホストメモリ抽出機能がゲストプロセス空間からファイル裏付けのない反射ロード PE を取得しました。"
+      "title": "ホスト側でサンドボックスメモリから未マップ PE イメージを抽出",
+      "description": "ホストメモリ抽出機能がサンドボックスプロセス空間からファイル裏付けのない反射ロード PE を取得しました。"
     },
     "SV.Host.Memory.Tier2DirectSyscallOrPeb": {
       "title": "ホスト逆アセンブルがメモリペイロード内の直接システムコール等を検出",

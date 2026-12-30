@@ -713,23 +713,24 @@ static int RunV4HooksProbeMode(void) {
     }
   }
 
-  // 3. NtDuplicateToken (via DuplicateTokenEx with SecurityImpersonation).
+  // 3. NtDuplicateToken (via DuplicateTokenEx with SecurityImpersonation) +
+  // 4. SetThreadToken (Pass-1 kernelbase.dll): apply duplicated non-NULL impersonation token
+  //    (matching HookSetThreadToken's non-NULL filter), then cleanly revert to self.
   HANDLE h_tok = NULL;
   if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &h_tok) &&
       h_tok != NULL) {
     HANDLE h_dup = NULL;
-    if (DuplicateTokenEx(h_tok, TOKEN_QUERY, NULL, SecurityImpersonation, TokenImpersonation,
-                         &h_dup) &&
+    if (DuplicateTokenEx(h_tok, TOKEN_IMPERSONATE | TOKEN_QUERY, NULL, SecurityImpersonation,
+                         TokenImpersonation, &h_dup) &&
         h_dup != NULL) {
+      HANDLE cur_thread = GetCurrentThread();
+      (void)SetThreadToken(NULL, h_dup);
+      (void)SetThreadToken(&cur_thread, h_dup);
+      (void)SetThreadToken(NULL, NULL);
       CloseHandle(h_dup);
     }
     CloseHandle(h_tok);
   }
-
-  // 4. SetThreadToken (Pass-1 kernelbase.dll): benign revert on current thread.
-  (void)SetThreadToken(NULL, NULL);
-  HANDLE cur_thread = GetCurrentThread();
-  (void)SetThreadToken(&cur_thread, NULL);
 
   // 5. CreateProcessWithTokenW (advapi32.dll): NULL token fails immediately with no side effects.
   HMODULE advapi32 = LoadLibraryW(L"advapi32.dll");

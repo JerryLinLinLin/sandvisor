@@ -73,6 +73,7 @@ internal sealed partial class RulePackManager
     private List<LoadedCustomPack> _customPacks = [];
     private CompiledSelectionSnapshot? _selection;
     private long _selectionRevision;
+    private int _loadedFutureSchemaVersion;
 
     public RulePackManager(string dataRootPath, ILogger? logger = null)
     {
@@ -616,14 +617,22 @@ internal sealed partial class RulePackManager
         // Strictly read-only load when no config exists: NEVER create <DataRoot>\detection\ or custom\ here!
         PersistedRulePackConfig? config = TryLoadPersistedConfigLocked();
         bool migratedLegacyConfig = false;
+        int migratedFromSchemaVersion = 0;
         bool anyCustomPackLoadFailed = false;
+        _loadedFutureSchemaVersion = 0;
         if (config is not null)
         {
+            if (config.SchemaVersion > CurrentConfigSchemaVersion)
+            {
+                _loadedFutureSchemaVersion = config.SchemaVersion;
+            }
+
             if (config.BuiltInEnabledOverrides is not null)
             {
                 if (config.SchemaVersion < CurrentConfigSchemaVersion)
                 {
                     migratedLegacyConfig = true;
+                    migratedFromSchemaVersion = config.SchemaVersion;
                     ApplyMigratedBuiltInOverridesLocked(config.BuiltInEnabledOverrides);
                 }
                 else
@@ -642,6 +651,7 @@ internal sealed partial class RulePackManager
             else if (config.SchemaVersion < CurrentConfigSchemaVersion)
             {
                 migratedLegacyConfig = true;
+                migratedFromSchemaVersion = config.SchemaVersion;
             }
 
             if (config.CustomPacks is { Count: > 0 })
@@ -671,6 +681,7 @@ internal sealed partial class RulePackManager
         {
             try
             {
+                TryBackupConfigBeforeMigrationLocked(migratedFromSchemaVersion);
                 PersistConfigLocked();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -901,8 +912,53 @@ internal sealed partial class RulePackManager
         return new CompiledSelectionSnapshot(nextRevision, activeSets, packInfos);
     }
 
+    private void TryBackupConfigBeforeMigrationLocked(int oldSchemaVersion)
+    {
+        if (!File.Exists(_configPath)
+            || (File.GetAttributes(_configPath) & FileAttributes.ReparsePoint) != 0)
+        {
+            return;
+        }
+
+        string backupPath = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{_configPath}.bak-v{Math.Max(0, oldSchemaVersion)}");
+        if (!ResourceIdValidator.IsPathWithinDirectory(backupPath, _detectionDirectory)
+            || File.Exists(backupPath))
+        {
+            return;
+        }
+
+        try
+        {
+            byte[] existingBytes = File.ReadAllBytes(_configPath);
+            _ = SafeHostFileAccess.WriteLocalFileAtomicallyNoReparse(
+                backupPath,
+                existingBytes,
+                overwrite: false,
+                canonicalDest =>
+                {
+                    if (!ResourceIdValidator.IsPathWithinDirectory(canonicalDest, _detectionDirectory))
+                    {
+                        throw new UnauthorizedAccessException("Rule configuration backup escaped detection directory.");
+                    }
+                });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            LogRuleConfigLoadFailed(_logger, backupPath, ex);
+        }
+    }
+
     private void PersistConfigLocked()
     {
+        if (_loadedFutureSchemaVersion > CurrentConfigSchemaVersion)
+        {
+            throw new InvalidDataException(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Rule configuration uses newer schema v{_loadedFutureSchemaVersion} (this version supports up to v{CurrentConfigSchemaVersion}); refusing to overwrite."));
+        }
+
         EnsureDetectionDirectoriesForWrite(includeCustomDirectory: _customPacks.Count > 0);
 
         var customMeta = new List<CustomRulePackManifestEntry>(_customPacks.Count);

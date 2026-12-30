@@ -1829,11 +1829,15 @@
     },
     "SV.Driver.Byovd.ScCreateKernelCmd": {
       "title": "透過 sc.exe type= kernel 建立核心驅動服務",
-      "description": "sc.exe 使用 create 與 type= kernel 參數登錄新的核心模式驅動服務。"
+      "description": "sc.exe 使用 create 與 type= kernel 參數登錄新的核心模式驅動服務。",
+      "benignContext": "少數舊版硬體工具曾捆綁老舊驅動，但現代 Windows 預設攔截已知易受攻擊驅動以防核心提權。",
+      "maliciousContext": "偵測載入或落地已知 BYOVD 漏洞驅動、載入未簽章核心驅動、在暫存目錄登錄驅動服務及繞過驅動簽章校驗。"
     },
     "SV.Driver.Byovd.SystemDriversDrop": {
       "title": "非系統維護程序向 System32\\drivers 寫入 .sys 驅動",
-      "description": "非安裝或系統維護程序直接向 Windows\\System32\\drivers 目錄寫入核心驅動檔案。"
+      "description": "非安裝或系統維護程序直接向 Windows\\System32\\drivers 目錄寫入核心驅動檔案。",
+      "benignContext": "少數舊版硬體工具曾捆綁老舊驅動，但現代 Windows 預設攔截已知易受攻擊驅動以防核心提權。",
+      "maliciousContext": "偵測載入或落地已知 BYOVD 漏洞驅動、載入未簽章核心驅動、在暫存目錄登錄驅動服務及繞過驅動簽章校驗。"
     },
     "SV.Driver.Module.UnsignedTempDll": {
       "title": "從 Temp 暫存目錄載入未簽章 DLL",
@@ -2373,7 +2377,9 @@
     },
     "SV.Chain.Inject.EtwThreadContextHijack": {
       "title": "核心 ETW 鏈：高權限存取遠端程序並竄改其執行緒內容",
-      "description": "核心 ETW 擷取程序開啟遠端程序控制代碼並在 30 秒內修改目標程序執行緒內容。"
+      "description": "核心 ETW 擷取程序開啟遠端程序控制代碼並在 30 秒內修改目標程序執行緒內容。",
+      "benignContext": "正常桌面應用不會將編碼 PowerShell、無檔案 CLR 託管、直接系統呼叫或 VEH 硬體中斷點與遠端程序注入串聯。",
+      "maliciousContext": "已證實的載入器攻擊鏈，將防禦規避原語與跨程序記憶體寫入、掏空、PoolParty 或遠端執行緒執行串聯。"
     },
     "SV.Chain.Inject.AmsiPatchThenScriptExec": {
       "title": "竄改 AMSI 後緊接執行指令碼或託管組件",
@@ -2541,11 +2547,15 @@
     },
     "SV.Chain.Backdoor.GoExecThenTlsC2": {
       "title": "Go 程式執行系統 Shell 命令並與 Go TLS/HTTP C2 通訊聯動",
-      "description": "Go 程序透過 GoExecCmdStart 啟動 Shell/LOLBin 並與 GoTlsConnWrite/GoHttpTransportRoundTrip 在 2 分鐘內關聯。"
+      "description": "Go 程序透過 GoExecCmdStart 啟動 Shell/LOLBin 並與 GoTlsConnWrite/GoHttpTransportRoundTrip 在 2 分鐘內關聯。",
+      "benignContext": "常規應用不會修補 ETW、關閉 Defender、安裝全域鍵盤側錄器或從命令列/無對應記憶體建立原始通訊端 C2。",
+      "maliciousContext": "高精度後門與遠控攻擊鏈，將防禦竄改、反彈 Shell、Go/無對應信標或鍵盤側錄與持久化及外連通訊串聯。"
     },
     "SV.Chain.Backdoor.KeyloggerThenExfil": {
       "title": "安裝全域鍵盤側錄掛鉤後對外傳輸資料",
-      "description": "程序安裝全域鍵盤監聽掛鉤並在 2 分鐘內向外部網路傳送資料。"
+      "description": "程序安裝全域鍵盤監聽掛鉤並在 2 分鐘內向外部網路傳送資料。",
+      "benignContext": "常規應用不會修補 ETW、關閉 Defender、安裝全域鍵盤側錄器或從命令列/無對應記憶體建立原始通訊端 C2。",
+      "maliciousContext": "高精度後門與遠控攻擊鏈，將防禦竄改、反彈 Shell、Go/無對應信標或鍵盤側錄與持久化及外連通訊串聯。"
     },
     "SV.Chain.Backdoor.DefenderDisableThenC2": {
       "title": "停用 Defender 或新增排除路徑後外連外部主機",
@@ -2577,7 +2587,9 @@
     },
     "SV.Host.Network.WfpBlockedBurst": {
       "title": "主機 WFP 攔截密集的受阻出站連線爆發",
-      "description": "主機 WFP 防火牆攔截了面向多個目標端點的持續受阻出站連線爆發。"
+      "description": "主機 WFP 防火牆攔截了面向多個目標端點的持續受阻出站連線爆發。",
+      "benignContext": "正常沙盒程式不會繞過沙盒遙測歸因、探測雲端中繼資料位址或觸發主機防火牆封鎖門檻。",
+      "maliciousContext": "從沙盒外部權威證實存在違反 WFP/VPN 隔離、掃描內網/雲端中繼資料或隱匿外連的行為。"
     },
     "SV.Host.Agent.BinaryTampered": {
       "title": "主機證實沙盒代理或掛鉤 DLL 檔案遭到竄改",

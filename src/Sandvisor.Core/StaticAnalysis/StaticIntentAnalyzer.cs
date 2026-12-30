@@ -613,6 +613,10 @@ public sealed class StaticIntentAnalyzer
             {
                 return peProfile;
             }
+
+            // CreateNonPeFallback stops stopwatch when PE header parsing fails; resume it so fallback
+            // analyzers (LNK, OOXML, script, raw shellcode) retain their wall-clock cutoff budget.
+            stopwatch.Start();
         }
 
         if (sourceKind == StaticArtifactSourceKind.MemoryCaptureShellcode)

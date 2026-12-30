@@ -497,7 +497,6 @@ internal sealed class DetectionEventAdapter
 
     private int _bootSeq;
     private long _nextEventSequence;
-    private long _nextSignalSequence;
     private long _nextInsertionOrder;
     private int _coincidenceCountInCurrentSlice;
     private DateTimeOffset? _lastWfpBurstSignalUtc;
@@ -599,7 +598,6 @@ internal sealed class DetectionEventAdapter
         _healthWatermarks.Clear();
         _hookRingDroppedWatermark = 0UL;
         _nextEventSequence = 0;
-        _nextSignalSequence = 0;
         _nextInsertionOrder = 0;
         _coincidenceCountInCurrentSlice = 0;
         _lastWfpBurstSignalUtc = null;
@@ -1600,41 +1598,44 @@ internal sealed class DetectionEventAdapter
             treeGroup = etwTaintedCluster;
             depth = Math.Min(MaxExecutionTreeDepth, (taintedParent?.Depth ?? 0) + 1);
         }
-        // Prefer tracked non-system creatorNode when ETW CreatorProcessId differs from ParentProcessId
-        // (PPID spoofing / WMI breakaway) so spoofed parents cannot split the child out of the attacker tree.
-        bool preferCreatorOverParent = proc.CreatorProcessId > 4
-            && proc.CreatorProcessId != proc.ParentProcessId
-            && creatorNode is not null
-            && !ShouldSplitNewTreeFromParent(creatorNode);
-
-        if (preferCreatorOverParent)
-        {
-            attachedParent = creatorNode;
-            treeGroup = creatorNode!.ExecutionTreeGroup;
-            depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
-        }
-        else if (parentNode is not null && !ShouldSplitNewTreeFromParent(parentNode))
-        {
-            attachedParent = parentNode;
-            treeGroup = parentNode.ExecutionTreeGroup;
-            depth = Math.Min(MaxExecutionTreeDepth, parentNode.Depth + 1);
-        }
-        else if (creatorNode is not null && !ShouldSplitNewTreeFromParent(creatorNode))
-        {
-            attachedParent = creatorNode;
-            treeGroup = creatorNode.ExecutionTreeGroup;
-            depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
-        }
-        else if (TryResolveDroppedExecutableTree(proc.ImagePath, started, out DroppedExecutableAttribution dropped))
-        {
-            // Creation-time dropped-file attribution (ExecutionTreeGroup remains init-only and immutable).
-            treeGroup = dropped.ExecutionTreeGroup;
-            depth = Math.Min(MaxExecutionTreeDepth, dropped.Depth + 1);
-        }
         else
         {
-            treeGroup = string.Create(CultureInfo.InvariantCulture, $"tree:{_bootSeq}:{startKey:x}");
-            depth = 0;
+            // Prefer tracked non-system creatorNode when ETW CreatorProcessId differs from ParentProcessId
+            // (PPID spoofing / WMI breakaway) so spoofed parents cannot split the child out of the attacker tree.
+            bool preferCreatorOverParent = proc.CreatorProcessId > 4
+                && proc.CreatorProcessId != proc.ParentProcessId
+                && creatorNode is not null
+                && !ShouldSplitNewTreeFromParent(creatorNode);
+
+            if (preferCreatorOverParent)
+            {
+                attachedParent = creatorNode;
+                treeGroup = creatorNode!.ExecutionTreeGroup;
+                depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
+            }
+            else if (parentNode is not null && !ShouldSplitNewTreeFromParent(parentNode))
+            {
+                attachedParent = parentNode;
+                treeGroup = parentNode.ExecutionTreeGroup;
+                depth = Math.Min(MaxExecutionTreeDepth, parentNode.Depth + 1);
+            }
+            else if (creatorNode is not null && !ShouldSplitNewTreeFromParent(creatorNode))
+            {
+                attachedParent = creatorNode;
+                treeGroup = creatorNode.ExecutionTreeGroup;
+                depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
+            }
+            else if (TryResolveDroppedExecutableTree(proc.ImagePath, started, out DroppedExecutableAttribution dropped))
+            {
+                // Creation-time dropped-file attribution (ExecutionTreeGroup remains init-only and immutable).
+                treeGroup = dropped.ExecutionTreeGroup;
+                depth = Math.Min(MaxExecutionTreeDepth, dropped.Depth + 1);
+            }
+            else
+            {
+                treeGroup = string.Create(CultureInfo.InvariantCulture, $"tree:{_bootSeq}:{startKey:x}");
+                depth = 0;
+            }
         }
 
         // Only treat browser filenames as depth-0 container splitters when backed by a canonical
@@ -2322,7 +2323,7 @@ internal sealed class DetectionEventAdapter
 
         return new OpenEvent(
             Event: "api.signal",
-            Sequence: ++_nextSignalSequence,
+            Sequence: ++_nextEventSequence,
             TimestampUtc: timestamp,
             ProcessId: pid,
             ProcessStartKey: startKey,
@@ -6440,7 +6441,12 @@ internal sealed class DetectionEventAdapter
             || string.Equals(trimmed, "Microsoft-Windows-Threat-Intelligence", StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "DiagLog", StringComparison.OrdinalIgnoreCase)
             || trimmed.StartsWith("Defender", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("Sandvisor", StringComparison.OrdinalIgnoreCase);
+            || trimmed.StartsWith("Sandvisor", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("SysDiagTrace", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("PerfMonSess", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("EvtKernelLog", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("DevTraceSess", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("DispPerfTrace", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool ContainsAsciiWord(string text, string word)

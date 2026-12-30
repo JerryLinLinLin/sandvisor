@@ -11,6 +11,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.StaticAnalysis;
+using Sandvisor.GuestAgent.Services;
 using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Detection;
 using Sandvisor.Service.Networking;
@@ -1916,6 +1917,158 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         finally
         {
             SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+        }
+    }
+
+    [Fact]
+    public void Round5HolisticAuditRegressions()
+    {
+        DateTimeOffset t0 = new(2026, 12, 23, 10, 0, 0, TimeSpan.Zero);
+
+        // 1. DetectionEventAdapter.TrackProcess: tainted-container child routing must NOT be overwritten
+        //    by the fallback parent/creator chain (both ETW-Only and synthetic predecessor inheritance).
+        var adapter = new DetectionEventAdapter(bootSeq: 1);
+        var adapted = new List<OpenEvent>();
+        var coincidences = new List<HookCoincidenceSignal>();
+
+        adapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 40,
+                Processes:
+                [
+                    new TelemetryProcessRecord(1000, 4, "explorer.exe", @"C:\Windows\explorer.exe", "explorer.exe", t0, IsAlive: true, ProcessStartKey: 10001ul),
+                    new TelemetryProcessRecord(2000, 1000, "dropper.exe", @"C:\Users\SandvisorUser\AppData\Local\Temp\dropper.exe", "dropper.exe", t0.AddSeconds(1), IsAlive: true, ProcessStartKey: 20002ul, ParentProcessStartKey: 10001ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: [],
+                StructuredEtwEvents:
+                [
+                    // dropper.exe opens explorer.exe with PROCESS_VM_WRITE | PROCESS_CREATE_THREAD (taints explorer.exe container)
+                    new TelemetryStructuredEtwEvent(1, t0.AddSeconds(2), TelemetryStructuredEtwKind.ProcessAccess, 2000, 20002ul, "dropper.exe", "OpenProcess", "explorer.exe", "ReturnCode=0x00000000", TargetProcessId: 1000, Flags: 0x002Au),
+                ]),
+            adapted,
+            coincidences);
+
+        string dropperTree = adapter.ResolveTreeGroup(2000, 20002ul, EventTrustLevel.GuestReported).ExecutionTreeGroup;
+        string explorerTree = adapter.ResolveTreeGroup(1000, 10001ul, EventTrustLevel.GuestReported).ExecutionTreeGroup;
+        Assert.NotEqual(dropperTree, explorerTree);
+
+        // Tainted explorer.exe spawns powershell.exe 2 seconds later -> MUST inherit dropperTree!
+        adapted.Clear();
+        adapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 50,
+                Processes:
+                [
+                    new TelemetryProcessRecord(3000, 1000, "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe -nop", t0.AddSeconds(4), IsAlive: true, ProcessStartKey: 30003ul, ParentProcessStartKey: 10001ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: [],
+                ApiEvents:
+                [
+                    // Stealth-randomized Sandvisor ETW session prefix (PerfMonSess_...) targeted by ControlTraceW UPDATE (controlCode=2)
+                    new TelemetryApiEvent(10, t0.AddSeconds(5), 0x0902u, "Evasion", "ControlTraceW", "sechost.dll", "instance=PerfMonSess_a1b2c3d4, controlCode=2", "0x0", "dropper.exe", 2000, 2010, 20002ul, 1u),
+                ],
+                SecuritySignals:
+                [
+                    new TelemetrySecuritySignal(1, t0.AddSeconds(5.1), "AmsiTampered", "Evasion", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, 90, "AMSI patched", null, "dropper.exe", 2000, 20002ul, TelemetrySource.UserApiHook),
+                ]),
+            adapted,
+            coincidences);
+
+        string spawnedPsTree = adapter.ResolveTreeGroup(3000, 30003ul, EventTrustLevel.GuestReported).ExecutionTreeGroup;
+        Assert.Equal(dropperTree, spawnedPsTree);
+
+        // 2. Stealth ETW session prefix sets tag="protected_etw_stop" and fires SV.Hook.Evasion.EtwTraceControlStop,
+        //    and guest api.signal sequence numbers are disjoint from operation event sequences.
+        OpenEvent controlTraceEv = Assert.Single(adapted, static e => e.Event == "api.call" && e.Fields.TryGetValue("api", out string? a) && a == "ControlTraceW");
+        Assert.Equal("protected_etw_stop", controlTraceEv.Fields["tag"]);
+        OpenEvent sigEv = Assert.Single(adapted, static e => e.Event == "api.signal");
+        Assert.NotEqual(controlTraceEv.Sequence, sigEv.Sequence);
+
+        var evaluator = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        AstaBatchEvaluationResult etwStopRes = evaluator.EvaluateBatch(adapted);
+        Assert.Contains(etwStopRes.Matches, static m => m.RuleId == "SV.Hook.Evasion.EtwTraceControlStop");
+
+        // 3. StripPowerShellCommentsLexical preserves valid PowerShell payloads across mid-token '#', '<#',
+        //    Unicode smart quotes, and nested $("...") subexpressions, while stripping genuine comment padding.
+        Assert.Contains("IEX $payload", KernelTelemetryCollector.StripPowerShellCommentsLexical("echo a#b; IEX $payload"), StringComparison.Ordinal);
+        Assert.Contains("IEX $payload", KernelTelemetryCollector.StripPowerShellCommentsLexical("echo a<#b; IEX $payload #>"), StringComparison.Ordinal);
+        Assert.Contains("IEX $payload", KernelTelemetryCollector.StripPowerShellCommentsLexical("$x = \u201C#\u201D; IEX $payload"), StringComparison.Ordinal);
+        Assert.Contains("IEX $payload", KernelTelemetryCollector.StripPowerShellCommentsLexical("$x = \u2018#\u2019; IEX $payload"), StringComparison.Ordinal);
+        Assert.Contains("IEX $payload", KernelTelemetryCollector.StripPowerShellCommentsLexical("$a = \"x$(\"a#b\")\"; IEX $payload"), StringComparison.Ordinal);
+        string padded = new string('#', 1) + " " + new string('A', 20_000) + "\nInvoke-Expression $stage";
+        string strippedPadded = KernelTelemetryCollector.StripPowerShellCommentsLexical(padded);
+        Assert.DoesNotContain("AAAA", strippedPadded, StringComparison.Ordinal);
+        Assert.Contains("Invoke-Expression $stage", strippedPadded, StringComparison.Ordinal);
+
+        // 4. RulePackManager creates .bak-v1 before v1->v2 migration and refuses to overwrite future-schema v99 config.
+        string migBackupRoot = Path.Combine(_tempRoot, "rulepack_bak_v1");
+        string migDetectionDir = Path.Combine(migBackupRoot, "detection");
+        Directory.CreateDirectory(migDetectionDir);
+        string migCfgPath = Path.Combine(migDetectionDir, "rule-config.json");
+        File.WriteAllText(migCfgPath, """{"schemaVersion":1,"builtInEnabledOverrides":{"hooks":false},"customPacks":[]}""");
+        var migMgr = new RulePackManager(migBackupRoot, NullLogger.Instance);
+        _ = migMgr.ListRulePacks("en-US");
+        Assert.True(File.Exists(migCfgPath + ".bak-v1"), "Expected pre-migration rule-config.json.bak-v1 backup.");
+
+        string futureRoot = Path.Combine(_tempRoot, "rulepack_future_v99");
+        string futureDetectionDir = Path.Combine(futureRoot, "detection");
+        Directory.CreateDirectory(futureDetectionDir);
+        string futureCfgPath = Path.Combine(futureDetectionDir, "rule-config.json");
+        const string FutureCfgJson = """{"schemaVersion":99,"builtInEnabledOverrides":{},"customPacks":[]}""";
+        File.WriteAllText(futureCfgPath, FutureCfgJson);
+        var futureMgr = new RulePackManager(futureRoot, NullLogger.Instance);
+        IpcResponse toggleRes = futureMgr.HandleToggleRulePack("req-future", new ToggleRulePackRequest("api-hooks", false));
+        Assert.False(toggleRes.Success);
+        Assert.Equal(FutureCfgJson, File.ReadAllText(futureCfgPath));
+
+        // 5. Legacy pre-#115 v4 SQLite DB (without processes.boot_seq column) opens read-only without throwing
+        //    so OpenOrRecoverDatabaseLocked can inspect LoadedSchemaVersion < 6 and upgrade cleanly.
+        string legacyDbPath = Path.Combine(_tempRoot, "legacy_v4_no_bootseq.sqlite");
+        try
+        {
+            using (var rawConn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={legacyDbPath};Pooling=False"))
+            {
+                rawConn.Open();
+                using Microsoft.Data.Sqlite.SqliteCommand cmd = rawConn.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '4');
+                    CREATE TABLE processes (instance_key TEXT PRIMARY KEY, process_id INTEGER NOT NULL, image_name TEXT);
+                    INSERT INTO processes (instance_key, process_id, image_name) VALUES ('p:1', 1234, 'notepad.exe');
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            using var readOnlyLegacy = new SandboxTelemetryDatabase("sbx-legacy-v4", "Legacy V4", legacyDbPath, NullLogger.Instance, readOnly: true);
+            Assert.Equal(4, readOnlyLegacy.LoadedSchemaVersion);
+            Assert.Equal(1, readOnlyLegacy.CurrentBootSeq);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(legacyDbPath);
+        }
+
+        // 6. Regrouped rules maintain domain-consistent localized dual-perspective context & ja-JP has zero guest jargon.
+        LocalizedRuleText wfpBurstZh = RuleLocalizationCatalog.GetRuleText("SV.Host.Network.WfpBlockedBurst", "zh-CN");
+        Assert.Contains("WFP", wfpBurstZh.MaliciousContext, StringComparison.Ordinal);
+        LocalizedRuleText etwHijackZh = RuleLocalizationCatalog.GetRuleText("SV.Chain.Inject.EtwThreadContextHijack", "zh-CN");
+        Assert.Contains("注入", etwHijackZh.BenignContext, StringComparison.Ordinal);
+        Assert.Contains("跨进程内存写入", etwHijackZh.MaliciousContext, StringComparison.Ordinal);
+
+        foreach (OpenRuleSet pack in BuiltInRulePackRegistry.AllRuleSets)
+        {
+            foreach (OpenRule rule in pack.Rules)
+            {
+                LocalizedRuleText ja = RuleLocalizationCatalog.GetRuleText(rule.Id, "ja-JP");
+                Assert.DoesNotContain("ゲスト", ja.Title, StringComparison.Ordinal);
+                Assert.DoesNotContain("ゲスト", ja.Description, StringComparison.Ordinal);
+                Assert.DoesNotContain("ゲスト", ja.BenignContext, StringComparison.Ordinal);
+                Assert.DoesNotContain("ゲスト", ja.MaliciousContext, StringComparison.Ordinal);
+            }
         }
     }
 

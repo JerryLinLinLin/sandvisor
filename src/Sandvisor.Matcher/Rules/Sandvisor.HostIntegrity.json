@@ -153,8 +153,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
       "coversHostSignal": [
         "HostNetworkMismatch",
         "UnreportedGuestConnection",
@@ -205,8 +205,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
       "coversHostSignal": [
         "DnsTunnelingBlocked",
         "HostNetworkMismatchTampering",
@@ -261,8 +261,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
       "event": "network.observe",
       "where": {
         "trustLevel": "HostVerified",
@@ -298,8 +298,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
       "event": "network.observe",
       "where": {
         "all": [
@@ -331,7 +331,7 @@
     },
     {
       "id": "SV.Host.Network.UnattributedGuestEgress",
-      "title": "Host-verified external egress unattributed by guest telemetry",
+      "title": "Host-verified external egress unattributed by sandbox telemetry",
       "description": "Host VPN/WFP bridge observed external network connections that carried no matching guest process attribution.",
       "group": "SV.Host.Network.Breach",
       "groupTitle": "Host-verified network isolation and telemetry breach",
@@ -358,8 +358,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
+      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
       "event": "network.observe",
       "where": {
         "trustLevel": "HostVerified",

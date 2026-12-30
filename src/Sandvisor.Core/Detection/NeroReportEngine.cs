@@ -269,7 +269,8 @@ public sealed partial class NeroReportEngine
                         redactor,
                         hostPrefixes,
                         stripToLeafStem: false,
-                        maxChars: MaxSanitizedFieldChars);
+                        maxChars: MaxSanitizedFieldChars,
+                        scrubInlineIps: !n.IsBlocked);
                     dest = !n.IsBlocked && IsPrivateOrLinkLocalEndpoint(sanitizedDest)
                         ? "[PRIVATE_LAN_IP]"
                         : sanitizedDest;
@@ -686,7 +687,8 @@ public sealed partial class NeroReportEngine
         DiagnosticRedactor redactor,
         IReadOnlyList<string>? hostPrefixes,
         bool stripToLeafStem,
-        int maxChars)
+        int maxChars,
+        bool scrubInlineIps = true)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -710,7 +712,11 @@ public sealed partial class NeroReportEngine
         }
 
         string redacted = redactor.RedactText(candidate);
-        redacted = TelemetryContextRedactor.ScrubInlinePrivateAndImdsIpLiterals(redacted);
+        if (scrubInlineIps)
+        {
+            redacted = TelemetryContextRedactor.ScrubInlinePrivateAndImdsIpLiterals(redacted);
+        }
+
         return StripControlAndFormatChars(redacted, maxChars);
     }
 
@@ -719,9 +725,10 @@ public sealed partial class NeroReportEngine
         DiagnosticRedactor redactor,
         IReadOnlyList<string>? hostPrefixes,
         bool stripToLeafStem,
-        int maxChars)
+        int maxChars,
+        bool scrubInlineIps = true)
     {
-        string sanitized = SanitizeTextField(raw, redactor, hostPrefixes, stripToLeafStem, maxChars);
+        string sanitized = SanitizeTextField(raw, redactor, hostPrefixes, stripToLeafStem, maxChars, scrubInlineIps);
         return sanitized.Length == 0 ? null : sanitized;
     }
 

@@ -502,7 +502,7 @@ internal sealed class StaticEvidenceAccumulator
 }
 
 /// <summary>
-/// Curated catalog of ~145 high-specificity static capability rules mapped to open CAPA-style
+/// Curated catalog of ~150 high-specificity static capability rules mapped to behavioral static
 /// capability namespaces, MITRE ATT&amp;CK, MBC, <see cref="StaticCapabilityBits"/>, and Julius v4
 /// radar axes. 100% pure .NET 10, zero external files, zero reflection, strictly Native AOT-safe.
 /// </summary>

@@ -1562,11 +1562,6 @@ internal sealed partial class SandboxTelemetryCoordinator
             return;
         }
 
-        if (result.IsPe)
-        {
-            return;
-        }
-
         const StaticStructuralAnomalies ShellcodeTier2Mask =
             StaticStructuralAnomalies.Tier2DirectSyscall
             | StaticStructuralAnomalies.Tier2PebAccess
