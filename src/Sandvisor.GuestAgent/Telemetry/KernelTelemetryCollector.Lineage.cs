@@ -2624,7 +2624,7 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    private string? ResolveProcessName(int processId)
+    internal string? ResolveProcessName(int processId)
     {
         if (processId <= 0)
         {

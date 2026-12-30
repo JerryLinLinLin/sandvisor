@@ -776,7 +776,7 @@ public sealed class OpenRuleSession
             && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-'),
     };
 
-    private static bool CountDistinct(Window state, Rule rule, OpenEvent item, long earliest, string value)
+    private static bool CountDistinct(Window state, Rule rule, long nowTicks, long earliest, string value)
     {
         Span<byte> digest = stackalloc byte[32];
         SHA256.HashData(MemoryMarshal.AsBytes(value.AsSpan()), digest);
@@ -805,7 +805,7 @@ public sealed class OpenRuleSession
             entries.RemoveAt(remove);
         }
 
-        entries.Add(new DistinctEntry(key, item.TimestampUtc.UtcTicks));
+        entries.Add(new DistinctEntry(key, nowTicks));
         return !alreadyMet && entries.Count == rule.Count;
     }
 
@@ -852,6 +852,7 @@ public sealed class OpenRuleSession
                     // Bounded cross-stream skew (ETW Bulk 1s flush vs immediate Hook/Critical):
                     // preserve the active temporal window and clamp to the high-water timestamp.
                     now = node.Value.LastTicks;
+                    earliest = now - rule.WithinSeconds * TimeSpan.TicksPerSecond;
                 }
                 else
                 {
@@ -923,7 +924,7 @@ public sealed class OpenRuleSession
 
         if (value is not null)
         {
-            return CountDistinct(node.Value, rule, item, earliest, value);
+            return CountDistinct(node.Value, rule, now, earliest, value);
         }
 
         // Keep only the most recent threshold events. Fire on crossing, not every extra record.

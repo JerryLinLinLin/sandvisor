@@ -629,7 +629,7 @@ public static class RuleCatalogMetadata
             Primary(BehaviorAxis.Miner, "miner.stratum_port", 35, false, "Outbound connection to common external Stratum mining pool port"));
         AddGeneric("Sandvisor.Miner.process.cli_flags", "process.start", true, ["T1496.001"], 14.0, NoHardCeiling,
             Primary(BehaviorAxis.Miner, "miner.cli_flags", 50, true, "Process launched with explicit cryptocurrency miner flags"));
-        AddGeneric("Sandvisor.Miner.module.gpu_compute", "module.load", false, s_emptyAttackIds, 0.0, NoHardCeiling, s_noContributions);
+        AddGeneric("Sandvisor.Miner.module.gpu_compute", "api.call", false, s_emptyAttackIds, 0.0, NoHardCeiling, s_noContributions);
         AddGeneric("Sandvisor.Miner.cpu.sustained_high", "process.cpu", false, s_emptyAttackIds, 0.0, NoHardCeiling, s_noContributions);
         AddGeneric("Sandvisor.Miner.cpu.extreme_sustained", "process.cpu", true, ["T1496.001"], 10.0, NoHardCeiling,
             Primary(BehaviorAxis.Miner, "miner.sustained_cpu", 35, false, "Prolonged extreme CPU utilization across 6 samples"));
@@ -747,7 +747,7 @@ public static class RuleCatalogMetadata
             Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 75, true, "Non-Edge process read Edge credentials and called DPAPI"));
         AddSpecific("Specific.Stealer.FirefoxProfileThenNss", "api.call", 40.0, KillChainHardCeiling, ["T1555.003"],
             Primary(BehaviorAxis.Stealer, "stealer.browser_dpapi_chain", 75, true, "Non-Firefox process read Firefox credentials and invoked NSS or network send"));
-        AddSpecific("Specific.Stealer.VaultOrCredManagerExfil", "api.call", 38.0, SinglePointHardCeiling, ["T1555.004", "T1041"],
+        AddSpecific("Specific.Stealer.VaultOrCredManagerExfil", "network.observe", 38.0, SinglePointHardCeiling, ["T1555.004", "T1041"],
             Primary(BehaviorAxis.Stealer, "stealer.vault_exfil_chain", 75, true, "Windows Credential Manager or Vault enumeration followed by staging or exfiltration"));
         AddSpecific("Specific.Stealer.DpapiArchiveExfil", "network.observe", 26.0, NoHardCeiling, ["T1560", "T1041"],
             Primary(BehaviorAxis.Stealer, "stealer.archive_exfil_chain", 55, false, "Credential access and DPAPI decrypt followed by archive staging and outbound transfer"));
@@ -799,8 +799,8 @@ public static class RuleCatalogMetadata
             Primary(BehaviorAxis.Loader, "loader.syscall_injection", 80, true, "Direct or indirect syscall bypass followed by remote memory injection"));
         AddSpecific("Specific.Injection.HollowingChain", "api.call", 42.0, KillChainHardCeiling, ["T1055.012"],
             Primary(BehaviorAxis.Loader, "loader.process_hollowing", 85, true, "Create, unmap or remote PE inject, and remote resume process hollowing chain"));
-        AddSpecific("Specific.Injection.PoolPartyChain", "api.call", 40.0, SinglePointHardCeiling, ["T1055"],
-            Primary(BehaviorAxis.Loader, "loader.poolparty_injection", 80, true, "Remote worker factory query, remote write, and PoolParty injection signal"));
+        AddSpecific("Specific.Injection.PoolPartyChain", "api.signal", 40.0, SinglePointHardCeiling, ["T1055"],
+            Primary(BehaviorAxis.Loader, "loader.poolparty_injection", 80, true, "Remote memory write followed by PoolParty thread pool injection signal"));
         AddSpecific("Specific.Injection.ScriptHostDropAndExecute", "process.start", 34.0, SinglePointHardCeiling, ["T1059", "T1105"],
             Primary(BehaviorAxis.Loader, "loader.script_drop_exec", 70, true, "Legacy script host dropped executable to Temp/AppData and launched it"));
         AddSpecific("Specific.Injection.PowerShellDropAndExecute", "process.start", 20.0, NoHardCeiling, ["T1059.001", "T1105"],

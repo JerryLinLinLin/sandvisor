@@ -887,9 +887,13 @@
       "groupTitle": "GPU compute library load",
       "severity": "info",
       "enabled": true,
-      "event": "module.load",
+      "event": "api.call",
       "where": {
-        "fileName": [
+        "api": [
+          "LdrLoadDll",
+          "LoadLibraryExW"
+        ],
+        "module": [
           "opencl.dll",
           "nvcuda.dll"
         ]

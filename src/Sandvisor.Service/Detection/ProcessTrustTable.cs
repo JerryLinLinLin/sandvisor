@@ -238,6 +238,14 @@ internal static class TrustDampingPolicy
         ["brave.exe", "elevation_service.exe", "braveupdate.exe", "chrmstp.exe"],
         StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
+    private static readonly FrozenSet<string> s_localAppDataOperaBinaries = new HashSet<string>(
+        ["opera.exe", "opera_autoupdate.exe", "opera_crashreporter.exe", "assistant.exe"],
+        StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> s_localAppDataOneDriveBinaries = new HashSet<string>(
+        ["onedrive.exe"],
+        StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
     internal static string NormalizeOriginalFileName(string? rawOriginalFileName)
     {
         if (string.IsNullOrWhiteSpace(rawOriginalFileName))
@@ -335,6 +343,24 @@ internal static class TrustDampingPolicy
             && remainder.StartsWith(@"BRAVESOFTWARE\", StringComparison.Ordinal)
             && s_localAppDataBraveBinaries.Contains(diskLeaf)
             && (origLeaf.Length == 0 || s_localAppDataBraveBinaries.Contains(origLeaf)))
+        {
+            return true;
+        }
+
+        if ((org.Equals("Opera Norway AS", StringComparison.OrdinalIgnoreCase)
+                || org.Equals("Opera Software AS", StringComparison.OrdinalIgnoreCase)
+                || org.Equals("Opera Software ASA", StringComparison.OrdinalIgnoreCase))
+            && remainder.StartsWith(@"PROGRAMS\OPERA\", StringComparison.Ordinal)
+            && s_localAppDataOperaBinaries.Contains(diskLeaf)
+            && (origLeaf.Length == 0 || s_localAppDataOperaBinaries.Contains(origLeaf)))
+        {
+            return true;
+        }
+
+        if (org.Equals("Microsoft Corporation", StringComparison.OrdinalIgnoreCase)
+            && remainder.StartsWith(@"MICROSOFT\ONEDRIVE\", StringComparison.Ordinal)
+            && s_localAppDataOneDriveBinaries.Contains(diskLeaf)
+            && (origLeaf.Length == 0 || s_localAppDataOneDriveBinaries.Contains(origLeaf)))
         {
             return true;
         }

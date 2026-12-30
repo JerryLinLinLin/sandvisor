@@ -872,6 +872,22 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 targetProcessId = unchecked((int)packedChildPid);
             }
         }
+        else if (string.Equals(apiName, "NtOpenProcess", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "NtReadVirtualMemory", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(apiName, "MiniDumpWriteDump", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryExtractTargetPidFromArgs(argsSummary, out int resolvedTargetPid) && resolvedTargetPid > 4)
+            {
+                targetProcessId = resolvedTargetPid;
+                string? targetName = _telemetryCollector.ResolveProcessName(resolvedTargetPid);
+                if (string.Equals(targetName, "lsass.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    detail = string.IsNullOrWhiteSpace(detail)
+                        ? "target=lsass.exe"
+                        : string.Concat(detail, " target=lsass.exe");
+                }
+            }
+        }
         else if (string.Equals(apiName, "WinHttpConnect", StringComparison.OrdinalIgnoreCase)
             || string.Equals(apiName, "InternetConnectW", StringComparison.OrdinalIgnoreCase)
             || string.Equals(apiName, "InternetConnectA", StringComparison.OrdinalIgnoreCase))
@@ -1213,6 +1229,43 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             || argsSummary.Contains("WRITE_DAC", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("WRITE_OWNER", StringComparison.OrdinalIgnoreCase)
             || argsSummary.Contains("DELETE", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool TryExtractTargetPidFromArgs(string? argsSummary, out int pid)
+    {
+        pid = 0;
+        if (string.IsNullOrWhiteSpace(argsSummary))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> span = argsSummary.AsSpan();
+        int idx = span.IndexOf("targetPid=", StringComparison.OrdinalIgnoreCase);
+        int start;
+        if (idx >= 0)
+        {
+            start = idx + "targetPid=".Length;
+        }
+        else
+        {
+            idx = span.IndexOf("pid=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            start = idx + "pid=".Length;
+        }
+
+        int end = start;
+        while (end < span.Length && char.IsAsciiDigit(span[end]))
+        {
+            end++;
+        }
+
+        return end > start
+            && int.TryParse(span[start..end], NumberStyles.Integer, CultureInfo.InvariantCulture, out pid)
+            && pid > 0;
     }
 
     private static string TruncateText(string value, int maxLength)

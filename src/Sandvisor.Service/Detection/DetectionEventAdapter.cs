@@ -572,9 +572,39 @@ internal sealed class DetectionEventAdapter
             }
         }
 
-        // 1. Processes first so execution trees and start keys are populated for all subsequent events.
+        // 1. Seed tracked process lineage first so execution trees and start keys exist for all events
+        //    in this batch, while buffering process.start OpenEvents to merge by timestamp with file/op
+        //    events (preventing same-batch drop-and-execute activityGraph rules from seeing process.start
+        //    before the preceding file.write!).
+        IReadOnlyList<TelemetryFileEvent>? files = batch.Files is { Count: > 0 } ? batch.Files : null;
+        IReadOnlyList<TelemetryRegistryEvent>? registry = batch.Registry is { Count: > 0 } ? batch.Registry : null;
+        IReadOnlyList<TelemetryNetworkEvent>? network = batch.Network is { Count: > 0 } ? batch.Network : null;
+        IReadOnlyList<TelemetryApiEvent>? apiEvents = batch.ApiEvents is { Count: > 0 } ? batch.ApiEvents : null;
+        IReadOnlyList<TelemetrySecuritySignal>? signals = batch.SecuritySignals is { Count: > 0 } ? batch.SecuritySignals : null;
+
+        // Pre-seed dropped-executable writes by already-tracked writers so same-batch breakaway
+        // launches inherit the dropper's immutable ExecutionTreeGroup at creation time.
+        if (files is not null && batch.Processes is { Count: > 0 })
+        {
+            for (int i = 0; i < files.Count; i++)
+            {
+                TelemetryFileEvent f = files[i];
+                string? evName = MapFileActionToEventName(f.Action);
+                if (evName is "file.create" or "file.write" or "file.rename" && f.ProcessId > 0 && !string.IsNullOrWhiteSpace(f.Path))
+                {
+                    RecordDroppedExecutableWrite(
+                        SanitizeField(f.Path, MaxFieldChars),
+                        f.ProcessId,
+                        ResolveEventStartKey(f.ProcessId, f.ProcessStartKey),
+                        NormalizeTimestamp(f.TimestampUtc));
+                }
+            }
+        }
+
+        List<(long TimestampTicks, int Order, OpenEvent Event)>? orderedProcs = null;
         if (batch.Processes is { Count: > 0 } processes)
         {
+            orderedProcs = new List<(long TimestampTicks, int Order, OpenEvent Event)>(processes.Count);
             for (int i = 0; i < processes.Count; i++)
             {
                 TelemetryProcessRecord proc = processes[i];
@@ -593,20 +623,23 @@ internal sealed class DetectionEventAdapter
                 OpenEvent? procEvent = BuildProcessStartEvent(proc, node);
                 if (procEvent is not null)
                 {
-                    outputEvents.Add(procEvent);
+                    orderedProcs.Add((procEvent.TimestampUtc.UtcTicks, i, procEvent));
                 }
+            }
+
+            if (orderedProcs.Count > 1)
+            {
+                orderedProcs.Sort(static (a, b) =>
+                {
+                    int cmp = a.TimestampTicks.CompareTo(b.TimestampTicks);
+                    return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+                });
             }
         }
 
-        // 2-6. Sequenced guest event streams (Files, Registry, Network, ApiEvents) interleaved
-        // with SecuritySignals (api.signal) by timestamp so same-batch signal -> follow-up
-        // chains (e.g. AmsiTampered -> JsRunScript or EtwEventWritePatched -> registry.set)
-        // preserve causal order while maintaining single-stream sequence order.
-        IReadOnlyList<TelemetryFileEvent>? files = batch.Files is { Count: > 0 } ? batch.Files : null;
-        IReadOnlyList<TelemetryRegistryEvent>? registry = batch.Registry is { Count: > 0 } ? batch.Registry : null;
-        IReadOnlyList<TelemetryNetworkEvent>? network = batch.Network is { Count: > 0 } ? batch.Network : null;
-        IReadOnlyList<TelemetryApiEvent>? apiEvents = batch.ApiEvents is { Count: > 0 } ? batch.ApiEvents : null;
-        IReadOnlyList<TelemetrySecuritySignal>? signals = batch.SecuritySignals is { Count: > 0 } ? batch.SecuritySignals : null;
+        // 2-6. Interleave process.start, sequenced guest event streams (Files, Registry, Network,
+        // ApiEvents), and SecuritySignals (api.signal) by timestamp so same-batch drop->exec and
+        // signal->follow-up chains preserve causal order while maintaining single-stream sequence order.
 
         int activeStreamCount = (files is not null ? 1 : 0)
             + (registry is not null ? 1 : 0)
@@ -751,16 +784,28 @@ internal sealed class DetectionEventAdapter
             }
         }
 
+        int procIndex = 0;
+        int procCount = orderedProcs?.Count ?? 0;
         int opIndex = 0;
         int opCount = orderedOps?.Count ?? 0;
         int sigIndex = 0;
         int sigCount = orderedSignals?.Count ?? 0;
 
-        while (opIndex < opCount && sigIndex < sigCount)
+        while (procIndex < procCount || opIndex < opCount || sigIndex < sigCount)
         {
-            if (orderedSignals![sigIndex].TimestampTicks <= orderedOps![opIndex].TimestampTicks)
+            long procTicks = procIndex < procCount ? orderedProcs![procIndex].TimestampTicks : long.MaxValue;
+            long sigTicks = sigIndex < sigCount ? orderedSignals![sigIndex].TimestampTicks : long.MaxValue;
+            long opTicks = opIndex < opCount ? orderedOps![opIndex].TimestampTicks : long.MaxValue;
+
+            // Tie-break order on identical timestamp: process.start <= api.signal <= sequenced ops.
+            if (procTicks <= sigTicks && procTicks <= opTicks)
             {
-                if (BuildSecuritySignalEvent(signals![orderedSignals[sigIndex].Index], forceHostVerified: false) is { } sigEv)
+                outputEvents.Add(orderedProcs![procIndex].Event);
+                procIndex++;
+            }
+            else if (sigTicks <= opTicks)
+            {
+                if (BuildSecuritySignalEvent(signals![orderedSignals![sigIndex].Index], forceHostVerified: false) is { } sigEv)
                 {
                     outputEvents.Add(sigEv);
                 }
@@ -769,25 +814,9 @@ internal sealed class DetectionEventAdapter
             }
             else
             {
-                EmitOperationEntry(orderedOps[opIndex]);
+                EmitOperationEntry(orderedOps![opIndex]);
                 opIndex++;
             }
-        }
-
-        while (opIndex < opCount)
-        {
-            EmitOperationEntry(orderedOps![opIndex]);
-            opIndex++;
-        }
-
-        while (sigIndex < sigCount)
-        {
-            if (BuildSecuritySignalEvent(signals![orderedSignals![sigIndex].Index], forceHostVerified: false) is { } sigEv)
-            {
-                outputEvents.Add(sigEv);
-            }
-
-            sigIndex++;
         }
 
         // 7. Periodic process CPU deltas aligned to the guest batch's own clock (resistant to host/guest clock skew).
@@ -1958,13 +1987,51 @@ internal sealed class DetectionEventAdapter
         if (text.Contains("PROCESS_VM_READ", StringComparison.OrdinalIgnoreCase)
             || text.Contains("PROCESS_ALL_ACCESS", StringComparison.OrdinalIgnoreCase)
             || text.Contains("PROCESS_DUP_HANDLE", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("GENERIC_ALL", StringComparison.OrdinalIgnoreCase))
+            || text.Contains("GENERIC_ALL", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("GENERIC_READ", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("MAXIMUM_ALLOWED", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        return TryParseNamedHexUint(text, "access=", out uint mask)
-            && (mask & (0x0010u | 0x0040u | 0x1000_0000u)) != 0u;
+        const uint LsassReadMask = 0x0010u | 0x0040u | 0x0200_0000u | 0x1000_0000u | 0x8000_0000u;
+        if (TryParseNamedHexUint(text, "access=", out uint mask) && (mask & LsassReadMask) != 0u)
+        {
+            return true;
+        }
+
+        // Handle composite bitmask strings such as "access=PROCESS_QUERY_INFORMATION|0x10000000".
+        int accessIdx = text.IndexOf("access=", StringComparison.OrdinalIgnoreCase);
+        if (accessIdx >= 0)
+        {
+            int pos = accessIdx + "access=".Length;
+            while (pos < text.Length && !char.IsWhiteSpace(text[pos]) && text[pos] != ',' && text[pos] != ';')
+            {
+                if (pos + 2 < text.Length && text[pos] == '0' && text[pos + 1] is 'x' or 'X')
+                {
+                    int hexStart = pos + 2;
+                    int hexEnd = hexStart;
+                    while (hexEnd < text.Length && char.IsAsciiHexDigit(text[hexEnd]))
+                    {
+                        hexEnd++;
+                    }
+
+                    if (hexEnd > hexStart
+                        && uint.TryParse(text.AsSpan(hexStart, hexEnd - hexStart), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint partMask)
+                        && (partMask & LsassReadMask) != 0u)
+                    {
+                        return true;
+                    }
+
+                    pos = hexEnd;
+                    continue;
+                }
+
+                pos++;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsAccessDeniedStatus(string? returnStatus)
@@ -2435,7 +2502,8 @@ internal sealed class DetectionEventAdapter
         {
             return s_operaCanonicalBinaries.Contains(leaf)
                 && (StartsWithAnyPrefix(normalizedImage, s_operaCanonicalRoots)
-                    || normalizedImage.Contains(@"\AppData\Local\Programs\Opera\", StringComparison.OrdinalIgnoreCase));
+                    || (normalizedImage.Contains(@"\AppData\Local\Programs\Opera\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
         }
 
         if (path.Contains(@"\Mozilla\Firefox\", StringComparison.OrdinalIgnoreCase))
@@ -2533,7 +2601,8 @@ internal sealed class DetectionEventAdapter
             || (s_braveCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_braveCanonicalRoots))
             || (s_operaCanonicalBinaries.Contains(leaf)
                 && (StartsWithAnyPrefix(normalizedImage, s_operaCanonicalRoots)
-                    || normalizedImage.Contains(@"\AppData\Local\Programs\Opera\", StringComparison.OrdinalIgnoreCase)))
+                    || (normalizedImage.Contains(@"\AppData\Local\Programs\Opera\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
             || (s_firefoxCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_firefoxCanonicalRoots)))
         {
             return true;
@@ -2543,7 +2612,8 @@ internal sealed class DetectionEventAdapter
             && (normalizedImage.StartsWith(@"C:\Program Files\", StringComparison.OrdinalIgnoreCase)
                 || normalizedImage.StartsWith(@"C:\Program Files (x86)\", StringComparison.OrdinalIgnoreCase)
                 || normalizedImage.StartsWith(@"C:\Windows\System32\", StringComparison.OrdinalIgnoreCase)
-                || normalizedImage.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase)))
+                || (normalizedImage.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase)
+                    && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
         {
             return true;
         }
@@ -2684,7 +2754,20 @@ internal sealed class DetectionEventAdapter
         }
         else if (key.StartsWith(@"\REGISTRY\USER\", StringComparison.OrdinalIgnoreCase))
         {
-            key = @"HKU\" + key[@"\REGISTRY\USER\".Length..];
+            string afterUser = key[@"\REGISTRY\USER\".Length..];
+            int slash = afterUser.IndexOf('\\');
+            if (slash > 0 && afterUser.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+            {
+                ReadOnlySpan<char> sidSegment = afterUser.AsSpan(0, slash);
+                string rest = afterUser[(slash + 1)..];
+                key = sidSegment.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase)
+                    ? @"HKCU\Software\Classes\" + rest
+                    : @"HKCU\" + rest;
+            }
+            else
+            {
+                key = @"HKU\" + afterUser;
+            }
         }
 
         return CanonicalizeControlSetPath(key);
@@ -3152,31 +3235,37 @@ internal sealed class DetectionEventAdapter
             return false;
         }
 
-        // Scan tokens like "192.168.1.5:445" or "addr=10.0.0.2 port=445".
-        string[] tokens = text.Split([' ', ',', ';', '(', ')', '[', ']', '\'', '"', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        // Scan tokens like "192.168.1.5:445", "[::ffff:192.168.1.5]:445", or "addr=10.0.0.2 port=445".
+        // Preserve '[' and ']' so bracketed IPv6 endpoints parse intact via IPEndPoint.TryParse.
+        string[] tokens = text.Split([' ', ',', ';', '(', ')', '\'', '"', '\t'], StringSplitOptions.RemoveEmptyEntries);
         for (int i = 0; i < tokens.Length; i++)
         {
             string token = tokens[i];
             int eq = token.IndexOf('=', StringComparison.Ordinal);
             string value = eq >= 0 && eq + 1 < token.Length ? token[(eq + 1)..] : token;
 
-            int colon = value.LastIndexOf(':');
-            if (colon > 0 && colon + 1 < value.Length)
+            if (IPEndPoint.TryParse(value, out IPEndPoint? parsedEndPoint))
             {
-                string hostPart = value[..colon];
-                string portPart = value[(colon + 1)..];
-                if (IPAddress.TryParse(hostPart, out IPAddress? parsedIp)
-                    && ushort.TryParse(portPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort parsedPort))
+                IPAddress normalizedIp = parsedEndPoint.Address.IsIPv4MappedToIPv6
+                    ? parsedEndPoint.Address.MapToIPv4()
+                    : parsedEndPoint.Address;
+                ip = normalizedIp.ToString();
+                if (parsedEndPoint.Port is > 0 and <= ushort.MaxValue)
                 {
-                    ip = parsedIp.ToString();
-                    port = parsedPort;
+                    port = (ushort)parsedEndPoint.Port;
                     return true;
                 }
+
+                continue;
             }
 
-            if (ip is null && IPAddress.TryParse(value, out IPAddress? onlyIp))
+            string trimmedIp = value.Length >= 2 && value[0] == '[' && value[^1] == ']'
+                ? value[1..^1]
+                : value;
+            if (ip is null && IPAddress.TryParse(trimmedIp, out IPAddress? onlyIp))
             {
-                ip = onlyIp.ToString();
+                IPAddress normalizedIp = onlyIp.IsIPv4MappedToIPv6 ? onlyIp.MapToIPv4() : onlyIp;
+                ip = normalizedIp.ToString();
             }
             else if (port == 0
                 && token.StartsWith("port=", StringComparison.OrdinalIgnoreCase)

@@ -87,6 +87,9 @@
       "crx",
       "dll",
       "dmg",
+      "docm",
+      "docx",
+      "epub",
       "exe",
       "flac",
       "gif",
@@ -105,10 +108,16 @@
       "msi",
       "msix",
       "msp",
+      "odp",
+      "ods",
+      "odt",
       "ogg",
       "otf",
       "pak",
+      "pdf",
       "png",
+      "pptm",
+      "pptx",
       "rar",
       "sys",
       "tgz",
@@ -119,6 +128,8 @@
       "whl",
       "woff",
       "woff2",
+      "xlsm",
+      "xlsx",
       "xpi",
       "xz",
       "zip",
@@ -1530,22 +1541,12 @@
     {
       "id": "Specific.Injection.PoolPartyChain",
       "title": "PoolParty remote Windows Thread Pool injection sequence",
-      "description": "A process queried a remote worker factory, wrote remote memory, and triggered a PoolPartyInjection thread pool injection signal within thirty seconds.",
+      "description": "A process combined remote memory write with a PoolPartyInjection thread pool injection signal within thirty seconds.",
       "group": "Specific.Injection.PoolParty",
       "groupTitle": "PoolParty thread pool injection",
       "severity": "malicious",
       "enabled": true,
       "sequence": [
-        {
-          "event": "api.call",
-          "where": {
-            "api": [
-              "NtQueryInformationWorkerFactory",
-              "NtSetInformationWorkerFactory"
-            ],
-            "isRemote": "true"
-          }
-        },
         {
           "event": "api.call",
           "where": {

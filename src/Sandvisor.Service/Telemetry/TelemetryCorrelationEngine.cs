@@ -349,7 +349,7 @@ internal static class TelemetryCorrelationEngine
                 ReadOnlySpan<char> sidSegment = afterUser.AsSpan(0, slash);
                 string rest = afterUser[(slash + 1)..];
                 trimmed = sidSegment.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase)
-                    ? @"HKU\" + afterUser
+                    ? @"HKCU\Software\Classes\" + rest
                     : @"HKCU\" + rest;
             }
             else
