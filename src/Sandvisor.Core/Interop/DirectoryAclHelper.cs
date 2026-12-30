@@ -323,7 +323,46 @@ public static class DirectoryAclHelper
 
         try
         {
-            EnsureSecureInstallDirectoryAncestors(fullPath);
+            string windowsTemp = NormalizePathWithoutTrailingSeparator(
+                Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp")));
+            string? parentDir = Path.GetDirectoryName(fullPath);
+            bool isDirectChildOfWindowsTemp = !string.IsNullOrEmpty(parentDir)
+                && string.Equals(
+                    NormalizePathWithoutTrailingSeparator(parentDir),
+                    windowsTemp,
+                    StringComparison.OrdinalIgnoreCase);
+
+            if (isDirectChildOfWindowsTemp)
+            {
+                // Verify C:\Windows and the volume root are local NTFS/ReFS with trusted install-ancestor
+                // ACLs, and confirm neither C:\Windows nor C:\Windows\Temp is a name-surrogate reparse point.
+                EnsureSecureInstallDirectoryAncestors(windowsTemp);
+                EnsureNoNameSurrogateReparsePointsInAncestors(fullPath);
+
+                // %WINDIR%\Temp is a shared system temp directory that on Windows Server / CI runners and
+                // some configured Windows hosts grants BUILTIN\Users Modify/FullControl. Verify it remains
+                // owned by a privileged trustee with a non-NULL, non-empty DACL, and require the direct
+                // child directory to carry a protected (non-inheriting) DACL below.
+                DirectorySecurity winTempSecurity = new DirectoryInfo(windowsTemp).GetAccessControl(
+                    AccessControlSections.Owner | AccessControlSections.Access);
+                if (winTempSecurity.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier winTempOwner
+                    || !IsPrivilegedInstallTrustee(winTempOwner))
+                {
+                    failureReason = $"System temp directory '{windowsTemp}' is not owned by SYSTEM, Administrators, or TrustedInstaller.";
+                    return false;
+                }
+
+                var winTempRawSd = new RawSecurityDescriptor(winTempSecurity.GetSecurityDescriptorBinaryForm(), 0);
+                if (winTempRawSd.DiscretionaryAcl is null || winTempRawSd.DiscretionaryAcl.Count == 0)
+                {
+                    failureReason = $"System temp directory '{windowsTemp}' has a NULL or empty discretionary ACL.";
+                    return false;
+                }
+            }
+            else
+            {
+                EnsureSecureInstallDirectoryAncestors(fullPath);
+            }
 
             var directoryInfo = new DirectoryInfo(fullPath);
             DirectorySecurity security = directoryInfo.GetAccessControl(
@@ -332,7 +371,8 @@ public static class DirectoryAclHelper
                 security,
                 fullPath,
                 requireAdminOnlyRead,
-                out failureReason);
+                out failureReason,
+                requireProtectedDacl: isDirectChildOfWindowsTemp);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException or IOException or PrivilegeNotHeldException)
         {
@@ -345,10 +385,17 @@ public static class DirectoryAclHelper
         DirectorySecurity security,
         string displayPath,
         bool requireAdminOnlyRead,
-        out string? failureReason)
+        out string? failureReason,
+        bool requireProtectedDacl = false)
     {
         ArgumentNullException.ThrowIfNull(security);
         failureReason = null;
+
+        if (requireProtectedDacl && !security.AreAccessRulesProtected)
+        {
+            failureReason = $"Directory '{displayPath}' does not have a protected (non-inheriting) discretionary ACL.";
+            return false;
+        }
 
         if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier ownerSid
             || !IsPrivilegedInstallTrustee(ownerSid))

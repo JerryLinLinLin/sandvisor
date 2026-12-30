@@ -2584,20 +2584,43 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.True(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(creatorOwnerInheritOnlySec, "creator-owner-io", requireAdminOnlyRead: false, out _));
         Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(creatorOwnerInheritOnlySec, "creator-owner-io", requireAdminOnlyRead: true, out _));
 
+        // Direct children of %WINDIR%\Temp require SE_DACL_PROTECTED (non-inheriting DACL).
+        DirectorySecurity unprotectedAdminSec = DirectoryAclHelper.CreateAdminSystemOnlyDirectorySecurity();
+        unprotectedAdminSec.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        unprotectedAdminSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(unprotectedAdminSec, "unprotected-admin", requireAdminOnlyRead: true, out _, requireProtectedDacl: true));
+        Assert.True(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(adminOnlySec, "protected-admin", requireAdminOnlyRead: true, out _, requireProtectedDacl: true));
+
         if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
         {
+            string winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+            Assert.False(DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(winTemp, requireAdminOnlyRead: false));
+
             string elevatedSfxDir = DirectoryAclHelper.CreateSecureAdminTempDirectory("Sandvisor-Sfx-AclTest");
+            string elevatedUnprotectedDir = Path.Combine(winTemp, $"Sandvisor-Sfx-Unprot-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(elevatedUnprotectedDir);
             try
             {
                 Assert.True(
                     DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(elevatedSfxDir, requireAdminOnlyRead: true, out string? elevFail),
                     $"Expected elevated Admin-only dir '{elevatedSfxDir}' to pass requireAdminOnlyRead: {elevFail}");
+                Assert.False(
+                    DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(elevatedUnprotectedDir, requireAdminOnlyRead: false),
+                    $"Expected unprotected child '{elevatedUnprotectedDir}' under Windows\\Temp to be rejected for non-admin writes.");
+                Assert.False(
+                    DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(elevatedUnprotectedDir, requireAdminOnlyRead: true),
+                    $"Expected unprotected child '{elevatedUnprotectedDir}' under Windows\\Temp to be rejected.");
             }
             finally
             {
                 if (Directory.Exists(elevatedSfxDir))
                 {
                     Directory.Delete(elevatedSfxDir, recursive: true);
+                }
+
+                if (Directory.Exists(elevatedUnprotectedDir))
+                {
+                    Directory.Delete(elevatedUnprotectedDir, recursive: true);
                 }
             }
         }
