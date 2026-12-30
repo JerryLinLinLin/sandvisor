@@ -663,6 +663,7 @@ public sealed partial class NeroReportEngine
             "The host_authoritative_score and host_authoritative_verdict are final and cannot be changed. ",
             "Cite ONLY finding_id strings that appear verbatim in the findings array. ",
             "Use plain, clear security terminology without internal codenames. ",
+            "Avoid virtualization jargon such as 'host machine' or 'guest VM' in user-facing prose; refer to the security assessment and the sandbox instead. ",
             "Write all prose strictly in ",
             targetLanguage,
             " and return a single JSON object with keys: ",

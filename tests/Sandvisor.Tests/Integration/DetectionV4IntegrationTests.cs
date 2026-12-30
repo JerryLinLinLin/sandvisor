@@ -2059,6 +2059,14 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         Assert.Contains("注入", etwHijackZh.BenignContext, StringComparison.Ordinal);
         Assert.Contains("跨进程内存写入", etwHijackZh.MaliciousContext, StringComparison.Ordinal);
 
+        // 7. Ordinal polarity confidence gives clear conviction for adjacent risky distributions while
+        //    preserving 0.0 confidence on uniform distributions and keeping p(mal)<=0.50 clamped >= 40.
+        (double riskyScore, double riskyConf) = JuliusScoringEngine.ComputeModelScoreAndConfidence(0.07, 0.17, 0.63, 0.13);
+        Assert.True(riskyScore >= JuliusScoringEngine.SuspiciousThreshold && riskyScore < 55.0);
+        Assert.True(riskyConf >= 0.35, $"Expected ordinal polarity confidence >= 0.35, got {riskyConf:F3}");
+        (_, double uniformConf) = JuliusScoringEngine.ComputeModelScoreAndConfidence(0.25, 0.25, 0.25, 0.25);
+        Assert.True(uniformConf < 0.001, $"Expected uniform confidence ~0, got {uniformConf:F3}");
+
         foreach (OpenRuleSet pack in BuiltInRulePackRegistry.AllRuleSets)
         {
             foreach (OpenRule rule in pack.Rules)

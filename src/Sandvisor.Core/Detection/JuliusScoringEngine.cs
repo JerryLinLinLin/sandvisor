@@ -310,7 +310,12 @@ public static class JuliusScoringEngine
             entropy -= p3 * Math.Log(p3);
         }
 
-        double confidence = Math.Clamp(1.0 - (entropy / Ln4), 0.0, 1.0);
+        double entropyConfidence = Math.Clamp(1.0 - (entropy / Ln4), 0.0, 1.0);
+        // Ordinal safe-vs-risky polarity confidence: splitting probability mass between adjacent
+        // safe classes (Benign/LowRisk) or adjacent risky classes (Suspicious/Malicious) still
+        // represents clear directional conviction (while uniform/split-across-boundary stays 0).
+        double polarityConfidence = 0.85 * Math.Abs((p0 + p1) - (p2 + p3));
+        double confidence = Math.Clamp(Math.Max(entropyConfidence, polarityConfidence), 0.0, 1.0);
         double safeScore = double.IsFinite(score) ? Math.Clamp(score, 0.0, 100.0) : ScoreWeightBenign;
         double safeConfidence = double.IsFinite(confidence) ? Math.Clamp(confidence, 0.0, 1.0) : 0.0;
         return (safeScore, safeConfidence);

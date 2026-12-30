@@ -179,6 +179,13 @@ internal sealed partial class SandboxDetectionPipeline
     private int _pendingBlockedNetworkCount;
     private int _pendingApiSuspiciousCount;
     private int _pendingSignalHighCriticalCount;
+    private int _sessionProcessCount;
+    private int _sessionFileMutationCount;
+    private int _sessionRegistryPersistenceCount;
+    private int _sessionNetworkExternalCount;
+    private int _sessionBlockedNetworkCount;
+    private int _sessionApiSuspiciousCount;
+    private int _sessionSignalHighCriticalCount;
     private int _pendingNewUntrustedOrLolBinProcesses;
     private int _pendingNewNonBrowserProcesses;
     private int _pendingNewExecutableDrops;
@@ -429,6 +436,13 @@ internal sealed partial class SandboxDetectionPipeline
             }
 
             ResetPendingSliceAccumulators();
+            _sessionProcessCount = 0;
+            _sessionFileMutationCount = 0;
+            _sessionRegistryPersistenceCount = 0;
+            _sessionNetworkExternalCount = 0;
+            _sessionBlockedNetworkCount = 0;
+            _sessionApiSuspiciousCount = 0;
+            _sessionSignalHighCriticalCount = 0;
             _sessionFindings.Clear();
             _sessionJuliusFindings.Clear();
             _backfillHistory.Clear();
@@ -1750,6 +1764,14 @@ internal sealed partial class SandboxDetectionPipeline
                 _backfillHistory.RemoveRange(0, _backfillHistory.Count - MaxRetainedBackfillSlices);
             }
 
+            _sessionProcessCount = checked(_sessionProcessCount + _pendingProcessCount);
+            _sessionFileMutationCount = checked(_sessionFileMutationCount + _pendingFileMutationCount);
+            _sessionRegistryPersistenceCount = checked(_sessionRegistryPersistenceCount + _pendingRegistryPersistenceCount);
+            _sessionNetworkExternalCount = checked(_sessionNetworkExternalCount + _pendingNetworkExternalCount);
+            _sessionBlockedNetworkCount = checked(_sessionBlockedNetworkCount + _pendingBlockedNetworkCount);
+            _sessionApiSuspiciousCount = checked(_sessionApiSuspiciousCount + _pendingApiSuspiciousCount);
+            _sessionSignalHighCriticalCount = checked(_sessionSignalHighCriticalCount + _pendingSignalHighCriticalCount);
+
             if (decision.ShouldInvokeDecisionModel
                 && !string.IsNullOrWhiteSpace(decision.ModelTriggerReason)
                 && activeProfile is not null)
@@ -1759,6 +1781,13 @@ internal sealed partial class SandboxDetectionPipeline
                     : BuildZone2UntrustedContextDigest(finalState.WorstClusterId);
                 JuliusSliceInput promptInput = sliceInput with
                 {
+                    ProcessCount = _sessionProcessCount,
+                    FileMutationCount = _sessionFileMutationCount,
+                    RegistryPersistenceCount = _sessionRegistryPersistenceCount,
+                    NetworkExternalCount = _sessionNetworkExternalCount,
+                    BlockedNetworkCount = _sessionBlockedNetworkCount,
+                    ApiSuspiciousCount = _sessionApiSuspiciousCount,
+                    SignalHighCriticalCount = _sessionSignalHighCriticalCount,
                     UntrustedContext = untrustedContext,
                     StrictRedaction = strictRedaction,
                 };
@@ -2880,6 +2909,18 @@ internal sealed partial class SandboxDetectionPipeline
                 break;
             }
 
+            case "file.read":
+            {
+                if (f.TryGetValue("path", out string? readPath)
+                    && !string.IsNullOrWhiteSpace(readPath)
+                    && IsSensitiveZone2ReadPath(readPath))
+                {
+                    AddBoundedUniqueZone2Item(_zone2NotableFiles, "read:" + readPath, maxChars: 136);
+                }
+
+                break;
+            }
+
             case "file.create":
             case "file.write":
             case "file.rename":
@@ -2991,6 +3032,22 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
     }
+
+    private static bool IsSensitiveZone2ReadPath(string path) =>
+        path.Contains(@"\.ssh\", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\.aws\", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\.kube\", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\Login Data", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\Local State", StringComparison.OrdinalIgnoreCase)
+        || path.Contains(@"\Cookies", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("password", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("wallet", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("seed_phrase", StringComparison.OrdinalIgnoreCase)
+        || path.Contains("recovery", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".kdbx", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".pem", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".ppk", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".ovpn", StringComparison.OrdinalIgnoreCase);
 
     private void AddBoundedUniqueZone2Item(List<string> bucket, string rawValue, int maxChars)
     {

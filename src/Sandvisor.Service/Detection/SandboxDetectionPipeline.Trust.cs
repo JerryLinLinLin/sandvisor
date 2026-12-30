@@ -283,6 +283,17 @@ internal sealed partial class SandboxDetectionPipeline
             return null;
         }
 
+        // Clean Microsoft OS/App binaries (e.g. Chromium sandbox brokers in msedge.exe) legitimately
+        // import token/thread APIs; never amplify generic findings solely from their static IAT.
+        if (trust.SignatureValid
+            && !trust.IsLolBin
+            && !trust.IsMixedTrustLineage
+            && trust.Anomalies == HostAuthenticodeAnomalies.None
+            && trust.TrustTier is ImageSignatureTrustTier.MicrosoftOs or ImageSignatureTrustTier.MicrosoftApp)
+        {
+            return null;
+        }
+
         StaticCapabilityProfile? profile = trust.StaticProfile;
         StaticCapabilityBits bits = trust.StaticCapabilityBits | (profile?.CapabilityBits ?? StaticCapabilityBits.None);
         StaticStructuralAnomalies flags = trust.StaticStructuralFlags | (profile?.StructuralFlags ?? StaticStructuralAnomalies.None);
