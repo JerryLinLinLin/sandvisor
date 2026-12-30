@@ -50,6 +50,7 @@ public static class IpcCommands
     public const string GetDetectionReport = IpcCommandNames.GetDetectionReport;
     public const string GenerateReport = IpcCommandNames.GenerateReport;
     public const string ListRulePacks = IpcCommandNames.ListRulePacks;
+    public const string GetRulePackPreview = IpcCommandNames.GetRulePackPreview;
     public const string ToggleRulePack = IpcCommandNames.ToggleRulePack;
     public const string ImportCustomRulePack = IpcCommandNames.ImportCustomRulePack;
     public const string DeleteCustomRulePack = IpcCommandNames.DeleteCustomRulePack;

@@ -1498,6 +1498,14 @@ public sealed class InspectorDetailViewModel
 
     public string? DetectionRuleLayer { get; init; }
 
+    public string? DetectionGroupTitle { get; init; }
+
+    public string? DetectionDescription { get; init; }
+
+    public string? DetectionBenignContext { get; init; }
+
+    public string? DetectionMaliciousContext { get; init; }
+
     public IReadOnlyList<string> DetectionAttckIds { get; init; } = [];
 
     public IReadOnlyList<string> DetectionEvidenceItems { get; init; } = [];
@@ -1506,13 +1514,31 @@ public sealed class InspectorDetailViewModel
 
     public bool HasDetectionRuleLayer => !string.IsNullOrWhiteSpace(DetectionRuleLayer);
 
+    public bool HasDetectionGroupTitle => !string.IsNullOrWhiteSpace(DetectionGroupTitle);
+
+    public bool HasDetectionDescription => !string.IsNullOrWhiteSpace(DetectionDescription);
+
+    public bool HasDetectionBenignContext => !string.IsNullOrWhiteSpace(DetectionBenignContext);
+
+    public bool HasDetectionMaliciousContext => !string.IsNullOrWhiteSpace(DetectionMaliciousContext);
+
+    public bool HasDetectionDescriptionAndContext => HasDetectionDescription
+        && (HasDetectionBenignContext || HasDetectionMaliciousContext);
+
+    public bool HasDetectionContextCard => HasDetectionDescription
+        || HasDetectionBenignContext
+        || HasDetectionMaliciousContext;
+
     public bool HasDetectionAttckIds => DetectionAttckIds.Count > 0;
 
-    public bool HasDetectionRuleMeta => HasDetectionRuleId || HasDetectionRuleLayer || HasDetectionAttckIds;
+    public bool HasDetectionRuleMeta => HasDetectionRuleId
+        || HasDetectionRuleLayer
+        || HasDetectionGroupTitle
+        || HasDetectionAttckIds;
 
     public bool HasDetectionEvidence => DetectionEvidenceItems.Count > 0;
 
-    public bool HasDetectionSection => HasDetectionRuleMeta || HasDetectionEvidence;
+    public bool HasDetectionSection => HasDetectionRuleMeta || HasDetectionContextCard || HasDetectionEvidence;
 
     public long? UnifiedSeq { get; init; }
 
@@ -1544,6 +1570,11 @@ public sealed class InspectorDetailViewModel
                 sb.Append(Loc.Instance.InspectorDetailRuleLayerLabel).Append(": ").AppendLine(DetectionRuleLayer);
             }
 
+            if (HasDetectionGroupTitle)
+            {
+                sb.Append(Loc.Instance.InspectorDetailGroupLabel).Append(": ").AppendLine(DetectionGroupTitle);
+            }
+
             if (HasDetectionRuleId)
             {
                 sb.Append(Loc.Instance.InspectorDetailRuleIdLabel).Append(": ").AppendLine(DetectionRuleId);
@@ -1552,6 +1583,21 @@ public sealed class InspectorDetailViewModel
             if (HasDetectionAttckIds)
             {
                 sb.Append(Loc.Instance.InspectorDetailAttckLabel).Append(": ").AppendLine(string.Join(", ", DetectionAttckIds));
+            }
+
+            if (HasDetectionDescription)
+            {
+                sb.AppendLine(DetectionDescription);
+            }
+
+            if (HasDetectionBenignContext)
+            {
+                sb.Append(Loc.Instance.InspectorDetailBenignContextLabel).Append(": ").AppendLine(DetectionBenignContext);
+            }
+
+            if (HasDetectionMaliciousContext)
+            {
+                sb.Append(Loc.Instance.InspectorDetailMaliciousContextLabel).Append(": ").AppendLine(DetectionMaliciousContext);
             }
 
             for (int i = 0; i < DetectionEvidenceItems.Count; i++)
@@ -2008,6 +2054,18 @@ public sealed partial class InspectorAnalysisDriverRow : ObservableObject
 
     public string RuleId => Driver.RuleId;
 
+    public string? GroupTitle => MatchedFinding?.GroupTitle;
+
+    public bool HasGroupTitle => !string.IsNullOrWhiteSpace(GroupTitle);
+
+    public string? BenignContext => MatchedFinding?.BenignContext;
+
+    public bool HasBenignContext => !string.IsNullOrWhiteSpace(BenignContext);
+
+    public string? MaliciousContext => MatchedFinding?.MaliciousContext;
+
+    public bool HasMaliciousContext => !string.IsNullOrWhiteSpace(MaliciousContext);
+
     public string LayerLabel => InspectorViewModel.FormatRuleLayerLabel(Driver.Layer);
 
     public string AttckId => MatchedFinding?.AttckIds is { Count: > 0 } ids ? ids[0] : string.Empty;
@@ -2183,6 +2241,18 @@ public sealed partial class InspectorReportFindingRow : ObservableObject
     public string Title => Finding.Title;
 
     public string Detail => string.IsNullOrWhiteSpace(Finding.Detail) ? Finding.RuleId : Finding.Detail;
+
+    public string? GroupTitle => Finding.GroupTitle;
+
+    public bool HasGroupTitle => !string.IsNullOrWhiteSpace(GroupTitle);
+
+    public string? BenignContext => Finding.BenignContext;
+
+    public bool HasBenignContext => !string.IsNullOrWhiteSpace(BenignContext);
+
+    public string? MaliciousContext => Finding.MaliciousContext;
+
+    public bool HasMaliciousContext => !string.IsNullOrWhiteSpace(MaliciousContext);
 
     public bool HasCount => Finding.Occurrences > 1;
 

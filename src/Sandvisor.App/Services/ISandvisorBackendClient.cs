@@ -211,6 +211,19 @@ public interface ISandvisorBackendClient
             cancellationToken);
     }
 
+    Task<IpcResponse> GetRulePackPreviewAsync(
+        string packId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(packId);
+        return SendAsync(
+            new IpcRequest(
+                Guid.NewGuid().ToString("N"),
+                IpcCommands.GetRulePackPreview,
+                RulePackPreview: new GetRulePackPreviewRequest(packId)),
+            cancellationToken);
+    }
+
     Task<IpcResponse> ToggleRulePackAsync(
         ToggleRulePackRequest request,
         CancellationToken cancellationToken = default)
