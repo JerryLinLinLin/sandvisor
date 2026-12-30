@@ -425,13 +425,20 @@ internal sealed class GuestImageSignatureWorker : IDisposable
 
         using (handle)
         {
+            // Restrict the metadata-keyed static file cache strictly to admin-protected OS/Program Files
+            // roots so an unprivileged guest process can never poison cached Authenticode/Tag 12 results
+            // in writable directories (e.g. C:\Temp) via in-place overwrite + SetFileTime.
+            bool allowStaticCache = IsProtectedStaticCachePath(normalizedCachePath);
             var cacheKey = new StaticFileCacheKey(normalizedCachePath, fileLength, lastWriteTicks);
-            lock (_queueLock)
+            if (allowStaticCache)
             {
-                if (_staticFileCache.TryGetValue(cacheKey, out CachedStaticInspection cached))
+                lock (_queueLock)
                 {
-                    staticHints = cached.StaticHints;
-                    return cached.Inspection;
+                    if (_staticFileCache.TryGetValue(cacheKey, out CachedStaticInspection cached))
+                    {
+                        staticHints = cached.StaticHints;
+                        return cached.Inspection;
+                    }
                 }
             }
 
@@ -464,19 +471,65 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                     knownLength: fileLength,
                     existingMarker: inspected.VersionProfile.Marker);
 
-                lock (_queueLock)
+                if (allowStaticCache)
                 {
-                    if (_staticFileCache.Count >= MaxStaticFileCacheEntries)
+                    lock (_queueLock)
                     {
-                        _staticFileCache.Clear();
-                    }
+                        if (_staticFileCache.Count >= MaxStaticFileCacheEntries)
+                        {
+                            _staticFileCache.Clear();
+                        }
 
-                    _staticFileCache[cacheKey] = new CachedStaticInspection(inspected, staticHints);
+                        _staticFileCache[cacheKey] = new CachedStaticInspection(inspected, staticHints);
+                    }
                 }
             }
 
             return inspected;
         }
+    }
+
+    private static readonly string s_cacheWinDirPrefix = BuildAnchoredCacheRoot(
+        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        @"C:\WINDOWS\");
+
+    private static readonly string s_cachePf64Prefix = BuildAnchoredCacheRoot(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        @"C:\PROGRAM FILES\");
+
+    private static readonly string s_cachePf86Prefix = BuildAnchoredCacheRoot(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+        @"C:\PROGRAM FILES (X86)\");
+
+    private static string BuildAnchoredCacheRoot(string? envDir, string fallback)
+    {
+        string raw = string.IsNullOrWhiteSpace(envDir) ? fallback : envDir.Trim();
+        raw = raw.Replace('/', '\\').TrimEnd('\\').ToUpperInvariant();
+        return raw.Length == 0 ? fallback : string.Concat(raw, @"\");
+    }
+
+    private static bool IsProtectedStaticCachePath(string normalizedUpperPath)
+    {
+        if (string.IsNullOrWhiteSpace(normalizedUpperPath)
+            || normalizedUpperPath.Contains(@"\..\", StringComparison.Ordinal)
+            || normalizedUpperPath.EndsWith(@"\..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Exclude user-writable subdirectories inside %SystemRoot% (e.g. C:\Windows\Temp, Tasks, Tracing).
+        if (normalizedUpperPath.StartsWith(s_cacheWinDirPrefix, StringComparison.Ordinal))
+        {
+            string rel = normalizedUpperPath[s_cacheWinDirPrefix.Length..];
+            return rel.StartsWith(@"SYSTEM32\", StringComparison.Ordinal)
+                || rel.StartsWith(@"SYSWOW64\", StringComparison.Ordinal)
+                || rel.StartsWith(@"WINSXS\", StringComparison.Ordinal)
+                || rel.StartsWith(@"MICROSOFT.NET\", StringComparison.Ordinal)
+                || rel.StartsWith(@"ASSEMBLY\", StringComparison.Ordinal);
+        }
+
+        return normalizedUpperPath.StartsWith(s_cachePf64Prefix, StringComparison.Ordinal)
+            || normalizedUpperPath.StartsWith(s_cachePf86Prefix, StringComparison.Ordinal);
     }
 
     private static unsafe bool TryOpenPinnedDiskFileHandle(
@@ -506,6 +559,16 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         string win32Path;
         if (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
+            // Require a local drive letter immediately after \\?\ so \\?\UNC\... and
+            // \\?\GLOBALROOT\Device\NamedPipe\... can never stall SysImageSigWorker.
+            if (trimmed.Length < 7
+                || !char.IsAsciiLetter(trimmed[4])
+                || trimmed[5] != ':'
+                || trimmed[6] != '\\')
+            {
+                return false;
+            }
+
             win32Path = trimmed;
             normalizedCachePath = trimmed[4..].ToUpperInvariant();
         }

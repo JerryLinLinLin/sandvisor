@@ -39,7 +39,11 @@ internal sealed record OpenFileRate(
     internal RateBand ToBand(int index) =>
         new(index, ActivityClass, Tier, Count, WithinMilliseconds * TimeSpan.TicksPerMillisecond);
 
-    internal static OpenFileRate Parse(JsonElement item)
+    internal const int MaxCustomCount = 1_024;
+    internal const int MaxCustomTracks = 16;
+    internal const int MaxCustomPatternChars = 256;
+
+    internal static OpenFileRate Parse(JsonElement item, bool isBuiltIn, ref int budget)
     {
         ObjectFields(
             item,
@@ -55,14 +59,19 @@ internal sealed record OpenFileRate(
         bool excludeCreatedInSession = item.TryGetProperty("excludeCreatedInSession", out JsonElement excludeEl)
             && excludeEl.GetBoolean();
 
+        int maxPrefixChars = isBuiltIn ? MaxInlinePrefixChars : Math.Min(MaxInlinePrefixChars, MaxCustomPatternChars);
         (string? pathPrefixesList, string[]? inlinePathPrefixes) = ReadOptionalFilterList(
             item,
             "pathPrefixes",
-            MaxInlinePrefixChars);
+            maxPrefixChars);
         (string? benignSuffixesList, string[]? inlineBenignSuffixes) = ReadOptionalFilterList(
             item,
             "benignSuffixes",
             MaxInlineSuffixChars);
+
+        int filterCharge = (inlinePathPrefixes?.Length ?? 0) + (inlineBenignSuffixes?.Length ?? 0) + 1;
+        budget -= filterCharge;
+        Require(budget >= 0, "Rule fileRate predicates exceed expression budget.");
 
         var rate = new OpenFileRate(
             Text(Required(item, "activity"), 16),
@@ -75,10 +84,11 @@ internal sealed record OpenFileRate(
             benignSuffixesList,
             inlinePathPrefixes,
             inlineBenignSuffixes);
+        int maxAllowedCount = isBuiltIn ? 1_000_000 : MaxCustomCount;
         Require(
             s_activities.Contains(rate.Activity)
             && rate.Tier is >= 0 and <= 255
-            && rate.Count is >= 1 and <= 1_000_000
+            && rate.Count >= 1 && rate.Count <= maxAllowedCount
             && rate.WithinMilliseconds is >= 1 and <= 86_400_000,
             "Invalid file rate band.");
         return rate;
@@ -158,16 +168,22 @@ internal sealed record OpenFileRate(
     }
 }
 
-internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks)
+internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks, int createObserveCost, int perTrackPatternCost)
 {
+    internal int CreateObserveCost { get; } = createObserveCost;
+
+    internal int PerTrackPatternCost { get; } = perTrackPatternCost;
+
     internal OpenFileRateSession Start() => new(new FileRateState(tracks, maxActors: 2_000));
 
-    internal static OpenFileRatePlan? Compile(Document document)
+    internal static OpenFileRatePlan? Compile(Document document, AstaRuleLayer layer)
     {
+        bool isCustom = layer == AstaRuleLayer.Custom;
         var tiers = new HashSet<(string GroupKey, string Activity, int Tier)>(new TrackTierComparer());
         var trackMembers = new Dictionary<(string GroupKey, string Activity), List<(OpenRuleSet.Rule Rule, OpenFileRate Rate)>>(
             new TrackKeyComparer());
         var validatedExtLists = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        int customPatternBudget = 512;
 
         foreach (OpenRuleSet.Rule rule in document.Rules)
         {
@@ -226,7 +242,14 @@ internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks)
             return null;
         }
 
+        if (isCustom && trackMembers.Count > OpenFileRate.MaxCustomTracks)
+        {
+            throw new InvalidDataException("Custom rule packs exceed the maximum number of fileRate tracks.");
+        }
+
         var compiledTracks = new List<FileRateTrackSpec>(trackMembers.Count);
+        int createObserveCost = 0;
+        int totalTrackPatternCost = 0;
         foreach (List<(OpenRuleSet.Rule Rule, OpenFileRate Rate)> members in trackMembers.Values)
         {
             OpenFileRate exemplar = members[0].Rate;
@@ -262,15 +285,42 @@ internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks)
                 continue;
             }
 
+            string[]? rawPrefixes = exemplar.PathPrefixesList is not null
+                ? document.Lists[exemplar.PathPrefixesList]
+                : exemplar.InlinePathPrefixes;
+            string[]? rawSuffixes = exemplar.BenignSuffixesList is not null
+                ? document.Lists[exemplar.BenignSuffixesList]
+                : exemplar.InlineBenignSuffixes;
+
+            if (isCustom && rawPrefixes is not null)
+            {
+                for (int p = 0; p < rawPrefixes.Length; p++)
+                {
+                    Require(
+                        rawPrefixes[p].Length <= OpenFileRate.MaxCustomPatternChars,
+                        "Custom fileRate pathPrefixes pattern exceeds maximum length.");
+                }
+
+                customPatternBudget -= rawPrefixes.Length;
+                Require(customPatternBudget >= 0, "Custom fileRate pathPrefixes exceed pattern budget.");
+            }
+
+            if (isCustom && rawSuffixes is not null)
+            {
+                customPatternBudget -= rawSuffixes.Length;
+                Require(customPatternBudget >= 0, "Custom fileRate benignSuffixes exceed pattern budget.");
+            }
+
+            int trackCost = 1 + (rawPrefixes?.Length ?? 0) + (rawSuffixes?.Length ?? 0);
+            totalTrackPatternCost += trackCost;
+            if (exemplar.ExcludeCreatedInSession)
+            {
+                createObserveCost += Math.Max(1, 1 + (rawPrefixes?.Length ?? 0));
+            }
+
             HashSet<string> extensions = validatedExtLists[exemplar.Extensions];
-            Func<string, bool>? pathPrefixMatcher = BuildPathPrefixMatcher(
-                exemplar.PathPrefixesList is not null
-                    ? document.Lists[exemplar.PathPrefixesList]
-                    : exemplar.InlinePathPrefixes);
-            Func<string, bool>? benignSuffixMatcher = BuildBenignSuffixMatcher(
-                exemplar.BenignSuffixesList is not null
-                    ? document.Lists[exemplar.BenignSuffixesList]
-                    : exemplar.InlineBenignSuffixes);
+            Func<string, bool>? pathPrefixMatcher = BuildPathPrefixMatcher(rawPrefixes);
+            Func<string, bool>? benignSuffixMatcher = BuildBenignSuffixMatcher(rawSuffixes);
 
             compiledTracks.Add(new FileRateTrackSpec(
                 ActivityClass: exemplar.ActivityClass,
@@ -281,7 +331,10 @@ internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks)
                 HasBenignSuffix: benignSuffixMatcher));
         }
 
-        return compiledTracks.Count == 0 ? null : new OpenFileRatePlan([.. compiledTracks]);
+        int perTrackCost = compiledTracks.Count > 0 ? Math.Max(1, totalTrackPatternCost / compiledTracks.Count) : 1;
+        return compiledTracks.Count == 0
+            ? null
+            : new OpenFileRatePlan([.. compiledTracks], createObserveCost, perTrackCost);
     }
 
     private static bool SameTrackConfig(OpenFileRate left, OpenFileRate right) =>

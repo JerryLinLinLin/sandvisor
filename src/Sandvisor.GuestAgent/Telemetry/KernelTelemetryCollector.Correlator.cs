@@ -359,13 +359,111 @@ public sealed partial class KernelTelemetryCollector
         "PsmApp",
     };
 
-    private static readonly string[] s_builtinPowerShellModuleDirMarkers =
-    [
-        @"\Windows\System32\WindowsPowerShell\v1.0\Modules\",
-        @"\Windows\SysWOW64\WindowsPowerShell\v1.0\Modules\",
-        @"\Program Files\WindowsPowerShell\Modules\",
-        @"\Program Files\PowerShell\",
-    ];
+    private static readonly string s_anchoredWindowsDirPrefix = BuildAnchoredDirectoryPrefix(
+        Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        @"C:\Windows\");
+
+    private static readonly string s_anchoredSystem32Prefix = string.Concat(s_anchoredWindowsDirPrefix, @"System32\");
+    private static readonly string s_anchoredSysWow64Prefix = string.Concat(s_anchoredWindowsDirPrefix, @"SysWOW64\");
+    private static readonly string s_anchoredWinSxSPrefix = string.Concat(s_anchoredWindowsDirPrefix, @"WinSxS\");
+
+    private static readonly string[] s_anchoredBuiltinPowerShellModulePrefixes = BuildAnchoredPowerShellModulePrefixes();
+
+    private static string BuildAnchoredDirectoryPrefix(string? envDir, string fallback)
+    {
+        string raw = string.IsNullOrWhiteSpace(envDir) ? fallback : envDir.Trim();
+        raw = raw.Replace('/', '\\').TrimEnd('\\');
+        return raw.Length == 0 ? fallback : string.Concat(raw, @"\");
+    }
+
+    private static string[] BuildAnchoredPowerShellModulePrefixes()
+    {
+        string winDir = BuildAnchoredDirectoryPrefix(
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            @"C:\Windows\");
+        string pf64 = BuildAnchoredDirectoryPrefix(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            @"C:\Program Files\");
+        string pf86 = BuildAnchoredDirectoryPrefix(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            @"C:\Program Files (x86)\");
+
+        return
+        [
+            string.Concat(winDir, @"System32\WindowsPowerShell\v1.0\Modules\"),
+            string.Concat(winDir, @"SysWOW64\WindowsPowerShell\v1.0\Modules\"),
+            string.Concat(pf64, @"WindowsPowerShell\Modules\"),
+            string.Concat(pf86, @"WindowsPowerShell\Modules\"),
+            string.Concat(pf64, @"PowerShell\"),
+            string.Concat(pf86, @"PowerShell\"),
+        ];
+    }
+
+    private static bool TryNormalizeAnchoredLocalPath(string? rawPath, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string path = rawPath.Trim().Trim('"').Replace('/', '\\');
+        while (path.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || path.StartsWith(@"\??\", StringComparison.Ordinal))
+        {
+            path = path[4..];
+        }
+
+        if (path.Length < 4
+            || !char.IsAsciiLetter(path[0])
+            || path[1] != ':'
+            || path[2] != '\\')
+        {
+            return false;
+        }
+
+        // Reject dot-dot traversal segments so "C:\Windows\System32\..\..\Temp\evil.dll"
+        // can never match an anchored OS directory check.
+        if (path.Contains(@"\..\", StringComparison.Ordinal)
+            || path.EndsWith(@"\..", StringComparison.Ordinal)
+            || path.Contains(@"\.\", StringComparison.Ordinal))
+        {
+            try
+            {
+                path = Path.GetFullPath(path);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return false;
+            }
+        }
+
+        normalized = path;
+        return true;
+    }
+
+    internal static bool IsUnderAnchoredWindowsSystemDirectory(string? rawPath)
+    {
+        if (!TryNormalizeAnchoredLocalPath(rawPath, out string path))
+        {
+            return false;
+        }
+
+        return path.StartsWith(s_anchoredSystem32Prefix, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(s_anchoredSysWow64Prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsUnderAnchoredOsModuleDirectory(string? rawPath)
+    {
+        if (!TryNormalizeAnchoredLocalPath(rawPath, out string path))
+        {
+            return false;
+        }
+
+        return path.StartsWith(s_anchoredSystem32Prefix, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(s_anchoredSysWow64Prefix, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(s_anchoredWinSxSPrefix, StringComparison.OrdinalIgnoreCase);
+    }
 
     private static readonly string[] s_foreignVmPipePrefixes =
     [
@@ -2509,9 +2607,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string stem = Path.GetFileNameWithoutExtension(fileName);
-        bool isUnderWindowsSystemDir =
-            normalizedPath.Contains(@"\Windows\System32\", StringComparison.OrdinalIgnoreCase)
-            || normalizedPath.Contains(@"\Windows\SysWOW64\", StringComparison.OrdinalIgnoreCase);
+        bool isUnderWindowsSystemDir = IsUnderAnchoredWindowsSystemDirectory(normalizedPath);
         bool isSensitiveWatchedDll = !isKernelDriver && s_sensitiveWatchedDllStems.Contains(stem);
 
         // Skip OS-verified Microsoft/Windows signed DLLs under System32/SysWOW64 EXCEPT the ~25 sensitive watched DLLs.
@@ -2570,8 +2666,7 @@ public sealed partial class KernelTelemetryCollector
 
         // Enqueue non-OS SignatureLevel 0/1 DLLs & non-Windows .sys kernel drivers into GuestImageSignatureWorker
         // with ImageKind = LoadedModule / KernelDriver for Tag 12 static hints + Host Authenticode verification.
-        bool isOsModuleDir = isUnderWindowsSystemDir
-            || normalizedPath.Contains(@"\Windows\WinSxS\", StringComparison.OrdinalIgnoreCase);
+        bool isOsModuleDir = IsUnderAnchoredOsModuleDirectory(normalizedPath);
         bool isSysDriver = isKernelDriver || fileName.EndsWith(".sys", StringComparison.OrdinalIgnoreCase);
         bool shouldInspectSignature = isSysDriver
             ? (signatureLevel < 12 || !isUnderWindowsSystemDir)
@@ -3237,15 +3332,14 @@ public sealed partial class KernelTelemetryCollector
 
     private static bool IsBuiltinPowerShellModulePath(string? rawPath)
     {
-        if (string.IsNullOrWhiteSpace(rawPath))
+        if (!TryNormalizeAnchoredLocalPath(rawPath, out string path))
         {
             return false;
         }
 
-        string path = rawPath.Trim();
-        for (int i = 0; i < s_builtinPowerShellModuleDirMarkers.Length; i++)
+        for (int i = 0; i < s_anchoredBuiltinPowerShellModulePrefixes.Length; i++)
         {
-            if (path.Contains(s_builtinPowerShellModuleDirMarkers[i], StringComparison.OrdinalIgnoreCase))
+            if (path.StartsWith(s_anchoredBuiltinPowerShellModulePrefixes[i], StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -3319,7 +3413,9 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        string compacted = CompactScriptCommentsAndWhitespace(decodedText);
+        bool isPowerShellAmsi = string.IsNullOrWhiteSpace(appName)
+            || appName.Contains("PowerShell", StringComparison.OrdinalIgnoreCase);
+        string compacted = CompactScriptCommentsAndWhitespace(decodedText, stripPowerShellComments: isPowerShellAmsi);
         if (compacted.Length == 0)
         {
             return;
@@ -3407,21 +3503,46 @@ public sealed partial class KernelTelemetryCollector
                 $"[AMSI_PE_BUFFER] App={appName}, OriginalSize={originalSize}, Sha256={hashHex}");
         }
 
+        // UTF-16LE BOM check first.
+        if (contentBytes.Length >= 2 && contentBytes[0] == 0xFF && contentBytes[1] == 0xFE && (contentBytes.Length & 1) == 0)
+        {
+            return Encoding.Unicode.GetString(contentBytes[2..]).TrimEnd('\0');
+        }
+
         // PowerShell, VBScript, JScript, and Office VBA pass UTF-16LE buffers to AmsiScanString.
+        // Inspect multi-window samples (head + middle + tail) rather than only the first 128 bytes so
+        // a 40-char non-ASCII BMP prefix cannot trick UTF-16LE detection into corrupting ASCII payload
+        // into NUL-interleaved UTF-8. Valid UTF-8 text never contains embedded NUL bytes.
         if (contentBytes.Length >= 4 && (contentBytes.Length & 1) == 0)
         {
-            int probeLen = Math.Min(contentBytes.Length, 128);
+            int totalPairs = 0;
             int oddZeros = 0;
-            int pairs = probeLen / 2;
-            for (int i = 1; i < probeLen; i += 2)
+            int evenZeros = 0;
+            CountUtf16ZeroBytesWindow(contentBytes, 0, Math.Min(contentBytes.Length, 2048), ref totalPairs, ref oddZeros, ref evenZeros);
+            if (contentBytes.Length > 2048)
             {
-                if (contentBytes[i] == 0)
+                int midStart = ((contentBytes.Length / 2) - 1024) & ~1;
+                if (midStart >= 2048)
                 {
-                    oddZeros++;
+                    CountUtf16ZeroBytesWindow(contentBytes, midStart, Math.Min(2048, contentBytes.Length - midStart), ref totalPairs, ref oddZeros, ref evenZeros);
                 }
+
+                int tailStart = Math.Max(2048, (contentBytes.Length - 2048) & ~1);
+                CountUtf16ZeroBytesWindow(contentBytes, tailStart, contentBytes.Length - tailStart, ref totalPairs, ref oddZeros, ref evenZeros);
             }
 
-            if (oddZeros * 10 >= pairs * 4)
+            bool isKnownUtf16ScriptHost = !string.IsNullOrWhiteSpace(appName)
+                && (appName.Contains("PowerShell", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("VBScript", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("JScript", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("Office", StringComparison.OrdinalIgnoreCase)
+                    || appName.Contains("VBA", StringComparison.OrdinalIgnoreCase));
+
+            bool looksUtf16Le = (oddZeros > 0 && evenZeros == 0)
+                || (totalPairs > 0 && oddZeros * 10 >= totalPairs * 4 && oddZeros > evenZeros * 2)
+                || (isKnownUtf16ScriptHost && oddZeros >= 2 && oddZeros > evenZeros * 2);
+
+            if (looksUtf16Le)
             {
                 return Encoding.Unicode.GetString(contentBytes).TrimEnd('\0');
             }
@@ -3430,27 +3551,53 @@ public sealed partial class KernelTelemetryCollector
         return Encoding.UTF8.GetString(contentBytes).TrimEnd('\0');
     }
 
-    internal static string CompactScriptCommentsAndWhitespace(string raw)
+    private static void CountUtf16ZeroBytesWindow(
+        ReadOnlySpan<byte> bytes,
+        int offset,
+        int length,
+        ref int totalPairs,
+        ref int oddZeros,
+        ref int evenZeros)
+    {
+        int end = Math.Min(bytes.Length, offset + (length & ~1));
+        for (int i = offset; i + 1 < end; i += 2)
+        {
+            totalPairs++;
+            if (bytes[i] == 0)
+            {
+                evenZeros++;
+            }
+
+            if (bytes[i + 1] == 0)
+            {
+                oddZeros++;
+            }
+        }
+    }
+
+    internal static string CompactScriptCommentsAndWhitespace(string raw, bool stripPowerShellComments = true)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
             return string.Empty;
         }
 
-        // Strip PowerShell block comments <# ... #> first to neutralize comment-padding evasion.
-        string withoutBlockComments = StripPowerShellBlockComments(raw);
-        var sb = new StringBuilder(Math.Min(withoutBlockComments.Length, 65_536));
+        string cleaned = stripPowerShellComments
+            ? StripPowerShellCommentsLexical(raw)
+            : StripNullCharsOnly(raw);
+
+        var sb = new StringBuilder(Math.Min(cleaned.Length, 65_536));
         int pos = 0;
-        int len = withoutBlockComments.Length;
+        int len = cleaned.Length;
 
         while (pos < len)
         {
-            int lineEnd = withoutBlockComments.IndexOf('\n', pos);
+            int lineEnd = cleaned.IndexOf('\n', pos);
             int sliceEnd = lineEnd >= 0 ? lineEnd : len;
-            ReadOnlySpan<char> line = withoutBlockComments.AsSpan(pos, sliceEnd - pos).Trim();
+            ReadOnlySpan<char> line = cleaned.AsSpan(pos, sliceEnd - pos).Trim();
             pos = lineEnd >= 0 ? lineEnd + 1 : len;
 
-            if (line.IsEmpty || line[0] == '#')
+            if (line.IsEmpty)
             {
                 continue;
             }
@@ -3464,6 +3611,11 @@ public sealed partial class KernelTelemetryCollector
             for (int i = 0; i < line.Length; i++)
             {
                 char c = line[i];
+                if (c == '\0')
+                {
+                    continue;
+                }
+
                 if (c is ' ' or '\t' or '\r')
                 {
                     if (!prevSpace)
@@ -3483,22 +3635,84 @@ public sealed partial class KernelTelemetryCollector
         return sb.ToString();
     }
 
-    private static string StripPowerShellBlockComments(string input)
+    private static string StripNullCharsOnly(string input)
     {
-        if (input.IndexOf("<#", StringComparison.Ordinal) < 0)
+        if (input.IndexOf('\0') < 0)
         {
             return input;
         }
 
         var sb = new StringBuilder(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (input[i] != '\0')
+            {
+                sb.Append(input[i]);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Single-pass PowerShell-aware lexer that strips <c>&lt;# ... #&gt;</c> block comments and
+    /// <c># ...</c> single-line/inline comments strictly outside single-quoted strings,
+    /// double-quoted strings, and here-strings (<c>@'...'@</c>, <c>@"..."@</c>), while handling
+    /// unquoted backtick escapes and preserving executable <c>$(...)</c> content inside strings.
+    /// </summary>
+    private static string StripPowerShellCommentsLexical(string input)
+    {
+        var sb = new StringBuilder(input.Length);
         int i = 0;
         int len = input.Length;
         bool inSingleQuote = false;
         bool inDoubleQuote = false;
+        bool inSingleHereString = false;
+        bool inDoubleHereString = false;
+        bool atLineStart = true;
 
         while (i < len)
         {
             char c = input[i];
+            if (c == '\0')
+            {
+                i++;
+                continue;
+            }
+
+            if (inSingleHereString)
+            {
+                if (atLineStart && c == '\'' && i + 1 < len && input[i + 1] == '@')
+                {
+                    sb.Append("'@");
+                    i += 2;
+                    inSingleHereString = false;
+                    atLineStart = false;
+                    continue;
+                }
+
+                sb.Append(c);
+                atLineStart = c == '\n';
+                i++;
+                continue;
+            }
+
+            if (inDoubleHereString)
+            {
+                if (atLineStart && c == '"' && i + 1 < len && input[i + 1] == '@')
+                {
+                    sb.Append("\"@");
+                    i += 2;
+                    inDoubleHereString = false;
+                    atLineStart = false;
+                    continue;
+                }
+
+                sb.Append(c);
+                atLineStart = c == '\n';
+                i++;
+                continue;
+            }
 
             if (inSingleQuote)
             {
@@ -3509,12 +3723,14 @@ public sealed partial class KernelTelemetryCollector
                     {
                         sb.Append('\'');
                         i += 2;
+                        atLineStart = false;
                         continue;
                     }
 
                     inSingleQuote = false;
                 }
 
+                atLineStart = c == '\n';
                 i++;
                 continue;
             }
@@ -3524,24 +3740,83 @@ public sealed partial class KernelTelemetryCollector
                 sb.Append(c);
                 if (c == '`' && i + 1 < len)
                 {
-                    sb.Append(input[i + 1]);
+                    char escaped = input[i + 1];
+                    if (escaped != '\0')
+                    {
+                        sb.Append(escaped);
+                    }
+
+                    atLineStart = escaped == '\n';
                     i += 2;
                     continue;
                 }
 
                 if (c == '"')
                 {
+                    if (i + 1 < len && input[i + 1] == '"')
+                    {
+                        sb.Append('"');
+                        i += 2;
+                        atLineStart = false;
+                        continue;
+                    }
+
                     inDoubleQuote = false;
                 }
 
+                atLineStart = c == '\n';
                 i++;
                 continue;
+            }
+
+            // Unquoted backtick escape (e.g. Write-Output `" or Write-Output `') must NOT open a string.
+            if (c == '`' && i + 1 < len)
+            {
+                sb.Append(c);
+                char escaped = input[i + 1];
+                if (escaped != '\0')
+                {
+                    sb.Append(escaped);
+                }
+
+                atLineStart = escaped == '\n';
+                i += 2;
+                continue;
+            }
+
+            // Here-string start: @' or @" followed only by optional spaces/tabs and a newline.
+            if (c == '@' && i + 1 < len && (input[i + 1] is '\'' or '"'))
+            {
+                char quote = input[i + 1];
+                int look = i + 2;
+                while (look < len && (input[look] is ' ' or '\t' or '\r'))
+                {
+                    look++;
+                }
+
+                if (look < len && input[look] == '\n')
+                {
+                    sb.Append(input, i, look - i + 1);
+                    i = look + 1;
+                    if (quote == '\'')
+                    {
+                        inSingleHereString = true;
+                    }
+                    else
+                    {
+                        inDoubleHereString = true;
+                    }
+
+                    atLineStart = true;
+                    continue;
+                }
             }
 
             if (c == '\'')
             {
                 inSingleQuote = true;
                 sb.Append(c);
+                atLineStart = false;
                 i++;
                 continue;
             }
@@ -3550,25 +3825,12 @@ public sealed partial class KernelTelemetryCollector
             {
                 inDoubleQuote = true;
                 sb.Append(c);
+                atLineStart = false;
                 i++;
                 continue;
             }
 
-            // Single-line comment '#' consumes to end of line so "# <#" never opens a block comment.
-            if (c == '#')
-            {
-                int lineEnd = input.IndexOf('\n', i);
-                if (lineEnd < 0)
-                {
-                    sb.Append(input, i, len - i);
-                    break;
-                }
-
-                sb.Append(input, i, lineEnd - i + 1);
-                i = lineEnd + 1;
-                continue;
-            }
-
+            // Unquoted block comment <# ... #>
             if (c == '<' && i + 1 < len && input[i + 1] == '#')
             {
                 int closeIdx = input.IndexOf("#>", i + 2, StringComparison.Ordinal);
@@ -3579,11 +3841,30 @@ public sealed partial class KernelTelemetryCollector
                     break;
                 }
 
+                sb.Append(' ');
                 i = closeIdx + 2;
+                atLineStart = false;
+                continue;
+            }
+
+            // Unquoted single-line or inline comment '# ...' -> strip to end of line
+            // (neutralizes both full-line and inline 17 KiB comment-padding evasion).
+            if (c == '#')
+            {
+                int lineEnd = input.IndexOf('\n', i);
+                if (lineEnd < 0)
+                {
+                    break;
+                }
+
+                sb.Append('\n');
+                i = lineEnd + 1;
+                atLineStart = true;
                 continue;
             }
 
             sb.Append(c);
+            atLineStart = c == '\n';
             i++;
         }
 

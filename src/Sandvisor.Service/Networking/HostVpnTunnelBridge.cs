@@ -1332,6 +1332,11 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
         }
 
         bool isTcpDnsPort = isDnsQuery || targetPort == StandardDnsPort || targetPort == _dnsPortOverride;
+        // Only trust DNS answers from an authorized VPN DNS resolver (never from arbitrary public port-53 peers)
+        // when indexing IP->domain mappings into _dnsResolutionTable, preventing HostVerified domain spoofing.
+        bool isTrustedTcpDnsResolver = isDnsQuery
+            || ((targetPort == StandardDnsPort || targetPort == _dnsPortOverride)
+                && policy.IsAllowedDnsAddress(targetIp));
         string? initialDomain = ResolveInitialDomainName(request.DomainName, targetIp);
 
         // IPv6 leak guard & IPv4 presence check.
@@ -1445,7 +1450,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
             using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(bridgeToken);
             Task streamToSocket = RelayMuxToTcpSocketAsync(muxStream, outboundSocket, relayCts, telemetryState);
-            Task socketToStream = RelayTcpSocketToMuxAsync(outboundSocket, muxStream, relayCts, isTcpDnsPort);
+            Task socketToStream = RelayTcpSocketToMuxAsync(outboundSocket, muxStream, relayCts, isTrustedTcpDnsResolver);
 
             await Task.WhenAll(streamToSocket, socketToStream).ConfigureAwait(false);
         }
@@ -1808,6 +1813,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     out IPAddress reportedSourceIp,
                     out ushort reportedSourcePort);
 
+                bool isTrustedDirectDns = false;
                 if (!wasVirtualDnsRewrite && !_allowLoopbackForTests)
                 {
                     (_, VpnEgressAccessPolicy currentPolicy) = GetOrRefreshAdapterState();
@@ -1831,9 +1837,13 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                         // Non-DNS ports (e.g. QUIC/443, DoQ/853) remain unaffected.
                         continue;
                     }
+
+                    isTrustedDirectDns = isDnsPort && isAllowedDnsIp && hasActiveDirect;
                 }
 
-                if (wasVirtualDnsRewrite || sourcePort == StandardDnsPort || sourcePort == _dnsPortOverride)
+                if (wasVirtualDnsRewrite
+                    || isTrustedDirectDns
+                    || (_allowLoopbackForTests && (sourcePort == StandardDnsPort || sourcePort == _dnsPortOverride)))
                 {
                     _ = TryIndexDnsResponseRecords(payloadSlice.Span, _dnsResolutionTable);
                 }
@@ -2273,8 +2283,17 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
             offset += 4; // QTYPE + QCLASS
         }
 
-        string? questionDomain = null;
+        string? questionDomain = questionLen > 0 ? new string(questionChars[..questionLen]) : null;
+        if (string.IsNullOrEmpty(questionDomain))
+        {
+            return 0;
+        }
+
+        // Track valid in-bailiwick names (starting with the queried domain plus any CNAME targets
+        // linked from it within the same response) so out-of-bailiwick Answer owners are ignored.
+        HashSet<string>? allowedOwners = null;
         Span<char> ownerChars = stackalloc char[255];
+        Span<char> cnameChars = stackalloc char[255];
         int recorded = 0;
 
         for (int i = 0; i < anCount; i++)
@@ -2295,24 +2314,28 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 break;
             }
 
-            if (@class == 1 && ((type == 1 && rdLength == 4) || (type == 28 && rdLength == 16)))
+            if (@class == 1 && ownerLen > 0)
             {
-                var resolvedIp = new IPAddress(response.Slice(offset, rdLength));
+                string ownerName = new string(ownerChars[..ownerLen]);
+                bool ownerMatchesChain = ownerName.Equals(questionDomain, StringComparison.OrdinalIgnoreCase)
+                    || (allowedOwners is not null && allowedOwners.Contains(ownerName));
 
-                if (ownerLen > 0
-                    && (questionLen == 0
-                        || !ownerChars[..ownerLen].Equals(questionChars[..questionLen], StringComparison.OrdinalIgnoreCase)))
+                if (type == 5 && ownerMatchesChain)
                 {
-                    table.Record(resolvedIp, new string(ownerChars[..ownerLen]));
+                    // CNAME record: authorize its target name for subsequent A/AAAA answers in this reply.
+                    int cnameOffset = offset;
+                    if (TryReadDnsName(response, ref cnameOffset, cnameChars, out int cnameLen) && cnameLen > 0)
+                    {
+                        allowedOwners ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        allowedOwners.Add(new string(cnameChars[..cnameLen]));
+                    }
                 }
-
-                if (questionLen > 0)
+                else if (ownerMatchesChain && ((type == 1 && rdLength == 4) || (type == 28 && rdLength == 16)))
                 {
-                    questionDomain ??= new string(questionChars[..questionLen]);
+                    var resolvedIp = new IPAddress(response.Slice(offset, rdLength));
                     table.Record(resolvedIp, questionDomain);
+                    recorded++;
                 }
-
-                recorded++;
             }
 
             offset += rdLength;
@@ -2938,7 +2961,18 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 builder.Append('.');
             }
 
-            builder.Append(Encoding.ASCII.GetString(payload.Slice(offset, labelLen)));
+            ReadOnlySpan<byte> labelBytes = payload.Slice(offset, labelLen);
+            for (int b = 0; b < labelBytes.Length; b++)
+            {
+                byte ch = labelBytes[b];
+                if (ch is < 0x21 or > 0x7E or (byte)'"' or (byte)'\'' or (byte)'\\' or (byte)'<' or (byte)'>')
+                {
+                    return null;
+                }
+
+                builder.Append(ch is >= (byte)'A' and <= (byte)'Z' ? (char)(ch + 32) : (char)ch);
+            }
+
             offset += labelLen;
         }
 

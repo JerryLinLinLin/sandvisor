@@ -4045,10 +4045,11 @@ static PVOID NTAPI HookRtlAddVectoredExceptionHandler(_In_ ULONG first_handler,
 
     const bool unbacked_handler =
         (handler != NULL && handler_info.trust_tier == kSvCallerTrustUnbackedExec);
+    // Only suppress VEH callbacks backed by trusted OS/SystemUi modules (including inbox
+    // .NET / Program Files dotnet engines). Never suppress kSvClrEngineSelfContainedDll
+    // because its basename+export heuristic performs no Authenticode verification.
     const bool benign_runtime_handler =
-        (handler != NULL &&
-         (handler_info.trust_tier == kSvCallerTrustSystemUi ||
-          handler_info.clr_engine_kind == (uint8_t)kSvClrEngineSelfContainedDll));
+        (handler != NULL && handler_info.trust_tier == kSvCallerTrustSystemUi);
 
     if (unbacked_handler || (caller.trust_tier >= kSvCallerTrustApp && !benign_runtime_handler)) {
       SvCallerInfo publish_caller = caller;

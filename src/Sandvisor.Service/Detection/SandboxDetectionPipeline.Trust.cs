@@ -103,11 +103,19 @@ internal sealed partial class SandboxDetectionPipeline
                     continue;
                 }
 
+                // Prefer unspoofable ETW CreatorProcessId over spoofed ParentProcessId when building
+                // lineage for MixedTrustLineage ancestor damping revocation.
+                int effectiveParentPid = proc.CreatorProcessId > 4 && proc.CreatorProcessId != proc.ParentProcessId
+                    ? proc.CreatorProcessId
+                    : proc.ParentProcessId;
+                ulong effectiveParentStartKey = effectiveParentPid == proc.ParentProcessId
+                    ? proc.ParentProcessStartKey
+                    : 0ul;
                 _ = _processTrustTable.RecordProcessLineage(
                     proc.ProcessId,
                     proc.ProcessStartKey,
-                    proc.ParentProcessId,
-                    proc.ParentProcessStartKey,
+                    effectiveParentPid,
+                    effectiveParentStartKey,
                     proc.ImagePath ?? proc.ImageName);
             }
         }
@@ -433,17 +441,63 @@ internal sealed partial class SandboxDetectionPipeline
         return false;
     }
 
+    private bool IsProcessConfirmedUntrustedOrMixedTrust(int pid, ulong startKey)
+    {
+        if (pid <= 0)
+        {
+            return false;
+        }
+
+        ProcessTrustSnapshot? trust = _processTrustTable.TryGetProcessTrust(pid, startKey);
+        if (trust is null)
+        {
+            return false;
+        }
+
+        if (trust.IsMixedTrustLineage
+            || trust.DampingRevoked
+            || trust.Anomalies != HostAuthenticodeAnomalies.None)
+        {
+            return true;
+        }
+
+        return !trust.SignatureValid && trust.TrustTier != ImageSignatureTrustTier.Unknown;
+    }
+
     private static bool IsBrowserActorProcess(string? imageName, ProcessTrustSnapshot? trust)
     {
-        if (trust is { IsVerifiedLocalAppDataBrowser: true })
+        if (trust is null)
+        {
+            return false;
+        }
+
+        if (!trust.SignatureValid
+            || trust.IsLolBin
+            || trust.DampingRevoked
+            || trust.IsMixedTrustLineage
+            || trust.Anomalies != HostAuthenticodeAnomalies.None)
+        {
+            return false;
+        }
+
+        if (trust.IsVerifiedLocalAppDataBrowser)
         {
             return true;
         }
 
         string candidate = !string.IsNullOrWhiteSpace(imageName)
             ? TrustDampingPolicy.ExtractFileName(imageName)
-            : TrustDampingPolicy.ExtractFileName(trust?.ImageName ?? trust?.ImagePath);
-        return candidate.Length > 0 && s_browserProcessNames.Contains(candidate);
+            : TrustDampingPolicy.ExtractFileName(trust.ImageName ?? trust.ImagePath);
+        if (candidate.Length == 0 || !s_browserProcessNames.Contains(candidate))
+        {
+            return false;
+        }
+
+        // Require canonical Program Files browser install path (never treat unsigned or user-temp
+        // masquerades like %TEMP%\chrome.exe as trusted browser clusters).
+        string normalizedPath = TrustDampingPolicy.NormalizePath(trust.ImagePath);
+        return normalizedPath.StartsWith(@"C:\PROGRAM FILES\", StringComparison.Ordinal)
+            || normalizedPath.StartsWith(@"C:\PROGRAM FILES (X86)\", StringComparison.Ordinal);
     }
 
     private double? EvaluatePostMatchTrustDamping(

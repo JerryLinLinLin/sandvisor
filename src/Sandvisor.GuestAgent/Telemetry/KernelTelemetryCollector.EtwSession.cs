@@ -2581,8 +2581,7 @@ public sealed partial class KernelTelemetryCollector
 
                 int providerPid = unchecked((int)rawProviderPid);
                 bool nonSystemProvider = !string.IsNullOrWhiteSpace(providerPath)
-                    && !providerPath.Contains(@"\Windows\System32\", StringComparison.OrdinalIgnoreCase)
-                    && !providerPath.Contains(@"\Windows\SysWOW64\", StringComparison.OrdinalIgnoreCase);
+                    && !IsUnderAnchoredWindowsSystemDirectory(providerPath);
                 bool tracked = providerPid > 4
                     && !IsExcludedProcessId(providerPid)
                     && (_trackedPidSet.ContainsKey(providerPid) || _trackedPidBitmap.Contains(providerPid));

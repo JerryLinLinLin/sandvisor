@@ -535,10 +535,10 @@ internal sealed class DevicePathNormalizer
 
     private static string StripDeviceNamespacePrefix(string path)
     {
-        if (path.StartsWith(@"\??\", StringComparison.Ordinal)
+        while (path.StartsWith(@"\??\", StringComparison.Ordinal)
             || path.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
-            return path[4..];
+            path = path[4..];
         }
 
         return path;

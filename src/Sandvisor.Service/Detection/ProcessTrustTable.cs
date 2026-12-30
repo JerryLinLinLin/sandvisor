@@ -504,17 +504,17 @@ internal static class TrustDampingPolicy
             return false;
         }
 
-        if (!s_sideloadProneExtensions.Contains(ext))
-        {
-            return false;
-        }
-
         if (IsProtectedWindowsSystemDirectory(normalized))
         {
             return false;
         }
 
-        if (IsUserWritableOrSharedPath(normalized))
+        // Any unsigned kernel ModuleLoad outside protected OS directories and outside Program Files
+        // (including custom root dirs like C:\Staging\evil.dat/.drv/.ax/.xll or extensionless PE)
+        // or app-local to a signed process is sideload-prone.
+        bool isProgramFiles = normalized.StartsWith(@"C:\PROGRAM FILES\", StringComparison.Ordinal)
+            || normalized.StartsWith(@"C:\PROGRAM FILES (X86)\", StringComparison.Ordinal);
+        if (!isProgramFiles)
         {
             return true;
         }
@@ -524,7 +524,7 @@ internal static class TrustDampingPolicy
             return true;
         }
 
-        return IsShadowingSystem32DllName(fileName);
+        return s_sideloadProneExtensions.Contains(ext) && IsShadowingSystem32DllName(fileName);
     }
 
     private static bool IsProtectedWindowsSystemDirectory(string normalizedUpperPath) =>
@@ -691,9 +691,19 @@ internal static class TrustDampingPolicy
         }
 
         string trimmed = path.Trim().Trim('"').Replace('/', '\\');
-        if (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal))
+        while (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || trimmed.StartsWith(@"\??\", StringComparison.Ordinal))
         {
             trimmed = trimmed[4..];
+        }
+
+        if (trimmed.EndsWith("::$DATA", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 7)
+        {
+            trimmed = trimmed[..^7];
+        }
+        else if (trimmed.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 6)
+        {
+            trimmed = trimmed[..^6];
         }
 
         return trimmed.ToUpperInvariant();
@@ -1013,28 +1023,59 @@ internal sealed class ProcessTrustTable
 
         lock (_lock)
         {
-            if (!_preSeededByGuestPath.TryGetValue(normalized, out PreSeededLaunchEntry? entry)
-                || !entry.Signature.IsWritableCopy
-                || entry.IsInvalidated)
+            string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "GuestWritablePathMutated" : reason;
+            List<string>? invalidatedPaths = null;
+
+            if (_preSeededByGuestPath.TryGetValue(normalized, out PreSeededLaunchEntry? exact)
+                && exact.Signature.IsWritableCopy
+                && !exact.IsInvalidated)
+            {
+                exact.IsInvalidated = true;
+                exact.InvalidationReason = effectiveReason;
+                invalidatedPaths ??= [];
+                invalidatedPaths.Add(exact.NormalizedGuestPath);
+            }
+
+            // Also invalidate any writable pre-seeded entry under a mutated/renamed parent directory
+            // (prevents directory-swap laundering of DropDir -> DropDir_old + EvilDir -> DropDir).
+            string dirPrefix = normalized.EndsWith('\\') ? normalized : string.Concat(normalized, "\\");
+            foreach (PreSeededLaunchEntry candidate in _preSeededByGuestPath.Values)
+            {
+                if (!candidate.IsInvalidated
+                    && candidate.Signature.IsWritableCopy
+                    && candidate.NormalizedGuestPath.StartsWith(dirPrefix, StringComparison.Ordinal))
+                {
+                    candidate.IsInvalidated = true;
+                    candidate.InvalidationReason = effectiveReason;
+                    invalidatedPaths ??= [];
+                    invalidatedPaths.Add(candidate.NormalizedGuestPath);
+                }
+            }
+
+            if (invalidatedPaths is null)
             {
                 return false;
             }
 
-            entry.IsInvalidated = true;
-            entry.InvalidationReason = string.IsNullOrWhiteSpace(reason) ? "GuestWritablePathMutated" : reason;
-
-            // Revoke host-pre-verified trust on any existing process bound to this writable path that
-            // has not been independently verified with a clean Tag 7 result.
+            // Revoke host-pre-verified trust on any existing process bound to invalidated writable paths.
             foreach (ProcessTrustRecord rec in _byProcessKey.Values)
             {
-                if (rec.IsHostPreVerified
-                    && string.Equals(rec.NormalizedImagePath, normalized, StringComparison.Ordinal))
+                if (!rec.IsHostPreVerified || string.IsNullOrEmpty(rec.NormalizedImagePath))
                 {
-                    rec.IsHostPreVerified = false;
-                    rec.SignatureValid = false;
-                    rec.TrustTier = ImageSignatureTrustTier.Unknown;
-                    rec.VerifiedPublisherOrg = null;
-                    rec.DampingRevoked = true;
+                    continue;
+                }
+
+                for (int i = 0; i < invalidatedPaths.Count; i++)
+                {
+                    if (string.Equals(rec.NormalizedImagePath, invalidatedPaths[i], StringComparison.Ordinal))
+                    {
+                        rec.IsHostPreVerified = false;
+                        rec.SignatureValid = false;
+                        rec.TrustTier = ImageSignatureTrustTier.Unknown;
+                        rec.VerifiedPublisherOrg = null;
+                        rec.DampingRevoked = true;
+                        break;
+                    }
                 }
             }
 
@@ -1683,8 +1724,9 @@ internal sealed class ProcessTrustTable
 
         if (_byProcessKey.Count >= MaxProcessEntries)
         {
-            _byProcessKey.Clear();
-            _latestKeyByPid.Clear();
+            // Evict a bounded batch of lowest-risk (non-revoked, non-anomalous, oldest) entries
+            // instead of wiping the entire table on a 4,096-process fork storm.
+            EvictLowRiskProcessEntriesLocked(Math.Max(64, MaxProcessEntries / 8));
         }
 
         var created = new ProcessTrustRecord
@@ -1695,6 +1737,51 @@ internal sealed class ProcessTrustTable
         _byProcessKey[key] = created;
         _latestKeyByPid[processId] = key;
         return created;
+    }
+
+    private void EvictLowRiskProcessEntriesLocked(int countToEvict)
+    {
+        if (_byProcessKey.Count == 0 || countToEvict <= 0)
+        {
+            return;
+        }
+
+        var candidates = new List<(ProcessKey Key, int Priority, ulong Order)>(_byProcessKey.Count);
+        foreach ((ProcessKey key, ProcessTrustRecord rec) in _byProcessKey)
+        {
+            int priority = 0;
+            if (rec.DampingRevoked || rec.IsMixedTrustLineage || rec.Anomalies != HostAuthenticodeAnomalies.None)
+            {
+                priority = 3;
+            }
+            else if (rec.HasHighSeverityCrossTacticEvidence || rec.IsLolBin)
+            {
+                priority = 2;
+            }
+            else if (rec.SignatureValid)
+            {
+                priority = 1;
+            }
+
+            candidates.Add((key, priority, key.ProcessStartKey));
+        }
+
+        candidates.Sort(static (a, b) =>
+        {
+            int p = a.Priority.CompareTo(b.Priority);
+            return p != 0 ? p : a.Order.CompareTo(b.Order);
+        });
+
+        int limit = Math.Min(countToEvict, candidates.Count);
+        for (int i = 0; i < limit; i++)
+        {
+            ProcessKey victim = candidates[i].Key;
+            _byProcessKey.Remove(victim);
+            if (_latestKeyByPid.TryGetValue(victim.ProcessId, out ProcessKey latest) && latest == victim)
+            {
+                _latestKeyByPid.Remove(victim.ProcessId);
+            }
+        }
     }
 
     private ProcessTrustRecord? TryFindRecordLocked(int processId, ulong processStartKey)

@@ -231,6 +231,7 @@ internal sealed partial class SandboxDetectionPipeline
         _bootSeq = 1;
         _adapter = new DetectionEventAdapter(_bootSeq, _timestampProvider);
         _adapter.AttachVerifiedLocalAppDataBrowserChecker(IsHostVerifiedLocalAppDataBrowser);
+        _adapter.AttachProcessUntrustedChecker(IsProcessConfirmedUntrustedOrMixedTrust);
         _ruleSelectionRevision = _rulePackManager.SelectionRevision;
         _evaluator = new AstaRuleBatchEvaluator(_rulePackManager.GetActiveRuleSets());
         _juliusState = new JuliusStateSnapshot(BootSeq: _bootSeq);
@@ -482,8 +483,10 @@ internal sealed partial class SandboxDetectionPipeline
                     TrackBenignFeatures(catalogEntry);
                 }
 
-                if (string.Equals(f.RuleId, "HostAudit.GuestAgentBinaryTamperedOnDisk", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(f.RuleId, "SV.Host.Agent.BinaryTampered", StringComparison.OrdinalIgnoreCase))
+                if (f.Layer != CoreAstaRuleLayer.Custom
+                    && f.TrustLevel == TelemetryTrustLevel.HostVerified
+                    && (string.Equals(f.RuleId, "HostAudit.GuestAgentBinaryTamperedOnDisk", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.RuleId, "SV.Host.Agent.BinaryTampered", StringComparison.OrdinalIgnoreCase)))
                 {
                     _adapter.MarkGuestAgentDiskTamperEmitted();
                 }
@@ -1790,15 +1793,15 @@ internal sealed partial class SandboxDetectionPipeline
                 TelemetryProcessRecord proc = procs[i];
                 TrackWorkloadLifetime(proc);
                 string imgName = TrustDampingPolicy.ExtractFileName(proc.ImagePath ?? proc.ImageName);
-                bool isBrowser = imgName.Length > 0 && s_browserProcessNames.Contains(imgName);
-                if (!isBrowser)
+                ProcessTrustSnapshot? trust = proc.ProcessId > 0
+                    ? _processTrustTable.TryGetProcessTrust(proc.ProcessId, proc.ProcessStartKey)
+                    : null;
+                bool isVerifiedBrowser = IsBrowserActorProcess(imgName, trust);
+                if (!isVerifiedBrowser)
                 {
                     _pendingNewNonBrowserProcesses++;
                 }
 
-                ProcessTrustSnapshot? trust = proc.ProcessId > 0
-                    ? _processTrustTable.TryGetProcessTrust(proc.ProcessId, proc.ProcessStartKey)
-                    : null;
                 bool isUntrustedOrLolBin = TrustDampingPolicy.IsLolBin(imgName)
                     || (trust is not null
                         && (trust.IsLolBin
@@ -1865,8 +1868,10 @@ internal sealed partial class SandboxDetectionPipeline
                 else
                 {
                     _pendingNetworkExternalCount++;
-                    string procName = TrustDampingPolicy.ExtractFileName(n.ProcessName);
-                    if (procName.Length == 0 || !s_browserProcessNames.Contains(procName))
+                    ProcessTrustSnapshot? netProcTrust = n.ProcessId > 0
+                        ? _processTrustTable.TryGetProcessTrust(n.ProcessId, n.ProcessStartKey)
+                        : null;
+                    if (!IsBrowserActorProcess(n.ProcessName, netProcTrust))
                     {
                         _pendingNewNonBrowserExternalEndpoints++;
                     }
@@ -1925,7 +1930,8 @@ internal sealed partial class SandboxDetectionPipeline
                 IReadOnlyList<string> tokens = DetectionEventAdapter.ExtractScriptZone2Tokens(scriptBlobs[i].Content);
                 for (int t = 0; t < tokens.Count; t++)
                 {
-                    AddBoundedUniqueZone2Item(_zone2ScriptTokens, tokens[t], maxChars: 120);
+                    string safeToken = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(tokens[t]);
+                    AddBoundedUniqueZone2Item(_zone2ScriptTokens, safeToken, maxChars: 120);
                 }
             }
         }
@@ -2251,10 +2257,54 @@ internal sealed partial class SandboxDetectionPipeline
         (int Pid, ulong StartKey) key = (proc.ProcessId, proc.ProcessStartKey);
         if (_trackedWorkloads.Count >= 1024 && !_trackedWorkloads.ContainsKey(key))
         {
-            _trackedWorkloads.Clear();
+            // Evict expired/oldest exited processes first; never wipe currently live workloads
+            // so a 1,024-process fork storm cannot blind sustained HCN egress tracking.
+            PruneTrackedWorkloadsForCapacity(DateTimeOffset.UtcNow);
         }
 
         _trackedWorkloads[key] = new TrackedWorkloadLifetime(isAlive, exitUtc);
+    }
+
+    private void PruneTrackedWorkloadsForCapacity(DateTimeOffset nowUtc)
+    {
+        List<(int Pid, ulong StartKey)>? expiredExited = null;
+        (int Pid, ulong StartKey)? oldestExitedKey = null;
+        DateTimeOffset oldestExitTime = DateTimeOffset.MaxValue;
+
+        foreach (KeyValuePair<(int Pid, ulong StartKey), TrackedWorkloadLifetime> kv in _trackedWorkloads)
+        {
+            if (kv.Value.IsAlive)
+            {
+                continue;
+            }
+
+            DateTimeOffset exitedAt = kv.Value.ExitedAtUtc ?? DateTimeOffset.MinValue;
+            if (nowUtc - exitedAt > s_recentWorkloadExitWindow)
+            {
+                expiredExited ??= [];
+                expiredExited.Add(kv.Key);
+            }
+            else if (exitedAt < oldestExitTime)
+            {
+                oldestExitTime = exitedAt;
+                oldestExitedKey = kv.Key;
+            }
+        }
+
+        if (expiredExited is { Count: > 0 })
+        {
+            for (int i = 0; i < expiredExited.Count; i++)
+            {
+                _trackedWorkloads.Remove(expiredExited[i]);
+            }
+
+            return;
+        }
+
+        if (oldestExitedKey.HasValue)
+        {
+            _trackedWorkloads.Remove(oldestExitedKey.Value);
+        }
     }
 
     private bool HasActiveTrackedUserWorkloadAt(DateTimeOffset nowUtc)
@@ -2499,7 +2549,8 @@ internal sealed partial class SandboxDetectionPipeline
             {
                 f.TryGetValue("domain", out string? domain);
                 f.TryGetValue("dnsQueryType", out string? qtype);
-                rawSummary = !string.IsNullOrWhiteSpace(qtype) ? $"dns:{domain} qtype={qtype}" : $"dns:{domain}";
+                string safeDomain = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(domain);
+                rawSummary = !string.IsNullOrWhiteSpace(qtype) ? $"dns:{safeDomain} qtype={qtype}" : $"dns:{safeDomain}";
                 break;
             }
 

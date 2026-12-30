@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
+using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
@@ -1436,28 +1437,21 @@ internal sealed class VhdxOfflineDiffer
             return false;
         }
 
-        try
-        {
-            FileVersionInfo info = FileVersionInfo.GetVersionInfo(fullFilePath);
-            if (info.FileMajorPart == 0
-                && info.FileMinorPart == 0
-                && info.FileBuildPart == 0
-                && info.FilePrivatePart == 0)
-            {
-                return false;
-            }
-
-            version = new BinaryFileVersion(
-                info.FileMajorPart,
-                info.FileMinorPart,
-                info.FileBuildPart,
-                info.FilePrivatePart);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FileNotFoundException or Win32Exception)
+        // Parse VS_FIXEDFILEINFO purely in managed code over a bounded RT_VERSION read
+        // instead of Win32 FileVersionInfo.GetVersionInfo (FILE_VER_GET_LOCALISED), so
+        // LocalSystem never follows untrusted guest .mui companion symlinks to SMB or host paths.
+        if (!PeStaticInspector.TryReadFixedFileVersion(
+            fullFilePath,
+            out int major,
+            out int minor,
+            out int build,
+            out int revision))
         {
             return false;
         }
+
+        version = new BinaryFileVersion(major, minor, build, revision);
+        return true;
     }
 
     internal static bool HasPeHeaderMagic(ReadOnlySpan<byte> leadingBytes)

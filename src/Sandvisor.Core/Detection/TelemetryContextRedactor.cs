@@ -202,14 +202,15 @@ public static class TelemetryContextRedactor
         string text = StripMappedHostPrefixes(raw, normalizedMappedHostPrefixes);
         DiagnosticRedactor activeRedactor = redactor ?? new DiagnosticRedactor();
         text = activeRedactor.RedactText(text);
+        text = ScrubInlinePrivateAndImdsIpLiterals(text);
 
-        // Step 2: Sanitize SECOND (strip Control/Format/BiDi/Surrogate, collapse whitespace, neutralize '<'/'>').
+        // Step 2: Sanitize SECOND (strip Control/Format/BiDi/Surrogate, collapse whitespace + U+2028/U+2029, neutralize '<'/'>').
         var sb = new StringBuilder(text.Length);
         bool prevSpace = false;
         for (int i = 0; i < text.Length; i++)
         {
             char c = text[i];
-            if (c is '\r' or '\n' or '\t' or ' ')
+            if (c is '\r' or '\n' or '\t' or ' ' or '\u2028' or '\u2029')
             {
                 if (!prevSpace && sb.Length > 0)
                 {
@@ -221,7 +222,8 @@ public static class TelemetryContextRedactor
             }
 
             UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(c);
-            if (category is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate)
+            if (category is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate
+                or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)
             {
                 continue;
             }
@@ -336,7 +338,8 @@ public static class TelemetryContextRedactor
         string prefix = string.Empty;
         string body = trimmed;
         if (trimmed.StartsWith("bits:", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("dns:", StringComparison.OrdinalIgnoreCase))
+            || trimmed.StartsWith("dns:", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("url:", StringComparison.OrdinalIgnoreCase))
         {
             int colonIdx = trimmed.IndexOf(':');
             prefix = trimmed[..(colonIdx + 1)];
@@ -380,6 +383,118 @@ public static class TelemetryContextRedactor
         return trimmed;
     }
 
+    private static string ScrubInlinePrivateAndImdsIpLiterals(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+
+        // Fast-path: check whether text contains any '.' (IPv4) or ':' (IPv6) before scanning tokens.
+        if (text.IndexOf('.') < 0 && text.IndexOf(':') < 0)
+        {
+            return text;
+        }
+
+        StringBuilder? sb = null;
+        int i = 0;
+        int len = text.Length;
+        while (i < len)
+        {
+            // Match bracketed IPv6 literal e.g. [fd00:ec2::254]
+            if (text[i] == '[')
+            {
+                int close = text.IndexOf(']', i + 1);
+                if (close > i + 2 && close - i <= 48)
+                {
+                    string inner = text[(i + 1)..close];
+                    if (inner.Contains(':') && IPAddress.TryParse(inner, out IPAddress? v6)
+                        && v6.AddressFamily == AddressFamily.InterNetworkV6)
+                    {
+                        string? tag = IsCloudMetadataEndpoint(inner)
+                            ? "[CLOUD_IMDS]"
+                            : (IsPrivateOrLinkLocalEndpoint(inner) ? "[PRIVATE_LAN_IP]" : null);
+                        if (tag is not null)
+                        {
+                            sb ??= new StringBuilder(len);
+                            if (sb.Length == 0 && i > 0)
+                            {
+                                sb.Append(text, 0, i);
+                            }
+
+                            sb.Append(tag);
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Match IPv4 literal at a non-alphanumeric boundary (e.g. 192.168.1.50, 169.254.169.254, 100.64.1.2)
+            if (char.IsAsciiDigit(text[i])
+                && (i == 0 || (!char.IsAsciiLetterOrDigit(text[i - 1]) && text[i - 1] != '.')))
+            {
+                int end = i;
+                int dotCount = 0;
+                while (end < len && end - i < 16 && (char.IsAsciiDigit(text[end]) || text[end] == '.'))
+                {
+                    if (text[end] == '.')
+                    {
+                        dotCount++;
+                    }
+
+                    end++;
+                }
+
+                bool validEndBoundary = end == len || (!char.IsAsciiLetterOrDigit(text[end]) && text[end] != '.');
+                if (dotCount == 3 && validEndBoundary && end - i >= 7)
+                {
+                    string candidate = text[i..end];
+                    if (IPAddress.TryParse(candidate, out IPAddress? v4)
+                        && v4.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        string? tag = IsCloudMetadataEndpoint(candidate)
+                            ? "[CLOUD_IMDS]"
+                            : (IsPrivateOrLinkLocalEndpoint(candidate) ? "[PRIVATE_LAN_IP]" : null);
+                        if (tag is not null)
+                        {
+                            sb ??= new StringBuilder(len);
+                            if (sb.Length == 0 && i > 0)
+                            {
+                                sb.Append(text, 0, i);
+                            }
+
+                            sb.Append(tag);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Match unbracketed AWS IPv6 IMDS literal fd00:ec2::254
+            if ((text[i] is 'f' or 'F')
+                && i + 13 <= len
+                && text.AsSpan(i).StartsWith("fd00:ec2::254", StringComparison.OrdinalIgnoreCase))
+            {
+                sb ??= new StringBuilder(len);
+                if (sb.Length == 0 && i > 0)
+                {
+                    sb.Append(text, 0, i);
+                }
+
+                sb.Append("[CLOUD_IMDS]");
+                i += 13;
+                continue;
+            }
+
+            sb?.Append(text[i]);
+            i++;
+        }
+
+        return sb is not null ? sb.ToString() : text;
+    }
+
     private static string ExtractHostFromEndpoint(string endpoint)
     {
         string candidate = endpoint.Trim();
@@ -387,7 +502,8 @@ public static class TelemetryContextRedactor
         {
             candidate = candidate[5..].Trim();
         }
-        else if (candidate.StartsWith("dns:", StringComparison.OrdinalIgnoreCase))
+        else if (candidate.StartsWith("dns:", StringComparison.OrdinalIgnoreCase)
+            || candidate.StartsWith("url:", StringComparison.OrdinalIgnoreCase))
         {
             candidate = candidate[4..].Trim();
         }

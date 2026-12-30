@@ -131,12 +131,38 @@ internal sealed class OpenSequenceState
         }
         else if (_starts.Count >= MaxStarts)
         {
-            HasGap = true;
-            return false;
+            // Evict the oldest exited (or oldest started) process entry instead of dropping
+            // all subsequent lineage on a 4,096-process fork storm.
+            EvictOldestStart();
         }
 
         _starts[key] = start;
         return lateParent;
+    }
+
+    private void EvictOldestStart()
+    {
+        ulong victimKey = 0;
+        bool victimExited = false;
+        long oldestTime = long.MaxValue;
+        foreach ((ulong candidateKey, ProcessLifetime candidate) in _starts)
+        {
+            bool isExited = candidate.Exited.HasValue;
+            long candidateTime = isExited ? candidate.Exited!.Value : candidate.Started;
+            if (victimKey == 0
+                || (isExited && !victimExited)
+                || (isExited == victimExited && candidateTime < oldestTime))
+            {
+                victimKey = candidateKey;
+                victimExited = isExited;
+                oldestTime = candidateTime;
+            }
+        }
+
+        if (victimKey != 0)
+        {
+            _starts.Remove(victimKey);
+        }
     }
 
     internal bool Observe(

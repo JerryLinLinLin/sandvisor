@@ -217,6 +217,11 @@ internal sealed partial class SandboxTelemetryCoordinator
                 && !pipeline.IsFinalized)
             {
                 pipeline.SetMappedHostPathPrefixes(prefixes);
+                List<string>? guestMountPrefixes = CollectRunningSessionPlan9GuestMountPoints(trimmedId);
+                if (guestMountPrefixes is { Count: > 0 })
+                {
+                    pipeline.SyncPlan9SharePrefixes(guestMountPrefixes);
+                }
             }
         }
     }
@@ -361,6 +366,12 @@ internal sealed partial class SandboxTelemetryCoordinator
             if (runningPrefixes is { Count: > 0 })
             {
                 pipeline.SetMappedHostPathPrefixes(runningPrefixes);
+            }
+
+            List<string>? guestMountPrefixes = CollectRunningSessionPlan9GuestMountPoints(trimmedId);
+            if (guestMountPrefixes is { Count: > 0 })
+            {
+                pipeline.SyncPlan9SharePrefixes(guestMountPrefixes);
             }
         }
 
@@ -1454,7 +1465,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             SvMemoryPayloadReason.HollowResumeDiff => true,
             SvMemoryPayloadReason.GhostingImage => true,
             SvMemoryPayloadReason.EarlyCascade => true,
-            SvMemoryPayloadReason.RwToRxUnpack => !result.IsDotNet,
+            SvMemoryPayloadReason.RwToRxUnpack => !result.IsDotNet
+                || staticProfile is { HasHighSpecificityMaliciousPrimitive: true },
             SvMemoryPayloadReason.DotNetAssembly => false,
             SvMemoryPayloadReason.AmsiFullScript => false,
             _ => false,
@@ -2504,6 +2516,55 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         return prefixes;
+    }
+
+    private List<string>? CollectRunningSessionPlan9GuestMountPoints(string sandboxId)
+    {
+        if (!_runtime.TryGetRunningSession(sandboxId, out ActiveSandboxSession? runningSession)
+            || runningSession is null)
+        {
+            return null;
+        }
+
+        List<string>? guestMounts = null;
+        void AddMount(string? rawMount)
+        {
+            if (string.IsNullOrWhiteSpace(rawMount))
+            {
+                return;
+            }
+
+            guestMounts ??= [];
+            if (!guestMounts.Contains(rawMount, StringComparer.OrdinalIgnoreCase))
+            {
+                guestMounts.Add(rawMount);
+            }
+        }
+
+        RunningSandboxInfo runningInfo = runningSession.ToRunningInfo();
+        if (runningInfo.ActiveSharedFolders is { Count: > 0 } activeFolders)
+        {
+            for (int i = 0; i < activeFolders.Count; i++)
+            {
+                AddMount(activeFolders[i].GuestMountPath);
+            }
+        }
+
+        if (runningInfo.ActiveSessionMounts is { Count: > 0 } activeMounts)
+        {
+            for (int i = 0; i < activeMounts.Count; i++)
+            {
+                AddMount(activeMounts[i].GuestMountPath);
+            }
+        }
+
+        IReadOnlyList<ActiveVirtualPlan9Mount> virtualMounts = runningSession.GetVirtualPlan9MountsSnapshot();
+        for (int i = 0; i < virtualMounts.Count; i++)
+        {
+            AddMount(virtualMounts[i].GuestMountPoint);
+        }
+
+        return guestMounts;
     }
 
     private void ClearDetectionRuntimeState(string sandboxId)

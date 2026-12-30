@@ -329,17 +329,20 @@ internal sealed class StaticEvidenceAccumulator
 
     public Span<ulong> GoSymbolBitsSpan => _goSymbolBits;
 
+    private const int MaxStoredSymbolChars = 256;
+
     public void AddImport(string? dllStem, string functionName)
     {
-        if (string.IsNullOrEmpty(functionName))
+        if (string.IsNullOrEmpty(functionName) || functionName.Length > MaxStoredSymbolChars)
         {
             return;
         }
 
+        string? safeDll = dllStem is { Length: > 0 and <= MaxStoredSymbolChars } ? dllStem : null;
         _imports.Add(functionName);
-        if (!string.IsNullOrEmpty(dllStem))
+        if (safeDll is not null)
         {
-            _imports.Add(string.Concat(dllStem, "!", functionName));
+            _imports.Add(string.Concat(safeDll, "!", functionName));
         }
 
         // Normalize Win32 ANSI/Wide suffix (e.g., CreateProcessW -> CreateProcess).
@@ -351,9 +354,9 @@ internal sealed class StaticEvidenceAccumulator
             {
                 string stem = functionName[..^1];
                 _imports.Add(stem);
-                if (!string.IsNullOrEmpty(dllStem))
+                if (safeDll is not null)
                 {
-                    _imports.Add(string.Concat(dllStem, "!", stem));
+                    _imports.Add(string.Concat(safeDll, "!", stem));
                 }
             }
         }
@@ -371,7 +374,7 @@ internal sealed class StaticEvidenceAccumulator
 
     public void AddExport(string exportName)
     {
-        if (!string.IsNullOrEmpty(exportName))
+        if (!string.IsNullOrEmpty(exportName) && exportName.Length <= MaxStoredSymbolChars)
         {
             _exports.Add(exportName);
         }
@@ -379,13 +382,13 @@ internal sealed class StaticEvidenceAccumulator
 
     public void AddDotNetType(string? ns, string typeName)
     {
-        if (string.IsNullOrEmpty(typeName))
+        if (string.IsNullOrEmpty(typeName) || typeName.Length > MaxStoredSymbolChars)
         {
             return;
         }
 
         _dotNetSymbols.Add(typeName);
-        if (!string.IsNullOrEmpty(ns))
+        if (ns is { Length: > 0 and <= MaxStoredSymbolChars })
         {
             _dotNetSymbols.Add(string.Concat(ns, ".", typeName));
         }
@@ -393,13 +396,16 @@ internal sealed class StaticEvidenceAccumulator
 
     public void AddDotNetMember(string? parentNs, string parentType, string memberName)
     {
-        if (string.IsNullOrEmpty(parentType) || string.IsNullOrEmpty(memberName))
+        if (string.IsNullOrEmpty(parentType)
+            || string.IsNullOrEmpty(memberName)
+            || parentType.Length > MaxStoredSymbolChars
+            || memberName.Length > MaxStoredSymbolChars)
         {
             return;
         }
 
         _dotNetSymbols.Add(string.Concat(parentType, "::", memberName));
-        if (!string.IsNullOrEmpty(parentNs))
+        if (parentNs is { Length: > 0 and <= MaxStoredSymbolChars })
         {
             _dotNetSymbols.Add(string.Concat(parentNs, ".", parentType, "::", memberName));
         }

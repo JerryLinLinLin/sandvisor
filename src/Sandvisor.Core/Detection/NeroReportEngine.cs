@@ -694,17 +694,19 @@ public sealed partial class NeroReportEngine
         }
 
         string candidate = raw.Trim();
+        if (hostPrefixes is { Count: > 0 })
+        {
+            candidate = StripMappedHostPrefixes(candidate, hostPrefixes);
+        }
+
         if (stripToLeafStem)
         {
+            candidate = candidate.TrimEnd('\\', '/');
             int lastSlash = candidate.LastIndexOfAny(['\\', '/']);
             if (lastSlash >= 0 && lastSlash + 1 < candidate.Length)
             {
                 candidate = candidate[(lastSlash + 1)..];
             }
-        }
-        else if (hostPrefixes is { Count: > 0 })
-        {
-            candidate = StripMappedHostPrefixes(candidate, hostPrefixes);
         }
 
         string redacted = redactor.RedactText(candidate);

@@ -232,7 +232,7 @@ public sealed class OpenRuleSet
         PackId = packId ?? document.PackId;
         PackName = document.Name;
         PackDescription = document.Description;
-        FileRates = OpenFileRatePlan.Compile(document);
+        FileRates = OpenFileRatePlan.Compile(document, layer);
         Rule[] rules = document.Rules;
 
         if (retainCanonical || rawBuiltInUtf8 is null)
@@ -317,16 +317,18 @@ public sealed class OpenRuleSet
             if (rule.FileRate is { } fileRate)
             {
                 EventPlan ratePlan = Plan(rule.Event);
-                ratePlan.Add(rule, ratePlan.UsesRates ? 1 : 8);
+                int perRuleRateCost = FileRates?.PerTrackPatternCost ?? 1;
+                ratePlan.Add(rule, ratePlan.UsesRates ? perRuleRateCost : Math.Max(8, perRuleRateCost));
                 ratePlan.UsesRates = true;
                 if (fileRate.ExcludeCreatedInSession)
                 {
                     EventPlan createPlan = Plan("file.create");
                     if (!createPlan.UsesRates)
                     {
+                        int createCost = Math.Max(1, FileRates?.CreateObserveCost ?? 1);
                         createPlan.UsesRates = true;
-                        createPlan.Cost += 1;
-                        createPlan.SuspiciousCost += 1;
+                        createPlan.Cost += createCost;
+                        createPlan.SuspiciousCost += createCost;
                     }
                 }
 
@@ -665,23 +667,28 @@ public sealed class OpenRuleSet
 
             foreach (string id in source._ids)
             {
-                if (builtInReservedKeys.Contains(id))
+                if (builtInReservedKeys.Contains(id) || IsReservedSyntheticRulePrefix(id))
                 {
                     throw new InvalidDataException(FormattableString.Invariant(
-                        $"Custom rule ID {id} collides with a built-in rule or group key."));
+                        $"Custom rule ID {id} collides with a built-in or reserved system rule identifier."));
                 }
             }
 
             foreach (string groupKey in source._groupKeySet)
             {
-                if (builtInReservedKeys.Contains(groupKey))
+                if (builtInReservedKeys.Contains(groupKey) || IsReservedSyntheticRulePrefix(groupKey))
                 {
                     throw new InvalidDataException(FormattableString.Invariant(
-                        $"Custom group key {groupKey} collides with a built-in rule or group key."));
+                        $"Custom group key {groupKey} collides with a built-in or reserved system group key."));
                 }
             }
         }
     }
+
+    private static bool IsReservedSyntheticRulePrefix(string identifier) =>
+        identifier.StartsWith("HostAudit.", StringComparison.OrdinalIgnoreCase)
+        || identifier.StartsWith("HostSignature.", StringComparison.OrdinalIgnoreCase)
+        || identifier.StartsWith("HookCoincidence.", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Validates a candidate administrator-imported custom pack against all built-in packs

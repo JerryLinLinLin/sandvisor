@@ -428,89 +428,74 @@ public static class PeStaticInspector
             return default;
         }
 
-        const int InitialHeaderCap = 8192;
+        const int DosProbeCap = 4096;
+        const int MaxEfaNewOffset = 64 * 1024;
+        const int MaxPeHeaderWindow = 4096;
         const int MaxSections = 96;
         const int CodeEntropySampleBytes = 16 * 1024;
         const int OverlaySampleBytes = 8 * 1024;
         const int MaxIatWindowBytes = 28 * 1024;
 
         int remainingBudget = MaxLightweightHintReadBytes;
-        byte[] headerBuf = ArrayPool<byte>.Shared.Rent(InitialHeaderCap);
+        byte[] dosBuf = ArrayPool<byte>.Shared.Rent(DosProbeCap);
+        byte[] peHdrBuf = ArrayPool<byte>.Shared.Rent(MaxPeHeaderWindow);
+        byte[] secTableBuf = ArrayPool<byte>.Shared.Rent(MaxSections * 40);
         try
         {
-            int headerRead = ReadBounded(
+            int dosRead = ReadBounded(
                 stream,
                 0,
                 fileLength,
-                headerBuf.AsSpan(0, (int)Math.Min(FastPathHeaderReadBytes, fileLength)),
+                dosBuf.AsSpan(0, (int)Math.Min(DosProbeCap, fileLength)),
                 ref remainingBudget);
-            if (headerRead < MinDosHeaderBytes)
+            if (dosRead < MinDosHeaderBytes)
             {
                 return default;
             }
 
-            ReadOnlySpan<byte> hdr = headerBuf.AsSpan(0, headerRead);
-            if (BinaryPrimitives.ReadUInt16LittleEndian(hdr) != DosSignatureMz)
+            ReadOnlySpan<byte> dosSpan = dosBuf.AsSpan(0, dosRead);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(dosSpan) != DosSignatureMz)
             {
                 return default;
             }
 
-            uint eLfaNew = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(0x3C, 4));
-            if (eLfaNew < MinDosHeaderBytes || (long)eLfaNew + 24L > fileLength || eLfaNew > InitialHeaderCap - 24)
+            uint eLfaNew = BinaryPrimitives.ReadUInt32LittleEndian(dosSpan.Slice(0x3C, 4));
+            if (eLfaNew < MinDosHeaderBytes || (long)eLfaNew + 24L > fileLength || eLfaNew > MaxEfaNewOffset)
             {
                 return default;
             }
 
-            int peOffset = (int)eLfaNew;
-            if (peOffset + 24 > headerRead)
-            {
-                int extraTarget = (int)Math.Min(InitialHeaderCap, fileLength);
-                int extraRead = ReadBounded(
-                    stream,
-                    headerRead,
-                    fileLength,
-                    headerBuf.AsSpan(headerRead, extraTarget - headerRead),
-                    ref remainingBudget);
-                headerRead += extraRead;
-                hdr = headerBuf.AsSpan(0, headerRead);
-                if (peOffset + 24 > headerRead)
-                {
-                    return default;
-                }
-            }
-
-            if (BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(peOffset, 4)) != PeSignature)
+            // Read COFF + Optional Header directly at eLfaNew so valid PEs with e_lfanew > 8 KiB
+            // or padded SizeOfOptionalHeader still emit Tag 12 static hints within the 64 KiB budget.
+            int peWant = (int)Math.Min(MaxPeHeaderWindow, fileLength - eLfaNew);
+            int peRead = ReadBounded(
+                stream,
+                eLfaNew,
+                fileLength,
+                peHdrBuf.AsSpan(0, peWant),
+                ref remainingBudget);
+            if (peRead < 24)
             {
                 return default;
             }
 
-            int coffOffset = peOffset + 4;
+            ReadOnlySpan<byte> hdr = peHdrBuf.AsSpan(0, peRead);
+            if (BinaryPrimitives.ReadUInt32LittleEndian(hdr[..4]) != PeSignature)
+            {
+                return default;
+            }
+
+            const int coffOffset = 4;
             ushort rawSectionCount = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 2, 2));
             ushort sizeOfOptionalHeader = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 16, 2));
             ushort coffCharacteristics = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 18, 2));
 
-            int optOffset = coffOffset + 20;
+            const int optOffset = coffOffset + 20;
             int sectionCount = Math.Min((int)rawSectionCount, MaxSections);
-            int secTableOffset = optOffset + sizeOfOptionalHeader;
-            int secTableEnd = secTableOffset + (sectionCount * 40);
+            long secTableFileOffset = (long)eLfaNew + optOffset + sizeOfOptionalHeader;
+            int secTableBytesWanted = sectionCount * 40;
 
-            if (secTableEnd > headerRead && headerRead < InitialHeaderCap)
-            {
-                int targetEnd = (int)Math.Min(Math.Min(secTableEnd, InitialHeaderCap), fileLength);
-                if (targetEnd > headerRead)
-                {
-                    int extraRead = ReadBounded(
-                        stream,
-                        headerRead,
-                        fileLength,
-                        headerBuf.AsSpan(headerRead, targetEnd - headerRead),
-                        ref remainingBudget);
-                    headerRead += extraRead;
-                    hdr = headerBuf.AsSpan(0, headerRead);
-                }
-            }
-
-            if (optOffset + 96 > headerRead || sizeOfOptionalHeader < 96)
+            if (optOffset + 96 > peRead || sizeOfOptionalHeader < 96)
             {
                 return default;
             }
@@ -531,16 +516,30 @@ public static class PeStaticInspector
             }
 
             int minOptSize = isPe32Plus ? 112 : 96;
-            if (sizeOfOptionalHeader < minOptSize || optOffset + minOptSize > headerRead)
+            if (sizeOfOptionalHeader < minOptSize || optOffset + minOptSize > peRead)
             {
                 return default;
             }
 
+            int secTableRead = 0;
+            if (secTableBytesWanted > 0 && secTableFileOffset < fileLength)
+            {
+                int secWant = (int)Math.Min(secTableBytesWanted, fileLength - secTableFileOffset);
+                secTableRead = ReadBounded(
+                    stream,
+                    secTableFileOffset,
+                    fileLength,
+                    secTableBuf.AsSpan(0, secWant),
+                    ref remainingBudget);
+            }
+
+            ReadOnlySpan<byte> secTableSpan = secTableBuf.AsSpan(0, secTableRead);
             StaticStructuralAnomalies structural = StaticStructuralAnomalies.None;
             StaticCapabilityBits capabilities = StaticCapabilityBits.None;
 
             // Rich header anomaly check (only when a Rich marker exists before PE header).
-            if (HasMalformedRichHeader(hdr[..peOffset]))
+            int richProbeLen = (int)Math.Min((long)dosRead, eLfaNew);
+            if (HasMalformedRichHeader(dosSpan[..richProbeLen]))
             {
                 structural |= StaticStructuralAnomalies.RichHeaderAnomaly;
             }
@@ -618,18 +617,18 @@ public static class PeStaticInspector
 
             for (int i = 0; i < sectionCount; i++)
             {
-                int off = secTableOffset + (i * 40);
-                if (off + 40 > headerRead)
+                int off = i * 40;
+                if (off + 40 > secTableRead)
                 {
                     break;
                 }
 
-                ReadOnlySpan<byte> rawName = hdr.Slice(off, 8);
-                uint virtualSize = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 8, 4));
-                uint virtualAddress = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 12, 4));
-                uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 16, 4));
-                uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 20, 4));
-                uint characteristics = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 36, 4));
+                ReadOnlySpan<byte> rawName = secTableSpan.Slice(off, 8);
+                uint virtualSize = BinaryPrimitives.ReadUInt32LittleEndian(secTableSpan.Slice(off + 8, 4));
+                uint virtualAddress = BinaryPrimitives.ReadUInt32LittleEndian(secTableSpan.Slice(off + 12, 4));
+                uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(secTableSpan.Slice(off + 16, 4));
+                uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(secTableSpan.Slice(off + 20, 4));
+                uint characteristics = BinaryPrimitives.ReadUInt32LittleEndian(secTableSpan.Slice(off + 36, 4));
 
                 sections[parsedSections] = new LightSectionInfo(
                     virtualAddress,
@@ -807,7 +806,7 @@ public static class PeStaticInspector
 
             if (!isGo && !isDotNet && remainingBudget >= 1024)
             {
-                if (HasBoundedGoBuildInfo(stream, fileLength, hdr, secTableOffset, parsedSections, ref remainingBudget))
+                if (HasBoundedGoBuildInfo(stream, fileLength, secTableSpan, 0, parsedSections, ref remainingBudget))
                 {
                     isGo = true;
                     capabilities |= StaticCapabilityBits.GoRuntime;
@@ -836,7 +835,9 @@ public static class PeStaticInspector
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(headerBuf);
+            ArrayPool<byte>.Shared.Return(dosBuf);
+            ArrayPool<byte>.Shared.Return(peHdrBuf);
+            ArrayPool<byte>.Shared.Return(secTableBuf);
             try
             {
                 if (stream.CanSeek)
@@ -2459,69 +2460,216 @@ public static class PeStaticInspector
         }
     }
 
-    private static (string? CompanyName, string? ProductName, string? OriginalFileName) TryExtractVersionInfoStrings(
+    /// <summary>
+    /// Extracts the PE <c>VS_FIXEDFILEINFO</c> file version (<c>dwFileVersionMS</c>/<c>dwFileVersionLS</c>)
+    /// purely in managed code from the file's own bounded (&lt;= 64 KiB) <c>RT_VERSION</c> resource without
+    /// invoking Win32 <c>version.dll</c> (<c>FileVersionInfo.GetVersionInfo</c>), preventing external MUI
+    /// companion symlink resolution on untrusted guest VHDX volumes.
+    /// </summary>
+    public static bool TryReadFixedFileVersion(
+        string fullFilePath,
+        out int major,
+        out int minor,
+        out int build,
+        out int revision)
+    {
+        major = 0;
+        minor = 0;
+        build = 0;
+        revision = 0;
+
+        if (string.IsNullOrWhiteSpace(fullFilePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var fs = new FileStream(
+                fullFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            return TryReadFixedFileVersion(fs, out major, out minor, out build, out revision);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    public static bool TryReadFixedFileVersion(
+        Stream stream,
+        out int major,
+        out int minor,
+        out int build,
+        out int revision)
+    {
+        major = 0;
+        minor = 0;
+        build = 0;
+        revision = 0;
+
+        if (stream is null || !stream.CanRead || !stream.CanSeek)
+        {
+            return false;
+        }
+
+        long fileLength = stream.Length;
+        if (fileLength < MinDosHeaderBytes)
+        {
+            return false;
+        }
+
+        try
+        {
+            stream.Position = 0;
+            using var peReader = new PEReader(stream, PEStreamOptions.LeaveOpen);
+            PEHeaders headers = peReader.PEHeaders;
+            if (headers.PEHeader is not { } optHeader)
+            {
+                return false;
+            }
+
+            if (!TryReadVersionResourceBytes(stream, headers, optHeader, fileLength, out byte[]? rentedBuf, out int dataSize)
+                || rentedBuf is null)
+            {
+                return false;
+            }
+
+            try
+            {
+                return TryParseFixedFileInfo(rentedBuf.AsSpan(0, dataSize), out major, out minor, out build, out revision);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rentedBuf);
+            }
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException or IOException or ArgumentOutOfRangeException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryParseFixedFileInfo(
+        ReadOnlySpan<byte> block,
+        out int major,
+        out int minor,
+        out int build,
+        out int revision)
+    {
+        major = 0;
+        minor = 0;
+        build = 0;
+        revision = 0;
+
+        // VS_FIXEDFILEINFO signature = 0xFEEF04BD (little-endian: BD 04 EF FE).
+        ReadOnlySpan<byte> sig = [0xBD, 0x04, 0xEF, 0xFE];
+        int searchLen = Math.Min(block.Length, 160);
+        int sigPos = block[..searchLen].IndexOf(sig);
+        if (sigPos < 0 || sigPos + 52 > block.Length)
+        {
+            return false;
+        }
+
+        uint fileVerMs = BinaryPrimitives.ReadUInt32LittleEndian(block.Slice(sigPos + 8, 4));
+        uint fileVerLs = BinaryPrimitives.ReadUInt32LittleEndian(block.Slice(sigPos + 12, 4));
+        if (fileVerMs == 0u && fileVerLs == 0u)
+        {
+            return false;
+        }
+
+        major = (int)(fileVerMs >> 16);
+        minor = (int)(fileVerMs & 0xFFFFu);
+        build = (int)(fileVerLs >> 16);
+        revision = (int)(fileVerLs & 0xFFFFu);
+        return true;
+    }
+
+    private static bool TryReadVersionResourceBytes(
         Stream stream,
         PEHeaders headers,
         PEHeader optHeader,
-        long fileLength)
+        long fileLength,
+        out byte[]? rentedBuf,
+        out int dataSizeOut)
     {
+        rentedBuf = null;
+        dataSizeOut = 0;
+
         DirectoryEntry rsrcDir = optHeader.ResourceTableDirectory;
         if (rsrcDir.RelativeVirtualAddress <= 0 || rsrcDir.Size < 16)
         {
-            return (null, null, null);
+            return false;
         }
 
         if (!TryRvaToFileOffset(headers, (uint)rsrcDir.RelativeVirtualAddress, out long rsrcFileBase, out long rsrcAvail))
         {
-            return (null, null, null);
+            return false;
         }
 
         long rsrcMaxLen = Math.Min(rsrcAvail, Math.Min((uint)rsrcDir.Size, fileLength - rsrcFileBase));
         if (rsrcMaxLen < 16)
         {
-            return (null, null, null);
+            return false;
         }
 
-        // Level 1: Find RT_VERSION (type ID = 16).
         if (!TryFindResourceSubDirectoryOffset(stream, rsrcFileBase, rsrcMaxLen, 0, targetId: ResourceTypeVersion, out uint nameDirOffset))
         {
-            return (null, null, null);
+            return false;
         }
 
-        // Level 2: First resource name/ID entry.
         if (!TryFindResourceSubDirectoryOffset(stream, rsrcFileBase, rsrcMaxLen, nameDirOffset, targetId: null, out uint langDirOffset))
         {
-            return (null, null, null);
+            return false;
         }
 
-        // Level 3: First language entry -> IMAGE_RESOURCE_DATA_ENTRY.
         if (!TryFindResourceDataEntry(stream, rsrcFileBase, rsrcMaxLen, langDirOffset, out uint dataRva, out uint dataSize))
         {
-            return (null, null, null);
+            return false;
         }
 
         if (dataSize < 32 || dataSize > MaxVersionResourceBytes)
         {
-            return (null, null, null);
+            return false;
         }
 
         if (!TryRvaToFileOffset(headers, dataRva, out long dataOffset, out long dataAvail)
             || dataSize > dataAvail
             || dataOffset + dataSize > fileLength)
         {
-            return (null, null, null);
+            return false;
         }
 
         byte[] verBuf = ArrayPool<byte>.Shared.Rent((int)dataSize);
+        stream.Position = dataOffset;
+        if (!TryReadExact(stream, verBuf.AsSpan(0, (int)dataSize)))
+        {
+            ArrayPool<byte>.Shared.Return(verBuf);
+            return false;
+        }
+
+        rentedBuf = verBuf;
+        dataSizeOut = (int)dataSize;
+        return true;
+    }
+
+    private static (string? CompanyName, string? ProductName, string? OriginalFileName) TryExtractVersionInfoStrings(
+        Stream stream,
+        PEHeaders headers,
+        PEHeader optHeader,
+        long fileLength)
+    {
+        if (!TryReadVersionResourceBytes(stream, headers, optHeader, fileLength, out byte[]? verBuf, out int dataSize)
+            || verBuf is null)
+        {
+            return (null, null, null);
+        }
+
         try
         {
-            stream.Position = dataOffset;
-            if (!TryReadExact(stream, verBuf.AsSpan(0, (int)dataSize)))
-            {
-                return (null, null, null);
-            }
-
-            return ParseVersionInfoBlock(verBuf.AsSpan(0, (int)dataSize));
+            return ParseVersionInfoBlock(verBuf.AsSpan(0, dataSize));
         }
         finally
         {

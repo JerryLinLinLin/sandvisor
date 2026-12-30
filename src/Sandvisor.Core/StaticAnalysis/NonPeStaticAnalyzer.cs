@@ -80,8 +80,11 @@ public static partial class NonPeStaticAnalyzer
     private static readonly string[] s_lolBinTargets =
     [
         "powershell.exe",
+        "powershell",
         "pwsh.exe",
+        "pwsh",
         "cmd.exe",
+        "%comspec%",
         "mshta.exe",
         "wscript.exe",
         "cscript.exe",
@@ -373,17 +376,21 @@ public static partial class NonPeStaticAnalyzer
 
                 int pos = (int)ShellLinkHeaderSize;
 
-                // Section 1: LinkTargetIDList
+                // Section 1: LinkTargetIDList (preserve slice for LOLBin inspection so TargetIDList-only
+                // phishing .lnk files without LinkInfo/RelativePath cannot bypass masquerade detection).
+                ReadOnlySpan<byte> targetIdListSlice = ReadOnlySpan<byte>.Empty;
                 if ((linkFlags & LnkFlagHasTargetIdList) != 0u && pos + 2 <= data.Length)
                 {
                     ushort idListSize = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(pos, 2));
                     pos += 2;
                     if (pos + idListSize <= data.Length)
                     {
+                        targetIdListSlice = data.Slice(pos, idListSize);
                         pos += idListSize;
                     }
                     else
                     {
+                        targetIdListSlice = data[pos..];
                         pos = data.Length;
                     }
                 }
@@ -438,9 +445,11 @@ public static partial class NonPeStaticAnalyzer
                     : null;
 
                 // Section 4: ExtraData blocks (iterative, bounded)
+                const uint MaxBenignUnknownExtraBlockBytes = 4096u;
                 string? envTarget = null;
                 string? iconEnvTarget = null;
                 bool reachedTerminalBlock = false;
+                bool sawOversizedUnknownExtraBlock = false;
                 for (int b = 0; b < MaxLnkExtraBlocks && pos + 4 <= data.Length; b++)
                 {
                     uint blockSize = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4));
@@ -474,30 +483,51 @@ public static partial class NonPeStaticAnalyzer
                             iconEnvTarget = ReadNullTerminatedAnsi(block.Slice(8, 260));
                         }
                     }
+                    else if (blockSize > MaxBenignUnknownExtraBlockBytes
+                        && (signature & 0xFFFF0000u) != 0xA0000000u)
+                    {
+                        // Unknown oversized ExtraData block ignored by Windows Shell -> common payload smuggle vector.
+                        sawOversizedUnknownExtraBlock = true;
+                    }
 
                     pos += (int)blockSize;
                 }
 
-                // Trailing overlay detection past logical LNK EOF.
-                if (reachedTerminalBlock && pos < fileLength)
+                // Scan the full bounded LNK body past ShellLinkHeaderSize for smuggled PE headers
+                // (even inside unknown ExtraData blocks or after >64 tiny blocks).
+                bool hasEmbeddedPeAnywhere = PeAndRuntimeStaticAnalyzer.ContainsEmbeddedPeHeader(
+                    data,
+                    startOffset: (int)ShellLinkHeaderSize);
+                if (hasEmbeddedPeAnywhere)
                 {
-                    overlaySize = fileLength - pos;
+                    evidence.Facts |= StaticFactFlags.EmbeddedPeDetected;
+                    evidence.StructuralFlags |= StaticStructuralAnomalies.LnkTrailingOverlay;
+                }
+
+                if (sawOversizedUnknownExtraBlock)
+                {
+                    evidence.StructuralFlags |= StaticStructuralAnomalies.LnkTrailingOverlay;
+                }
+
+                // Trailing overlay detection past logical LNK EOF or unconsumed bytes past ExtraData loop exit.
+                if (pos < fileLength)
+                {
+                    long remainingBytes = fileLength - pos;
                     ReadOnlySpan<byte> trailingInBuf = pos < data.Length ? data[pos..] : ReadOnlySpan<byte>.Empty;
-                    if (!trailingInBuf.IsEmpty)
+                    if (reachedTerminalBlock || remainingBytes > MaxLnkTrailingThresholdBytes)
                     {
-                        overlayEntropy = PeAndRuntimeStaticAnalyzer.ComputeEntropy(trailingInBuf);
-                    }
+                        overlaySize = remainingBytes;
+                        if (!trailingInBuf.IsEmpty)
+                        {
+                            overlayEntropy = PeAndRuntimeStaticAnalyzer.ComputeEntropy(trailingInBuf);
+                        }
 
-                    bool hasEmbeddedPe = PeAndRuntimeStaticAnalyzer.ContainsEmbeddedPeHeader(trailingInBuf, startOffset: 0);
-                    bool hasEmbeddedPayloadHint = hasEmbeddedPe || HasTrailingScriptOrArchiveMagic(trailingInBuf);
-                    if (hasEmbeddedPe)
-                    {
-                        evidence.Facts |= StaticFactFlags.EmbeddedPeDetected;
-                    }
-
-                    if (overlaySize > MaxLnkTrailingThresholdBytes || hasEmbeddedPayloadHint)
-                    {
-                        evidence.StructuralFlags |= StaticStructuralAnomalies.LnkTrailingOverlay;
+                        bool hasEmbeddedPayloadHint = hasEmbeddedPeAnywhere
+                            || HasTrailingScriptOrArchiveMagic(trailingInBuf);
+                        if (overlaySize > MaxLnkTrailingThresholdBytes || hasEmbeddedPayloadHint)
+                        {
+                            evidence.StructuralFlags |= StaticStructuralAnomalies.LnkTrailingOverlay;
+                        }
                     }
                 }
                 else if (fileLength > MaxLnkFileBytes)
@@ -519,7 +549,8 @@ public static partial class NonPeStaticAnalyzer
                 }
 
                 bool targetsLolBin = ContainsAnyOrdinalIgnoreCase(combinedTarget, s_lolBinTargets)
-                    || ContainsAnyOrdinalIgnoreCase(arguments, s_lolBinTargets);
+                    || ContainsAnyOrdinalIgnoreCase(arguments, s_lolBinTargets)
+                    || (!targetIdListSlice.IsEmpty && ContainsLolBinTokenInRawBytes(targetIdListSlice));
                 if (targetsLolBin)
                 {
                     evidence.Facts |= StaticFactFlags.ScriptLolBinCall;
@@ -689,21 +720,24 @@ public static partial class NonPeStaticAnalyzer
                 using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
 
                 int entryCount = archive.Entries.Count;
-                if (entryCount > MaxZipEntries)
+                int metadataLimit = Math.Min(entryCount, MaxPreScanZipEntries);
+                int decompressedEntries = 0;
+                if (entryCount > MaxPreScanZipEntries)
                 {
                     truncated = true;
                 }
 
-                int limit = Math.Min(entryCount, MaxZipEntries);
                 byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(32 * 1024);
                 Span<ulong> magicBits = stackalloc ulong[1];
 
                 try
                 {
-                    for (int i = 0; i < limit; i++)
+                    // Scan entry.FullName structural metadata across all <= 4,096 entries (zero decompression),
+                    // while capping actual decompressed entries at MaxZipEntries (256) so >256 dummy padding
+                    // entries cannot hide word/vbaProject.bin or word/_rels/settings.xml.rels.
+                    for (int i = 0; i < metadataLimit; i++)
                     {
-                        if (stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs
-                            || totalDecompressedBytes >= MaxTotalDecompressedBytes)
+                        if (stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs)
                         {
                             truncated = true;
                             break;
@@ -720,101 +754,174 @@ public static partial class NonPeStaticAnalyzer
 
                         if (isVba)
                         {
-                        evidence.StructuralFlags |= StaticStructuralAnomalies.OfficeMacroPresent;
-                    }
+                            evidence.StructuralFlags |= StaticStructuralAnomalies.OfficeMacroPresent;
+                        }
 
-                    bool isOleEmbedding = entryPath.Contains("/embeddings/oleObject", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.Contains("/activeX/activeX", StringComparison.OrdinalIgnoreCase);
-                    if (isOleEmbedding)
-                    {
-                        evidence.Facts |= StaticFactFlags.OfficeDdeOrOle;
-                    }
-
-                    bool isRels = entryPath.EndsWith(".rels", StringComparison.OrdinalIgnoreCase);
-                    bool isDdeXml = entryPath.Equals("word/document.xml", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.StartsWith("word/header", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.StartsWith("word/footer", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase);
-
-                    // Skip nested archives and irrelevant binary media (PNG/JPEG/fonts) completely.
-                    if (!isVba && !isOleEmbedding && !isRels && !isDdeXml)
-                    {
-                        continue;
-                    }
-
-                    // Header-level zip-bomb pre-check before opening entry stream.
-                    long declaredRatioCap = Math.Max(1024L, entry.CompressedLength) * MaxCompressionRatio;
-                    if (entry.Length > MaxEntryDecompressedBytes || entry.Length > declaredRatioCap)
-                    {
-                        truncated = true;
-                        continue;
-                    }
-
-                    long entryMaxAllowed = Math.Min(
-                        Math.Min(MaxEntryDecompressedBytes, declaredRatioCap),
-                        MaxTotalDecompressedBytes - totalDecompressedBytes);
-                    if (entryMaxAllowed <= 0)
-                    {
-                        truncated = true;
-                        break;
-                    }
-
-                    using Stream rawEntryStream = entry.Open();
-                    using var bounded = new BoundedReadStream(rawEntryStream, entryMaxAllowed);
-
-                    if (isRels)
-                    {
-                        int read = ReadBoundedEntryToBuffer(bounded, chunkBuf, ref totalDecompressedBytes, ref truncated);
-                        if (read > 0)
+                        bool isOleEmbedding = entryPath.Contains("/embeddings/oleObject", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.Contains("/activeX/activeX", StringComparison.OrdinalIgnoreCase);
+                        if (isOleEmbedding)
                         {
-                            string xml = Encoding.UTF8.GetString(chunkBuf, 0, read);
+                            evidence.Facts |= StaticFactFlags.OfficeDdeOrOle;
+                        }
+
+                        bool isRels = entryPath.EndsWith(".rels", StringComparison.OrdinalIgnoreCase);
+                        bool isDdeXml = entryPath.Equals("word/document.xml", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.StartsWith("word/header", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.StartsWith("word/footer", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.Equals("xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase);
+
+                        // Skip nested archives and irrelevant binary media (PNG/JPEG/fonts) completely.
+                        if (!isVba && !isOleEmbedding && !isRels && !isDdeXml)
+                        {
+                            continue;
+                        }
+
+                        if (decompressedEntries >= MaxZipEntries || totalDecompressedBytes >= MaxTotalDecompressedBytes)
+                        {
+                            truncated = true;
+                            continue;
+                        }
+
+                        decompressedEntries++;
+
+                        // Header-level zip-bomb pre-check before opening entry stream.
+                        long declaredRatioCap = Math.Max(1024L, entry.CompressedLength) * MaxCompressionRatio;
+                        if (entry.Length > MaxEntryDecompressedBytes || entry.Length > declaredRatioCap)
+                        {
+                            truncated = true;
+                            continue;
+                        }
+
+                        long entryMaxAllowed = Math.Min(
+                            Math.Min(MaxEntryDecompressedBytes, declaredRatioCap),
+                            MaxTotalDecompressedBytes - totalDecompressedBytes);
+                        if (entryMaxAllowed <= 0)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        using Stream rawEntryStream = entry.Open();
+                        using var bounded = new BoundedReadStream(rawEntryStream, entryMaxAllowed);
+
+                        if (isRels)
+                        {
+                            // Stream-scan the entire bounded .rels entry (handles >32 KiB XML comment padding
+                            // and UTF-16LE/UTF-16BE encoded .rels payloads).
                             bool isSettingsRels = entryPath.EndsWith("settings.xml.rels", StringComparison.OrdinalIgnoreCase);
-                            bool hasSuspiciousRelType = xml.Contains("attachedTemplate", StringComparison.OrdinalIgnoreCase)
-                                || xml.Contains("oleObject", StringComparison.OrdinalIgnoreCase)
-                                || xml.Contains("subDocument", StringComparison.OrdinalIgnoreCase)
-                                || xml.Contains("relationships/frame", StringComparison.OrdinalIgnoreCase);
-                            if (OoxmlExternalTargetRegex().IsMatch(xml) && (isSettingsRels || hasSuspiciousRelType))
+                            bool sawExternalTarget = false;
+                            bool sawSuspiciousRelType = false;
+                            Encoding? detectedEnc = null;
+                            string tailCarry = string.Empty;
+
+                            while (true)
                             {
-                                evidence.StructuralFlags |= StaticStructuralAnomalies.OfficeExternalTemplate;
+                                int read = bounded.Read(chunkBuf, 0, chunkBuf.Length);
+                                if (read <= 0)
+                                {
+                                    break;
+                                }
+
+                                totalDecompressedBytes += read;
+                                int decodeOffset = 0;
+                                if (detectedEnc is null)
+                                {
+                                    if (read >= 2 && chunkBuf[0] == 0xFF && chunkBuf[1] == 0xFE)
+                                    {
+                                        detectedEnc = Encoding.Unicode;
+                                        decodeOffset = 2;
+                                    }
+                                    else if (read >= 2 && chunkBuf[0] == 0xFE && chunkBuf[1] == 0xFF)
+                                    {
+                                        detectedEnc = Encoding.BigEndianUnicode;
+                                        decodeOffset = 2;
+                                    }
+                                    else if (LooksLikeUtf16LeXml(chunkBuf.AsSpan(0, read)))
+                                    {
+                                        detectedEnc = Encoding.Unicode;
+                                    }
+                                    else
+                                    {
+                                        detectedEnc = Encoding.UTF8;
+                                    }
+                                }
+
+                                int decodeLen = read - decodeOffset;
+                                if (detectedEnc == Encoding.Unicode || detectedEnc == Encoding.BigEndianUnicode)
+                                {
+                                    decodeLen &= ~1;
+                                }
+
+                                if (decodeLen > 0)
+                                {
+                                    string chunkText = detectedEnc.GetString(chunkBuf, decodeOffset, decodeLen);
+                                    string window = tailCarry.Length > 0 ? string.Concat(tailCarry, chunkText) : chunkText;
+                                    if (!sawExternalTarget && OoxmlExternalTargetRegex().IsMatch(window))
+                                    {
+                                        sawExternalTarget = true;
+                                    }
+
+                                    if (!sawSuspiciousRelType
+                                        && (window.Contains("attachedTemplate", StringComparison.OrdinalIgnoreCase)
+                                            || window.Contains("oleObject", StringComparison.OrdinalIgnoreCase)
+                                            || window.Contains("subDocument", StringComparison.OrdinalIgnoreCase)
+                                            || window.Contains("relationships/frame", StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        sawSuspiciousRelType = true;
+                                    }
+
+                                    tailCarry = window.Length > 256 ? window[^256..] : window;
+                                }
+
+                                if (sawExternalTarget && (isSettingsRels || sawSuspiciousRelType))
+                                {
+                                    evidence.StructuralFlags |= StaticStructuralAnomalies.OfficeExternalTemplate;
+                                    break;
+                                }
+
+                                if (bounded.LimitReached || stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs)
+                                {
+                                    truncated = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    else
-                    {
-                        int rawState = 0;
-                        int magicState = 0;
-                        bool firstChunk = true;
-                        ByteAhoCorasickMatcher rawMatcher = StaticCapabilityRuleCatalog.RawLiteralMatcher;
-                        ByteAhoCorasickMatcher nonPeMatcher = s_nonPeMagicMatcher.Value;
-
-                        while (true)
+                        else
                         {
-                            int read = bounded.Read(chunkBuf, 0, chunkBuf.Length);
-                            if (read <= 0)
-                            {
-                                break;
-                            }
+                            int rawState = 0;
+                            int magicState = 0;
+                            bool firstChunk = true;
+                            ByteAhoCorasickMatcher rawMatcher = StaticCapabilityRuleCatalog.RawLiteralMatcher;
+                            ByteAhoCorasickMatcher nonPeMatcher = s_nonPeMagicMatcher.Value;
 
-                            totalDecompressedBytes += read;
-                            ReadOnlySpan<byte> slice = chunkBuf.AsSpan(0, read);
-                            rawState = rawMatcher.ScanChunk(slice, rawState, evidence.RawLiteralBitsSpan, out _);
-                            magicState = nonPeMatcher.ScanChunk(slice, magicState, magicBits, out _);
-
-                            if (firstChunk && isOleEmbedding && PeAndRuntimeStaticAnalyzer.ContainsEmbeddedPeHeader(slice, 0))
+                            while (true)
                             {
-                                evidence.Facts |= StaticFactFlags.EmbeddedPeDetected;
-                            }
+                                int read = bounded.Read(chunkBuf, 0, chunkBuf.Length);
+                                if (read <= 0)
+                                {
+                                    break;
+                                }
 
-                            firstChunk = false;
-                            if (bounded.LimitReached || stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs)
-                            {
-                                truncated = true;
-                                break;
+                                totalDecompressedBytes += read;
+                                ReadOnlySpan<byte> slice = chunkBuf.AsSpan(0, read);
+                                rawState = rawMatcher.ScanChunk(slice, rawState, evidence.RawLiteralBitsSpan, out _);
+                                magicState = nonPeMatcher.ScanChunk(slice, magicState, magicBits, out _);
+
+                                if (firstChunk && isOleEmbedding && PeAndRuntimeStaticAnalyzer.ContainsEmbeddedPeHeader(slice, 0))
+                                {
+                                    evidence.Facts |= StaticFactFlags.EmbeddedPeDetected;
+                                }
+
+                                firstChunk = false;
+                                if (bounded.LimitReached || stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs)
+                                {
+                                    truncated = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                }
 
                 if (ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.OoxmlDdeAuto))
                 {
@@ -1414,8 +1521,8 @@ public static partial class NonPeStaticAnalyzer
         b.AddPattern("mshta", (int)NonPeTokenId.MsiScriptMshta, BytePatternEncoding.Both);
         b.AddPattern("rundll32", (int)NonPeTokenId.MsiScriptRundll, BytePatternEncoding.Both);
 
-        b.AddPattern("DDEAUTO", (int)NonPeTokenId.OoxmlDdeAuto, BytePatternEncoding.Ascii);
-        b.AddPattern("TargetMode=\"External\"", (int)NonPeTokenId.OoxmlExternalTarget, BytePatternEncoding.Ascii);
+        b.AddPattern("DDEAUTO", (int)NonPeTokenId.OoxmlDdeAuto, BytePatternEncoding.Both);
+        b.AddPattern("TargetMode=\"External\"", (int)NonPeTokenId.OoxmlExternalTarget, BytePatternEncoding.Both);
         b.AddPattern("vbaProject", (int)NonPeTokenId.OoxmlVbaAutoExec, BytePatternEncoding.Both);
         b.AddPattern("_VBA_PROJECT", (int)NonPeTokenId.OoxmlVbaAutoExec, BytePatternEncoding.Both);
         b.AddPattern("AutoOpen", (int)NonPeTokenId.OoxmlVbaAutoExec, BytePatternEncoding.Both);
@@ -1423,6 +1530,60 @@ public static partial class NonPeStaticAnalyzer
         b.AddPattern("Workbook_Open", (int)NonPeTokenId.OoxmlVbaAutoExec, BytePatternEncoding.Both);
 
         return b.Build();
+    }
+
+    private static bool ContainsLolBinTokenInRawBytes(ReadOnlySpan<byte> rawBytes)
+    {
+        if (rawBytes.Length < 4)
+        {
+            return false;
+        }
+
+        // Check both ANSI/UTF-8 and UTF-16LE representations embedded inside MS-SHLLINK LinkTargetIDList
+        // items so TargetIDList-only shortcuts (without LinkInfo or RelativePath) still flag LOLBins.
+        string asciiView = Encoding.Latin1.GetString(rawBytes);
+        if (ContainsAnyOrdinalIgnoreCase(asciiView, s_lolBinTargets))
+        {
+            return true;
+        }
+
+        if (rawBytes.Length >= 8)
+        {
+            string utf16View = Encoding.Unicode.GetString(rawBytes[..(rawBytes.Length & ~1)]);
+            if (ContainsAnyOrdinalIgnoreCase(utf16View, s_lolBinTargets))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool LooksLikeUtf16LeXml(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 8)
+        {
+            return false;
+        }
+
+        // Look for UTF-16LE "<?xml" (3C 00 3F 00) or high odd-NUL ratio in first 64 bytes.
+        int probe = Math.Min(bytes.Length, 64) & ~1;
+        int oddZeros = 0;
+        int evenZeros = 0;
+        for (int i = 0; i < probe; i += 2)
+        {
+            if (bytes[i] == 0)
+            {
+                evenZeros++;
+            }
+
+            if (bytes[i + 1] == 0)
+            {
+                oddZeros++;
+            }
+        }
+
+        return oddZeros >= 4 && evenZeros == 0;
     }
 
     /// <summary>

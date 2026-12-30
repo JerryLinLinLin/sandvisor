@@ -1154,6 +1154,208 @@ public sealed class DetectionV4IntegrationTests : IDisposable
     }
 
     // =========================================================================
+    // 6. Round 2 Security, Anti-Evasion & DoS Hardening Regressions
+    // =========================================================================
+
+    [Fact]
+    public void Round2SecurityAntiEvasionAndDosHardeningRegressions()
+    {
+        DateTimeOffset t0 = new(2026, 12, 20, 16, 0, 0, TimeSpan.Zero);
+
+        // 6a. Fake 68-byte MZ...PE\0\0 prefix prepended to a .hta script polyglot ->
+        //     must fall through to script analysis instead of returning empty FormatKind.Unknown!
+        string polyglotPath = Path.Combine(_tempRoot, "fake_pe_polyglot.hta");
+        byte[] fakePePrefix = new byte[68];
+        fakePePrefix[0] = (byte)'M';
+        fakePePrefix[1] = (byte)'Z';
+        BinaryPrimitives.WriteUInt32LittleEndian(fakePePrefix.AsSpan(0x3C, 4), 0x40u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakePePrefix.AsSpan(0x40, 4), 0x00004550u);
+        byte[] htaBody = Encoding.UTF8.GetBytes(
+            "\r\n<hta:application><script>var sh = new ActiveXObject('WScript.Shell'); sh.Run('powershell -nop -w hidden -enc SQBFAFgA');</script>");
+        byte[] combinedPolyglot = [.. fakePePrefix, .. htaBody];
+        File.WriteAllBytes(polyglotPath, combinedPolyglot);
+        StaticCapabilityProfile polyProfile = StaticIntentAnalyzer.Shared.AnalyzeFile(
+            polyglotPath,
+            @"C:\Users\SandvisorUser\Downloads\fake_pe_polyglot.hta",
+            StaticArtifactSourceKind.PreLaunchMapped);
+        Assert.NotEqual(StaticArtifactFormatKind.Unknown, polyProfile.FormatKind);
+        Assert.NotEmpty(polyProfile.Capabilities);
+
+        // 6b. Pure managed PeStaticInspector.TryReadFixedFileVersion reads real Windows binary version
+        //     directly from RT_VERSION without invoking Win32 FileVersionInfo / .mui symlinks.
+        string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Assert.True(PeStaticInspector.TryReadFixedFileVersion(cmdExe, out int maj, out int min, out int bld, out _));
+        Assert.True(maj >= 10 && bld > 0, $"Unexpected cmd.exe version {maj}.{min}.{bld}");
+
+        // 6c. PeMemoryUnmapper rejects 8-byte fake COM descriptor (DataDirectory[14] = {1, 1}) as IsDotNet == false!
+        byte[] fakeComPe = new byte[0x2000];
+        fakeComPe[0] = (byte)'M';
+        fakeComPe[1] = (byte)'Z';
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(0x3C, 4), 0x80u);
+        int pe = 0x80;
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(pe, 4), 0x00004550u);
+        BinaryPrimitives.WriteUInt16LittleEndian(fakeComPe.AsSpan(pe + 4, 2), 0x8664);
+        BinaryPrimitives.WriteUInt16LittleEndian(fakeComPe.AsSpan(pe + 6, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(fakeComPe.AsSpan(pe + 20, 2), 0x00F0);
+        int opt = pe + 24;
+        BinaryPrimitives.WriteUInt16LittleEndian(fakeComPe.AsSpan(opt, 2), 0x020B);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(opt + 32, 4), 0x1000u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(opt + 36, 4), 0x0200u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(opt + 56, 4), 0x2000u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(opt + 60, 4), 0x0400u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(opt + 108, 4), 16u);
+        // DataDirectory[14] (COM descriptor) at opt + 112 + (14 * 8) = opt + 224: fake {RVA=1, Size=1}
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(opt + 224, 4), 1u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(opt + 228, 4), 1u);
+        int sec = opt + 0x00F0;
+        ".text\0\0\0"u8.CopyTo(fakeComPe.AsSpan(sec, 8));
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(sec + 8, 4), 0x1000u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(sec + 12, 4), 0x1000u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(sec + 16, 4), 0x1000u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(sec + 20, 4), 0x1000u);
+        BinaryPrimitives.WriteUInt32LittleEndian(fakeComPe.AsSpan(sec + 36, 4), 0x60000020u);
+        PeUnmapResult unmappedFakeCom = PeMemoryUnmapper.TryUnmap(fakeComPe);
+        Assert.True(unmappedFakeCom.IsPe);
+        Assert.False(unmappedFakeCom.IsDotNet);
+
+        // 6d. Custom fileRate OOM cap: count > 1024 rejected cleanly!
+        const string OversizedCustomFileRateJson = """
+            {
+              "version": 2,
+              "lists": { "exts": ["docx"] },
+              "rules": [
+                {
+                  "id": "Custom.FileRate.Dos",
+                  "title": "Oversized fileRate",
+                  "group": "Custom.Dos",
+                  "severity": "suspicious",
+                  "enabled": true,
+                  "fileRate": {
+                    "activity": "write",
+                    "extensions": "exts",
+                    "tier": 0,
+                    "count": 500000,
+                    "withinMilliseconds": 60000
+                  }
+                }
+              ]
+            }
+            """;
+        Assert.Throws<InvalidDataException>(() =>
+            OpenRuleSet.Parse(Encoding.UTF8.GetBytes(OversizedCustomFileRateJson), MatcherAstaRuleLayer.Custom, "custom-dos"));
+
+        // 6e. Anti-evasion: param=0xFFFFFFFFFFFFFFFF on remote NtCreateThreadEx stays isRemote=true;
+        //     PPID spoofing (CreatorProcessId=WINWORD, ParentProcessId=explorer) still fires SV.Office.Exec.SpawnShell;
+        //     Login Data::$DATA default stream still triggers SV.Chain.Stealer.EtwBrowserCredExfil!
+        var adapter = new DetectionEventAdapter(bootSeq: 1);
+        var evaluator = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var adapted = new List<OpenEvent>();
+        var coincidences = new List<HookCoincidenceSignal>();
+
+        var evasionBatch = new GuestTelemetryBatch(
+            LastSequence: 200,
+            Processes:
+            [
+                new TelemetryProcessRecord(1000, 4, "explorer.exe", @"C:\Windows\explorer.exe", "explorer.exe", t0, IsAlive: true, ProcessStartKey: 10000ul),
+                new TelemetryProcessRecord(2100, 1000, "WINWORD.EXE", @"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE", "WINWORD.EXE evil.docm", t0, IsAlive: true, ProcessStartKey: 21000ul),
+                // PPID-spoofed powershell.exe: ParentProcessId=1000 (explorer), CreatorProcessId=2100 (WINWORD)!
+                new TelemetryProcessRecord(2101, 1000, "powershell.exe", @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe -nop", t0.AddSeconds(1), IsAlive: true, ProcessStartKey: 21010ul, CreatorProcessId: 2100),
+                new TelemetryProcessRecord(2102, 1000, "victim.exe", @"C:\Windows\System32\notepad.exe", "notepad.exe", t0, IsAlive: true, ProcessStartKey: 21020ul),
+            ],
+            Files:
+            [
+                new TelemetryFileEvent(101, t0.AddSeconds(1), "Read", @"C:\Users\SandvisorUser\AppData\Local\Google\Chrome\User Data\Default\Login Data::$DATA", "powershell.exe", 2101, ProcessStartKey: 21010ul),
+            ],
+            Registry: [],
+            Network:
+            [
+                new TelemetryNetworkEvent(102, t0.AddSeconds(2), "TCP", "198.51.100.88", null, 443, "powershell.exe", 2101, IsBlocked: false, BytesSent: 1024, ProcessStartKey: 21010ul),
+            ],
+            ApiEvents:
+            [
+                new TelemetryApiEvent(103, t0.AddSeconds(2), 0x0115u, "Process", "NtCreateThreadEx", "ntdll.dll", "targetPid=2102, param=0xFFFFFFFFFFFFFFFF", "0", "powershell.exe", 2101, ProcessStartKey: 21010ul, CallerTrustTier: 1u, TargetProcessId: 2102),
+            ]);
+
+        adapter.AdaptGuestBatch(evasionBatch, adapted, coincidences);
+
+        OpenEvent remoteThreadEv = Assert.Single(adapted, static e => e.Event == "api.call" && e.Fields.TryGetValue("api", out string? a) && a == "NtCreateThreadEx");
+        Assert.Equal("true", remoteThreadEv.Fields["isRemote"]);
+
+        AstaBatchEvaluationResult evasionMatches = evaluator.EvaluateBatch(adapted);
+        Assert.Contains(evasionMatches.Matches, static m => m.RuleId == "SV.Office.Exec.SpawnShell");
+        Assert.Contains(evasionMatches.Matches, static m => m.RuleId == "SV.Chain.Stealer.EtwBrowserCredExfil");
+
+        // 6f. Multi-PID WFP blocked burst (5 blocked endpoints attributed to 5 distinct guest PIDs)
+        //     still aggregates sandbox-wide in Lane 0 and triggers SV.Host.Network.WfpBlockedBurst!
+        var multiPidHostEvents = new List<OpenEvent>();
+        for (int p = 0; p < 5; p++)
+        {
+            multiPidHostEvents.Add(new OpenEvent(
+                Event: "network.observe",
+                Sequence: 0,
+                TimestampUtc: t0.AddSeconds(p),
+                ProcessId: 5000 + p,
+                ProcessStartKey: 50000ul + (ulong)p,
+                Fields: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["protocol"] = "TCP",
+                    ["endpoint"] = $"198.51.100.{10 + p}",
+                    ["port"] = "443",
+                    ["blocked"] = "true",
+                    ["isPrivateIp"] = "false",
+                })
+            {
+                TrustLevel = EventTrustLevel.HostVerified,
+            });
+        }
+
+        AstaBatchEvaluationResult wfpBurstRes = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets).EvaluateBatch(multiPidHostEvents);
+        Assert.Contains(wfpBurstRes.Matches, static m => m.RuleId == "SV.Host.Network.WfpBlockedBurst");
+
+        // 6g. Julius v4 cluster eviction protection: 25 Generic-only noise clusters CANNOT evict
+        //     an active Strong Phase 3 cluster!
+        var phase3Hit = new JuliusFindingInput(
+            "SV.Hook.Inject.RemotePe", "SV.Hook.Inject", "tree:phase3",
+            CoreAstaRuleLayer.ApiHook, TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported,
+            1, IsStrong: true, BaseWeight: 22.0, PrimaryTactic: "Privilege Escalation",
+            MaliciousAxes: [DetectionRadarAxes.Loader],
+            MaliciousContributions: [new(DetectionRadarAxes.Loader, 75, IsStrong: true, IsPrimary: true)]);
+        var noiseFindings = new List<JuliusFindingInput> { phase3Hit };
+        for (int d = 0; d < 25; d++)
+        {
+            string cid = $"tree:noise:{d}";
+            noiseFindings.Add(new JuliusFindingInput("SV.Gen.A", "gA", cid, CoreAstaRuleLayer.Generic, TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, 1, false, BaseWeight: 18.0, PrimaryTactic: "Discovery", MaliciousAxes: [DetectionRadarAxes.Backdoor], MaliciousContributions: [new(DetectionRadarAxes.Backdoor, 25, false, true)]));
+            noiseFindings.Add(new JuliusFindingInput("SV.Gen.B", "gB", cid, CoreAstaRuleLayer.Generic, TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, 1, false, BaseWeight: 18.0, PrimaryTactic: "Execution", MaliciousAxes: [DetectionRadarAxes.Loader], MaliciousContributions: [new(DetectionRadarAxes.Loader, 25, false, true)]));
+            noiseFindings.Add(new JuliusFindingInput("SV.Gen.C", "gC", cid, CoreAstaRuleLayer.Generic, TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, 1, false, BaseWeight: 18.0, PrimaryTactic: "Persistence", MaliciousAxes: [DetectionRadarAxes.Backdoor], MaliciousContributions: [new(DetectionRadarAxes.Backdoor, 25, false, true)]));
+        }
+
+        JuliusDecisionResult evictionRes = JuliusScoringEngine.EvaluateSlice(
+            new JuliusStateSnapshot(BootSeq: 1),
+            new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, noiseFindings));
+        Assert.NotNull(evictionRes.State.ClusterStates);
+        Assert.True(evictionRes.State.ClusterStates!.ContainsKey("tree:phase3"), "Strong Phase 3 cluster must survive 25-cluster Generic noise eviction!");
+
+        // 6h. Zone 2 inline IP scrubbing & U+2028/U+2029 collapse + HardenedModelHttpHandler IPv6 IMDS & cleartext public IP block.
+        string scrubbedCmd = TelemetryContextRedactor.RedactAndSanitizeForZone2(
+            "curl http://192.168.1.50:8080/a http://169.254.169.254/latest http://[fd00:ec2::254]/meta\u2028INJECTED",
+            maxChars: 256);
+        Assert.DoesNotContain("192.168.1.50", scrubbedCmd, StringComparison.Ordinal);
+        Assert.DoesNotContain("169.254.169.254", scrubbedCmd, StringComparison.Ordinal);
+        Assert.DoesNotContain("fd00:ec2::254", scrubbedCmd, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain('\u2028', scrubbedCmd);
+
+        Assert.True(HardenedModelHttpHandler.IsAlwaysForbiddenIp(IPAddress.Parse("fd00:ec2::254")));
+        Assert.True(HardenedModelHttpHandler.IsAlwaysForbiddenIp(IPAddress.Parse("100.100.100.200")));
+        Assert.Throws<InvalidOperationException>(() =>
+            HardenedModelHttpHandler.ValidateResolvedAddresses(
+                [IPAddress.Parse("8.8.8.8")],
+                ModelEndpointClass.PrivateLanGateway,
+                isProxyConnection: false,
+                allowPrivateLanGateway: true,
+                isHttps: false));
+    }
+
+    // =========================================================================
     // Synthetic Payload Builders
     // =========================================================================
 

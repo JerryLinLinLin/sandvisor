@@ -592,9 +592,12 @@ public sealed class StaticIntentAnalyzer
         }
 
         // 2. Magic-byte format detection (resilient against spoofed extensions).
-        if (PeAndRuntimeStaticAnalyzer.IsPeMagicPrefix(prefix, fileLength))
+        //    If a file prepends a fake 68-byte MZ...PE\0\0 stub to an HTA/BAT/script polyglot
+        //    whose headers fail PEReader validation (returning FormatKind.Unknown), fall through
+        //    so script/LNK/OOXML/raw scanning still analyzes the payload.
+        if (PeAndRuntimeStaticAnalyzer.IsPeMagicPrefix(stream, prefix, fileLength))
         {
-            return PeAndRuntimeStaticAnalyzer.AnalyzePeStream(
+            StaticCapabilityProfile peProfile = PeAndRuntimeStaticAnalyzer.AnalyzePeStream(
                 stream,
                 fileLength,
                 sha256Hex,
@@ -604,6 +607,12 @@ public sealed class StaticIntentAnalyzer
                 stopwatch,
                 linkedProcessId,
                 linkedProcessStartKey);
+            if (peProfile.FormatKind != StaticArtifactFormatKind.Unknown
+                || peProfile.Tier2DisasmUsed
+                || peProfile.Capabilities.Count > 0)
+            {
+                return peProfile;
+            }
         }
 
         if (sourceKind == StaticArtifactSourceKind.MemoryCaptureShellcode)
@@ -643,6 +652,7 @@ public sealed class StaticIntentAnalyzer
 
         if (NonPeStaticAnalyzer.IsZipMagic(prefix)
             && (NonPeStaticAnalyzer.IsOoxmlExtension(normalizedExt)
+                || normalizedExt is ".doc" or ".xls" or ".ppt"
                 || prefix.IndexOf("[Content_Types].xml"u8) >= 0))
         {
             return NonPeStaticAnalyzer.AnalyzeOoxml(

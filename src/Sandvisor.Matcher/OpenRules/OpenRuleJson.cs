@@ -690,7 +690,7 @@ public static partial class OpenRuleJson
         if (version >= 2 && item.TryGetProperty("fileRate", out JsonElement band))
         {
             ValidateRuleShapeFields(item, version, isBuiltIn, "fileRate");
-            OpenFileRate rate = OpenFileRate.Parse(band);
+            OpenFileRate rate = OpenFileRate.Parse(band, isBuiltIn, ref budget);
             return new Rule(
                 index,
                 id,

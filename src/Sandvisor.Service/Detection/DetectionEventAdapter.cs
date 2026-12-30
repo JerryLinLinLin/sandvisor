@@ -316,7 +316,6 @@ internal sealed class DetectionEventAdapter
     [
         @"C:\Shared\",
         @"\\tsclient\",
-        @"\\sandvisor-share\",
     ];
 
     private sealed record SessionHealthWatermark(
@@ -452,6 +451,7 @@ internal sealed class DetectionEventAdapter
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<int> _lsassPids = [];
     private Func<int, ulong, string?, bool>? _isVerifiedLocalAppDataBrowser;
+    private Func<int, ulong, bool>? _isProcessConfirmedUntrustedOrMixedTrust;
     private readonly Queue<HookRingObservation> _hookCoincidenceRing = new();
     private readonly HashSet<(int Pid, ulong Key, string RuleId)> _coincidenceDedupe = [];
     private readonly Queue<WfpBlockedObservation> _wfpBlockedWindow = new();
@@ -465,7 +465,6 @@ internal sealed class DetectionEventAdapter
     [
         @"C:\Shared\",
         @"\\tsclient\",
-        @"\\sandvisor-share\",
     ];
 
     private int _bootSeq;
@@ -489,6 +488,9 @@ internal sealed class DetectionEventAdapter
 
     public void AttachVerifiedLocalAppDataBrowserChecker(Func<int, ulong, string?, bool>? checker) =>
         _isVerifiedLocalAppDataBrowser = checker;
+
+    public void AttachProcessUntrustedChecker(Func<int, ulong, bool>? checker) =>
+        _isProcessConfirmedUntrustedOrMixedTrust = checker;
 
     public string? TryGetTrackedProcessImagePath(int processId, ulong processStartKey) =>
         FindTrackedProcess(processId, processStartKey)?.ImagePath;
@@ -1555,6 +1557,19 @@ internal sealed class DetectionEventAdapter
             treeGroup = etwTaintedCluster;
             depth = Math.Min(MaxExecutionTreeDepth, (taintedParent?.Depth ?? 0) + 1);
         }
+        // Prefer tracked non-system creatorNode when ETW CreatorProcessId differs from ParentProcessId
+        // (PPID spoofing / WMI breakaway) so spoofed parents cannot split the child out of the attacker tree.
+        bool preferCreatorOverParent = proc.CreatorProcessId > 4
+            && proc.CreatorProcessId != proc.ParentProcessId
+            && creatorNode is not null
+            && !ShouldSplitNewTreeFromParent(creatorNode);
+
+        if (preferCreatorOverParent)
+        {
+            attachedParent = creatorNode;
+            treeGroup = creatorNode!.ExecutionTreeGroup;
+            depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
+        }
         else if (parentNode is not null && !ShouldSplitNewTreeFromParent(parentNode))
         {
             attachedParent = parentNode;
@@ -1579,7 +1594,10 @@ internal sealed class DetectionEventAdapter
             depth = 0;
         }
 
-        bool isContainer = s_shellOrBrowserContainers.Contains(imageName);
+        // Only treat browser filenames as depth-0 container splitters when backed by a canonical
+        // browser install root or verified LocalAppData browser (prevents %TEMP%\chrome.exe from
+        // splitting every spawned child into isolated depth-0 trees).
+        bool isContainer = IsTrustedContainerProcess(imageName, proc.ImagePath, pid, startKey);
         string instanceKey = proc.ProcessStartKey > 0
             ? string.Create(CultureInfo.InvariantCulture, $"b:{_bootSeq}:k:{proc.ProcessStartKey}")
             : string.Create(CultureInfo.InvariantCulture, $"b:{_bootSeq}:p:{pid}:{started.UtcTicks}");
@@ -1615,6 +1633,50 @@ internal sealed class DetectionEventAdapter
 
     private static bool ShouldSplitNewTreeFromParent(TrackedProcessNode parent) =>
         parent.IsShellOrBrowserContainer && parent.Depth == 0;
+
+    private bool IsTrustedContainerProcess(string imageName, string? imagePath, int pid, ulong startKey)
+    {
+        if (!s_shellOrBrowserContainers.Contains(imageName))
+        {
+            return false;
+        }
+
+        // Always allow OS shells (explorer.exe, svchost.exe, services.exe, etc.) when under SystemRoot or no path yet.
+        bool isBrowserName = s_edgeCanonicalBinaries.Contains(imageName)
+            || s_chromeCanonicalBinaries.Contains(imageName)
+            || s_braveCanonicalBinaries.Contains(imageName)
+            || s_operaCanonicalBinaries.Contains(imageName)
+            || s_firefoxCanonicalBinaries.Contains(imageName);
+
+        if (!isBrowserName)
+        {
+            if (string.IsNullOrWhiteSpace(imagePath))
+            {
+                return true;
+            }
+
+            string normShell = imagePath.Trim().Replace('/', '\\');
+            return normShell.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (string.IsNullOrWhiteSpace(imagePath))
+        {
+            return false;
+        }
+
+        if (_isProcessConfirmedUntrustedOrMixedTrust?.Invoke(pid, startKey) == true)
+        {
+            return false;
+        }
+
+        string norm = imagePath.Trim().Replace('/', '\\');
+        return StartsWithAnyPrefix(norm, s_edgeCanonicalRoots)
+            || StartsWithAnyPrefix(norm, s_chromeCanonicalRoots)
+            || StartsWithAnyPrefix(norm, s_braveCanonicalRoots)
+            || StartsWithAnyPrefix(norm, s_operaCanonicalRoots)
+            || StartsWithAnyPrefix(norm, s_firefoxCanonicalRoots)
+            || (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, norm) ?? false);
+    }
 
     private void EvictOldestProcessNodes()
     {
@@ -1714,6 +1776,21 @@ internal sealed class DetectionEventAdapter
             ? ResolveParentStartKey(parentPid, proc.ParentProcessStartKey)
             : 0UL;
         TrackedProcessNode? parentNode = parentPid > 0 ? FindTrackedProcess(parentPid, parentKey) : null;
+
+        // When kernel ETW CreatorProcessId identifies a different tracked non-system creator
+        // (e.g. PPID spoofing via PROC_THREAD_ATTRIBUTE_PARENT_PROCESS or WMI breakaway),
+        // prefer the unspoofable creator for parentProcess/parentImagePath and OpenEvent linkage.
+        if (proc.CreatorProcessId > 4 && proc.CreatorProcessId != proc.ParentProcessId)
+        {
+            TrackedProcessNode? creatorNode = FindTrackedProcess(proc.CreatorProcessId, 0UL);
+            if (creatorNode is not null)
+            {
+                parentPid = creatorNode.ProcessId;
+                parentKey = creatorNode.ProcessStartKey;
+                parentNode = creatorNode;
+            }
+        }
+
         if (parentNode is not null)
         {
             if (!string.IsNullOrWhiteSpace(parentNode.ImageName))
@@ -2379,28 +2456,47 @@ internal sealed class DetectionEventAdapter
 
     private static bool IsSelfTargetedApiCall(TelemetryApiEvent api)
     {
+        // Authoritative structured TargetProcessId takes precedence over text heuristics so
+        // attacker-controlled parameters (e.g. param=0xFFFFFFFFFFFFFFFF or ASCII previews)
+        // can never force isRemote="false" on a known remote target PID.
+        if (api.TargetProcessId > 0)
+        {
+            return api.TargetProcessId == api.ProcessId;
+        }
+
+        if (TryExtractTargetPidFromApi(api, out int targetPid) && targetPid > 0)
+        {
+            return targetPid == api.ProcessId;
+        }
+
         string summary = api.ArgumentsSummary ?? string.Empty;
         string detail = api.Detail ?? string.Empty;
-        if (summary.Contains("0xFFFFFFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase)
-            || summary.Contains("0xFFFFFFFFFFFFFFFE", StringComparison.OrdinalIgnoreCase)
-            || detail.Contains("0xFFFFFFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase)
-            || detail.Contains("0xFFFFFFFFFFFFFFFE", StringComparison.OrdinalIgnoreCase))
+        return ContainsAnchoredSelfPseudoHandle(summary) || ContainsAnchoredSelfPseudoHandle(detail);
+    }
+
+    private static bool ContainsAnchoredSelfPseudoHandle(string text)
+    {
+        if (string.IsNullOrEmpty(text))
         {
-            return true;
+            return false;
         }
 
-        if (TryExtractTargetPidFromApi(api, out int targetPid)
-            && targetPid > 0
-            && targetPid == api.ProcessId)
-        {
-            return true;
-        }
-
-        return false;
+        return text.Contains("target=0xFFFFFFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("target=0xFFFFFFFFFFFFFFFE", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("handle=0xFFFFFFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("handle=0xFFFFFFFFFFFFFFFE", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("processHandle=0xFFFFFFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("threadHandle=0xFFFFFFFFFFFFFFFE", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool TryExtractTargetPidFromApi(TelemetryApiEvent api, out int targetPid)
     {
+        if (api.TargetProcessId > 0)
+        {
+            targetPid = api.TargetProcessId;
+            return true;
+        }
+
         string summary = api.ArgumentsSummary ?? string.Empty;
         if (TryExtractTargetPid(summary, out targetPid))
         {
@@ -2433,7 +2529,7 @@ internal sealed class DetectionEventAdapter
             // Exclude bare NtResumeThread because Windows CreateProcessInternalW routinely invokes
             // NtWriteVirtualMemory + NtResumeThread on every normal child process creation.
             "CreateRemoteThread" or "CreateRemoteThreadEx" or "NtCreateThreadEx"
-                or "NtQueueApcThread" or "NtQueueApcThreadEx"
+                or "NtQueueApcThread" or "NtQueueApcThreadEx" or "NtQueueApcThreadEx2"
                 or "NtSetContextThread" or "RtlWow64SetThreadContext" => HookCoincidenceTrait.ThreadOrApcStart,
             _ => HookCoincidenceTrait.None,
         };
@@ -3423,19 +3519,40 @@ internal sealed class DetectionEventAdapter
             : null;
     }
 
+    private static string StripDefaultDataStreamSuffix(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return path;
+        }
+
+        if (path.EndsWith("::$DATA", StringComparison.OrdinalIgnoreCase) && path.Length > 7)
+        {
+            return path[..^7];
+        }
+
+        if (path.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase) && path.Length > 6)
+        {
+            return path[..^6];
+        }
+
+        return path;
+    }
+
     private static bool IsBrowserCredentialStorePath(string path)
     {
-        bool isBrowserDir = path.Contains(@"\Google\Chrome\User Data\", StringComparison.OrdinalIgnoreCase)
-            || path.Contains(@"\Microsoft\Edge\User Data\", StringComparison.OrdinalIgnoreCase)
-            || path.Contains(@"\BraveSoftware\Brave-Browser\User Data\", StringComparison.OrdinalIgnoreCase)
-            || path.Contains(@"\Opera Software\", StringComparison.OrdinalIgnoreCase)
-            || path.Contains(@"\Mozilla\Firefox\Profiles\", StringComparison.OrdinalIgnoreCase);
+        string canonical = StripDefaultDataStreamSuffix(path);
+        bool isBrowserDir = canonical.Contains(@"\Google\Chrome\User Data\", StringComparison.OrdinalIgnoreCase)
+            || canonical.Contains(@"\Microsoft\Edge\User Data\", StringComparison.OrdinalIgnoreCase)
+            || canonical.Contains(@"\BraveSoftware\Brave-Browser\User Data\", StringComparison.OrdinalIgnoreCase)
+            || canonical.Contains(@"\Opera Software\", StringComparison.OrdinalIgnoreCase)
+            || canonical.Contains(@"\Mozilla\Firefox\Profiles\", StringComparison.OrdinalIgnoreCase);
         if (!isBrowserDir)
         {
             return false;
         }
 
-        string leaf = Path.GetFileName(path);
+        string leaf = Path.GetFileName(canonical);
         return leaf.Equals("Login Data", StringComparison.OrdinalIgnoreCase)
             || leaf.Equals("Local State", StringComparison.OrdinalIgnoreCase)
             || leaf.Equals("Cookies", StringComparison.OrdinalIgnoreCase)
@@ -3445,6 +3562,11 @@ internal sealed class DetectionEventAdapter
 
     private bool IsOwningBrowserProcess(int pid, ulong startKey, string path)
     {
+        if (_isProcessConfirmedUntrustedOrMixedTrust?.Invoke(pid, startKey) == true)
+        {
+            return false;
+        }
+
         TrackedProcessNode? node = FindTrackedProcess(pid, startKey);
         string? imagePath = node?.ImagePath;
         if (string.IsNullOrWhiteSpace(imagePath))
@@ -3594,7 +3716,7 @@ internal sealed class DetectionEventAdapter
                         && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
             || (s_firefoxCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_firefoxCanonicalRoots)))
         {
-            return true;
+            return _isProcessConfirmedUntrustedOrMixedTrust?.Invoke(pid, startKey) != true;
         }
 
         if (s_trustedVaultHelperBinaries.Contains(leaf)
@@ -3604,7 +3726,7 @@ internal sealed class DetectionEventAdapter
                 || (normalizedImage.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase)
                     && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
         {
-            return true;
+            return _isProcessConfirmedUntrustedOrMixedTrust?.Invoke(pid, startKey) != true;
         }
 
         return false;
@@ -5316,8 +5438,10 @@ internal sealed class DetectionEventAdapter
                 break;
             }
 
+            // Extract full URL up to 2048 chars before truncation so Zone 2 secret redaction
+            // sees complete tokens/credentials straddling character 120.
             int end = urlIdx;
-            while (end < stripped.Length && end - urlIdx < 120)
+            while (end < stripped.Length && end - urlIdx < 2048)
             {
                 char c = stripped[end];
                 if (char.IsWhiteSpace(c) || c is '"' or '\'' or ')' or ']' or '}' or '>' or '<' or ';' or ',' or '`')
@@ -5895,7 +6019,7 @@ internal sealed class DetectionEventAdapter
         {
             "NtWriteVirtualMemory" or "WriteProcessMemory"
                 or "CreateRemoteThread" or "CreateRemoteThreadEx"
-                or "NtCreateThreadEx" or "NtQueueApcThread" or "NtQueueApcThreadEx"
+                or "NtCreateThreadEx" or "NtQueueApcThread" or "NtQueueApcThreadEx" or "NtQueueApcThreadEx2"
                 or "NtSetContextThread" or "RtlWow64SetThreadContext" => true,
             "NtMapViewOfSection" or "NtMapViewOfSectionEx" => IsExecutableSectionProtection(api),
             _ => false,

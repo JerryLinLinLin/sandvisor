@@ -519,8 +519,9 @@ public sealed class OpenRuleSession
             {
                 if (_starts.Count >= MaxStarts)
                 {
-                    HasGap = true;
-                    return null;
+                    // Evict the oldest tracked process start so a 4,096-process fork storm can
+                    // never permanently blind subsequent process.start rules.
+                    EvictOldestStartEntry();
                 }
 
                 start = new StartState(item.TimestampUtc.UtcTicks, _gapNumber, fields);
@@ -837,9 +838,39 @@ public sealed class OpenRuleSession
         return !alreadyMet && entries.Count == rule.Count;
     }
 
+    private void EvictOldestStartEntry()
+    {
+        if (_starts.Count == 0)
+        {
+            return;
+        }
+
+        (int Pid, ulong Key) victim = default;
+        long oldestTicks = long.MaxValue;
+        bool found = false;
+        foreach (((int Pid, ulong Key) candidateKey, StartState candidateState) in _starts)
+        {
+            if (candidateState.Ticks < oldestTicks)
+            {
+                oldestTicks = candidateState.Ticks;
+                victim = candidateKey;
+                found = true;
+            }
+        }
+
+        if (found)
+        {
+            _starts.Remove(victim);
+            _dirtyStarts.Remove(victim);
+        }
+    }
+
     private bool Correlate(Rule rule, OpenEvent item, bool lead)
     {
-        bool hostAudit = item.IsHostAudit;
+        // Stateful HostVerified rules (e.g. WfpBlockedBurst, WfpLanScanBurst) aggregate sandbox-wide
+        // even after guest-PID attribution so multi-PID spraying cannot split the window and guest
+        // network drops / window floods can never clear or evict Lane 0 HostVerified windows.
+        bool hostAudit = item.IsHostAudit || rule.RequiredTrust == EventTrustLevel.HostVerified;
         if (!hostAudit && (item.ProcessId == 0 || item.ProcessStartKey == 0))
         {
             HasGap = true;

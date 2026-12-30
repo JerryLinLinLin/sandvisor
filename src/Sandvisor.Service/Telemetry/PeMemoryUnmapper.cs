@@ -106,7 +106,7 @@ internal static class PeMemoryUnmapper
                 Bytes: output,
                 IsPe: true,
                 Is64Bit: layout.Is64Bit,
-                IsDotNet: layout.IsDotNet,
+                IsDotNet: false,
                 WasUnmapped: modified,
                 SectionCount: 0);
         }
@@ -116,6 +116,7 @@ internal static class PeMemoryUnmapper
             TryExtractDotNetMetadata(
                 output,
                 layout,
+                out bool flatVerifiedDotNet,
                 out string? flatAssemblyName,
                 out string? flatModuleName,
                 out string? flatRuntimeVersion);
@@ -123,7 +124,7 @@ internal static class PeMemoryUnmapper
                 Bytes: output,
                 IsPe: true,
                 Is64Bit: layout.Is64Bit,
-                IsDotNet: layout.IsDotNet,
+                IsDotNet: flatVerifiedDotNet,
                 WasUnmapped: modified,
                 SectionCount: layout.SectionCount,
                 DotNetAssemblyName: flatAssemblyName,
@@ -266,6 +267,7 @@ internal static class PeMemoryUnmapper
         TryExtractDotNetMetadata(
             output,
             layout,
+            out bool verifiedDotNet,
             out string? assemblyName,
             out string? moduleName,
             out string? runtimeVersion);
@@ -274,7 +276,7 @@ internal static class PeMemoryUnmapper
             Bytes: output,
             IsPe: true,
             Is64Bit: layout.Is64Bit,
-            IsDotNet: layout.IsDotNet,
+            IsDotNet: verifiedDotNet,
             WasUnmapped: modified,
             SectionCount: layout.SectionCount,
             DotNetAssemblyName: assemblyName,
@@ -285,10 +287,12 @@ internal static class PeMemoryUnmapper
     private static void TryExtractDotNetMetadata(
         byte[] peBytes,
         NtHeaderLayout layout,
+        out bool verifiedDotNetMetadata,
         out string? assemblyName,
         out string? moduleName,
         out string? runtimeVersion)
     {
+        verifiedDotNetMetadata = false;
         assemblyName = null;
         moduleName = null;
         runtimeVersion = null;
@@ -338,6 +342,9 @@ internal static class PeMemoryUnmapper
         {
             return;
         }
+
+        // Verified valid IMAGE_COR20_HEADER (cb >= 0x48) resolving to BSJB (0x424A5342) metadata root.
+        verifiedDotNetMetadata = true;
 
         uint versionLen = BinaryPrimitives.ReadUInt32LittleEndian(meta.Slice(12, 4));
         if (versionLen > 256u || 16 + (int)versionLen + 4 > meta.Length)

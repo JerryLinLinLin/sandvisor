@@ -584,8 +584,6 @@ public static class JuliusScoringEngine
                 continue;
             }
 
-            hasNewSuspiciousFinding = true;
-
             bool isSpecificOrHostOrStrongApi = finding.Layer != AstaRuleLayer.Custom
                 && (finding.Layer == AstaRuleLayer.Specific
                     || effectiveTrust == TelemetryTrustLevel.HostVerified
@@ -622,13 +620,14 @@ public static class JuliusScoringEngine
             int nNew = checked(nOld + addedCount);
             groupHitCounts[groupCompositeKey] = nNew;
 
-            if (finding.Severity == TelemetrySignalSeverity.Critical)
+            // Only genuine NEW built-in Critical findings may claim Tier-1 reserved high-risk
+            // cadence slots so repeating an already-seen Critical or Custom rule cannot starve them.
+            if (finding.Severity == TelemetrySignalSeverity.Critical
+                && finding.Layer != AstaRuleLayer.Custom
+                && nOld == 0)
             {
                 hasCriticalFinding = true;
-                if (nOld == 0)
-                {
-                    hasNewCriticalFinding = true;
-                }
+                hasNewCriticalFinding = true;
             }
 
             double gammaTrust = effectiveTrust == TelemetryTrustLevel.HostVerified
@@ -709,6 +708,14 @@ public static class JuliusScoringEngine
                 double headroom = Math.Max(0.0, LowConfidenceTotalRiskCap - cluster.LowConfidenceTotalRisk);
                 deltaW = Math.Min(deltaW, headroom);
                 cluster.LowConfidenceTotalRisk += deltaW;
+            }
+
+            // Trigger new_suspicious_finding only for genuinely new groups (nOld == 0) or material
+            // marginal risk increases (deltaW >= 4.0) so repeating a saturated low-confidence rule
+            // every 10s cannot exhaust the 18 normal decision slots.
+            if (nOld == 0 || deltaW >= 4.0)
+            {
+                hasNewSuspiciousFinding = true;
             }
 
             if (deltaW > 0.0)
@@ -2490,7 +2497,13 @@ public static class JuliusScoringEngine
         var eligible = new List<MutableClusterState>(clusters.Count);
         foreach (MutableClusterState c in clusters.Values)
         {
-            bool isNonBrowserUntrusted = !c.IsBrowserCluster
+            // Exclude ONLY clean, signed, uncompromised browser clusters (never %TEMP%\chrome.exe
+            // or a DLL-sideloaded mixed-trust browser).
+            bool isCleanSignedBrowser = c.IsBrowserCluster
+                && c.IsSignedClean
+                && !c.IsMixedTrust
+                && !c.IsUntrustedOrLolBin;
+            bool isNonBrowserUntrusted = !isCleanSignedBrowser
                 && (!c.IsSignedClean || c.IsUntrustedOrLolBin || c.IsMixedTrust);
             if (isNonBrowserUntrusted && (c.HasStrongPhase3 || c.HasStrongPhase4))
             {
@@ -2625,8 +2638,31 @@ public static class JuliusScoringEngine
                 return bPinned.CompareTo(aPinned);
             }
 
-            bool aNonZero = (a.PersistRisk + a.BurstRisk) > 0.0001 || a.HardCeiling < 100 || a.HasSpecificOrHostOrStrongApi || a.HasRedlineHit;
-            bool bNonZero = (b.PersistRisk + b.BurstRisk) > 0.0001 || b.HardCeiling < 100 || b.HasSpecificOrHostOrStrongApi || b.HasRedlineHit;
+            // Protect high-confidence Phase 3/4, Redline, Ceiling-dropped, and Specific/Host/StrongApi
+            // clusters strictly above Generic-only noise clusters so 24 noisy Generic clusters cannot
+            // evict an active Phase 3/4 cluster before Phase 4 corroboration arrives.
+            bool aHighConfidence = a.HardCeiling < 100
+                || a.HasRedlineHit
+                || a.HasStrongPhase3
+                || a.HasStrongPhase4
+                || a.HasSpecificOrHostOrStrongApi;
+            bool bHighConfidence = b.HardCeiling < 100
+                || b.HasRedlineHit
+                || b.HasStrongPhase3
+                || b.HasStrongPhase4
+                || b.HasSpecificOrHostOrStrongApi;
+            if (aHighConfidence != bHighConfidence)
+            {
+                return bHighConfidence.CompareTo(aHighConfidence);
+            }
+
+            if (a.HardCeiling != b.HardCeiling)
+            {
+                return a.HardCeiling.CompareTo(b.HardCeiling);
+            }
+
+            bool aNonZero = (a.PersistRisk + a.BurstRisk) > 0.0001;
+            bool bNonZero = (b.PersistRisk + b.BurstRisk) > 0.0001;
             if (aNonZero != bNonZero)
             {
                 return bNonZero.CompareTo(aNonZero);

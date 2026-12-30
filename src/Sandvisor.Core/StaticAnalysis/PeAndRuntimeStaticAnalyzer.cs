@@ -114,7 +114,9 @@ public static class PeAndRuntimeStaticAnalyzer
 
             bool isPe32Plus = optHeader.Magic == PEMagic.PE32Plus;
             string architecture = MapArchitecture(headers.CoffHeader.Machine);
-            bool isSignedPe = optHeader.CertificateTableDirectory.Size > 0;
+            // Do not trust an unverified CertificateTableDirectory.Size > 0 to exempt Tier-2 scanning;
+            // attackers can set DataDirectory[4].Size = 1 with RVA = 0 (ignored by Windows loader).
+            bool isSignedPe = false;
             bool isDll = (headers.CoffHeader.Characteristics & Characteristics.Dll) != 0;
 
             if (!isDll)
@@ -145,8 +147,10 @@ public static class PeAndRuntimeStaticAnalyzer
             // 2. Section structural scan: entropy, RWX, suspicious packer names, WiX/Go markers, max section end.
             string? packerOrRuntimeTag = null;
             double maxCodeOrContentEntropy = 0.0;
-            long maxSectionEnd = Math.Min(fileLength, optHeader.SizeOfHeaders);
+            long maxSectionEnd = Math.Min(fileLength, unchecked((uint)optHeader.SizeOfHeaders));
             int primaryExecSectionIndex = -1;
+            int entryPointSectionIndex = -1;
+            uint entryPointRva = unchecked((uint)optHeader.AddressOfEntryPoint);
             int primaryRdataSectionIndex = -1;
             bool hasAnyExecSection = false;
             int entropyBudgetRemaining = MaxRawScanWindowBytes;
@@ -161,6 +165,18 @@ public static class PeAndRuntimeStaticAnalyzer
                 if (clampedEnd > maxSectionEnd)
                 {
                     maxSectionEnd = clampedEnd;
+                }
+
+                uint secVa = unchecked((uint)sec.VirtualAddress);
+                uint secSpan = Math.Max(unchecked((uint)sec.VirtualSize), unchecked((uint)sec.SizeOfRawData));
+                if (entryPointSectionIndex < 0
+                    && entryPointRva > 0u
+                    && entryPointRva >= secVa
+                    && (ulong)entryPointRva < (ulong)secVa + secSpan
+                    && rawSize > 0
+                    && rawOffset < fileLength)
+                {
+                    entryPointSectionIndex = i;
                 }
 
                 bool isExec = (sec.SectionCharacteristics & (SectionCharacteristics.MemExecute | SectionCharacteristics.ContainsCode)) != 0;
@@ -482,7 +498,9 @@ public static class PeAndRuntimeStaticAnalyzer
                     stream,
                     fileLength,
                     sections,
-                    primaryExecSectionIndex,
+                    sectionCount,
+                    entryPointSectionIndex >= 0 ? entryPointSectionIndex : primaryExecSectionIndex,
+                    entryPointRva,
                     primaryRdataSectionIndex,
                     evidence,
                     stopwatch,
@@ -551,7 +569,25 @@ public static class PeAndRuntimeStaticAnalyzer
             return BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice((int)eLfaNew, 4)) == 0x00004550u;
         }
 
-        return eLfaNew <= 0x10000u;
+        return eLfaNew <= 1024u * 1024u;
+    }
+
+    internal static bool IsPeMagicPrefix(Stream stream, ReadOnlySpan<byte> prefix, long fileLength)
+    {
+        if (!IsPeMagicPrefix(prefix, fileLength))
+        {
+            return false;
+        }
+
+        uint eLfaNew = BinaryPrimitives.ReadUInt32LittleEndian(prefix.Slice(0x3C, 4));
+        if ((long)eLfaNew + 4L <= prefix.Length)
+        {
+            return true;
+        }
+
+        Span<byte> sig = stackalloc byte[4];
+        return ReadSlice(stream, eLfaNew, sig) == 4
+            && BinaryPrimitives.ReadUInt32LittleEndian(sig) == 0x00004550u;
     }
 
     internal static bool ContainsEmbeddedPeHeader(ReadOnlySpan<byte> data, int startOffset)
@@ -1322,45 +1358,114 @@ public static class PeAndRuntimeStaticAnalyzer
 
         try
         {
+            const int MaxMetadataStringBytes = 256;
+            const int MaxMetadataDecodedBytesTotal = 512 * 1024;
+            int stringHeapSize = md.GetHeapSize(HeapIndex.String);
+            int remainingStringBudget = MaxMetadataDecodedBytesTotal;
+            int oversizedSpanStart = -1;
+            int oversizedSpanEnd = -1;
+
+            bool TryReadBoundedString(StringHandle sh, ref bool trunc, out string value)
+            {
+                value = string.Empty;
+                if (sh.IsNil)
+                {
+                    return true;
+                }
+
+                int off = MetadataTokens.GetHeapOffset(sh);
+                if (off < 0 || off >= stringHeapSize)
+                {
+                    trunc = true;
+                    return false;
+                }
+
+                // O(1) suffix skip inside an already-observed oversized #Strings entry.
+                if (off >= oversizedSpanStart && off < oversizedSpanEnd)
+                {
+                    trunc = true;
+                    return false;
+                }
+
+                StringHandle next = md.GetNextHandle(sh);
+                int end = next.IsNil ? stringHeapSize : MetadataTokens.GetHeapOffset(next);
+                int byteLen = end - off;
+                if (byteLen <= 0)
+                {
+                    return true;
+                }
+
+                if (byteLen > MaxMetadataStringBytes)
+                {
+                    oversizedSpanStart = off;
+                    oversizedSpanEnd = end;
+                    trunc = true;
+                    return false;
+                }
+
+                if (remainingStringBudget < byteLen)
+                {
+                    trunc = true;
+                    return false;
+                }
+
+                remainingStringBudget -= byteLen;
+                value = md.GetString(sh);
+                return true;
+            }
+
             // 1. TypeRef table
             int count = 0;
             foreach (TypeReferenceHandle handle in md.TypeReferences)
             {
-                if (++count > MaxMetadataRows)
+                if (++count > MaxMetadataRows || remainingStringBudget <= 0)
                 {
                     truncated = true;
                     break;
                 }
 
-                if ((count & 0xFF) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
+                if ((count & 0x1F) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
                 {
                     break;
                 }
 
                 TypeReference tr = md.GetTypeReference(handle);
-                string ns = md.GetString(tr.Namespace);
-                string name = md.GetString(tr.Name);
-                evidence.AddDotNetType(ns, name);
+                if (TryReadBoundedString(tr.Namespace, ref truncated, out string ns)
+                    && TryReadBoundedString(tr.Name, ref truncated, out string name))
+                {
+                    evidence.AddDotNetType(ns, name);
+                }
             }
 
             // 2. MemberRef table
             count = 0;
             foreach (MemberReferenceHandle handle in md.MemberReferences)
             {
-                if (++count > MaxMetadataRows)
+                if (++count > MaxMetadataRows || remainingStringBudget <= 0)
                 {
                     truncated = true;
                     break;
                 }
 
-                if ((count & 0xFF) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
+                if ((count & 0x1F) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
                 {
                     break;
                 }
 
                 MemberReference mr = md.GetMemberReference(handle);
-                string memberName = md.GetString(mr.Name);
-                (string? parentNs, string? parentName) = ResolveMemberParent(md, mr.Parent);
+                if (!TryReadBoundedString(mr.Name, ref truncated, out string memberName))
+                {
+                    continue;
+                }
+
+                (string? parentNs, string? parentName) = ResolveMemberParentBounded(
+                    md,
+                    mr.Parent,
+                    stringHeapSize,
+                    ref remainingStringBudget,
+                    ref oversizedSpanStart,
+                    ref oversizedSpanEnd,
+                    ref truncated);
                 if (!string.IsNullOrEmpty(parentName))
                 {
                     evidence.AddDotNetMember(parentNs, parentName, memberName);
@@ -1378,20 +1483,20 @@ public static class PeAndRuntimeStaticAnalyzer
             count = 0;
             foreach (TypeDefinitionHandle typeHandle in md.TypeDefinitions)
             {
-                if (++count > MaxMetadataRows)
+                if (++count > MaxMetadataRows || remainingStringBudget <= 0)
                 {
                     truncated = true;
                     break;
                 }
 
-                if ((count & 0xFF) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
+                if ((count & 0x1F) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
                 {
                     break;
                 }
 
                 TypeDefinition td = md.GetTypeDefinition(typeHandle);
-                string typeName = md.GetString(td.Name);
-                if (!typeName.Equals("<Module>", StringComparison.Ordinal))
+                if (TryReadBoundedString(td.Name, ref truncated, out string typeName)
+                    && !typeName.Equals("<Module>", StringComparison.Ordinal))
                 {
                     CheckNameObfuscation(typeName, ref inspectedNames, ref obfuscatedNames, ref controlOrHighUnicodeNames);
                 }
@@ -1400,27 +1505,38 @@ public static class PeAndRuntimeStaticAnalyzer
             count = 0;
             foreach (MethodDefinitionHandle methodHandle in md.MethodDefinitions)
             {
-                if (++count > MaxMetadataRows)
+                if (++count > MaxMetadataRows || remainingStringBudget <= 0)
                 {
                     truncated = true;
                     break;
                 }
 
-                if ((count & 0xFF) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
+                if ((count & 0x1F) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
                 {
                     break;
                 }
 
                 MethodDefinition method = md.GetMethodDefinition(methodHandle);
-                string methodName = md.GetString(method.Name);
+                _ = TryReadBoundedString(method.Name, ref truncated, out string methodName);
                 CheckNameObfuscation(methodName, ref inspectedNames, ref obfuscatedNames, ref controlOrHighUnicodeNames);
 
                 MethodImport import = method.GetImport();
                 if (!import.Module.IsNil)
                 {
                     ModuleReference modRef = md.GetModuleReference(import.Module);
-                    string dllName = md.GetString(modRef.Name);
-                    string funcName = import.Name.IsNil ? methodName : md.GetString(import.Name);
+                    bool dllOk = TryReadBoundedString(modRef.Name, ref truncated, out string dllName);
+                    string funcName = methodName;
+                    bool funcOk = true;
+                    if (!import.Name.IsNil)
+                    {
+                        funcOk = TryReadBoundedString(import.Name, ref truncated, out funcName);
+                    }
+
+                    if (!dllOk || !funcOk || string.IsNullOrEmpty(funcName))
+                    {
+                        continue;
+                    }
+
                     string dllStem = NormalizeImphashDllStem(dllName);
                     evidence.AddImport(dllStem, funcName);
 
@@ -1452,20 +1568,22 @@ public static class PeAndRuntimeStaticAnalyzer
             count = 0;
             foreach (PropertyDefinitionHandle propHandle in md.PropertyDefinitions)
             {
-                if (++count > MaxMetadataRows)
+                if (++count > MaxMetadataRows || remainingStringBudget <= 0)
                 {
                     truncated = true;
                     break;
                 }
 
-                if ((count & 0xFF) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
+                if ((count & 0x1F) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
                 {
                     break;
                 }
 
                 PropertyDefinition prop = md.GetPropertyDefinition(propHandle);
-                string propName = md.GetString(prop.Name);
-                CheckNameObfuscation(propName, ref inspectedNames, ref obfuscatedNames, ref controlOrHighUnicodeNames);
+                if (TryReadBoundedString(prop.Name, ref truncated, out string propName))
+                {
+                    CheckNameObfuscation(propName, ref inspectedNames, ref obfuscatedNames, ref controlOrHighUnicodeNames);
+                }
             }
 
             if (controlOrHighUnicodeNames >= 8
@@ -1474,7 +1592,8 @@ public static class PeAndRuntimeStaticAnalyzer
                 evidence.StructuralFlags |= StaticStructuralAnomalies.DotNetObfuscatedNames;
             }
 
-            // 5. #US UserStrings heap scan (bounded <= 512 KiB, direct UTF-16LE bytes -> Aho-Corasick).
+            // 5. #US UserStrings heap scan (bounded <= 512 KiB total and <= 64 KiB per string, direct UTF-16LE bytes -> Aho-Corasick).
+            const int MaxSingleUserStringBytes = 64 * 1024;
             int usHeapSize = md.GetHeapSize(HeapIndex.UserString);
             int userStringBytesRead = 0;
             int userStringCount = 0;
@@ -1484,34 +1603,9 @@ public static class PeAndRuntimeStaticAnalyzer
 
             while (!usHandle.IsNil && userStringBytesRead < MaxUserStringsBytes && userStringCount < maxUserStrings)
             {
-                if ((userStringCount & 0xFF) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
+                if ((userStringCount & 0x1F) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
                 {
                     break;
-                }
-
-                string value;
-                try
-                {
-                    value = md.GetUserString(usHandle);
-                }
-                catch (Exception ex) when (ex is BadImageFormatException or ArgumentOutOfRangeException)
-                {
-                    break;
-                }
-
-                userStringCount++;
-                if (value.Length > 0)
-                {
-                    int byteLen = value.Length * sizeof(char);
-                    userStringBytesRead += byteLen;
-                    if (userStringBytesRead > MaxUserStringsBytes)
-                    {
-                        truncated = true;
-                        break;
-                    }
-
-                    ReadOnlySpan<byte> utf16Bytes = MemoryMarshal.AsBytes(value.AsSpan());
-                    literalMatcher.Scan(utf16Bytes, evidence.RawLiteralBitsSpan);
                 }
 
                 UserStringHandle next;
@@ -1524,7 +1618,43 @@ public static class PeAndRuntimeStaticAnalyzer
                     break;
                 }
 
-                if (MetadataTokens.GetHeapOffset(next) <= MetadataTokens.GetHeapOffset(usHandle))
+                int curUsOff = MetadataTokens.GetHeapOffset(usHandle);
+                int nextUsOff = next.IsNil ? usHeapSize : MetadataTokens.GetHeapOffset(next);
+                int approxUsBytes = nextUsOff - curUsOff;
+                userStringCount++;
+
+                if (approxUsBytes > 0 && approxUsBytes <= MaxSingleUserStringBytes && userStringBytesRead + approxUsBytes <= MaxUserStringsBytes)
+                {
+                    string value;
+                    try
+                    {
+                        value = md.GetUserString(usHandle);
+                    }
+                    catch (Exception ex) when (ex is BadImageFormatException or ArgumentOutOfRangeException)
+                    {
+                        break;
+                    }
+
+                    if (value.Length > 0)
+                    {
+                        int byteLen = value.Length * sizeof(char);
+                        userStringBytesRead += byteLen;
+                        if (userStringBytesRead > MaxUserStringsBytes)
+                        {
+                            truncated = true;
+                            break;
+                        }
+
+                        ReadOnlySpan<byte> utf16Bytes = MemoryMarshal.AsBytes(value.AsSpan());
+                        literalMatcher.Scan(utf16Bytes, evidence.RawLiteralBitsSpan);
+                    }
+                }
+                else if (approxUsBytes > MaxSingleUserStringBytes)
+                {
+                    truncated = true;
+                }
+
+                if (next.IsNil || MetadataTokens.GetHeapOffset(next) <= curUsOff)
                 {
                     break;
                 }
@@ -1540,18 +1670,76 @@ public static class PeAndRuntimeStaticAnalyzer
         return true;
     }
 
-    private static (string? Ns, string? Name) ResolveMemberParent(MetadataReader md, EntityHandle parent)
+    private static (string? Ns, string? Name) ResolveMemberParentBounded(
+        MetadataReader md,
+        EntityHandle parent,
+        int stringHeapSize,
+        ref int remainingStringBudget,
+        ref int oversizedSpanStart,
+        ref int oversizedSpanEnd,
+        ref bool truncated)
     {
+        const int MaxMetadataStringBytes = 256;
+
+        bool ReadOne(StringHandle sh, ref int remBudget, ref int ovStart, ref int ovEnd, ref bool trunc, out string val)
+        {
+            val = string.Empty;
+            if (sh.IsNil)
+            {
+                return true;
+            }
+
+            int off = MetadataTokens.GetHeapOffset(sh);
+            if (off < 0 || off >= stringHeapSize || (off >= ovStart && off < ovEnd))
+            {
+                trunc = true;
+                return false;
+            }
+
+            StringHandle next = md.GetNextHandle(sh);
+            int end = next.IsNil ? stringHeapSize : MetadataTokens.GetHeapOffset(next);
+            int len = end - off;
+            if (len <= 0)
+            {
+                return true;
+            }
+
+            if (len > MaxMetadataStringBytes)
+            {
+                ovStart = off;
+                ovEnd = end;
+                trunc = true;
+                return false;
+            }
+
+            if (remBudget < len)
+            {
+                trunc = true;
+                return false;
+            }
+
+            remBudget -= len;
+            val = md.GetString(sh);
+            return true;
+        }
+
         if (parent.Kind == HandleKind.TypeReference)
         {
             TypeReference tr = md.GetTypeReference((TypeReferenceHandle)parent);
-            return (md.GetString(tr.Namespace), md.GetString(tr.Name));
+            if (ReadOne(tr.Namespace, ref remainingStringBudget, ref oversizedSpanStart, ref oversizedSpanEnd, ref truncated, out string ns)
+                && ReadOne(tr.Name, ref remainingStringBudget, ref oversizedSpanStart, ref oversizedSpanEnd, ref truncated, out string name))
+            {
+                return (ns, name);
+            }
         }
-
-        if (parent.Kind == HandleKind.TypeDefinition)
+        else if (parent.Kind == HandleKind.TypeDefinition)
         {
             TypeDefinition td = md.GetTypeDefinition((TypeDefinitionHandle)parent);
-            return (md.GetString(td.Namespace), md.GetString(td.Name));
+            if (ReadOne(td.Namespace, ref remainingStringBudget, ref oversizedSpanStart, ref oversizedSpanEnd, ref truncated, out string ns)
+                && ReadOne(td.Name, ref remainingStringBudget, ref oversizedSpanStart, ref oversizedSpanEnd, ref truncated, out string name))
+            {
+                return (ns, name);
+            }
         }
 
         return (null, null);
@@ -1773,8 +1961,9 @@ public static class PeAndRuntimeStaticAnalyzer
             long pos = secStart;
             long scanLimit = secStart + maxScanBytes;
             const int Overlap = 16;
+            int remainingValidations = 64;
 
-            while (pos < scanLimit)
+            while (pos < scanLimit && remainingValidations > 0)
             {
                 if (IsBudgetExceeded(stopwatch, ref truncated))
                 {
@@ -1789,8 +1978,8 @@ public static class PeAndRuntimeStaticAnalyzer
                 }
 
                 ReadOnlySpan<byte> span = chunk.AsSpan(0, read);
-                if (TryFindMagicInChunk(stream, pos, secEnd, span, GoPclntabNeedle120, expectedPtrSize, out location)
-                    || TryFindMagicInChunk(stream, pos, secEnd, span, GoPclntabNeedle118, expectedPtrSize, out location))
+                if (TryFindMagicInChunk(stream, pos, secEnd, span, GoPclntabNeedle120, expectedPtrSize, stopwatch, ref remainingValidations, ref truncated, out location)
+                    || TryFindMagicInChunk(stream, pos, secEnd, span, GoPclntabNeedle118, expectedPtrSize, stopwatch, ref remainingValidations, ref truncated, out location))
                 {
                     return true;
                 }
@@ -1818,11 +2007,16 @@ public static class PeAndRuntimeStaticAnalyzer
         ReadOnlySpan<byte> chunk,
         ReadOnlySpan<byte> needle,
         byte expectedPtrSize,
+        Stopwatch stopwatch,
+        ref int remainingValidations,
+        ref bool truncated,
         out GoPclntabLocation location)
     {
         location = default;
         int searchStart = 0;
-        while (searchStart <= chunk.Length - needle.Length)
+        int candidatesChecked = 0;
+        int headerSize = expectedPtrSize == 8 ? 72 : 40;
+        while (searchStart <= chunk.Length - needle.Length && remainingValidations > 0)
         {
             int rel = chunk[searchStart..].IndexOf(needle);
             if (rel < 0)
@@ -1832,13 +2026,59 @@ public static class PeAndRuntimeStaticAnalyzer
 
             int idx = searchStart + rel;
             long candidateFileOff = chunkFileOffset + idx;
-            if ((candidateFileOff & 3L) == 0L
-                && TryValidateGoPclntabHeader(stream, candidateFileOff, sectionEnd, expectedPtrSize, out location))
+            if ((candidateFileOff & 3L) == 0L)
             {
-                return true;
+                candidatesChecked++;
+                if ((candidatesChecked & 0x0F) == 0 && IsBudgetExceeded(stopwatch, ref truncated))
+                {
+                    return false;
+                }
+
+                // Pre-validate header fields directly from the in-memory chunk before spending any ReadSlice I/O.
+                bool inChunkHeaderValid = true;
+                if (idx + headerSize <= chunk.Length)
+                {
+                    ReadOnlySpan<byte> inChunkHdr = chunk.Slice(idx, headerSize);
+                    long avail = sectionEnd - candidateFileOff;
+                    ulong nfunc = expectedPtrSize == 8
+                        ? BinaryPrimitives.ReadUInt64LittleEndian(inChunkHdr.Slice(8, 8))
+                        : BinaryPrimitives.ReadUInt32LittleEndian(inChunkHdr.Slice(8, 4));
+                    ulong funcnameOff = expectedPtrSize == 8
+                        ? BinaryPrimitives.ReadUInt64LittleEndian(inChunkHdr.Slice(32, 8))
+                        : BinaryPrimitives.ReadUInt32LittleEndian(inChunkHdr.Slice(20, 4));
+                    ulong pclnOff = expectedPtrSize == 8
+                        ? BinaryPrimitives.ReadUInt64LittleEndian(inChunkHdr.Slice(64, 8))
+                        : BinaryPrimitives.ReadUInt32LittleEndian(inChunkHdr.Slice(36, 4));
+
+                    if (avail < headerSize
+                        || nfunc == 0ul
+                        || nfunc > (ulong)MaxGoFuncs
+                        || funcnameOff < (ulong)headerSize
+                        || funcnameOff >= (ulong)avail
+                        || pclnOff < (ulong)headerSize
+                        || pclnOff >= (ulong)avail
+                        || (ulong)avail - pclnOff < (nfunc + 1ul) * 8ul)
+                    {
+                        inChunkHeaderValid = false;
+                    }
+                }
+
+                if (inChunkHeaderValid)
+                {
+                    remainingValidations--;
+                    if (TryValidateGoPclntabHeader(stream, candidateFileOff, sectionEnd, expectedPtrSize, out location))
+                    {
+                        return true;
+                    }
+                }
             }
 
             searchStart = idx + 4;
+        }
+
+        if (remainingValidations <= 0)
+        {
+            truncated = true;
         }
 
         return false;
@@ -2126,7 +2366,9 @@ public static class PeAndRuntimeStaticAnalyzer
         Stream stream,
         long fileLength,
         ImmutableArray<SectionHeader> sections,
-        int execSectionIndex,
+        int sectionCount,
+        int primaryExecSectionIndex,
+        uint entryPointRva,
         int dataSectionIndex,
         StaticEvidenceAccumulator evidence,
         Stopwatch stopwatch,
@@ -2139,16 +2381,63 @@ public static class PeAndRuntimeStaticAnalyzer
 
         try
         {
-            if (execSectionIndex >= 0 && execSectionIndex < sections.Length)
+            int remainingCodeBudget = Tier2OpcodePatternScanner.MaxCodeScanBytes;
+            if (primaryExecSectionIndex >= 0 && primaryExecSectionIndex < sectionCount)
             {
-                SectionHeader sec = sections[execSectionIndex];
-                long rawOff = unchecked((uint)sec.PointerToRawData);
-                long avail = ClampEnd(rawOff, unchecked((uint)sec.SizeOfRawData), fileLength) - rawOff;
-                if (avail > 0)
+                codeBuf = ArrayPool<byte>.Shared.Rent(Tier2OpcodePatternScanner.MaxCodeScanBytes);
+
+                // 1. Anchor primary scan around AddressOfEntryPoint inside the EP/primary exec section
+                //    so NOP-sled prefix padding before EP cannot evade Tier-2 opcode detectors.
+                SectionHeader primarySec = sections[primaryExecSectionIndex];
+                long primaryRawOff = unchecked((uint)primarySec.PointerToRawData);
+                long primaryEnd = ClampEnd(primaryRawOff, unchecked((uint)primarySec.SizeOfRawData), fileLength);
+                long primaryAvail = primaryEnd - primaryRawOff;
+                if (primaryAvail > 0)
                 {
-                    int want = (int)Math.Min(avail, Tier2OpcodePatternScanner.MaxCodeScanBytes);
-                    codeBuf = ArrayPool<byte>.Shared.Rent(want);
-                    codeLen = ReadSlice(stream, rawOff, codeBuf.AsSpan(0, want));
+                    long scanStart = primaryRawOff;
+                    uint secVa = unchecked((uint)primarySec.VirtualAddress);
+                    if (entryPointRva >= secVa)
+                    {
+                        long epDelta = (long)entryPointRva - secVa;
+                        if (epDelta > 4096 && epDelta < primaryAvail)
+                        {
+                            scanStart = primaryRawOff + Math.Max(0L, epDelta - 4096L);
+                        }
+                    }
+
+                    long availFromStart = primaryEnd - scanStart;
+                    int want = (int)Math.Min(availFromStart, remainingCodeBudget);
+                    int read = ReadSlice(stream, scanStart, codeBuf.AsSpan(codeLen, want));
+                    codeLen += read;
+                    remainingCodeBudget -= read;
+                }
+
+                // 2. Scan additional executable sections within the shared Tier-2 budget so a dummy
+                //    first executable section cannot hide shellcode placed in a second code section.
+                for (int i = 0; i < sectionCount && remainingCodeBudget >= 64; i++)
+                {
+                    if (i == primaryExecSectionIndex)
+                    {
+                        continue;
+                    }
+
+                    SectionHeader sec = sections[i];
+                    if ((sec.SectionCharacteristics & (SectionCharacteristics.MemExecute | SectionCharacteristics.ContainsCode)) == 0)
+                    {
+                        continue;
+                    }
+
+                    long rawOff = unchecked((uint)sec.PointerToRawData);
+                    long avail = ClampEnd(rawOff, unchecked((uint)sec.SizeOfRawData), fileLength) - rawOff;
+                    if (avail <= 0)
+                    {
+                        continue;
+                    }
+
+                    int want = (int)Math.Min(avail, remainingCodeBudget);
+                    int read = ReadSlice(stream, rawOff, codeBuf.AsSpan(codeLen, want));
+                    codeLen += read;
+                    remainingCodeBudget -= read;
                 }
             }
             else if (fileLength > 0)
