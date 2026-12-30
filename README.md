@@ -21,6 +21,8 @@
   <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-en-us-light.svg"><img src="docs/images/download-github-en-us-dark.svg" height="48" alt="Download from GitHub Releases"></picture></a>
   &nbsp;
   <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg"><img src="https://get.microsoft.com/images/en-us%20dark.svg" height="48" alt="Download from the Microsoft Store"></picture></a>
+  &nbsp;
+  <a href="#installation"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-en-us-light.svg"><img src="docs/images/download-winget-en-us-dark.svg" height="48" alt="Install with WinGet (Windows Package Manager)"></picture></a>
 </p>
 
 </div>
@@ -134,6 +136,16 @@
 | Memory | 8 GB RAM minimum (16 GB or more recommended) |
 | Storage | SSD with at least 20 GB of free space |
 | Windows 11 ISO | Official Windows 11 multi-edition ISO containing Pro, Enterprise, or Education (x64) for one-time initial setup, including on Windows 11 Home PCs (Home editions inside the ISO omit desktop window streaming components) |
+
+## Installation
+
+Install Sandvisor with [WinGet](https://learn.microsoft.com/windows/package-manager/winget/), or download the standalone installer from [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) or the [Microsoft Store](https://apps.microsoft.com/detail/xp8bgk9l2r99vn):
+
+```powershell
+winget install JerryLinLinLin.Sandvisor
+```
+
+Upgrade anytime with `winget upgrade JerryLinLinLin.Sandvisor`, or keep Sandvisor up to date via built-in auto-updates.
 
 ## CLI & AI Agent Skills
 

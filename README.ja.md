@@ -21,6 +21,8 @@
   <a href="https://github.com/JerryLinLinLin/sandvisor/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-github-ja-light.svg"><img src="docs/images/download-github-ja-dark.svg" height="48" alt="GitHub Releases からダウンロード"></picture></a>
   &nbsp;
   <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/ja%20light.svg"><img src="https://get.microsoft.com/images/ja%20dark.svg" height="48" alt="Microsoft Store からダウンロード"></picture></a>
+  &nbsp;
+  <a href="#インストール"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-ja-light.svg"><img src="docs/images/download-winget-ja-dark.svg" height="48" alt="WinGet（Windows パッケージ管理）からインストール"></picture></a>
 </p>
 
 </div>
@@ -134,6 +136,16 @@
 | メモリ | 最小 8 GB RAM（16 GB 以上を推奨） |
 | ストレージ | 20 GB 以上の空き容量がある SSD |
 | Windows 11 ISO | 初回セットアップ用の公式 Windows 11 マルチエディション x64 ISO（Pro / Enterprise / Education を含む）。現在の PC が Windows 11 Home の場合も公式マルチエディション ISO を使用してください（Home のみの ISO にはデスクトップウィンドウのストリーミングに必要なコンポーネントが含まれていません） |
+
+## インストール
+
+[WinGet](https://learn.microsoft.com/windows/package-manager/winget/) で Sandvisor をインストールするか、[GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) または [Microsoft Store](https://apps.microsoft.com/detail/xp8bgk9l2r99vn) からスタンドアロンインストーラーをダウンロードしてください。
+
+```powershell
+winget install JerryLinLinLin.Sandvisor
+```
+
+更新はいつでも `winget upgrade JerryLinLinLin.Sandvisor` で実行でき、アプリ内蔵の自動アップデートにも対応しています。
 
 ## CLI と AI エージェントスキル
 
