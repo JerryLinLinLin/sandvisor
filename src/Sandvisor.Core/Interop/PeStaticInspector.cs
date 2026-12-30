@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 
 namespace Sandvisor.Core.Interop;
 
@@ -24,7 +25,23 @@ public static class PeStaticInspector
     public const long DefaultSandboxHashBudgetBytes = 256L * 1024 * 1024;
     public const int MaxEmbeddedCertBlobBytes = 256 * 1024;
     public const int FastPathHeaderReadBytes = 4096;
+    public const int MaxLightweightHintReadBytes = 64 * 1024;
     public const int YieldIntervalBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Bounded (&lt;= 64 KiB) static PE structural anomaly and capability bitmasks suitable for
+    /// lightweight in-guest SVE2 Tag 12 extraction.
+    /// </summary>
+    public readonly record struct LightweightStaticHints(
+        StaticStructuralAnomalies StructuralAnomalies,
+        StaticCapabilityBits CapabilityBits);
+
+    private readonly record struct LightSectionInfo(
+        uint VirtualAddress,
+        uint VirtualSize,
+        uint RawPointer,
+        uint RawSize,
+        uint Characteristics);
 
     private const ushort DosSignatureMz = 0x5A4D;
     private const uint PeSignature = 0x00004550;
@@ -353,6 +370,1281 @@ public static class PeStaticInspector
             {
             }
         }
+    }
+
+    /// <summary>
+    /// Extracts bounded (&lt;= 64 KiB total I/O) PE structural anomalies and closed-vocabulary
+    /// static capability bits from an already-open pinned <see cref="SafeFileHandle"/> without
+    /// mutating the handle's OS file pointer or taking ownership of the handle.
+    /// </summary>
+    public static LightweightStaticHints ExtractLightweightStaticHints(
+        SafeFileHandle handle,
+        long? knownLength = null,
+        PeInstallerRuntimeMarker existingMarker = PeInstallerRuntimeMarker.None)
+    {
+        if (handle is null || handle.IsInvalid || handle.IsClosed)
+        {
+            return default;
+        }
+
+        try
+        {
+            long length = knownLength.HasValue && knownLength.Value >= 0
+                ? knownLength.Value
+                : RandomAccess.GetLength(handle);
+            if (length < MinDosHeaderBytes)
+            {
+                return default;
+            }
+
+            using var stream = new RandomAccessHandleStream(handle, length);
+            return ExtractLightweightStaticHints(stream, existingMarker);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            return default;
+        }
+    }
+
+    /// <summary>
+    /// Extracts bounded (&lt;= 64 KiB total I/O) PE structural anomalies and closed-vocabulary
+    /// static capability bits from a readable, seekable <see cref="Stream"/>, restoring the
+    /// stream's position on exit.
+    /// </summary>
+    public static LightweightStaticHints ExtractLightweightStaticHints(
+        Stream stream,
+        PeInstallerRuntimeMarker existingMarker = PeInstallerRuntimeMarker.None)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (!stream.CanRead || !stream.CanSeek)
+        {
+            return default;
+        }
+
+        long originalPosition = stream.Position;
+        long fileLength = stream.Length;
+        if (fileLength < MinDosHeaderBytes)
+        {
+            return default;
+        }
+
+        const int InitialHeaderCap = 8192;
+        const int MaxSections = 96;
+        const int CodeEntropySampleBytes = 16 * 1024;
+        const int OverlaySampleBytes = 8 * 1024;
+        const int MaxIatWindowBytes = 28 * 1024;
+
+        int remainingBudget = MaxLightweightHintReadBytes;
+        byte[] headerBuf = ArrayPool<byte>.Shared.Rent(InitialHeaderCap);
+        try
+        {
+            int headerRead = ReadBounded(
+                stream,
+                0,
+                fileLength,
+                headerBuf.AsSpan(0, (int)Math.Min(FastPathHeaderReadBytes, fileLength)),
+                ref remainingBudget);
+            if (headerRead < MinDosHeaderBytes)
+            {
+                return default;
+            }
+
+            ReadOnlySpan<byte> hdr = headerBuf.AsSpan(0, headerRead);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(hdr) != DosSignatureMz)
+            {
+                return default;
+            }
+
+            uint eLfaNew = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(0x3C, 4));
+            if (eLfaNew < MinDosHeaderBytes || (long)eLfaNew + 24L > fileLength || eLfaNew > InitialHeaderCap - 24)
+            {
+                return default;
+            }
+
+            int peOffset = (int)eLfaNew;
+            if (peOffset + 24 > headerRead)
+            {
+                int extraTarget = (int)Math.Min(InitialHeaderCap, fileLength);
+                int extraRead = ReadBounded(
+                    stream,
+                    headerRead,
+                    fileLength,
+                    headerBuf.AsSpan(headerRead, extraTarget - headerRead),
+                    ref remainingBudget);
+                headerRead += extraRead;
+                hdr = headerBuf.AsSpan(0, headerRead);
+                if (peOffset + 24 > headerRead)
+                {
+                    return default;
+                }
+            }
+
+            if (BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(peOffset, 4)) != PeSignature)
+            {
+                return default;
+            }
+
+            int coffOffset = peOffset + 4;
+            ushort rawSectionCount = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 2, 2));
+            ushort sizeOfOptionalHeader = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 16, 2));
+            ushort coffCharacteristics = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 18, 2));
+
+            int optOffset = coffOffset + 20;
+            int sectionCount = Math.Min((int)rawSectionCount, MaxSections);
+            int secTableOffset = optOffset + sizeOfOptionalHeader;
+            int secTableEnd = secTableOffset + (sectionCount * 40);
+
+            if (secTableEnd > headerRead && headerRead < InitialHeaderCap)
+            {
+                int targetEnd = (int)Math.Min(Math.Min(secTableEnd, InitialHeaderCap), fileLength);
+                if (targetEnd > headerRead)
+                {
+                    int extraRead = ReadBounded(
+                        stream,
+                        headerRead,
+                        fileLength,
+                        headerBuf.AsSpan(headerRead, targetEnd - headerRead),
+                        ref remainingBudget);
+                    headerRead += extraRead;
+                    hdr = headerBuf.AsSpan(0, headerRead);
+                }
+            }
+
+            if (optOffset + 96 > headerRead || sizeOfOptionalHeader < 96)
+            {
+                return default;
+            }
+
+            ushort optMagic = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(optOffset, 2));
+            bool isPe32Plus;
+            if (optMagic == OptionalHeaderMagicPe32Plus)
+            {
+                isPe32Plus = true;
+            }
+            else if (optMagic == OptionalHeaderMagicPe32)
+            {
+                isPe32Plus = false;
+            }
+            else
+            {
+                return default;
+            }
+
+            int minOptSize = isPe32Plus ? 112 : 96;
+            if (sizeOfOptionalHeader < minOptSize || optOffset + minOptSize > headerRead)
+            {
+                return default;
+            }
+
+            StaticStructuralAnomalies structural = StaticStructuralAnomalies.None;
+            StaticCapabilityBits capabilities = StaticCapabilityBits.None;
+
+            // Rich header anomaly check (only when a Rich marker exists before PE header).
+            if (HasMalformedRichHeader(hdr[..peOffset]))
+            {
+                structural |= StaticStructuralAnomalies.RichHeaderAnomaly;
+            }
+
+            uint entryPointRva = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(optOffset + 16, 4));
+            ulong imageBase = isPe32Plus
+                ? BinaryPrimitives.ReadUInt64LittleEndian(hdr.Slice(optOffset + 24, 8))
+                : BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(optOffset + 28, 4));
+            uint sizeOfHeaders = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(optOffset + 60, 4));
+            ushort subsystem = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(optOffset + 68, 2));
+            uint numberOfRvaAndSizes = Math.Min(
+                BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(optOffset + (isPe32Plus ? 108 : 92), 4)),
+                16u);
+            int dataDirBase = optOffset + minOptSize;
+
+            bool isDll = (coffCharacteristics & 0x2000) != 0;
+            bool isNativeDriver = subsystem == 1;
+            if (subsystem == 2)
+            {
+                capabilities |= StaticCapabilityBits.GuiApp;
+            }
+            else if (subsystem == 3)
+            {
+                capabilities |= StaticCapabilityBits.ConsoleApp;
+            }
+            else if (isNativeDriver)
+            {
+                capabilities |= StaticCapabilityBits.DriverOrHardwareIo;
+            }
+
+            bool isDotNet = existingMarker == PeInstallerRuntimeMarker.DotNet;
+            bool isGo = existingMarker == PeInstallerRuntimeMarker.Go;
+            ApplyExistingMarkerCapabilities(existingMarker, ref capabilities);
+
+            static void ReadDataDirectory(
+                ReadOnlySpan<byte> headerSpan,
+                int dirBase,
+                uint dirCount,
+                int index,
+                out uint rva,
+                out uint size)
+            {
+                int pos = dirBase + (index * 8);
+                if (index < dirCount && pos + 8 <= headerSpan.Length)
+                {
+                    rva = BinaryPrimitives.ReadUInt32LittleEndian(headerSpan.Slice(pos, 4));
+                    size = BinaryPrimitives.ReadUInt32LittleEndian(headerSpan.Slice(pos + 4, 4));
+                }
+                else
+                {
+                    rva = 0u;
+                    size = 0u;
+                }
+            }
+
+            ReadDataDirectory(hdr, dataDirBase, numberOfRvaAndSizes, 1, out uint importDirRva, out uint importDirSize);
+            ReadDataDirectory(hdr, dataDirBase, numberOfRvaAndSizes, 4, out uint certOffset, out uint certSize);
+            ReadDataDirectory(hdr, dataDirBase, numberOfRvaAndSizes, 9, out uint tlsDirRva, out uint tlsDirSize);
+            ReadDataDirectory(hdr, dataDirBase, numberOfRvaAndSizes, 14, out uint corDirRva, out uint corDirSize);
+
+            if (corDirRva != 0u && corDirSize >= 72u)
+            {
+                isDotNet = true;
+                capabilities |= StaticCapabilityBits.DotNetApp;
+            }
+
+            // Section table inspection.
+            Span<LightSectionInfo> sections = stackalloc LightSectionInfo[MaxSections];
+            int parsedSections = 0;
+            long endOfLastSection = sizeOfHeaders;
+            int entrySectionIdx = -1;
+            int largestExecIdx = -1;
+            uint largestExecRawSize = 0u;
+            bool hasSuspiciousExpansion = false;
+
+            for (int i = 0; i < sectionCount; i++)
+            {
+                int off = secTableOffset + (i * 40);
+                if (off + 40 > headerRead)
+                {
+                    break;
+                }
+
+                ReadOnlySpan<byte> rawName = hdr.Slice(off, 8);
+                uint virtualSize = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 8, 4));
+                uint virtualAddress = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 12, 4));
+                uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 16, 4));
+                uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 20, 4));
+                uint characteristics = BinaryPrimitives.ReadUInt32LittleEndian(hdr.Slice(off + 36, 4));
+
+                sections[parsedSections] = new LightSectionInfo(
+                    virtualAddress,
+                    virtualSize,
+                    rawPtr,
+                    rawSize,
+                    characteristics);
+
+                if (rawSize > 0u)
+                {
+                    long secEnd = (long)rawPtr + rawSize;
+                    if (secEnd > endOfLastSection && secEnd <= fileLength)
+                    {
+                        endOfLastSection = secEnd;
+                    }
+                }
+
+                bool isExec = (characteristics & 0x2000_0000u) != 0u;
+                bool isWrite = (characteristics & 0x8000_0000u) != 0u;
+                if (isExec && isWrite && (rawSize > 0u || virtualSize > 0u))
+                {
+                    structural |= StaticStructuralAnomalies.RwxSection;
+                }
+
+                ClassifySectionName(rawName, isExec, ref structural, ref capabilities, ref isGo);
+
+                if (isExec && virtualSize >= 4096u && rawSize > 0u && virtualSize >= (long)rawSize * 4L)
+                {
+                    hasSuspiciousExpansion = true;
+                }
+
+                if (isExec && rawSize > 0u)
+                {
+                    uint spanEnd = virtualAddress + Math.Max(virtualSize, rawSize);
+                    if (entryPointRva >= virtualAddress && entryPointRva < spanEnd)
+                    {
+                        entrySectionIdx = parsedSections;
+                    }
+
+                    if (rawSize > largestExecRawSize)
+                    {
+                        largestExecRawSize = rawSize;
+                        largestExecIdx = parsedSections;
+                    }
+                }
+
+                parsedSections++;
+            }
+
+            ReadOnlySpan<LightSectionInfo> secSpan = sections[..parsedSections];
+
+            // Bounded executable section entropy sample (<= 16 KiB).
+            int codeSecIdx = entrySectionIdx >= 0 ? entrySectionIdx : largestExecIdx;
+            if (codeSecIdx >= 0 && remainingBudget > 0)
+            {
+                LightSectionInfo codeSec = secSpan[codeSecIdx];
+                if (codeSec.RawSize >= 4096u && codeSec.RawPointer > 0u && codeSec.RawPointer < fileLength)
+                {
+                    int toRead = (int)Math.Min(Math.Min(codeSec.RawSize, (uint)CodeEntropySampleBytes), (uint)remainingBudget);
+                    byte[] sampleBuf = ArrayPool<byte>.Shared.Rent(toRead);
+                    try
+                    {
+                        int actual = ReadBounded(stream, codeSec.RawPointer, fileLength, sampleBuf.AsSpan(0, toRead), ref remainingBudget);
+                        if (actual >= 1024)
+                        {
+                            double entropy = ComputeShannonEntropy(sampleBuf.AsSpan(0, actual));
+                            if (entropy >= 7.20 || (hasSuspiciousExpansion && entropy >= 6.80))
+                            {
+                                structural |= StaticStructuralAnomalies.PackedHighEntropy;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(sampleBuf);
+                    }
+                }
+            }
+
+            // TLS callbacks check (verify first callback pointer is non-null).
+            uint minTlsSize = isPe32Plus ? 40u : 24u;
+            if (tlsDirRva != 0u
+                && tlsDirSize >= minTlsSize
+                && remainingBudget >= 48
+                && TryLightRvaToFileOffset(secSpan, tlsDirRva, out long tlsFileOffset, out long tlsAvail)
+                && tlsAvail >= minTlsSize)
+            {
+                Span<byte> tlsBytes = stackalloc byte[40];
+                int tlsRead = ReadBounded(stream, tlsFileOffset, fileLength, tlsBytes[..(int)minTlsSize], ref remainingBudget);
+                if (tlsRead == (int)minTlsSize)
+                {
+                    ulong callbacksVa = isPe32Plus
+                        ? BinaryPrimitives.ReadUInt64LittleEndian(tlsBytes.Slice(24, 8))
+                        : BinaryPrimitives.ReadUInt32LittleEndian(tlsBytes.Slice(12, 4));
+                    if (callbacksVa > imageBase)
+                    {
+                        ulong callbacksRva64 = callbacksVa - imageBase;
+                        int ptrSize = isPe32Plus ? 8 : 4;
+                        if (callbacksRva64 <= uint.MaxValue
+                            && TryLightRvaToFileOffset(secSpan, (uint)callbacksRva64, out long cbOffset, out long cbAvail)
+                            && cbAvail >= ptrSize)
+                        {
+                            Span<byte> cbPtr = stackalloc byte[8];
+                            int cbRead = ReadBounded(stream, cbOffset, fileLength, cbPtr[..ptrSize], ref remainingBudget);
+                            if (cbRead == ptrSize)
+                            {
+                                ulong firstCb = isPe32Plus
+                                    ? BinaryPrimitives.ReadUInt64LittleEndian(cbPtr[..8])
+                                    : BinaryPrimitives.ReadUInt32LittleEndian(cbPtr[..4]);
+                                if (firstCb != 0ul)
+                                {
+                                    structural |= StaticStructuralAnomalies.TlsCallbacks;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Overlay marker & high-entropy overlay check (strictly excluding Authenticode CertificateTable).
+            long overlayLimit = (certOffset > 0u && certSize > 0u && certOffset >= endOfLastSection && certOffset <= fileLength)
+                ? certOffset
+                : fileLength;
+            long overlayLength = overlayLimit - endOfLastSection;
+            if (overlayLength >= 16 && endOfLastSection > 0 && remainingBudget > 0)
+            {
+                int overlayToRead = (int)Math.Min(Math.Min(overlayLength, OverlaySampleBytes), remainingBudget);
+                if (overlayToRead >= 16)
+                {
+                    byte[] overlayBuf = ArrayPool<byte>.Shared.Rent(overlayToRead);
+                    try
+                    {
+                        int actual = ReadBounded(stream, endOfLastSection, fileLength, overlayBuf.AsSpan(0, overlayToRead), ref remainingBudget);
+                        ReadOnlySpan<byte> overlaySpan = overlayBuf.AsSpan(0, actual);
+                        if (overlaySpan.IndexOf(NsisOverlayMagic) >= 0)
+                        {
+                            capabilities |= StaticCapabilityBits.NsisInstaller;
+                        }
+                        else if (overlaySpan.IndexOf(InnoSetupMagic1) >= 0 || overlaySpan.IndexOf(InnoSetupMagic2) >= 0)
+                        {
+                            capabilities |= StaticCapabilityBits.InnoInstaller;
+                        }
+
+                        if (overlayLength >= 64 * 1024 && actual >= 1024 && ComputeShannonEntropy(overlaySpan) >= 7.40)
+                        {
+                            structural |= StaticStructuralAnomalies.LargeHighEntropyOverlay;
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(overlayBuf);
+                    }
+                }
+            }
+
+            // Bounded IAT inspection within remaining 64 KiB read budget.
+            int totalImports = 0;
+            bool sawGetProcAddress = false;
+            if (importDirRva != 0u && importDirSize >= 20u && remainingBudget >= 64)
+            {
+                InspectBoundedIat(
+                    stream,
+                    fileLength,
+                    secSpan,
+                    isPe32Plus,
+                    importDirRva,
+                    MaxIatWindowBytes,
+                    ref remainingBudget,
+                    ref capabilities,
+                    ref isDotNet,
+                    ref isGo,
+                    out totalImports,
+                    out sawGetProcAddress);
+            }
+
+            if (!isGo && !isDotNet && remainingBudget >= 1024)
+            {
+                if (HasBoundedGoBuildInfo(stream, fileLength, hdr, secTableOffset, parsedSections, ref remainingBudget))
+                {
+                    isGo = true;
+                    capabilities |= StaticCapabilityBits.GoRuntime;
+                }
+            }
+
+            if (!isDotNet
+                && !isGo
+                && !isNativeDriver
+                && !isDll
+                && fileLength >= 4096
+                && totalImports <= 6)
+            {
+                structural |= StaticStructuralAnomalies.SparseImports;
+                if (sawGetProcAddress)
+                {
+                    capabilities |= StaticCapabilityBits.DynamicApiResolve;
+                }
+            }
+
+            return new LightweightStaticHints(structural, capabilities);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            return default;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(headerBuf);
+            try
+            {
+                if (stream.CanSeek)
+                {
+                    stream.Position = originalPosition;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private static int ReadBounded(
+        Stream stream,
+        long offset,
+        long fileLength,
+        Span<byte> destination,
+        ref int remainingBudget)
+    {
+        if (remainingBudget <= 0 || offset < 0 || offset >= fileLength || destination.IsEmpty)
+        {
+            return 0;
+        }
+
+        int maxToRead = (int)Math.Min(Math.Min(destination.Length, remainingBudget), fileLength - offset);
+        if (maxToRead <= 0)
+        {
+            return 0;
+        }
+
+        stream.Position = offset;
+        int actual = ReadAtMost(stream, destination[..maxToRead]);
+        remainingBudget = Math.Max(0, remainingBudget - actual);
+        return actual;
+    }
+
+    private static bool HasMalformedRichHeader(ReadOnlySpan<byte> dosStubRegion)
+    {
+        if (dosStubRegion.Length <= 0x90)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> searchRegion = dosStubRegion[0x80..];
+        int richRel = searchRegion.IndexOf("Rich"u8);
+        if (richRel < 0 || richRel + 8 > searchRegion.Length)
+        {
+            return false;
+        }
+
+        uint xorKey = BinaryPrimitives.ReadUInt32LittleEndian(searchRegion.Slice(richRel + 4, 4));
+        uint expectedDanS = 0x536E6144u ^ xorKey; // "DanS" little-endian
+        for (int i = 0; i + 4 <= richRel; i += 4)
+        {
+            if (BinaryPrimitives.ReadUInt32LittleEndian(searchRegion.Slice(i, 4)) == expectedDanS)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void ApplyExistingMarkerCapabilities(
+        PeInstallerRuntimeMarker marker,
+        ref StaticCapabilityBits capabilities)
+    {
+        switch (marker)
+        {
+            case PeInstallerRuntimeMarker.Nsis:
+                capabilities |= StaticCapabilityBits.NsisInstaller;
+                break;
+            case PeInstallerRuntimeMarker.Inno:
+                capabilities |= StaticCapabilityBits.InnoInstaller;
+                break;
+            case PeInstallerRuntimeMarker.Wix:
+                capabilities |= StaticCapabilityBits.WixOrMsiInstaller;
+                break;
+            case PeInstallerRuntimeMarker.Go:
+                capabilities |= StaticCapabilityBits.GoRuntime;
+                break;
+            case PeInstallerRuntimeMarker.DotNet:
+                capabilities |= StaticCapabilityBits.DotNetApp;
+                break;
+        }
+    }
+
+    private static void ClassifySectionName(
+        ReadOnlySpan<byte> rawName8,
+        bool isExec,
+        ref StaticStructuralAnomalies structural,
+        ref StaticCapabilityBits capabilities,
+        ref bool isGo)
+    {
+        int len = rawName8.IndexOf((byte)0);
+        ReadOnlySpan<byte> name = len >= 0 ? rawName8[..len] : rawName8;
+        if (name.IsEmpty)
+        {
+            if (isExec)
+            {
+                structural |= StaticStructuralAnomalies.SuspiciousSectionName;
+            }
+
+            return;
+        }
+
+        for (int i = 0; i < name.Length; i++)
+        {
+            byte b = name[i];
+            if (b < 0x20 || b > 0x7E)
+            {
+                if (isExec)
+                {
+                    structural |= StaticStructuralAnomalies.SuspiciousSectionName;
+                }
+
+                return;
+            }
+        }
+
+        if (EqualsAsciiIgnoreCase(name, ".wixburn"u8))
+        {
+            capabilities |= StaticCapabilityBits.WixOrMsiInstaller;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(name, ".gopclntab"u8)
+            || EqualsAsciiIgnoreCase(name, ".go.buildinfo"u8)
+            || EqualsAsciiIgnoreCase(name, "symtab"u8))
+        {
+            isGo = true;
+            capabilities |= StaticCapabilityBits.GoRuntime;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(name, "UPX0"u8)
+            || EqualsAsciiIgnoreCase(name, "UPX1"u8)
+            || EqualsAsciiIgnoreCase(name, "UPX2"u8)
+            || EqualsAsciiIgnoreCase(name, ".aspack"u8)
+            || EqualsAsciiIgnoreCase(name, ".adata"u8)
+            || EqualsAsciiIgnoreCase(name, ".nsp0"u8)
+            || EqualsAsciiIgnoreCase(name, ".nsp1"u8)
+            || EqualsAsciiIgnoreCase(name, ".nsp2"u8)
+            || EqualsAsciiIgnoreCase(name, ".packed"u8)
+            || EqualsAsciiIgnoreCase(name, ".petite"u8)
+            || EqualsAsciiIgnoreCase(name, ".mpress1"u8)
+            || EqualsAsciiIgnoreCase(name, ".mpress2"u8)
+            || EqualsAsciiIgnoreCase(name, ".enigma1"u8)
+            || EqualsAsciiIgnoreCase(name, ".enigma2"u8)
+            || EqualsAsciiIgnoreCase(name, ".vmp0"u8)
+            || EqualsAsciiIgnoreCase(name, ".vmp1"u8)
+            || EqualsAsciiIgnoreCase(name, ".themida"u8)
+            || EqualsAsciiIgnoreCase(name, ".winlice"u8)
+            || EqualsAsciiIgnoreCase(name, ".pelock"u8)
+            || EqualsAsciiIgnoreCase(name, ".fsg"u8)
+            || EqualsAsciiIgnoreCase(name, ".mew"u8)
+            || EqualsAsciiIgnoreCase(name, ".yP"u8)
+            || EqualsAsciiIgnoreCase(name, ".boom"u8)
+            || EqualsAsciiIgnoreCase(name, ".stub"u8))
+        {
+            structural |= StaticStructuralAnomalies.SuspiciousSectionName;
+        }
+    }
+
+    private static double ComputeShannonEntropy(ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty)
+        {
+            return 0.0;
+        }
+
+        Span<int> counts = stackalloc int[256];
+        counts.Clear();
+        for (int i = 0; i < data.Length; i++)
+        {
+            counts[data[i]]++;
+        }
+
+        double entropy = 0.0;
+        double invLen = 1.0 / data.Length;
+        for (int i = 0; i < 256; i++)
+        {
+            int count = counts[i];
+            if (count > 0)
+            {
+                double p = count * invLen;
+                entropy -= p * Math.Log2(p);
+            }
+        }
+
+        return entropy;
+    }
+
+    private static bool TryLightRvaToFileOffset(
+        ReadOnlySpan<LightSectionInfo> sections,
+        uint rva,
+        out long fileOffset,
+        out long availableBytes)
+    {
+        for (int i = 0; i < sections.Length; i++)
+        {
+            LightSectionInfo sec = sections[i];
+            if (sec.RawSize == 0u || sec.RawPointer == 0u || rva < sec.VirtualAddress)
+            {
+                continue;
+            }
+
+            long mappedLen = sec.VirtualSize > 0u ? Math.Min((long)sec.RawSize, (long)sec.VirtualSize) : sec.RawSize;
+            long delta = (long)rva - sec.VirtualAddress;
+            if (delta < mappedLen)
+            {
+                fileOffset = sec.RawPointer + delta;
+                availableBytes = mappedLen - delta;
+                return true;
+            }
+        }
+
+        fileOffset = 0;
+        availableBytes = 0;
+        return false;
+    }
+
+    private static void InspectBoundedIat(
+        Stream stream,
+        long fileLength,
+        ReadOnlySpan<LightSectionInfo> sections,
+        bool isPe32Plus,
+        uint importDirRva,
+        int maxWindowBytes,
+        ref int remainingBudget,
+        ref StaticCapabilityBits capabilities,
+        ref bool isDotNet,
+        ref bool isGo,
+        out int totalImports,
+        out bool sawGetProcAddress)
+    {
+        totalImports = 0;
+        sawGetProcAddress = false;
+
+        if (!TryLightRvaToFileOffset(sections, importDirRva, out long importFileOffset, out long importAvail)
+            || importAvail < 20)
+        {
+            return;
+        }
+
+        // Read one contiguous window around the import directory (reserving 4 KiB for fallback reads
+        // when thunks or Hint/Name entries lie outside the primary window).
+        long windowStart = Math.Max(0L, importFileOffset - 2048L);
+        int windowBudgetCap = remainingBudget > 8192 ? remainingBudget - 4096 : remainingBudget;
+        int windowCap = (int)Math.Min(Math.Min(maxWindowBytes, windowBudgetCap), fileLength - windowStart);
+        if (windowCap < 20)
+        {
+            return;
+        }
+
+        byte[] windowBuf = ArrayPool<byte>.Shared.Rent(windowCap);
+        try
+        {
+            int windowLen = ReadBounded(stream, windowStart, fileLength, windowBuf.AsSpan(0, windowCap), ref remainingBudget);
+            if (windowLen < 20)
+            {
+                return;
+            }
+
+            ReadOnlySpan<byte> window = windowBuf.AsSpan(0, windowLen);
+            if (!isGo && window.IndexOf(GoBuildInfoMagic) >= 0)
+            {
+                isGo = true;
+                capabilities |= StaticCapabilityBits.GoRuntime;
+            }
+            int fallbackReads = 0;
+            const int MaxFallbackReads = 48;
+            const int MaxDllDescriptors = 64;
+            const int MaxTotalApis = 512;
+
+            Span<byte> scratch = stackalloc byte[80];
+            int thunkStride = isPe32Plus ? 8 : 4;
+
+            for (int d = 0; d < MaxDllDescriptors && totalImports < MaxTotalApis; d++)
+            {
+                long descFileOffset = importFileOffset + (d * 20L);
+                scoped ReadOnlySpan<byte> descSpan;
+                if (descFileOffset >= windowStart && descFileOffset + 20L <= windowStart + windowLen)
+                {
+                    descSpan = window.Slice((int)(descFileOffset - windowStart), 20);
+                }
+                else
+                {
+                    if (fallbackReads >= MaxFallbackReads || remainingBudget < 20)
+                    {
+                        break;
+                    }
+
+                    fallbackReads++;
+                    if (ReadBounded(stream, descFileOffset, fileLength, scratch[..20], ref remainingBudget) < 20)
+                    {
+                        break;
+                    }
+
+                    descSpan = scratch[..20];
+                }
+
+                uint origFirstThunk = BinaryPrimitives.ReadUInt32LittleEndian(descSpan[..4]);
+                uint nameRva = BinaryPrimitives.ReadUInt32LittleEndian(descSpan.Slice(12, 4));
+                uint firstThunk = BinaryPrimitives.ReadUInt32LittleEndian(descSpan.Slice(16, 4));
+
+                if (origFirstThunk == 0u && nameRva == 0u && firstThunk == 0u)
+                {
+                    break;
+                }
+
+                if (nameRva != 0u && TryLightRvaToFileOffset(sections, nameRva, out long dllNameOff, out _))
+                {
+                    ReadOnlySpan<byte> dllName = ReadAsciiZFromWindowOrStream(
+                        stream,
+                        fileLength,
+                        window,
+                        windowStart,
+                        dllNameOff,
+                        scratch[..64],
+                        ref remainingBudget,
+                        ref fallbackReads,
+                        MaxFallbackReads);
+                    if (!dllName.IsEmpty)
+                    {
+                        ClassifyImportedDll(dllName, ref capabilities, ref isDotNet);
+                    }
+                }
+
+                uint thunkRva = origFirstThunk != 0u ? origFirstThunk : firstThunk;
+                if (thunkRva == 0u || !TryLightRvaToFileOffset(sections, thunkRva, out long thunkFileOff, out _))
+                {
+                    continue;
+                }
+
+                for (int t = 0; t < 256 && totalImports < MaxTotalApis; t++)
+                {
+                    long entryOff = thunkFileOff + ((long)t * thunkStride);
+                    scoped ReadOnlySpan<byte> thunkBytes;
+                    if (entryOff >= windowStart && entryOff + thunkStride <= windowStart + windowLen)
+                    {
+                        thunkBytes = window.Slice((int)(entryOff - windowStart), thunkStride);
+                    }
+                    else
+                    {
+                        if (fallbackReads >= MaxFallbackReads || remainingBudget < thunkStride)
+                        {
+                            break;
+                        }
+
+                        fallbackReads++;
+                        if (ReadBounded(stream, entryOff, fileLength, scratch[..thunkStride], ref remainingBudget) < thunkStride)
+                        {
+                            break;
+                        }
+
+                        thunkBytes = scratch[..thunkStride];
+                    }
+
+                    ulong thunkVal = isPe32Plus
+                        ? BinaryPrimitives.ReadUInt64LittleEndian(thunkBytes)
+                        : BinaryPrimitives.ReadUInt32LittleEndian(thunkBytes);
+                    if (thunkVal == 0ul)
+                    {
+                        break;
+                    }
+
+                    totalImports++;
+                    bool isOrdinal = isPe32Plus
+                        ? (thunkVal & 0x8000_0000_0000_0000ul) != 0ul
+                        : (thunkVal & 0x8000_0000ul) != 0ul;
+                    if (isOrdinal)
+                    {
+                        continue;
+                    }
+
+                    uint hintNameRva = unchecked((uint)thunkVal);
+                    if (!TryLightRvaToFileOffset(sections, hintNameRva + 2u, out long apiNameOff, out _))
+                    {
+                        continue;
+                    }
+
+                    ReadOnlySpan<byte> apiName = ReadAsciiZFromWindowOrStream(
+                        stream,
+                        fileLength,
+                        window,
+                        windowStart,
+                        apiNameOff,
+                        scratch[..64],
+                        ref remainingBudget,
+                        ref fallbackReads,
+                        MaxFallbackReads);
+                    if (!apiName.IsEmpty)
+                    {
+                        ClassifyImportedApi(apiName, ref capabilities, ref sawGetProcAddress);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(windowBuf);
+        }
+    }
+
+    private static ReadOnlySpan<byte> ReadAsciiZFromWindowOrStream(
+        Stream stream,
+        long fileLength,
+        scoped ReadOnlySpan<byte> window,
+        long windowStart,
+        long targetOffset,
+        Span<byte> scratch,
+        ref int remainingBudget,
+        ref int fallbackReads,
+        int maxFallbackReads)
+    {
+        if (targetOffset >= windowStart && targetOffset < windowStart + window.Length)
+        {
+            int rel = (int)(targetOffset - windowStart);
+            int maxLen = Math.Min(scratch.Length, window.Length - rel);
+            ReadOnlySpan<byte> slice = window.Slice(rel, maxLen);
+            int nul = slice.IndexOf((byte)0);
+            int copyLen = nul >= 0 ? nul : slice.Length;
+            slice[..copyLen].CopyTo(scratch);
+            return scratch[..copyLen];
+        }
+
+        if (fallbackReads >= maxFallbackReads || remainingBudget <= 0)
+        {
+            return ReadOnlySpan<byte>.Empty;
+        }
+
+        fallbackReads++;
+        int read = ReadBounded(stream, targetOffset, fileLength, scratch, ref remainingBudget);
+        if (read <= 0)
+        {
+            return ReadOnlySpan<byte>.Empty;
+        }
+
+        ReadOnlySpan<byte> fallbackSlice = scratch[..read];
+        int fallbackNul = fallbackSlice.IndexOf((byte)0);
+        return fallbackNul >= 0 ? fallbackSlice[..fallbackNul] : fallbackSlice;
+    }
+
+    private static void ClassifyImportedDll(
+        ReadOnlySpan<byte> dllName,
+        ref StaticCapabilityBits capabilities,
+        ref bool isDotNet)
+    {
+        if (EqualsAsciiIgnoreCase(dllName, "winhttp.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "wininet.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "urlmon.dll"u8))
+        {
+            capabilities |= StaticCapabilityBits.HttpClient;
+        }
+        else if (EqualsAsciiIgnoreCase(dllName, "ws2_32.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "wsock32.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "mswsock.dll"u8))
+        {
+            capabilities |= StaticCapabilityBits.RawSocket;
+        }
+        else if (EqualsAsciiIgnoreCase(dllName, "crypt32.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "bcrypt.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "ncrypt.dll"u8))
+        {
+            capabilities |= StaticCapabilityBits.CryptoApi;
+        }
+        else if (EqualsAsciiIgnoreCase(dllName, "ntoskrnl.exe"u8)
+            || EqualsAsciiIgnoreCase(dllName, "hal.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "fltmgr.sys"u8)
+            || EqualsAsciiIgnoreCase(dllName, "ndis.sys"u8))
+        {
+            capabilities |= StaticCapabilityBits.DriverOrHardwareIo;
+        }
+        else if (EqualsAsciiIgnoreCase(dllName, "vaultcli.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "samlib.dll"u8)
+            || EqualsAsciiIgnoreCase(dllName, "dpapi.dll"u8))
+        {
+            capabilities |= StaticCapabilityBits.CredentialAccess;
+        }
+        else if (EqualsAsciiIgnoreCase(dllName, "vssapi.dll"u8))
+        {
+            capabilities |= StaticCapabilityBits.ShadowCopyInhibit;
+        }
+        else if (EqualsAsciiIgnoreCase(dllName, "mscoree.dll"u8))
+        {
+            isDotNet = true;
+            capabilities |= StaticCapabilityBits.DotNetApp;
+        }
+    }
+
+    private static void ClassifyImportedApi(
+        ReadOnlySpan<byte> api,
+        ref StaticCapabilityBits capabilities,
+        ref bool sawGetProcAddress)
+    {
+        if (EqualsAsciiIgnoreCase(api, "GetProcAddress"u8))
+        {
+            sawGetProcAddress = true;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "WriteFile"u8)
+            || EqualsAsciiIgnoreCase(api, "WriteFileEx"u8)
+            || EqualsAsciiIgnoreCase(api, "DeleteFileW"u8)
+            || EqualsAsciiIgnoreCase(api, "DeleteFileA"u8)
+            || EqualsAsciiIgnoreCase(api, "MoveFileExW"u8)
+            || EqualsAsciiIgnoreCase(api, "ReplaceFileW"u8))
+        {
+            capabilities |= StaticCapabilityBits.FileWrite;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "RegSetValueExW"u8)
+            || EqualsAsciiIgnoreCase(api, "RegSetValueExA"u8)
+            || EqualsAsciiIgnoreCase(api, "RegCreateKeyExW"u8)
+            || EqualsAsciiIgnoreCase(api, "RegCreateKeyExA"u8)
+            || EqualsAsciiIgnoreCase(api, "RegDeleteKeyW"u8)
+            || EqualsAsciiIgnoreCase(api, "RegDeleteValueW"u8)
+            || EqualsAsciiIgnoreCase(api, "NtSetValueKey"u8))
+        {
+            capabilities |= StaticCapabilityBits.RegistryWrite;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "WinHttpOpen"u8)
+            || EqualsAsciiIgnoreCase(api, "WinHttpConnect"u8)
+            || EqualsAsciiIgnoreCase(api, "WinHttpSendRequest"u8)
+            || EqualsAsciiIgnoreCase(api, "InternetOpenW"u8)
+            || EqualsAsciiIgnoreCase(api, "InternetOpenA"u8)
+            || EqualsAsciiIgnoreCase(api, "InternetOpenUrlW"u8)
+            || EqualsAsciiIgnoreCase(api, "InternetOpenUrlA"u8)
+            || EqualsAsciiIgnoreCase(api, "URLDownloadToFileW"u8)
+            || EqualsAsciiIgnoreCase(api, "URLDownloadToFileA"u8)
+            || EqualsAsciiIgnoreCase(api, "HttpSendRequestW"u8)
+            || EqualsAsciiIgnoreCase(api, "HttpSendRequestA"u8))
+        {
+            capabilities |= StaticCapabilityBits.HttpClient;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "WSAStartup"u8)
+            || EqualsAsciiIgnoreCase(api, "socket"u8)
+            || EqualsAsciiIgnoreCase(api, "WSASocketW"u8)
+            || EqualsAsciiIgnoreCase(api, "WSASocketA"u8)
+            || EqualsAsciiIgnoreCase(api, "connect"u8)
+            || EqualsAsciiIgnoreCase(api, "WSAConnect"u8)
+            || EqualsAsciiIgnoreCase(api, "bind"u8)
+            || EqualsAsciiIgnoreCase(api, "listen"u8))
+        {
+            capabilities |= StaticCapabilityBits.RawSocket;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "CreateServiceW"u8)
+            || EqualsAsciiIgnoreCase(api, "CreateServiceA"u8)
+            || EqualsAsciiIgnoreCase(api, "ChangeServiceConfigW"u8)
+            || EqualsAsciiIgnoreCase(api, "ChangeServiceConfigA"u8)
+            || EqualsAsciiIgnoreCase(api, "StartServiceW"u8)
+            || EqualsAsciiIgnoreCase(api, "StartServiceA"u8)
+            || EqualsAsciiIgnoreCase(api, "ControlService"u8)
+            || EqualsAsciiIgnoreCase(api, "DeleteService"u8))
+        {
+            capabilities |= StaticCapabilityBits.ServiceControl;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "BCryptEncrypt"u8)
+            || EqualsAsciiIgnoreCase(api, "BCryptDecrypt"u8)
+            || EqualsAsciiIgnoreCase(api, "CryptEncrypt"u8)
+            || EqualsAsciiIgnoreCase(api, "CryptDecrypt"u8)
+            || EqualsAsciiIgnoreCase(api, "CryptAcquireContextW"u8)
+            || EqualsAsciiIgnoreCase(api, "CryptAcquireContextA"u8)
+            || EqualsAsciiIgnoreCase(api, "NCryptDecrypt"u8)
+            || EqualsAsciiIgnoreCase(api, "NCryptEncrypt"u8))
+        {
+            capabilities |= StaticCapabilityBits.CryptoApi;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "DeviceIoControl"u8)
+            || EqualsAsciiIgnoreCase(api, "NtLoadDriver"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwLoadDriver"u8)
+            || EqualsAsciiIgnoreCase(api, "IoCreateDevice"u8)
+            || EqualsAsciiIgnoreCase(api, "MmMapIoSpace"u8))
+        {
+            capabilities |= StaticCapabilityBits.DriverOrHardwareIo;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "WriteProcessMemory"u8)
+            || EqualsAsciiIgnoreCase(api, "NtWriteVirtualMemory"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwWriteVirtualMemory"u8)
+            || EqualsAsciiIgnoreCase(api, "CreateRemoteThread"u8)
+            || EqualsAsciiIgnoreCase(api, "CreateRemoteThreadEx"u8)
+            || EqualsAsciiIgnoreCase(api, "NtCreateThreadEx"u8)
+            || EqualsAsciiIgnoreCase(api, "QueueUserAPC"u8)
+            || EqualsAsciiIgnoreCase(api, "NtQueueApcThread"u8)
+            || EqualsAsciiIgnoreCase(api, "SetThreadContext"u8)
+            || EqualsAsciiIgnoreCase(api, "NtSetContextThread"u8)
+            || EqualsAsciiIgnoreCase(api, "NtUnmapViewOfSection"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwUnmapViewOfSection"u8)
+            || EqualsAsciiIgnoreCase(api, "NtMapViewOfSection"u8))
+        {
+            capabilities |= StaticCapabilityBits.ProcessInjection;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "VirtualAlloc"u8)
+            || EqualsAsciiIgnoreCase(api, "VirtualAllocEx"u8)
+            || EqualsAsciiIgnoreCase(api, "VirtualProtect"u8)
+            || EqualsAsciiIgnoreCase(api, "VirtualProtectEx"u8)
+            || EqualsAsciiIgnoreCase(api, "NtAllocateVirtualMemory"u8)
+            || EqualsAsciiIgnoreCase(api, "NtProtectVirtualMemory"u8))
+        {
+            capabilities |= StaticCapabilityBits.MemoryExecution;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "CryptUnprotectData"u8)
+            || EqualsAsciiIgnoreCase(api, "CredEnumerateW"u8)
+            || EqualsAsciiIgnoreCase(api, "CredEnumerateA"u8)
+            || EqualsAsciiIgnoreCase(api, "CredReadW"u8)
+            || EqualsAsciiIgnoreCase(api, "CredReadA"u8)
+            || EqualsAsciiIgnoreCase(api, "LsaRetrievePrivateData"u8)
+            || EqualsAsciiIgnoreCase(api, "VaultEnumerateItems"u8)
+            || EqualsAsciiIgnoreCase(api, "SamIConnect"u8))
+        {
+            capabilities |= StaticCapabilityBits.CredentialAccess;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "MiniDumpWriteDump"u8))
+        {
+            capabilities |= StaticCapabilityBits.LsassAccess;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "SetWindowsHookExW"u8)
+            || EqualsAsciiIgnoreCase(api, "SetWindowsHookExA"u8)
+            || EqualsAsciiIgnoreCase(api, "GetAsyncKeyState"u8)
+            || EqualsAsciiIgnoreCase(api, "RegisterRawInputDevices"u8))
+        {
+            capabilities |= StaticCapabilityBits.KeylogHooks;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "BitBlt"u8)
+            || EqualsAsciiIgnoreCase(api, "PrintWindow"u8))
+        {
+            capabilities |= StaticCapabilityBits.ScreenCapture;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "GetClipboardData"u8)
+            || EqualsAsciiIgnoreCase(api, "SetClipboardData"u8)
+            || EqualsAsciiIgnoreCase(api, "AddClipboardFormatListener"u8))
+        {
+            capabilities |= StaticCapabilityBits.ClipboardAccess;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "CheckRemoteDebuggerPresent"u8)
+            || EqualsAsciiIgnoreCase(api, "NtSetInformationThread"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwSetInformationThread"u8)
+            || EqualsAsciiIgnoreCase(api, "EnumSystemFirmwareTables"u8)
+            || EqualsAsciiIgnoreCase(api, "GetSystemFirmwareTable"u8))
+        {
+            capabilities |= StaticCapabilityBits.AntiDebugOrAntiVm;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "LdrLoadDll"u8)
+            || EqualsAsciiIgnoreCase(api, "LdrGetProcedureAddress"u8)
+            || EqualsAsciiIgnoreCase(api, "LdrGetDllHandle"u8))
+        {
+            capabilities |= StaticCapabilityBits.DynamicApiResolve;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "ImpersonateLoggedOnUser"u8)
+            || EqualsAsciiIgnoreCase(api, "DuplicateTokenEx"u8)
+            || EqualsAsciiIgnoreCase(api, "CreateProcessWithTokenW"u8)
+            || EqualsAsciiIgnoreCase(api, "SetThreadToken"u8)
+            || EqualsAsciiIgnoreCase(api, "ImpersonateNamedPipeClient"u8)
+            || EqualsAsciiIgnoreCase(api, "NtSetInformationToken"u8))
+        {
+            capabilities |= StaticCapabilityBits.TokenImpersonation;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "NtTraceEvent"u8)
+            || EqualsAsciiIgnoreCase(api, "EtwEventWriteFull"u8)
+            || EqualsAsciiIgnoreCase(api, "AmsiScanBuffer"u8))
+        {
+            capabilities |= StaticCapabilityBits.DefenseEvasion;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "RtlDecompressBuffer"u8)
+            || EqualsAsciiIgnoreCase(api, "RtlCompressBuffer"u8)
+            || EqualsAsciiIgnoreCase(api, "FCIAddFile"u8)
+            || EqualsAsciiIgnoreCase(api, "FDICopy"u8))
+        {
+            capabilities |= StaticCapabilityBits.ArchiveOrCompression;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "WinExec"u8))
+        {
+            capabilities |= StaticCapabilityBits.ScriptExecution;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "CreateVssBackupComponentsInternal"u8)
+            || EqualsAsciiIgnoreCase(api, "VssDeleteSnapshots"u8)
+            || EqualsAsciiIgnoreCase(api, "RmShutdown"u8)
+            || EqualsAsciiIgnoreCase(api, "RmRegisterResources"u8))
+        {
+            capabilities |= StaticCapabilityBits.ShadowCopyInhibit;
+        }
+    }
+
+    private static bool HasBoundedGoBuildInfo(
+        Stream stream,
+        long fileLength,
+        ReadOnlySpan<byte> headerSpan,
+        int secTableOffset,
+        int sectionCount,
+        ref int remainingBudget)
+    {
+        const int GoScanCap = 4096;
+        byte[] buf = ArrayPool<byte>.Shared.Rent(GoScanCap);
+        try
+        {
+            for (int i = 0; i < sectionCount && remainingBudget >= GoBuildInfoMagic.Length; i++)
+            {
+                int off = secTableOffset + (i * 40);
+                if (off + 40 > headerSpan.Length)
+                {
+                    break;
+                }
+
+                ReadOnlySpan<byte> rawName = headerSpan.Slice(off, 8);
+                int nameLen = rawName.IndexOf((byte)0);
+                ReadOnlySpan<byte> name = nameLen >= 0 ? rawName[..nameLen] : rawName;
+                if (!EqualsAsciiIgnoreCase(name, ".rdata"u8) && !EqualsAsciiIgnoreCase(name, ".data"u8))
+                {
+                    continue;
+                }
+
+                uint rawSize = BinaryPrimitives.ReadUInt32LittleEndian(headerSpan.Slice(off + 16, 4));
+                uint rawPtr = BinaryPrimitives.ReadUInt32LittleEndian(headerSpan.Slice(off + 20, 4));
+                if (rawPtr == 0u || rawPtr >= fileLength || rawSize < GoBuildInfoMagic.Length)
+                {
+                    continue;
+                }
+
+                int toRead = (int)Math.Min(Math.Min(rawSize, (uint)GoScanCap), (uint)remainingBudget);
+                int actual = ReadBounded(stream, rawPtr, fileLength, buf.AsSpan(0, toRead), ref remainingBudget);
+                if (actual >= GoBuildInfoMagic.Length && buf.AsSpan(0, actual).IndexOf(GoBuildInfoMagic) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    private static bool EqualsAsciiIgnoreCase(ReadOnlySpan<byte> left, ReadOnlySpan<byte> right)
+    {
+        if (left.Length != right.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Length; i++)
+        {
+            byte a = left[i];
+            byte b = right[i];
+            if (a == b)
+            {
+                continue;
+            }
+
+            if ((uint)(a - 'A') <= ('Z' - 'A'))
+            {
+                a = (byte)(a + 32);
+            }
+
+            if ((uint)(b - 'A') <= ('Z' - 'A'))
+            {
+                b = (byte)(b + 32);
+            }
+
+            if (a != b)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>

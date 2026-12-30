@@ -2064,7 +2064,7 @@ internal static class GuestBackgroundHardening
                     processAttributes: nint.Zero,
                     threadAttributes: nint.Zero,
                     inheritHandles: false,
-                    creationFlags: GuestSystemNative.CreateNoWindow,
+                    creationFlags: GuestSystemNative.CreateNoWindow | GuestSystemNative.CreateSuspended,
                     environment: nint.Zero,
                     currentDirectory: Environment.SystemDirectory,
                     ref startupInfo,
@@ -2074,12 +2074,20 @@ internal static class GuestBackgroundHardening
             }
 
             int childPid = unchecked((int)processInfo.ProcessId);
+            using var processHandle = new SafeKernelHandle(processInfo.ProcessHandle, ownsHandle: true);
+            using var threadHandle = new SafeKernelHandle(processInfo.ThreadHandle, ownsHandle: true);
+
+            // Register excluded infra PID BEFORE resuming the initial thread so PowerShell 4104,
+            // ProcessStart, and Bulk ETW callbacks never observe or speculatively track this helper.
             telemetryCollector?.AddExcludedInfraPid(childPid);
 
             try
             {
-                using var processHandle = new SafeKernelHandle(processInfo.ProcessHandle, ownsHandle: true);
-                using var threadHandle = new SafeKernelHandle(processInfo.ThreadHandle, ownsHandle: true);
+                if (GuestSystemNative.ResumeThread(threadHandle) == uint.MaxValue)
+                {
+                    _ = GuestSystemNative.TerminateProcess(processHandle, 1u);
+                    return false;
+                }
 
                 long startTimestamp = Stopwatch.GetTimestamp();
                 while (true)

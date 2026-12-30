@@ -185,6 +185,16 @@ internal sealed class DevicePathNormalizer
             return trimmed;
         }
 
+        if (trimmed.StartsWith(@"\Device\HarddiskVolumeShadowCopy", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (TryNormalizeSystemRootPrefix(trimmed, out string systemRootPath))
+        {
+            return systemRootPath;
+        }
+
         if (deviceMapOverride is not null)
         {
             return ApplyOverrideMap(trimmed, deviceMapOverride);
@@ -221,6 +231,16 @@ internal sealed class DevicePathNormalizer
             return trimmed;
         }
 
+        if (trimmed.StartsWith(@"\Device\HarddiskVolumeShadowCopy", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (TryNormalizeSystemRootPrefix(trimmed, out string systemRootPath))
+        {
+            return systemRootPath;
+        }
+
         if (deviceMapOverride is not null)
         {
             return ApplyOverrideMap(trimmed, deviceMapOverride);
@@ -232,6 +252,25 @@ internal sealed class DevicePathNormalizer
         }
 
         return NormalizeWithSystemCache(trimmed, isNoisyFilePath);
+    }
+
+    private static bool TryNormalizeSystemRootPrefix(string path, out string normalized)
+    {
+        const string SystemRootPrefix = @"\SystemRoot\";
+        if (path.StartsWith(SystemRootPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (string.IsNullOrWhiteSpace(winDir))
+            {
+                winDir = @"C:\Windows";
+            }
+
+            normalized = string.Concat(winDir.TrimEnd('\\'), @"\", path[SystemRootPrefix.Length..]);
+            return true;
+        }
+
+        normalized = path;
+        return false;
     }
 
     public static void RefreshSystemDeviceMappings()

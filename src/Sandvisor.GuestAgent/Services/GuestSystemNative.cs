@@ -288,6 +288,10 @@ internal static unsafe partial class GuestSystemNative
     internal const uint FileAttributeDirectory = 0x00000010u;
     internal const uint FileAttributeNormal = 0x00000080u;
     internal const uint FileAttributeReparsePoint = 0x00000400u;
+    internal const uint FileAttributeOffline = 0x00001000u;
+    internal const uint FileAttributeRecallOnOpen = 0x00040000u;
+    internal const uint FileAttributeRecallOnDataAccess = 0x00400000u;
+    internal const uint FileFlagOpenNoRecall = 0x00100000u;
     internal const uint FileFlagOpenReparsePoint = 0x00200000u;
     internal const uint FileTypeDisk = 0x0001u;
     internal const uint VolumeNameDos = 0x00000000u;
