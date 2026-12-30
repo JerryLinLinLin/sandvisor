@@ -14,75 +14,73 @@
   </UserControl.Styles>
 
   <Panel ClipToBounds="True" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
-    <!-- COLD OVERVIEW SKELETON (Matches Borderless C1 Showcase; Delayed Anti-Flash Gate) -->
+    <!-- COLD OVERVIEW SKELETON (Matches Unified Borderless C1 Showcase; Delayed Anti-Flash Gate) -->
     <ScrollViewer x:Name="InspectorOverviewSkeleton"
                   Classes="SkeletonGroup"
                   IsVisible="{Binding ShowOverviewSkeleton}"
                   HorizontalScrollBarVisibility="Disabled"
                   VerticalScrollBarVisibility="Disabled">
-      <Panel Margin="32,24,32,84">
-        <StackPanel HorizontalAlignment="Right"
-                    VerticalAlignment="Top"
-                    Orientation="Horizontal"
-                    Spacing="6">
-          <Border Classes="SkeletonBlock" Width="204" Height="29" CornerRadius="6" />
-          <Border Classes="SkeletonBlock" Width="29" Height="29" CornerRadius="6" />
-        </StackPanel>
+      <StackPanel Margin="32,26,32,84" Spacing="0">
+        <!-- Row 0: Subtitle + Edit Button Skeleton -->
+        <Grid ColumnDefinitions="*,Auto" MinHeight="28">
+          <Border Grid.Column="0" Classes="SkeletonBlock" Width="320" Height="13" HorizontalAlignment="Left" VerticalAlignment="Center" />
+          <Border Grid.Column="1" Classes="SkeletonBlock" Width="56" Height="28" CornerRadius="7" VerticalAlignment="Center" />
+        </Grid>
 
-        <StackPanel Spacing="24">
-          <!-- Running Section Skeleton (Matches Button.OverviewSpecimen: Width=152, Padding=9,13,9,10, Margin=0,0,12,10) -->
-          <StackPanel Spacing="16">
-            <StackPanel Orientation="Horizontal" Spacing="8" MinHeight="29" VerticalAlignment="Center">
-              <Border Classes="SkeletonBlock" Width="10" Height="10" CornerRadius="5" VerticalAlignment="Center" />
-              <Border Classes="SkeletonBlock" Width="88" Height="13" VerticalAlignment="Center" />
+        <!-- Row 1: Status SegTrack + Score Filter + Search + Refresh Skeleton (Responsive 5-Col Twin of OverviewToolbarRow) -->
+        <Grid Margin="0,14,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" MinWidth="10" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="100*" MaxWidth="204" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <Border Grid.Column="0" Classes="SkeletonBlock" Width="220" Height="29" CornerRadius="7" VerticalAlignment="Center" />
+          <Border Grid.Column="2" Classes="SkeletonBlock" Width="100" Height="29" Margin="0,0,6,0" CornerRadius="6.5" VerticalAlignment="Center" />
+          <Border Grid.Column="3" Classes="SkeletonBlock" MinWidth="84" Height="29" CornerRadius="6.5" HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+          <Border Grid.Column="4" Classes="SkeletonBlock" Width="29" Height="29" Margin="6,0,0,0" CornerRadius="7" VerticalAlignment="Center" />
+        </Grid>
+
+        <!-- Row 2: Unified Borderless C1 Grid Skeleton (Width=148, Padding=9,13,9,10, Margin=0,0,10,10) -->
+        <WrapPanel Orientation="Horizontal" Margin="0,20,0,0">
+          <Border Width="148" Padding="9,13,9,10" Margin="0,0,10,10">
+            <StackPanel Spacing="0">
+              <Border Classes="SkeletonBlock" Width="48" Height="48" CornerRadius="11" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="76" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="56" Height="10" Margin="0,8,0,0" HorizontalAlignment="Center" />
             </StackPanel>
-            <WrapPanel Orientation="Horizontal">
-              <Border Width="152" Padding="9,13,9,10" Margin="0,0,12,10">
-                <StackPanel Spacing="0">
-                  <Border Classes="SkeletonBlock" Width="52" Height="52" CornerRadius="12" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="76" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="52" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
-                </StackPanel>
-              </Border>
-              <Border Width="152" Padding="9,13,9,10" Margin="0,0,12,10">
-                <StackPanel Spacing="0">
-                  <Border Classes="SkeletonBlock" Width="52" Height="52" CornerRadius="12" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="86" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="46" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
-                </StackPanel>
-              </Border>
-              <Border Width="152" Padding="9,13,9,10" Margin="0,0,12,10">
-                <StackPanel Spacing="0">
-                  <Border Classes="SkeletonBlock" Width="52" Height="52" CornerRadius="12" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="68" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="58" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
-                </StackPanel>
-              </Border>
-            </WrapPanel>
-          </StackPanel>
-
-          <!-- Stopped Section Skeleton (Matches Button.OverviewSpecimen.Stopped: Width=144, Padding=8,11,8,9, Margin=0,0,10,10) -->
-          <StackPanel Spacing="14">
-            <Border Classes="SkeletonBlock" Width="80" Height="13" HorizontalAlignment="Left" />
-            <WrapPanel Orientation="Horizontal">
-              <Border Width="144" Padding="8,11,8,9" Margin="0,0,10,10">
-                <StackPanel Spacing="0">
-                  <Border Classes="SkeletonBlock" Width="42" Height="42" CornerRadius="10" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="74" Height="11" Margin="0,11,0,0" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="48" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
-                </StackPanel>
-              </Border>
-              <Border Width="144" Padding="8,11,8,9" Margin="0,0,10,10">
-                <StackPanel Spacing="0">
-                  <Border Classes="SkeletonBlock" Width="42" Height="42" CornerRadius="10" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="64" Height="11" Margin="0,11,0,0" HorizontalAlignment="Center" />
-                  <Border Classes="SkeletonBlock" Width="44" Height="9" Margin="0,7,0,0" HorizontalAlignment="Center" />
-                </StackPanel>
-              </Border>
-            </WrapPanel>
-          </StackPanel>
-        </StackPanel>
-      </Panel>
+          </Border>
+          <Border Width="148" Padding="9,13,9,10" Margin="0,0,10,10">
+            <StackPanel Spacing="0">
+              <Border Classes="SkeletonBlock" Width="48" Height="48" CornerRadius="11" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="86" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="52" Height="10" Margin="0,8,0,0" HorizontalAlignment="Center" />
+            </StackPanel>
+          </Border>
+          <Border Width="148" Padding="9,13,9,10" Margin="0,0,10,10">
+            <StackPanel Spacing="0">
+              <Border Classes="SkeletonBlock" Width="48" Height="48" CornerRadius="11" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="68" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="60" Height="10" Margin="0,8,0,0" HorizontalAlignment="Center" />
+            </StackPanel>
+          </Border>
+          <Border Width="148" Padding="9,13,9,10" Margin="0,0,10,10">
+            <StackPanel Spacing="0">
+              <Border Classes="SkeletonBlock" Width="48" Height="48" CornerRadius="11" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="80" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="54" Height="10" Margin="0,8,0,0" HorizontalAlignment="Center" />
+            </StackPanel>
+          </Border>
+          <Border Width="148" Padding="9,13,9,10" Margin="0,0,10,10">
+            <StackPanel Spacing="0">
+              <Border Classes="SkeletonBlock" Width="48" Height="48" CornerRadius="11" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="72" Height="11" Margin="0,12,0,0" HorizontalAlignment="Center" />
+              <Border Classes="SkeletonBlock" Width="50" Height="10" Margin="0,8,0,0" HorizontalAlignment="Center" />
+            </StackPanel>
+          </Border>
+        </WrapPanel>
+      </StackPanel>
     </ScrollViewer>
 
     <!-- EMPTY STATE WHEN NO SANDBOXES EXIST -->

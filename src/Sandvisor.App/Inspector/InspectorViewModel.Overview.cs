@@ -3,6 +3,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using Sandvisor.App.Localization;
 using Sandvisor.App.Services;
 using Sandvisor.Core.Models;
 
@@ -18,9 +19,9 @@ public sealed partial class InspectorViewModel
     private bool _hasLoadedOverviewOnce;
     private bool _hasAttemptedOverviewLoad;
 
-    public ObservableCollection<InspectorSandboxOption> RunningOverviewSandboxes { get; } = [];
+    public ObservableCollection<InspectorSandboxOption> OverviewSandboxes { get; } = [];
 
-    public ObservableCollection<InspectorSandboxOption> StoppedOverviewSandboxes { get; } = [];
+    public ObservableCollection<InspectorOverviewScoreFilterOption> OverviewScoreFilterOptions { get; } = [];
 
     // ---------- Level 1 Showcase <-> Level 2 Detail Navigation ----------
 
@@ -40,25 +41,77 @@ public sealed partial class InspectorViewModel
 
     public bool IsGraphCanvasVisible => ShowDetailStage && IsTabGraph;
 
-    // ---------- Level 1 Overview Search & Section Visibility ----------
+    // ---------- Level 1 Overview Status Filter, Score Filter & Search ----------
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsOverviewFilterAll))]
+    [NotifyPropertyChangedFor(nameof(IsOverviewFilterRunning))]
+    [NotifyPropertyChangedFor(nameof(IsOverviewFilterStopped))]
+    [NotifyPropertyChangedFor(nameof(HasActiveOverviewFilters))]
+    [NotifyPropertyChangedFor(nameof(CanEnterOverviewEditMode))]
+    [NotifyPropertyChangedFor(nameof(OverviewEditButtonTooltip))]
+    public partial InspectorOverviewStatusFilter OverviewStatusFilter { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasOverviewScoreFilter))]
+    [NotifyPropertyChangedFor(nameof(HasActiveOverviewFilters))]
+    public partial InspectorOverviewScoreFilterOption? SelectedOverviewScoreFilter { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasOverviewSearchText))]
+    [NotifyPropertyChangedFor(nameof(HasActiveOverviewFilters))]
     public partial string OverviewSearchText { get; set; }
+
+    public bool IsOverviewFilterAll => OverviewStatusFilter == InspectorOverviewStatusFilter.All;
+
+    public bool IsOverviewFilterRunning => OverviewStatusFilter == InspectorOverviewStatusFilter.Running;
+
+    public bool IsOverviewFilterStopped => OverviewStatusFilter == InspectorOverviewStatusFilter.Stopped;
+
+    public bool HasOverviewScoreFilter => SelectedOverviewScoreFilter is { Value: not InspectorOverviewScoreFilter.All };
 
     public bool HasOverviewSearchText => !string.IsNullOrWhiteSpace(OverviewSearchText);
 
-    public bool HasRunningOverviewSandboxes => RunningOverviewSandboxes.Count > 0;
+    public bool HasActiveOverviewFilters => HasOverviewSearchText
+        || OverviewStatusFilter != InspectorOverviewStatusFilter.All
+        || HasOverviewScoreFilter;
 
-    public bool HasStoppedOverviewSandboxes => StoppedOverviewSandboxes.Count > 0;
+    public int TotalOverviewCount => Sandboxes.Count;
 
-    public bool HasAnyStoppedSandboxes
+    public int RunningOverviewCount
     {
         get
         {
+            int count = 0;
             for (int i = 0; i < Sandboxes.Count; i++)
             {
-                if (!Sandboxes[i].IsRunning)
+                if (Sandboxes[i].IsRunning)
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+    }
+
+    public int StoppedOverviewCount => TotalOverviewCount - RunningOverviewCount;
+
+    public string OverviewFilterAllText => Loc.FormatApp("Inspector.OverviewFilterAllFormat", TotalOverviewCount);
+
+    public string OverviewFilterRunningText => Loc.FormatApp("Inspector.OverviewFilterRunningFormat", RunningOverviewCount);
+
+    public string OverviewFilterStoppedText => Loc.FormatApp("Inspector.OverviewFilterStoppedFormat", StoppedOverviewCount);
+
+    public bool HasVisibleOverviewSandboxes => OverviewSandboxes.Count > 0;
+
+    public bool HasVisibleStoppedOverviewSandboxes
+    {
+        get
+        {
+            for (int i = 0; i < OverviewSandboxes.Count; i++)
+            {
+                if (!OverviewSandboxes[i].IsRunning)
                 {
                     return true;
                 }
@@ -68,18 +121,64 @@ public sealed partial class InspectorViewModel
         }
     }
 
-    public bool ShowOverviewStoppedSection => HasStoppedOverviewSandboxes || (IsOverviewEditMode && HasAnyStoppedSandboxes);
+    public bool HasAnyStoppedSandboxes => StoppedOverviewCount > 0;
 
-    public bool ShowStoppedSectionTopSpacing => HasRunningOverviewSandboxes && ShowOverviewStoppedSection;
+    public bool ShowOverviewGrid => HasSandboxes && HasVisibleOverviewSandboxes;
 
-    public bool IsStoppedFirstSection => !HasRunningOverviewSandboxes;
-
-    public bool ShowOverviewSearchEmpty => HasSandboxes
-        && HasOverviewSearchText
-        && !HasRunningOverviewSandboxes
-        && !HasStoppedOverviewSandboxes;
+    public bool ShowOverviewFilterEmpty => HasSandboxes && !HasVisibleOverviewSandboxes;
 
     // ---------- Public Overview Commands & Interaction Hooks ----------
+
+    [RelayCommand]
+    private void SetOverviewFilterAll() => OverviewStatusFilter = InspectorOverviewStatusFilter.All;
+
+    [RelayCommand]
+    private void SetOverviewFilterRunning() => OverviewStatusFilter = InspectorOverviewStatusFilter.Running;
+
+    [RelayCommand]
+    private void SetOverviewFilterStopped() => OverviewStatusFilter = InspectorOverviewStatusFilter.Stopped;
+
+    [RelayCommand]
+    private void ClearOverviewFilters()
+    {
+        OverviewStatusFilter = InspectorOverviewStatusFilter.All;
+        if (OverviewScoreFilterOptions.Count > 0)
+        {
+            SelectedOverviewScoreFilter = OverviewScoreFilterOptions[0];
+        }
+
+        OverviewSearchText = string.Empty;
+    }
+
+    private void InitializeOverviewFilterOptions()
+    {
+        OverviewScoreFilterOptions.Add(new InspectorOverviewScoreFilterOption(
+            InspectorOverviewScoreFilter.All,
+            static () => Loc.Instance.InspectorOverviewScoreFilterAll));
+        OverviewScoreFilterOptions.Add(new InspectorOverviewScoreFilterOption(
+            InspectorOverviewScoreFilter.Malicious,
+            static () => Loc.Instance.InspectorOverviewScoreFilterHighRisk));
+        OverviewScoreFilterOptions.Add(new InspectorOverviewScoreFilterOption(
+            InspectorOverviewScoreFilter.Suspicious,
+            static () => Loc.Instance.InspectorOverviewScoreFilterSuspicious));
+        OverviewScoreFilterOptions.Add(new InspectorOverviewScoreFilterOption(
+            InspectorOverviewScoreFilter.Safe,
+            static () => Loc.Instance.InspectorOverviewScoreFilterSafe));
+        SelectedOverviewScoreFilter = OverviewScoreFilterOptions[0];
+    }
+
+    private void RefreshOverviewLocalizedText()
+    {
+        for (int i = 0; i < OverviewScoreFilterOptions.Count; i++)
+        {
+            OverviewScoreFilterOptions[i].RefreshLocalizedText();
+        }
+
+        OnPropertyChanged(nameof(OverviewFilterAllText));
+        OnPropertyChanged(nameof(OverviewFilterRunningText));
+        OnPropertyChanged(nameof(OverviewFilterStoppedText));
+        OnPropertyChanged(nameof(OverviewEditButtonTooltip));
+    }
 
     [RelayCommand]
     private void OpenSandboxDetail(InspectorSandboxOption? option)
@@ -228,6 +327,25 @@ public sealed partial class InspectorViewModel
 
     // ---------- Partial Change Hooks & In-Place Reconciliation ----------
 
+    partial void OnOverviewStatusFilterChanged(InspectorOverviewStatusFilter value)
+    {
+        CancelInlineRename();
+        if (value == InspectorOverviewStatusFilter.Running && IsOverviewEditMode)
+        {
+            ExitOverviewEditMode();
+        }
+
+        RebuildOverviewGroups();
+        NotifyOverviewEditStateChanged();
+    }
+
+    partial void OnSelectedOverviewScoreFilterChanged(InspectorOverviewScoreFilterOption? value)
+    {
+        CancelInlineRename();
+        RebuildOverviewGroups();
+        NotifyOverviewEditStateChanged();
+    }
+
     partial void OnOverviewSearchTextChanged(string value)
     {
         CancelInlineRename();
@@ -329,6 +447,8 @@ public sealed partial class InspectorViewModel
                 }
 
                 DateTimeOffset prevActivity = option.EffectiveActivityUtc;
+                int? prevScore = option.SafetyScore;
+                bool prevMonitoring = option.IsMonitoringEnabled;
                 option.IsMonitoringEnabled = item.IsMonitoringEnabled;
                 option.ProcessCount = item.ProcessCount;
                 option.ExtractableArtifactCount = item.ExtractableArtifactCount;
@@ -375,7 +495,9 @@ public sealed partial class InspectorViewModel
                     }
                 }
 
-                if (option.EffectiveActivityUtc != prevActivity)
+                if (option.EffectiveActivityUtc != prevActivity
+                    || option.SafetyScore != prevScore
+                    || option.IsMonitoringEnabled != prevMonitoring)
                 {
                     orderDirty = true;
                 }
@@ -513,35 +635,64 @@ public sealed partial class InspectorViewModel
     {
         string query = OverviewSearchText?.Trim() ?? string.Empty;
         bool hasQuery = query.Length > 0;
+        InspectorOverviewStatusFilter statusFilter = OverviewStatusFilter;
+        InspectorOverviewScoreFilter scoreFilter = SelectedOverviewScoreFilter?.Value ?? InspectorOverviewScoreFilter.All;
 
-        List<InspectorSandboxOption> desiredRunning = [];
-        List<InspectorSandboxOption> desiredStopped = [];
+        List<InspectorSandboxOption> desired = [];
 
         for (int i = 0; i < Sandboxes.Count; i++)
         {
             InspectorSandboxOption option = Sandboxes[i];
+            if (statusFilter == InspectorOverviewStatusFilter.Running && !option.IsRunning)
+            {
+                continue;
+            }
+
+            if (statusFilter == InspectorOverviewStatusFilter.Stopped && option.IsRunning)
+            {
+                continue;
+            }
+
+            if (!MatchesOverviewScoreFilter(option, scoreFilter))
+            {
+                continue;
+            }
+
             if (hasQuery && !MatchesOverviewSearch(option, query))
             {
                 continue;
             }
 
-            if (option.IsRunning)
-            {
-                desiredRunning.Add(option);
-            }
-            else
-            {
-                desiredStopped.Add(option);
-            }
+            desired.Add(option);
         }
 
-        desiredRunning.Sort(CompareOverviewRecency);
-        desiredStopped.Sort(CompareOverviewRecency);
-
-        ReconcileOverviewCollection(RunningOverviewSandboxes, desiredRunning);
-        ReconcileOverviewCollection(StoppedOverviewSandboxes, desiredStopped);
+        desired.Sort(CompareOverviewOrder);
+        ReconcileOverviewCollection(OverviewSandboxes, desired);
 
         NotifyOverviewStateChanged();
+    }
+
+    private static bool MatchesOverviewScoreFilter(
+        InspectorSandboxOption option,
+        InspectorOverviewScoreFilter scoreFilter)
+    {
+        if (scoreFilter == InspectorOverviewScoreFilter.All)
+        {
+            return true;
+        }
+
+        if (!option.IsMonitoringEnabled || !option.HasSafetyScore)
+        {
+            return false;
+        }
+
+        return scoreFilter switch
+        {
+            InspectorOverviewScoreFilter.Malicious => option.IsSafetyScoreDanger,
+            InspectorOverviewScoreFilter.Suspicious => option.IsSafetyScoreWarn,
+            InspectorOverviewScoreFilter.Safe => option.IsSafetyScoreGood,
+            _ => true,
+        };
     }
 
     private static bool MatchesOverviewSearch(InspectorSandboxOption option, string query)
@@ -570,8 +721,13 @@ public sealed partial class InspectorViewModel
         return false;
     }
 
-    private static int CompareOverviewRecency(InspectorSandboxOption a, InspectorSandboxOption b)
+    private static int CompareOverviewOrder(InspectorSandboxOption a, InspectorSandboxOption b)
     {
+        if (a.IsRunning != b.IsRunning)
+        {
+            return a.IsRunning ? -1 : 1;
+        }
+
         int cmp = b.EffectiveActivityUtc.CompareTo(a.EffectiveActivityUtc);
         if (cmp != 0)
         {
@@ -618,13 +774,19 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(ShowOverviewStage));
         OnPropertyChanged(nameof(ShowDetailStage));
         OnPropertyChanged(nameof(IsGraphCanvasVisible));
-        OnPropertyChanged(nameof(HasRunningOverviewSandboxes));
-        OnPropertyChanged(nameof(HasStoppedOverviewSandboxes));
+        OnPropertyChanged(nameof(TotalOverviewCount));
+        OnPropertyChanged(nameof(RunningOverviewCount));
+        OnPropertyChanged(nameof(StoppedOverviewCount));
+        OnPropertyChanged(nameof(OverviewFilterAllText));
+        OnPropertyChanged(nameof(OverviewFilterRunningText));
+        OnPropertyChanged(nameof(OverviewFilterStoppedText));
+        OnPropertyChanged(nameof(HasVisibleOverviewSandboxes));
+        OnPropertyChanged(nameof(HasVisibleStoppedOverviewSandboxes));
         OnPropertyChanged(nameof(HasAnyStoppedSandboxes));
-        OnPropertyChanged(nameof(ShowOverviewStoppedSection));
-        OnPropertyChanged(nameof(ShowStoppedSectionTopSpacing));
-        OnPropertyChanged(nameof(IsStoppedFirstSection));
-        OnPropertyChanged(nameof(ShowOverviewSearchEmpty));
+        OnPropertyChanged(nameof(ShowOverviewGrid));
+        OnPropertyChanged(nameof(ShowOverviewFilterEmpty));
+        OnPropertyChanged(nameof(CanEnterOverviewEditMode));
+        OnPropertyChanged(nameof(OverviewEditButtonTooltip));
         OnPropertyChanged(nameof(ShowOverviewEditEnterButton));
         OnPropertyChanged(nameof(ShowOverviewEditHeaderControls));
     }

@@ -15,7 +15,7 @@ public sealed partial class InspectorOverviewView : UserControl
     private readonly ContextMenuSession _contextMenuSession;
     private InspectorViewModel? _wiredViewModel;
     private bool _lastPressHadShift;
-    private bool _suppressNextStoppedSpecimenClick;
+    private bool _suppressNextSpecimenClick;
 
     internal ContextMenu? ActiveContextMenuForTesting => _contextMenuSession.ActiveMenu;
 
@@ -61,33 +61,32 @@ public sealed partial class InspectorOverviewView : UserControl
             return;
         }
 
-        Button? stoppedSpecimenButton = e.Source is Visual sourceVisual
+        Button? specimenButton = e.Source is Visual sourceVisual
             ? sourceVisual.FindAncestorOfType<Button>(includeSelf: true)
             : null;
-        bool isStoppedSpecimen = stoppedSpecimenButton is not null
-            && stoppedSpecimenButton.Classes.Contains("OverviewSpecimen")
-            && stoppedSpecimenButton.Classes.Contains("Stopped");
+        bool isSpecimen = specimenButton is not null
+            && specimenButton.Classes.Contains("OverviewSpecimen");
 
-        if (!isStoppedSpecimen)
+        if (!isSpecimen)
         {
             _lastPressHadShift = false;
-            _suppressNextStoppedSpecimenClick = false;
+            _suppressNextSpecimenClick = false;
             return;
         }
 
-        // If an inline rename TextBox is active and the user clicks outside it on a stopped card to commit,
+        // If an inline rename TextBox is active and the user clicks outside it on a specimen card to commit,
         // suppress the ensuing Button.Click so blurring to commit never also opens Detail or toggles selection.
         if (_wiredViewModel is { HasActiveInlineRename: true })
         {
             bool insideRenameBox = e.Source is Visual visual
                 && visual.FindAncestorOfType<TextBox>(includeSelf: true) is { } tb
                 && tb.Classes.Contains("SpecimenInlineRename");
-            _suppressNextStoppedSpecimenClick = !insideRenameBox;
+            _suppressNextSpecimenClick = !insideRenameBox;
             _lastPressHadShift = false;
         }
         else
         {
-            _suppressNextStoppedSpecimenClick = false;
+            _suppressNextSpecimenClick = false;
             _lastPressHadShift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
         }
     }
@@ -158,11 +157,11 @@ public sealed partial class InspectorOverviewView : UserControl
         _contextMenuSession.Show(button, e, items);
     }
 
-    private void OnStoppedSpecimenClick(object? sender, RoutedEventArgs e)
+    private void OnSpecimenClick(object? sender, RoutedEventArgs e)
     {
-        if (_suppressNextStoppedSpecimenClick)
+        if (_suppressNextSpecimenClick)
         {
-            _suppressNextStoppedSpecimenClick = false;
+            _suppressNextSpecimenClick = false;
             _lastPressHadShift = false;
             return;
         }
@@ -172,7 +171,7 @@ public sealed partial class InspectorOverviewView : UserControl
         {
             bool shiftHeld = _lastPressHadShift;
             _lastPressHadShift = false;
-            vm.HandleStoppedSpecimenActivated(option, shiftHeld);
+            vm.HandleSpecimenActivated(option, shiftHeld);
         }
     }
 
@@ -185,7 +184,7 @@ public sealed partial class InspectorOverviewView : UserControl
                 return;
             }
 
-            foreach (TextBox textBox in OverviewStoppedItemsControl.GetVisualDescendants().OfType<TextBox>())
+            foreach (TextBox textBox in OverviewItemsControl.GetVisualDescendants().OfType<TextBox>())
             {
                 if (ReferenceEquals(textBox.DataContext, option) && textBox.IsVisible)
                 {

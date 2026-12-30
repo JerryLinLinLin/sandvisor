@@ -100,6 +100,40 @@ public enum InspectorFilterFieldKind
     Enum = 2,
 }
 
+public enum InspectorOverviewStatusFilter
+{
+    All = 0,
+    Running = 1,
+    Stopped = 2,
+}
+
+public enum InspectorOverviewScoreFilter
+{
+    All = 0,
+    Malicious = 1,
+    Suspicious = 2,
+    Safe = 3,
+}
+
+public sealed partial class InspectorOverviewScoreFilterOption : ObservableObject
+{
+    private readonly Func<string> _labelSelector;
+
+    public InspectorOverviewScoreFilterOption(InspectorOverviewScoreFilter value, Func<string> labelSelector)
+    {
+        Value = value;
+        _labelSelector = labelSelector;
+    }
+
+    public InspectorOverviewScoreFilter Value { get; }
+
+    public string Label => _labelSelector();
+
+    public void RefreshLocalizedText() => OnPropertyChanged(nameof(Label));
+
+    public override string ToString() => Label;
+}
+
 public sealed partial class InspectorSandboxOption : ObservableObject
 {
     private string? _lastEmittedRelativeTimeText;
@@ -153,8 +187,8 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
     [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(ShowScoreRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPendingScore))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsRunning { get; set; }
 
@@ -163,8 +197,8 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
     [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(ShowScoreRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPendingScore))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsRestarting { get; set; }
 
@@ -176,8 +210,8 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsAgentTampered))]
     [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(ShowScoreRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPendingScore))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial GuestAgentHealth AgentHealth { get; set; }
 
@@ -194,24 +228,19 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(EffectiveActivityUtc))]
     [NotifyPropertyChangedFor(nameof(LastActiveRelativeText))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial DateTimeOffset LastUsedAtUtc { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsUnmonitored))]
     [NotifyPropertyChangedFor(nameof(ShowUnmonitoredIcon))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(ShowScoreRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPendingScore))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsMonitoringEnabled { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasProcesses))]
-    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
-    [NotifyPropertyChangedFor(nameof(ProcessCountNumberText))]
     [NotifyPropertyChangedFor(nameof(ProcessCountText))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial int ProcessCount { get; set; }
@@ -219,30 +248,18 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasExtractableArtifacts))]
     [NotifyPropertyChangedFor(nameof(CanExtractOverviewArtifacts))]
-    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
-    [NotifyPropertyChangedFor(nameof(ExtractableArtifactCountNumberText))]
     [NotifyPropertyChangedFor(nameof(ExtractableArtifactsText))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial int ExtractableArtifactCount { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasPersistenceAlerts))]
-    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
-    [NotifyPropertyChangedFor(nameof(PersistenceCountNumberText))]
     [NotifyPropertyChangedFor(nameof(PersistenceAlertsText))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial int PersistenceCount { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasBlockedNetworkAlerts))]
-    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
-    [NotifyPropertyChangedFor(nameof(BlockedNetworkCountNumberText))]
     [NotifyPropertyChangedFor(nameof(BlockedNetworkAlertsText))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial int BlockedNetworkCount { get; set; }
@@ -250,13 +267,13 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasSafetyScore))]
     [NotifyPropertyChangedFor(nameof(SafetyScoreNumberText))]
+    [NotifyPropertyChangedFor(nameof(SafetyVerdictShortText))]
     [NotifyPropertyChangedFor(nameof(SafetyScoreTooltipText))]
     [NotifyPropertyChangedFor(nameof(IsSafetyScoreGood))]
     [NotifyPropertyChangedFor(nameof(IsSafetyScoreWarn))]
     [NotifyPropertyChangedFor(nameof(IsSafetyScoreDanger))]
-    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
+    [NotifyPropertyChangedFor(nameof(ShowScoreRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPendingScore))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial int? SafetyScore { get; set; }
 
@@ -266,23 +283,17 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasDetectionAlerts))]
-    [NotifyPropertyChangedFor(nameof(DetectionAlertCountNumberText))]
     [NotifyPropertyChangedFor(nameof(DetectionAlertsText))]
-    [NotifyPropertyChangedFor(nameof(HasAnyMicroMetrics))]
-    [NotifyPropertyChangedFor(nameof(ShowMicroMetricsRow))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial int DetectionAlertCount { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowForensicHoldBadge))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial bool IsForensicHoldActive { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(EffectiveActivityUtc))]
     [NotifyPropertyChangedFor(nameof(LastActiveRelativeText))]
-    [NotifyPropertyChangedFor(nameof(ShowIdleTimeMetric))]
     [NotifyPropertyChangedFor(nameof(SpecimenTooltip))]
     public partial DateTimeOffset? LastEventUtc { get; set; }
 
@@ -359,33 +370,19 @@ public sealed partial class InspectorSandboxOption : ObservableObject
 
     public bool HasSafetyScore => SafetyScore.HasValue;
 
-    public bool IsSafetyScoreGood => SafetyScore is >= 75;
+    public bool IsSafetyScoreGood => SafetyScore is >= JuliusScoringEngine.SafeThreshold;
 
-    public bool IsSafetyScoreWarn => SafetyScore is >= 40 and < 75;
+    public bool IsSafetyScoreWarn => SafetyScore is >= JuliusScoringEngine.SuspiciousThreshold and < JuliusScoringEngine.SafeThreshold;
 
-    public bool IsSafetyScoreDanger => SafetyScore is < 40;
+    public bool IsSafetyScoreDanger => SafetyScore is < JuliusScoringEngine.SuspiciousThreshold;
 
     public bool HasDetectionAlerts => DetectionAlertCount > 0;
 
-    public bool ShowForensicHoldBadge => IsForensicHoldActive;
-
-    public bool HasAnyMicroMetrics => ProcessCount > 0
-        || ExtractableArtifactCount > 0
-        || PersistenceCount > 0
-        || BlockedNetworkCount > 0
-        || SafetyScore.HasValue
-        || DetectionAlertCount > 0;
-
     public bool ShowUnmonitoredIcon => !IsRestarting && !IsAgentUnresponsive && !IsAgentTampered && !IsMonitoringEnabled;
 
-    public bool ShowMicroMetricsRow => !IsRestarting && !IsAgentUnresponsive && !IsAgentTampered && IsMonitoringEnabled && HasAnyMicroMetrics;
+    public bool ShowScoreRow => !IsRestarting && !IsAgentUnresponsive && !IsAgentTampered && IsMonitoringEnabled && HasSafetyScore;
 
-    public bool ShowIdleTimeMetric => !IsRestarting
-        && !IsAgentUnresponsive
-        && !IsAgentTampered
-        && IsMonitoringEnabled
-        && !HasAnyMicroMetrics
-        && !string.IsNullOrEmpty(LastActiveRelativeText);
+    public bool ShowPendingScore => !IsRestarting && !IsAgentUnresponsive && !IsAgentTampered && IsMonitoringEnabled && !HasSafetyScore;
 
     public DateTimeOffset EffectiveActivityUtc
     {
@@ -406,23 +403,22 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         }
     }
 
-    public string ProcessCountNumberText => FormatCompactMetricCount(ProcessCount);
-
-    public string ExtractableArtifactCountNumberText => FormatCompactMetricCount(ExtractableArtifactCount);
-
-    public string PersistenceCountNumberText => FormatCompactMetricCount(PersistenceCount);
-
-    public string BlockedNetworkCountNumberText => FormatCompactMetricCount(BlockedNetworkCount);
-
     public string SafetyScoreNumberText => SafetyScore.HasValue
         ? Math.Clamp(SafetyScore.Value, 0, 100).ToString(CultureInfo.InvariantCulture)
         : "—";
 
+    public string SafetyVerdictShortText => SafetyScore.HasValue
+        ? JuliusScoringEngine.ClassifyVerdict(Math.Clamp(SafetyScore.Value, 0, 100)) switch
+        {
+            DetectionVerdict.Safe => Loc.Instance.InspectorVerdictSafe,
+            DetectionVerdict.Suspicious => Loc.Instance.InspectorVerdictSuspicious,
+            _ => Loc.Instance.InspectorVerdictMalicious,
+        }
+        : Loc.Instance.InspectorVerdictUnknown;
+
     public string SafetyScoreTooltipText => SafetyScore.HasValue
         ? Loc.FormatApp("Inspector.OverviewSafetyScoreFormat", Math.Clamp(SafetyScore.Value, 0, 100))
         : string.Empty;
-
-    public string DetectionAlertCountNumberText => FormatCompactMetricCount(DetectionAlertCount);
 
     public string DetectionAlertsText => Loc.FormatApp("Inspector.OverviewAlertsFormat", DetectionAlertCount);
 
@@ -529,7 +525,6 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         {
             _lastEmittedRelativeTimeText = current;
             OnPropertyChanged(nameof(LastActiveRelativeText));
-            OnPropertyChanged(nameof(ShowIdleTimeMetric));
             OnPropertyChanged(nameof(SpecimenTooltip));
         }
     }
@@ -551,6 +546,7 @@ public sealed partial class InspectorSandboxOption : ObservableObject
         OnPropertyChanged(nameof(ExtractableArtifactsText));
         OnPropertyChanged(nameof(PersistenceAlertsText));
         OnPropertyChanged(nameof(BlockedNetworkAlertsText));
+        OnPropertyChanged(nameof(SafetyVerdictShortText));
         OnPropertyChanged(nameof(SafetyScoreTooltipText));
         OnPropertyChanged(nameof(DetectionAlertsText));
         OnPropertyChanged(nameof(LastActiveRelativeText));
@@ -561,21 +557,6 @@ public sealed partial class InspectorSandboxOption : ObservableObject
     public override string ToString()
     {
         return Name;
-    }
-
-    private static string FormatCompactMetricCount(int count)
-    {
-        if (count < 1000)
-        {
-            return count.ToString(CultureInfo.InvariantCulture);
-        }
-
-        if (count < 10_000)
-        {
-            return $"{(count / 1000.0).ToString("0.#", CultureInfo.InvariantCulture)}k";
-        }
-
-        return $"{(count / 1000).ToString(CultureInfo.InvariantCulture)}k";
     }
 
     private static string FormatRelativeActivityTime(DateTimeOffset timestampUtc)
