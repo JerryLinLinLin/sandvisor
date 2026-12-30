@@ -21,7 +21,13 @@ internal sealed partial class SandboxDetectionPipeline
     private bool IsHostVerifiedLocalAppDataBrowser(int pid, ulong startKey, string? imagePath)
     {
         ProcessTrustSnapshot? trust = _processTrustTable.TryGetProcessTrust(pid, startKey);
-        if (trust is not null && trust.IsVerifiedLocalAppDataBrowser && trust.SignatureValid)
+        if (trust is not null
+            && trust.IsVerifiedLocalAppDataBrowser
+            && trust.SignatureValid
+            && !trust.IsLolBin
+            && !trust.DampingRevoked
+            && !trust.IsMixedTrustLineage
+            && trust.Anomalies == HostAuthenticodeAnomalies.None)
         {
             return true;
         }
@@ -30,10 +36,14 @@ internal sealed partial class SandboxDetectionPipeline
             && _processTrustTable.TryGetActivePreSeededLaunchFile(imagePath, out PreVerifiedLaunchFileSignature? pre)
             && pre is not null
             && pre.VerificationResult.SignatureValid
+            && pre.VerificationResult.Anomalies == HostAuthenticodeAnomalies.None
+            && !TrustDampingPolicy.IsLolBin(TrustDampingPolicy.NormalizeOriginalFileName(pre.VerificationResult.VersionOriginalFileName))
             && TrustDampingPolicy.IsVerifiedLocalAppDataBrowser(
                 imagePath,
                 pre.VerificationResult.SignatureValid,
-                pre.VerificationResult.VerifiedPublisherOrg))
+                pre.VerificationResult.VerifiedPublisherOrg,
+                pre.VerificationResult.VersionOriginalFileName,
+                isLolBin: false))
         {
             return true;
         }

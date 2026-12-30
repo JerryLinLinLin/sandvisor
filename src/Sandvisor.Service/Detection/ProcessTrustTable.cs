@@ -226,6 +226,45 @@ internal static class TrustDampingPolicy
         "exec",
     ];
 
+    private static readonly FrozenSet<string> s_localAppDataChromeBinaries = new HashSet<string>(
+        ["chrome.exe", "elevation_service.exe", "googleupdate.exe", "chrome_proxy.exe", "chrmstp.exe", "updater.exe"],
+        StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> s_localAppDataEdgeBinaries = new HashSet<string>(
+        ["msedge.exe", "msedgewebview2.exe", "elevation_service.exe", "identity_helper.exe", "microsoftedgeupdate.exe", "msedge_proxy.exe", "pwahelper.exe"],
+        StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenSet<string> s_localAppDataBraveBinaries = new HashSet<string>(
+        ["brave.exe", "elevation_service.exe", "braveupdate.exe", "chrmstp.exe"],
+        StringComparer.OrdinalIgnoreCase).ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    internal static string NormalizeOriginalFileName(string? rawOriginalFileName)
+    {
+        if (string.IsNullOrWhiteSpace(rawOriginalFileName))
+        {
+            return string.Empty;
+        }
+
+        string leaf = ExtractFileName(rawOriginalFileName);
+        if (leaf.EndsWith(".mui", StringComparison.OrdinalIgnoreCase))
+        {
+            leaf = leaf[..^4];
+        }
+
+        if (leaf.Equals("bsdtar", StringComparison.OrdinalIgnoreCase)
+            || leaf.Equals("bsdtar.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return "tar.exe";
+        }
+
+        if (leaf.Length > 0 && !leaf.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !leaf.Contains('.', StringComparison.Ordinal))
+        {
+            return leaf + ".exe";
+        }
+
+        return leaf;
+    }
+
     public static bool IsLolBin(string? imageNameOrPath)
     {
         if (string.IsNullOrWhiteSpace(imageNameOrPath))
@@ -238,22 +277,32 @@ internal static class TrustDampingPolicy
     }
 
     /// <summary>
-    /// Returns true ONLY when <paramref name="imagePath"/> resides under a canonical
-    /// <c>%LOCALAPPDATA%</c> browser install path AND the Host-verified Authenticode publisher
-    /// matches Microsoft Corporation, Google LLC, or Brave Software.
+    /// Returns true ONLY when <paramref name="imagePath"/> resides under an anchored user profile
+    /// <c>C:\Users\&lt;user&gt;\AppData\Local\&lt;Browser&gt;\</c> path, is NOT a LOLBin (by disk name
+    /// or Authentihash-covered <c>OriginalFilename</c>), AND the Host-verified publisher + binary name
+    /// match Microsoft Edge, Google Chrome, or Brave Browser.
     /// </summary>
     public static bool IsVerifiedLocalAppDataBrowser(
         string? imagePath,
         bool signatureValid,
-        string? verifiedPublisherOrg)
+        string? verifiedPublisherOrg,
+        string? versionOriginalFileName = null,
+        bool isLolBin = false)
     {
-        if (!signatureValid || string.IsNullOrWhiteSpace(imagePath) || string.IsNullOrWhiteSpace(verifiedPublisherOrg))
+        if (!signatureValid || isLolBin || string.IsNullOrWhiteSpace(imagePath) || string.IsNullOrWhiteSpace(verifiedPublisherOrg))
         {
             return false;
         }
 
         string normalized = NormalizePath(imagePath);
-        if (!normalized.Contains(@"\APPDATA\LOCAL\", StringComparison.Ordinal))
+        if (!TryExtractUserLocalAppDataRemainder(normalized, out string remainder))
+        {
+            return false;
+        }
+
+        string diskLeaf = ExtractFileName(normalized);
+        string origLeaf = NormalizeOriginalFileName(versionOriginalFileName);
+        if (IsLolBin(diskLeaf) || (origLeaf.Length > 0 && IsLolBin(origLeaf)))
         {
             return false;
         }
@@ -262,24 +311,63 @@ internal static class TrustDampingPolicy
         if ((org.Equals("Google LLC", StringComparison.OrdinalIgnoreCase)
                 || org.Equals("Google Inc", StringComparison.OrdinalIgnoreCase)
                 || org.Equals("Google Inc.", StringComparison.OrdinalIgnoreCase))
-            && normalized.Contains(@"\APPDATA\LOCAL\GOOGLE\CHROME\", StringComparison.Ordinal))
+            && remainder.StartsWith(@"GOOGLE\CHROME\", StringComparison.Ordinal)
+            && s_localAppDataChromeBinaries.Contains(diskLeaf)
+            && (origLeaf.Length == 0 || s_localAppDataChromeBinaries.Contains(origLeaf)))
         {
             return true;
         }
 
         if (org.Equals("Microsoft Corporation", StringComparison.OrdinalIgnoreCase)
-            && normalized.Contains(@"\APPDATA\LOCAL\MICROSOFT\EDGE\", StringComparison.Ordinal))
+            && (remainder.StartsWith(@"MICROSOFT\EDGE\", StringComparison.Ordinal)
+                || remainder.StartsWith(@"MICROSOFT\EDGEWEBVIEW\", StringComparison.Ordinal)
+                || remainder.StartsWith(@"MICROSOFT\EDGECORE\", StringComparison.Ordinal))
+            && s_localAppDataEdgeBinaries.Contains(diskLeaf)
+            && (origLeaf.Length == 0 || s_localAppDataEdgeBinaries.Contains(origLeaf)))
         {
             return true;
         }
 
-        if (org.StartsWith("Brave Software", StringComparison.OrdinalIgnoreCase)
-            && normalized.Contains(@"\APPDATA\LOCAL\BRAVESOFTWARE\", StringComparison.Ordinal))
+        if ((org.Equals("Brave Software, Inc.", StringComparison.OrdinalIgnoreCase)
+                || org.Equals("Brave Software Inc.", StringComparison.OrdinalIgnoreCase)
+                || org.Equals("Brave Software, Inc", StringComparison.OrdinalIgnoreCase)
+                || org.Equals("Brave Software Inc", StringComparison.OrdinalIgnoreCase))
+            && remainder.StartsWith(@"BRAVESOFTWARE\", StringComparison.Ordinal)
+            && s_localAppDataBraveBinaries.Contains(diskLeaf)
+            && (origLeaf.Length == 0 || s_localAppDataBraveBinaries.Contains(origLeaf)))
         {
             return true;
         }
 
         return false;
+    }
+
+    private static bool TryExtractUserLocalAppDataRemainder(string normalizedUpperPath, out string remainder)
+    {
+        remainder = string.Empty;
+        // Anchor strictly to <Drive>:\USERS\<singleUserSegment>\APPDATA\LOCAL\...
+        if (normalizedUpperPath.Length < 28
+            || normalizedUpperPath[1] != ':'
+            || !normalizedUpperPath.AsSpan(2).StartsWith(@"\USERS\", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int userStart = 9;
+        int nextSlash = normalizedUpperPath.IndexOf('\\', userStart);
+        if (nextSlash <= userStart)
+        {
+            return false;
+        }
+
+        const string LocalAppDataMarker = @"\APPDATA\LOCAL\";
+        if (!normalizedUpperPath.AsSpan(nextSlash).StartsWith(LocalAppDataMarker, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        remainder = normalizedUpperPath[(nextSlash + LocalAppDataMarker.Length)..];
+        return remainder.Length > 0;
     }
 
     public static bool IsRedlineBehavior(
@@ -556,6 +644,7 @@ internal sealed class ProcessTrustTable
         public bool IsLolBin;
         public bool IsVerifiedLocalAppDataBrowser;
         public bool IsMixedTrustLineage;
+        public bool HasMediumSuspiciousBehavior;
         public bool HasHighSeverityCrossTacticEvidence;
         public bool DampingRevoked;
         public GuestImageHeaderMatchState LiveHeaderState = GuestImageHeaderMatchState.NotChecked;
@@ -767,8 +856,11 @@ internal sealed class ProcessTrustTable
             }
 
             // Cross-check against pre-seeded host launch record if present.
+            // Already-invalidated writable copies (legitimately overwritten in guest) are judged on
+            // their fresh Host Tag 7 verification rather than falsely failing HashMismatch against old bytes.
             if (normalizedPath.Length > 0
-                && _preSeededByGuestPath.TryGetValue(normalizedPath, out PreSeededLaunchEntry? preSeed))
+                && _preSeededByGuestPath.TryGetValue(normalizedPath, out PreSeededLaunchEntry? preSeed)
+                && (!preSeed.IsInvalidated || !preSeed.Signature.IsWritableCopy))
             {
                 bool hasHashConflict = !string.IsNullOrWhiteSpace(preSeed.Signature.ExpectedAuthentihashSha256Hex)
                     && !string.IsNullOrWhiteSpace(guestEvent.AuthentihashSha256Hex)
@@ -818,6 +910,15 @@ internal sealed class ProcessTrustTable
                 effectiveVerification,
                 isHostPreVerified: false,
                 liveHeaderState: guestEvent.LiveHeaderState);
+
+            // Retroactively evaluate MixedTrustLineage if this child exhibited suspicious behavior
+            // while Tag 7 was still pending and Host verification now confirms an untrusted tier.
+            if (rec.HasMediumSuspiciousBehavior
+                && IsConfirmedUntrustedTier(rec)
+                && TrustDampingPolicy.IsTempOrAppDataPath(rec.ImagePath))
+            {
+                _ = ApplyMixedTrustLineageToAncestorsLocked(rec);
+            }
         }
 
         return SynthesizeSignatureAnomalyDescriptors(
@@ -862,19 +963,22 @@ internal sealed class ProcessTrustTable
                 return false;
             }
 
+            if (severity >= TelemetrySignalSeverity.Medium || isRedline)
+            {
+                rec.HasMediumSuspiciousBehavior = true;
+            }
+
             if (isRedline || severity >= TelemetrySignalSeverity.High)
             {
                 rec.HasHighSeverityCrossTacticEvidence = true;
                 rec.DampingRevoked = true;
             }
 
-            bool isChildUnsignedOrUntrusted = !rec.SignatureValid
-                && rec.TrustTier is ImageSignatureTrustTier.Unsigned
-                    or ImageSignatureTrustTier.UntrustedRoot
-                    or ImageSignatureTrustTier.Unknown;
-
+            // Trigger immediate MixedTrustLineage ONLY on confirmed untrusted tiers (not pending Unknown),
+            // so validly signed installers unpacking into %TEMP%/%APPDATA% are not permanently revoked
+            // before async Tag 7 arrives; RecordGuestImageSignature evaluates retroactively on arrival.
             bool isSuspiciousChildInDropDir = severity >= TelemetrySignalSeverity.Medium
-                && isChildUnsignedOrUntrusted
+                && IsConfirmedUntrustedTier(rec)
                 && TrustDampingPolicy.IsTempOrAppDataPath(rec.ImagePath);
 
             if (!isSuspiciousChildInDropDir)
@@ -882,48 +986,59 @@ internal sealed class ProcessTrustTable
                 return false;
             }
 
-            // Walk parent chain: if any ancestor is signed, trigger MixedTrustLineage & revoke parent damping!
-            bool mixedTrustTriggered = false;
-            int curParentPid = rec.ParentProcessId;
-            ulong curParentStartKey = rec.ParentProcessStartKey;
-            var visited = new HashSet<ProcessKey>();
-
-            for (int depth = 0; depth < MaxAncestorWalkDepth && curParentPid > 4; depth++)
-            {
-                ProcessTrustRecord? parent = TryFindRecordLocked(curParentPid, curParentStartKey);
-                if (parent is null)
-                {
-                    break;
-                }
-
-                var parentKey = new ProcessKey(parent.ProcessId, parent.ProcessStartKey);
-                if (!visited.Add(parentKey))
-                {
-                    break;
-                }
-
-                if (parent.SignatureValid
-                    && parent.TrustTier is ImageSignatureTrustTier.MicrosoftOs
-                        or ImageSignatureTrustTier.MicrosoftApp
-                        or ImageSignatureTrustTier.TrustedVendor)
-                {
-                    mixedTrustTriggered = true;
-                    parent.IsMixedTrustLineage = true;
-                    parent.DampingRevoked = true;
-                }
-
-                curParentPid = parent.ParentProcessId;
-                curParentStartKey = parent.ParentProcessStartKey;
-            }
-
-            if (mixedTrustTriggered)
-            {
-                rec.IsMixedTrustLineage = true;
-                rec.DampingRevoked = true;
-            }
-
-            return mixedTrustTriggered;
+            return ApplyMixedTrustLineageToAncestorsLocked(rec);
         }
+    }
+
+    private static bool IsConfirmedUntrustedTier(ProcessTrustRecord rec) =>
+        !rec.SignatureValid
+        && rec.TrustTier is ImageSignatureTrustTier.Unsigned
+            or ImageSignatureTrustTier.UntrustedRoot
+            or ImageSignatureTrustTier.Tampered
+            or ImageSignatureTrustTier.Revoked;
+
+    private bool ApplyMixedTrustLineageToAncestorsLocked(ProcessTrustRecord child)
+    {
+        bool mixedTrustTriggered = false;
+        int curParentPid = child.ParentProcessId;
+        ulong curParentStartKey = child.ParentProcessStartKey;
+        var visited = new HashSet<ProcessKey>();
+
+        for (int depth = 0; depth < MaxAncestorWalkDepth && curParentPid > 4; depth++)
+        {
+            ProcessTrustRecord? parent = TryFindRecordLocked(curParentPid, curParentStartKey);
+            if (parent is null)
+            {
+                break;
+            }
+
+            var parentKey = new ProcessKey(parent.ProcessId, parent.ProcessStartKey);
+            if (!visited.Add(parentKey))
+            {
+                break;
+            }
+
+            if (parent.SignatureValid
+                && parent.TrustTier is ImageSignatureTrustTier.MicrosoftOs
+                    or ImageSignatureTrustTier.MicrosoftApp
+                    or ImageSignatureTrustTier.TrustedVendor)
+            {
+                mixedTrustTriggered = true;
+                parent.IsMixedTrustLineage = true;
+                parent.DampingRevoked = true;
+            }
+
+            curParentPid = parent.ParentProcessId;
+            curParentStartKey = parent.ParentProcessStartKey;
+        }
+
+        if (mixedTrustTriggered)
+        {
+            child.IsMixedTrustLineage = true;
+            child.DampingRevoked = true;
+        }
+
+        return mixedTrustTriggered;
     }
 
     public ProcessTrustSnapshot? TryGetProcessTrust(int processId, ulong processStartKey)
@@ -1144,6 +1259,7 @@ internal sealed class ProcessTrustTable
         }
 
         if (_latestKeyByPid.TryGetValue(processId, out ProcessKey latest)
+            && (processStartKey == 0ul || latest.ProcessStartKey == 0ul || latest.ProcessStartKey == processStartKey)
             && _byProcessKey.TryGetValue(latest, out ProcessTrustRecord? byPid))
         {
             return byPid;
@@ -1171,10 +1287,18 @@ internal sealed class ProcessTrustTable
             rec.Marker = verification.Marker;
         }
 
+        string normalizedOriginalName = TrustDampingPolicy.NormalizeOriginalFileName(verification.VersionOriginalFileName);
+        if (normalizedOriginalName.Length > 0 && TrustDampingPolicy.IsLolBin(normalizedOriginalName))
+        {
+            rec.IsLolBin = true;
+        }
+
         rec.IsVerifiedLocalAppDataBrowser = TrustDampingPolicy.IsVerifiedLocalAppDataBrowser(
             rec.ImagePath,
             verification.SignatureValid,
-            verification.VerifiedPublisherOrg);
+            verification.VerifiedPublisherOrg,
+            verification.VersionOriginalFileName,
+            rec.IsLolBin);
 
         if (!verification.SignatureValid || verification.Anomalies != HostAuthenticodeAnomalies.None)
         {

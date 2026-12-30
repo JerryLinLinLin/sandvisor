@@ -729,6 +729,10 @@ internal sealed class VhdxOfflineDiffer
         long sequence = 0;
         long totalHashedBytes = 0;
         long totalCopiedInHashedBytes = 0;
+        long totalSignatureBytes = 0;
+        int inspectedSignatureFiles = 0;
+        const int MaxOfflineSignatureFiles = 256;
+        const long MaxOfflineSignatureTotalBytes = 256L * 1024 * 1024;
         DateTime thresholdUtc = createdAfterUtc.UtcDateTime;
 
         try
@@ -864,8 +868,16 @@ internal sealed class VhdxOfflineDiffer
                         }
                     }
 
-                    if (offlineSignatureInspector is not null && IsSignablePeExtension(extension))
+                    if (offlineSignatureInspector is not null
+                        && !isSparse
+                        && IsSignablePeExtension(extension)
+                        && fileInfo.Length >= 0
+                        && fileInfo.Length <= MaxHashFileBytes
+                        && inspectedSignatureFiles < MaxOfflineSignatureFiles
+                        && totalSignatureBytes + fileInfo.Length <= MaxOfflineSignatureTotalBytes)
                     {
+                        inspectedSignatureFiles++;
+                        totalSignatureBytes += fileInfo.Length;
                         try
                         {
                             OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(fileInfo.FullName);
@@ -1165,8 +1177,18 @@ internal sealed class VhdxOfflineDiffer
 
         if (extension.Equals(".docx", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
-            || extension.Equals(".zip", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".pptx", StringComparison.OrdinalIgnoreCase))
+        {
+            bool isZipMagic = header[0] == 0x50 && header[1] == 0x4B
+                && ((header[2] == 0x03 && header[3] == 0x04)
+                    || (header[2] == 0x05 && header[3] == 0x06)
+                    || (header[2] == 0x07 && header[3] == 0x08));
+            // MS-OFFCRYPTO password-protected OOXML documents are validly wrapped in OLE2 Compound Documents.
+            bool isOleEncryptedOoxml = header[0] == 0xD0 && header[1] == 0xCF && header[2] == 0x11 && header[3] == 0xE0;
+            return !isZipMagic && !isOleEncryptedOoxml;
+        }
+
+        if (extension.Equals(".zip", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".odt", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".ods", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".odp", StringComparison.OrdinalIgnoreCase))

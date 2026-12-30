@@ -2409,21 +2409,26 @@ internal sealed class DetectionEventAdapter
         {
             return s_edgeCanonicalBinaries.Contains(leaf)
                 && (StartsWithAnyPrefix(normalizedImage, s_edgeCanonicalRoots)
-                    || (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false));
+                    || ((normalizedImage.Contains(@"\AppData\Local\Microsoft\Edge\", StringComparison.OrdinalIgnoreCase)
+                            || normalizedImage.Contains(@"\AppData\Local\Microsoft\EdgeWebView\", StringComparison.OrdinalIgnoreCase)
+                            || normalizedImage.Contains(@"\AppData\Local\Microsoft\EdgeCore\", StringComparison.OrdinalIgnoreCase))
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
         }
 
         if (path.Contains(@"\Google\Chrome\", StringComparison.OrdinalIgnoreCase))
         {
             return s_chromeCanonicalBinaries.Contains(leaf)
                 && (StartsWithAnyPrefix(normalizedImage, s_chromeCanonicalRoots)
-                    || (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false));
+                    || (normalizedImage.Contains(@"\AppData\Local\Google\Chrome\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
         }
 
         if (path.Contains(@"\BraveSoftware\", StringComparison.OrdinalIgnoreCase))
         {
             return s_braveCanonicalBinaries.Contains(leaf)
                 && (StartsWithAnyPrefix(normalizedImage, s_braveCanonicalRoots)
-                    || (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false));
+                    || (normalizedImage.Contains(@"\AppData\Local\BraveSoftware\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
         }
 
         if (path.Contains(@"\Opera Software\", StringComparison.OrdinalIgnoreCase))

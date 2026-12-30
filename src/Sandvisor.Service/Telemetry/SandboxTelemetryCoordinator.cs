@@ -1049,6 +1049,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         || (effectiveBatch.Network is { Count: > 0 })
                         || (effectiveBatch.ApiEvents is { Count: > 0 })
                         || (effectiveBatch.SecuritySignals is { Count: > 0 })
+                        || (effectiveBatch.ProcessImageSignatures is { Count: > 0 })
                         || (effectiveBatch.HealthMetrics is { Count: > 0 })
                         || (effectiveBatch.ProcessIconsBase64 is { Count: > 0 })
                         || (effectiveBatch.ProcessCpuDeltas is { Count: > 0 })

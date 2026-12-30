@@ -633,7 +633,19 @@ public static class PeStaticInspector
                     anyNonExemptPadding = true;
                 }
 
-                if (wCertificateType == WinCertTypePkcsSignedData)
+                if (wCertificateType != WinCertTypePkcsSignedData)
+                {
+                    flags |= PeStaticAnomalies.MalformedEmbeddedCertTable;
+                    anyNonExemptPadding = true;
+                }
+                else if (entryCount > 0)
+                {
+                    // Standard Authenticode dual-signing nests inside 1.3.6.1.4.1.311.2.4.1 of a
+                    // single PKCS#7 WIN_CERTIFICATE entry; extra trailing WIN_CERTIFICATE entries
+                    // are outside Authentihash and unverified (CVE-2013-3900 / SigFlip smuggling).
+                    anyNonExemptPadding = true;
+                }
+                else
                 {
                     ReadOnlySpan<byte> certPayload = certTable.Slice(offset + 8, (int)dwLength - 8);
                     if (certPayload.IsEmpty)
@@ -642,12 +654,9 @@ public static class PeStaticInspector
                     }
                     else if (TryReadAsnEncodedLength(certPayload, out int asnConsumed))
                     {
-                        if (primaryPkcs7Der is null)
-                        {
-                            ReadOnlySpan<byte> derSpan = certPayload[..asnConsumed];
-                            primaryPkcs7Der = derSpan.ToArray();
-                            certBlobSha256Hex = Convert.ToHexStringLower(SHA256.HashData(derSpan));
-                        }
+                        ReadOnlySpan<byte> derSpan = certPayload[..asnConsumed];
+                        primaryPkcs7Der = derSpan.ToArray();
+                        certBlobSha256Hex = Convert.ToHexStringLower(SHA256.HashData(derSpan));
 
                         ReadOnlySpan<byte> intraTrailing = certPayload[asnConsumed..];
                         if (!intraTrailing.IsEmpty && HasAnyNonZeroByte(intraTrailing))
@@ -672,7 +681,7 @@ public static class PeStaticInspector
                 offset = nextOffset;
             }
 
-            if (entryCount == 0)
+            if (entryCount == 0 || primaryPkcs7Der is null)
             {
                 flags |= PeStaticAnomalies.MalformedEmbeddedCertTable;
             }
@@ -736,22 +745,20 @@ public static class PeStaticInspector
                     certBlobSha256Hex = Convert.ToHexStringLower(SHA256.HashData(derSpan));
 
                     long totalTrailingBytes = (long)certTableSize - (8L + asnConsumed);
-                    if (totalTrailingBytes > 0)
+                    if (totalTrailingBytes > MaxOmahaAlignmentPadding)
                     {
-                        bool nonZeroInPrefix = HasAnyNonZeroByte(payloadPrefix[asnConsumed..]);
-                        bool nonZeroInTail = !nonZeroInPrefix && ScanTailRegionForNonZero(
-                            stream,
-                            certStart + 8L + asnConsumed,
-                            totalTrailingBytes);
-                        if (nonZeroInPrefix || nonZeroInTail)
-                        {
-                            flags |= PeStaticAnomalies.CertPaddingAnomaly;
-                        }
+                        // Trailing region exceeds 7-byte alignment and Omaha cap; flag unconditionally
+                        // so zero-padded head/tail cushions cannot hide an unscanned middle payload.
+                        flags |= PeStaticAnomalies.CertPaddingAnomaly;
                     }
 
                     flags |= PeStaticAnomalies.OversizedCertBlobSkipped;
                     return;
                 }
+            }
+            else
+            {
+                flags |= PeStaticAnomalies.MalformedEmbeddedCertTable | PeStaticAnomalies.CertPaddingAnomaly;
             }
 
             flags |= PeStaticAnomalies.OversizedCertBlobSkipped;
@@ -759,38 +766,6 @@ public static class PeStaticInspector
         finally
         {
             ArrayPool<byte>.Shared.Return(prefixBuf);
-        }
-    }
-
-    private static bool ScanTailRegionForNonZero(Stream stream, long regionStart, long regionLength)
-    {
-        byte[] sample = ArrayPool<byte>.Shared.Rent(MaxMarkerScanBytes);
-        try
-        {
-            int headLen = (int)Math.Min(regionLength, MaxMarkerScanBytes);
-            stream.Position = regionStart;
-            int readHead = ReadAtMost(stream, sample.AsSpan(0, headLen));
-            if (HasAnyNonZeroByte(sample.AsSpan(0, readHead)))
-            {
-                return true;
-            }
-
-            if (regionLength > MaxMarkerScanBytes)
-            {
-                int tailLen = (int)Math.Min(regionLength - MaxMarkerScanBytes, MaxMarkerScanBytes);
-                stream.Position = regionStart + regionLength - tailLen;
-                int readTail = ReadAtMost(stream, sample.AsSpan(0, tailLen));
-                if (HasAnyNonZeroByte(sample.AsSpan(0, readTail)))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(sample);
         }
     }
 

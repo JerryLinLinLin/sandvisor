@@ -62,6 +62,22 @@ internal sealed class HostAuthenticodeVerifier
                 StringComparer.OrdinalIgnoreCase.GetHashCode(CertBlobSha256Hex));
     }
 
+    private static readonly HashSet<string> s_microsoftRootCaSha256Thumbprints = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "885DE64C340E3EA70658F01E1145F957FCDA27AABEEA1AB9FAA9FDB0102D4077", // Microsoft Root Certificate Authority
+        "F38406E540D7A9D90CB4A9479299640FFB6DF9E224ECC7A01C0D9558D8DAD77D", // Microsoft Root Authority (1997)
+        "8A5E4881D42F7475E8EC3726FCD5E51884AA04DAA9FA7ADAC8CD26452CF885D4", // Symantec Enterprise Mobile Root for Microsoft
+        "847DF6A78497943F27FC72EB93F9A637320A02B561D0A91B09E87A7807ED7C61", // Microsoft Root Certificate Authority 2011
+        "4898B1749717A594A2030F47C83C272BD14BAE3DCEB2EAE382174EF2EC1C75C9", // Microsoft Authenticode(tm) Root Authority
+        "DF545BF919A2439C36983B54CDFC903DFA4F37D3996D8D84B4C31EEC6F3C163E", // Microsoft Root Certificate Authority 2010
+        "3FD4BE8BAAD2F26E1BDE06C7584BB720DD1A972D111F5A4999BC44B08FB4960D", // Microsoft ECC TS Root Certificate Authority 2018
+        "6EF914723F089D2ADAFF98D470A3651CCF1768E559FBDCC0FAAA640AA12E5753", // Microsoft Time Stamping Service Root (1997)
+        "CACA93B9D23D2B6FA76E8B8471931E0DF3EC6F63AF3CDBB936C41954A1872326", // Microsoft ECC Product Root Certificate Authority 2018
+        "65AF95F4BE86847344634282F941B2E605063EF0C8542F014CA088D182109E4F", // Microsoft Time Stamp Root Certificate Authority 2014
+        "5367F20C7ADE0E2BCA790915056D086B720C33C1FA2A2661ACF787E3292E1270", // Microsoft Identity Verification Root CA 2020
+        "C741F70F4B2A8D88BF2E71C14122EF53EF10EBA0CFA5E64CFA20F418853073E0", // Microsoft RSA Root Certificate Authority 2017
+    };
+
     private sealed record CachedCryptoResult(
         ImageSignatureTrustTier BaseTrustTier,
         bool CryptoAndChainValid,
@@ -73,7 +89,10 @@ internal sealed class HostAuthenticodeVerifier
         string? RootThumbprintSha256,
         string? DigestAlgorithmOid,
         bool EligibleForOmahaExemption,
-        HostAuthenticodeAnomalies CryptoAnomalies);
+        HostAuthenticodeAnomalies CryptoAnomalies,
+        IReadOnlyList<string>? ChainThumbprints = null,
+        DateTimeOffset? ValidUntilUtc = null,
+        long DisallowedSnapshotVersion = 0L);
 
     private readonly record struct L2CacheEntry(L2CacheKey Key, CachedCryptoResult Value);
 
@@ -96,7 +115,9 @@ internal sealed class HostAuthenticodeVerifier
         string? LeafThumbprintSha256,
         string? RootThumbprintSha256,
         string? DigestAlgorithmOid,
-        bool EligibleForOmahaExemption);
+        bool EligibleForOmahaExemption,
+        IReadOnlyList<string>? ChainThumbprints = null,
+        DateTimeOffset? ValidUntilUtc = null);
 
     private readonly Lock _cacheLock = new();
     private readonly Dictionary<L2CacheKey, LinkedListNode<L2CacheEntry>> _l2Map = [];
@@ -113,6 +134,7 @@ internal sealed class HostAuthenticodeVerifier
     private readonly IReadOnlyList<byte[]>? _testCustomTrustRootsDer;
     private HashSet<string> _cachedDisallowedThumbprints = new(StringComparer.OrdinalIgnoreCase);
     private long _lastDisallowedRefreshTimestamp;
+    private long _disallowedSnapshotVersion = 1L;
 
     public HostAuthenticodeVerifier()
         : this(disallowedThumbprintsOverride: null, testCustomTrustRootsDer: null)
@@ -391,7 +413,11 @@ internal sealed class HostAuthenticodeVerifier
 
         if (canUseL2)
         {
-            cryptoResult = TryGetL2(l2Key);
+            CachedCryptoResult? candidate = TryGetL2(l2Key);
+            if (candidate is not null && !IsL2EntryStale(candidate))
+            {
+                cryptoResult = candidate;
+            }
         }
 
         if (cryptoResult is null)
@@ -514,19 +540,22 @@ internal sealed class HostAuthenticodeVerifier
                 CryptoAnomalies: HostAuthenticodeAnomalies.MalformedEmbeddedCertTable);
         }
 
-        IReadOnlySet<string> disallowedThumbprints = GetDisallowedThumbprintsSnapshot();
+        (IReadOnlySet<string> disallowedThumbprints, long disallowedVersion) = GetDisallowedThumbprintsSnapshotWithVersion();
         var evaluations = new List<SingleSignatureEvaluation>(allSignatures.Count);
 
         for (int i = 0; i < allSignatures.Count; i++)
         {
-            EvaluateSignedCms(
+            if (EvaluateSignedCms(
                 allSignatures[i],
                 expectedAuthentihashSha256Hex,
                 disallowedThumbprints,
-                evaluations);
+                evaluations))
+            {
+                malformed = true;
+            }
         }
 
-        if (evaluations.Count == 0)
+        if (malformed || evaluations.Count == 0)
         {
             return new CachedCryptoResult(
                 BaseTrustTier: ImageSignatureTrustTier.Tampered,
@@ -539,7 +568,8 @@ internal sealed class HostAuthenticodeVerifier
                 RootThumbprintSha256: null,
                 DigestAlgorithmOid: null,
                 EligibleForOmahaExemption: false,
-                CryptoAnomalies: HostAuthenticodeAnomalies.MalformedEmbeddedCertTable);
+                CryptoAnomalies: HostAuthenticodeAnomalies.MalformedEmbeddedCertTable,
+                DisallowedSnapshotVersion: disallowedVersion);
         }
 
         bool anyDigestMismatch = false;
@@ -660,7 +690,10 @@ internal sealed class HostAuthenticodeVerifier
                 RootThumbprintSha256: bestValid.RootThumbprintSha256,
                 DigestAlgorithmOid: bestValid.DigestAlgorithmOid,
                 EligibleForOmahaExemption: bestValid.EligibleForOmahaExemption,
-                CryptoAnomalies: HostAuthenticodeAnomalies.None);
+                CryptoAnomalies: HostAuthenticodeAnomalies.None,
+                ChainThumbprints: bestValid.ChainThumbprints,
+                ValidUntilUtc: bestValid.ValidUntilUtc,
+                DisallowedSnapshotVersion: disallowedVersion);
         }
 
         // No valid strong signature: classify exact non-valid reason.
@@ -686,7 +719,7 @@ internal sealed class HostAuthenticodeVerifier
             anomalies |= HostAuthenticodeAnomalies.UntrustedChain;
         }
 
-        ImageSignatureTrustTier tier = anyWeakOnly && chosen.ChainValid
+        ImageSignatureTrustTier tier = chosen.ChainValid
             ? ImageSignatureTrustTier.Unknown
             : ImageSignatureTrustTier.UntrustedRoot;
 
@@ -701,7 +734,10 @@ internal sealed class HostAuthenticodeVerifier
             RootThumbprintSha256: chosen.RootThumbprintSha256,
             DigestAlgorithmOid: chosen.DigestAlgorithmOid,
             EligibleForOmahaExemption: false,
-            CryptoAnomalies: anomalies);
+            CryptoAnomalies: anomalies,
+            ChainThumbprints: chosen.ChainThumbprints,
+            ValidUntilUtc: chosen.ValidUntilUtc,
+            DisallowedSnapshotVersion: disallowedVersion);
     }
 
     private static List<SignedCms> DecodePrimaryAndNestedSignatures(byte[] pkcs7Der, out bool malformed)
@@ -722,11 +758,8 @@ internal sealed class HostAuthenticodeVerifier
             }
             catch (CryptographicException)
             {
-                if (depth == 0)
-                {
-                    malformed = true;
-                }
-
+                // Flag malformed at ANY nesting depth so corrupt unsigned-attribute payloads cannot smuggle data.
+                malformed = true;
                 continue;
             }
 
@@ -762,7 +795,7 @@ internal sealed class HostAuthenticodeVerifier
         return results;
     }
 
-    private void EvaluateSignedCms(
+    private bool EvaluateSignedCms(
         SignedCms cms,
         string expectedAuthentihashSha256Hex,
         IReadOnlySet<string> disallowedThumbprints,
@@ -770,12 +803,17 @@ internal sealed class HostAuthenticodeVerifier
     {
         if (!string.Equals(cms.ContentInfo.ContentType?.Value, SpcIndirectDataContentOid, StringComparison.Ordinal))
         {
-            return;
+            return true;
         }
 
         if (!TryParseSpcIndirectDataDigest(cms.ContentInfo.Content, out string digestOid, out string signedDigestHex))
         {
-            return;
+            return true;
+        }
+
+        if (cms.SignerInfos.Count == 0)
+        {
+            return true;
         }
 
         bool isWeakDigest = string.Equals(digestOid, Md5Oid, StringComparison.Ordinal)
@@ -785,6 +823,7 @@ internal sealed class HostAuthenticodeVerifier
             && string.Equals(signedDigestHex, expectedAuthentihashSha256Hex, StringComparison.OrdinalIgnoreCase);
         bool digestMismatch = isSha256 && !digestMatchesSha256;
 
+        bool anyAdded = false;
         for (int i = 0; i < cms.SignerInfos.Count; i++)
         {
             SignerInfo signer = cms.SignerInfos[i];
@@ -825,7 +864,12 @@ internal sealed class HostAuthenticodeVerifier
                 out ImageSignatureTrustTier classifiedTier,
                 out string? rawOrg,
                 out string? rawCn,
-                out bool eligibleForOmaha);
+                out bool eligibleForOmaha,
+                out List<string>? chainThumbprints);
+
+            DateTimeOffset? validUntilUtc = hasValidTimestamp
+                ? null
+                : new DateTimeOffset(leafCert.NotAfter.ToUniversalTime(), TimeSpan.Zero);
 
             destination.Add(new SingleSignatureEvaluation(
                 DigestMatchesSha256: digestMatchesSha256,
@@ -844,8 +888,13 @@ internal sealed class HostAuthenticodeVerifier
                 LeafThumbprintSha256: leafThumbprintSha256,
                 RootThumbprintSha256: rootThumbprintSha256,
                 DigestAlgorithmOid: digestOid,
-                EligibleForOmahaExemption: eligibleForOmaha));
+                EligibleForOmahaExemption: eligibleForOmaha,
+                ChainThumbprints: chainThumbprints,
+                ValidUntilUtc: validUntilUtc));
+            anyAdded = true;
         }
+
+        return !anyAdded;
     }
 
     private static bool TryParseSpcIndirectDataDigest(
@@ -1068,7 +1117,8 @@ internal sealed class HostAuthenticodeVerifier
         out ImageSignatureTrustTier classifiedTier,
         out string? rawOrg,
         out string? rawCn,
-        out bool eligibleForOmaha)
+        out bool eligibleForOmaha,
+        out List<string>? chainThumbprints)
     {
         chainValid = false;
         isRevoked = false;
@@ -1080,6 +1130,7 @@ internal sealed class HostAuthenticodeVerifier
         rawOrg = ExtractDistinguishedNameAttribute(leafCert.SubjectName.Name, "O");
         rawCn = ExtractDistinguishedNameAttribute(leafCert.SubjectName.Name, "CN");
         eligibleForOmaha = false;
+        chainThumbprints = null;
 
         using var chain = new X509Chain();
         var loadedCustomRoots = new List<X509Certificate2>();
@@ -1095,6 +1146,22 @@ internal sealed class HostAuthenticodeVerifier
             bool built = chain.Build(leafCert);
             if (chain.ChainElements.Count > 0)
             {
+                chainThumbprints = new List<string>(chain.ChainElements.Count * 2);
+                for (int i = 0; i < chain.ChainElements.Count; i++)
+                {
+                    X509Certificate2 elemCert = chain.ChainElements[i].Certificate;
+                    string sha256 = elemCert.GetCertHashString(HashAlgorithmName.SHA256);
+                    if (!string.IsNullOrEmpty(sha256))
+                    {
+                        chainThumbprints.Add(sha256);
+                    }
+
+                    if (!string.IsNullOrEmpty(elemCert.Thumbprint))
+                    {
+                        chainThumbprints.Add(elemCert.Thumbprint);
+                    }
+                }
+
                 X509Certificate2 rootCert = chain.ChainElements[^1].Certificate;
                 rootThumbprintSha256 = rootCert.GetCertHashString(HashAlgorithmName.SHA256);
             }
@@ -1118,8 +1185,8 @@ internal sealed class HostAuthenticodeVerifier
             if (built && !hasErrors && !missingCodeSigningEku && !isExpiredWithoutTimestamp)
             {
                 chainValid = true;
-                classifiedTier = ClassifyTrustedPublisherTier(leafCert, chain, rawOrg, rawCn);
-                eligibleForOmaha = IsOmahaExemptPublisher(rawOrg, rawCn);
+                classifiedTier = ClassifyTrustedPublisherTier(leafCert, chain, rawOrg, rawCn, rootThumbprintSha256);
+                eligibleForOmaha = IsOmahaExemptPublisher(rawOrg, rootThumbprintSha256);
             }
         }
         catch (CryptographicException)
@@ -1201,7 +1268,7 @@ internal sealed class HostAuthenticodeVerifier
 
             for (int s = 0; s < elem.ChainElementStatus.Length; s++)
             {
-                if ((elem.ChainElementStatus[s].Status & X509ChainStatusFlags.Revoked) != 0)
+                if ((elem.ChainElementStatus[s].Status & (X509ChainStatusFlags.Revoked | X509ChainStatusFlags.ExplicitDistrust)) != 0)
                 {
                     return true;
                 }
@@ -1239,7 +1306,7 @@ internal sealed class HostAuthenticodeVerifier
                 continue;
             }
 
-            if ((filtered & X509ChainStatusFlags.Revoked) != 0)
+            if ((filtered & (X509ChainStatusFlags.Revoked | X509ChainStatusFlags.ExplicitDistrust)) != 0)
             {
                 revoked = true;
             }
@@ -1254,7 +1321,7 @@ internal sealed class HostAuthenticodeVerifier
                 invalidUsage = true;
             }
 
-            if ((filtered & ~(X509ChainStatusFlags.Revoked | X509ChainStatusFlags.NotTimeValid | X509ChainStatusFlags.NotValidForUsage)) != 0)
+            if ((filtered & ~(X509ChainStatusFlags.Revoked | X509ChainStatusFlags.ExplicitDistrust | X509ChainStatusFlags.NotTimeValid | X509ChainStatusFlags.NotValidForUsage)) != 0)
             {
                 anyOtherError = true;
             }
@@ -1283,13 +1350,21 @@ internal sealed class HostAuthenticodeVerifier
         return false;
     }
 
+    private static bool IsOfficialMicrosoftRootCa(string? rootThumbprintSha256) =>
+        !string.IsNullOrWhiteSpace(rootThumbprintSha256)
+        && s_microsoftRootCaSha256Thumbprints.Contains(rootThumbprintSha256);
+
     private static ImageSignatureTrustTier ClassifyTrustedPublisherTier(
         X509Certificate2 leafCert,
         X509Chain chain,
         string? rawOrg,
-        string? rawCn)
+        string? rawCn,
+        string? rootThumbprintSha256)
     {
-        bool isMicrosoftOrg = string.Equals(rawOrg, "Microsoft Corporation", StringComparison.OrdinalIgnoreCase);
+        // Pin MicrosoftOs / MicrosoftApp strictly to official Microsoft Root CAs so non-Microsoft
+        // enterprise/MITM roots issuing O=Microsoft Corporation cannot elevate above TrustedVendor.
+        bool isMicrosoftOrg = string.Equals(rawOrg, "Microsoft Corporation", StringComparison.OrdinalIgnoreCase)
+            && IsOfficialMicrosoftRootCa(rootThumbprintSha256);
         if (isMicrosoftOrg)
         {
             bool hasWindowsOsEku = CertificateHasAnyEku(
@@ -1350,23 +1425,23 @@ internal sealed class HostAuthenticodeVerifier
         return false;
     }
 
-    private static bool IsOmahaExemptPublisher(string? rawOrg, string? rawCn)
+    private static bool IsOmahaExemptPublisher(string? rawOrg, string? rootThumbprintSha256)
     {
-        static bool MatchesGoogleOrMicrosoft(string? value)
+        if (string.IsNullOrWhiteSpace(rawOrg))
         {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                return false;
-            }
-
-            string trimmed = value.Trim();
-            return string.Equals(trimmed, "Google LLC", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(trimmed, "Google Inc", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(trimmed, "Google Inc.", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(trimmed, "Microsoft Corporation", StringComparison.OrdinalIgnoreCase);
+            return false;
         }
 
-        return MatchesGoogleOrMicrosoft(rawOrg) || MatchesGoogleOrMicrosoft(rawCn);
+        string trimmed = rawOrg.Trim();
+        if (string.Equals(trimmed, "Google LLC", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Google Inc", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Google Inc.", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return string.Equals(trimmed, "Microsoft Corporation", StringComparison.OrdinalIgnoreCase)
+            && IsOfficialMicrosoftRootCa(rootThumbprintSha256);
     }
 
     private static string? ExtractDistinguishedNameAttribute(string? rawDn, string attributeKey)
@@ -1416,11 +1491,38 @@ internal sealed class HostAuthenticodeVerifier
             | HostAuthenticodeAnomalies.MalformedEmbeddedCertTable
             | HostAuthenticodeAnomalies.ToctouMismatch)) != 0;
 
-    private IReadOnlySet<string> GetDisallowedThumbprintsSnapshot()
+    private bool IsL2EntryStale(CachedCryptoResult cached)
+    {
+        if (cached.ValidUntilUtc.HasValue && DateTimeOffset.UtcNow > cached.ValidUntilUtc.Value)
+        {
+            return true;
+        }
+
+        (IReadOnlySet<string> disallowed, long version) = GetDisallowedThumbprintsSnapshotWithVersion();
+        if (_disallowedThumbprintsOverride is null && cached.DisallowedSnapshotVersion == version)
+        {
+            return false;
+        }
+
+        if (cached.ChainThumbprints is { Count: > 0 } && disallowed.Count > 0)
+        {
+            for (int i = 0; i < cached.ChainThumbprints.Count; i++)
+            {
+                if (disallowed.Contains(cached.ChainThumbprints[i]))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return _disallowedThumbprintsOverride is not null && disallowed.Count > 0;
+    }
+
+    private (IReadOnlySet<string> Thumbprints, long Version) GetDisallowedThumbprintsSnapshotWithVersion()
     {
         if (_disallowedThumbprintsOverride is not null)
         {
-            return _disallowedThumbprintsOverride();
+            return (_disallowedThumbprintsOverride(), 0L);
         }
 
         long now = Stopwatch.GetTimestamp();
@@ -1429,7 +1531,7 @@ internal sealed class HostAuthenticodeVerifier
             if (_lastDisallowedRefreshTimestamp != 0
                 && Stopwatch.GetElapsedTime(_lastDisallowedRefreshTimestamp, now) < s_disallowedStoreRefreshInterval)
             {
-                return _cachedDisallowedThumbprints;
+                return (_cachedDisallowedThumbprints, _disallowedSnapshotVersion);
             }
 
             var refreshed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1463,9 +1565,14 @@ internal sealed class HostAuthenticodeVerifier
                 // Clean OS installations may not have created LocalMachine\Disallowed yet.
             }
 
+            if (!_cachedDisallowedThumbprints.SetEquals(refreshed))
+            {
+                _disallowedSnapshotVersion++;
+            }
+
             _cachedDisallowedThumbprints = refreshed;
             _lastDisallowedRefreshTimestamp = now;
-            return _cachedDisallowedThumbprints;
+            return (_cachedDisallowedThumbprints, _disallowedSnapshotVersion);
         }
     }
 
