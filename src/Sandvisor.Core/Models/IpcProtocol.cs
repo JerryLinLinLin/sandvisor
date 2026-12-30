@@ -108,6 +108,7 @@ public static class IpcCommandNames
     public const string GetDetectionReport = "GetDetectionReport";
     public const string GenerateReport = "GenerateReport";
     public const string ListRulePacks = "ListRulePacks";
+    public const string GetRulePackPreview = "GetRulePackPreview";
     public const string ToggleRulePack = "ToggleRulePack";
     public const string ImportCustomRulePack = "ImportCustomRulePack";
     public const string DeleteCustomRulePack = "DeleteCustomRulePack";
@@ -306,6 +307,7 @@ public sealed record IpcRequest(
     DetectionAnalysisRequest? DetectionAnalysis = null,
     DetectionReportRequest? DetectionReport = null,
     ToggleRulePackRequest? ToggleRulePack = null,
+    GetRulePackPreviewRequest? RulePackPreview = null,
     ImportCustomRulePackRequest? ImportCustomRulePack = null,
     DeleteCustomRulePackRequest? DeleteCustomRulePack = null,
     SaveModelProfileRequest? SaveModelProfile = null,
@@ -560,6 +562,7 @@ public sealed record IpcResponse(
     DetectionReportResponse? DetectionReport = null,
     ListRulePacksResponse? RulePacks = null,
     RulePackInfo? RulePack = null,
+    RulePackPreviewResponse? RulePackPreview = null,
     ListModelProfilesResponse? ModelProfiles = null,
     ModelProfileSummaryDto? ModelProfile = null,
     TestModelConnectionResponse? ModelConnectionTest = null,
@@ -869,6 +872,8 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(IReadOnlyList<RulePackInfo>))]
 [JsonSerializable(typeof(ListRulePacksResponse))]
 [JsonSerializable(typeof(ToggleRulePackRequest))]
+[JsonSerializable(typeof(GetRulePackPreviewRequest))]
+[JsonSerializable(typeof(RulePackPreviewResponse))]
 [JsonSerializable(typeof(ImportCustomRulePackRequest))]
 [JsonSerializable(typeof(DeleteCustomRulePackRequest))]
 [JsonSerializable(typeof(ModelProfileSummaryDto))]

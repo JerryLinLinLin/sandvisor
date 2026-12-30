@@ -1,6 +1,18 @@
 using System.Diagnostics.CodeAnalysis;
+using Sandvisor.Core.StaticAnalysis;
 
 namespace Sandvisor.Core.Models;
+
+/// <summary>
+/// Distinguishes a main process executable from a loaded DLL module or kernel driver
+/// when performing image inspection and signature verification.
+/// </summary>
+public enum GuestImageKind : byte
+{
+    ProcessExe = 0,
+    LoadedModule = 1,
+    KernelDriver = 2,
+}
 
 /// <summary>
 /// Host-verified Authenticode trust classification for a PE executable image.
@@ -135,7 +147,9 @@ public sealed record PeStaticInspectionResult(
 }
 
 /// <summary>
-/// Binary-only SVE2 Tag 7 payload event emitted by <c>Sandvisor.GuestAgent</c> for each tracked process image.
+/// Binary-only SVE2 Tag 7 payload event emitted by <c>Sandvisor.GuestAgent</c> for each tracked image.
+/// Tag 7 binary layout is frozen for <c>.vmrs</c> compatibility; trailing fields (<see cref="ImageKind"/>,
+/// <see cref="StaticStructuralAnomalies"/>, <see cref="StaticCapabilityBits"/>) travel in additive SVE2 Tag 12.
 /// Never serialized over legacy JSON polling.
 /// </summary>
 public sealed record GuestProcessImageSignatureEvent(
@@ -155,7 +169,10 @@ public sealed record GuestProcessImageSignatureEvent(
     string? CompanyName,
     string? ProductName,
     string? OriginalFileName,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    GuestImageKind ImageKind = GuestImageKind.ProcessExe,
+    StaticStructuralAnomalies StaticStructuralAnomalies = StaticStructuralAnomalies.None,
+    StaticCapabilityBits StaticCapabilityBits = StaticCapabilityBits.None);
 
 /// <summary>
 /// Result of independent Host-side Authenticode PKCS#7, digest, timestamp, chain, and revocation verification.
@@ -187,7 +204,8 @@ public sealed record PreVerifiedLaunchFileInput(
     string GuestPath,
     long FileSizeBytes,
     PeStaticInspectionResult Inspection,
-    bool IsWritableCopy);
+    bool IsWritableCopy,
+    StaticCapabilityProfile? StaticProfile = null);
 
 /// <summary>
 /// Pre-Slice-0 host-verified launch file trust record seeded into a sandbox's <c>ProcessTrustTable</c>
@@ -199,4 +217,5 @@ public sealed record PreVerifiedLaunchFileSignature(
     string? ExpectedAuthentihashSha256Hex,
     bool IsWritableCopy,
     HostAuthenticodeVerificationResult VerificationResult,
-    DateTimeOffset VerifiedAtUtc);
+    DateTimeOffset VerifiedAtUtc,
+    StaticCapabilityProfile? StaticProfile = null);

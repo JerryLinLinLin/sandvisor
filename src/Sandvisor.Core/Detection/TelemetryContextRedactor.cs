@@ -1,0 +1,345 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Sandvisor.Core.Diagnostics;
+
+namespace Sandvisor.Core.Detection;
+
+/// <summary>
+/// Shared, deterministic, Native AOT-safe redaction and structural sanitization helper
+/// used by both <see cref="JuliusScoringEngine"/> (Zone 2 <c>&lt;untrusted_sandbox_context&gt;</c>)
+/// and <see cref="NeroReportEngine"/> (analysis LLM payloads).
+/// <para>
+/// Enforces the strict pipeline order: <b>Redact FIRST -&gt; Sanitize SECOND -&gt; Truncate THIRD</b>
+/// so secrets straddling truncation boundaries are never leaked and Zone 2 structural tags
+/// can never be escaped (<c>&lt;</c> and <c>&gt;</c> are unconditionally neutralized to <c>[</c>/<c>]</c>).
+/// </para>
+/// </summary>
+public static class TelemetryContextRedactor
+{
+    public static IReadOnlyList<string>? NormalizeMappedHostPrefixes(IReadOnlyList<string>? prefixes)
+    {
+        if (prefixes is null || prefixes.Count == 0)
+        {
+            return null;
+        }
+
+        var list = new List<string>(prefixes.Count);
+        for (int i = 0; i < prefixes.Count; i++)
+        {
+            string? raw = prefixes[i];
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string normalized = raw.Trim().Trim('"').Replace('/', '\\').TrimEnd('\\');
+            if (normalized.Length >= 3)
+            {
+                list.Add(normalized);
+            }
+        }
+
+        if (list.Count == 0)
+        {
+            return null;
+        }
+
+        list.Sort(static (a, b) => b.Length.CompareTo(a.Length));
+        return list;
+    }
+
+    public static string StripMappedHostPrefixes(string text, IReadOnlyList<string>? prefixes)
+    {
+        if (string.IsNullOrEmpty(text) || prefixes is null || prefixes.Count == 0)
+        {
+            return text;
+        }
+
+        string result = text;
+        for (int i = 0; i < prefixes.Count; i++)
+        {
+            string prefix = prefixes[i];
+            if (result.Contains(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                result = result.Replace(prefix, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
+            }
+
+            string forwardSlash = prefix.Replace('\\', '/');
+            if (result.Contains(forwardSlash, StringComparison.OrdinalIgnoreCase))
+            {
+                result = result.Replace(forwardSlash, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="endpoint"/> parses as a private RFC 1918,
+    /// RFC 6598 CGNAT (<c>100.64.0.0/10</c>), loopback, link-local, or IPv6 ULA/link-local address.
+    /// </summary>
+    public static bool IsPrivateOrLinkLocalEndpoint(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return false;
+        }
+
+        string candidate = ExtractHostFromEndpoint(endpoint);
+        if (!IPAddress.TryParse(candidate, out IPAddress? ip))
+        {
+            return false;
+        }
+
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+        {
+            Span<byte> b = stackalloc byte[4];
+            if (!ip.TryWriteBytes(b, out int written) || written != 4)
+            {
+                return false;
+            }
+
+            return b[0] == 10
+                || b[0] == 127
+                || (b[0] == 172 && b[1] is >= 16 and <= 31)
+                || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 169 && b[1] == 254)
+                || (b[0] == 100 && b[1] is >= 64 and <= 127);
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal)
+            {
+                return true;
+            }
+
+            Span<byte> b = stackalloc byte[16];
+            return ip.TryWriteBytes(b, out int written) && written == 16 && (b[0] & 0xFE) == 0xFC;
+        }
+
+        return false;
+    }
+
+    public static bool IsCloudMetadataEndpoint(string? endpoint)
+    {
+        if (string.IsNullOrWhiteSpace(endpoint))
+        {
+            return false;
+        }
+
+        string host = ExtractHostFromEndpoint(endpoint);
+        return string.Equals(host, "169.254.169.254", StringComparison.Ordinal)
+            || string.Equals(host, "169.254.170.2", StringComparison.Ordinal)
+            || string.Equals(host, "fd00:ec2::254", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string StripControlAndFormatChars(
+        string value,
+        int maxChars,
+        bool preserveNewlines = false)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        int limit = Math.Max(1, maxChars);
+        var sb = new StringBuilder(Math.Min(value.Length, limit));
+        for (int i = 0; i < value.Length && sb.Length < limit; i++)
+        {
+            char c = value[i];
+            if (preserveNewlines && c == '\n')
+            {
+                sb.Append('\n');
+                continue;
+            }
+
+            if (c is '\r' or '\n' or '\t')
+            {
+                sb.Append(' ');
+                continue;
+            }
+
+            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(c);
+            if (category is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate)
+            {
+                continue;
+            }
+
+            sb.Append(c);
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    /// <summary>
+    /// Redacts host PII/secrets FIRST, neutralizes Unicode control/format/BiDi chars and all
+    /// angle brackets (<c>&lt;</c> -&gt; <c>[</c>, <c>&gt;</c> -&gt; <c>]</c>) SECOND so XML-like
+    /// tag breakout from <c>&lt;untrusted_sandbox_context&gt;</c> is structurally impossible,
+    /// and applies head+tail truncation THIRD to prevent prefix-padding evasion.
+    /// </summary>
+    public static string RedactAndSanitizeForZone2(
+        string? raw,
+        int maxChars,
+        IReadOnlyList<string>? normalizedMappedHostPrefixes = null,
+        bool useHeadTailTruncation = true,
+        DiagnosticRedactor? redactor = null)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        // Step 1: Redact FIRST (before any truncation so boundary-straddling secrets are caught).
+        string text = StripMappedHostPrefixes(raw, normalizedMappedHostPrefixes);
+        DiagnosticRedactor activeRedactor = redactor ?? new DiagnosticRedactor();
+        text = activeRedactor.RedactText(text);
+
+        // Step 2: Sanitize SECOND (strip Control/Format/BiDi/Surrogate, collapse whitespace, neutralize '<'/'>').
+        var sb = new StringBuilder(text.Length);
+        bool prevSpace = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c is '\r' or '\n' or '\t' or ' ')
+            {
+                if (!prevSpace && sb.Length > 0)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+
+                continue;
+            }
+
+            UnicodeCategory category = CharUnicodeInfo.GetUnicodeCategory(c);
+            if (category is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate)
+            {
+                continue;
+            }
+
+            if (c == '<')
+            {
+                sb.Append('[');
+            }
+            else if (c == '>')
+            {
+                sb.Append(']');
+            }
+            else if (c == '"')
+            {
+                sb.Append('\'');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+
+            prevSpace = false;
+        }
+
+        string cleaned = sb.ToString().Trim();
+        if (cleaned.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        // Step 3: Truncate THIRD.
+        int limit = Math.Max(8, maxChars);
+        if (cleaned.Length <= limit)
+        {
+            return cleaned;
+        }
+
+        return useHeadTailTruncation
+            ? HeadTailTruncate(cleaned, limit)
+            : cleaned[..limit];
+    }
+
+    public static string HeadTailTruncate(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= maxChars)
+        {
+            return text;
+        }
+
+        if (maxChars <= 16)
+        {
+            return text[..maxChars];
+        }
+
+        const string Ellipsis = "...";
+        int available = maxChars - Ellipsis.Length;
+        int headLen = (available * 62) / 100;
+        int tailLen = available - headLen;
+        return string.Concat(text.AsSpan(0, headLen), Ellipsis, text.AsSpan(text.Length - tailLen, tailLen));
+    }
+
+    public static string SanitizeNetworkDestinationForZone2(
+        string? domainOrEndpoint,
+        ushort port,
+        bool isBlocked,
+        IReadOnlyList<string>? normalizedMappedHostPrefixes = null,
+        DiagnosticRedactor? redactor = null)
+    {
+        if (string.IsNullOrWhiteSpace(domainOrEndpoint))
+        {
+            return port > 0 ? $"[UNKNOWN]:{port}" : "[UNKNOWN]";
+        }
+
+        if (IsCloudMetadataEndpoint(domainOrEndpoint))
+        {
+            return port > 0 ? $"[CLOUD_IMDS]:{port}" : "[CLOUD_IMDS]";
+        }
+
+        if (IsPrivateOrLinkLocalEndpoint(domainOrEndpoint))
+        {
+            string tag = isBlocked ? "[BLOCKED_PRIVATE_LAN]" : "[PRIVATE_LAN_IP]";
+            return port > 0 ? $"{tag}:{port}" : tag;
+        }
+
+        string clean = RedactAndSanitizeForZone2(
+            domainOrEndpoint,
+            maxChars: 56,
+            normalizedMappedHostPrefixes,
+            useHeadTailTruncation: false,
+            redactor);
+        if (clean.Length == 0)
+        {
+            clean = "[UNKNOWN]";
+        }
+
+        return port > 0 ? $"{clean}:{port}" : clean;
+    }
+
+    private static string ExtractHostFromEndpoint(string endpoint)
+    {
+        string candidate = endpoint.Trim();
+        if (candidate.StartsWith('['))
+        {
+            int closeBracket = candidate.IndexOf(']');
+            if (closeBracket > 1)
+            {
+                return candidate[1..closeBracket];
+            }
+        }
+        else
+        {
+            int colon = candidate.LastIndexOf(':');
+            if (colon > 0 && candidate.IndexOf(':') == colon)
+            {
+                return candidate[..colon];
+            }
+        }
+
+        return candidate;
+    }
+}
