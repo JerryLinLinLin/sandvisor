@@ -858,7 +858,12 @@
           "DisableConfig",
           "DisableSR"
         ],
-        "data|contains": "1"
+        "data": [
+          "1",
+          "0x1",
+          "0x00000001",
+          "0x00000001 (1)"
+        ]
       }
     },
     {
@@ -1624,6 +1629,7 @@
       "maliciousContext": "High-severity credential dumping indicators targeting LSASS process memory, SAM/SYSTEM/SECURITY hives, or Active Directory NTDS databases.",
       "event": "process.access",
       "where": {
+        "action": "OpenProcess",
         "targetProcess": "lsass.exe",
         "accessMask|contains": [
           "0x1010",
@@ -1632,6 +1638,31 @@
           "0x1FFFFF",
           "PROCESS_ALL_ACCESS",
           "PROCESS_VM_READ"
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "outcome",
+            "op": "equals",
+            "value": "failure"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "csrss.exe",
+              "lsass.exe",
+              "msmpeng.exe",
+              "services.exe",
+              "smss.exe",
+              "svchost.exe",
+              "taskmgr.exe",
+              "werfault.exe",
+              "wininit.exe",
+              "wmiprvse.exe"
+            ]
+          }
         ]
       }
     },
@@ -1677,8 +1708,8 @@
             "field": "commandLine",
             "op": "contains",
             "value": [
-              "-ma",
-              "/ma",
+              " -ma ",
+              " /ma ",
               "minidump",
               "procdump"
             ]
@@ -1725,12 +1756,29 @@
             "value": "lsass"
           },
           {
-            "field": "extension",
-            "op": "equals",
-            "value": [
-              "dmp",
-              "mdmp",
-              "zip"
+            "any": [
+              {
+                "field": "extension",
+                "op": "equals",
+                "value": [
+                  "dmp",
+                  "mdmp"
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "extension",
+                    "op": "equals",
+                    "value": "zip"
+                  },
+                  {
+                    "field": "path",
+                    "op": "windowsPath",
+                    "list": "userDropFolders"
+                  }
+                ]
+              }
             ]
           }
         ]
@@ -1864,7 +1912,12 @@
       "where": {
         "key|endsWith": "\\CurrentControlSet\\Control\\SecurityProviders\\WDigest",
         "value": "UseLogonCredential",
-        "data|contains": "1"
+        "data": [
+          "1",
+          "0x1",
+          "0x00000001",
+          "0x00000001 (1)"
+        ]
       }
     },
     {
@@ -1953,14 +2006,29 @@
         ]
       },
       "except": {
-        "process": [
-          "aws.exe",
-          "az.exe",
-          "git.exe",
-          "kubectl.exe",
-          "scp.exe",
-          "sftp.exe",
-          "ssh.exe"
+        "any": [
+          {
+            "field": "path",
+            "op": "endsWith",
+            "value": ".pub"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "aws.exe",
+              "az.exe",
+              "code.exe",
+              "git.exe",
+              "kubectl.exe",
+              "scp.exe",
+              "sftp.exe",
+              "ssh-add.exe",
+              "ssh-agent.exe",
+              "ssh-keygen.exe",
+              "ssh.exe"
+            ]
+          }
         ]
       }
     },
@@ -2001,6 +2069,14 @@
           "\\Exodus\\exodus.wallet\\",
           "\\atomic\\Local Storage\\",
           "wallet.dat"
+        ]
+      },
+      "except": {
+        "process": [
+          "atomic.exe",
+          "bitcoin-qt.exe",
+          "electrum.exe",
+          "exodus.exe"
         ]
       }
     },
@@ -2344,6 +2420,9 @@
             "value": "false"
           }
         ]
+      },
+      "except": {
+        "direction": "Listen"
       }
     },
     {
@@ -2455,7 +2534,7 @@
       "enabled": true,
       "role": "observation",
       "trust": "guest_reported",
-      "primaryTactic": "Impact",
+      "primaryTactic": "Execution",
       "attackIds": [
         "T1496.001"
       ],
@@ -2480,7 +2559,28 @@
         "cpuPercent|gte": "85"
       },
       "count": 6,
-      "withinSeconds": 120
+      "withinSeconds": 120,
+      "except": {
+        "process": [
+          "cargo.exe",
+          "cl.exe",
+          "clang.exe",
+          "cmake.exe",
+          "code.exe",
+          "csc.exe",
+          "devenv.exe",
+          "dotnet.exe",
+          "gcc.exe",
+          "go.exe",
+          "javac.exe",
+          "msbuild.exe",
+          "msiexec.exe",
+          "node.exe",
+          "rustc.exe",
+          "setup.exe",
+          "tiworker.exe"
+        ]
+      }
     },
     {
       "id": "SV.Miner.Observe.GpuDllHook",
@@ -2505,9 +2605,7 @@
       "where": {
         "api": [
           "LdrLoadDll",
-          "LoadLibraryA",
-          "LoadLibraryExW",
-          "LoadLibraryW"
+          "LoadLibraryExW"
         ],
         "module": [
           "nvcuda.dll",
@@ -2968,11 +3066,35 @@
       "maliciousContext": "Detects internal RFC1918 lateral port scanning, ADMIN$/C$/IPC$ file drops, PsExec/Impacket patterns, and removable-drive worm replication.",
       "event": "process.start",
       "where": {
-        "commandLine|contains": [
-          "\\\\127.0.0.1\\ADMIN$\\__",
-          "\\ADMIN$\\__1",
-          "cmd.exe /Q /c",
-          "2>&1 > \\\\127.0.0.1\\"
+        "any": [
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": [
+              "\\\\127.0.0.1\\ADMIN$\\__",
+              "\\ADMIN$\\__1",
+              "2>&1 > \\\\127.0.0.1\\"
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": "cmd.exe /Q /c"
+              },
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": [
+                  "1>",
+                  "127.0.0.1",
+                  "ADMIN$",
+                  "__"
+                ]
+              }
+            ]
+          }
         ]
       }
     },
@@ -3058,7 +3180,7 @@
           {
             "field": "commandLine",
             "op": "contains",
-            "value": "\\\\"
+            "value": " \\\\"
           },
           {
             "field": "commandLine",
@@ -3069,6 +3191,12 @@
               "start"
             ]
           }
+        ]
+      },
+      "except": {
+        "commandLine|contains": [
+          "\\\\?\\",
+          "\\\\.\\"
         ]
       }
     },
@@ -3268,9 +3396,7 @@
         ],
         "commandLine|contains": [
           " -D ",
-          " -L ",
-          " -R ",
-          " -N "
+          " -R "
         ]
       }
     },
@@ -3356,30 +3482,39 @@
       "maliciousContext": "Detects remote sc.exe service creation, WinRM/PSRemoting execution, RDP tunneling, SSH pivoting, DCOM lateral execution, and C2 named pipes.",
       "event": "object.create",
       "where": {
-        "any": [
+        "all": [
           {
-            "field": "name",
-            "op": "contains",
-            "value": [
-              "MSSE-",
-              "msagent_",
-              "paexec",
-              "postex_",
-              "psexec",
-              "remcom",
-              "status_"
-            ]
+            "field": "kind",
+            "op": "equals",
+            "value": "NamedPipe"
           },
           {
-            "field": "pipeName",
-            "op": "contains",
-            "value": [
-              "MSSE-",
-              "msagent_",
-              "paexec",
-              "postex_",
-              "psexec",
-              "remcom"
+            "any": [
+              {
+                "field": "name",
+                "op": "contains",
+                "value": [
+                  "MSSE-",
+                  "msagent_",
+                  "paexec",
+                  "postex_",
+                  "psexec",
+                  "remcom",
+                  "status_"
+                ]
+              },
+              {
+                "field": "pipeName",
+                "op": "contains",
+                "value": [
+                  "MSSE-",
+                  "msagent_",
+                  "paexec",
+                  "postex_",
+                  "psexec",
+                  "remcom"
+                ]
+              }
             ]
           }
         ]
@@ -3537,25 +3672,11 @@
       "maliciousContext": "Malware abuses paste sites, Discord/Telegram webhooks, dynamic DNS providers, Tor/I2P proxies, ngrok/cloudflared tunnels, DoH bypasses, and raw-IP non-standard ports for C2.",
       "event": "network.observe",
       "where": {
-        "any": [
-          {
-            "field": "domain",
-            "op": "contains",
-            "value": [
-              "api.telegram.org",
-              "canary.discord.com",
-              "discord.com",
-              "discordapp.com"
-            ]
-          },
-          {
-            "field": "remoteUrl",
-            "op": "contains",
-            "value": [
-              "/api/webhooks/",
-              "api.telegram.org/bot"
-            ]
-          }
+        "domain|contains": [
+          "api.telegram.org",
+          "canary.discord.com",
+          "discord.com",
+          "discordapp.com"
         ]
       },
       "except": {
@@ -3565,8 +3686,11 @@
           "discord.exe",
           "firefox.exe",
           "msedge.exe",
+          "msedgewebview2.exe",
           "opera.exe",
-          "telegram.exe"
+          "telegram.exe",
+          "update.exe",
+          "vivaldi.exe"
         ]
       }
     },
@@ -3662,13 +3786,22 @@
       "where": {
         "any": [
           {
-            "field": "port",
-            "op": "equals",
-            "value": [
-              "9001",
-              "9030",
-              "9050",
-              "9150"
+            "all": [
+              {
+                "field": "port",
+                "op": "equals",
+                "value": [
+                  "9001",
+                  "9030",
+                  "9050",
+                  "9150"
+                ]
+              },
+              {
+                "field": "isPrivateIp",
+                "op": "equals",
+                "value": "false"
+              }
             ]
           },
           {
@@ -3680,6 +3813,9 @@
             ]
           }
         ]
+      },
+      "except": {
+        "direction": "Listen"
       }
     },
     {
@@ -3812,7 +3948,7 @@
       "baseWeight": 13.0,
       "hardCeiling": 100,
       "isRedline": false,
-      "isLowConfidenceNoise": false,
+      "isLowConfidenceNoise": true,
       "benignContext": "Developers occasionally fetch public gists, test webhooks, or connect to local test servers via raw IP addresses.",
       "maliciousContext": "Malware abuses paste sites, Discord/Telegram webhooks, dynamic DNS providers, Tor/I2P proxies, ngrok/cloudflared tunnels, DoH bypasses, and raw-IP non-standard ports for C2.",
       "event": "network.observe",
@@ -3820,9 +3956,22 @@
         "isKnownDohResolver": "true"
       },
       "except": {
-        "field": "process",
-        "op": "equals",
-        "list": "browserProcs"
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "msedgewebview2.exe",
+              "svchost.exe",
+              "vivaldi.exe"
+            ]
+          }
+        ]
       }
     },
     {
@@ -3915,10 +4064,24 @@
         ]
       },
       "except": {
-        "process": [
-          "svchost.exe",
-          "msedge.exe",
-          "chrome.exe"
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "ms-teams.exe",
+              "msedgewebview2.exe",
+              "onedrive.exe",
+              "outlook.exe",
+              "svchost.exe",
+              "teams.exe"
+            ]
+          }
         ]
       },
       "count": 10,
@@ -4005,12 +4168,26 @@
         "isPrivateIp": "false"
       },
       "except": {
-        "process": [
-          "chrome.exe",
-          "firefox.exe",
-          "msedge.exe",
-          "nslookup.exe",
-          "svchost.exe"
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "msedgewebview2.exe",
+              "nslookup.exe",
+              "svchost.exe"
+            ]
+          },
+          {
+            "field": "direction",
+            "op": "equals",
+            "value": "Listen"
+          }
         ]
       }
     },
@@ -4097,10 +4274,24 @@
         ]
       },
       "except": {
-        "process": [
-          "msedge.exe",
-          "outlook.exe",
-          "svchost.exe"
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "ms-teams.exe",
+              "msedgewebview2.exe",
+              "onedrive.exe",
+              "outlook.exe",
+              "svchost.exe",
+              "teams.exe"
+            ]
+          }
         ]
       },
       "count": 8,
@@ -4213,7 +4404,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Backup utilities and developer tools legitimately archive files or upload builds with curl, rclone, or FTP when initiated by a user.",
-      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Plan 9 host-share reads.",
+      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Live share host-share reads.",
       "event": "process.start",
       "where": {
         "process": "curl.exe",
@@ -4255,7 +4446,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": true,
       "benignContext": "Backup utilities and developer tools legitimately archive files or upload builds with curl, rclone, or FTP when initiated by a user.",
-      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Plan 9 host-share reads.",
+      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Live share host-share reads.",
       "event": "process.start",
       "where": {
         "any": [
@@ -4272,13 +4463,33 @@
                 ]
               },
               {
+                "any": [
+                  {
+                    "field": "commandLine",
+                    "op": "commandTerm",
+                    "value": "a"
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "commandSwitch",
+                    "value": [
+                      "a",
+                      "c",
+                      "caf",
+                      "cf",
+                      "czf"
+                    ]
+                  }
+                ]
+              },
+              {
                 "field": "commandLine",
                 "op": "contains",
                 "value": [
+                  "\\AppData",
                   "\\Desktop",
                   "\\Documents",
-                  "\\Login Data",
-                  "\\AppData"
+                  "\\Login Data"
                 ]
               }
             ]
@@ -4300,6 +4511,14 @@
               }
             ]
           }
+        ]
+      },
+      "except": {
+        "commandLine|contains": [
+          " x ",
+          " -x ",
+          " -xf ",
+          " -xzf "
         ]
       }
     },
@@ -4332,16 +4551,25 @@
       "isRedline": false,
       "isLowConfidenceNoise": true,
       "benignContext": "Backup utilities and developer tools legitimately archive files or upload builds with curl, rclone, or FTP when initiated by a user.",
-      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Plan 9 host-share reads.",
+      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Live share host-share reads.",
       "event": "network.observe",
       "where": {
         "bytesSent|gte": "10485760",
         "isPrivateIp": "false"
       },
       "except": {
-        "field": "process",
-        "op": "equals",
-        "list": "browserProcs"
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "direction",
+            "op": "equals",
+            "value": "Listen"
+          }
+        ]
       }
     },
     {
@@ -4373,7 +4601,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Backup utilities and developer tools legitimately archive files or upload builds with curl, rclone, or FTP when initiated by a user.",
-      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Plan 9 host-share reads.",
+      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Live share host-share reads.",
       "event": "process.start",
       "where": {
         "any": [
@@ -4440,7 +4668,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Backup utilities and developer tools legitimately archive files or upload builds with curl, rclone, or FTP when initiated by a user.",
-      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Plan 9 host-share reads.",
+      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Live share host-share reads.",
       "event": "process.start",
       "where": {
         "any": [
@@ -4506,7 +4734,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Backup utilities and developer tools legitimately archive files or upload builds with curl, rclone, or FTP when initiated by a user.",
-      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Plan 9 host-share reads.",
+      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Live share host-share reads.",
       "event": "bits.event",
       "where": {
         "all": [
@@ -4524,12 +4752,22 @@
             "list": "userDropFolders"
           }
         ]
+      },
+      "except": {
+        "remoteUrl|contains": [
+          ".google.com/",
+          ".gvt1.com/",
+          ".microsoft.com/",
+          ".mozilla.org/",
+          ".msedge.net/",
+          ".windowsupdate.com/"
+        ]
       }
     },
     {
       "id": "SV.C2.Exfil.Plan9ShareBulkRead",
-      "title": "Rapid bulk reads across shared host folder (Plan 9 share)",
-      "description": "A single process read 25 or more distinct files from a mounted Plan 9 host share within 30 seconds.",
+      "title": "Rapid bulk reads across shared host folder (Live share share)",
+      "description": "A single process read 25 or more distinct files from a mounted Live share host share within 30 seconds.",
       "group": "SV.C2.Exfil.Transfer",
       "groupTitle": "Data staging, cloud sync, FTP/CLI upload, and host-share reads",
       "severity": "suspicious",
@@ -4555,14 +4793,25 @@
       "isRedline": false,
       "isLowConfidenceNoise": true,
       "benignContext": "Backup utilities and developer tools legitimately archive files or upload builds with curl, rclone, or FTP when initiated by a user.",
-      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Plan 9 host-share reads.",
+      "maliciousContext": "Detects CLI HTTP/FTP uploads, rclone exfiltration, rapid archive staging in Temp, high-volume non-browser outbound transfers, BITS transfers, and bulk Live share host-share reads.",
       "event": "file.read",
       "where": {
         "isPlan9Share": "true"
       },
       "count": 25,
       "withinSeconds": 30,
-      "distinctBy": "path"
+      "distinctBy": "path",
+      "except": {
+        "process": [
+          "code.exe",
+          "dotnet.exe",
+          "explorer.exe",
+          "git.exe",
+          "msbuild.exe",
+          "node.exe",
+          "rg.exe"
+        ]
+      }
     },
     {
       "id": "SV.C2.Rmm.AnyDeskTeamViewer",
@@ -4745,7 +4994,8 @@
             "op": "contains",
             "value": [
               "R:socks",
-              "client --",
+              "chisel client",
+              "frpc -c",
               "tunnel --url"
             ]
           }
@@ -5034,16 +5284,60 @@
             "list": "officeProcs"
           },
           {
-            "field": "commandLine",
-            "op": "contains",
-            "value": [
-              "ddeauto",
-              "http://",
-              "https://",
-              "\\Temp\\",
-              "\\AppData\\"
+            "any": [
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": "ddeauto"
+              },
+              {
+                "all": [
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "value": [
+                      "cmd.exe",
+                      "cscript.exe",
+                      "mshta.exe",
+                      "powershell.exe",
+                      "pwsh.exe",
+                      "regsvr32.exe",
+                      "rundll32.exe",
+                      "wmic.exe",
+                      "wscript.exe"
+                    ]
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "contains",
+                    "value": [
+                      "http://",
+                      "https://",
+                      "\\AppData\\",
+                      "\\Temp\\",
+                      "/c",
+                      "-enc"
+                    ]
+                  }
+                ]
+              }
             ]
           }
+        ]
+      },
+      "except": {
+        "process": [
+          "brave.exe",
+          "chrome.exe",
+          "explorer.exe",
+          "firefox.exe",
+          "ms-teams.exe",
+          "msedge.exe",
+          "msedgewebview2.exe",
+          "onedrive.exe",
+          "opera.exe",
+          "teams.exe",
+          "vivaldi.exe"
         ]
       }
     },
@@ -5229,7 +5523,12 @@
           "AccessVBOM",
           "VBAWarnings"
         ],
-        "data|contains": "1"
+        "data": [
+          "1",
+          "0x1",
+          "0x00000001",
+          "0x00000001 (1)"
+        ]
       }
     },
     {
@@ -5270,7 +5569,12 @@
           "DisableInternetFilesInPV",
           "DisableUnsafeLocationsInPV"
         ],
-        "data|contains": "1"
+        "data": [
+          "1",
+          "0x1",
+          "0x00000001",
+          "0x00000001 (1)"
+        ]
       }
     },
     {
@@ -5310,9 +5614,7 @@
             "field": "api",
             "op": "equals",
             "value": [
-              "HttpOpenRequestA",
               "HttpOpenRequestW",
-              "InternetOpenUrlA",
               "InternetOpenUrlW",
               "URLDownloadToFileA",
               "URLDownloadToFileW",
@@ -5342,10 +5644,12 @@
         ]
       },
       "except": {
-        "domain|endsWith": [
-          ".microsoft.com",
-          ".office.com",
-          ".office365.com"
+        "remoteUrl|contains": [
+          ".live.com/",
+          ".microsoft.com/",
+          ".office.com/",
+          ".office365.com/",
+          ".sharepoint.com/"
         ]
       }
     },
@@ -5487,14 +5791,54 @@
       "maliciousContext": "Detects VBA macro security downgrade, Protected View disabling, remote template fetches, Office Startup/XLL/WLL add-in drops, COM add-in hijacks, and macro executable drops.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Outlook\\WebView\\Inbox",
-          "\\Software\\Microsoft\\Office\\Excel\\Addins\\",
-          "\\Software\\Microsoft\\Office\\Word\\Addins\\"
-        ],
-        "value": [
-          "LoadBehavior",
-          "URL"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Outlook\\WebView\\Inbox",
+              "\\Software\\Microsoft\\Office\\Excel\\Addins\\",
+              "\\Software\\Microsoft\\Office\\Word\\Addins\\"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "LoadBehavior",
+              "URL"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "data",
+            "op": "equals",
+            "value": [
+              "0",
+              "0x0",
+              "0x00000000",
+              "0x00000000 (0)"
+            ]
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "excel.exe",
+              "msiexec.exe",
+              "outlook.exe",
+              "powerpnt.exe",
+              "setup.exe",
+              "winword.exe"
+            ]
+          }
         ]
       }
     },
@@ -5557,6 +5901,14 @@
               "vbs"
             ]
           }
+        ]
+      },
+      "except": {
+        "path|contains": [
+          "\\INetCache\\",
+          "\\Kingsoft\\",
+          "\\Office\\16.0\\",
+          "\\Wef\\"
         ]
       }
     },
@@ -5827,20 +6179,32 @@
             "value": [
               "Brave",
               "Chrome",
-              "Edge",
               "Firefox",
+              "Microsoft Edge",
               "Opera"
             ]
           }
         ]
       },
       "except": {
-        "process": [
-          "braveupdate.exe",
-          "googleupdate.exe",
-          "microsoftedgeupdate.exe",
-          "msiexec.exe",
-          "setup.exe"
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "braveupdate.exe",
+              "explorer.exe",
+              "googleupdate.exe",
+              "microsoftedgeupdate.exe",
+              "msiexec.exe",
+              "setup.exe"
+            ]
+          }
         ]
       }
     },
@@ -5876,21 +6240,83 @@
       "maliciousContext": "Adversaries abuse remote debugging ports, headless profile dumps, --load-extension sideloading, registry ExtensionInstallForcelist, shortcut hijacking, and ABE COM triggers.",
       "event": "process.access",
       "where": {
-        "targetProcess": [
-          "chrome.exe",
-          "elevation_service.exe",
-          "msedge.exe"
-        ],
-        "accessMask|contains": [
-          "PROCESS_ALL_ACCESS",
-          "PROCESS_VM_READ",
-          "PROCESS_VM_WRITE"
+        "all": [
+          {
+            "field": "action",
+            "op": "equals",
+            "value": "OpenProcess"
+          },
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "targetProcess",
+                    "op": "equals",
+                    "value": "elevation_service.exe"
+                  },
+                  {
+                    "field": "accessMask",
+                    "op": "contains",
+                    "value": [
+                      "PROCESS_ALL_ACCESS",
+                      "PROCESS_VM_READ",
+                      "PROCESS_VM_WRITE"
+                    ]
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "targetProcess",
+                    "op": "equals",
+                    "value": [
+                      "chrome.exe",
+                      "msedge.exe"
+                    ]
+                  },
+                  {
+                    "field": "accessMask",
+                    "op": "contains",
+                    "value": [
+                      "PROCESS_ALL_ACCESS",
+                      "PROCESS_VM_WRITE"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
         ]
       },
       "except": {
-        "field": "process",
-        "op": "equals",
-        "list": "browserProcs"
+        "any": [
+          {
+            "field": "outcome",
+            "op": "equals",
+            "value": "failure"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "csrss.exe",
+              "googleupdate.exe",
+              "microsoftedgeupdate.exe",
+              "msedgewebview2.exe",
+              "svchost.exe",
+              "taskmgr.exe",
+              "werfault.exe",
+              "wmiprvse.exe"
+            ]
+          }
+        ]
       }
     },
     {
@@ -5987,7 +6413,12 @@
           {
             "field": "path",
             "op": "windowsPath",
-            "list": "userDropFolders"
+            "value": [
+              "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
+              "?:\\Windows\\Temp\\**\\*",
+              "?:\\Users\\Public\\**\\*",
+              "?:\\ProgramData\\**\\*"
+            ]
           },
           {
             "field": "fileName",
@@ -6003,9 +6434,21 @@
         ]
       },
       "except": {
-        "field": "process",
-        "op": "equals",
-        "list": "browserProcs"
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "code.exe",
+              "msedgewebview2.exe"
+            ]
+          }
+        ]
       }
     },
     {
@@ -6109,7 +6552,12 @@
           "SafeBrowsingProtectionLevel",
           "SmartScreenEnabled"
         ],
-        "data|contains": "0"
+        "data": [
+          "0",
+          "0x0",
+          "0x00000000",
+          "0x00000000 (0)"
+        ]
       }
     },
     {
@@ -6380,8 +6828,8 @@
       "id": "SV.Driver.Byovd.ScCreateKernelCmd",
       "title": "Kernel driver service created via sc.exe type= kernel",
       "description": "Sc.exe launched with create and type= kernel to install a kernel-mode driver.",
-      "group": "SV.Driver.Byovd.Abuse",
-      "groupTitle": "BYOVD vulnerable and unsigned kernel driver abuse",
+      "group": "SV.Driver.Module.Anomaly",
+      "groupTitle": "Unsigned DLL sideloading and suspicious module loads",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -6394,14 +6842,14 @@
         {
           "axis": "backdoor",
           "points": 45,
-          "isStrong": true,
+          "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.sc_driver"
         }
       ],
       "baseWeight": 16.0,
-      "hardCeiling": 45,
+      "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Hardware monitoring utilities occasionally ship legacy drivers, though modern Windows blocks known-vulnerable BYOVD drivers by default.",
@@ -6434,8 +6882,8 @@
       "id": "SV.Driver.Byovd.SystemDriversDrop",
       "title": "Non-installer process wrote .sys driver into Windows\\System32\\drivers",
       "description": "A process outside Windows servicing/msiexec dropped a .sys driver into System32\\drivers.",
-      "group": "SV.Driver.Byovd.Abuse",
-      "groupTitle": "BYOVD vulnerable and unsigned kernel driver abuse",
+      "group": "SV.Driver.Module.Anomaly",
+      "groupTitle": "Unsigned DLL sideloading and suspicious module loads",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -6449,14 +6897,14 @@
         {
           "axis": "backdoor",
           "points": 45,
-          "isStrong": true,
+          "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.sys_driver_drop"
         }
       ],
       "baseWeight": 16.0,
-      "hardCeiling": 45,
+      "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Hardware monitoring utilities occasionally ship legacy drivers, though modern Windows blocks known-vulnerable BYOVD drivers by default.",
@@ -6470,6 +6918,9 @@
           "dismhost.exe",
           "drvinst.exe",
           "msiexec.exe",
+          "pnputil.exe",
+          "setup.exe",
+          "svchost.exe",
           "tiworker.exe",
           "trustedinstaller.exe"
         ]
@@ -6520,6 +6971,27 @@
             "field": "signatureValid",
             "op": "equals",
             "value": "false"
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "path",
+            "op": "contains",
+            "value": [
+              "\\.net\\",
+              "\\is-",
+              "\\ns"
+            ]
+          },
+          {
+            "field": "fileName",
+            "op": "startsWith",
+            "value": [
+              "is-",
+              "ns"
+            ]
           }
         ]
       }
@@ -6713,28 +7185,19 @@
       "maliciousContext": "Detects unsigned DLL loads from Temp, AppData, Public, or removable media, system DLL version downgrades, and suspicious driver registry paths.",
       "event": "module.load",
       "where": {
-        "any": [
+        "all": [
           {
-            "field": "isSystemVersionDowngrade",
-            "op": "equals",
-            "value": "true"
+            "field": "path",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Windows\\System32\\*.dll",
+              "?:\\Windows\\SysWOW64\\*.dll"
+            ]
           },
           {
-            "all": [
-              {
-                "field": "path",
-                "op": "windowsPath",
-                "value": [
-                  "?:\\Windows\\System32\\*.dll",
-                  "?:\\Windows\\SysWOW64\\*.dll"
-                ]
-              },
-              {
-                "field": "signatureValid",
-                "op": "equals",
-                "value": "false"
-              }
-            ]
+            "field": "signatureValid",
+            "op": "equals",
+            "value": "false"
           }
         ]
       }
@@ -6775,16 +7238,71 @@
           "calc.exe",
           "notepad.exe",
           "regsvr32.exe",
-          "rundll32.exe",
-          "svchost.exe",
-          "werfault.exe"
+          "rundll32.exe"
         ],
         "fileName": [
           "clr.dll",
-          "coreclr.dll",
-          "mscoree.dll"
+          "coreclr.dll"
         ]
       }
+    },
+    {
+      "id": "SV.Host.Network.WfpBlockedBurst",
+      "title": "Host-verified burst of WFP-blocked outbound connections",
+      "description": "Host WFP firewall intercepted a sustained burst of blocked outbound connection attempts across multiple endpoints.",
+      "group": "SV.C2.Channel.Abuse",
+      "groupTitle": "Covert C2 web services, webhooks, DDNS, Tor, and raw-IP traffic",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1071",
+        "T1048"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 50,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_wfp_burst"
+        },
+        {
+          "axis": "stealer",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "stealer.host_wfp_burst"
+        }
+      ],
+      "baseWeight": 18,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
+      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
+      "event": "network.observe",
+      "where": {
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "blocked",
+            "op": "equals",
+            "value": "true"
+          }
+        ]
+      },
+      "count": 5,
+      "withinSeconds": 60,
+      "distinctBy": "endpoint"
     }
   ]
 }

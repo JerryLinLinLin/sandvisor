@@ -274,6 +274,11 @@ NTSYSAPI NTSTATUS NTAPI NtResumeThread(_In_ HANDLE thread_handle,
 NTSYSAPI NTSTATUS NTAPI NtDelayExecution(_In_ BOOLEAN alertable,
                                          _In_ PLARGE_INTEGER delay_interval);
 
+NTSYSAPI NTSTATUS NTAPI NtQueryInformationToken(
+    _In_ HANDLE token_handle, _In_ TOKEN_INFORMATION_CLASS token_information_class,
+    _Out_writes_bytes_to_opt_(token_information_length, *return_length) PVOID token_information,
+    _In_ ULONG token_information_length, _Out_ PULONG return_length);
+
 NTSYSAPI NTSTATUS NTAPI NtQueryPerformanceCounter(_Out_ PLARGE_INTEGER performance_counter,
                                                   _Out_opt_ PLARGE_INTEGER performance_frequency);
 

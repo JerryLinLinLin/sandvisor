@@ -1487,12 +1487,6 @@ public static class PeStaticInspector
             return;
         }
 
-        if (EqualsAsciiIgnoreCase(api, "MiniDumpWriteDump"u8))
-        {
-            capabilities |= StaticCapabilityBits.LsassAccess;
-            return;
-        }
-
         if (EqualsAsciiIgnoreCase(api, "SetWindowsHookExW"u8)
             || EqualsAsciiIgnoreCase(api, "SetWindowsHookExA"u8)
             || EqualsAsciiIgnoreCase(api, "GetAsyncKeyState"u8)
@@ -1517,11 +1511,8 @@ public static class PeStaticInspector
             return;
         }
 
-        if (EqualsAsciiIgnoreCase(api, "CheckRemoteDebuggerPresent"u8)
-            || EqualsAsciiIgnoreCase(api, "NtSetInformationThread"u8)
-            || EqualsAsciiIgnoreCase(api, "ZwSetInformationThread"u8)
-            || EqualsAsciiIgnoreCase(api, "EnumSystemFirmwareTables"u8)
-            || EqualsAsciiIgnoreCase(api, "GetSystemFirmwareTable"u8))
+        if (EqualsAsciiIgnoreCase(api, "NtSetInformationThread"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwSetInformationThread"u8))
         {
             capabilities |= StaticCapabilityBits.AntiDebugOrAntiVm;
             return;

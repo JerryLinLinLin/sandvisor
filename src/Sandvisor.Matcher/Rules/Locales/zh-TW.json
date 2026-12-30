@@ -23,7 +23,7 @@
     },
     "host-integrity": {
       "name": "主機驗證完整性與離線差異",
-      "description": "由主機端權威產生的 WFP/VPN 隔離警示、客體代理竄改偵測、未對應記憶體 PE 擷取、離線 VHDX/登錄檔差異與數位簽章異常規則。"
+      "description": "由主機端權威產生的 WFP/VPN 隔離警示、沙盒代理竄改偵測、未對應記憶體 PE 擷取、離線 VHDX/登錄檔差異與數位簽章異常規則。"
     }
   },
   "groups": {
@@ -415,7 +415,7 @@
     "SV.Chain.Ransomware.Soft": {
       "groupTitle": "輔助勒索解鎖與系統鎖定鏈",
       "benignContext": "安裝更新程式偶爾會使用 Restart Manager 釋放被佔用的檔案控制代碼。",
-      "maliciousContext": "將檔案解鎖與批次覆寫、備份停用與封存、勒索信與停用系統工具關聯，強化勒索判定。"
+      "maliciousContext": "將檔案解鎖與批次覆寫、密碼封存加密後刪除、勒索信與停用系統工具關聯，強化勒索判定。"
     },
     "SV.Chain.Inject.Kill": {
       "groupTitle": "無檔案與遠端程序注入攻擊鏈",
@@ -459,7 +459,7 @@
     },
     "SV.Host.Network.Breach": {
       "groupTitle": "主機驗證的網路隔離與遙測異常",
-      "benignContext": "正常沙盒程式不會繞過客體遙測歸因、探測雲端中繼資料位址或觸發主機防火牆封鎖門檻。",
+      "benignContext": "正常沙盒程式不會繞過沙盒遙測歸因、探測雲端中繼資料位址或觸發主機防火牆封鎖門檻。",
       "maliciousContext": "從虛擬機外部權威證實存在違反 WFP/VPN 隔離、掃描內網/雲端中繼資料或隱匿外連的行為。"
     },
     "SV.Host.Agent.Tamper": {
@@ -470,7 +470,7 @@
     "SV.Host.Memory.Payload": {
       "groupTitle": "主機驗證的記憶體未對應酬載",
       "benignContext": "常規編譯程式從磁碟對應映像執行，不會在未對應可執行記憶體中釋放 PE 或包含直接系統呼叫、API 雜湊迴圈。",
-      "maliciousContext": "主機端分析已證實客體記憶體中存在反射載入 PE、程序掏空或高特異性規避特徵的 Shellcode。"
+      "maliciousContext": "主機端分析已證實沙盒記憶體中存在反射載入 PE、程序掏空或高特異性規避特徵的 Shellcode。"
     },
     "SV.Host.Disk.Ransomware": {
       "groupTitle": "主機離線磁碟勒索差異",
@@ -1680,7 +1680,7 @@
       "description": "BITS ETW 偵測到從外部 URL 下載檔案並直接寫入 Temp、AppData 或 Public 目錄。"
     },
     "SV.C2.Exfil.Plan9ShareBulkRead": {
-      "title": "30 秒內批次讀取主機共用目錄（Plan 9）25 個以上檔案",
+      "title": "30 秒內批次讀取主機共用目錄（即時共用）25 個以上檔案",
       "description": "單一程序在 30 秒內連續讀取主機對應共用目錄中的 25 個以上不同檔案，疑似掃描竊取。"
     },
     "SV.C2.Rmm.AnyDeskTeamViewer": {
@@ -2556,8 +2556,8 @@
       "description": "程序建立 WMI 永久事件篩選器/消費者持久化訂閱，並在 3 分鐘內與外部主機通訊。"
     },
     "SV.Host.Network.TelemetryMismatch": {
-      "title": "主機偵測到客體隱瞞的網路外連",
-      "description": "主機網路監測擷取到客體 ETW 遙測未回報或不一致的外連流量。"
+      "title": "主機偵測到沙盒隱瞞的網路外連",
+      "description": "主機網路監測擷取到沙盒 ETW 遙測未回報或不一致的外連流量。"
     },
     "SV.Host.Network.WfpIsolationBreach": {
       "title": "主機 WFP 攔截隔離突破或隱匿外傳嘗試",
@@ -2572,32 +2572,32 @@
       "description": "主機 WFP 防火牆在 60 秒內封鎖了對 5 個以上不同 RFC1918 內網主機橫向連接埠的連線掃描。"
     },
     "SV.Host.Network.UnattributedGuestEgress": {
-      "title": "主機擷取無客體程序歸因的外部出站連線",
-      "description": "主機 VPN/WFP 橋接監測到未能關聯至任何客體回報程序的外部網路連線。"
+      "title": "主機擷取無沙盒程序歸因的外部出站連線",
+      "description": "主機 VPN/WFP 橋接監測到未能關聯至任何沙盒回報程序的外部網路連線。"
     },
     "SV.Host.Network.WfpBlockedBurst": {
       "title": "主機 WFP 攔截密集的受阻出站連線爆發",
       "description": "主機 WFP 防火牆攔截了面向多個目標端點的持續受阻出站連線爆發。"
     },
     "SV.Host.Agent.BinaryTampered": {
-      "title": "主機證實客體代理或掛鉤 DLL 檔案遭到竄改",
+      "title": "主機證實沙盒代理或掛鉤 DLL 檔案遭到竄改",
       "description": "主機完整性校驗確認沙盒內 GuestAgent 或注入掛鉤 DLL 二進位檔遭到修改或破壞。"
     },
     "SV.Host.Agent.ServiceTampered": {
-      "title": "主機偵測到客體代理服務遭竄改或心跳異常中斷",
-      "description": "主機監控發現客體代理服務設定遭到未授權修改或遙測心跳異常終止。"
+      "title": "主機偵測到沙盒代理服務遭竄改或心跳異常中斷",
+      "description": "主機監控發現沙盒代理服務設定遭到未授權修改或遙測心跳異常終止。"
     },
     "SV.Host.Agent.HookChannelTampered": {
       "title": "主機偵測到 API 掛鉤環形緩衝區或傳輸通道遭破壞",
       "description": "主機遙測接收端偵測到使用者模式 API 掛鉤環形緩衝區或傳輸通道遭到竄改破壞。"
     },
     "SV.Host.Agent.EtwWatchdogTamper": {
-      "title": "主機看門狗證實客體核心 ETW 工作階段遭強行中止",
+      "title": "主機看門狗證實沙盒核心 ETW 工作階段遭強行中止",
       "description": "主機看門狗確認沙盒內關鍵核心 ETW 遙測工作階段遭到強行停止或竄改。"
     },
     "SV.Host.Memory.UnmappedPePayload": {
-      "title": "主機從客體記憶體擷取到未對應 PE 可執行酬載",
-      "description": "主機記憶體擷取機制從客體程序記憶體中擷取出反射載入或無磁碟對應的 PE 可執行映像。"
+      "title": "主機從沙盒記憶體擷取到未對應 PE 可執行酬載",
+      "description": "主機記憶體擷取機制從沙盒程序記憶體中擷取出反射載入或無磁碟對應的 PE 可執行映像。"
     },
     "SV.Host.Memory.Tier2DirectSyscallOrPeb": {
       "title": "主機反組譯證實記憶體酬載含直接系統呼叫或 PEB 走訪",

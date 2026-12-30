@@ -22,7 +22,7 @@ internal readonly record struct HookSignalManifestEntry(
 
 internal static class HookCoverageManifestGenerated
 {
-    public const ulong GeneratedAbiHash = 0x511212DC28BBB261UL;
+    public const ulong GeneratedAbiHash = 0x4751589FCFB2F2C3UL;
     public const int TotalCategoryCount = 15;
     public const int TotalApiCount = 289;
     public const int TotalSignalCount = 38;
@@ -43,7 +43,7 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x010Au, "NtCreateThreadEx", "NtCreateThreadEx", "ntdll.dll", "Process", 5),
         new HookSpecManifestEntry(0x010Bu, "NtSuspendThread", "NtSuspendThread", "ntdll.dll", "Process", 3),
         new HookSpecManifestEntry(0x010Cu, "NtDuplicateObject", "NtDuplicateObject", "ntdll.dll", "Process", 5),
-        new HookSpecManifestEntry(0x010Du, "NtAdjustPrivilegesToken", "NtAdjustPrivilegesToken", "ntdll.dll", "Process", 4),
+        new HookSpecManifestEntry(0x010Du, "NtAdjustPrivilegesToken", "NtAdjustPrivilegesToken", "ntdll.dll", "Process", 5),
         new HookSpecManifestEntry(0x010Eu, "TpAllocWork", "TpAllocWork", "ntdll.dll", "Process", 2),
         new HookSpecManifestEntry(0x010Fu, "TpPostWork", "TpPostWork", "ntdll.dll", "Process", 1),
         new HookSpecManifestEntry(0x0110u, "TpAllocTimer", "TpAllocTimer", "ntdll.dll", "Process", 2),
@@ -140,7 +140,7 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x0404u, "NtReadVirtualMemory", "NtReadVirtualMemory", "ntdll.dll", "Memory", 3),
         new HookSpecManifestEntry(0x0405u, "NtProtectVirtualMemory", "NtProtectVirtualMemory", "ntdll.dll", "Memory", 5),
         new HookSpecManifestEntry(0x0406u, "NtMapViewOfSection", "NtMapViewOfSection", "ntdll.dll", "Memory", 5),
-        new HookSpecManifestEntry(0x0407u, "NtUnmapViewOfSection", "NtUnmapViewOfSection", "ntdll.dll", "Memory", 2),
+        new HookSpecManifestEntry(0x0407u, "NtUnmapViewOfSection", "NtUnmapViewOfSection", "ntdll.dll", "Memory", 3),
         new HookSpecManifestEntry(0x0408u, "NtCreateSection", "NtCreateSection", "ntdll.dll", "Memory", 4),
         new HookSpecManifestEntry(0x0409u, "NtOpenSection", "NtOpenSection", "ntdll.dll", "Memory", 2),
         new HookSpecManifestEntry(0x040Au, "LdrLoadDll", "LdrLoadDll", "ntdll.dll", "Memory", 1),

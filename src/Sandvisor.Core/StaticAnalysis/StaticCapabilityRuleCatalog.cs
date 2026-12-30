@@ -622,7 +622,7 @@ public static class StaticCapabilityRuleCatalog
 
         if ((bits & StaticCapabilityBits.AntiDebugOrAntiVm) != 0)
         {
-            AddHit("cap.anti.debug_api_basic", "anti-analysis/anti-debugging", "Anti-debugging or anti-VM check", ["T1622", "T1497.001"], ["B0001"], DetectionRadarAxes.Loader, null, true);
+            AddHit("cap.anti.debug_api_basic", "anti-analysis/anti-debugging", "Anti-debugging or anti-VM check", ["T1622", "T1497.001"], ["B0001"], DetectionRadarAxes.Loader, null, false);
         }
 
         if ((bits & StaticCapabilityBits.ScriptAmsiOrEtwBypass) != 0 || (flags & StaticStructuralAnomalies.ScriptAmsiOrEtwBypass) != 0)
@@ -632,12 +632,12 @@ public static class StaticCapabilityRuleCatalog
 
         if ((bits & StaticCapabilityBits.KeylogHooks) != 0)
         {
-            AddHit("cap.collect.keylog_hook", "collection/keylog", "Keyboard input capture hooks", ["T1056.001"], ["F0002"], DetectionRadarAxes.Stealer, null, true);
+            AddHit("cap.collect.keylog_hook", "collection/keylog", "Keyboard input capture hooks", ["T1056.001"], ["F0002"], DetectionRadarAxes.Stealer, null, false);
         }
 
         if ((bits & StaticCapabilityBits.TokenImpersonation) != 0)
         {
-            AddHit("cap.token.impersonation_steal", "host-interaction/token/impersonate", "Access token impersonation or privilege elevation", ["T1134"], ["C0005"], DetectionRadarAxes.Backdoor, null, true);
+            AddHit("cap.token.impersonation_steal", "host-interaction/token/impersonate", "Access token impersonation or privilege elevation", ["T1134"], ["C0005"], DetectionRadarAxes.Backdoor, null, false);
         }
 
         if ((bits & StaticCapabilityBits.CredentialAccess) != 0)
@@ -1105,18 +1105,19 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.inject.fiber_shellcode", "host-interaction/process/inject",
             "Fiber-based local shellcode execution",
             ["T1055"], ["E1055"], StaticCapabilityBits.MemoryExecution,
-            DetectionRadarAxes.Loader, null, true,
-            static ev => ev.HasImp("ConvertThreadToFiber")
+            DetectionRadarAxes.Loader, null, false,
+            static ev => ev.HasAnyImp("VirtualAlloc", "VirtualProtect", "NtAllocateVirtualMemory")
+                && ev.HasImp("ConvertThreadToFiber")
                 && ev.HasImp("CreateFiber")
                 && ev.HasImp("SwitchToFiber"));
 
         Add("cap.inject.callback_exec", "host-interaction/process/inject",
             "Win32 callback trampoline execution",
             ["T1055"], ["E1055"], StaticCapabilityBits.MemoryExecution,
-            DetectionRadarAxes.Loader, null, true,
+            DetectionRadarAxes.Loader, null, false,
             static ev => ev.HasAnyImp("VirtualAlloc", "VirtualProtect", "NtAllocateVirtualMemory")
-                && ev.HasAnyImp("EnumSystemLocales", "EnumTimeFormats", "CertEnumSystemStore", "EnumDateFormats", "CopyFileEx", "CreateThreadpoolWait")
-                && ev.HasAnyImp("RtlMoveMemory", "RtlCopyMemory", "VirtualProtect"));
+                && ev.HasAnyImp("EnumTimeFormats", "CertEnumSystemStore", "EnumDateFormats", "EnumUILanguages")
+                && ev.HasAnyImp("RtlMoveMemory", "RtlCopyMemory"));
 
         Add("cap.token.impersonation_steal", "host-interaction/token/impersonate",
             "Access token duplication and impersonation",
@@ -1289,7 +1290,7 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.load.dotnet_assembly_load", "load-code/dotnet",
             ".NET in-memory assembly loading",
             ["T1620"], ["E1055"], StaticCapabilityBits.MemoryExecution,
-            DetectionRadarAxes.Loader, null, true,
+            DetectionRadarAxes.Loader, null, false,
             static ev => ev.HasFact(StaticFactFlags.FormatIsDotNet)
                 && ev.HasAnyDotNet("Assembly::Load", "AppDomain::Load", "AssemblyLoadContext::LoadFromStream"));
 
@@ -1377,8 +1378,8 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.anti.debug_api_basic", "anti-analysis/anti-debugging",
             "Debugger presence detection APIs",
             ["T1622"], ["B0001"], StaticCapabilityBits.AntiDebugOrAntiVm,
-            DetectionRadarAxes.Loader, null, true,
-            static ev => (ev.HasImp("IsDebuggerPresent") && ev.HasAnyImp("CheckRemoteDebuggerPresent", "NtQueryInformationProcess", "OutputDebugString"))
+            DetectionRadarAxes.Loader, null, false,
+            static ev => (ev.HasImp("IsDebuggerPresent") && ev.HasAnyImp("CheckRemoteDebuggerPresent", "NtQueryInformationProcess"))
                 || (ev.HasImp("CheckRemoteDebuggerPresent") && ev.HasImp("NtQueryInformationProcess")));
 
         Add("cap.anti.debug_thread_hide", "anti-analysis/anti-debugging",
@@ -1392,8 +1393,9 @@ public static class StaticCapabilityRuleCatalog
             "Vectored exception or hardware breakpoint trap",
             ["T1622"], ["B0001.006"], StaticCapabilityBits.AntiDebugOrAntiVm,
             DetectionRadarAxes.Loader, null, true,
-            static ev => ev.HasImp("AddVectoredExceptionHandler")
-                && (ev.HasImp("SetUnhandledExceptionFilter")
+            static ev => !ev.HasFact(StaticFactFlags.FormatIsGo)
+                && ev.HasImp("AddVectoredExceptionHandler")
+                && (ev.HasAnyImp("NtContinue", "ZwContinue")
                     || (ev.HasImp("GetThreadContext") && ev.HasImp("SetThreadContext"))));
 
         Add("cap.anti.debug_timing_check", "anti-analysis/anti-debugging",
@@ -1506,9 +1508,7 @@ public static class StaticCapabilityRuleCatalog
             ["T1003.001"], ["E1003.001"], StaticCapabilityBits.LsassAccess,
             DetectionRadarAxes.Stealer, null, true,
             static ev => (ev.HasImp("MiniDumpWriteDump") || ev.HasGo(GoSymbolId.MiniDumpWriteDump))
-                && (ev.HasLit(StaticLiteralId.LsassExe)
-                    || ev.HasLit(StaticLiteralId.SeDebugPrivilege)
-                    || ev.HasAnyImp("OpenProcess", "NtOpenProcess")));
+                && (ev.HasLit(StaticLiteralId.LsassExe) || ev.HasLit(StaticLiteralId.SeDebugPrivilege)));
 
         Add("cap.cred.lsass_open_read", "credential-access/lsass",
             "LSASS process handle open and memory read",
@@ -1527,7 +1527,7 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.cred.sam_lsa_hive_dump", "credential-access/sam",
             "SAM, SECURITY, or SYSTEM registry hive export",
             ["T1003.002"], ["E1003.002"], StaticCapabilityBits.CredentialAccess,
-            DetectionRadarAxes.Stealer, null, true,
+            DetectionRadarAxes.Stealer, null, false,
             static ev => ev.HasAnyImp("RegSaveKey", "RegSaveKeyEx")
                 || ev.HasAnyLit(StaticLiteralId.RegSaveSam, StaticLiteralId.RegSaveSystem, StaticLiteralId.RegSaveSecurity));
 
@@ -1578,7 +1578,7 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.cred.windows_vault_enum", "credential-access/vault",
             "Windows Credential Manager or Vault enumeration",
             ["T1555.004"], ["E1555"], StaticCapabilityBits.CredentialAccess,
-            DetectionRadarAxes.Stealer, null, true,
+            DetectionRadarAxes.Stealer, null, false,
             static ev => ev.HasAnyImp("CredEnumerate", "VaultEnumerateItems", "VaultGetItem", "VaultOpenVault"));
 
         Add("cap.cred.crypto_wallet_paths", "credential-access/wallet",
@@ -1636,11 +1636,11 @@ public static class StaticCapabilityRuleCatalog
                 || (ev.HasLit(StaticLiteralId.NetshWlanProfile) && ev.HasLit(StaticLiteralId.WlanKeyClear)));
 
         Add("cap.cred.stealer_sqlite_dpapi", "credential-access/browser",
-            "Combined SQLite database query with DPAPI or BCrypt decryption",
+            "Combined SQLite database query with DPAPI decryption",
             ["T1555.003"], ["E1555"], StaticCapabilityBits.CredentialAccess,
-            DetectionRadarAxes.Stealer, null, true,
+            DetectionRadarAxes.Stealer, null, false,
             static ev => (ev.HasLit(StaticLiteralId.SqliteOpenStr) || ev.HasDotNet("System.Data.SQLite.SQLiteConnection"))
-                && (ev.HasAnyImp("CryptUnprotectData", "BCryptDecrypt") || ev.HasDotNet("ProtectedData::Unprotect")));
+                && (ev.HasImp("CryptUnprotectData") || ev.HasDotNet("ProtectedData::Unprotect")));
 
         // =========================================================================
         // 5. collection/* (10 rules)
@@ -1649,21 +1649,21 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.collect.keylog_hook", "collection/keylog",
             "Low-level keyboard hook keylogging",
             ["T1056.001"], ["F0002"], StaticCapabilityBits.KeylogHooks,
-            DetectionRadarAxes.Stealer, null, true,
+            DetectionRadarAxes.Stealer, null, false,
             static ev => ev.HasImp("SetWindowsHookEx")
                 && ev.HasAnyImp("GetForegroundWindow", "GetWindowText", "ToUnicode", "ToAscii", "GetKeyState", "GetKeyboardState"));
 
         Add("cap.collect.keylog_async_poll", "collection/keylog",
             "Keystroke polling via GetAsyncKeyState",
             ["T1056.001"], ["F0002"], StaticCapabilityBits.KeylogHooks,
-            DetectionRadarAxes.Stealer, null, true,
+            DetectionRadarAxes.Stealer, null, false,
             static ev => ev.HasImp("GetAsyncKeyState")
                 && ev.HasAnyImp("GetForegroundWindow", "GetWindowText", "GetKeyState", "MapVirtualKey", "ToUnicode"));
 
         Add("cap.collect.keylog_rawinput", "collection/keylog",
             "Raw Input HID keyboard capture",
             ["T1056.001"], ["F0002"], StaticCapabilityBits.KeylogHooks,
-            DetectionRadarAxes.Stealer, null, true,
+            DetectionRadarAxes.Stealer, null, false,
             static ev => ev.HasImp("RegisterRawInputDevices") && ev.HasImp("GetRawInputData"));
 
         Add("cap.collect.screen_capture_gdi", "collection/screenshot",
@@ -1737,6 +1737,7 @@ public static class StaticCapabilityRuleCatalog
             ["T1562.006"], ["F0004"], StaticCapabilityBits.ScriptAmsiOrEtwBypass,
             DetectionRadarAxes.Loader, null, true,
             static ev => ev.HasAnyLit(StaticLiteralId.EtwEventWrite, StaticLiteralId.NtTraceEvent)
+                && ev.HasAnyImp("GetProcAddress", "LdrGetProcedureAddress")
                 && ev.HasAnyImp("VirtualProtect", "NtProtectVirtualMemory", "WriteProcessMemory", "NtWriteVirtualMemory"),
             StaticStructuralAnomalies.ScriptAmsiOrEtwBypass);
 
@@ -1936,7 +1937,7 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.impact.restart_manager_unlock", "impact/ransomware",
             "Restart Manager file-lock shutdown",
             ["T1486"], ["E1486"], StaticCapabilityBits.None,
-            DetectionRadarAxes.Ransomware, null, true,
+            DetectionRadarAxes.Ransomware, null, false,
             static ev => ev.HasImp("RmStartSession") && ev.HasImp("RmRegisterResources") && ev.HasImp("RmShutdown"));
 
         Add("cap.impact.ransom_crypto_combo", "impact/ransomware",
@@ -2047,9 +2048,12 @@ public static class StaticCapabilityRuleCatalog
         Add("cap.comm.reverse_shell_pipe", "communication/reverse-shell",
             "Socket-to-shell process standard handle redirection",
             ["T1059"], ["B0022"], StaticCapabilityBits.RawSocket,
-            DetectionRadarAxes.Backdoor, null, true,
+            DetectionRadarAxes.Backdoor, null, false,
             static ev => ev.HasFact(StaticFactFlags.ScriptReverseShell)
-                || (ev.HasAnyImp("WSASocket", "connect") && ev.HasImp("CreateProcess") && ev.HasLit(StaticLiteralId.CmdExeLiteral)));
+                || (ev.HasAnyImp("WSASocket", "connect")
+                    && ev.HasAnyImp("CreatePipe", "PeekNamedPipe")
+                    && ev.HasImp("CreateProcess")
+                    && ev.HasLit(StaticLiteralId.CmdExeLiteral)));
 
         Add("cap.comm.icmp_tunnel", "communication/icmp",
             "Raw ICMP echo packet API",
@@ -2124,7 +2128,7 @@ public static class StaticCapabilityRuleCatalog
             static ev => ev.HasFact(StaticFactFlags.OfficeDdeOrOle));
 
         Add("cap.exec.pdf_active_content", "execution/pdf-active",
-            "PDF JavaScript, OpenAction, Launch, or EmbeddedFile active content",
+            "PDF JavaScript or Launch active content",
             ["T1204.002"], ["E1204"], StaticCapabilityBits.ScriptExecution,
             DetectionRadarAxes.Loader, null, true,
             static ev => ev.HasAnomaly(StaticStructuralAnomalies.PdfJsOrLaunchAction));

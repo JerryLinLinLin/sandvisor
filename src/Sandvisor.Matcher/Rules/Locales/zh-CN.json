@@ -22,8 +22,8 @@
       "description": "高精度多步骤事件序列与跨进程活动图规则，串联凭据窃取、勒索加密、内存注入、挖矿、横向扩散与后门持久化完整链路。"
     },
     "host-integrity": {
-      "name": "宿主机验证完整性与离线差异",
-      "description": "由宿主机权威生成的 WFP/VPN 隔离告警、访客代理篡改检测、未映射内存 PE 捕获、离线 VHDX/注册表差异及数字签名异常规则。"
+      "name": "本机验证完整性与离线差异",
+      "description": "由本机权威生成的 WFP/VPN 隔离告警、沙盒代理篡改检测、未映射内存 PE 捕获、离线 VHDX/注册表差异及数字签名异常规则。"
     }
   },
   "groups": {
@@ -270,7 +270,7 @@
     "SV.C2.Exfil.Transfer": {
       "groupTitle": "数据暂存打包、云同步外传与共享目录读取",
       "benignContext": "用户在主动备份或发布代码时可能使用 curl、rclone 或压缩工具，但后台未知程序执行此类动作往往涉及数据窃取。",
-      "maliciousContext": "检测命令行上传、rclone 云盘外传、Temp 批量打包暂存、非浏览器大流量外发、BITS 远程传输及批量读取宿主机共享目录。"
+      "maliciousContext": "检测命令行上传、rclone 云盘外传、Temp 批量打包暂存、非浏览器大流量外发、BITS 远程传输及批量读取本机共享目录。"
     },
     "SV.C2.Rmm.Tools": {
       "groupTitle": "远程运维工具（RMM）与反向代理隧道",
@@ -415,7 +415,7 @@
     "SV.Chain.Ransomware.Soft": {
       "groupTitle": "辅助勒索解锁与系统锁定链",
       "benignContext": "安装更新程序偶尔会使用 Restart Manager 释放被占用的文件句柄。",
-      "maliciousContext": "将文件解锁与批量覆写、备份禁用与归档、勒索信与禁用系统工具关联，强化勒索判定。"
+      "maliciousContext": "将文件解锁与批量覆写、密码归档加密后删除、勒索信与禁用系统工具关联，强化勒索判定。"
     },
     "SV.Chain.Inject.Kill": {
       "groupTitle": "无文件与远程进程注入攻击链",
@@ -458,39 +458,39 @@
       "maliciousContext": "高精度后门与远控攻击链，将防御篡改、反弹 Shell、Go/无映射信标或键盘记录与持久化及外联通信串联。"
     },
     "SV.Host.Network.Breach": {
-      "groupTitle": "宿主机验证的网络隔离与遥测异常",
-      "benignContext": "正常沙盒程序不会绕过访客遥测归因、探测云元数据地址或触发宿主机防火墙阻断阈值。",
+      "groupTitle": "本机验证的网络隔离与遥测异常",
+      "benignContext": "正常沙盒程序不会绕过沙盒遥测归因、探测云元数据地址或触发本机防火墙阻断阈值。",
       "maliciousContext": "从虚拟机外部权威证实存在违反 WFP/VPN 隔离、扫描内网/云元数据或隐蔽外联的行为。"
     },
     "SV.Host.Agent.Tamper": {
-      "groupTitle": "宿主机验证的监控代理篡改",
+      "groupTitle": "本机验证的监控代理篡改",
       "benignContext": "正常用户软件绝不会修改、终止或破坏沙盒监控代理、服务配置或钩子通道。",
       "maliciousContext": "直接证实恶意样本试图破坏监控组件以致盲行为分析。"
     },
     "SV.Host.Memory.Payload": {
-      "groupTitle": "宿主机验证的内存未映射载荷",
+      "groupTitle": "本机验证的内存未映射载荷",
       "benignContext": "常规编译程序从磁盘映射镜像执行，不会在未映射可执行内存中释放 PE 或包含直接系统调用、API 哈希循环。",
-      "maliciousContext": "宿主机侧分析已证实访客内存中存在反射加载 PE、进程镂空或高特异性规避特征的 Shellcode。"
+      "maliciousContext": "本机侧分析已证实沙盒内存中存在反射加载 PE、进程镂空或高特异性规避特征的 Shellcode。"
     },
     "SV.Host.Disk.Ransomware": {
-      "groupTitle": "宿主机离线磁盘勒索差异",
+      "groupTitle": "本机离线磁盘勒索差异",
       "benignContext": "正常文档编辑不会批量破坏文件头、导致大量用户文档熵值飙升或散布勒索说明文件。",
       "maliciousContext": "虚拟机外部的离线 VHDX 差异比对已证实存在批量加密、文件头损毁、批量删除或勒索信落地。"
     },
     "SV.Host.Disk.SystemTamper": {
-      "groupTitle": "宿主机离线系统文件篡改与伪装 PE",
+      "groupTitle": "本机离线系统文件篡改与伪装 PE",
       "benignContext": "Windows 更新替换系统文件时会保持有效微软签名且版本号递增；正常文档或图片不会隐藏 MZ/PE 可执行头。",
       "maliciousContext": "离线 VHDX 扫描发现了未签名系统二进制篡改、系统组件版本降级或伪装成文档/图片的可执行文件。"
     },
     "SV.Host.Disk.Persistence": {
-      "groupTitle": "宿主机离线持久化残留",
+      "groupTitle": "本机离线持久化残留",
       "benignContext": "常规软件安装不会留下未签名内核驱动或高危 Winlogon/IFEO/LSA 注册表劫持项。",
       "maliciousContext": "离线 VHDX 与注册表配置单元差异比对证实存在可在重启后持续生效的持久化植入物。"
     },
     "SV.Host.Signature.Anomaly": {
-      "groupTitle": "宿主机验证的 Authenticode 签名与 TOCTOU 异常",
+      "groupTitle": "本机验证的 Authenticode 签名与 TOCTOU 异常",
       "benignContext": "合法已签名软件在启动与运行期间保持完整哈希一致，且证书链受系统信任。",
-      "maliciousContext": "宿主机独立 Authenticode 验证检测到签名篡改、运行时 TOCTOU 替换二进制、伪造根证书或已吊销证书。"
+      "maliciousContext": "本机独立 Authenticode 验证检测到签名篡改、运行时 TOCTOU 替换二进制、伪造根证书或已吊销证书。"
     },
     "HookCoincidence.Injection": {
       "groupTitle": "跨批次远程进程注入对",
@@ -1680,8 +1680,8 @@
       "description": "BITS ETW 检测到从外部 URL 下载文件并直接写入 Temp、AppData 或 Public 目录。"
     },
     "SV.C2.Exfil.Plan9ShareBulkRead": {
-      "title": "30 秒内批量读取宿主机共享目录（Plan 9）25 个以上文件",
-      "description": "单进程在 30 秒内连续读取宿主机映射共享目录中的 25 个以上不同文件，疑似扫描窃取。"
+      "title": "30 秒内批量读取本机共享目录（实时共享）25 个以上文件",
+      "description": "单进程在 30 秒内连续读取本机映射共享目录中的 25 个以上不同文件，疑似扫描窃取。"
     },
     "SV.C2.Rmm.AnyDeskTeamViewer": {
       "title": "从用户可写目录启动便携版 AnyDesk 或 TeamViewer",
@@ -2556,123 +2556,123 @@
       "description": "进程创建 WMI 永久事件过滤器/消费者持久化订阅，并在 3 分钟内与外部主机通信。"
     },
     "SV.Host.Network.TelemetryMismatch": {
-      "title": "宿主机检测到访客隐瞒的网络外联",
-      "description": "宿主机网络监测捕获到访客 ETW 遥测未上报或不一致的外联流量。"
+      "title": "本机检测到沙盒隐瞒的网络外联",
+      "description": "本机网络监测捕获到沙盒 ETW 遥测未上报或不一致的外联流量。"
     },
     "SV.Host.Network.WfpIsolationBreach": {
-      "title": "宿主机 WFP 拦截隔离突破或隐蔽外传尝试",
-      "description": "宿主机 WFP 防火墙在宿主机边界拦截了隐蔽外传通道、DNS 隧道或网络隔离突破尝试。"
+      "title": "本机 WFP 拦截隔离突破或隐蔽外传尝试",
+      "description": "本机 WFP 防火墙在本机边界拦截了隐蔽外传通道、DNS 隧道或网络隔离突破尝试。"
     },
     "SV.Host.Network.ImdsMetadataProbe": {
-      "title": "宿主机检测到云实例元数据地址（169.254.169.254）探测",
-      "description": "宿主机网络监测捕获到访问链路本地云元数据服务地址 169.254.169.254 的连接尝试。"
+      "title": "本机检测到云实例元数据地址（169.254.169.254）探测",
+      "description": "本机网络监测捕获到访问链路本地云元数据服务地址 169.254.169.254 的连接尝试。"
     },
     "SV.Host.Network.WfpLanScanBurst": {
-      "title": "宿主机 WFP 拦截横向内网扫描爆发",
-      "description": "宿主机 WFP 防火墙在 60 秒内阻断了对 5 个及以上不同 RFC1918 内网主机横向端口的连接扫描。"
+      "title": "本机 WFP 拦截横向内网扫描爆发",
+      "description": "本机 WFP 防火墙在 60 秒内阻断了对 5 个及以上不同 RFC1918 内网主机横向端口的连接扫描。"
     },
     "SV.Host.Network.UnattributedGuestEgress": {
-      "title": "宿主机捕获无访客进程归因的外部出站连接",
-      "description": "宿主机 VPN/WFP 桥接监测到未能关联到任何访客上报进程的外部网络连接。"
+      "title": "本机捕获无沙盒进程归因的外部出站连接",
+      "description": "本机 VPN/WFP 桥接监测到未能关联到任何沙盒上报进程的外部网络连接。"
     },
     "SV.Host.Network.WfpBlockedBurst": {
-      "title": "宿主机 WFP 拦截密集的受阻出站连接爆发",
-      "description": "宿主机 WFP 防火墙拦截了面向多个目标端点的持续受阻出站连接爆发。"
+      "title": "本机 WFP 拦截密集的受阻出站连接爆发",
+      "description": "本机 WFP 防火墙拦截了面向多个目标端点的持续受阻出站连接爆发。"
     },
     "SV.Host.Agent.BinaryTampered": {
-      "title": "宿主机证实访客代理或钩子 DLL 文件遭到篡改",
-      "description": "宿主机完整性校验确认沙盒内 GuestAgent 或注入钩子 DLL 二进制文件遭到修改或破坏。"
+      "title": "本机证实沙盒代理或钩子 DLL 文件遭到篡改",
+      "description": "本机完整性校验确认沙盒内 GuestAgent 或注入钩子 DLL 二进制文件遭到修改或破坏。"
     },
     "SV.Host.Agent.ServiceTampered": {
-      "title": "宿主机检测到访客代理服务被篡改或心跳异常中断",
-      "description": "宿主机监控发现访客代理服务配置遭到未授权修改或遥测心跳异常终止。"
+      "title": "本机检测到沙盒代理服务被篡改或心跳异常中断",
+      "description": "本机监控发现沙盒代理服务配置遭到未授权修改或遥测心跳异常终止。"
     },
     "SV.Host.Agent.HookChannelTampered": {
-      "title": "宿主机检测到 API 钩子环形缓冲区或传输通道被破坏",
-      "description": "宿主机遥测接收端检测到用户态 API 钩子环形缓冲区或传输通道遭到篡改破坏。"
+      "title": "本机检测到 API 钩子环形缓冲区或传输通道被破坏",
+      "description": "本机遥测接收端检测到用户态 API 钩子环形缓冲区或传输通道遭到篡改破坏。"
     },
     "SV.Host.Agent.EtwWatchdogTamper": {
-      "title": "宿主机看门狗证实访客内核 ETW 会话被强行中止",
-      "description": "宿主机看门狗确认沙盒内关键内核 ETW 遥测会话遭到强行停止或篡改。"
+      "title": "本机看门狗证实沙盒内核 ETW 会话被强行中止",
+      "description": "本机看门狗确认沙盒内关键内核 ETW 遥测会话遭到强行停止或篡改。"
     },
     "SV.Host.Memory.UnmappedPePayload": {
-      "title": "宿主机从访客内存提取到未映射 PE 可执行载荷",
-      "description": "宿主机内存捕获机制从访客进程内存中提取出反射加载或无磁盘映射的 PE 可执行镜像。"
+      "title": "本机从沙盒内存提取到未映射 PE 可执行载荷",
+      "description": "本机内存捕获机制从沙盒进程内存中提取出反射加载或无磁盘映射的 PE 可执行镜像。"
     },
     "SV.Host.Memory.Tier2DirectSyscallOrPeb": {
-      "title": "宿主机反汇编证实内存载荷含直接系统调用或 PEB 遍历",
-      "description": "宿主机二级静态反汇编在内存捕获载荷中检测到直接系统调用指令或 PEB 模块遍历逻辑。"
+      "title": "本机反汇编证实内存载荷含直接系统调用或 PEB 遍历",
+      "description": "本机二级静态反汇编在内存捕获载荷中检测到直接系统调用指令或 PEB 模块遍历逻辑。"
     },
     "SV.Host.Memory.Tier2ApiHashOrXorLoop": {
-      "title": "宿主机反汇编证实内存载荷含 API 哈希或异或解密循环",
-      "description": "宿主机二级静态反汇编在内存捕获样本中识别出 API 哈希解析、非零 XOR 解密循环或栈字符串构造。"
+      "title": "本机反汇编证实内存载荷含 API 哈希或异或解密循环",
+      "description": "本机二级静态反汇编在内存捕获样本中识别出 API 哈希解析、非零 XOR 解密循环或栈字符串构造。"
     },
     "SV.Host.Memory.HollowedImageMismatch": {
-      "title": "宿主机证实运行进程镜像与磁盘文件节区不一致（进程镂空）",
-      "description": "宿主机内存校验确认运行中进程的内存镜像代码节与其磁盘 PE 文件内容完全背离。"
+      "title": "本机证实运行进程镜像与磁盘文件节区不一致（进程镂空）",
+      "description": "本机内存校验确认运行中进程的内存镜像代码节与其磁盘 PE 文件内容完全背离。"
     },
     "SV.Host.Memory.AmsiOrEtwBypassScript": {
-      "title": "宿主机静态分析证实捕获脚本包含 AMSI 或 ETW 绕过载荷",
-      "description": "宿主机对内存捕获脚本的静态分析确认存在明确的 AMSI 或 ETW 防护绕过代码。"
+      "title": "本机静态分析证实捕获脚本包含 AMSI 或 ETW 绕过载荷",
+      "description": "本机对内存捕获脚本的静态分析确认存在明确的 AMSI 或 ETW 防护绕过代码。"
     },
     "SV.Host.Disk.HighEntropyBurst": {
-      "title": "宿主机离线磁盘差异检测到大量高熵值用户文件",
+      "title": "本机离线磁盘差异检测到大量高熵值用户文件",
       "description": "离线 VHDX 比对发现至少 10 个非压缩格式用户文件的香农熵值达到或超过 7.5，符合勒索加密特征。"
     },
     "SV.Host.Disk.DocumentHeaderLostBurst": {
-      "title": "宿主机离线磁盘差异检测到多个文档文件头被破坏",
+      "title": "本机离线磁盘差异检测到多个文档文件头被破坏",
       "description": "离线 VHDX 比对证实至少 5 个用户文档在修改后丢失了原有文件魔数头。"
     },
     "SV.Host.Disk.MassDocDeletionDiff": {
-      "title": "宿主机离线磁盘差异证实大量用户文档被删除",
+      "title": "本机离线磁盘差异证实大量用户文档被删除",
       "description": "离线 VHDX 比对证实用户目录下至少有 20 个不同文档文件被永久删除。"
     },
     "SV.Host.Disk.RansomNoteOfflineDiff": {
-      "title": "宿主机离线磁盘差异在多个目录发现勒索说明文件",
+      "title": "本机离线磁盘差异在多个目录发现勒索说明文件",
       "description": "离线 VHDX 扫描在至少 3 个不同用户目录中发现了疑似勒索解密说明文件。"
     },
     "SV.Host.Disk.SystemBinaryTamper": {
-      "title": "宿主机离线磁盘差异检测到 Windows 系统二进制被篡改",
+      "title": "本机离线磁盘差异检测到 Windows 系统二进制被篡改",
       "description": "离线 VHDX 比对发现 System32 或 SysWOW64 目录下写入了未签名或签名无效的可执行文件或 DLL。"
     },
     "SV.Host.Disk.SystemVersionDowngrade": {
-      "title": "宿主机离线磁盘差异检测到 System32 组件版本降级",
+      "title": "本机离线磁盘差异检测到 System32 组件版本降级",
       "description": "离线 VHDX 比对发现 Windows 系统文件被替换为更旧的 FileVersion，符合已知降级攻击手法。"
     },
     "SV.Host.Disk.DisguisedPeHeader": {
-      "title": "宿主机离线磁盘差异发现伪装成非可执行文件的 PE 载荷",
+      "title": "本机离线磁盘差异发现伪装成非可执行文件的 PE 载荷",
       "description": "离线 VHDX 扫描确认带有文档、图片或文本后缀的新增/修改文件实际包含有效的 MZ/PE 可执行头。"
     },
     "SV.Host.Disk.PersistenceRegistryHijack": {
-      "title": "宿主机离线注册表差异发现高危持久化劫持",
+      "title": "本机离线注册表差异发现高危持久化劫持",
       "description": "离线注册表配置单元比对发现高危的 IFEO、Winlogon、LSA、AppInit_DLLs 或安全模式持久化修改。"
     },
     "SV.Host.Disk.UnsignedDriverDrop": {
-      "title": "宿主机离线磁盘差异发现未签名内核驱动落地",
+      "title": "本机离线磁盘差异发现未签名内核驱动落地",
       "description": "离线 VHDX 比对发现 Windows\\System32\\drivers 目录下新增了未签名 .sys 内核驱动。"
     },
     "SV.Host.Disk.TaskOrStartupImplant": {
-      "title": "宿主机离线磁盘差异发现启动项或计划任务植入物",
+      "title": "本机离线磁盘差异发现启动项或计划任务植入物",
       "description": "离线 VHDX 扫描发现启动目录中新增了未签名脚本/可执行文件，或计划任务目录写入了新任务。"
     },
     "SV.Host.Signature.InvalidOrTampered": {
-      "title": "宿主机检测到 Authenticode 数字签名哈希失配或篡改",
-      "description": "宿主机独立 Authenticode 校验发现运行中二进制文件的 PE 摘要与其内嵌数字签名不匹配。"
+      "title": "本机检测到 Authenticode 数字签名哈希失配或篡改",
+      "description": "本机独立 Authenticode 校验发现运行中二进制文件的 PE 摘要与其内嵌数字签名不匹配。"
     },
     "SV.Host.Signature.LiveToctouSwap": {
-      "title": "宿主机检测到运行时 TOCTOU 二进制文件替换",
-      "description": "宿主机校验发现可执行镜像哈希在进程启动与验证之间发生变化，符合 TOCTOU 替换规避手法。"
+      "title": "本机检测到运行时 TOCTOU 二进制文件替换",
+      "description": "本机校验发现可执行镜像哈希在进程启动与验证之间发生变化，符合 TOCTOU 替换规避手法。"
     },
     "SV.Host.Signature.UntrustedRootSpoof": {
-      "title": "宿主机检测到不受信任根证书或自签名伪造发布者",
-      "description": "宿主机 Authenticode 验证发现二进制文件使用了不受信任的根证书或伪造的自签名发布者证书。"
+      "title": "本机检测到不受信任根证书或自签名伪造发布者",
+      "description": "本机 Authenticode 验证发现二进制文件使用了不受信任的根证书或伪造的自签名发布者证书。"
     },
     "SV.Host.Signature.CertificateRevoked": {
-      "title": "宿主机检测到已吊销的代码签名证书",
-      "description": "宿主机 Authenticode 校验确认二进制文件使用了已被吊销或被明确拉黑的代码签名证书。"
+      "title": "本机检测到已吊销的代码签名证书",
+      "description": "本机 Authenticode 校验确认二进制文件使用了已被吊销或被明确拉黑的代码签名证书。"
     },
     "SV.Host.Signature.OfflineInvalidPe": {
-      "title": "宿主机离线磁盘扫描发现数字签名无效或遭破坏的 PE",
+      "title": "本机离线磁盘扫描发现数字签名无效或遭破坏的 PE",
       "description": "离线 VHDX 数字签名扫描发现新增或修改的 PE 文件携带已损坏或遭篡改的 Authenticode 签名。"
     },
     "HookCoincidence.RemoteInjectionPair": {

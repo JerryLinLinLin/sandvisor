@@ -47,13 +47,16 @@ _Static_assert(offsetof(SvCopyFile2ExtParamsPrefix, progress_routine) ==
 enum {
   kSvFsctlLockVolume = 0x00090018u,
   kSvFsctlDismountVolume = 0x00090020u,
+  kSvFsctlAllowExtendedDasdIo = 0x00090083u,
   kSvFsctlSetSparse = 0x000900C4u,
   kSvFsctlDeleteUsnJournal = 0x000900F8u,
+  kSvFsctlPipeImpersonate = 0x0011001Cu,
 };
 
 static bool IsSuspiciousFsctl(_In_ ULONG code) {
   return code == kSvFsctlDeleteUsnJournal || code == kSvFsctlLockVolume ||
-         code == kSvFsctlDismountVolume || code == kSvFsctlSetSparse;
+         code == kSvFsctlDismountVolume || code == kSvFsctlAllowExtendedDasdIo ||
+         code == kSvFsctlSetSparse || code == kSvFsctlPipeImpersonate;
 }
 
 __declspec(noinline) static bool IsCallbackUnbackedExec(_In_opt_ const void* addr) {

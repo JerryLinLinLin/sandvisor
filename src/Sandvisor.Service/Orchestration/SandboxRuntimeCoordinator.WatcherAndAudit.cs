@@ -928,9 +928,9 @@ internal sealed partial class SandboxRuntimeCoordinator
             return;
         }
 
-        InvokeHostNetworkEventSinkBestEffort(matchedSession.SandboxId, ev);
         if (!IsOsNoiseNetworkEvent(ev, subnetCidr))
         {
+            InvokeHostNetworkEventSinkBestEffort(matchedSession.SandboxId, ev);
             _ = matchedSession.IncrementHostNetworkObservedCount();
             EvaluateHostWfpBlockedAlert(matchedSession, ev);
         }

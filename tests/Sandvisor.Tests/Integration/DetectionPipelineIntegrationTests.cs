@@ -968,7 +968,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Network: [],
                 ApiEvents:
                 [
-                    new TelemetryApiEvent(11, gapTs.AddSeconds(2), 0x0401u, "Memory", "NtUnmapViewOfSection", "ntdll.dll", "target=pid=7000", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x18", 0u, null, TelemetrySource.UserApiHook),
+                    new TelemetryApiEvent(11, gapTs.AddSeconds(2), 0x0401u, "Memory", "NtUnmapViewOfSection", "ntdll.dll", "target=pid=7000, isImage=true", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x18", 0u, null, TelemetrySource.UserApiHook),
                     new TelemetryApiEvent(12, gapTs.AddSeconds(2), 0x0402u, "Memory", "NtWriteVirtualMemory", "ntdll.dll", "target=pid=7000", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x20", 0u, null, TelemetrySource.UserApiHook),
                     new TelemetryApiEvent(13, gapTs.AddSeconds(3), 0x0106u, "Process", "NtResumeThread", "ntdll.dll", "target=pid=7000", "0x0", "powershell.exe", 6100, 6104, 61001ul, 1u, "powershell.exe+0x30", 0u, null, TelemetrySource.UserApiHook),
                 ]),

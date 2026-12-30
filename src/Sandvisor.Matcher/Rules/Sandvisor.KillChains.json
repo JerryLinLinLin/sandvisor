@@ -1781,6 +1781,32 @@
               "app",
               "other"
             ]
+          },
+          "except": {
+            "any": [
+              {
+                "field": "process",
+                "op": "equals",
+                "list": "browserAndChatProcesses"
+              },
+              {
+                "field": "process",
+                "op": "equals",
+                "value": [
+                  "code.exe",
+                  "devenv.exe",
+                  "excel.exe",
+                  "explorer.exe",
+                  "mstsc.exe",
+                  "notepad++.exe",
+                  "notepad.exe",
+                  "outlook.exe",
+                  "powerpnt.exe",
+                  "rdpclip.exe",
+                  "winword.exe"
+                ]
+              }
+            ]
           }
         },
         {
@@ -2119,7 +2145,17 @@
         {
           "event": "process.access",
           "where": {
-            "targetProcess": "lsass.exe"
+            "action": "OpenProcess",
+            "targetProcess": "lsass.exe",
+            "outcome": "success",
+            "accessMask|contains": [
+              "0x1010",
+              "0x1410",
+              "0x1438",
+              "0x1FFFFF",
+              "PROCESS_ALL_ACCESS",
+              "PROCESS_VM_READ"
+            ]
           }
         },
         {
@@ -3187,15 +3223,43 @@
         {
           "event": "process.start",
           "where": {
-            "process": [
-              "powershell.exe",
-              "pwsh.exe"
-            ],
-            "commandLine|contains": [
-              "-enc",
-              "-encodedcommand",
-              "frombase64string",
-              "iex"
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "value": [
+                  "powershell.exe",
+                  "pwsh.exe"
+                ]
+              },
+              {
+                "any": [
+                  {
+                    "field": "commandLine",
+                    "op": "commandSwitch",
+                    "value": [
+                      "e",
+                      "ec",
+                      "enc",
+                      "enco",
+                      "encodedcommand"
+                    ]
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "commandTerm",
+                    "value": [
+                      "iex",
+                      "invoke-expression"
+                    ]
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "contains",
+                    "value": "frombase64string"
+                  }
+                ]
+              }
             ]
           }
         },
@@ -3209,7 +3273,11 @@
               "NtWriteVirtualMemory",
               "WriteProcessMemory"
             ],
-            "isRemote": "true"
+            "isRemote": "true",
+            "trust": [
+              "app",
+              "other"
+            ]
           }
         }
       ],
@@ -3340,7 +3408,12 @@
               "event": "api.call",
               "where": {
                 "api": "NtUnmapViewOfSection",
-                "isRemote": "true"
+                "isRemote": "true",
+                "tag": "unmap_remote_image",
+                "trust": [
+                  "app",
+                  "other"
+                ]
               }
             },
             {
@@ -3409,16 +3482,37 @@
           }
         },
         {
-          "event": "api.call",
-          "where": {
-            "api": [
-              "NtMapViewOfSection",
-              "NtMapViewOfSectionEx",
-              "NtWriteVirtualMemory",
-              "WriteProcessMemory"
-            ],
-            "isRemote": "true"
-          }
+          "anyOf": [
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "NtWriteVirtualMemory",
+                  "WriteProcessMemory"
+                ],
+                "isRemote": "true",
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "NtMapViewOfSection",
+                  "NtMapViewOfSectionEx"
+                ],
+                "isRemote": "true",
+                "tag": "exec_section_map",
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            }
+          ]
         }
       ],
       "withinSeconds": 60
@@ -3510,8 +3604,12 @@
           "event": "api.call",
           "where": {
             "api": [
-              "AddVectoredExceptionHandler",
+              "NtSetContextThread",
               "RtlAddVectoredExceptionHandler"
+            ],
+            "trust": [
+              "app",
+              "other"
             ]
           }
         },
@@ -3522,8 +3620,8 @@
               "where": {
                 "api": [
                   "AmsiTampered",
-                  "EtwEventWritePatched",
-                  "HookTamperedOrUnhooked"
+                  "EtwTampered",
+                  "HardwareBreakpointTamper"
                 ]
               }
             },
@@ -3531,40 +3629,16 @@
               "event": "api.call",
               "where": {
                 "api": [
-                  "NtContinue",
-                  "NtContinueEx",
-                  "NtSetContextThread",
-                  "RtlWow64SetThreadContext",
-                  "SetThreadContext"
-                ],
-                "tag": "hwbp_debug_reg"
-              }
-            }
-          ]
-        },
-        {
-          "anyOf": [
-            {
-              "event": "api.call",
-              "where": {
-                "api": [
+                  "CreateRemoteThread",
                   "NtCreateThreadEx",
-                  "NtWriteVirtualMemory"
+                  "NtWriteVirtualMemory",
+                  "WriteProcessMemory"
                 ],
-                "isRemote": "true"
-              }
-            },
-            {
-              "event": "api.call",
-              "where": {
-                "api": "CLRCreateInstance"
-              }
-            },
-            {
-              "event": "api.signal",
-              "where": {
-                "api": "DotNetInMemoryAssembly",
-                "category": "Script"
+                "isRemote": "true",
+                "trust": [
+                  "app",
+                  "other"
+                ]
               }
             }
           ]
@@ -3576,9 +3650,9 @@
       "id": "SV.Chain.Inject.EtwThreadContextHijack",
       "title": "ETW remote process access followed by remote thread context modification",
       "description": "Kernel ETW observed high-privilege remote process access followed by remote thread context modification within thirty seconds.",
-      "group": "SV.Chain.Inject.Kill",
-      "groupTitle": "Fileless and remote process injection kill chains",
-      "severity": "malicious",
+      "group": "SV.Chain.Inject.Stage",
+      "groupTitle": "Staged script-to-executable drop and bypass chains",
+      "severity": "suspicious",
       "enabled": true,
       "role": "observation",
       "trust": "guest_reported",
@@ -3596,9 +3670,9 @@
           "featureId": "loader.etw_thread_hijack"
         }
       ],
-      "baseWeight": 40.0,
-      "hardCeiling": 30,
-      "isRedline": true,
+      "baseWeight": 26,
+      "hardCeiling": 45,
+      "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Normal desktop applications do not chain encoded PowerShell, CLR hosting, direct syscalls, VEH breakpoints, or TxF transactions into remote process injection.",
       "maliciousContext": "Confirmed loader and fileless execution kill chains combining evasion primitives with remote memory writes, hollowing, PoolParty, or remote thread execution.",
@@ -3606,6 +3680,8 @@
         {
           "event": "process.access",
           "where": {
+            "action": "OpenProcess",
+            "outcome": "success",
             "accessMask|contains": [
               "PROCESS_ALL_ACCESS",
               "PROCESS_VM_WRITE"
@@ -3615,6 +3691,7 @@
         {
           "event": "thread.context",
           "where": {
+            "outcome": "success",
             "action|contains": [
               "SetContext",
               "Hijack"
@@ -4209,18 +4286,41 @@
         {
           "event": "process.start",
           "where": {
-            "process": [
-              "powershell.exe",
-              "pwsh.exe"
-            ],
-            "commandLine|contains": [
-              "-enc",
-              "-encodedcommand",
-              "-ep bypass",
-              "-executionpolicy bypass",
-              "-w hidden",
-              "downloadstring",
-              "invoke-webrequest"
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "value": [
+                  "powershell.exe",
+                  "pwsh.exe"
+                ]
+              },
+              {
+                "any": [
+                  {
+                    "field": "commandLine",
+                    "op": "commandSwitch",
+                    "value": [
+                      "e",
+                      "ec",
+                      "enc",
+                      "enco",
+                      "encodedcommand",
+                      "ep",
+                      "executionpolicy",
+                      "w"
+                    ]
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "contains",
+                    "value": [
+                      "downloadstring",
+                      "invoke-webrequest"
+                    ]
+                  }
+                ]
+              }
             ]
           }
         },
@@ -4232,23 +4332,13 @@
               "HTTPS",
               "TCP",
               "UDP"
-            ]
+            ],
+            "isPrivateIp": "false"
           },
           "except": {
-            "any": [
-              {
-                "field": "isPrivateIp",
-                "op": "equals",
-                "value": "true"
-              },
-              {
-                "field": "endpoint",
-                "op": "startsWith",
-                "value": [
-                  "127.",
-                  "::1"
-                ]
-              }
+            "endpoint|startsWith": [
+              "127.",
+              "::1"
             ]
           }
         },
@@ -4607,7 +4697,6 @@
           ]
         },
         {
-          "relation": "descendant",
           "anyOf": [
             {
               "event": "process.start",
@@ -5258,9 +5347,7 @@
           "event": "api.call",
           "where": {
             "api": [
-              "DuplicateTokenEx",
               "ImpersonateLoggedOnUser",
-              "ImpersonateNamedPipeClient",
               "NtDuplicateToken",
               "SetThreadToken"
             ],
@@ -5345,7 +5432,6 @@
           ]
         },
         {
-          "relation": "descendant",
           "anyOf": [
             {
               "event": "api.call",
@@ -5650,9 +5736,7 @@
               "where": {
                 "api": [
                   "LdrLoadDll",
-                  "LoadLibraryA",
-                  "LoadLibraryExW",
-                  "LoadLibraryW"
+                  "LoadLibraryExW"
                 ],
                 "module": [
                   "nvcuda.dll",
@@ -5822,8 +5906,32 @@
           "isPrivateIp": "false"
         }
       },
-      "count": 3,
-      "withinSeconds": 180
+      "count": 6,
+      "withinSeconds": 180,
+      "except": {
+        "any": [
+          {
+            "field": "imagePath",
+            "op": "contains",
+            "value": "\\AppData\\Local\\Programs\\"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "cargo.exe",
+              "cl.exe",
+              "clang.exe",
+              "code.exe",
+              "dotnet.exe",
+              "go.exe",
+              "msbuild.exe",
+              "node.exe",
+              "rustc.exe"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "SV.Chain.Miner.DnsPoolThenHighCpu",
@@ -6200,6 +6308,9 @@
                 ]
               }
             ]
+          },
+          "except": {
+            "isPlan9Share": "true"
           }
         },
         {
@@ -6429,13 +6540,26 @@
                     ]
                   },
                   {
-                    "field": "commandLine",
-                    "op": "contains",
-                    "value": [
-                      "-enc",
-                      "-encodedcommand",
-                      "tcpclient",
-                      "system.net.sockets"
+                    "any": [
+                      {
+                        "field": "commandLine",
+                        "op": "commandSwitch",
+                        "value": [
+                          "e",
+                          "ec",
+                          "enc",
+                          "enco",
+                          "encodedcommand"
+                        ]
+                      },
+                      {
+                        "field": "commandLine",
+                        "op": "contains",
+                        "value": [
+                          "system.net.sockets",
+                          "tcpclient"
+                        ]
+                      }
                     ]
                   }
                 ]
@@ -6463,23 +6587,13 @@
                   "HTTPS",
                   "TCP",
                   "UDP"
-                ]
+                ],
+                "isPrivateIp": "false"
               },
               "except": {
-                "any": [
-                  {
-                    "field": "isPrivateIp",
-                    "op": "equals",
-                    "value": "true"
-                  },
-                  {
-                    "field": "endpoint",
-                    "op": "startsWith",
-                    "value": [
-                      "127.",
-                      "::1"
-                    ]
-                  }
+                "endpoint|startsWith": [
+                  "127.",
+                  "::1"
                 ]
               }
             }
@@ -6686,8 +6800,8 @@
       "id": "SV.Chain.Backdoor.GoExecThenTlsC2",
       "title": "Go runtime shell/LOLBin command execution correlated with Go TLS or HTTP transport",
       "description": "A Go binary invoked cmd/PowerShell/LOLBins via os/exec.(*Cmd).Start and communicated via Go TLS or HTTP within two minutes.",
-      "group": "SV.Chain.Backdoor.Kill",
-      "groupTitle": "Backdoor, reverse shell, and defense-evasion C2 chains",
+      "group": "SV.Chain.Dropper.Workflow",
+      "groupTitle": "Document, browser, archive, and LNK malware delivery chains",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -6708,8 +6822,8 @@
         }
       ],
       "baseWeight": 38.0,
-      "hardCeiling": 30,
-      "isRedline": true,
+      "hardCeiling": 45,
+      "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard desktop applications do not patch ETW, disable Defender, install global keyloggers, or open raw sockets directly from cmd/PowerShell/unbacked memory.",
       "maliciousContext": "High-precision backdoor and C2 kill chains linking evasion tampering, reverse shells, Go/unbacked beacons, or keyloggers with persistence and outbound C2.",
@@ -6738,8 +6852,8 @@
       "id": "SV.Chain.Backdoor.KeyloggerThenExfil",
       "title": "Global keylogger hook followed by outbound network exfiltration",
       "description": "A process installed a global keyboard hook and sent data externally over the network within two minutes.",
-      "group": "SV.Chain.Backdoor.Kill",
-      "groupTitle": "Backdoor, reverse shell, and defense-evasion C2 chains",
+      "group": "SV.Chain.Dropper.Workflow",
+      "groupTitle": "Document, browser, archive, and LNK malware delivery chains",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -6768,8 +6882,8 @@
         }
       ],
       "baseWeight": 40.0,
-      "hardCeiling": 30,
-      "isRedline": true,
+      "hardCeiling": 45,
+      "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard desktop applications do not patch ETW, disable Defender, install global keyloggers, or open raw sockets directly from cmd/PowerShell/unbacked memory.",
       "maliciousContext": "High-precision backdoor and C2 kill chains linking evasion tampering, reverse shells, Go/unbacked beacons, or keyloggers with persistence and outbound C2.",
@@ -6794,6 +6908,12 @@
                   "WH_JOURNALRECORD",
                   "WH_KEYBOARD",
                   "WH_KEYBOARD_LL"
+                ],
+                "isGlobal": "true",
+                "outcome": "success",
+                "trust": [
+                  "app",
+                  "other"
                 ]
               }
             }
@@ -6809,32 +6929,34 @@
                   "HTTPS",
                   "TCP",
                   "UDP"
-                ]
+                ],
+                "isPrivateIp": "false"
               },
               "except": {
-                "any": [
-                  {
-                    "field": "isPrivateIp",
-                    "op": "equals",
-                    "value": "true"
-                  },
-                  {
-                    "field": "endpoint",
-                    "op": "startsWith",
-                    "value": [
-                      "127.",
-                      "::1"
-                    ]
-                  }
+                "endpoint|startsWith": [
+                  "127.",
+                  "::1"
                 ]
               }
             },
             {
               "event": "api.call",
               "where": {
-                "field": "api",
-                "op": "equals",
-                "list": "outboundSendApis"
+                "all": [
+                  {
+                    "field": "api",
+                    "op": "equals",
+                    "list": "outboundSendApis"
+                  },
+                  {
+                    "field": "trust",
+                    "op": "equals",
+                    "value": [
+                      "app",
+                      "other"
+                    ]
+                  }
+                ]
               }
             }
           ]

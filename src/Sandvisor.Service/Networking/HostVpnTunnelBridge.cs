@@ -1347,8 +1347,9 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                 remoteEndpoint: targetIp.ToString(),
                 domainName: initialDomain,
                 remotePort: targetPort,
-                isBlocked: true,
-                bytesSent: 0);
+                isBlocked: false,
+                bytesSent: 0,
+                outcome: "ipv6_unsupported");
             await SendReplyBestEffortAsync(muxStream, VpnSocks5Protocol.ReplyNetworkUnreachable, bridgeToken)
                 .ConfigureAwait(false);
             return;
@@ -1596,8 +1597,9 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                             remoteEndpoint: targetIp.ToString(),
                             domainName: udpDomain,
                             remotePort: targetPort,
-                            isBlocked: true,
-                            bytesSent: datagram.PayloadLength);
+                            isBlocked: false,
+                            bytesSent: datagram.PayloadLength,
+                            outcome: "ipv6_unsupported");
                         continue;
                     }
 

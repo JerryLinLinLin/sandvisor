@@ -302,6 +302,19 @@ internal sealed class DetectionEventAdapter
         @"C:\Program Files (x86)\Mozilla Maintenance Service\",
     ];
 
+    private static readonly HashSet<string> s_vivaldiCanonicalBinaries = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "vivaldi.exe",
+        "elevation_service.exe",
+        "update_notifier.exe",
+    };
+
+    private static readonly string[] s_vivaldiCanonicalRoots =
+    [
+        @"C:\Program Files\Vivaldi\",
+        @"C:\Program Files (x86)\Vivaldi\",
+    ];
+
     private static readonly HashSet<string> s_trustedVaultHelperBinaries = new(StringComparer.OrdinalIgnoreCase)
     {
         "git-credential-manager.exe",
@@ -310,6 +323,17 @@ internal sealed class DetectionEventAdapter
         "OneDrive.exe",
         "Teams.exe",
         "ms-teams.exe",
+        "Code.exe",
+        "WINWORD.EXE",
+        "EXCEL.EXE",
+        "POWERPNT.EXE",
+        "OUTLOOK.EXE",
+        "dotnet.exe",
+        "winget.exe",
+        "msedgewebview2.exe",
+        "identity_helper.exe",
+        "RuntimeBroker.exe",
+        "svchost.exe",
     };
 
     private static readonly string[] s_defaultPlan9SharePrefixes =
@@ -1313,10 +1337,15 @@ internal sealed class DetectionEventAdapter
             if (diff.TryGetOfflineFileSignature(file.Path, out OfflineDiskSignatureSnapshot? signature)
                 && signature is not null)
             {
-                fields["signatureStatus"] = string.IsNullOrWhiteSpace(signature.SignatureStatus)
+                string sigStatus = string.IsNullOrWhiteSpace(signature.SignatureStatus)
                     ? "Unverified"
                     : SanitizeField(signature.SignatureStatus, 64);
-                fields["signatureValid"] = signature.SignatureValid ? "true" : "false";
+                fields["signatureStatus"] = sigStatus;
+                if (!string.Equals(sigStatus, "SkippedBudget", StringComparison.OrdinalIgnoreCase))
+                {
+                    fields["signatureValid"] = signature.SignatureValid ? "true" : "false";
+                }
+
                 if (!string.IsNullOrWhiteSpace(signature.Signer))
                 {
                     fields["signer"] = SanitizeField(signature.Signer, 256);
@@ -1325,7 +1354,6 @@ internal sealed class DetectionEventAdapter
             else
             {
                 fields["signatureStatus"] = "Unverified";
-                fields["signatureValid"] = "false";
             }
 
             outputEvents.Add(new OpenEvent(
@@ -1843,8 +1871,14 @@ internal sealed class DetectionEventAdapter
             return null;
         }
 
+        DateTimeOffset ts = NormalizeTimestamp(ev.TimestampUtc);
         int pid = Math.Max(0, ev.ProcessId);
         ulong startKey = ResolveEventStartKey(pid, ev.ProcessStartKey);
+        if (pid > 0 && startKey == 0UL)
+        {
+            startKey = SanitizeStartKey(0, pid, ts.UtcTicks);
+        }
+
         string? procName = ResolveProcessName(ev.ProcessName, pid, startKey);
 
         var fields = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -1913,8 +1947,14 @@ internal sealed class DetectionEventAdapter
             return null;
         }
 
+        DateTimeOffset ts = NormalizeTimestamp(ev.TimestampUtc);
         int pid = Math.Max(0, ev.ProcessId);
         ulong startKey = ResolveEventStartKey(pid, ev.ProcessStartKey);
+        if (pid > 0 && startKey == 0UL)
+        {
+            startKey = SanitizeStartKey(0, pid, ts.UtcTicks);
+        }
+
         string? procName = ResolveProcessName(ev.ProcessName, pid, startKey);
 
         var fields = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -1927,9 +1967,11 @@ internal sealed class DetectionEventAdapter
             fields["process"] = SanitizeField(procName, 260);
         }
 
-        if (eventName is "registry.set" or "registry.delete" && !string.IsNullOrWhiteSpace(ev.ValueName))
+        if (eventName is "registry.set" or "registry.delete")
         {
-            fields["value"] = SanitizeField(ev.ValueName, 1_024);
+            fields["value"] = !string.IsNullOrWhiteSpace(ev.ValueName)
+                ? SanitizeField(ev.ValueName, 1_024)
+                : string.Empty;
         }
 
         if (eventName == "registry.set" && ev.ValueData is not null)
@@ -1985,13 +2027,14 @@ internal sealed class DetectionEventAdapter
             ? "TCP"
             : SanitizeField(ev.Protocol, 32).ToUpperInvariant();
 
+        DateTimeOffset ts = NormalizeTimestamp(ev.TimestampUtc);
         int pid = isHostVerified ? Math.Max(0, attributedPid) : Math.Max(0, ev.ProcessId);
         ulong startKey = isHostVerified
             ? (pid > 0 ? ResolveEventStartKey(pid, attributedStartKey) : 0UL)
             : ResolveEventStartKey(pid, ev.ProcessStartKey);
-        if (isHostVerified && pid > 0 && startKey == 0UL)
+        if (pid > 0 && startKey == 0UL)
         {
-            startKey = SanitizeStartKey(0, pid, NormalizeTimestamp(ev.TimestampUtc).UtcTicks);
+            startKey = SanitizeStartKey(0, pid, ts.UtcTicks);
         }
 
         string? procName = isHostVerified
@@ -2009,6 +2052,8 @@ internal sealed class DetectionEventAdapter
         {
             ["protocol"] = protocol,
             ["endpoint"] = endpoint,
+            ["domain"] = cleanDomain ?? string.Empty,
+            ["process"] = !string.IsNullOrWhiteSpace(procName) ? SanitizeField(procName, 260) : string.Empty,
             ["port"] = ev.RemotePort.ToString(CultureInfo.InvariantCulture),
             ["blocked"] = ev.IsBlocked ? "true" : "false",
             ["isPrivateIp"] = isPrivateIp ? "true" : "false",
@@ -2016,11 +2061,6 @@ internal sealed class DetectionEventAdapter
             ["isKnownDohResolver"] = isKnownDoh ? "true" : "false",
             ["source"] = effectiveSource.ToString(),
         };
-
-        if (!string.IsNullOrEmpty(cleanDomain))
-        {
-            fields["domain"] = cleanDomain;
-        }
 
         if (ev.SourcePort > 0)
         {
@@ -2200,6 +2240,14 @@ internal sealed class DetectionEventAdapter
                 {
                     fields["staticCapabilities"] = SanitizeField(staticCaps, 256);
                 }
+            }
+
+            if (mappedSignal is "HostUnmappedPeDetected"
+                or "MemoryPayloadStaticAnalysis"
+                or "ShellcodeStaticPrimitives"
+                or "MemoryAmsiScriptAnalysis")
+            {
+                _ = fields.TryAdd("structuralFlags", "None");
             }
 
             if (string.Equals(mappedSignal, "GuestAgentDiskTampered", StringComparison.Ordinal))
@@ -2862,10 +2910,20 @@ internal sealed class DetectionEventAdapter
             else if (summary.Contains("FSCTL_ALLOW_EXTENDED_DASD_IO", StringComparison.OrdinalIgnoreCase)
                 || summary.Contains("IOCTL_DISK_SET_DRIVE_LAYOUT", StringComparison.OrdinalIgnoreCase)
                 || summary.Contains("0x00090083", StringComparison.OrdinalIgnoreCase)
-                || summary.Contains("0x0007C010", StringComparison.OrdinalIgnoreCase))
+                || summary.Contains("0x90083", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("0x0007C010", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("0x7C010", StringComparison.OrdinalIgnoreCase))
             {
                 fields["ioctl"] = "RAW_DISK_WRITE";
                 fields["tag"] = "raw_disk_write";
+            }
+            else if (summary.Contains("FSCTL_PIPE_IMPERSONATE", StringComparison.OrdinalIgnoreCase)
+                || detail.Contains("FSCTL_PIPE_IMPERSONATE", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("0x0011001C", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("0x11001C", StringComparison.OrdinalIgnoreCase))
+            {
+                fields["ioctl"] = "FSCTL_PIPE_IMPERSONATE";
+                fields["tag"] = "pipe_impersonate";
             }
         }
 
@@ -2894,12 +2952,33 @@ internal sealed class DetectionEventAdapter
         if (apiToken == "NtProtectVirtualMemory")
         {
             bool referencesAmsi = summary.Contains("amsi.dll", StringComparison.OrdinalIgnoreCase)
-                || detail.Contains("amsi.dll", StringComparison.OrdinalIgnoreCase)
-                || (api.CallerModule is not null && api.CallerModule.Contains("amsi.dll", StringComparison.OrdinalIgnoreCase));
+                || detail.Contains("amsi.dll", StringComparison.OrdinalIgnoreCase);
             if (referencesAmsi)
             {
                 fields["module"] = "amsi.dll";
                 fields["tag"] = "amsi_patch";
+            }
+        }
+
+        // 6b. Remote MEM_IMAGE unmap indicator for Process Hollowing (excludes Chromium Mojo MEM_MAPPED unmaps).
+        if (apiToken is "NtUnmapViewOfSection" or "NtUnmapViewOfSectionEx")
+        {
+            if (summary.Contains("isImage=true", StringComparison.OrdinalIgnoreCase)
+                || detail.Contains("isImage=true", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("isImage=1", StringComparison.OrdinalIgnoreCase))
+            {
+                fields["tag"] = "unmap_remote_image";
+            }
+        }
+
+        // 6c. Executable section mapping tag for remote NtMapViewOfSection(Ex) (excludes benign RW shared IPC).
+        if (apiToken is "NtMapViewOfSection" or "NtMapViewOfSectionEx")
+        {
+            if (summary.Contains("EXECUTE", StringComparison.OrdinalIgnoreCase)
+                || detail.Contains("EXECUTE", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("PAGE_EXECUTE", StringComparison.OrdinalIgnoreCase))
+            {
+                fields["tag"] = "exec_section_map";
             }
         }
 
@@ -3135,7 +3214,7 @@ internal sealed class DetectionEventAdapter
             }
         }
 
-        // 16. Input hook types (SetWindowsHookExW/A).
+        // 16. Input hook types and global vs thread-local scope (SetWindowsHookExW/A).
         if (apiToken is "SetWindowsHookExW" or "SetWindowsHookExA")
         {
             string? rawHook = ExtractNamedArgValue(summary, "hookType=") ?? ExtractNamedArgValue(detail, "hookType=");
@@ -3143,6 +3222,20 @@ internal sealed class DetectionEventAdapter
             if (safeHook.Length > 0)
             {
                 fields["hookType"] = safeHook;
+            }
+
+            string? rawThreadId = ExtractNamedArgValue(summary, "threadId=") ?? ExtractNamedArgValue(detail, "threadId=");
+            if (TryParseUintToken(rawThreadId, out uint hookThreadId))
+            {
+                fields["isGlobal"] = hookThreadId == 0u ? "true" : "false";
+            }
+            else if (safeHook is "WH_KEYBOARD_LL" or "WH_MOUSE_LL")
+            {
+                fields["isGlobal"] = "true";
+            }
+            else
+            {
+                fields["isGlobal"] = "false";
             }
         }
 
@@ -3159,6 +3252,20 @@ internal sealed class DetectionEventAdapter
             if (safePriv.Length > 0)
             {
                 fields["privilegeName"] = safePriv;
+            }
+
+            if (apiToken == "NtAdjustPrivilegesToken")
+            {
+                string? rawDisableAll = ExtractNamedArgValue(summary, "disableAll=") ?? ExtractNamedArgValue(detail, "disableAll=");
+                bool isDisableAll = string.Equals(rawDisableAll, "true", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(rawDisableAll, "1", StringComparison.Ordinal);
+                string? rawAttrs = ExtractNamedArgValue(summary, "firstAttrs=") ?? ExtractNamedArgValue(detail, "firstAttrs=");
+                bool hasEnableAttr = TryParseUintToken(rawAttrs, out uint privAttrs) && (privAttrs & 0x2u) != 0u;
+                bool isExactSuccess = IsExactStatusSuccess(api.ReturnStatus);
+                if (!isDisableAll && isExactSuccess && hasEnableAttr)
+                {
+                    fields["tag"] = "priv_enabled";
+                }
             }
         }
 
@@ -3320,23 +3427,47 @@ internal sealed class DetectionEventAdapter
             string? rawKey = ExtractNamedArgValue(summary, "keyPath=")
                 ?? ExtractNamedArgValue(summary, "subKey=")
                 ?? summary;
-            if (!string.IsNullOrWhiteSpace(rawKey)
-                && (rawKey.Contains(@"\SAM", StringComparison.OrdinalIgnoreCase)
-                    || rawKey.Contains(@"\SECURITY", StringComparison.OrdinalIgnoreCase)
-                    || rawKey.Contains(@"Policy\Secrets", StringComparison.OrdinalIgnoreCase)))
+            if (IsSamOrSecurityHiveKeyPath(rawKey))
             {
                 fields["tag"] = "sam_security_hive";
             }
         }
 
-        // 24. Screen capture detection on BitBlt (SRCCOPY = 0x00CC0020).
+        // 23b. ETW session tamper control (ControlTraceW STOP/UPDATE or StopTraceW on protected sessions).
+        if (apiToken is "ControlTraceW" or "StopTraceW")
+        {
+            string? rawInstance = ExtractNamedArgValue(summary, "instance=")
+                ?? ExtractNamedArgValue(detail, "instance=")
+                ?? ExtractFirstPositionalNonKvArg(summary);
+            uint controlCode = apiToken == "StopTraceW" ? 1u : 0u;
+            string? rawControl = ExtractNamedArgValue(summary, "controlCode=") ?? ExtractNamedArgValue(detail, "controlCode=");
+            if (TryParseUintToken(rawControl, out uint parsedCode))
+            {
+                controlCode = parsedCode;
+            }
+
+            if (controlCode is 1u or 2u && IsProtectedEtwSessionName(rawInstance))
+            {
+                fields["tag"] = "protected_etw_stop";
+            }
+        }
+
+        // 24. Screen capture detection on BitBlt (SRCCOPY = 0x00CC0020 and desktop-scale >= 320x200).
         if (apiToken == "BitBlt")
         {
             if (summary.Contains("0x00CC0020", StringComparison.OrdinalIgnoreCase)
                 || summary.Contains("0xCC0020", StringComparison.OrdinalIgnoreCase)
                 || summary.Contains("SRCCOPY", StringComparison.OrdinalIgnoreCase))
             {
-                fields["tag"] = "screen_capture";
+                string? rawW = ExtractNamedArgValue(summary, "width=") ?? ExtractNamedArgValue(detail, "width=");
+                string? rawH = ExtractNamedArgValue(summary, "height=") ?? ExtractNamedArgValue(detail, "height=");
+                uint w = 0u;
+                uint h = 0u;
+                bool hasDimensions = TryParseUintToken(rawW, out w) && TryParseUintToken(rawH, out h);
+                if (!hasDimensions || (w >= 320u && h >= 200u))
+                {
+                    fields["tag"] = "screen_capture";
+                }
             }
         }
 
@@ -3615,6 +3746,14 @@ internal sealed class DetectionEventAdapter
                         && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
         }
 
+        if (path.Contains(@"\Vivaldi\", StringComparison.OrdinalIgnoreCase))
+        {
+            return s_vivaldiCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_vivaldiCanonicalRoots)
+                    || (normalizedImage.Contains(@"\AppData\Local\Vivaldi\Application\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
+        }
+
         if (path.Contains(@"\Mozilla\Firefox\", StringComparison.OrdinalIgnoreCase))
         {
             return s_firefoxCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_firefoxCanonicalRoots);
@@ -3707,9 +3846,24 @@ internal sealed class DetectionEventAdapter
             return false;
         }
 
-        if ((s_edgeCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_edgeCanonicalRoots))
-            || (s_chromeCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_chromeCanonicalRoots))
-            || (s_braveCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_braveCanonicalRoots))
+        if ((s_edgeCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_edgeCanonicalRoots)
+                    || ((normalizedImage.Contains(@"\AppData\Local\Microsoft\Edge\", StringComparison.OrdinalIgnoreCase)
+                            || normalizedImage.Contains(@"\AppData\Local\Microsoft\EdgeWebView\", StringComparison.OrdinalIgnoreCase)
+                            || normalizedImage.Contains(@"\AppData\Local\Microsoft\EdgeCore\", StringComparison.OrdinalIgnoreCase))
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
+            || (s_chromeCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_chromeCanonicalRoots)
+                    || (normalizedImage.Contains(@"\AppData\Local\Google\Chrome\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
+            || (s_braveCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_braveCanonicalRoots)
+                    || (normalizedImage.Contains(@"\AppData\Local\BraveSoftware\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
+            || (s_vivaldiCanonicalBinaries.Contains(leaf)
+                && (StartsWithAnyPrefix(normalizedImage, s_vivaldiCanonicalRoots)
+                    || (normalizedImage.Contains(@"\AppData\Local\Vivaldi\Application\", StringComparison.OrdinalIgnoreCase)
+                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
             || (s_operaCanonicalBinaries.Contains(leaf)
                 && (StartsWithAnyPrefix(normalizedImage, s_operaCanonicalRoots)
                     || (normalizedImage.Contains(@"\AppData\Local\Programs\Opera\", StringComparison.OrdinalIgnoreCase)
@@ -3723,7 +3877,9 @@ internal sealed class DetectionEventAdapter
             && (normalizedImage.StartsWith(@"C:\Program Files\", StringComparison.OrdinalIgnoreCase)
                 || normalizedImage.StartsWith(@"C:\Program Files (x86)\", StringComparison.OrdinalIgnoreCase)
                 || normalizedImage.StartsWith(@"C:\Windows\System32\", StringComparison.OrdinalIgnoreCase)
-                || (normalizedImage.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase)
+                || ((normalizedImage.Contains(@"\AppData\Local\Microsoft\OneDrive\", StringComparison.OrdinalIgnoreCase)
+                        || normalizedImage.Contains(@"\AppData\Local\Programs\Microsoft VS Code\", StringComparison.OrdinalIgnoreCase)
+                        || normalizedImage.Contains(@"\AppData\Local\Microsoft\WindowsApps\", StringComparison.OrdinalIgnoreCase))
                     && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false))))
         {
             return _isProcessConfirmedUntrustedOrMixedTrust?.Invoke(pid, startKey) != true;
@@ -4408,7 +4564,7 @@ internal sealed class DetectionEventAdapter
 
     private static bool IsPrivateRfc1918Ip(string? endpoint)
     {
-        if (string.IsNullOrWhiteSpace(endpoint) || !IPAddress.TryParse(endpoint, out IPAddress? ip))
+        if (string.IsNullOrWhiteSpace(endpoint) || !IPAddress.TryParse(endpoint.Trim('[', ']'), out IPAddress? ip))
         {
             return false;
         }
@@ -4416,6 +4572,30 @@ internal sealed class DetectionEventAdapter
         if (ip.IsIPv4MappedToIPv6)
         {
             ip = ip.MapToIPv4();
+        }
+
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            if (IPAddress.IsLoopback(ip)
+                || ip.Equals(IPAddress.IPv6Any)
+                || ip.IsIPv6LinkLocal
+                || ip.IsIPv6SiteLocal
+                || ip.IsIPv6Multicast)
+            {
+                return true;
+            }
+
+            Span<byte> b6 = stackalloc byte[16];
+            if (ip.TryWriteBytes(b6, out _))
+            {
+                // IPv6 Unique Local Address (fc00::/7)
+                if ((b6[0] & 0xFE) == 0xFC)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         if (ip.AddressFamily != AddressFamily.InterNetwork)
@@ -4429,9 +4609,20 @@ internal sealed class DetectionEventAdapter
             return false;
         }
 
+        // Preserve cloud IMDS 169.254.169.254 as non-private so IMDS probes are never masked.
+        if (b[0] == 169 && b[1] == 254 && b[2] == 169 && b[3] == 254)
+        {
+            return false;
+        }
+
         return b[0] == 10
+            || b[0] == 127
+            || b[0] == 0
+            || (b[0] == 100 && b[1] is >= 64 and <= 127)
+            || (b[0] == 169 && b[1] == 254)
             || (b[0] == 172 && b[1] is >= 16 and <= 31)
-            || (b[0] == 192 && b[1] == 168);
+            || (b[0] == 192 && b[1] == 168)
+            || b[0] >= 224;
     }
 
     private static string SanitizeApiIdentifier(string? raw)
@@ -4950,7 +5141,10 @@ internal sealed class DetectionEventAdapter
 
                 if (ev.Kind == TelemetryStructuredEtwKind.ProcessAccess)
                 {
-                    fields["accessMask"] = FormatProcessAccessMask(ev.Flags);
+                    bool isThreadAccess = string.Equals(fields["action"], "OpenThread", StringComparison.OrdinalIgnoreCase);
+                    fields["accessMask"] = isThreadAccess
+                        ? FormatThreadAccessMask(ev.Flags)
+                        : FormatProcessAccessMask(ev.Flags);
                     if (cleanDetail.Contains("ReturnCode=0x00000000", StringComparison.OrdinalIgnoreCase))
                     {
                         fields["outcome"] = "success";
@@ -4960,12 +5154,14 @@ internal sealed class DetectionEventAdapter
                         fields["outcome"] = "failure";
                     }
 
-                    // ETW-Only mode container taint: OpenProcess/OpenThread with VM_WRITE/CREATE_THREAD/ALL_ACCESS
-                    // targeting a container from a different cluster.
-                    const uint InjectionAccessBits = 0x0002u | 0x0020u; // PROCESS_CREATE_THREAD | PROCESS_VM_WRITE
+                    // ETW-Only mode container taint: OpenProcess (VM_WRITE/CREATE_THREAD/ALL_ACCESS)
+                    // or OpenThread (SUSPEND_RESUME/SET_CONTEXT/ALL_ACCESS) targeting another cluster.
+                    bool hasInjectionAccess = isThreadAccess
+                        ? ((ev.Flags & (0x0002u | 0x0010u)) != 0u || (ev.Flags & 0x001FFFFFu) == 0x001FFFFFu)
+                        : ((ev.Flags & (0x0002u | 0x0020u)) != 0u || (ev.Flags & 0x001F0FFFu) == 0x001F0FFFu);
                     if (ev.TargetProcessId > 4
                         && ev.TargetProcessId != pid
-                        && ((ev.Flags & InjectionAccessBits) != 0u || (ev.Flags & 0x001F0FFFu) == 0x001F0FFFu))
+                        && hasInjectionAccess)
                     {
                         RecordTaintedContainerEdge(
                             injectorPid: pid,
@@ -5299,10 +5495,11 @@ internal sealed class DetectionEventAdapter
             content,
             "DownloadString", "DownloadData", "DownloadFile", "Invoke-WebRequest", "Invoke-RestMethod",
             "Net.WebClient", "Start-BitsTransfer", "MSXML2.XMLHTTP", "WinHttp.WinHttpRequest", "URLDownloadToFile");
-        bool hasExec = ContainsAny(
-            content,
-            "IEX", "Invoke-Expression", "Start-Process", "scriptblock::Create",
-            "ADODB.Stream", "WScript.Shell", "Shell.Application", "eval(", "Execute(");
+        bool hasExec = ContainsAsciiWord(content, "IEX")
+            || ContainsAny(
+                content,
+                "Invoke-Expression", "Start-Process", "scriptblock::Create",
+                "ADODB.Stream", "WScript.Shell", "Shell.Application", "eval(", "Execute(");
         if (hasDownloader && hasExec)
         {
             AddTag(tags, "download_cradle");
@@ -5314,7 +5511,9 @@ internal sealed class DetectionEventAdapter
             AddTag(tags, "amsi_bypass");
         }
 
-        if (ContainsAny(content, "EtwEventWrite", "PSEtwLogProvider", "m_enabled", "cachedGroupPolicySettings", "NtTraceEvent"))
+        if (ContainsAny(content, "EtwEventWrite", "cachedGroupPolicySettings", "NtTraceEvent")
+            || (content.Contains("PSEtwLogProvider", StringComparison.OrdinalIgnoreCase)
+                && content.Contains("m_enabled", StringComparison.OrdinalIgnoreCase)))
         {
             AddTag(tags, "etw_bypass");
         }
@@ -5344,12 +5543,19 @@ internal sealed class DetectionEventAdapter
         }
 
         // 7. Reflection / Add-Type & shellcode allocation
-        if (ContainsAny(content, "Reflection.Assembly]::Load", "GetDelegateForFunctionPointer", "Add-Type", "DllImport", "Assembly.Load", "System.Reflection"))
+        bool hasShellcodeAllocApi = ContainsAny(
+            content,
+            "VirtualAlloc", "VirtualProtect", "WriteProcessMemory", "CreateRemoteThread",
+            "QueueUserAPC", "RtlMoveMemory", "NtAllocateVirtualMemory");
+        if (ContainsAny(content, "Reflection.Assembly]::Load", "Assembly]::LoadWithPartialName")
+            || (content.Contains("GetDelegateForFunctionPointer", StringComparison.OrdinalIgnoreCase)
+                && (hasShellcodeAllocApi || ContainsAny(content, "Marshal]::Copy", "Marshal.Copy")))
+            || (content.Contains("Add-Type", StringComparison.OrdinalIgnoreCase) && hasShellcodeAllocApi))
         {
             AddTag(tags, "reflective_load");
         }
 
-        if (ContainsAny(content, "VirtualAlloc", "VirtualProtect", "WriteProcessMemory", "CreateRemoteThread", "QueueUserAPC", "RtlMoveMemory"))
+        if (hasShellcodeAllocApi)
         {
             AddTag(tags, "shellcode_alloc");
         }
@@ -6089,6 +6295,153 @@ internal sealed class DetectionEventAdapter
             {
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    private static string FormatThreadAccessMask(uint mask)
+    {
+        var sb = new StringBuilder(96);
+        sb.AppendFormat(CultureInfo.InvariantCulture, "0x{0:X}", mask);
+        if ((mask & 0x001FFFFFu) == 0x001FFFFFu || (mask & 0x10000000u) != 0u)
+        {
+            sb.Append("|THREAD_ALL_ACCESS");
+        }
+
+        if ((mask & 0x0002u) != 0u)
+        {
+            sb.Append("|THREAD_SUSPEND_RESUME");
+        }
+
+        if ((mask & 0x0008u) != 0u)
+        {
+            sb.Append("|THREAD_GET_CONTEXT");
+        }
+
+        if ((mask & 0x0010u) != 0u)
+        {
+            sb.Append("|THREAD_SET_CONTEXT");
+        }
+
+        if ((mask & 0x0020u) != 0u)
+        {
+            sb.Append("|THREAD_SET_INFORMATION");
+        }
+
+        if ((mask & 0x0040u) != 0u)
+        {
+            sb.Append("|THREAD_QUERY_INFORMATION");
+        }
+
+        if ((mask & 0x0100u) != 0u)
+        {
+            sb.Append("|THREAD_IMPERSONATE");
+        }
+
+        if ((mask & 0x0200u) != 0u)
+        {
+            sb.Append("|THREAD_DIRECT_IMPERSONATION");
+        }
+
+        if ((mask & 0x0001u) != 0u)
+        {
+            sb.Append("|THREAD_TERMINATE");
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool TryParseUintToken(string? raw, out uint value)
+    {
+        value = 0u;
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return false;
+        }
+
+        string trimmed = raw.Trim();
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            return uint.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+        }
+
+        return uint.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static bool IsExactStatusSuccess(string? returnStatus)
+    {
+        if (string.IsNullOrWhiteSpace(returnStatus))
+        {
+            return false;
+        }
+
+        string trimmed = returnStatus.Trim();
+        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            return uint.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint code)
+                && code == 0u;
+        }
+
+        return uint.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out uint decCode)
+            && decCode == 0u;
+    }
+
+    private static bool IsSamOrSecurityHiveKeyPath(string? rawKey)
+    {
+        if (string.IsNullOrWhiteSpace(rawKey))
+        {
+            return false;
+        }
+
+        string norm = rawKey.Trim().Trim('"').Replace('/', '\\');
+        static bool StartsWithAnchoredRoot(string value, string root) =>
+            value.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+            && (value.Length == root.Length || value[root.Length] == '\\');
+
+        return StartsWithAnchoredRoot(norm, @"\REGISTRY\MACHINE\SAM")
+            || StartsWithAnchoredRoot(norm, @"\REGISTRY\MACHINE\SECURITY")
+            || StartsWithAnchoredRoot(norm, @"HKLM\SAM")
+            || StartsWithAnchoredRoot(norm, @"HKLM\SECURITY")
+            || StartsWithAnchoredRoot(norm, @"HKEY_LOCAL_MACHINE\SAM")
+            || StartsWithAnchoredRoot(norm, @"HKEY_LOCAL_MACHINE\SECURITY")
+            || StartsWithAnchoredRoot(norm, @"SECURITY\Policy\Secrets")
+            || StartsWithAnchoredRoot(norm, @"SAM\SAM");
+    }
+
+    private static bool IsProtectedEtwSessionName(string? rawSessionName)
+    {
+        if (string.IsNullOrWhiteSpace(rawSessionName))
+        {
+            return false;
+        }
+
+        string trimmed = rawSessionName.Trim().Trim('"');
+        return string.Equals(trimmed, "EventLog-Security", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "EventLog-System", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "EventLog-Application", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "NT Kernel Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Circular Kernel Context Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Microsoft-Windows-Threat-Intelligence", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "DiagLog", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Defender", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Sandvisor", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ContainsAsciiWord(string text, string word)
+    {
+        int idx = 0;
+        while ((idx = text.IndexOf(word, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            bool leftOk = idx == 0 || (!char.IsAsciiLetterOrDigit(text[idx - 1]) && text[idx - 1] != '_');
+            int end = idx + word.Length;
+            bool rightOk = end >= text.Length || (!char.IsAsciiLetterOrDigit(text[end]) && text[end] != '_');
+            if (leftOk && rightOk)
+            {
+                return true;
+            }
+
+            idx = end;
         }
 
         return false;

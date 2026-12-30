@@ -256,14 +256,9 @@ internal sealed partial class SandboxDetectionPipeline
                     or ImageSignatureTrustTier.Tampered
                     or ImageSignatureTrustTier.Revoked);
 
+        bool isUnbackedMemoryExecution = match.RuleId.Contains("Unbacked", StringComparison.OrdinalIgnoreCase);
         bool isRedline = coreLayer != CoreAstaRuleLayer.Custom
-            && (match.CatalogEntry.IsRedline
-                || TrustDampingPolicy.IsRedlineBehavior(
-                    match.RuleId,
-                    match.GroupKey,
-                    juliusFinding.AttckIds,
-                    juliusFinding.MaliciousAxes,
-                    isUnbackedMemoryExecution: match.RuleId.Contains("Unbacked", StringComparison.OrdinalIgnoreCase)));
+            && (isUnbackedMemoryExecution || match.CatalogEntry.IsRedline);
 
         return juliusFinding with
         {
@@ -292,20 +287,18 @@ internal sealed partial class SandboxDetectionPipeline
         StaticCapabilityBits bits = trust.StaticCapabilityBits | (profile?.CapabilityBits ?? StaticCapabilityBits.None);
         StaticStructuralAnomalies flags = trust.StaticStructuralFlags | (profile?.StructuralFlags ?? StaticStructuralAnomalies.None);
 
-        bool hasHighSpecificity = (profile?.HasHighSpecificityMaliciousPrimitive ?? false)
-            || (flags & (StaticStructuralAnomalies.Tier2PebAccess
-                | StaticStructuralAnomalies.Tier2DirectSyscall
-                | StaticStructuralAnomalies.Tier2ApiHashLoop
-                | StaticStructuralAnomalies.Tier2NzxorLoop
-                | StaticStructuralAnomalies.Tier2StackStrings
-                | StaticStructuralAnomalies.ScriptAmsiOrEtwBypass)) != 0
-            || (flags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
-                == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow)
-            || (bits & (StaticCapabilityBits.ProcessInjection
-                | StaticCapabilityBits.LsassAccess
-                | StaticCapabilityBits.ShadowCopyInhibit
-                | StaticCapabilityBits.AntiDebugOrAntiVm
-                | StaticCapabilityBits.ScriptAmsiOrEtwBypass)) != 0;
+        bool hasHighSpecificity = profile is not null
+            ? profile.HasHighSpecificityMaliciousPrimitive
+            : ((flags & (StaticStructuralAnomalies.Tier2PebAccess
+                    | StaticStructuralAnomalies.Tier2DirectSyscall
+                    | StaticStructuralAnomalies.Tier2ApiHashLoop
+                    | StaticStructuralAnomalies.Tier2NzxorLoop
+                    | StaticStructuralAnomalies.Tier2StackStrings
+                    | StaticStructuralAnomalies.ScriptAmsiOrEtwBypass)) != 0
+                || (flags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
+                    == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow)
+                || (bits & (StaticCapabilityBits.ShadowCopyInhibit
+                    | StaticCapabilityBits.ScriptAmsiOrEtwBypass)) != 0);
 
         if (!hasHighSpecificity)
         {

@@ -1076,10 +1076,7 @@ public static partial class NonPeStaticAnalyzer
         {
             if (ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.PdfJavaScript)
                 || ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.PdfJsShort)
-                || ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.PdfOpenAction)
-                || ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.PdfAdditionalAction)
-                || ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.PdfLaunch)
-                || ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.PdfEmbeddedFile))
+                || ByteAhoCorasickMatcher.IsRuleMatched(magicBits, (int)NonPeTokenId.PdfLaunch))
             {
                 evidence.StructuralFlags |= StaticStructuralAnomalies.PdfJsOrLaunchAction;
             }

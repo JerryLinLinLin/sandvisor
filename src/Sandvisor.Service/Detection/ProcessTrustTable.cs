@@ -389,10 +389,9 @@ internal static class TrustDampingPolicy
         }
 
         if (RuleCatalogMetadata.TryGet(ruleId, out RuleCatalogEntry? catalogEntry)
-            && catalogEntry is not null
-            && catalogEntry.IsRedline)
+            && catalogEntry is not null)
         {
-            return true;
+            return catalogEntry.IsRedline;
         }
 
         if ((!string.IsNullOrWhiteSpace(ruleId) && ruleId.StartsWith("HostSignature.", StringComparison.OrdinalIgnoreCase))

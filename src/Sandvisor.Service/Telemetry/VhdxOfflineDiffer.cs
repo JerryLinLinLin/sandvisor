@@ -1045,24 +1045,31 @@ internal sealed class VhdxOfflineDiffer
                         && !isSparse
                         && (IsSignablePeExtension(extension) || isPeHeader)
                         && fileInfo.Length >= 0
-                        && fileInfo.Length <= MaxHashFileBytes
-                        && inspectedSignatureFiles < MaxOfflineSignatureFiles
-                        && totalSignatureBytes + fileInfo.Length <= MaxOfflineSignatureTotalBytes)
+                        && fileInfo.Length <= MaxHashFileBytes)
                     {
-                        inspectedSignatureFiles++;
-                        totalSignatureBytes += fileInfo.Length;
-                        try
+                        if (inspectedSignatureFiles < MaxOfflineSignatureFiles
+                            && totalSignatureBytes + fileInfo.Length <= MaxOfflineSignatureTotalBytes)
                         {
-                            OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(fileInfo.FullName);
-                            if (sig is not null)
+                            inspectedSignatureFiles++;
+                            totalSignatureBytes += fileInfo.Length;
+                            try
                             {
-                                fileSignature = sig;
-                                signaturesByPath[guestPath] = sig;
+                                OfflineDiskSignatureSnapshot? sig = offlineSignatureInspector(fileInfo.FullName);
+                                if (sig is not null)
+                                {
+                                    fileSignature = sig;
+                                    signaturesByPath[guestPath] = sig;
+                                }
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+                            {
+                                // Keep offline diff resilient when signature verification cannot inspect a locked or malformed file.
                             }
                         }
-                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+                        else
                         {
-                            // Keep offline diff resilient when signature verification cannot inspect a locked or malformed file.
+                            fileSignature = new OfflineDiskSignatureSnapshot("SkippedBudget", SignatureValid: false, Signer: null);
+                            signaturesByPath[guestPath] = fileSignature;
                         }
                     }
 
@@ -1136,6 +1143,61 @@ internal sealed class VhdxOfflineDiffer
             // Bound offline diff runtime on pathological guest directory trees and return events collected so far.
         }
 
+        // Detect deleted baseline user documents so host-verified mass document deletion rules fire reliably.
+        if (templateFiles is not null && !scanToken.IsCancellationRequested && results.Count < MaxFileEvents)
+        {
+            DateTimeOffset deletedTimestamp = DateTimeOffset.UtcNow;
+            foreach ((string baseGuestPath, BaselineFileEntry baseEntry) in templateFiles)
+            {
+                if (scanToken.IsCancellationRequested || results.Count >= MaxFileEvents)
+                {
+                    break;
+                }
+
+                if (fileDiffsByPath.ContainsKey(baseGuestPath)
+                    || !IsDeletedUserDocumentCandidatePath(baseGuestPath))
+                {
+                    continue;
+                }
+
+                string relPath = baseGuestPath.Length > 3 && baseGuestPath[1] == ':' && baseGuestPath[2] == '\\'
+                    ? baseGuestPath[3..]
+                    : baseGuestPath.TrimStart('\\');
+                if (relPath.Length == 0 || ContainsReparsePointInRelativePath(activeRootDir, relPath))
+                {
+                    continue;
+                }
+
+                string activeFullPath = Path.Combine(activeRootDir, relPath);
+                if (File.Exists(activeFullPath))
+                {
+                    continue;
+                }
+
+                fileDiffsByPath[baseGuestPath] = new OfflineDiskFileDiff(
+                    Path: baseGuestPath,
+                    Action: "Deleted",
+                    SizeBytes: baseEntry.SizeBytes,
+                    Sha256: null,
+                    ShannonEntropy: null,
+                    DocumentHeaderLost: false,
+                    IsPeHeader: false,
+                    IsSystemVersionDowngrade: false);
+
+                results.Add(new TelemetryFileEvent(
+                    Sequence: ++sequence,
+                    TimestampUtc: deletedTimestamp,
+                    Action: "Deleted",
+                    Path: baseGuestPath,
+                    ProcessName: null,
+                    ProcessId: 0,
+                    SizeBytes: baseEntry.SizeBytes,
+                    Sha256: null,
+                    CanExtract: false,
+                    Source: TelemetrySource.DiskDiff));
+            }
+        }
+
         return new DiffFilesOutput(
             results,
             entropiesByPath,
@@ -1145,6 +1207,43 @@ internal sealed class VhdxOfflineDiffer
             systemVersionDowngradePaths,
             staticProfilesByPath,
             fileDiffsByPath);
+    }
+
+    private static bool IsDeletedUserDocumentCandidatePath(string guestPath)
+    {
+        if (string.IsNullOrWhiteSpace(guestPath)
+            || !guestPath.StartsWith(@"C:\Users\", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool inUserDocFolder = guestPath.Contains(@"\Desktop\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\Documents\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\Downloads\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\OneDrive\", StringComparison.OrdinalIgnoreCase)
+            || guestPath.Contains(@"\Pictures\", StringComparison.OrdinalIgnoreCase);
+        if (!inUserDocFolder)
+        {
+            return false;
+        }
+
+        string ext = Path.GetExtension(guestPath);
+        return ext.Equals(".csv", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".db", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".doc", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".odt", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".ppt", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".rtf", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".sql", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".zip", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool EnumerateTargetFiles(

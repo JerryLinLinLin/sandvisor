@@ -1853,8 +1853,12 @@ static ULONG WINAPI HookControlTraceW(_In_ ULONG64 trace_handle, _In_opt_ LPCWST
     }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiControlTraceW, kSvApiCatService, 0u, (int32_t)res, &caller,
-                            (uint64_t)control_code, inst, ilen, NULL, 0u, NULL, 0u);
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddUtf8(&tlv, 0u, inst, ilen);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)control_code);
+    SvHookPublishTlvWithCaller(kSvApiControlTraceW, kSvApiCatService, 0u, (int32_t)res, &caller,
+                               (uint64_t)control_code, &tlv);
     if (control_code == 1u) {  // EVENT_TRACE_CONTROL_STOP
       (void)SvRingPublishSecuritySignal(kSvSignalEtwSessionTamper, kSvSeverityCritical, 95u,
                                         caller.trust_tier, caller.caller_rva,
@@ -2030,15 +2034,19 @@ static BOOL WINAPI HookCreateProcessAsUserW(
                        creation_flags, env, current_dir, si, pi);
 
   uint32_t slot = 0u;
-  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
-    char app[160] = {0};
-    char cmd[224] = {0};
-    const uint16_t alen = SvHookReadWideToUtf8((const uint16_t*)app_name, app, sizeof(app), NULL);
-    const uint16_t clen = SvHookReadWideToUtf8((const uint16_t*)cmd_line, cmd, sizeof(cmd), NULL);
-    SvCallerInfo caller = {0};
-    SvClassifyCallerAddress(ret_addr, &caller);
-    SvHookPublishWithCaller(kSvApiCreateProcessAsUserW, kSvApiCatService, 0u, ok ? 1 : 0, &caller,
-                            (uint64_t)creation_flags, app, alen, cmd, clen, NULL, 0u);
+  if (token != NULL && SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    if (!SvHookIsSandboxDowngradeToken(token)) {
+      char app[160] = {0};
+      char cmd[224] = {0};
+      const uint16_t alen =
+          SvHookReadWideToUtf8((const uint16_t*)app_name, app, sizeof(app), NULL);
+      const uint16_t clen =
+          SvHookReadWideToUtf8((const uint16_t*)cmd_line, cmd, sizeof(cmd), NULL);
+      SvCallerInfo caller = {0};
+      SvClassifyCallerAddress(ret_addr, &caller);
+      SvHookPublishWithCaller(kSvApiCreateProcessAsUserW, kSvApiCatService, 0u, ok ? 1 : 0, &caller,
+                              (uint64_t)creation_flags, app, alen, cmd, clen, NULL, 0u);
+    }
     SvReentrancyLeave(slot);
   }
   return ok;

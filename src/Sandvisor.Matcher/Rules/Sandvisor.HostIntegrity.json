@@ -69,7 +69,15 @@
       "xpi",
       "xz",
       "zip",
-      "zst"
+      "zst",
+      "asar",
+      "crdownload",
+      "idx",
+      "nupkg",
+      "pack",
+      "part",
+      "tmp",
+      "vsix"
     ],
     "ransomDocExts": [
       "csv",
@@ -359,64 +367,6 @@
         "isPrivateIp": "false"
       },
       "count": 3,
-      "withinSeconds": 60,
-      "distinctBy": "endpoint"
-    },
-    {
-      "id": "SV.Host.Network.WfpBlockedBurst",
-      "title": "Host-verified burst of WFP-blocked outbound connections",
-      "description": "Host WFP firewall intercepted a sustained burst of blocked outbound connection attempts across multiple endpoints.",
-      "group": "SV.Host.Network.Breach",
-      "groupTitle": "Host-verified network isolation and telemetry breach",
-      "severity": "malicious",
-      "enabled": true,
-      "role": "observation",
-      "trust": "host_verified",
-      "primaryTactic": "Command and Control",
-      "attackIds": [
-        "T1071",
-        "T1048"
-      ],
-      "radarAxes": [
-        {
-          "axis": "backdoor",
-          "points": 75,
-          "isStrong": true,
-          "isPrimary": true,
-          "isBenign": false,
-          "featureId": "backdoor.host_wfp_burst"
-        },
-        {
-          "axis": "stealer",
-          "points": 65,
-          "isStrong": true,
-          "isPrimary": false,
-          "isBenign": false,
-          "featureId": "stealer.host_wfp_burst"
-        }
-      ],
-      "baseWeight": 50.0,
-      "hardCeiling": 30,
-      "isRedline": true,
-      "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
-      "event": "network.observe",
-      "where": {
-        "all": [
-          {
-            "field": "trustLevel",
-            "op": "equals",
-            "value": "HostVerified"
-          },
-          {
-            "field": "blocked",
-            "op": "equals",
-            "value": "true"
-          }
-        ]
-      },
-      "count": 5,
       "withinSeconds": 60,
       "distinctBy": "endpoint"
     },
@@ -899,9 +849,21 @@
         ]
       },
       "except": {
-        "field": "extension",
-        "op": "equals",
-        "list": "compressedAndBinaryExts"
+        "any": [
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "compressedAndBinaryExts"
+          },
+          {
+            "field": "path",
+            "op": "contains",
+            "value": [
+              "\\.git\\",
+              "\\node_modules\\"
+            ]
+          }
+        ]
       },
       "count": 10,
       "withinSeconds": 86400,
@@ -1172,21 +1134,66 @@
         ]
       },
       "except": {
-        "all": [
+        "any": [
           {
-            "field": "action",
-            "op": "equals",
-            "value": "Created"
+            "all": [
+              {
+                "field": "signatureValid",
+                "op": "equals",
+                "value": "true"
+              },
+              {
+                "field": "signer",
+                "op": "contains",
+                "value": "Microsoft"
+              },
+              {
+                "not": {
+                  "all": [
+                    {
+                      "field": "action",
+                      "op": "equals",
+                      "value": "Modified"
+                    },
+                    {
+                      "field": "fileName",
+                      "op": "equals",
+                      "value": [
+                        "atbroker.exe",
+                        "displayswitch.exe",
+                        "magnify.exe",
+                        "narrator.exe",
+                        "osk.exe",
+                        "sethc.exe",
+                        "utilman.exe"
+                      ]
+                    }
+                  ]
+                }
+              }
+            ]
           },
           {
-            "field": "signatureValid",
-            "op": "equals",
-            "value": "true"
+            "all": [
+              {
+                "field": "path",
+                "op": "windowsPath",
+                "value": "?:\\Windows\\System32\\drivers\\**\\*.sys"
+              },
+              {
+                "field": "signatureValid",
+                "op": "equals",
+                "value": "true"
+              }
+            ]
           },
           {
-            "field": "signer",
-            "op": "contains",
-            "value": "Microsoft"
+            "field": "signatureStatus",
+            "op": "equals",
+            "value": [
+              "SkippedBudget",
+              "Unverified"
+            ]
           }
         ]
       }
@@ -1353,14 +1360,60 @@
             "value": "HostVerified"
           },
           {
-            "field": "key",
-            "op": "contains",
+            "any": [
+              {
+                "field": "key",
+                "op": "contains",
+                "value": [
+                  "\\Control\\Lsa",
+                  "\\Control\\SafeBoot",
+                  "\\Image File Execution Options\\",
+                  "\\CurrentVersion\\Winlogon"
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "endsWith",
+                    "value": "\\CurrentVersion\\Windows"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": [
+                      "AppInit_DLLs",
+                      "LoadAppInit_DLLs"
+                    ]
+                  },
+                  {
+                    "field": "data",
+                    "op": "notEmpty"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "except": {
+        "all": [
+          {
+            "field": "value",
+            "op": "equals",
             "value": [
-              "\\Control\\Lsa",
-              "\\Control\\SafeBoot",
-              "\\Image File Execution Options\\",
-              "\\Winlogon\\",
-              "\\Windows\\AppInit_DLLs"
+              "AppInit_DLLs",
+              "LoadAppInit_DLLs"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "value": [
+              "0",
+              "0x0",
+              "0x00000000",
+              "0x00000000 (0)"
             ]
           }
         ]
@@ -1499,13 +1552,36 @@
                     "value": [
                       "bat",
                       "cmd",
-                      "exe",
                       "hta",
                       "js",
                       "ps1",
-                      "scr",
                       "vbs"
                     ]
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "path",
+                    "op": "windowsPath",
+                    "value": [
+                      "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+                      "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*"
+                    ]
+                  },
+                  {
+                    "field": "extension",
+                    "op": "equals",
+                    "value": [
+                      "exe",
+                      "scr"
+                    ]
+                  },
+                  {
+                    "field": "signatureValid",
+                    "op": "equals",
+                    "value": "false"
                   }
                 ]
               },
@@ -1516,6 +1592,15 @@
               }
             ]
           }
+        ]
+      },
+      "except": {
+        "field": "path",
+        "op": "windowsPath",
+        "value": [
+          "?:\\Windows\\System32\\Tasks\\Microsoft\\Windows\\**\\*",
+          "?:\\Windows\\System32\\Tasks\\Microsoft\\Office\\**\\*",
+          "?:\\Windows\\System32\\Tasks\\MicrosoftEdgeUpdateTask*"
         ]
       }
     },
@@ -1742,7 +1827,8 @@
               "HashMismatch",
               "InvalidSignature",
               "Revoked",
-              "Tampered"
+              "Tampered",
+              "UntrustedRoot"
             ]
           }
         ]

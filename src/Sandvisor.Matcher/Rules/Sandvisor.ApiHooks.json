@@ -15,17 +15,13 @@
       "wps.exe"
     ],
     "officeSuspiciousDlls": [
-      "amsi.dll",
       "clr.dll",
       "jscript.dll",
       "jscript9.dll",
       "mscoree.dll",
       "scrobj.dll",
-      "urlmon.dll",
       "vbe7.dll",
       "vbscript.dll",
-      "winhttp.dll",
-      "wininet.dll",
       "wmiutils.dll"
     ],
     "remoteInjectApis": [
@@ -920,7 +916,8 @@
         "trust": [
           "app",
           "other"
-        ]
+        ],
+        "tag": "protected_etw_stop"
       }
     },
     {
@@ -1221,14 +1218,12 @@
       "maliciousContext": "Credential dumpers invoke LSASS process opens, memory reads, MiniDumpWriteDump, or SeDebugPrivilege escalation to extract account secrets.",
       "event": "api.call",
       "where": {
-        "api": [
-          "LookupPrivilegeValueW",
-          "NtAdjustPrivilegesToken"
-        ],
+        "api": "NtAdjustPrivilegesToken",
         "trust": [
           "app",
           "other"
         ],
+        "tag": "priv_enabled",
         "privilegeName": [
           "SeBackupPrivilege",
           "SeDebugPrivilege",
@@ -1323,7 +1318,25 @@
         ]
       },
       "count": 15,
-      "withinSeconds": 30
+      "withinSeconds": 30,
+      "except": {
+        "process": [
+          "brave.exe",
+          "chrome.exe",
+          "code.exe",
+          "dotnet.exe",
+          "firefox.exe",
+          "git-credential-manager.exe",
+          "msedge.exe",
+          "msedgewebview2.exe",
+          "onedrive.exe",
+          "opera.exe",
+          "outlook.exe",
+          "teams.exe",
+          "vivaldi.exe",
+          "winget.exe"
+        ]
+      }
     },
     {
       "id": "SV.Hook.Creds.VaultEnumApi",
@@ -1543,6 +1556,12 @@
           "WH_JOURNALRECORD",
           "WH_KEYBOARD",
           "WH_KEYBOARD_LL"
+        ],
+        "isGlobal": "true",
+        "outcome": "success",
+        "trust": [
+          "app",
+          "other"
         ]
       }
     },
@@ -1788,37 +1807,24 @@
           "event": "api.call",
           "where": {
             "api": [
-              "AddVectoredExceptionHandler",
+              "NtSetContextThread",
               "RtlAddVectoredExceptionHandler"
+            ],
+            "trust": [
+              "app",
+              "other"
             ]
           }
         },
         {
-          "anyOf": [
-            {
-              "event": "api.signal",
-              "where": {
-                "api": [
-                  "AmsiTampered",
-                  "EtwEventWritePatched",
-                  "HookTamperedOrUnhooked"
-                ]
-              }
-            },
-            {
-              "event": "api.call",
-              "where": {
-                "api": [
-                  "NtContinue",
-                  "NtContinueEx",
-                  "NtSetContextThread",
-                  "RtlWow64SetThreadContext",
-                  "SetThreadContext"
-                ],
-                "tag": "hwbp_debug_reg"
-              }
-            }
-          ]
+          "event": "api.signal",
+          "where": {
+            "api": [
+              "AmsiTampered",
+              "EtwTampered",
+              "HardwareBreakpointTamper"
+            ]
+          }
         }
       ],
       "withinSeconds": 30
@@ -2011,7 +2017,8 @@
           "app",
           "other"
         ],
-        "isRemote": "true"
+        "isRemote": "true",
+        "tag": "exec_section_map"
       }
     },
     {
@@ -2095,7 +2102,6 @@
       "event": "api.call",
       "where": {
         "api": [
-          "DuplicateTokenEx",
           "ImpersonateLoggedOnUser",
           "NtDuplicateToken",
           "SetThreadToken"
@@ -2140,11 +2146,7 @@
         {
           "event": "api.call",
           "where": {
-            "api": [
-              "ConnectNamedPipe",
-              "CreateNamedPipeW",
-              "NtCreateNamedPipeFile"
-            ],
+            "api": "NtCreateNamedPipeFile",
             "trust": [
               "app",
               "other"
@@ -2152,19 +2154,33 @@
           }
         },
         {
-          "event": "api.call",
-          "where": {
-            "api": [
-              "ImpersonateLoggedOnUser",
-              "ImpersonateNamedPipeClient",
-              "NtDuplicateToken",
-              "SetThreadToken"
-            ],
-            "trust": [
-              "app",
-              "other"
-            ]
-          }
+          "anyOf": [
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "ImpersonateLoggedOnUser",
+                  "NtDuplicateToken",
+                  "SetThreadToken"
+                ],
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": "NtFsControlFile",
+                "tag": "pipe_impersonate",
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            }
+          ]
         }
       ],
       "withinSeconds": 30
@@ -2394,10 +2410,7 @@
       "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
       "event": "api.call",
       "where": {
-        "api": [
-          "ChangeServiceConfigA",
-          "CreateServiceA"
-        ],
+        "api": "CreateServiceA",
         "trust": [
           "app",
           "other"
@@ -2500,6 +2513,14 @@
           "app",
           "other"
         ]
+      },
+      "except": {
+        "process": [
+          "msiexec.exe",
+          "setup.exe",
+          "tiworker.exe",
+          "trustedinstaller.exe"
+        ]
       }
     },
     {
@@ -2543,21 +2564,19 @@
       "maliciousContext": "Malware uses legacy ANSI service APIs, C2 named pipe servers, elevated COM monikers, and in-process WbemExecMethod calls to persist or escalate.",
       "event": "api.call",
       "where": {
-        "api": [
-          "CallNamedPipeW",
-          "ConnectNamedPipe",
-          "CreateNamedPipeW",
-          "NtCreateNamedPipeFile"
+        "api": "NtCreateNamedPipeFile",
+        "trust": [
+          "app",
+          "other"
         ],
         "pipeName|contains": [
           "MSSE-",
           "msagent_",
-          "psexec",
-          "postex_",
-          "status_",
-          "winreg_c2",
           "paexec",
-          "remcom"
+          "postex_",
+          "psexec",
+          "remcom",
+          "status_"
         ]
       }
     },
@@ -2890,9 +2909,7 @@
       "event": "api.call",
       "where": {
         "api": [
-          "HttpSendRequestA",
-          "InternetConnectA",
-          "InternetOpenUrlA",
+          "HttpOpenRequestW",
           "URLDownloadToFileA"
         ],
         "trust": [
@@ -3067,6 +3084,14 @@
           "event": "api.call",
           "where": {
             "api": "RmStartSession"
+          },
+          "except": {
+            "process": [
+              "msiexec.exe",
+              "setup.exe",
+              "tiworker.exe",
+              "trustedinstaller.exe"
+            ]
           }
         },
         {
@@ -3118,17 +3143,40 @@
       "maliciousContext": "Ransomware combines bulk symmetric encryption bursts, Restart Manager file unlocking, hidden/system attribute abuse, and rapid file deletions.",
       "event": "api.call",
       "where": {
-        "api": "SetFileAttributesW",
-        "trust": [
-          "app",
-          "other"
-        ],
-        "fileAttributes|contains": "HIDDEN",
-        "path|contains": [
-          "\\AppData\\",
-          "\\ProgramData\\",
-          "\\Temp\\",
-          "\\Users\\Public\\"
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "SetFileAttributesW"
+          },
+          {
+            "field": "trust",
+            "op": "equals",
+            "value": [
+              "app",
+              "other"
+            ]
+          },
+          {
+            "field": "fileAttributes",
+            "op": "contains",
+            "value": "HIDDEN"
+          },
+          {
+            "field": "fileAttributes",
+            "op": "contains",
+            "value": "SYSTEM"
+          },
+          {
+            "field": "path",
+            "op": "contains",
+            "value": [
+              "\\AppData\\",
+              "\\ProgramData\\",
+              "\\Temp\\",
+              "\\Users\\Public\\"
+            ]
+          }
         ]
       }
     },
@@ -3229,9 +3277,7 @@
             "op": "equals",
             "value": [
               "LdrLoadDll",
-              "LoadLibraryA",
-              "LoadLibraryExW",
-              "LoadLibraryW"
+              "LoadLibraryExW"
             ]
           },
           {

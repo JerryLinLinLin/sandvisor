@@ -35,32 +35,29 @@
       "cargo.exe",
       "cl.exe",
       "clang.exe",
-      "csc.exe",
       "gcc.exe",
       "go.exe",
       "javac.exe",
-      "rustc.exe",
-      "vbc.exe"
+      "rustc.exe"
     ],
     "devBuildTools": [
       "cmake.exe",
       "dotnet.exe",
       "gradle.exe",
-      "msbuild.exe",
-      "mvn.cmd",
+      "make.exe",
       "ninja.exe",
       "nmake.exe"
     ],
     "devPkgManagers": [
       "bun.exe",
       "conda.exe",
-      "npm.cmd",
       "nuget.exe",
       "pip.exe",
+      "pip3.exe",
       "pnpm.exe",
       "poetry.exe",
       "uv.exe",
-      "yarn.cmd"
+      "vcpkg.exe"
     ],
     "devIdes": [
       "code.exe",
@@ -520,10 +517,16 @@
       "maliciousContext": "Persistent malware may imitate installer registration to blend into normal system directories or service lists.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
-          "\\CurrentControlSet\\Control\\Print\\Monitors\\",
-          "\\CurrentControlSet\\Control\\Print\\Environments\\"
+        "key|contains": "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules"
+      },
+      "except": {
+        "process": [
+          "cmd.exe",
+          "cscript.exe",
+          "mshta.exe",
+          "powershell.exe",
+          "pwsh.exe",
+          "wscript.exe"
         ]
       }
     },
@@ -711,8 +714,8 @@
       "event": "process.start",
       "where": {
         "process": [
+          "appinstaller.exe",
           "choco.exe",
-          "scoop.cmd",
           "winget.exe",
           "windowspackagemanagerserver.exe"
         ]
@@ -966,7 +969,24 @@
       "maliciousContext": "Malicious browser extensions or hijacked browser processes can abuse trusted browser sessions if paired with abnormal child processes.",
       "event": "process.start",
       "where": {
-        "process": "msedgewebview2.exe"
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": "msedgewebview2.exe"
+          },
+          {
+            "field": "imagePath",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Program Files (x86)\\Microsoft\\EdgeWebView\\**\\msedgewebview2.exe",
+              "?:\\Program Files\\Microsoft\\EdgeWebView\\**\\msedgewebview2.exe",
+              "?:\\Program Files (x86)\\Microsoft\\EdgeCore\\**\\msedgewebview2.exe",
+              "?:\\Program Files\\Microsoft\\EdgeCore\\**\\msedgewebview2.exe",
+              "?:\\Users\\*\\AppData\\Local\\Microsoft\\EdgeWebView\\**\\msedgewebview2.exe"
+            ]
+          }
+        ]
       }
     },
     {
@@ -1098,8 +1118,7 @@
       "event": "registry.set",
       "where": {
         "key|contains": [
-          "\\Software\\Classes\\http\\shell\\open\\command",
-          "\\Software\\Classes\\https\\shell\\open\\command",
+          "\\Capabilities\\URLAssociations",
           "\\RegisteredApplications"
         ]
       }
@@ -1134,7 +1153,22 @@
       "maliciousContext": "Adware or MITM tools may alter browser proxy settings or register rogue handlers without user consent.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments"
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "msiexec.exe",
+              "svchost.exe",
+              "trustedinstaller.exe"
+            ]
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments"
+          }
+        ]
       }
     },
     {
@@ -1167,12 +1201,27 @@
       "maliciousContext": "Adware or MITM tools may alter browser proxy settings or register rogue handlers without user consent.",
       "event": "registry.set",
       "where": {
-        "key|endsWith": "\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-        "value": [
-          "AutoConfigURL",
-          "ProxyEnable",
-          "ProxyOverride",
-          "ProxyServer"
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": "\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "AutoConfigURL",
+              "ProxyEnable",
+              "ProxyOverride",
+              "ProxyServer"
+            ]
+          }
         ]
       }
     },
@@ -1206,11 +1255,27 @@
       "maliciousContext": "Adware or MITM tools may alter browser proxy settings or register rogue handlers without user consent.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
-          "\\Google\\Chrome\\NativeMessagingHosts\\",
-          "\\Microsoft\\Edge\\NativeMessagingHosts\\",
-          "\\Mozilla\\NativeMessagingHosts\\"
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "chrome.exe",
+              "firefox.exe",
+              "msedge.exe",
+              "msiexec.exe",
+              "setup.exe"
+            ]
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Google\\Chrome\\NativeMessagingHosts\\",
+              "\\Microsoft\\Edge\\NativeMessagingHosts\\",
+              "\\Mozilla\\NativeMessagingHosts\\"
+            ]
+          }
         ]
       }
     },
@@ -1498,7 +1563,22 @@
       "maliciousContext": "Adversaries can abuse profiler environment variables or script policy keys if paired with untrusted binaries.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\SOFTWARE\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\SOFTWARE\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "value": [
+              "AllSigned",
+              "RemoteSigned",
+              "Restricted"
+            ]
+          }
+        ]
       }
     },
     {
@@ -1959,8 +2039,9 @@
       },
       "except": {
         "path|contains": [
-          "\\Login Data",
+          "\\AppData\\Local\\Temp\\",
           "\\Local State",
+          "\\Login Data",
           "\\logins.json",
           "\\Microsoft\\Windows\\Start Menu\\"
         ]
@@ -2015,9 +2096,10 @@
       },
       "except": {
         "path|contains": [
-          "\\Login Data",
+          "\\AppData\\Local\\Temp\\",
           "\\Cookies",
-          "\\key4.db"
+          "\\key4.db",
+          "\\Login Data"
         ]
       }
     },
@@ -2253,12 +2335,26 @@
       "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
       "event": "process.start",
       "where": {
-        "process": [
-          "excel.exe",
-          "onenote.exe",
-          "outlook.exe",
-          "powerpnt.exe",
-          "winword.exe"
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "excel.exe",
+              "onenote.exe",
+              "outlook.exe",
+              "powerpnt.exe",
+              "winword.exe"
+            ]
+          },
+          {
+            "field": "imagePath",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Program Files\\Microsoft Office\\**\\*.exe",
+              "?:\\Program Files (x86)\\Microsoft Office\\**\\*.exe"
+            ]
+          }
         ]
       }
     },

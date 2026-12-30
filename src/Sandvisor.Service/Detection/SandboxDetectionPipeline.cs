@@ -1022,17 +1022,20 @@ internal sealed partial class SandboxDetectionPipeline
 
         int? effectivePreLowest = preTargetLowestSafetyScore;
         double? effectivePreLowestElapsed = preTargetLowestElapsedSec;
-        if (!effectivePreLowest.HasValue)
+        bool? effectivePreIrreversibleRedPeakHit = targetSliceIndex <= 0 ? false : null;
+        if (!effectivePreLowest.HasValue || !effectivePreIrreversibleRedPeakHit.HasValue)
         {
             if (targetSliceIndex <= 0)
             {
-                effectivePreLowest = 100;
-                effectivePreLowestElapsed = 0.0;
+                effectivePreLowest ??= 100;
+                effectivePreLowestElapsed ??= 0.0;
+                effectivePreIrreversibleRedPeakHit = false;
             }
             else if (_backfillHistory.Count > 0 && _backfillHistory[0].SliceIndex == 0)
             {
                 int minScore = 100;
                 double minElapsed = 0.0;
+                bool preRedPeak = false;
                 for (int i = 0; i < _backfillHistory.Count; i++)
                 {
                     JuliusBackfillSliceRecord rec = _backfillHistory[i];
@@ -1046,10 +1049,21 @@ internal sealed partial class SandboxDetectionPipeline
                         minScore = rec.OriginalSlice.SafetyScore;
                         minElapsed = rec.OriginalSlice.ActiveElapsedSec;
                     }
+
+                    if (rec.OriginalSlice.SafetyScore < JuliusScoringEngine.SuspiciousThreshold
+                        && rec.HadSpecificApiOrHostSuspicious)
+                    {
+                        preRedPeak = true;
+                    }
                 }
 
-                effectivePreLowest = minScore;
-                effectivePreLowestElapsed = minElapsed;
+                if (!effectivePreLowest.HasValue)
+                {
+                    effectivePreLowest = minScore;
+                    effectivePreLowestElapsed = minElapsed;
+                }
+
+                effectivePreIrreversibleRedPeakHit ??= preRedPeak;
             }
         }
 
@@ -1060,7 +1074,8 @@ internal sealed partial class SandboxDetectionPipeline
             trailing,
             previousScoreBeforeTarget,
             effectivePreLowest,
-            effectivePreLowestElapsed);
+            effectivePreLowestElapsed,
+            effectivePreIrreversibleRedPeakHit);
 
         _juliusState = backfill.UpdatedState;
 
@@ -3270,6 +3285,11 @@ internal sealed partial class SandboxDetectionPipeline
         string? ruleRole = entry is not null
             ? (entry.Role == RuleRole.Profile ? "BenignProfile" : "Observation")
             : null;
+        int? hardCeilingCap = coreLayer != CoreAstaRuleLayer.Custom
+            && entry is not null
+            && entry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling
+            ? entry.HardCeilingCap
+            : null;
         bool isRedline = coreLayer != CoreAstaRuleLayer.Custom && (entry?.IsRedline ?? false);
 
         return new JuliusFindingInput(
@@ -3293,7 +3313,8 @@ internal sealed partial class SandboxDetectionPipeline
             MaliciousContributions: maliciousContributions,
             PrimaryTactic: primaryTactic,
             RuleRole: ruleRole,
-            IsRedline: isRedline);
+            IsRedline: isRedline,
+            HardCeilingCap: hardCeilingCap);
     }
 
     private static JuliusFindingInput ConvertFindingDtoToJuliusInput(DetectionFindingDto dto)
@@ -3326,11 +3347,13 @@ internal sealed partial class SandboxDetectionPipeline
         return match.Severity switch
         {
             "malicious" => trustLevel == TelemetryTrustLevel.HostVerified
-                || match.CatalogEntry.HardCeilingCap <= JuliusScoringEngine.HardCeilingKillChain
+                || match.CatalogEntry.HardCeilingCap <= JuliusScoringEngine.HardCeilingPhase34Corroborated
                     ? TelemetrySignalSeverity.Critical
                     : TelemetrySignalSeverity.High,
-            "suspicious" => match.Layer is MatcherAstaRuleLayer.Specific or MatcherAstaRuleLayer.ApiHook
-                || match.CatalogEntry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling
+            "suspicious" => !match.CatalogEntry.IsLowConfidenceNoise
+                && (match.Layer == MatcherAstaRuleLayer.Specific
+                    || match.CatalogEntry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling
+                    || (match.Layer == MatcherAstaRuleLayer.ApiHook && match.CatalogEntry.IsStrong))
                     ? TelemetrySignalSeverity.High
                     : TelemetrySignalSeverity.Medium,
             _ => TelemetrySignalSeverity.Info,

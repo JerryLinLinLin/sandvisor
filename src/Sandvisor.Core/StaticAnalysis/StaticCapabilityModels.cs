@@ -159,20 +159,44 @@ public sealed record StaticCapabilityProfile(
     int? LinkedProcessId = null,
     ulong LinkedProcessStartKey = 0)
 {
-    public bool HasHighSpecificityMaliciousPrimitive =>
-        (StructuralFlags & (StaticStructuralAnomalies.Tier2PebAccess
-            | StaticStructuralAnomalies.Tier2DirectSyscall
-            | StaticStructuralAnomalies.Tier2ApiHashLoop
-            | StaticStructuralAnomalies.Tier2NzxorLoop
-            | StaticStructuralAnomalies.Tier2StackStrings
-            | StaticStructuralAnomalies.ScriptAmsiOrEtwBypass)) != 0
-        || (StructuralFlags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
-            == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow)
-        || (CapabilityBits & (StaticCapabilityBits.ProcessInjection
-            | StaticCapabilityBits.LsassAccess
-            | StaticCapabilityBits.ShadowCopyInhibit
-            | StaticCapabilityBits.AntiDebugOrAntiVm
-            | StaticCapabilityBits.ScriptAmsiOrEtwBypass)) != 0;
+    public bool HasHighSpecificityMaliciousPrimitive
+    {
+        get
+        {
+            if ((StructuralFlags & (StaticStructuralAnomalies.Tier2PebAccess
+                    | StaticStructuralAnomalies.Tier2DirectSyscall
+                    | StaticStructuralAnomalies.Tier2ApiHashLoop
+                    | StaticStructuralAnomalies.Tier2NzxorLoop
+                    | StaticStructuralAnomalies.Tier2StackStrings
+                    | StaticStructuralAnomalies.ScriptAmsiOrEtwBypass
+                    | StaticStructuralAnomalies.OfficeMacroPresent
+                    | StaticStructuralAnomalies.OfficeExternalTemplate
+                    | StaticStructuralAnomalies.PdfJsOrLaunchAction
+                    | StaticStructuralAnomalies.LnkTrailingOverlay
+                    | StaticStructuralAnomalies.MsiScriptCustomAction)) != 0
+                || (StructuralFlags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
+                    == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
+            {
+                return true;
+            }
+
+            if (Capabilities is { Count: > 0 })
+            {
+                for (int i = 0; i < Capabilities.Count; i++)
+                {
+                    if (Capabilities[i].IsHighSpecificityMalicious)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            return (CapabilityBits & (StaticCapabilityBits.ShadowCopyInhibit
+                | StaticCapabilityBits.ScriptAmsiOrEtwBypass)) != 0;
+        }
+    }
 
     /// <summary>
     /// Formats up to <paramref name="maxTags"/> closed-vocabulary <c>cap:*</c> tokens for Zone 1 <c>PROC_CTX</c>.

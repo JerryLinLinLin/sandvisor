@@ -1078,7 +1078,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                 new TelemetryApiEvent(51, t0.AddSeconds(2), 0x0205u, "File", "SetFileAttributesW", "kernel32.dll", @"C:\Temp\a.exe, attrs=0x6", "1", "loader.exe", 2002, ProcessStartKey: 20020ul, CallerTrustTier: 1u),
                 new TelemetryApiEvent(53, t0.AddSeconds(2), 0x0206u, "File", "NtCreateNamedPipeFile", "ntdll.dll", @"\Device\NamedPipe\potato", "0", "loader.exe", 2002, ProcessStartKey: 20020ul, CallerTrustTier: 1u),
                 new TelemetryApiEvent(54, t0.AddSeconds(3), 0x013Fu, "Process", "NtDuplicateToken", "ntdll.dll", "impersonation", "0", "loader.exe", 2002, ProcessStartKey: 20020ul, CallerTrustTier: 1u),
-                new TelemetryApiEvent(55, t0.AddSeconds(3), 0x0905u, "Evasion", "AddVectoredExceptionHandler", "ntdll.dll", "first=1", "1", "loader.exe", 2002, ProcessStartKey: 20020ul, CallerTrustTier: 1u),
+                new TelemetryApiEvent(55, t0.AddSeconds(3), 0x0905u, "Evasion", "RtlAddVectoredExceptionHandler", "ntdll.dll", "first=1", "1", "loader.exe", 2002, ProcessStartKey: 20020ul, CallerTrustTier: 1u),
             ],
             SecuritySignals:
             [
@@ -1498,6 +1498,204 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             int toWrite = Math.Min(chunk.Length, remaining);
             docStream.Write(chunk, 0, toWrite);
             remaining -= toWrite;
+        }
+    }
+
+    [Fact]
+    public void Round3FalsePositiveAndCalibrationRegressions()
+    {
+        DateTimeOffset t0 = new(2026, 12, 30, 8, 0, 0, TimeSpan.Zero);
+
+        // 1. Real Windows OS binaries must NOT trigger HasHighSpecificityMaliciousPrimitive.
+        var staticAnalyzer = new StaticIntentAnalyzer();
+        string notepadPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "notepad.exe");
+        string cmdPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "cmd.exe");
+        if (File.Exists(notepadPath))
+        {
+            StaticCapabilityProfile notepadProfile = staticAnalyzer.AnalyzeFile(
+                notepadPath,
+                notepadPath,
+                StaticArtifactSourceKind.PreLaunchMapped,
+                allowTier2: true);
+            Assert.False(notepadProfile.HasHighSpecificityMaliciousPrimitive, $"notepad.exe should not trigger high-specificity malicious primitives: {string.Join(", ", notepadProfile.Capabilities.Where(static c => c.IsHighSpecificityMalicious).Select(static c => c.CapabilityId))}");
+        }
+
+        if (File.Exists(cmdPath))
+        {
+            StaticCapabilityProfile cmdProfile = staticAnalyzer.AnalyzeFile(
+                cmdPath,
+                cmdPath,
+                StaticArtifactSourceKind.PreLaunchMapped,
+                allowTier2: true);
+            Assert.False(cmdProfile.HasHighSpecificityMaliciousPrimitive, $"cmd.exe should not trigger high-specificity malicious primitives: {string.Join(", ", cmdProfile.Capabilities.Where(static c => c.IsHighSpecificityMalicious).Select(static c => c.CapabilityId))}");
+        }
+
+        // Benign PDF with /OpenAction (fit-to-page) and /EmbeddedFile (PDF/A) must NOT trigger PdfJsOrLaunchAction;
+        // PDF with /JavaScript MUST still trigger it.
+        byte[] benignPdf = Encoding.ASCII.GetBytes("%PDF-1.7\n1 0 obj << /OpenAction [3 0 R /Fit] /EmbeddedFile 4 0 R >> endobj\n%%EOF\n");
+        using var benignPdfStream = new MemoryStream(benignPdf, writable: false);
+        StaticCapabilityProfile benignPdfProfile = staticAnalyzer.AnalyzeStream(
+            benignPdfStream,
+            @"C:\Users\SandvisorUser\Downloads\invoice.pdf",
+            StaticArtifactSourceKind.PreLaunchCopied,
+            allowTier2: false);
+        Assert.False(benignPdfProfile.HasHighSpecificityMaliciousPrimitive);
+        Assert.Equal(StaticStructuralAnomalies.None, benignPdfProfile.StructuralFlags & StaticStructuralAnomalies.PdfJsOrLaunchAction);
+
+        byte[] maliciousPdf = Encoding.ASCII.GetBytes("%PDF-1.7\n1 0 obj << /S /JavaScript /JS (app.alert(1)) >> endobj\n%%EOF\n");
+        using var maliciousPdfStream = new MemoryStream(maliciousPdf, writable: false);
+        StaticCapabilityProfile maliciousPdfProfile = staticAnalyzer.AnalyzeStream(
+            maliciousPdfStream,
+            @"C:\Users\SandvisorUser\Downloads\exploit.pdf",
+            StaticArtifactSourceKind.PreLaunchCopied,
+            allowTier2: false);
+        Assert.True(maliciousPdfProfile.HasHighSpecificityMaliciousPrimitive);
+        Assert.NotEqual(StaticStructuralAnomalies.None, maliciousPdfProfile.StructuralFlags & StaticStructuralAnomalies.PdfJsOrLaunchAction);
+
+        // 2. TrustDampingPolicy.IsRedlineBehavior respects catalog IsRedline (never promotes low-confidence noise).
+        Assert.True(RuleCatalogMetadata.TryGet("SV.Discovery.Wmi.VmAntiAnalysis", out RuleCatalogEntry? wmiEntry));
+        Assert.NotNull(wmiEntry);
+        Assert.True(wmiEntry!.IsLowConfidenceNoise);
+        Assert.False(wmiEntry.IsRedline);
+        Assert.False(TrustDampingPolicy.IsRedlineBehavior(
+            "SV.Discovery.Wmi.VmAntiAnalysis",
+            "SV.Discovery.Wmi",
+            ["T1055"],
+            [DetectionRadarAxes.Loader],
+            isUnbackedMemoryExecution: false));
+
+        // 3. HardCeilingCap = 35 ETW Stealer Kill Chains enforce HardCeiling == 35 (not downgraded to 45).
+        Assert.True(RuleCatalogMetadata.TryGet("SV.Chain.Stealer.EtwBrowserCredExfil", out RuleCatalogEntry? etwStealerEntry));
+        Assert.NotNull(etwStealerEntry);
+        Assert.Equal(35, etwStealerEntry!.HardCeilingCap);
+
+        var initState = new JuliusStateSnapshot(BootSeq: 1);
+        JuliusDecisionResult etwStealerRes = JuliusScoringEngine.EvaluateSlice(
+            initState,
+            new JuliusSliceInput(
+                SliceIndex: 0,
+                StartUtc: t0,
+                EndUtc: t0.AddSeconds(2),
+                ActiveDeltaSeconds: 2.0,
+                IsActiveSlice: true,
+                IsCriticalPartial: false,
+                IsPartial: false,
+                GapReason: null,
+                Findings:
+                [
+                    new JuliusFindingInput(
+                        RuleId: "SV.Chain.Stealer.EtwBrowserCredExfil",
+                        GroupKey: "SV.Chain.Stealer.EtwOnly",
+                        ExecutionTreeGroup: "tree:stealer",
+                        Layer: CoreAstaRuleLayer.Specific,
+                        Severity: TelemetrySignalSeverity.Critical,
+                        TrustLevel: TelemetryTrustLevel.GuestReported,
+                        Occurrences: 1,
+                        IsStrong: true,
+                        IsIrreversibleCeiling30: false,
+                        IsIrreversibleCeiling45: true,
+                        BaseWeight: etwStealerEntry.BaseWeight,
+                        PrimaryTactic: etwStealerEntry.PrimaryTactic,
+                        IsRedline: false,
+                        HardCeilingCap: etwStealerEntry.HardCeilingCap),
+                ]));
+        Assert.Equal(35, etwStealerRes.State.HardCeiling);
+        Assert.True(etwStealerRes.Slice.SafetyScore <= 35);
+
+        // 4. False-positive behavioral regressions across DWORD values, loopback, OpenThread,
+        //    Edge MEM_MAPPED unmaps, VS Code Local State, Word hyperlink click, and SAM key anchoring.
+        var adapter = new DetectionEventAdapter(bootSeq: 1);
+        var evaluator = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var adapted = new List<OpenEvent>();
+        var coincidences = new List<HookCoincidenceSignal>();
+
+        adapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 50,
+                Processes:
+                [
+                    new TelemetryProcessRecord(4100, 1000, "msedge.exe", @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "msedge.exe sample.pdf", t0, IsAlive: true, ProcessStartKey: 41000ul),
+                    new TelemetryProcessRecord(4101, 1000, "Code.exe", @"C:\Users\SandvisorUser\AppData\Local\Programs\Microsoft VS Code\Code.exe", "Code.exe", t0, IsAlive: true, ProcessStartKey: 41010ul),
+                    new TelemetryProcessRecord(4102, 1000, "WINWORD.EXE", @"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE", "WINWORD.EXE report.docx", t0, IsAlive: true, ProcessStartKey: 41020ul),
+                    new TelemetryProcessRecord(4103, 4102, "msedge.exe", @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "msedge.exe https://learn.microsoft.com/en-us/dotnet/", t0.AddSeconds(1), IsAlive: true, ProcessStartKey: 41030ul, ParentProcessStartKey: 41020ul),
+                    new TelemetryProcessRecord(4104, 1000, "devserver.exe", @"C:\Users\SandvisorUser\AppData\Local\dev\devserver.exe", "devserver.exe", t0, IsAlive: true, ProcessStartKey: 41040ul),
+                ],
+                Files:
+                [
+                    new TelemetryFileEvent(1, t0.AddSeconds(1), "Created", @"C:\Users\SandvisorUser\AppData\Roaming\Code\Local State", "Code.exe", 4101, 512, null, false, ProcessStartKey: 41010ul),
+                ],
+                Registry:
+                [
+                    // SafeBrowsingEnabled = 1 (enabled!) formatted as "0x00000001 (1)" must NOT fire PolicyHijack!
+                    new TelemetryRegistryEvent(2, t0.AddSeconds(1), "SetValue", @"HKLM\SOFTWARE\Policies\Microsoft\Edge", "SafeBrowsingEnabled", "0x00000001 (1)", "msedge.exe", 4100, ProcessStartKey: 41000ul),
+                    // DisableSR = 0x00000000 (0) must NOT fire SystemRestoreDisable!
+                    new TelemetryRegistryEvent(3, t0.AddSeconds(1), "SetValue", @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore", "DisableSR", "0x00000000 (0)", "devserver.exe", 4104, ProcessStartKey: 41040ul),
+                ],
+                Network:
+                [
+                    // Loopback dev server on port 3333 must NOT trigger StratumPort!
+                    new TelemetryNetworkEvent(4, t0.AddSeconds(1), "TCP", "127.0.0.1", null, 3333, "devserver.exe", 4104, false, 64, ProcessStartKey: 41040ul),
+                    new TelemetryNetworkEvent(5, t0.AddSeconds(1), "TCP", "::1", null, 9050, "devserver.exe", 4104, false, 64, ProcessStartKey: 41040ul),
+                ],
+                ApiEvents:
+                [
+                    // Edge MEM_MAPPED (isImage=false) remote unmap must NOT trigger HollowingChain!
+                    new TelemetryApiEvent(6, t0.AddSeconds(1), 0x0101u, "Process", "NtCreateUserProcess", "ntdll.dll", "msedge.exe", "0x0", "msedge.exe", 4100, 4110, 41000ul, 1u),
+                    new TelemetryApiEvent(7, t0.AddSeconds(2), 0x0407u, "Memory", "NtUnmapViewOfSection", "ntdll.dll", "target=pid=4199 (0x40), base=0x100000, isImage=false", "0x0", "msedge.exe", 4100, 4110, 41000ul, 1u),
+                    new TelemetryApiEvent(8, t0.AddSeconds(3), 0x0106u, "Process", "NtResumeThread", "ntdll.dll", "thread=pid=4199 (0x44)", "0x0", "msedge.exe", 4100, 4110, 41000ul, 1u),
+                    // Non-SAM registry key containing "\Security" must NOT tag sam_security_hive!
+                    new TelemetryApiEvent(9, t0.AddSeconds(2), 0x0302u, "Registry", "RegOpenKeyExW", "advapi32.dll", @"subKey=\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Security", "0x0", "msedge.exe", 4100, 4110, 41000ul, 1u),
+                    // Thread-local SetWindowsHookExW (threadId != 0) must NOT fire AnsiKeyloggerHook!
+                    new TelemetryApiEvent(10, t0.AddSeconds(2), 0x0B01u, "Input", "SetWindowsHookExW", "user32.dll", "hookType=WH_KEYBOARD, threadId=4110, proc=0x1234", "1", "Code.exe", 4101, 4111, 41010ul, 1u),
+                    // STATUS_NOT_ALL_ASSIGNED (0x00000106) NtAdjustPrivilegesToken must NOT fire SeDebugPrivilegeEnable!
+                    new TelemetryApiEvent(11, t0.AddSeconds(2), 0x010Du, "Process", "NtAdjustPrivilegesToken", "ntdll.dll", "token=0x20, disableAll=false, privCount=1, firstLuid=20, firstAttrs=0x2", "0x00000106", "devserver.exe", 4104, 4114, 41040ul, 1u),
+                ],
+                StructuredEtwEvents:
+                [
+                    // OpenThread with 0x10 (THREAD_SET_CONTEXT) targeting lsass.exe must NOT format as PROCESS_VM_READ or fire Lsass.EtwProcessAccess!
+                    new TelemetryStructuredEtwEvent(12, t0.AddSeconds(2), TelemetryStructuredEtwKind.ProcessAccess, 4104, 41040ul, "devserver.exe", "OpenThread", "lsass.exe", "ReturnCode=0x00000000", TargetProcessId: 600, Flags: 0x10u),
+                ]),
+            adapted,
+            coincidences);
+
+        OpenEvent openThreadEv = Assert.Single(adapted, static e => e.Event == "process.access" && e.Fields.TryGetValue("action", out string? a) && a == "OpenThread");
+        Assert.Contains("THREAD_SET_CONTEXT", openThreadEv.Fields["accessMask"], StringComparison.Ordinal);
+        Assert.DoesNotContain("PROCESS_VM_READ", openThreadEv.Fields["accessMask"], StringComparison.Ordinal);
+
+        OpenEvent regOpenEv = Assert.Single(adapted, static e => e.Event == "api.call" && e.Fields.TryGetValue("api", out string? a) && a == "RegOpenKeyExW");
+        Assert.False(regOpenEv.Fields.ContainsKey("tag"));
+
+        AstaBatchEvaluationResult fpRes = evaluator.EvaluateBatch(adapted);
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Browser.Session.PolicyHijack");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Ransomware.Rename.SystemRestoreDisable");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Miner.Activity.StratumPort");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.C2.Channel.TorOnionProxy");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Chain.Inject.HollowingChain");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Browser.Session.CookieTempCopy");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Office.Exec.DdeFormula");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Creds.Lsass.EtwProcessAccess");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Hook.Input.AnsiKeyloggerHook");
+        Assert.DoesNotContain(fpRes.Matches, static m => m.RuleId == "SV.Hook.Creds.SeDebugPrivilegeEnable");
+
+        // 5. Rule localization hygiene: zero banned engineering/legacy terminology in user-facing texts.
+        foreach (OpenRuleSet pack in BuiltInRulePackRegistry.AllRuleSets)
+        {
+            foreach (OpenRule rule in pack.Rules)
+            {
+                foreach (string locale in new[] { "en-US", "zh-CN", "zh-TW", "ja-JP" })
+                {
+                    LocalizedRuleText loc = RuleLocalizationCatalog.GetRuleText(rule.Id, locale);
+                    Assert.DoesNotContain("宿主机", loc.Title, StringComparison.Ordinal);
+                    Assert.DoesNotContain("宿主机", loc.Description, StringComparison.Ordinal);
+                    Assert.DoesNotContain("宿主机", loc.BenignContext, StringComparison.Ordinal);
+                    Assert.DoesNotContain("宿主机", loc.MaliciousContext, StringComparison.Ordinal);
+                    Assert.DoesNotContain("访客", loc.Description, StringComparison.Ordinal);
+                    Assert.DoesNotContain("客體", loc.Description, StringComparison.Ordinal);
+                    Assert.DoesNotContain("Plan 9", loc.Title, StringComparison.OrdinalIgnoreCase);
+                    Assert.DoesNotContain("Plan 9", loc.Description, StringComparison.OrdinalIgnoreCase);
+                    Assert.DoesNotContain("Plan 9", loc.MaliciousContext, StringComparison.OrdinalIgnoreCase);
+                }
+            }
         }
     }
 

@@ -195,7 +195,7 @@
     "SV.Observe.System.Info": {
       "groupTitle": "一般的なシステム構成変更の観測（情報レベル）",
       "benignContext": "開発用プロキシや企業ツール、OS 更新がルート証明書・RDP・BITS・WMI ホストを操作する場合があります。",
-      "maliciousContext": "監査用の零重み記録であり、良性割引（ルート証明書追加など）は一切付与されません。"
+      "maliciousContext": "スコアに影響しない監査用記録であり、良性割引（ルート証明書追加など）は一切付与されません。"
     },
     "SV.Ransomware.Recovery.Command": {
       "groupTitle": "システム復旧・バックアップ阻害コマンド",
@@ -270,7 +270,7 @@
     "SV.C2.Exfil.Transfer": {
       "groupTitle": "データ一時収集・クラウド同期・CLI アップロード・共有読取",
       "benignContext": "ユーザー操作のバックアップで curl や rclone を使う場合はありますが、未知プロセスによる実行は持ち出しの兆候です。",
-      "maliciousContext": "CLI アップロード、rclone 持ち出し、一時アーカイブ連発、非ブラウザー大量送信、Plan 9 共有の一括読取を検出します。"
+      "maliciousContext": "CLI アップロード、rclone 持ち出し、一時アーカイブ連発、非ブラウザー大量送信、ライブ共有 共有の一括読取を検出します。"
     },
     "SV.C2.Rmm.Tools": {
       "groupTitle": "RMM ツールおよびリバーストンネル悪用",
@@ -1680,8 +1680,8 @@
       "description": "BITS ETW が外部 URL から Temp・AppData・Public への保存を記録しました。"
     },
     "SV.C2.Exfil.Plan9ShareBulkRead": {
-      "title": "Plan 9 ホスト共有フォルダーの大量一括読取",
-      "description": "30 秒以内にマウント済み Plan 9 共有から 25 件以上のファイルが読み取られました。"
+      "title": "ライブ共有 ホスト共有フォルダーの大量一括読取",
+      "description": "30 秒以内にマウント済み ライブ共有 共有から 25 件以上のファイルが読み取られました。"
     },
     "SV.C2.Rmm.AnyDeskTeamViewer": {
       "title": "ユーザー領域からのポータブル AnyDesk・TeamViewer 起動",

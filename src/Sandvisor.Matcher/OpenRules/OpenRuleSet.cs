@@ -778,7 +778,7 @@ public sealed class OpenRuleSet
             or "isPeHeader" or "process" or "targetProcess" or "accessMask" or "pipeName"
             or "driverName" or "serviceName" or "taskName" or "wmiClass" or "wmiQuery"
             or "remoteUrl" or "localPath" or "httpVerb" or "clsid" or "privilegeName"
-            or "fileAttributes" or "hookType" or "contentTags" or "scriptKind" or "dataSizeBytes",
+            or "fileAttributes" or "hookType" or "isGlobal" or "contentTags" or "scriptKind" or "dataSizeBytes",
         ApiSignal => field is "api" or "category" or "operation" or "outcome" or "trust" or "source"
             or "process" or "tag" or "module" or "targetProcess" or "hookType" or "clsid" or "privilegeName",
         HostSignal => field is "signal" or "category" or "severity" or "source" or "summary"

@@ -522,7 +522,8 @@ public sealed record JuliusFindingInput(
     bool IsSignedCleanActor = false,
     bool IsBrowserActor = false,
     bool IsMixedTrustActor = false,
-    bool IsUntrustedOrLolBinActor = false);
+    bool IsUntrustedOrLolBinActor = false,
+    int? HardCeilingCap = null);
 
 public sealed record JuliusSliceInput(
     int SliceIndex,

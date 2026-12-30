@@ -1855,6 +1855,7 @@ static NTSTATUS NTAPI HookNtUnmapViewOfSection(_In_ HANDLE process_handle,
     SvTlvInit(&tlv);
     (void)SvTlvAddHandlePid(&tlv, 0u, process_handle, target_pid);
     (void)SvTlvAddPtr(&tlv, 1u, base_address);
+    (void)SvTlvAddU32(&tlv, 2u, pre_is_image ? 1u : 0u);
     SvHookPublishTlvWithCaller(kSvApiNtUnmapViewOfSection, kSvApiCatMemory, 0u, (int32_t)status,
                                &caller, (uint64_t)target_pid, &tlv);
   }
@@ -1929,6 +1930,7 @@ static NTSTATUS NTAPI HookNtUnmapViewOfSectionEx(_In_ HANDLE process_handle,
     SvTlvInit(&tlv);
     (void)SvTlvAddHandlePid(&tlv, 0u, process_handle, target_pid);
     (void)SvTlvAddPtr(&tlv, 1u, base_address);
+    (void)SvTlvAddU32(&tlv, 2u, pre_is_image ? 1u : 0u);
     SvHookPublishTlvWithCaller(kSvApiNtUnmapViewOfSection, kSvApiCatMemory, 0u, (int32_t)status,
                                &caller, (uint64_t)target_pid, &tlv);
   }
@@ -2398,6 +2400,11 @@ static NTSTATUS NTAPI HookNtDuplicateObject(_In_ HANDLE src_process, _In_ HANDLE
   return status;
 }
 
+static bool IsHighValuePrivilegeLuid(_In_ uint32_t luid_low) {
+  return luid_low == 20u || luid_low == 7u || luid_low == 10u || luid_low == 17u ||
+         luid_low == 18u || luid_low == 9u || luid_low == 29u || luid_low == 3u;
+}
+
 static NTSTATUS NTAPI HookNtAdjustPrivilegesToken(_In_ HANDLE token_handle,
                                                   _In_ BOOLEAN disable_all,
                                                   _In_opt_ PTOKEN_PRIVILEGES new_state,
@@ -2414,12 +2421,41 @@ static NTSTATUS NTAPI HookNtAdjustPrivilegesToken(_In_ HANDLE token_handle,
   const void* ret_addr = _ReturnAddress();
   uint32_t priv_count = 0u;
   uint32_t first_luid = 0u;
+  uint32_t first_attrs = 0u;
   if (new_state != NULL) {
     TOKEN_PRIVILEGES tp = {0};
     if (SvSafeCopyBytes(&tp, new_state, sizeof(tp))) {
       priv_count = tp.PrivilegeCount;
       if (priv_count > 0u) {
         first_luid = tp.Privileges[0].Luid.LowPart;
+        first_attrs = tp.Privileges[0].Attributes;
+        if (!disable_all && priv_count > 1u) {
+          bool have_high_enabled =
+              ((first_attrs & (uint32_t)SE_PRIVILEGE_ENABLED) != 0u) &&
+              IsHighValuePrivilegeLuid(first_luid);
+          bool have_any_enabled = ((first_attrs & (uint32_t)SE_PRIVILEGE_ENABLED) != 0u);
+          const uint32_t limit = (priv_count < 16u) ? priv_count : 16u;
+          for (uint32_t i = 1u; i < limit && !have_high_enabled; ++i) {
+            LUID_AND_ATTRIBUTES entry = {0};
+            if (!SvSafeCopyBytes(&entry, &new_state->Privileges[i], sizeof(entry))) {
+              break;
+            }
+            const bool is_enabled = ((entry.Attributes & (uint32_t)SE_PRIVILEGE_ENABLED) != 0u);
+            if (!is_enabled) {
+              continue;
+            }
+            if (IsHighValuePrivilegeLuid(entry.Luid.LowPart)) {
+              first_luid = entry.Luid.LowPart;
+              first_attrs = entry.Attributes;
+              have_high_enabled = true;
+              have_any_enabled = true;
+            } else if (!have_any_enabled) {
+              first_luid = entry.Luid.LowPart;
+              first_attrs = entry.Attributes;
+              have_any_enabled = true;
+            }
+          }
+        }
       }
     }
   }
@@ -2435,6 +2471,7 @@ static NTSTATUS NTAPI HookNtAdjustPrivilegesToken(_In_ HANDLE token_handle,
   (void)SvTlvAddU32(&tlv, 1u, disable_all ? 1u : 0u);
   (void)SvTlvAddU32(&tlv, 2u, priv_count);
   (void)SvTlvAddU32(&tlv, 3u, first_luid);
+  (void)SvTlvAddU32(&tlv, 4u, first_attrs);
   SvHookPublishTlvWithCaller(kSvApiNtAdjustPrivilegesToken, kSvApiCatProcess, 0u, (int32_t)status,
                              &caller, aux, &tlv);
   SvReentrancyLeave(slot);
@@ -4104,6 +4141,52 @@ static NTSTATUS NTAPI HookNtUnloadDriver(_In_ PUNICODE_STRING driver_service_nam
   return status;
 }
 
+__declspec(noinline) bool SvHookIsSandboxDowngradeToken(_In_opt_ HANDLE token) {
+  if (token == NULL) {
+    return true;
+  }
+
+  ULONG is_app_container = 0u;
+  ULONG ret_len = 0u;
+  NTSTATUS st = NtQueryInformationToken(token, TokenIsAppContainer, &is_app_container,
+                                        sizeof(is_app_container), &ret_len);
+  if (NT_SUCCESS(st) && is_app_container != 0u) {
+    return true;
+  }
+
+  uint64_t buf[16] = {0};
+  ret_len = 0u;
+  st = NtQueryInformationToken(token, TokenRestrictedSids, buf, (ULONG)sizeof(buf), &ret_len);
+  if ((NT_SUCCESS(st) && ret_len >= sizeof(DWORD) && ((const TOKEN_GROUPS*)buf)->GroupCount > 0u) ||
+      (st == STATUS_BUFFER_TOO_SMALL && ret_len > sizeof(DWORD))) {
+    return true;
+  }
+
+  memset(buf, 0, sizeof(buf));
+  ret_len = 0u;
+  st = NtQueryInformationToken(token, TokenIntegrityLevel, buf, (ULONG)sizeof(buf), &ret_len);
+  if (NT_SUCCESS(st) && ret_len >= sizeof(TOKEN_MANDATORY_LABEL) && ret_len <= sizeof(buf)) {
+    const TOKEN_MANDATORY_LABEL* tml = (const TOKEN_MANDATORY_LABEL*)buf;
+    const uintptr_t buf_start = (uintptr_t)buf;
+    const uintptr_t buf_end = buf_start + (uintptr_t)ret_len;
+    const uintptr_t sid_addr = (uintptr_t)tml->Label.Sid;
+    if (tml->Label.Sid != NULL && sid_addr >= buf_start &&
+        sid_addr + offsetof(SID, SubAuthority) <= buf_end) {
+      const SID* sid = (const SID*)tml->Label.Sid;
+      const uint32_t sub_count = (uint32_t)sid->SubAuthorityCount;
+      if (sub_count > 0u && sub_count <= 15u &&
+          (uintptr_t)&sid->SubAuthority[sub_count - 1u] + sizeof(DWORD) <= buf_end) {
+        const DWORD rid = sid->SubAuthority[sub_count - 1u];
+        if (rid < (DWORD)SECURITY_MANDATORY_MEDIUM_RID) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 __declspec(noinline) static bool ReadObjAttrImpersonationLevel(
     _In_opt_ const OBJECT_ATTRIBUTES* oa_ptr, _Out_ uint32_t* out_level,
     _Inout_ uint16_t* io_flags) {
@@ -4166,22 +4249,27 @@ static NTSTATUS NTAPI HookNtDuplicateToken(_In_ HANDLE existing_token_handle,
         dup_tok = NULL;
       }
     }
-    SvTlvBuilder tlv;
-    SvTlvInit(&tlv);
-    (void)SvTlvAddPtr(&tlv, 0u, existing_token_handle);
-    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)desired_access);
-    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)token_type);
-    if (has_imp_level) {
-      (void)SvTlvAddU32(&tlv, 3u, imp_level);
+    const bool is_sandbox_downgrade =
+        SvHookIsSandboxDowngradeToken(existing_token_handle) ||
+        (dup_tok != NULL && SvHookIsSandboxDowngradeToken(dup_tok));
+    if (!is_sandbox_downgrade) {
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddPtr(&tlv, 0u, existing_token_handle);
+      (void)SvTlvAddU32(&tlv, 1u, (uint32_t)desired_access);
+      (void)SvTlvAddU32(&tlv, 2u, (uint32_t)token_type);
+      if (has_imp_level) {
+        (void)SvTlvAddU32(&tlv, 3u, imp_level);
+      }
+      if (dup_tok != NULL) {
+        (void)SvTlvAddPtr(&tlv, 4u, dup_tok);
+      }
+      const uint64_t aux = ((uint64_t)(has_imp_level ? (imp_level & 0xFFFFu) : 0u) << 48) |
+                           ((uint64_t)((uint32_t)token_type & 0xFFFFu) << 32) |
+                           (uint64_t)(uint32_t)desired_access;
+      SvHookPublishTlvWithCaller(kSvApiNtDuplicateToken, kSvApiCatProcess, ev_flags,
+                                 (int32_t)status, &caller, aux, &tlv);
     }
-    if (dup_tok != NULL) {
-      (void)SvTlvAddPtr(&tlv, 4u, dup_tok);
-    }
-    const uint64_t aux = ((uint64_t)(has_imp_level ? (imp_level & 0xFFFFu) : 0u) << 48) |
-                         ((uint64_t)((uint32_t)token_type & 0xFFFFu) << 32) |
-                         (uint64_t)(uint32_t)desired_access;
-    SvHookPublishTlvWithCaller(kSvApiNtDuplicateToken, kSvApiCatProcess, ev_flags, (int32_t)status,
-                               &caller, aux, &tlv);
   }
   SvReentrancyLeave(slot);
   return status;
@@ -4193,10 +4281,10 @@ static BOOL WINAPI HookSetThreadToken(_In_opt_ PHANDLE thread, _In_opt_ HANDLE t
   const BOOL ok = orig(thread, token);
 
   uint32_t slot = 0u;
-  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+  if (token != NULL && SvRingIsActive() && SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    if (caller.trust_tier >= kSvCallerTrustApp) {
+    if (caller.trust_tier >= kSvCallerTrustApp && !SvHookIsSandboxDowngradeToken(token)) {
       HANDLE thread_handle = NULL;
       uint32_t target_pid = 0u;
       uint32_t target_tid = 0u;

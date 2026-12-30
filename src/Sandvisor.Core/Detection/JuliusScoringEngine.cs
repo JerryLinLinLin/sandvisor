@@ -71,7 +71,7 @@ public static class JuliusScoringEngine
     private const double BenignDiscountUnsigned = 0.15;
     private const double BenignDiscountSignedClean = 0.30;
     private const double RiskScaleDivisor = 70.0;
-    private const double PriorMultiplierMin = 0.45;
+    private const double PriorMultiplierMin = 0.35;
     private const double PriorMultiplierMax = 1.30;
     private const double StaticCorroborationLiftMax = 1.20;
     private const double ProgressionCrossFamilyFactor = 1.10;
@@ -745,9 +745,16 @@ public static class JuliusScoringEngine
                     Title: finding.Title));
             }
 
-            // Tier 1 (<= 45) & Tier 3 (<= 30) per-finding irreversible ceilings.
+            // Tier 1 (<= 45), Tier 2 (<= 35), & Tier 3 (<= 30) per-finding irreversible ceilings.
             if (finding.Layer != AstaRuleLayer.Custom)
             {
+                if (finding.HardCeilingCap is { } explicitCeiling && explicitCeiling < 100)
+                {
+                    cluster.HardCeiling = Math.Min(
+                        cluster.HardCeiling,
+                        Math.Clamp(explicitCeiling, HardCeilingKillChain, 100));
+                }
+
                 if (finding.IsIrreversibleCeiling30)
                 {
                     cluster.HardCeiling = Math.Min(cluster.HardCeiling, HardCeilingKillChain);
@@ -1144,7 +1151,8 @@ public static class JuliusScoringEngine
         IReadOnlyList<JuliusBackfillSliceRecord> trailingSlices,
         int previousScoreBeforeTarget = 100,
         int? preTargetLowestSafetyScore = null,
-        double? preTargetLowestElapsedSec = null)
+        double? preTargetLowestElapsedSec = null,
+        bool? preTargetIrreversibleRedPeakHit = null)
     {
         ArgumentNullException.ThrowIfNull(currentState);
         ArgumentNullException.ThrowIfNull(modelAnswer);
@@ -1193,7 +1201,8 @@ public static class JuliusScoringEngine
             lowestElapsed = SanitizeNonNegativeFinite(currentState.LowestSafetyScoreElapsedSec);
         }
 
-        bool irreversibleRedPeakHit = targetSliceIndex <= 0 ? false : currentState.IrreversibleRedPeakHit;
+        bool irreversibleRedPeakHit = preTargetIrreversibleRedPeakHit
+            ?? (targetSliceIndex <= 0 ? false : currentState.IrreversibleRedPeakHit);
         int latestScore = currentState.LastSafetyScore;
         bool staleBenignInvalidated = false;
 

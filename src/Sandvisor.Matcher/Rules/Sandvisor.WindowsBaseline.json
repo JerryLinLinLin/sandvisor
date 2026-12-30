@@ -2695,8 +2695,7 @@
           "\\Temp\\",
           "\\Users\\Public\\",
           "javascript:",
-          "pcwutl.dll",
-          "url.dll,FileProtocolHandler"
+          "pcwutl.dll"
         ]
       }
     },
@@ -2991,6 +2990,25 @@
           "\\ProgramData\\",
           "\\Temp\\",
           "\\Users\\Public\\"
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": ".rsp"
+          },
+          {
+            "field": "parentProcess",
+            "op": "equals",
+            "value": [
+              "code.exe",
+              "devenv.exe",
+              "dotnet.exe",
+              "rider64.exe"
+            ]
+          }
         ]
       }
     },
@@ -3777,11 +3795,30 @@
       "maliciousContext": "Script block inspection detected explicit AMSI/ETW bypass code, reflective assembly loading, download cradles, credential dumping, or heavy obfuscation.",
       "event": "script.observe",
       "where": {
-        "content|contains": [
-          "EtwEventWrite",
-          "PSEtwLogProvider",
-          "m_enabled",
-          "cachedGroupPolicySettings"
+        "any": [
+          {
+            "field": "content",
+            "op": "contains",
+            "value": [
+              "EtwEventWrite",
+              "NtTraceEvent",
+              "cachedGroupPolicySettings"
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "content",
+                "op": "contains",
+                "value": "PSEtwLogProvider"
+              },
+              {
+                "field": "content",
+                "op": "contains",
+                "value": "m_enabled"
+              }
+            ]
+          }
         ]
       }
     },
@@ -5051,7 +5088,7 @@
       "trust": "guest_reported",
       "primaryTactic": "Defense Evasion",
       "attackIds": [
-        "T1497.001"
+        "T1082"
       ],
       "radarAxes": [
         {
@@ -6122,9 +6159,8 @@
             "field": "commandLine",
             "op": "contains",
             "value": [
-              "action=allow",
-              "state off",
-              "mode=disable"
+              "mode=disable",
+              "state off"
             ]
           }
         ]
@@ -6458,7 +6494,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without inflating safety scores on benign workloads.",
+      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
       "event": "process.start",
       "where": {
         "process": "whoami.exe"
@@ -6482,7 +6518,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without inflating safety scores on benign workloads.",
+      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
       "event": "process.start",
       "where": {
         "process": [
@@ -6512,7 +6548,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without inflating safety scores on benign workloads.",
+      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
       "event": "process.start",
       "where": {
         "process": [
@@ -6540,7 +6576,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without inflating safety scores on benign workloads.",
+      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
       "event": "process.start",
       "where": {
         "commandLine|contains": [

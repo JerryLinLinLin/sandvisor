@@ -197,6 +197,10 @@ uint32_t SvHookQueryPidFromProcessHandle(_In_opt_ HANDLE process_handle);
 void SvHookQueryPidTidFromThreadHandle(_In_opt_ HANDLE thread_handle, _Out_ uint32_t* out_pid,
                                        _Out_ uint32_t* out_tid);
 
+// Returns true when token is NULL, an AppContainer token, a restricted sandbox token
+// (CreateRestrictedToken / Chromium renderer sandbox), or below Medium integrity.
+bool SvHookIsSandboxDowngradeToken(_In_opt_ HANDLE token);
+
 // Publishes an API event with caller provenance (defaults detail to caller_module if NULL)
 // and periodically triggers throttled hook & ETW integrity verification.
 void SvHookPublishWithCaller(
