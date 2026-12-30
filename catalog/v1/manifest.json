@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAtUtc": "2026-12-26T04:09:28.0973344+00:00",
+  "updatedAtUtc": "2026-12-30T04:10:43.031767Z",
   "entries": [
     {
       "wingetId": "Google.Chrome",
@@ -221,7 +221,7 @@
         "notes",
         "obsidian"
       ],
-      "latestVersion": "1.15.1",
+      "latestVersion": "1.16.2",
       "iconSha256": "930d5d8e44e51e1504e921864cc2c8133adf8f8da46f917578e5d2311f976fb8",
       "needsLightBackdrop": false
     },
@@ -379,7 +379,7 @@
         "procmon",
         "procexp"
       ],
-      "latestVersion": "2026-10-15",
+      "latestVersion": "2026-12-15",
       "iconSha256": "c324ddb9e178554d37de4c59639be8132597da622bbc27d76f689ae2cafbd514",
       "needsLightBackdrop": false
     },
@@ -547,7 +547,7 @@
         "tg",
         "im"
       ],
-      "latestVersion": "7.5.4",
+      "latestVersion": "7.6.0",
       "iconSha256": "dfa5bc1616fdeb8c325390bef3764aa7576eda92aa3c168fc564c1eeac475be4",
       "needsLightBackdrop": false
     },
@@ -703,7 +703,7 @@
         "utilities",
         "microsoft"
       ],
-      "latestVersion": "0.103.3551",
+      "latestVersion": "0.103.3622",
       "iconSha256": "8186a275129f5a40a9779ce19bbf6d0f43dad583d813256312e34ef63ae63a9b",
       "needsLightBackdrop": false
     },
