@@ -3516,15 +3516,31 @@
           }
         },
         {
-          "event": "api.call",
-          "where": {
-            "api": [
-              "NtSetContextThread",
-              "RtlWow64SetThreadContext",
-              "SetThreadContext"
-            ],
-            "tag": "hwbp_debug_reg"
-          }
+          "anyOf": [
+            {
+              "event": "api.signal",
+              "where": {
+                "api": [
+                  "AmsiTampered",
+                  "EtwEventWritePatched",
+                  "HookTamperedOrUnhooked"
+                ]
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "NtContinue",
+                  "NtContinueEx",
+                  "NtSetContextThread",
+                  "RtlWow64SetThreadContext",
+                  "SetThreadContext"
+                ],
+                "tag": "hwbp_debug_reg"
+              }
+            }
+          ]
         },
         {
           "anyOf": [
@@ -3532,11 +3548,16 @@
               "event": "api.call",
               "where": {
                 "api": [
-                  "CLRCreateInstance",
                   "NtCreateThreadEx",
                   "NtWriteVirtualMemory"
                 ],
                 "isRemote": "true"
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": "CLRCreateInstance"
               }
             },
             {
@@ -5240,6 +5261,7 @@
               "DuplicateTokenEx",
               "ImpersonateLoggedOnUser",
               "ImpersonateNamedPipeClient",
+              "NtDuplicateToken",
               "SetThreadToken"
             ],
             "trust": [

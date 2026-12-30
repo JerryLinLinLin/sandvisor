@@ -141,8 +141,8 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly List<JuliusBackfillSliceRecord> _backfillHistory = [];
     private readonly HashSet<string> _observedBenignFeatures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> _offlineFileEntropiesByPath = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<long, string> _redactedEventSummariesBySeq = [];
-    private readonly Queue<long> _redactedEventSeqOrder = new();
+    private readonly Dictionary<(bool IsSignal, long Sequence), string> _redactedEventSummariesBySeq = [];
+    private readonly Queue<(bool IsSignal, long Sequence)> _redactedEventSeqOrder = new();
     private readonly Dictionary<(int Pid, ulong StartKey), RedactedProcessStartEntry> _processStartRingByKey = [];
     private readonly Dictionary<ulong, (int Pid, ulong StartKey)> _processStartRingByStartKey = [];
     private readonly Queue<(int Pid, ulong StartKey)> _processStartRingOrder = new();
@@ -293,26 +293,7 @@ internal sealed partial class SandboxDetectionPipeline
             _hcnEgressWindow.Enqueue((ts, safeDelta));
         }
 
-        while (_hcnEgressWindow.Count > 0)
-        {
-            (DateTimeOffset oldestTs, long _) = _hcnEgressWindow.Peek();
-            if ((ts - oldestTs) > s_hcnEgressRollingWindow || oldestTs > ts)
-            {
-                _ = _hcnEgressWindow.Dequeue();
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        long rolling60s = 0L;
-        foreach ((DateTimeOffset _, long bytes) in _hcnEgressWindow)
-        {
-            rolling60s = checked(rolling60s + bytes);
-        }
-
-        _lastHcnEgressRolling60sBytes = rolling60s;
+        long rolling60s = PruneAndComputeHcnEgressRolling60s(ts);
 
         bool workloadActive = HasActiveTrackedUserWorkloadAt(ts);
         bool qualifies = workloadActive && rolling60s >= JuliusScoringEngine.PeriodicHostEgressDeltaThresholdBytes;
@@ -910,7 +891,7 @@ internal sealed partial class SandboxDetectionPipeline
                                         plan.ZeroGuestStringPrompt,
                                         prefs.ModelProxyUrl,
                                         prefs.AllowPrivateLanProxy,
-                                        _ownerSid,
+                                        capturedOwnerSid,
                                         ct)
                                     .ConfigureAwait(false);
                             },
@@ -1235,7 +1216,7 @@ internal sealed partial class SandboxDetectionPipeline
                             analysisProfile,
                             prefs.ModelProxyUrl,
                             prefs.AllowPrivateLanProxy,
-                            _ownerSid,
+                            effectiveOwnerSid,
                             ct);
                     },
                     cancellationToken)
@@ -1641,7 +1622,7 @@ internal sealed partial class SandboxDetectionPipeline
 
             IReadOnlyList<StaticCapabilityProfile> staticProfiles =
                 _processTrustTable.GetStaticCapabilityProfiles(maxCount: 8);
-            JuliusSemanticDeltaSummary semanticDelta = BuildPendingSemanticDeltaSummary();
+            JuliusSemanticDeltaSummary semanticDelta = BuildPendingSemanticDeltaSummary(sliceEnd);
 
             var sliceInput = new JuliusSliceInput(
                 SliceIndex: sliceIndex,
@@ -2037,12 +2018,8 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        if (RuleCatalogMetadata.TryGetHostSignalRule(mappedSignalCode, out RuleCatalogEntry? expectedEntry)
-            && expectedEntry is not null)
-        {
-            return matchedHostSignalRuleIds.Contains(expectedEntry.RuleId);
-        }
-
+        // Check ALL matched rules' CoversHostSignals first so multiple host-integrity rules
+        // covering the same signal code (e.g. ShellcodeStaticPrimitives) all suppress fallback duplicates.
         foreach (string matchedRuleId in matchedHostSignalRuleIds)
         {
             if (RuleCatalogMetadata.TryGet(matchedRuleId, out RuleCatalogEntry? entry)
@@ -2056,6 +2033,12 @@ internal sealed partial class SandboxDetectionPipeline
                     }
                 }
             }
+        }
+
+        if (RuleCatalogMetadata.TryGetHostSignalRule(mappedSignalCode, out RuleCatalogEntry? expectedEntry)
+            && expectedEntry is not null)
+        {
+            return matchedHostSignalRuleIds.Contains(expectedEntry.RuleId);
         }
 
         return candidateCount == 1 && anyHostSignalMatched;
@@ -2209,7 +2192,33 @@ internal sealed partial class SandboxDetectionPipeline
             && (_nextSliceIndex == 0 || activeDeltaSinceLastSlice >= EarlyBaselineFlushSeconds);
     }
 
-    private JuliusSemanticDeltaSummary BuildPendingSemanticDeltaSummary() =>
+    private long PruneAndComputeHcnEgressRolling60s(DateTimeOffset nowUtc)
+    {
+        DateTimeOffset ts = nowUtc == default ? DateTimeOffset.UtcNow : nowUtc.ToUniversalTime();
+        while (_hcnEgressWindow.Count > 0)
+        {
+            (DateTimeOffset oldestTs, long _) = _hcnEgressWindow.Peek();
+            if ((ts - oldestTs) > s_hcnEgressRollingWindow || oldestTs > ts)
+            {
+                _ = _hcnEgressWindow.Dequeue();
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        long rolling60s = 0L;
+        foreach ((DateTimeOffset _, long bytes) in _hcnEgressWindow)
+        {
+            rolling60s = checked(rolling60s + bytes);
+        }
+
+        _lastHcnEgressRolling60sBytes = rolling60s;
+        return rolling60s;
+    }
+
+    private JuliusSemanticDeltaSummary BuildPendingSemanticDeltaSummary(DateTimeOffset nowUtc) =>
         new(
             NewUntrustedOrLolBinProcesses: _pendingNewUntrustedOrLolBinProcesses,
             NewNonBrowserProcesses: _pendingNewNonBrowserProcesses,
@@ -2221,7 +2230,7 @@ internal sealed partial class SandboxDetectionPipeline
             NewApiSuspiciousEvents: _pendingNewApiSuspiciousEvents,
             NewNonCacheFileMutations: _pendingNewNonCacheFileMutations,
             NewFindingOccurrences: _pendingNewFindingOccurrences,
-            HostEgressBytesInLast60s: _lastHcnEgressRolling60sBytes);
+            HostEgressBytesInLast60s: PruneAndComputeHcnEgressRolling60s(nowUtc));
 
     private void TrackWorkloadLifetime(TelemetryProcessRecord proc)
     {
@@ -2297,7 +2306,8 @@ internal sealed partial class SandboxDetectionPipeline
             {
                 if (ev.Sequence > 0)
                 {
-                    StoreRedactedEventSnippetBySequence(ev.Sequence, snippet);
+                    bool isSignal = string.Equals(ev.Event, "api.signal", StringComparison.Ordinal);
+                    StoreRedactedEventSnippetBySequence(isSignal, ev.Sequence, snippet);
                 }
                 else
                 {
@@ -2315,20 +2325,21 @@ internal sealed partial class SandboxDetectionPipeline
         }
     }
 
-    private void StoreRedactedEventSnippetBySequence(long sequence, string snippet)
+    private void StoreRedactedEventSnippetBySequence(bool isSignal, long sequence, string snippet)
     {
-        if (!_redactedEventSummariesBySeq.ContainsKey(sequence))
+        (bool IsSignal, long Sequence) key = (isSignal, sequence);
+        if (!_redactedEventSummariesBySeq.ContainsKey(key))
         {
             while (_redactedEventSeqOrder.Count >= MaxRedactedEventRingEntries)
             {
-                long evicted = _redactedEventSeqOrder.Dequeue();
+                (bool IsSignal, long Sequence) evicted = _redactedEventSeqOrder.Dequeue();
                 _ = _redactedEventSummariesBySeq.Remove(evicted);
             }
 
-            _redactedEventSeqOrder.Enqueue(sequence);
+            _redactedEventSeqOrder.Enqueue(key);
         }
 
-        _redactedEventSummariesBySeq[sequence] = snippet;
+        _redactedEventSummariesBySeq[key] = snippet;
     }
 
     private void RecordProcessStartRingEntry(OpenEvent ev)
@@ -2496,9 +2507,17 @@ internal sealed partial class SandboxDetectionPipeline
             case "api.signal":
             {
                 f.TryGetValue("api", out string? api);
+                string? rawRemoteUrl = f.GetValueOrDefault("remoteUrl");
+                string? sanitizedUrl = !string.IsNullOrWhiteSpace(rawRemoteUrl)
+                    ? TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(rawRemoteUrl)
+                    : null;
+                string? rawDomain = f.GetValueOrDefault("domain");
+                string? sanitizedDomain = !string.IsNullOrWhiteSpace(rawDomain)
+                    ? TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(rawDomain)
+                    : null;
                 string? argHint = f.GetValueOrDefault("path")
-                    ?? f.GetValueOrDefault("remoteUrl")
-                    ?? f.GetValueOrDefault("domain")
+                    ?? sanitizedUrl
+                    ?? sanitizedDomain
                     ?? f.GetValueOrDefault("pipeName")
                     ?? f.GetValueOrDefault("driverName")
                     ?? f.GetValueOrDefault("serviceName")
@@ -2566,7 +2585,8 @@ internal sealed partial class SandboxDetectionPipeline
                 f.TryGetValue("action", out string? act);
                 f.TryGetValue("remoteUrl", out string? url);
                 f.TryGetValue("localPath", out string? local);
-                rawSummary = $"bits({act}):{url}->{local}";
+                string safeUrl = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts(url);
+                rawSummary = $"bits({act}):{safeUrl}->{local}";
                 break;
             }
 
@@ -2634,7 +2654,8 @@ internal sealed partial class SandboxDetectionPipeline
             {
                 if (f.TryGetValue("domain", out string? domain) && !string.IsNullOrWhiteSpace(domain))
                 {
-                    AddBoundedUniqueZone2Item(_zone2NetworkEndpoints, "dns:" + domain, maxChars: 72);
+                    string safeDns = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts("dns:" + domain);
+                    AddBoundedUniqueZone2Item(_zone2NetworkEndpoints, safeDns, maxChars: 72);
                 }
 
                 break;
@@ -2728,7 +2749,8 @@ internal sealed partial class SandboxDetectionPipeline
                 f.TryGetValue("localPath", out string? local);
                 if (!string.IsNullOrWhiteSpace(url))
                 {
-                    AddBoundedUniqueZone2Item(_zone2NetworkEndpoints, "bits:" + url, maxChars: 72);
+                    string safeBits = TelemetryContextRedactor.SanitizeUrlOrEndpointPrivateAndImdsHosts("bits:" + url);
+                    AddBoundedUniqueZone2Item(_zone2NetworkEndpoints, safeBits, maxChars: 72);
                 }
 
                 if (!string.IsNullOrWhiteSpace(local))
@@ -2787,7 +2809,9 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        if (match.Hit.Sequence > 0 && unbackedApiSequences.Contains(match.Hit.Sequence))
+        // api.signal uses an independent 1-based sequence counter; never match it against api.call sequences.
+        bool isSignalMatch = string.Equals(match.Hit.Event, "api.signal", StringComparison.Ordinal);
+        if (!isSignalMatch && match.Hit.Sequence > 0 && unbackedApiSequences.Contains(match.Hit.Sequence))
         {
             return true;
         }
@@ -2835,7 +2859,7 @@ internal sealed partial class SandboxDetectionPipeline
             for (int i = 0; i < activitySeqs.Length; i++)
             {
                 long seq = activitySeqs[i];
-                if (seq > 0 && _redactedEventSummariesBySeq.TryGetValue(seq, out string? summary))
+                if (seq > 0 && _redactedEventSummariesBySeq.TryGetValue((false, seq), out string? summary))
                 {
                     AddSnippet(summary);
                 }
@@ -2860,9 +2884,10 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
 
-        // 3. Single-event sequenced match lookup (O(1)).
+        // 3. Single-event sequenced match lookup (O(1), isolated by api.signal vs operation namespace).
+        bool isSignalDirect = string.Equals(match.Hit.Event, "api.signal", StringComparison.Ordinal);
         if (match.Hit.Sequence > 0
-            && _redactedEventSummariesBySeq.TryGetValue(match.Hit.Sequence, out string? directSnippet))
+            && _redactedEventSummariesBySeq.TryGetValue((isSignalDirect, match.Hit.Sequence), out string? directSnippet))
         {
             AddSnippet(directSnippet);
         }

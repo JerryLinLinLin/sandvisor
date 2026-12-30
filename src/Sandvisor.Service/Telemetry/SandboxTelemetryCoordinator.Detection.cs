@@ -247,10 +247,21 @@ internal sealed partial class SandboxTelemetryCoordinator
                 return;
             }
 
-            SandboxDetectionPipeline pipeline = GetOrCreatePipeline(trimmedId, sandboxName, ownerSid);
-            if (!pipeline.IsFinalized)
+            if (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline))
             {
-                pipeline.RecordStaticCapabilityProfile(profile);
+                if (!pipeline.IsFinalized)
+                {
+                    pipeline.RecordStaticCapabilityProfile(profile);
+                }
+
+                return;
+            }
+
+            if (_runtime.IsRunning(trimmedId)
+                || _preVerifiedLaunchSignatures.ContainsKey(trimmedId)
+                || TryGetProcessTrustTable(trimmedId, out _))
+            {
+                GetOrCreateProcessTrustTable(trimmedId).RecordStaticCapabilityProfile(profile);
             }
         }
     }
@@ -281,17 +292,35 @@ internal sealed partial class SandboxTelemetryCoordinator
                 return;
             }
 
-            SandboxDetectionPipeline pipeline = GetOrCreatePipeline(trimmedId, sandboxName, ownerSid);
-            if (pipeline.IsFinalized)
+            if (_pipelines.TryGetValue(trimmedId, out SandboxDetectionPipeline? pipeline))
             {
+                if (pipeline.IsFinalized)
+                {
+                    return;
+                }
+
+                for (int i = 0; i < profiles.Count; i++)
+                {
+                    if (profiles[i] is not null)
+                    {
+                        pipeline.RecordStaticCapabilityProfile(profiles[i]);
+                    }
+                }
+
                 return;
             }
 
-            for (int i = 0; i < profiles.Count; i++)
+            if (_runtime.IsRunning(trimmedId)
+                || _preVerifiedLaunchSignatures.ContainsKey(trimmedId)
+                || TryGetProcessTrustTable(trimmedId, out _))
             {
-                if (profiles[i] is not null)
+                ProcessTrustTable trustTable = GetOrCreateProcessTrustTable(trimmedId);
+                for (int i = 0; i < profiles.Count; i++)
                 {
-                    pipeline.RecordStaticCapabilityProfile(profiles[i]);
+                    if (profiles[i] is not null)
+                    {
+                        trustTable.RecordStaticCapabilityProfile(profiles[i]);
+                    }
                 }
             }
         }
@@ -1470,13 +1499,51 @@ internal sealed partial class SandboxTelemetryCoordinator
         MemoryArtifactIngestResult result,
         StaticCapabilityProfile? staticProfile)
     {
-        if (result.IsPe || staticProfile is null)
+        if (staticProfile is null)
         {
             return;
         }
 
         SvMemoryPayloadReason payloadReason = (SvMemoryPayloadReason)reason;
-        if (payloadReason is SvMemoryPayloadReason.AmsiFullScript or SvMemoryPayloadReason.DotNetAssembly)
+        if (payloadReason == SvMemoryPayloadReason.DotNetAssembly)
+        {
+            return;
+        }
+
+        if (payloadReason == SvMemoryPayloadReason.AmsiFullScript)
+        {
+            if ((staticProfile.StructuralFlags & StaticStructuralAnomalies.ScriptAmsiOrEtwBypass) == 0
+                && (staticProfile.CapabilityBits & StaticCapabilityBits.ScriptAmsiOrEtwBypass) == 0)
+            {
+                return;
+            }
+
+            var amsiDetail = new StringBuilder(256);
+            amsiDetail.Append(string.Create(
+                CultureInfo.InvariantCulture,
+                $"pid={processId}, reason={payloadReason}, sha256={result.Sha256Hex}, file={Path.GetFileName(hostFilePath)}"));
+            AppendStaticProfileTagsToDetail(amsiDetail, staticProfile);
+
+            var amsiSignal = new TelemetrySecuritySignal(
+                Sequence: 0,
+                TimestampUtc: DateTimeOffset.UtcNow,
+                SignalCode: "MemoryAmsiScriptAnalysis",
+                Category: "Memory",
+                Severity: TelemetrySignalSeverity.Critical,
+                TrustLevel: TelemetryTrustLevel.HostVerified,
+                Score: 95,
+                Summary: "Host static analysis detected AMSI or ETW bypass primitives in captured script memory",
+                Detail: amsiDetail.ToString(),
+                ProcessName: null,
+                ProcessId: 0,
+                ProcessStartKey: 0,
+                Source: TelemetrySource.HostAudit);
+
+            EnqueueCoalescedHostSecuritySignal(sandboxId, sandboxName, ownerSid, amsiSignal);
+            return;
+        }
+
+        if (result.IsPe)
         {
             return;
         }
@@ -1532,7 +1599,10 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         if (staticProfile.StructuralFlags != StaticStructuralAnomalies.None)
         {
-            detailBuilder.Append(", structuralFlags=").Append(staticProfile.StructuralFlags);
+            string pipeDelimitedFlags = staticProfile.StructuralFlags
+                .ToString()
+                .Replace(", ", "|", StringComparison.Ordinal);
+            detailBuilder.Append(", structuralFlags=").Append(pipeDelimitedFlags);
         }
 
         IReadOnlyList<string> capTags = StaticCapabilityProfile.FormatCompactCapabilityTags(
@@ -2443,16 +2513,18 @@ internal sealed partial class SandboxTelemetryCoordinator
             coalescer.Dispose();
         }
 
-        if (_pendingSliceFlushTimers.TryRemove(sandboxId, out PendingSliceFlushSlot? flushSlot))
-        {
-            flushSlot.Dispose();
-        }
-
         lock (GetIngestLock(sandboxId))
         {
             if (_pipelines.TryRemove(sandboxId, out SandboxDetectionPipeline? removed))
             {
                 removed.MarkFinalized();
+            }
+
+            // Dispose and remove the pending slice flush timer INSIDE GetIngestLock after
+            // pipeline finalization so concurrent ingest/HCN threads cannot re-arm an orphaned timer.
+            if (_pendingSliceFlushTimers.TryRemove(sandboxId, out PendingSliceFlushSlot? flushSlot))
+            {
+                flushSlot.Dispose();
             }
         }
     }

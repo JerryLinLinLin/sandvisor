@@ -1794,17 +1794,31 @@
           }
         },
         {
-          "event": "api.call",
-          "where": {
-            "api": [
-              "NtContinue",
-              "NtContinueEx",
-              "NtSetContextThread",
-              "RtlWow64SetThreadContext",
-              "SetThreadContext"
-            ],
-            "tag": "hwbp_debug_reg"
-          }
+          "anyOf": [
+            {
+              "event": "api.signal",
+              "where": {
+                "api": [
+                  "AmsiTampered",
+                  "EtwEventWritePatched",
+                  "HookTamperedOrUnhooked"
+                ]
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "NtContinue",
+                  "NtContinueEx",
+                  "NtSetContextThread",
+                  "RtlWow64SetThreadContext",
+                  "SetThreadContext"
+                ],
+                "tag": "hwbp_debug_reg"
+              }
+            }
+          ]
         }
       ],
       "withinSeconds": 30
@@ -2083,6 +2097,7 @@
         "api": [
           "DuplicateTokenEx",
           "ImpersonateLoggedOnUser",
+          "NtDuplicateToken",
           "SetThreadToken"
         ],
         "trust": [
@@ -2094,7 +2109,7 @@
     {
       "id": "SV.Hook.PrivEsc.NamedPipeImpersonate",
       "title": "Named pipe client token impersonation invoked",
-      "description": "A non-system process invoked ImpersonateNamedPipeClient, a core primitive in Potato and named-pipe SYSTEM escalation.",
+      "description": "A non-system process created a named pipe and duplicated or impersonated a client token, a core primitive in Potato and named-pipe SYSTEM escalation.",
       "group": "SV.Hook.PrivEsc.TokenDriver",
       "groupTitle": "Token impersonation, driver control, and account management hooks",
       "severity": "suspicious",
@@ -2121,14 +2136,38 @@
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
       "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
-      "event": "api.call",
-      "where": {
-        "api": "ImpersonateNamedPipeClient",
-        "trust": [
-          "app",
-          "other"
-        ]
-      }
+      "sequence": [
+        {
+          "event": "api.call",
+          "where": {
+            "api": [
+              "ConnectNamedPipe",
+              "CreateNamedPipeW",
+              "NtCreateNamedPipeFile"
+            ],
+            "trust": [
+              "app",
+              "other"
+            ]
+          }
+        },
+        {
+          "event": "api.call",
+          "where": {
+            "api": [
+              "ImpersonateLoggedOnUser",
+              "ImpersonateNamedPipeClient",
+              "NtDuplicateToken",
+              "SetThreadToken"
+            ],
+            "trust": [
+              "app",
+              "other"
+            ]
+          }
+        }
+      ],
+      "withinSeconds": 30
     },
     {
       "id": "SV.Hook.PrivEsc.CreateProcessAsUser",

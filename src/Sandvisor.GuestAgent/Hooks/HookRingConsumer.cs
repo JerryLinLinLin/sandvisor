@@ -852,6 +852,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             string? arg1 = DecodeBoundedUtf8(arg1Span);
             string? arg2 = DecodeBoundedUtf8(arg2Span);
             argsSummary = CombineArgumentsSummary(arg1, arg2);
+            if (string.Equals(apiName, "SetFileAttributesW", StringComparison.OrdinalIgnoreCase)
+                && rec.AuxValue != 0UL)
+            {
+                string attrsToken = string.Create(CultureInfo.InvariantCulture, $"attrs=0x{unchecked((uint)rec.AuxValue):X}");
+                argsSummary = string.IsNullOrWhiteSpace(argsSummary)
+                    ? attrsToken
+                    : string.Concat(argsSummary, ", ", attrsToken);
+            }
         }
 
         string returnStatus = string.Create(CultureInfo.InvariantCulture, $"0x{unchecked((uint)rec.NtStatusOrRet):X8}");

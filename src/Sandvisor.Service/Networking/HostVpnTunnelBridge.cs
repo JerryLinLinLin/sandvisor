@@ -547,12 +547,11 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
 
                 if (_initialEmitted && _streamBytesSent >= _nextBytesWatermark)
                 {
-                    long delta = _streamBytesSent - _lastReportedBytesSent;
-                    if (delta > 0)
+                    if (_streamBytesSent > _lastReportedBytesSent)
                     {
                         _lastReportedBytesSent = _streamBytesSent;
                         _nextBytesWatermark = ComputeNextWatermark(_streamBytesSent);
-                        bytesUpdateDelta = delta;
+                        bytesUpdateDelta = _streamBytesSent;
                         updateProtocol = _emittedProtocol;
                         updateDomain = _emittedDomain;
                     }
@@ -631,7 +630,7 @@ public sealed partial class HostVpnTunnelBridge : IAsyncDisposable
                     domain = _emittedDomain;
                     if (_streamBytesSent > _lastReportedBytesSent)
                     {
-                        closeUpdateDelta = _streamBytesSent - _lastReportedBytesSent;
+                        closeUpdateDelta = _streamBytesSent;
                         _lastReportedBytesSent = _streamBytesSent;
                     }
                 }

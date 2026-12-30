@@ -205,6 +205,10 @@ internal sealed partial class SandboxRuntimeCoordinator
                 using (bgCallerToken)
                 {
                     int inspectedCount = 0;
+                    int enumeratedDirs = 0;
+                    int enumeratedEntries = 0;
+                    const int MaxEnumeratedDirectories = 128;
+                    const int MaxEnumeratedEntries = 4_096;
                     var enumOptions = new EnumerationOptions
                     {
                         AttributesToSkip = FileAttributes.ReparsePoint,
@@ -212,8 +216,13 @@ internal sealed partial class SandboxRuntimeCoordinator
                         RecurseSubdirectories = false,
                     };
 
-                    for (int d = 0; d < dirSnapshot.Count && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles; d++)
+                    for (int d = 0; d < dirSnapshot.Count && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles && enumeratedDirs < MaxEnumeratedDirectories && enumeratedEntries < MaxEnumeratedEntries; d++)
                     {
+                        if (!_runningSessions.ContainsKey(sandboxId))
+                        {
+                            break;
+                        }
+
                         (string hostDirPath, string guestMountPoint) = dirSnapshot[d];
                         try
                         {
@@ -228,43 +237,70 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 var stack = new Stack<(string FullDir, string RelDir, int Depth)>();
                                 stack.Push((canonicalRoot, string.Empty, 0));
 
-                                while (stack.Count > 0 && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles)
+                                while (stack.Count > 0
+                                    && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles
+                                    && enumeratedDirs < MaxEnumeratedDirectories
+                                    && enumeratedEntries < MaxEnumeratedEntries)
                                 {
+                                    if (!_runningSessions.ContainsKey(sandboxId))
+                                    {
+                                        break;
+                                    }
+
+                                    enumeratedDirs++;
                                     (string currentDir, string currentRel, int depth) = stack.Pop();
-                                    (List<string> childDirs, List<string> childFiles) = ProcessTokenHelper.RunWithCallerToken(
+                                    int remainingEntries = MaxEnumeratedEntries - enumeratedEntries;
+                                    (List<string> childDirs, List<string> childFiles, int seenEntries) = ProcessTokenHelper.RunWithCallerToken(
                                         caller,
                                         bgCallerToken,
                                         () =>
                                         {
                                             var dirs = new List<string>();
                                             var files = new List<string>();
+                                            int seen = 0;
                                             try
                                             {
                                                 foreach (string file in Directory.EnumerateFiles(currentDir, "*", enumOptions))
                                                 {
+                                                    if (++seen > remainingEntries)
+                                                    {
+                                                        break;
+                                                    }
+
                                                     if (GuestControlClient.IsStaticInspectableExtension(Path.GetExtension(file)))
                                                     {
                                                         files.Add(file);
                                                     }
                                                 }
 
-                                                if (depth < MaxMappedDirectoryStaticScanDepth)
+                                                if (depth < MaxMappedDirectoryStaticScanDepth && seen < remainingEntries)
                                                 {
                                                     foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", enumOptions))
                                                     {
+                                                        if (++seen > remainingEntries || dirs.Count >= MaxEnumeratedDirectories)
+                                                        {
+                                                            break;
+                                                        }
+
                                                         dirs.Add(subDir);
                                                     }
                                                 }
                                             }
-                                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
                                             {
                                             }
 
-                                            return (dirs, files);
+                                            return (dirs, files, seen);
                                         });
+                                    enumeratedEntries += seenEntries;
 
                                     for (int f = 0; f < childFiles.Count && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles; f++)
                                     {
+                                        if (!_runningSessions.ContainsKey(sandboxId))
+                                        {
+                                            break;
+                                        }
+
                                         string hostFile = childFiles[f];
                                         string fileName = Path.GetFileName(hostFile);
                                         string relPath = string.IsNullOrEmpty(currentRel)
@@ -293,10 +329,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                                                     knownLength: fileLen,
                                                     allowTier2: false);
                                                 inspectedCount++;
-                                                if (staticProfile.FormatKind != StaticArtifactFormatKind.Unknown
-                                                    || staticProfile.CapabilityBits != StaticCapabilityBits.None
-                                                    || staticProfile.StructuralFlags != StaticStructuralAnomalies.None
-                                                    || staticProfile.Capabilities.Count > 0)
+                                                if (_runningSessions.ContainsKey(sandboxId)
+                                                    && (staticProfile.FormatKind != StaticArtifactFormatKind.Unknown
+                                                        || staticProfile.CapabilityBits != StaticCapabilityBits.None
+                                                        || staticProfile.StructuralFlags != StaticStructuralAnomalies.None
+                                                        || staticProfile.Capabilities.Count > 0))
                                                 {
                                                     InvokeTelemetryStaticCapabilityProfileBestEffort(
                                                         sandboxId,
@@ -308,6 +345,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                         }
                                         catch (Exception ex) when (ex is IOException
                                             or UnauthorizedAccessException
+                                            or System.ComponentModel.Win32Exception
                                             or ArgumentException
                                             or NotSupportedException
                                             or PathTooLongException
@@ -338,6 +376,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                         }
                         catch (Exception ex) when (ex is IOException
                             or UnauthorizedAccessException
+                            or System.ComponentModel.Win32Exception
                             or ArgumentException
                             or NotSupportedException
                             or PathTooLongException)
@@ -3331,6 +3370,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             // Mount T2 authenticated virtual read-only single/multi-file shares.
             List<ActiveVirtualPlan9Mount> activeVirtualMounts = [];
             List<PreVerifiedLaunchFileInput> preVerifiedLaunchFiles = [];
+            List<(string ShareAccessName, string ShareId, string GuestPath)>? asyncVirtualStaticTargets = null;
             string? aggregatedShareName = null;
             string? aggregatedGuestMountPoint = null;
             if (plannedVirtualMounts.Count > 0)
@@ -3350,7 +3390,6 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 string? callerProfileForVirtual = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
                 var mountedVirtualShares = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                List<(string ShareAccessName, string ShareId, string GuestPath)>? asyncVirtualStaticTargets = null;
 
                 for (int i = 0; i < plannedVirtualMounts.Count; i++)
                 {
@@ -3468,38 +3507,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                         IsProfileRule: vmMount.IsProfileRule,
                         MountedAtUtc: DateTimeOffset.UtcNow,
                         ConfiguredHostPath: vmMount.ConfiguredHostPath ?? vmMount.HostFilePath));
-                }
-
-                if (!isTemplateMaintenance && asyncVirtualStaticTargets is { Count: > 0 })
-                {
-                    VirtualReadOnlyPlan9Server capturedServer = virtualPlan9Server;
-                    string capturedSandboxId = profile.Id;
-                    string capturedSandboxName = profile.Name;
-                    string capturedOwnerSid = !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid;
-                    List<(string ShareAccessName, string ShareId, string GuestPath)> capturedTargets = asyncVirtualStaticTargets;
-
-                    _ = Task.Run(
-                        () =>
-                        {
-                            for (int t = 0; t < capturedTargets.Count; t++)
-                            {
-                                (string shareAccess, string shareId, string targetGuestPath) = capturedTargets[t];
-                                StaticCapabilityProfile? siblingProfile = capturedServer.AnalyzeEntryStaticCapabilities(
-                                    shareAccess,
-                                    shareId,
-                                    targetGuestPath,
-                                    allowTier2: false);
-                                if (siblingProfile is not null)
-                                {
-                                    InvokeTelemetryStaticCapabilityProfileBestEffort(
-                                        capturedSandboxId,
-                                        siblingProfile,
-                                        capturedSandboxName,
-                                        capturedOwnerSid);
-                                }
-                            }
-                        },
-                        CancellationToken.None);
                 }
             }
 
@@ -3920,6 +3927,52 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
 
             SyncSessionMappedHostPathPrefixesBestEffort(session);
+
+            if (!isTemplateMaintenance
+                && virtualPlan9Server is not null
+                && asyncVirtualStaticTargets is { Count: > 0 })
+            {
+                VirtualReadOnlyPlan9Server capturedServer = virtualPlan9Server;
+                string capturedSandboxId = session.SandboxId;
+                string capturedSandboxName = session.Name;
+                string capturedOwnerSid = !string.IsNullOrWhiteSpace(session.OwnerSid) ? session.OwnerSid : caller.Sid;
+                List<(string ShareAccessName, string ShareId, string GuestPath)> capturedTargets = asyncVirtualStaticTargets;
+
+                _ = Task.Run(
+                    () =>
+                    {
+                        for (int t = 0; t < capturedTargets.Count; t++)
+                        {
+                            if (!_runningSessions.ContainsKey(capturedSandboxId))
+                            {
+                                break;
+                            }
+
+                            try
+                            {
+                                (string shareAccess, string shareId, string targetGuestPath) = capturedTargets[t];
+                                StaticCapabilityProfile? siblingProfile = capturedServer.AnalyzeEntryStaticCapabilities(
+                                    shareAccess,
+                                    shareId,
+                                    targetGuestPath,
+                                    allowTier2: false);
+                                if (siblingProfile is not null && _runningSessions.ContainsKey(capturedSandboxId))
+                                {
+                                    InvokeTelemetryStaticCapabilityProfileBestEffort(
+                                        capturedSandboxId,
+                                        siblingProfile,
+                                        capturedSandboxName,
+                                        capturedOwnerSid);
+                                }
+                            }
+                            catch (Exception ex) when (ex is ObjectDisposedException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+                            {
+                                break;
+                            }
+                        }
+                    },
+                    CancellationToken.None);
+            }
 
             if (!isTemplateMaintenance && plannedMounts.Count > 0)
             {

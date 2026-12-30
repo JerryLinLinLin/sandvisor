@@ -66,7 +66,6 @@ internal sealed partial class SandboxTelemetryCoordinator
         ProcessTrustTable trustTable = GetOrCreateProcessTrustTable(trimmedId);
         DateTimeOffset verifiedAtUtc = DateTimeOffset.UtcNow;
 
-        List<StaticCapabilityProfile>? staticProfilesToRecord = null;
         for (int i = 0; i < files.Count; i++)
         {
             PreVerifiedLaunchFileInput input = files[i];
@@ -76,16 +75,16 @@ internal sealed partial class SandboxTelemetryCoordinator
             }
 
             string trimmedGuestPath = input.GuestPath.Trim();
+            StaticCapabilityProfile? boundProfile = null;
             if (input.StaticProfile is not null)
             {
-                StaticCapabilityProfile boundProfile = string.Equals(
+                boundProfile = string.Equals(
                     input.StaticProfile.GuestPathOrArtifactRef,
                     trimmedGuestPath,
                     StringComparison.Ordinal)
                     ? input.StaticProfile
                     : input.StaticProfile with { GuestPathOrArtifactRef = trimmedGuestPath };
-                staticProfilesToRecord ??= [];
-                staticProfilesToRecord.Add(boundProfile);
+                trustTable.RecordStaticCapabilityProfile(boundProfile);
             }
 
             if (input.Inspection is null || !input.Inspection.IsPe)
@@ -101,7 +100,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 IsWritableCopy: input.IsWritableCopy,
                 VerificationResult: verified,
                 VerifiedAtUtc: verifiedAtUtc,
-                StaticProfile: input.StaticProfile);
+                StaticProfile: boundProfile);
 
             string normalizedKey = TrustDampingPolicy.NormalizePath(record.GuestPath);
             if (normalizedKey.Length > 0 && (sandboxMap.Count < MaxPreVerifiedSignaturesPerSandbox || sandboxMap.ContainsKey(normalizedKey)))
@@ -110,11 +109,6 @@ internal sealed partial class SandboxTelemetryCoordinator
             }
 
             trustTable.SeedHostVerifiedLaunchFile(record);
-        }
-
-        if (staticProfilesToRecord is { Count: > 0 })
-        {
-            RecordStaticCapabilityProfiles(trimmedId, staticProfilesToRecord);
         }
     }
 

@@ -358,9 +358,14 @@ public static class PeAndRuntimeStaticAnalyzer
                     ref truncated);
             }
 
-            if (!IsBudgetExceeded(stopwatch, ref truncated))
+            if (optHeader.DebugTableDirectory.Size is > 0 and <= 4096
+                && !IsBudgetExceeded(stopwatch, ref truncated))
             {
                 InspectDebugDirectory(peReader, evidence);
+            }
+            else if (optHeader.DebugTableDirectory.Size > 4096)
+            {
+                truncated = true;
             }
 
             if (!IsBudgetExceeded(stopwatch, ref truncated)
@@ -378,18 +383,25 @@ public static class PeAndRuntimeStaticAnalyzer
             }
 
             // 5. .NET ECMA-335 Metadata parsing (100% Native AOT compatible).
+            // Recognize CLR header presence unconditionally (O(1) header check) so cold-start or
+            // CPU contention never misclassifies a .NET assembly as PeNative or triggers SparseImports.
             bool isDotNet = false;
             if (headers.CorHeader is { } corHeader
                 && corHeader.MetadataDirectory.Size > 0
-                && corHeader.MetadataDirectory.Size <= MaxMetadataDirectoryBytes
-                && TryHasDotNetMetadata(peReader)
-                && !IsBudgetExceeded(stopwatch, ref truncated))
+                && TryHasDotNetMetadata(peReader))
             {
-                isDotNet = TryInspectDotNetMetadata(peReader, evidence, stopwatch, ref truncated);
-                if (isDotNet)
+                isDotNet = true;
+                evidence.Facts |= StaticFactFlags.FormatIsDotNet;
+                packerOrRuntimeTag ??= "DotNet";
+
+                if (corHeader.MetadataDirectory.Size <= MaxMetadataDirectoryBytes
+                    && !IsBudgetExceeded(stopwatch, ref truncated))
                 {
-                    evidence.Facts |= StaticFactFlags.FormatIsDotNet;
-                    packerOrRuntimeTag ??= "DotNet";
+                    _ = TryInspectDotNetMetadata(peReader, evidence, stopwatch, ref truncated);
+                }
+                else if (corHeader.MetadataDirectory.Size > MaxMetadataDirectoryBytes)
+                {
+                    truncated = true;
                 }
             }
 
@@ -411,6 +423,11 @@ public static class PeAndRuntimeStaticAnalyzer
                     evidence.Facts |= StaticFactFlags.FormatIsGo;
                     packerOrRuntimeTag ??= "Go";
                 }
+            }
+
+            if (isGo)
+            {
+                packerOrRuntimeTag ??= "Go";
             }
 
             // 7. Sparse imports check (native executables with code; skip .NET, pure resource DLLs, and truncated IAT scans).

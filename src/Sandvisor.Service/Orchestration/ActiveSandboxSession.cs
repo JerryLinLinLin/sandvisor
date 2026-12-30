@@ -135,7 +135,7 @@ internal sealed class ActiveSandboxSession
 
     private readonly record struct AllowedVpnDedupEntry(
         long LastEmitTimestamp,
-        bool HighBytesEmitted);
+        long HighestEmittedBytes);
 
     private static readonly TimeSpan s_agentRestartCooldown = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan s_agentRestartWindow = TimeSpan.FromMinutes(5);
@@ -762,6 +762,7 @@ internal sealed class ActiveSandboxSession
         string remoteIp = string.IsNullOrWhiteSpace(ev.RemoteEndpoint) ? string.Empty : ev.RemoteEndpoint.Trim();
         string domain = string.IsNullOrWhiteSpace(ev.DomainName) ? string.Empty : ev.DomainName.Trim();
         bool isFailed = string.Equals(ev.Outcome, "failed", StringComparison.OrdinalIgnoreCase);
+        bool isBytesUpdate = string.Equals(ev.Outcome, "bytes_update", StringComparison.OrdinalIgnoreCase);
         bool isHighBytes = ev.BytesSent >= AllowedVpnHighBytesBypassThreshold;
         var key = new AllowedVpnDedupKey(protocol, remoteIp, ev.RemotePort, domain, isFailed);
         long now = Stopwatch.GetTimestamp();
@@ -771,9 +772,11 @@ internal sealed class ActiveSandboxSession
             if (_recentAllowedVpnEvents.TryGetValue(key, out AllowedVpnDedupEntry existing)
                 && Stopwatch.GetElapsedTime(existing.LastEmitTimestamp, now) < s_allowedVpnDedupWindow)
             {
-                if (isHighBytes && !existing.HighBytesEmitted)
+                if (isHighBytes
+                    && ((isBytesUpdate && ev.BytesSent > existing.HighestEmittedBytes)
+                        || existing.HighestEmittedBytes < AllowedVpnHighBytesBypassThreshold))
                 {
-                    _recentAllowedVpnEvents[key] = existing with { HighBytesEmitted = true };
+                    _recentAllowedVpnEvents[key] = existing with { HighestEmittedBytes = Math.Max(existing.HighestEmittedBytes, ev.BytesSent) };
                     return true;
                 }
 
@@ -785,7 +788,7 @@ internal sealed class ActiveSandboxSession
                 PruneExpiredAllowedVpnEventsLocked(now);
             }
 
-            _recentAllowedVpnEvents[key] = new AllowedVpnDedupEntry(now, isHighBytes);
+            _recentAllowedVpnEvents[key] = new AllowedVpnDedupEntry(now, Math.Max(0L, ev.BytesSent));
             return true;
         }
     }

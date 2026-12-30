@@ -582,6 +582,77 @@ public static partial class NonPeStaticAnalyzer
     /// <see cref="MaxEntryDecompressedBytes"/>, <see cref="MaxTotalDecompressedBytes"/>,
     /// <see cref="MaxCompressionRatio"/>, and zero nested ZIP recursion.
     /// </summary>
+    /// <summary>
+    /// Pre-validates ZIP End-of-Central-Directory (EOCD) entry count and central directory byte size
+    /// before instantiating <see cref="ZipArchive"/> so crafted central-directory bombs cannot force
+    /// unbounded entry/string allocations before <see cref="MaxZipEntries"/> runs.
+    /// </summary>
+    private static bool IsZipCentralDirectoryWithinSafeBounds(
+        Stream stream,
+        long fileLength,
+        int maxEntries,
+        uint maxCentralDirBytes)
+    {
+        if (fileLength < 22)
+        {
+            return false;
+        }
+
+        const int MaxEocdWindowBytes = 65_557; // 22-byte EOCD + max 65,535-byte ZIP comment
+        int windowLen = (int)Math.Min(fileLength, MaxEocdWindowBytes);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(windowLen);
+        try
+        {
+            long startOff = fileLength - windowLen;
+            int read = PeAndRuntimeStaticAnalyzer.ReadSlice(stream, startOff, buf.AsSpan(0, windowLen));
+            if (read < 22)
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> span = buf.AsSpan(0, read);
+            for (int i = read - 22; i >= 0; i--)
+            {
+                if (span[i] == 0x50 && span[i + 1] == 0x4B && span[i + 2] == 0x05 && span[i + 3] == 0x06)
+                {
+                    ushort commentLen = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(i + 20, 2));
+                    if (i + 22 + commentLen != read)
+                    {
+                        continue;
+                    }
+
+                    ushort totalEntries = BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(i + 10, 2));
+                    uint cdSize = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(i + 12, 4));
+                    uint cdOffset = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(i + 16, 4));
+
+                    // Reject ZIP64 sentinel values or oversized central directories before ZipArchive allocates.
+                    if (totalEntries == 0xFFFF || cdSize == 0xFFFF_FFFFu || cdOffset == 0xFFFF_FFFFu)
+                    {
+                        return false;
+                    }
+
+                    if (totalEntries > maxEntries || cdSize > maxCentralDirBytes)
+                    {
+                        return false;
+                    }
+
+                    if ((long)cdOffset + cdSize > fileLength)
+                    {
+                        return false;
+                    }
+
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
     internal static StaticCapabilityProfile AnalyzeOoxml(
         Stream stream,
         long fileLength,
@@ -601,43 +672,54 @@ public static partial class NonPeStaticAnalyzer
         double entropy = ComputeStreamPrefixEntropy(stream, fileLength, 64 * 1024);
         long totalDecompressedBytes = 0;
 
-        try
+        const long MaxOoxmlArchiveFileBytes = 32L * 1024 * 1024;
+        const int MaxPreScanZipEntries = 4_096;
+        const uint MaxPreScanCentralDirBytes = 1024u * 1024u;
+
+        if (fileLength > MaxOoxmlArchiveFileBytes
+            || !IsZipCentralDirectoryWithinSafeBounds(stream, fileLength, MaxPreScanZipEntries, MaxPreScanCentralDirBytes))
         {
-            stream.Position = 0;
-            using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
-
-            int entryCount = archive.Entries.Count;
-            if (entryCount > MaxZipEntries)
-            {
-                truncated = true;
-            }
-
-            int limit = Math.Min(entryCount, MaxZipEntries);
-            byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(32 * 1024);
-            Span<ulong> magicBits = stackalloc ulong[1];
-
+            truncated = true;
+        }
+        else
+        {
             try
             {
-                for (int i = 0; i < limit; i++)
+                stream.Position = 0;
+                using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+
+                int entryCount = archive.Entries.Count;
+                if (entryCount > MaxZipEntries)
                 {
-                    if (stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs
-                        || totalDecompressedBytes >= MaxTotalDecompressedBytes)
+                    truncated = true;
+                }
+
+                int limit = Math.Min(entryCount, MaxZipEntries);
+                byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(32 * 1024);
+                Span<ulong> magicBits = stackalloc ulong[1];
+
+                try
+                {
+                    for (int i = 0; i < limit; i++)
                     {
-                        truncated = true;
-                        break;
-                    }
+                        if (stopwatch.ElapsedMilliseconds >= PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs
+                            || totalDecompressedBytes >= MaxTotalDecompressedBytes)
+                        {
+                            truncated = true;
+                            break;
+                        }
 
-                    ZipArchiveEntry entry = archive.Entries[i];
-                    string entryPath = entry.FullName.Replace('\\', '/');
+                        ZipArchiveEntry entry = archive.Entries[i];
+                        string entryPath = entry.FullName.Replace('\\', '/');
 
-                    // Structural entry path detections (zero decompression needed).
-                    bool isVba = entryPath.EndsWith("/vbaProject.bin", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.Equals("vbaProject.bin", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.StartsWith("xl/macrosheets/", StringComparison.OrdinalIgnoreCase)
-                        || entryPath.StartsWith("xl/dialogsheets/", StringComparison.OrdinalIgnoreCase);
+                        // Structural entry path detections (zero decompression needed).
+                        bool isVba = entryPath.EndsWith("/vbaProject.bin", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.Equals("vbaProject.bin", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.StartsWith("xl/macrosheets/", StringComparison.OrdinalIgnoreCase)
+                            || entryPath.StartsWith("xl/dialogsheets/", StringComparison.OrdinalIgnoreCase);
 
-                    if (isVba)
-                    {
+                        if (isVba)
+                        {
                         evidence.StructuralFlags |= StaticStructuralAnomalies.OfficeMacroPresent;
                     }
 
@@ -747,6 +829,7 @@ public static partial class NonPeStaticAnalyzer
         catch (Exception ex) when (ex is InvalidDataException or IOException or NotSupportedException)
         {
             truncated = true;
+        }
         }
 
         StaticCapabilityEvaluation eval = StaticCapabilityRuleCatalog.Evaluate(evidence);

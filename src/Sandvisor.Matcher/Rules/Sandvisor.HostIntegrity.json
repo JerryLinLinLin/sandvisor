@@ -357,7 +357,10 @@
         "trustLevel": "HostVerified",
         "unattributedByGuest": "true",
         "isPrivateIp": "false"
-      }
+      },
+      "count": 3,
+      "withinSeconds": 60,
+      "distinctBy": "endpoint"
     },
     {
       "id": "SV.Host.Network.WfpBlockedBurst",
@@ -726,6 +729,9 @@
       "isLowConfidenceNoise": false,
       "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
       "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "coversHostSignal": [
+        "ShellcodeStaticPrimitives"
+      ],
       "event": "host.signal",
       "where": {
         "signal": [

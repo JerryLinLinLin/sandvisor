@@ -320,9 +320,84 @@ public static class TelemetryContextRedactor
         return port > 0 ? $"{clean}:{port}" : clean;
     }
 
+    /// <summary>
+    /// Sanitizes an endpoint, URL, or prefixed network token (<c>bits:http://...</c>, <c>dns:...</c>)
+    /// by replacing private LAN IP hosts with <c>[PRIVATE_LAN_IP]</c> and cloud IMDS hosts with
+    /// <c>[CLOUD_IMDS]</c> before inclusion in Zone 2 prompts or rule evidence.
+    /// </summary>
+    public static string SanitizeUrlOrEndpointPrivateAndImdsHosts(string? text, bool isBlocked = false)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = text.Trim();
+        string prefix = string.Empty;
+        string body = trimmed;
+        if (trimmed.StartsWith("bits:", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("dns:", StringComparison.OrdinalIgnoreCase))
+        {
+            int colonIdx = trimmed.IndexOf(':');
+            prefix = trimmed[..(colonIdx + 1)];
+            body = trimmed[(colonIdx + 1)..].Trim();
+        }
+
+        if (Uri.TryCreate(body, UriKind.Absolute, out Uri? uri)
+            && !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            string host = uri.DnsSafeHost;
+            string? replacement = null;
+            if (IsCloudMetadataEndpoint(host))
+            {
+                replacement = "[CLOUD_IMDS]";
+            }
+            else if (IsPrivateOrLinkLocalEndpoint(host))
+            {
+                replacement = isBlocked ? "[BLOCKED_PRIVATE_LAN]" : "[PRIVATE_LAN_IP]";
+            }
+
+            if (replacement is not null)
+            {
+                string portPart = uri.IsDefaultPort || uri.Port <= 0 ? string.Empty : $":{uri.Port}";
+                string pathPart = string.IsNullOrEmpty(uri.AbsolutePath) ? string.Empty : uri.AbsolutePath;
+                return string.Concat(prefix, uri.Scheme, "://", replacement, portPart, pathPart);
+            }
+
+            return trimmed;
+        }
+
+        if (IsCloudMetadataEndpoint(body))
+        {
+            return string.Concat(prefix, "[CLOUD_IMDS]");
+        }
+
+        if (IsPrivateOrLinkLocalEndpoint(body))
+        {
+            return string.Concat(prefix, isBlocked ? "[BLOCKED_PRIVATE_LAN]" : "[PRIVATE_LAN_IP]");
+        }
+
+        return trimmed;
+    }
+
     private static string ExtractHostFromEndpoint(string endpoint)
     {
         string candidate = endpoint.Trim();
+        if (candidate.StartsWith("bits:", StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = candidate[5..].Trim();
+        }
+        else if (candidate.StartsWith("dns:", StringComparison.OrdinalIgnoreCase))
+        {
+            candidate = candidate[4..].Trim();
+        }
+
+        if (Uri.TryCreate(candidate, UriKind.Absolute, out Uri? uri)
+            && !string.IsNullOrWhiteSpace(uri.DnsSafeHost))
+        {
+            return uri.DnsSafeHost;
+        }
+
         if (candidate.StartsWith('['))
         {
             int closeBracket = candidate.IndexOf(']');

@@ -1154,6 +1154,7 @@ public static class JuliusScoringEngine
         bool hasNonQuietCounts = false;
         int targetNonQuietCount = 0;
         string? targetWorstClusterId = null;
+        int targetDeterministicScore = 100;
         for (int i = 0; i < trailingSlices.Count; i++)
         {
             JuliusBackfillSliceRecord rec = trailingSlices[i];
@@ -1166,6 +1167,7 @@ public static class JuliusScoringEngine
             {
                 targetNonQuietCount = rec.NonQuietSliceCount;
                 targetWorstClusterId = rec.WorstClusterId;
+                targetDeterministicScore = rec.DeterministicScore;
             }
         }
 
@@ -1191,12 +1193,18 @@ public static class JuliusScoringEngine
         for (int i = 0; i < trailingSlices.Count; i++)
         {
             JuliusBackfillSliceRecord record = trailingSlices[i];
-            if (modelScore >= SafeThreshold
-                && record.SliceIndex > targetSliceIndex
-                && !string.IsNullOrEmpty(record.WorstClusterId)
-                && !string.Equals(record.WorstClusterId, targetWorstClusterId, StringComparison.Ordinal))
+            if (modelScore >= SafeThreshold && record.SliceIndex > targetSliceIndex)
             {
-                staleBenignInvalidated = true;
+                bool clusterChanged = !string.IsNullOrEmpty(record.WorstClusterId)
+                    && !string.Equals(record.WorstClusterId, targetWorstClusterId, StringComparison.Ordinal);
+                bool sameClusterMaliciousDrop = record.HadSpecificApiOrHostSuspicious
+                    && record.DeterministicScore < SuspiciousThreshold
+                    && (targetDeterministicScore >= SuspiciousThreshold
+                        || record.DeterministicScore < targetDeterministicScore);
+                if (clusterChanged || sameClusterMaliciousDrop)
+                {
+                    staleBenignInvalidated = true;
+                }
             }
 
             int deltaNonQuiet = hasNonQuietCounts

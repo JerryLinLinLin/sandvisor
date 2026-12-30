@@ -1076,6 +1076,7 @@ internal sealed partial class GuestControlClient
                         }
                         catch (Exception ex) when (ex is IOException
                             or UnauthorizedAccessException
+                            or System.ComponentModel.Win32Exception
                             or ArgumentException
                             or NotSupportedException
                             or PathTooLongException

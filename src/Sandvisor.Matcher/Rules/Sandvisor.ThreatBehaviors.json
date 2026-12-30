@@ -5303,9 +5303,22 @@
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise IT deploys signed Office add-ins via managed installers rather than disabling VBA warnings or dropping XLL/WLL/Startup files from untrusted processes.",
       "maliciousContext": "Detects VBA macro security downgrade, Protected View disabling, remote template fetches, Office Startup/XLL/WLL add-in drops, COM add-in hijacks, and macro executable drops.",
-      "event": "network.observe",
+      "event": "api.call",
       "where": {
         "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": [
+              "HttpOpenRequestA",
+              "HttpOpenRequestW",
+              "InternetOpenUrlA",
+              "InternetOpenUrlW",
+              "URLDownloadToFileA",
+              "URLDownloadToFileW",
+              "WinHttpOpenRequest"
+            ]
+          },
           {
             "field": "process",
             "op": "equals",
@@ -6700,7 +6713,30 @@
       "maliciousContext": "Detects unsigned DLL loads from Temp, AppData, Public, or removable media, system DLL version downgrades, and suspicious driver registry paths.",
       "event": "module.load",
       "where": {
-        "isSystemVersionDowngrade": "true"
+        "any": [
+          {
+            "field": "isSystemVersionDowngrade",
+            "op": "equals",
+            "value": "true"
+          },
+          {
+            "all": [
+              {
+                "field": "path",
+                "op": "windowsPath",
+                "value": [
+                  "?:\\Windows\\System32\\*.dll",
+                  "?:\\Windows\\SysWOW64\\*.dll"
+                ]
+              },
+              {
+                "field": "signatureValid",
+                "op": "equals",
+                "value": "false"
+              }
+            ]
+          }
+        ]
       }
     },
     {

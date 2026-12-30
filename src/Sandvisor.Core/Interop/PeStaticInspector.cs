@@ -714,7 +714,7 @@ public static class PeStaticInspector
             if (tlsDirRva != 0u
                 && tlsDirSize >= minTlsSize
                 && remainingBudget >= 48
-                && TryLightRvaToFileOffset(secSpan, tlsDirRva, out long tlsFileOffset, out long tlsAvail)
+                && TryLightRvaToFileOffset(secSpan, tlsDirRva, fileLength, out long tlsFileOffset, out long tlsAvail)
                 && tlsAvail >= minTlsSize)
             {
                 Span<byte> tlsBytes = stackalloc byte[40];
@@ -729,7 +729,7 @@ public static class PeStaticInspector
                         ulong callbacksRva64 = callbacksVa - imageBase;
                         int ptrSize = isPe32Plus ? 8 : 4;
                         if (callbacksRva64 <= uint.MaxValue
-                            && TryLightRvaToFileOffset(secSpan, (uint)callbacksRva64, out long cbOffset, out long cbAvail)
+                            && TryLightRvaToFileOffset(secSpan, (uint)callbacksRva64, fileLength, out long cbOffset, out long cbAvail)
                             && cbAvail >= ptrSize)
                         {
                             Span<byte> cbPtr = stackalloc byte[8];
@@ -1034,6 +1034,7 @@ public static class PeStaticInspector
     private static bool TryLightRvaToFileOffset(
         ReadOnlySpan<LightSectionInfo> sections,
         uint rva,
+        long fileLength,
         out long fileOffset,
         out long availableBytes)
     {
@@ -1049,8 +1050,14 @@ public static class PeStaticInspector
             long delta = (long)rva - sec.VirtualAddress;
             if (delta < mappedLen)
             {
-                fileOffset = sec.RawPointer + delta;
-                availableBytes = mappedLen - delta;
+                long candidateOffset = (long)sec.RawPointer + delta;
+                if (candidateOffset < 0 || candidateOffset >= fileLength)
+                {
+                    continue;
+                }
+
+                fileOffset = candidateOffset;
+                availableBytes = Math.Min(mappedLen - delta, fileLength - candidateOffset);
                 return true;
             }
         }
@@ -1077,8 +1084,9 @@ public static class PeStaticInspector
         totalImports = 0;
         sawGetProcAddress = false;
 
-        if (!TryLightRvaToFileOffset(sections, importDirRva, out long importFileOffset, out long importAvail)
-            || importAvail < 20)
+        if (!TryLightRvaToFileOffset(sections, importDirRva, fileLength, out long importFileOffset, out long importAvail)
+            || importAvail < 20
+            || importFileOffset >= fileLength)
         {
             return;
         }
@@ -1086,12 +1094,20 @@ public static class PeStaticInspector
         // Read one contiguous window around the import directory (reserving 4 KiB for fallback reads
         // when thunks or Hint/Name entries lie outside the primary window).
         long windowStart = Math.Max(0L, importFileOffset - 2048L);
-        int windowBudgetCap = remainingBudget > 8192 ? remainingBudget - 4096 : remainingBudget;
-        int windowCap = (int)Math.Min(Math.Min(maxWindowBytes, windowBudgetCap), fileLength - windowStart);
-        if (windowCap < 20)
+        long availInFile = fileLength - windowStart;
+        if (availInFile < 20)
         {
             return;
         }
+
+        int windowBudgetCap = remainingBudget > 8192 ? remainingBudget - 4096 : remainingBudget;
+        long clampedCap = Math.Min(Math.Min((long)maxWindowBytes, windowBudgetCap), availInFile);
+        if (clampedCap < 20)
+        {
+            return;
+        }
+
+        int windowCap = (int)clampedCap;
 
         byte[] windowBuf = ArrayPool<byte>.Shared.Rent(windowCap);
         try
@@ -1149,7 +1165,7 @@ public static class PeStaticInspector
                     break;
                 }
 
-                if (nameRva != 0u && TryLightRvaToFileOffset(sections, nameRva, out long dllNameOff, out _))
+                if (nameRva != 0u && TryLightRvaToFileOffset(sections, nameRva, fileLength, out long dllNameOff, out _))
                 {
                     ReadOnlySpan<byte> dllName = ReadAsciiZFromWindowOrStream(
                         stream,
@@ -1168,7 +1184,7 @@ public static class PeStaticInspector
                 }
 
                 uint thunkRva = origFirstThunk != 0u ? origFirstThunk : firstThunk;
-                if (thunkRva == 0u || !TryLightRvaToFileOffset(sections, thunkRva, out long thunkFileOff, out _))
+                if (thunkRva == 0u || !TryLightRvaToFileOffset(sections, thunkRva, fileLength, out long thunkFileOff, out _))
                 {
                     continue;
                 }
@@ -1215,7 +1231,7 @@ public static class PeStaticInspector
                     }
 
                     uint hintNameRva = unchecked((uint)thunkVal);
-                    if (!TryLightRvaToFileOffset(sections, hintNameRva + 2u, out long apiNameOff, out _))
+                    if (!TryLightRvaToFileOffset(sections, hintNameRva + 2u, fileLength, out long apiNameOff, out _))
                     {
                         continue;
                     }

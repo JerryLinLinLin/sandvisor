@@ -1113,7 +1113,8 @@ internal sealed class DetectionEventAdapter
                     arrivalMonoTicks,
                     out int matchedPid,
                     out ulong matchedStartKey,
-                    out string? matchedProcName))
+                    out string? matchedProcName,
+                    out bool ambiguousMultiTree))
                 {
                     if (BuildNetworkEvent(
                         netEvent,
@@ -1126,15 +1127,26 @@ internal sealed class DetectionEventAdapter
                         outputEvents.Add(attributedEv);
                     }
                 }
+                else if (ambiguousMultiTree)
+                {
+                    // Guest DID report matching flows across multiple execution trees; keep HOST_AUDIT
+                    // without marking unattributedByGuest=true (prevents CDN multi-tree false positives).
+                    if (BuildNetworkEvent(netEvent, forceHostVerified: true, unattributedByGuest: false) is { } ambiguousEv)
+                    {
+                        outputEvents.Add(ambiguousEv);
+                    }
+                }
                 else if (deferUnattributedHostEvents
-                    && !IsPrivateRfc1918Ip(netEvent.RemoteEndpoint)
-                    && !TelemetryContextRedactor.IsCloudMetadataEndpoint(netEvent.RemoteEndpoint))
+                    && IsEligibleForUnattributedEgressFlag(netEvent))
                 {
                     if (_pendingHostNetworkRing.Count >= MaxPendingHostNetworkEntries)
                     {
                         PendingHostNetworkEntry evicted = _pendingHostNetworkRing[0];
                         _pendingHostNetworkRing.RemoveAt(0);
-                        if (BuildNetworkEvent(evicted.NetworkEvent, forceHostVerified: true, unattributedByGuest: true) is { } evictedEv)
+                        if (BuildNetworkEvent(
+                            evicted.NetworkEvent,
+                            forceHostVerified: true,
+                            unattributedByGuest: IsEligibleForUnattributedEgressFlag(evicted.NetworkEvent)) is { } evictedEv)
                         {
                             outputEvents.Add(evictedEv);
                         }
@@ -1144,7 +1156,12 @@ internal sealed class DetectionEventAdapter
                 }
                 else
                 {
-                    if (BuildNetworkEvent(netEvent, forceHostVerified: true, unattributedByGuest: true) is { } unattributedEv)
+                    // Do not flag blocked WFP drops, bytes_update summaries, private/IMDS IPs, or
+                    // non-deferred stop/save-state flushes as guest-hidden unattributed egress.
+                    bool markUnattributed = !deferUnattributedHostEvents
+                        ? false
+                        : IsEligibleForUnattributedEgressFlag(netEvent);
+                    if (BuildNetworkEvent(netEvent, forceHostVerified: true, unattributedByGuest: markUnattributed) is { } unattributedEv)
                     {
                         outputEvents.Add(unattributedEv);
                     }
@@ -1226,7 +1243,7 @@ internal sealed class DetectionEventAdapter
         {
             var fields = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["signal"] = "GuestAgentBinaryModified",
+                ["signal"] = "GuestAgentServiceTampered",
                 ["category"] = "Tamper",
                 ["severity"] = "Critical",
                 ["source"] = "DiskDiff",
@@ -1679,6 +1696,7 @@ internal sealed class DetectionEventAdapter
         if (!string.IsNullOrWhiteSpace(proc.ImagePath))
         {
             fields["imagePath"] = SanitizeField(proc.ImagePath, MaxFieldChars);
+            fields["removableVolume"] = IsNonSystemRemovableVolumePath(proc.ImagePath) ? "true" : "false";
         }
 
         if (!string.IsNullOrWhiteSpace(proc.CommandLine))
@@ -1695,6 +1713,19 @@ internal sealed class DetectionEventAdapter
         ulong parentKey = parentPid > 0
             ? ResolveParentStartKey(parentPid, proc.ParentProcessStartKey)
             : 0UL;
+        TrackedProcessNode? parentNode = parentPid > 0 ? FindTrackedProcess(parentPid, parentKey) : null;
+        if (parentNode is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(parentNode.ImageName))
+            {
+                fields["parentProcess"] = SanitizeField(parentNode.ImageName, 260);
+            }
+
+            if (!string.IsNullOrWhiteSpace(parentNode.ImagePath))
+            {
+                fields["parentImagePath"] = SanitizeField(parentNode.ImagePath, MaxFieldChars);
+            }
+        }
 
         long? exitTicks = null;
         if (proc.ExitedAtUtc.HasValue)
@@ -2086,7 +2117,8 @@ internal sealed class DetectionEventAdapter
                     fields["structuralFlags"] = SanitizeField(structFlags, 256);
                 }
 
-                if (TryExtractNamedValue(signal.Detail, "staticCapabilities=", out string? staticCaps)
+                if ((TryExtractNamedValue(signal.Detail, "staticCapabilities=", out string? staticCaps)
+                        || TryExtractNamedValue(signal.Detail, "caps=", out staticCaps))
                     && !string.IsNullOrWhiteSpace(staticCaps))
                 {
                     fields["staticCapabilities"] = SanitizeField(staticCaps, 256);
@@ -2797,7 +2829,9 @@ internal sealed class DetectionEventAdapter
 
             if (apiToken is "WinHttpConnect" or "InternetConnectW" or "InternetConnectA")
             {
-                string? rawServer = ExtractNamedArgValue(summary, "server=") ?? ExtractNamedArgValue(detail, "server=");
+                string? rawServer = ExtractNamedArgValue(summary, "server=")
+                    ?? ExtractNamedArgValue(detail, "server=")
+                    ?? ExtractFirstPositionalNonKvArg(summary);
                 if (resolvedPort == 0
                     && (TryParseNamedUshort(summary, "port=", out ushort namedPort)
                         || TryParseNamedUshort(detail, "port=", out namedPort)))
@@ -2885,7 +2919,8 @@ internal sealed class DetectionEventAdapter
         {
             string? rawPipe = ExtractNamedArgValue(summary, "pipeName=")
                 ?? ExtractNamedArgValue(summary, "name=")
-                ?? ExtractNamedArgValue(detail, "pipeName=");
+                ?? ExtractNamedArgValue(detail, "pipeName=")
+                ?? ExtractFirstPositionalNonKvArg(summary);
             string safePipe = SanitizePipeNameToken(rawPipe);
             if (safePipe.Length > 0)
             {
@@ -2912,14 +2947,15 @@ internal sealed class DetectionEventAdapter
         // 13. HTTP verbs, URLs, and download destinations (WinHttp / WinINet / URLDownloadToFileA/W).
         if (apiToken is "WinHttpOpenRequest" or "HttpOpenRequestW" or "HttpOpenRequestA")
         {
-            string? rawVerb = ExtractNamedArgValue(summary, "verb=") ?? ExtractNamedArgValue(detail, "verb=");
+            TrySplitLegacyTwoArgs(summary, out string? posVerb, out string? posObj);
+            string? rawVerb = ExtractNamedArgValue(summary, "verb=") ?? ExtractNamedArgValue(detail, "verb=") ?? posVerb;
             string safeVerb = SanitizeApiIdentifier(rawVerb);
             if (safeVerb.Length > 0)
             {
                 fields["httpVerb"] = safeVerb.ToUpperInvariant();
             }
 
-            string? rawObj = ExtractNamedArgValue(summary, "object=") ?? ExtractNamedArgValue(detail, "object=");
+            string? rawObj = ExtractNamedArgValue(summary, "object=") ?? ExtractNamedArgValue(detail, "object=") ?? posObj;
             if (!string.IsNullOrWhiteSpace(rawObj))
             {
                 string cleanObj = SanitizeField(rawObj, MaxApiPathChars);
@@ -2931,7 +2967,8 @@ internal sealed class DetectionEventAdapter
         }
         else if (apiToken is "InternetOpenUrlW" or "InternetOpenUrlA" or "URLDownloadToFileW" or "URLDownloadToFileA")
         {
-            string? rawUrl = ExtractNamedArgValue(summary, "url=") ?? ExtractNamedArgValue(detail, "url=");
+            TrySplitLegacyTwoArgs(summary, out string? posUrl, out string? posFile);
+            string? rawUrl = ExtractNamedArgValue(summary, "url=") ?? ExtractNamedArgValue(detail, "url=") ?? posUrl;
             if (!string.IsNullOrWhiteSpace(rawUrl))
             {
                 string cleanUrl = SanitizeField(rawUrl, MaxApiPathChars);
@@ -2944,7 +2981,8 @@ internal sealed class DetectionEventAdapter
 
             string? rawFile = ExtractNamedArgValue(summary, "file=")
                 ?? ExtractNamedArgValue(summary, "path=")
-                ?? ExtractNamedArgValue(detail, "file=");
+                ?? ExtractNamedArgValue(detail, "file=")
+                ?? posFile;
             if (!string.IsNullOrWhiteSpace(rawFile))
             {
                 string cleanFile = SanitizeField(rawFile, MaxApiPathChars);
@@ -2962,7 +3000,8 @@ internal sealed class DetectionEventAdapter
             string? rawHost = ExtractNamedArgValue(summary, "name=")
                 ?? ExtractNamedArgValue(summary, "host=")
                 ?? ExtractNamedArgValue(detail, "name=")
-                ?? ExtractNamedArgValue(detail, "host=");
+                ?? ExtractNamedArgValue(detail, "host=")
+                ?? ExtractFirstPositionalNonKvArg(summary);
             if (!string.IsNullOrWhiteSpace(rawHost))
             {
                 string safeDomain = SanitizeApiIdentifier(rawHost);
@@ -2976,14 +3015,20 @@ internal sealed class DetectionEventAdapter
         // 15. Windows Service creation / modification (CreateServiceW/A, ChangeServiceConfigW/A).
         if (apiToken is "CreateServiceW" or "CreateServiceA" or "ChangeServiceConfigW" or "ChangeServiceConfigA")
         {
-            string? rawSvc = ExtractNamedArgValue(summary, "service=") ?? ExtractNamedArgValue(detail, "service=");
+            TrySplitLegacyTwoArgs(summary, out string? posArg1, out string? posArg2);
+            bool isChangeConfig = apiToken is "ChangeServiceConfigW" or "ChangeServiceConfigA";
+            string? rawSvc = ExtractNamedArgValue(summary, "service=")
+                ?? ExtractNamedArgValue(detail, "service=")
+                ?? (!isChangeConfig ? posArg1 : null);
             string safeSvc = SanitizeApiIdentifier(rawSvc);
             if (safeSvc.Length > 0)
             {
                 fields["serviceName"] = safeSvc;
             }
 
-            string? rawBin = ExtractNamedArgValue(summary, "binaryPath=") ?? ExtractNamedArgValue(detail, "binaryPath=");
+            string? rawBin = ExtractNamedArgValue(summary, "binaryPath=")
+                ?? ExtractNamedArgValue(detail, "binaryPath=")
+                ?? (isChangeConfig ? posArg1 : posArg2);
             if (!string.IsNullOrWhiteSpace(rawBin))
             {
                 string cleanBin = SanitizeField(rawBin, MaxApiPathChars);
@@ -3012,7 +3057,8 @@ internal sealed class DetectionEventAdapter
                 ?? ExtractNamedArgValue(summary, "name=")
                 ?? ExtractNamedArgValue(summary, "privilege=")
                 ?? ExtractNamedArgValue(detail, "firstLuid=")
-                ?? ExtractNamedArgValue(detail, "name=");
+                ?? ExtractNamedArgValue(detail, "name=")
+                ?? (apiToken == "LookupPrivilegeValueW" ? ExtractFirstPositionalNonKvArg(summary) : null);
             string safePriv = NormalizePrivilegeLuidOrName(rawPriv);
             if (safePriv.Length > 0)
             {
@@ -3023,7 +3069,9 @@ internal sealed class DetectionEventAdapter
         // 18. File attributes and file deletions (SetFileAttributesW, DeleteFileW, NtDeleteFile).
         if (apiToken == "SetFileAttributesW")
         {
-            string? rawPath = ExtractNamedArgValue(summary, "path=") ?? ExtractNamedArgValue(detail, "path=");
+            string? rawPath = ExtractNamedArgValue(summary, "path=")
+                ?? ExtractNamedArgValue(detail, "path=")
+                ?? ExtractFirstPositionalNonKvArg(summary);
             if (!string.IsNullOrWhiteSpace(rawPath))
             {
                 string cleanPath = SanitizeField(rawPath, MaxApiPathChars);
@@ -3092,11 +3140,13 @@ internal sealed class DetectionEventAdapter
         }
 
         // 20. In-process WMI query & method execution (WbemExecQuery / WbemExecMethod).
+        //     query= is always the final TLV field in WbemExecQuery; slice to end so multi-column
+        //     WQL queries containing ", " (e.g. SELECT Name, DisplayName FROM ...) are never truncated.
         if (apiToken is "WbemExecQuery" or "WbemExecMethod")
         {
-            string? rawQuery = ExtractNamedArgValue(summary, "query=")
+            string? rawQuery = ExtractTailNamedArgValue(summary, "query=")
                 ?? ExtractNamedArgValue(summary, "objectPath=")
-                ?? ExtractNamedArgValue(detail, "query=");
+                ?? ExtractTailNamedArgValue(detail, "query=");
             if (!string.IsNullOrWhiteSpace(rawQuery))
             {
                 string cleanQuery = SanitizeField(rawQuery, MaxApiPathChars);
@@ -3195,13 +3245,101 @@ internal sealed class DetectionEventAdapter
         }
 
         // 25. AMSI buffer/string hook content tags.
+        //     script= is always the final TLV field; slice to end so multi-statement scripts
+        //     containing "; " or ", " are never truncated before content-tag classification.
         if (apiToken is "AmsiScanBuffer" or "AmsiScanString")
         {
-            string? scriptContent = ExtractNamedArgValue(summary, "script=") ?? summary;
+            string? scriptContent = ExtractTailNamedArgValue(summary, "script=") ?? summary;
             string tags = ComputeScriptContentTags(scriptContent);
             if (tags.Length > 0)
             {
                 fields["contentTags"] = tags;
+            }
+        }
+    }
+
+    private static string? ExtractTailNamedArgValue(string text, string keyEquals)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(keyEquals))
+        {
+            return null;
+        }
+
+        int idx = text.IndexOf(keyEquals, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        int start = idx + keyEquals.Length;
+        if (start >= text.Length)
+        {
+            return null;
+        }
+
+        string tail = text[start..].Trim();
+        return tail.Length > 0 ? tail : null;
+    }
+
+    private static string? ExtractFirstPositionalNonKvArg(string summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            return null;
+        }
+
+        int comma = summary.IndexOf(", ", StringComparison.Ordinal);
+        string first = (comma > 0 ? summary[..comma] : summary).Trim();
+        if (first.Length == 0)
+        {
+            return null;
+        }
+
+        int eq = first.IndexOf('=');
+        if (eq > 0 && eq < 24 && !first.Contains("://", StringComparison.Ordinal) && !first.Contains('\\'))
+        {
+            bool looksLikeKey = true;
+            for (int i = 0; i < eq; i++)
+            {
+                if (!char.IsAsciiLetterOrDigit(first[i]) && first[i] != '_')
+                {
+                    looksLikeKey = false;
+                    break;
+                }
+            }
+
+            if (looksLikeKey)
+            {
+                return null;
+            }
+        }
+
+        return first;
+    }
+
+    private static void TrySplitLegacyTwoArgs(string summary, out string? first, out string? second)
+    {
+        first = null;
+        second = null;
+        if (string.IsNullOrWhiteSpace(summary))
+        {
+            return;
+        }
+
+        string? candidateFirst = ExtractFirstPositionalNonKvArg(summary);
+        if (candidateFirst is null)
+        {
+            return;
+        }
+
+        first = candidateFirst;
+        int comma = summary.IndexOf(", ", StringComparison.Ordinal);
+        if (comma > 0 && comma + 2 < summary.Length)
+        {
+            string rest = summary[(comma + 2)..].Trim();
+            if (rest.Length > 0 && !rest.StartsWith("attrs=", StringComparison.OrdinalIgnoreCase))
+            {
+                second = rest;
             }
         }
     }
@@ -3498,6 +3636,7 @@ internal sealed class DetectionEventAdapter
             "TelemetryMismatchTampering" => "HostNetworkMismatch",
             "GuestAgentBinaryTamperedOnDisk" => "GuestAgentDiskTampered",
             "GuestAgentAuthTamper" => "GuestAgentBinaryModified",
+            "GuestAgentKilledOrUnresponsive" or "GuestAgentKillLoop" => "GuestAgentHeartbeatLost",
             _ => SanitizeField(trimmed, 96),
         };
     }
@@ -4357,10 +4496,17 @@ internal sealed class DetectionEventAdapter
                     string methodClass = cleanTarget;
                     string effectiveAction = "ExecMethod";
                     int sep = cleanTarget.IndexOf("::", StringComparison.Ordinal);
-                    if (sep > 0 && sep + 2 < cleanTarget.Length)
+                    int sepLen = 2;
+                    if (sep <= 0)
+                    {
+                        sep = cleanTarget.IndexOf('.');
+                        sepLen = 1;
+                    }
+
+                    if (sep > 0 && sep + sepLen < cleanTarget.Length)
                     {
                         methodClass = cleanTarget[..sep].Trim();
-                        string methodName = cleanTarget[(sep + 2)..].Trim();
+                        string methodName = cleanTarget[(sep + sepLen)..].Trim();
                         if (methodName.Length > 0)
                         {
                             effectiveAction = "ExecMethod:" + methodName;
@@ -4539,15 +4685,16 @@ internal sealed class DetectionEventAdapter
                     fields["signatureType"] = ev.SignatureType.ToString(CultureInfo.InvariantCulture);
                 }
 
-                if (cleanTarget.Length >= 3
-                    && char.IsAsciiLetter(cleanTarget[0])
-                    && char.ToUpperInvariant(cleanTarget[0]) != 'C'
-                    && cleanTarget[1] == ':'
-                    && cleanTarget[2] == '\\'
-                    && !IsPlan9SharePath(cleanTarget))
+                if (IsNonSystemRemovableVolumePath(cleanTarget))
                 {
                     fields["removableVolume"] = "true";
                 }
+                else
+                {
+                    fields["removableVolume"] = "false";
+                }
+
+                fields["isSystemVersionDowngrade"] = "false";
 
                 break;
             }
@@ -5246,14 +5393,16 @@ internal sealed class DetectionEventAdapter
                 continue;
             }
 
-            if (c == '<' && i + 1 < limit && raw[i + 1] == '#')
+            if (c == '<' && i + 1 < limit && raw[i + 1] == '#'
+                && raw.IndexOf("#>", i + 2, StringComparison.Ordinal) >= 0)
             {
                 inPsBlockComment = true;
                 i++;
                 continue;
             }
 
-            if (c == '/' && i + 1 < limit && raw[i + 1] == '*')
+            if (c == '/' && i + 1 < limit && raw[i + 1] == '*'
+                && raw.IndexOf("*/", i + 2, StringComparison.Ordinal) >= 0)
             {
                 inCBlockComment = true;
                 i++;
@@ -5395,11 +5544,13 @@ internal sealed class DetectionEventAdapter
         long hostArrivalMonoTicks,
         out int matchedPid,
         out ulong matchedStartKey,
-        out string? matchedProcName)
+        out string? matchedProcName,
+        out bool ambiguousMultiTree)
     {
         matchedPid = 0;
         matchedStartKey = 0UL;
         matchedProcName = null;
+        ambiguousMultiTree = false;
 
         if (_guestNetworkAttributionRing.Count == 0)
         {
@@ -5453,7 +5604,9 @@ internal sealed class DetectionEventAdapter
             }
             else if (!string.Equals(uniqueTreeGroup, entry.ExecutionTreeGroup, StringComparison.Ordinal))
             {
-                // Ambiguous match across multiple execution trees -> retain HOST_AUDIT.
+                // Ambiguous match across multiple execution trees -> retain HOST_AUDIT without
+                // marking unattributedByGuest=true since guest DID report matching traffic.
+                ambiguousMultiTree = true;
                 return false;
             }
             else if (deltaMs < bestDeltaMs)
@@ -5476,6 +5629,20 @@ internal sealed class DetectionEventAdapter
         return true;
     }
 
+    private bool IsNonSystemRemovableVolumePath(string path) =>
+        path.Length >= 3
+        && char.IsAsciiLetter(path[0])
+        && char.ToUpperInvariant(path[0]) != 'C'
+        && path[1] == ':'
+        && path[2] == '\\'
+        && !IsPlan9SharePath(path);
+
+    private static bool IsEligibleForUnattributedEgressFlag(TelemetryNetworkEvent ev) =>
+        !ev.IsBlocked
+        && !string.Equals(ev.Outcome, "bytes_update", StringComparison.OrdinalIgnoreCase)
+        && !IsPrivateRfc1918Ip(ev.RemoteEndpoint)
+        && !TelemetryContextRedactor.IsCloudMetadataEndpoint(ev.RemoteEndpoint);
+
     private void ResolveOrExpirePendingHostNetworkEvents(bool flushAll, List<OpenEvent> outputEvents)
     {
         if (_pendingHostNetworkRing.Count == 0)
@@ -5493,7 +5660,8 @@ internal sealed class DetectionEventAdapter
                 pending.ArrivalMonoTicks,
                 out int matchedPid,
                 out ulong matchedStartKey,
-                out string? matchedProcName))
+                out string? matchedProcName,
+                out bool ambiguousMultiTree))
             {
                 if (BuildNetworkEvent(
                     pending.NetworkEvent,
@@ -5509,10 +5677,23 @@ internal sealed class DetectionEventAdapter
                 continue;
             }
 
+            if (ambiguousMultiTree)
+            {
+                if (BuildNetworkEvent(pending.NetworkEvent, forceHostVerified: true, unattributedByGuest: false) is { } ambiguousEv)
+                {
+                    outputEvents.Add(ambiguousEv);
+                }
+
+                continue;
+            }
+
             double ageMs = Stopwatch.GetElapsedTime(pending.ArrivalMonoTicks, nowMonoTicks).TotalMilliseconds;
             if (flushAll || ageMs > HostNetworkAttributionWindowMs)
             {
-                if (BuildNetworkEvent(pending.NetworkEvent, forceHostVerified: true, unattributedByGuest: true) is { } expiredEv)
+                // On stop/save-state force-flush (flushAll == true), guest batches may not have
+                // arrived within 3s; only mark unattributedByGuest=true on genuine 3s timeout expiry.
+                bool markUnattributed = !flushAll && IsEligibleForUnattributedEgressFlag(pending.NetworkEvent);
+                if (BuildNetworkEvent(pending.NetworkEvent, forceHostVerified: true, unattributedByGuest: markUnattributed) is { } expiredEv)
                 {
                     outputEvents.Add(expiredEv);
                 }

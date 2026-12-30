@@ -143,6 +143,8 @@ public sealed partial class KernelTelemetryCollector
     private const int ProbingCategoryScoreCap = 40;
     private const int StreamFlushBatchSizeThreshold = 1_000;
     private const int CorrelatorDrainSlicePerRing = 256;
+    private int _correlatorResetGeneration;
+    private int _correlatorObservedResetGeneration;
     private const double BulkSheddingHighWaterRatio = 0.85;
     private const uint StatusObjectNameNotFound = 0xC0000034u;
     private const uint StatusAccessDeniedNt = 0xC0000022u;
@@ -592,11 +594,9 @@ public sealed partial class KernelTelemetryCollector
             _untrackedStartedTasks.Clear();
             _enqueuedImageSigKeys.Clear();
             _enqueuedModuleSigKeys.Clear();
-            _recentPipeAccessTicks.Clear();
-            _recentProcessAccessTicks.Clear();
-            _pendingPowerShellBlocks.Clear();
-            _seenScriptBlobHashes.Clear();
-            _bitsJobAttributions.Clear();
+            // Defer clearing the 5 Correlator-thread-owned dictionaries/caches to the Correlator loop
+            // via generation counter so concurrent reset calls never race with Correlator reads/iteration.
+            Interlocked.Increment(ref _correlatorResetGeneration);
             _lastPolledSignalSequence = _signalSequence;
             _fileReadDroppedTotal = 0L;
             _fileMutationDroppedTotal = 0L;
@@ -1744,8 +1744,26 @@ public sealed partial class KernelTelemetryCollector
             {
                 Volatile.Write(ref _correlatorWakePending, 0);
 
+                int resetGen = Volatile.Read(ref _correlatorResetGeneration);
+                if (resetGen != _correlatorObservedResetGeneration)
+                {
+                    _correlatorObservedResetGeneration = resetGen;
+                    _recentPipeAccessTicks.Clear();
+                    _recentProcessAccessTicks.Clear();
+                    _pendingPowerShellBlocks.Clear();
+                    _seenScriptBlobHashes.Clear();
+                    _bitsJobAttributions.Clear();
+                }
+
                 bool processedAny = DrainAllRingsPrioritized();
-                RunCorrelatorPeriodicMaintenance();
+                try
+                {
+                    RunCorrelatorPeriodicMaintenance();
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Never allow a transient maintenance error to terminate the dedicated Correlator thread.
+                }
 
                 if (!processedAny)
                 {
@@ -3467,31 +3485,106 @@ public sealed partial class KernelTelemetryCollector
 
     private static string StripPowerShellBlockComments(string input)
     {
-        int firstOpen = input.IndexOf("<#", StringComparison.Ordinal);
-        if (firstOpen < 0)
+        if (input.IndexOf("<#", StringComparison.Ordinal) < 0)
         {
             return input;
         }
 
         var sb = new StringBuilder(input.Length);
-        int cursor = 0;
-        while (cursor < input.Length)
+        int i = 0;
+        int len = input.Length;
+        bool inSingleQuote = false;
+        bool inDoubleQuote = false;
+
+        while (i < len)
         {
-            int openIdx = input.IndexOf("<#", cursor, StringComparison.Ordinal);
-            if (openIdx < 0)
+            char c = input[i];
+
+            if (inSingleQuote)
             {
-                sb.Append(input, cursor, input.Length - cursor);
-                break;
+                sb.Append(c);
+                if (c == '\'')
+                {
+                    if (i + 1 < len && input[i + 1] == '\'')
+                    {
+                        sb.Append('\'');
+                        i += 2;
+                        continue;
+                    }
+
+                    inSingleQuote = false;
+                }
+
+                i++;
+                continue;
             }
 
-            sb.Append(input, cursor, openIdx - cursor);
-            int closeIdx = input.IndexOf("#>", openIdx + 2, StringComparison.Ordinal);
-            if (closeIdx < 0)
+            if (inDoubleQuote)
             {
-                break;
+                sb.Append(c);
+                if (c == '`' && i + 1 < len)
+                {
+                    sb.Append(input[i + 1]);
+                    i += 2;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inDoubleQuote = false;
+                }
+
+                i++;
+                continue;
             }
 
-            cursor = closeIdx + 2;
+            if (c == '\'')
+            {
+                inSingleQuote = true;
+                sb.Append(c);
+                i++;
+                continue;
+            }
+
+            if (c == '"')
+            {
+                inDoubleQuote = true;
+                sb.Append(c);
+                i++;
+                continue;
+            }
+
+            // Single-line comment '#' consumes to end of line so "# <#" never opens a block comment.
+            if (c == '#')
+            {
+                int lineEnd = input.IndexOf('\n', i);
+                if (lineEnd < 0)
+                {
+                    sb.Append(input, i, len - i);
+                    break;
+                }
+
+                sb.Append(input, i, lineEnd - i + 1);
+                i = lineEnd + 1;
+                continue;
+            }
+
+            if (c == '<' && i + 1 < len && input[i + 1] == '#')
+            {
+                int closeIdx = input.IndexOf("#>", i + 2, StringComparison.Ordinal);
+                if (closeIdx < 0)
+                {
+                    // Never discard remaining script content when <# has no matching #>.
+                    sb.Append(input, i, len - i);
+                    break;
+                }
+
+                i = closeIdx + 2;
+                continue;
+            }
+
+            sb.Append(c);
+            i++;
         }
 
         return sb.ToString();
