@@ -3244,12 +3244,34 @@ internal sealed class DetectionEventAdapter
             int eq = token.IndexOf('=', StringComparison.Ordinal);
             string value = eq >= 0 && eq + 1 < token.Length ? token[(eq + 1)..] : token;
 
+            if (token.StartsWith("port=", StringComparison.OrdinalIgnoreCase))
+            {
+                if (port == 0
+                    && ushort.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort keyPort))
+                {
+                    port = keyPort;
+                }
+
+                continue;
+            }
+
+            // Require an IPv4 dot or IPv6 colon so .NET POSIX inet_aton integer/hex parsing
+            // never fabricates bogus IPv4 addresses from bare ports ("445") or socket handles ("0x120").
+            if (!value.Contains('.', StringComparison.Ordinal) && !value.Contains(':', StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             if (IPEndPoint.TryParse(value, out IPEndPoint? parsedEndPoint))
             {
                 IPAddress normalizedIp = parsedEndPoint.Address.IsIPv4MappedToIPv6
                     ? parsedEndPoint.Address.MapToIPv4()
                     : parsedEndPoint.Address;
-                ip = normalizedIp.ToString();
+                if (ip is null || parsedEndPoint.Port > 0)
+                {
+                    ip = normalizedIp.ToString();
+                }
+
                 if (parsedEndPoint.Port is > 0 and <= ushort.MaxValue)
                 {
                     port = (ushort)parsedEndPoint.Port;
@@ -3266,12 +3288,6 @@ internal sealed class DetectionEventAdapter
             {
                 IPAddress normalizedIp = onlyIp.IsIPv4MappedToIPv6 ? onlyIp.MapToIPv4() : onlyIp;
                 ip = normalizedIp.ToString();
-            }
-            else if (port == 0
-                && token.StartsWith("port=", StringComparison.OrdinalIgnoreCase)
-                && ushort.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort keyPort))
-            {
-                port = keyPort;
             }
         }
 

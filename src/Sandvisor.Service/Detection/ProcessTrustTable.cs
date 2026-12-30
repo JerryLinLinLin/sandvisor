@@ -866,7 +866,9 @@ internal sealed class ProcessTrustTable
                 rec.ImagePath = imagePath;
                 rec.NormalizedImagePath = normalizedPath;
                 rec.ImageName = imageName;
-                rec.IsLolBin = isLolBin;
+                // Keep IsLolBin monotonic per (PID, ProcessStartKey) so subsequent process-revision
+                // batches never erase a VersionOriginalFileName match for a renamed Microsoft LOLBin.
+                rec.IsLolBin |= isLolBin;
             }
 
             // Pre-Slice-0 trust inheritance: apply valid host-verified launch signature immediately!
@@ -909,7 +911,7 @@ internal sealed class ProcessTrustTable
                 rec.ImagePath = guestEvent.ImagePath;
                 rec.NormalizedImagePath = normalizedPath;
                 rec.ImageName = TrustDampingPolicy.ExtractFileName(guestEvent.ImagePath);
-                rec.IsLolBin = TrustDampingPolicy.IsLolBin(rec.ImageName);
+                rec.IsLolBin |= TrustDampingPolicy.IsLolBin(rec.ImageName);
             }
 
             // Cross-check against pre-seeded host launch record if present.

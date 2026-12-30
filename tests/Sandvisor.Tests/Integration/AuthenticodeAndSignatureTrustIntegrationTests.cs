@@ -559,6 +559,33 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
             Assert.Equal("LolBinDenied", decision.Reason);
         }
 
+        // 1b. Renamed Microsoft LOLBin (VersionOriginalFileName == "powershell.exe") stays
+        //     IsLolBin == true across subsequent process-revision RecordProcessLineage updates!
+        const int RenamedPid = 1999;
+        const ulong RenamedStartKey = 19_999ul;
+        const string RenamedPath = @"C:\Users\admin\Desktop\innocent_copy.exe";
+        HostAuthenticodeVerificationResult renamedMsLolBin = msOsVerified with
+        {
+            VersionOriginalFileName = "powershell.exe",
+        };
+        table.RecordProcessLineage(RenamedPid, RenamedStartKey, 500, 1ul, RenamedPath);
+        _ = table.RecordGuestImageSignature(
+            BuildSyntheticGuestSigEvent(RenamedPid, RenamedStartKey, RenamedPath, renamedMsLolBin.AuthentihashSha256Hex),
+            renamedMsLolBin);
+        // Simulate next process revision batch re-submitting the same process path:
+        ProcessTrustSnapshot afterRevisionSnap = table.RecordProcessLineage(RenamedPid, RenamedStartKey, 500, 1ul, RenamedPath);
+        Assert.True(afterRevisionSnap.IsLolBin);
+        TrustDampingDecision renamedDecision = table.EvaluateDamping(new TrustDampingContext(
+            ProcessId: RenamedPid,
+            ProcessStartKey: RenamedStartKey,
+            ImagePath: RenamedPath,
+            RuleId: "Generic.Installer.TempDrop",
+            GroupKey: "InstallerTempDrop",
+            Layer: AstaRuleLayer.Generic,
+            Severity: TelemetrySignalSeverity.Medium));
+        Assert.False(renamedDecision.IsDamped);
+        Assert.Equal("LolBinDenied", renamedDecision.Reason);
+
         // 2. NO unsigned-installer carve-out!
         HostAuthenticodeVerificationResult unsignedNsis = new(
             TrustTier: ImageSignatureTrustTier.Unsigned,

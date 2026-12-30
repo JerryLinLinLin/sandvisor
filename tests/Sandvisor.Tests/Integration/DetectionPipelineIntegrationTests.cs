@@ -3363,6 +3363,29 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         OpenEvent sysmonRegEv = Assert.Single(plan9Events, static e => e.Event == "registry.set");
         Assert.Equal(SysmonChannelExpected, sysmonRegEv.Fields["key"]);
 
+        // Split addr=<ip> port=<port> & hex socket handle guard (no POSIX inet_aton IP fabrication!).
+        var netApiEvents = new List<OpenEvent>();
+        plan9Adapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(
+                LastSequence: 6,
+                Processes: [new TelemetryProcessRecord(7200, 1000, "copy.exe", @"C:\Temp\copy.exe", "copy.exe", t0, IsAlive: true, ProcessStartKey: 72000ul)],
+                Files: [],
+                Registry: [],
+                Network: [],
+                ApiEvents:
+                [
+                    new TelemetryApiEvent(3, t0.AddMilliseconds(30), 110, "Network", "WSAConnect", "ws2_32.dll", "addr=10.0.0.2 port=445", "0", "copy.exe", 7200, 1, 72000ul),
+                    new TelemetryApiEvent(4, t0.AddMilliseconds(40), 110, "Network", "WSAConnect", "ws2_32.dll", "socket=0x120, endpoint=af=0(0 B)", "0", "copy.exe", 7200, 1, 72000ul),
+                ]),
+            netApiEvents,
+            []);
+        List<OpenEvent> apiCalls = [.. netApiEvents.Where(static e => e.Event == "api.call")];
+        Assert.Equal(2, apiCalls.Count);
+        Assert.Equal("10.0.0.2", apiCalls[0].Fields["endpoint"]);
+        Assert.Equal("445", apiCalls[0].Fields["port"]);
+        Assert.Equal("true", apiCalls[0].Fields["isPrivateIp"]);
+        Assert.False(apiCalls[1].Fields.ContainsKey("endpoint"));
+
         // 4. JuliusScoringEngine: no hardcoded HostVerified && Critical -> Ceiling 30,
         //    and prompt skips zero-weight Info items + sorts by Severity DESC.
         var hostCritNoCeiling = new JuliusFindingInput(

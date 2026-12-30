@@ -146,6 +146,33 @@ internal sealed partial class SandboxTelemetryCoordinator
         return [.. map.Values];
     }
 
+    internal void ResetPreVerifiedLaunchSignaturesForReboot(string sandboxId)
+    {
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (_preVerifiedLaunchSignatures.TryGetValue(trimmedId, out ConcurrentDictionary<string, PreVerifiedLaunchFileSignature>? map))
+        {
+            foreach (KeyValuePair<string, PreVerifiedLaunchFileSignature> pair in map)
+            {
+                if (pair.Value.IsWritableCopy)
+                {
+                    _ = map.TryRemove(pair.Key, out _);
+                }
+            }
+        }
+
+        // Reset the existing ProcessTrustTable in place (preserving read-only Plan 9 mount pre-seeds
+        // transferred across guest OS reboot) so newly created pipelines share the same table instance.
+        if (_processTrustTables.TryGetValue(trimmedId, out ProcessTrustTable? trustTable))
+        {
+            trustTable.ResetForNewBoot();
+        }
+    }
+
     internal void ClearPreVerifiedLaunchSignatures(string sandboxId)
     {
         if (string.IsNullOrWhiteSpace(sandboxId))

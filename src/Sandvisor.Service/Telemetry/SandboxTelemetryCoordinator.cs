@@ -621,7 +621,11 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         FlushHostFeedSynchronously(trimmedId);
         _pollCursors.TryRemove(trimmedId, out _);
         ClearMemoryArtifactState(trimmedId);
-        ClearPreVerifiedLaunchSignatures(trimmedId);
+        // Evict cached pipeline (clearing pre-reboot PID/LSASS maps) and reset the shared
+        // ProcessTrustTable in place so Boot 2 pipelines stay bound to the same table instance
+        // while preserving immutable read-only Plan 9 mount pre-seeds.
+        ClearDetectionRuntimeState(trimmedId);
+        ResetPreVerifiedLaunchSignaturesForReboot(trimmedId);
 
         _ = TryExecuteWithDatabase(
             trimmedId,
