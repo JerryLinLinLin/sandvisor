@@ -424,6 +424,30 @@
         { "name": "COMPRESSION_FORMAT_XPRESS", "value": "3" },
         { "name": "COMPRESSION_FORMAT_XPRESS_HUFF", "value": "4" }
       ]
+    },
+    "CALLER_TRUST_TIER": {
+      "kind": "enum",
+      "entries": [
+        { "name": "SystemUi", "value": "0" },
+        { "name": "App", "value": "1" },
+        { "name": "UnbackedExec", "value": "2" }
+      ]
+    },
+    "TOKEN_TYPE": {
+      "kind": "enum",
+      "entries": [
+        { "name": "TokenPrimary", "value": "1" },
+        { "name": "TokenImpersonation", "value": "2" }
+      ]
+    },
+    "IMPERSONATION_LEVEL": {
+      "kind": "enum",
+      "entries": [
+        { "name": "SecurityAnonymous", "value": "0" },
+        { "name": "SecurityIdentification", "value": "1" },
+        { "name": "SecurityImpersonation", "value": "2" },
+        { "name": "SecurityDelegation", "value": "3" }
+      ]
     }
   }
 }

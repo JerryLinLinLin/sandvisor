@@ -95,8 +95,25 @@ typedef struct InjStats {
   uint64_t root_device_probes;
   uint64_t bad_pointer_recoveries;
   uint64_t ring_tamper_rejects;
+  uint64_t v4_veh_app_events;
+  uint64_t v4_veh_unbacked_events;
+  uint64_t v4_nt_unload_driver_events;
+  uint64_t v4_nt_duplicate_token_events;
+  uint64_t v4_set_thread_token_events;
+  uint64_t v4_create_proc_token_w_events;
+  uint64_t v4_set_windows_hook_a_events;
+  uint64_t v4_create_service_a_events;
+  uint64_t v4_url_download_a_events;
+  uint64_t v4_internet_connect_a_events;
+  uint64_t v4_http_send_req_a_events;
   bool saw_grandchild_marker;
   bool saw_openssl_sni_value;
+  bool saw_v4_unload_driver_path;
+  bool saw_v4_cpwt_path;
+  bool saw_v4_create_service_a_name;
+  bool saw_v4_url_download_a_url;
+  bool saw_v4_internet_connect_a_port;
+  bool saw_v4_http_send_req_a_hdr;
 } InjStats;
 
 typedef struct MonitoredProcess {
@@ -688,6 +705,64 @@ static bool ValidateAndConsumeRecord(const uint8_t* ring_view, uint32_t ring_cap
     case kSvApiNtOpenSectionKnownDlls:
       stats->known_dlls_unhook_events++;
       break;
+    case kSvApiRtlAddVectoredExceptionHandler:
+      if (rec->caller_trust_tier == kSvCallerTrustUnbackedExec) {
+        stats->v4_veh_unbacked_events++;
+      } else if (rec->caller_trust_tier == kSvCallerTrustApp) {
+        stats->v4_veh_app_events++;
+      }
+      break;
+    case kSvApiNtUnloadDriver:
+      stats->v4_nt_unload_driver_events++;
+      if (rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "SvNoSuchDriverProbe")) {
+        stats->saw_v4_unload_driver_path = true;
+      }
+      break;
+    case kSvApiNtDuplicateToken:
+      stats->v4_nt_duplicate_token_events++;
+      break;
+    case kSvApiSetThreadToken:
+      stats->v4_set_thread_token_events++;
+      break;
+    case kSvApiCreateProcessWithTokenW:
+      stats->v4_create_proc_token_w_events++;
+      if (rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "sv_cpwt_probe.exe")) {
+        stats->saw_v4_cpwt_path = true;
+      }
+      break;
+    case kSvApiSetWindowsHookExA:
+      stats->v4_set_windows_hook_a_events++;
+      break;
+    case kSvApiCreateServiceA:
+      stats->v4_create_service_a_events++;
+      if (rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "SvProbeServiceA")) {
+        stats->saw_v4_create_service_a_name = true;
+      }
+      break;
+    case kSvApiUrlDownloadToFileA:
+      stats->v4_url_download_a_events++;
+      if (rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "sv-probe.invalid")) {
+        stats->saw_v4_url_download_a_url = true;
+      }
+      break;
+    case kSvApiInternetConnectA:
+      stats->v4_internet_connect_a_events++;
+      if ((rec->aux_value & 0xFFFFULL) == 8443ULL && rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "sv-probe.invalid")) {
+        stats->saw_v4_internet_connect_a_port = true;
+      }
+      break;
+    case kSvApiHttpSendRequestA:
+      stats->v4_http_send_req_a_events++;
+      if (rec->aux_value == 9ULL && rec->arg1_len > 0u &&
+          ContainsAsciiBytes(arg1_bytes, rec->arg1_len, "X-Sv-Probe: 1")) {
+        stats->saw_v4_http_send_req_a_hdr = true;
+      }
+      break;
     default:
       break;
   }
@@ -772,6 +847,8 @@ static void CleanupMonitoredProcess(MonitoredProcess* mp) {
   }
   mp->active = false;
 }
+
+static uint32_t g_control_flags = kSvControlFlagEnableUser32Hook;
 
 static InjectOutcome InjectIntoSuspendedProcess(HANDLE h_process, HANDLE h_thread, DWORD pid,
                                                 bool is_root, MonitoredProcess* mp) {
@@ -889,7 +966,7 @@ static InjectOutcome InjectIntoSuspendedProcess(HANDLE h_process, HANDLE h_threa
   ctrl_view->magic = kSvControlPageMagic;
   ctrl_view->version = kSvHookAbiVersion;
   ctrl_view->target_pid = (uint32_t)pid;
-  ctrl_view->flags = kSvControlFlagEnableUser32Hook;
+  ctrl_view->flags = g_control_flags;
   ctrl_view->enabled_categories_mask = kSvCategoryMaskAll;
 
   memset(data_init_view, 0, kSvDataRingHeaderSizeBytes);
@@ -1253,13 +1330,17 @@ int wmain(int argc, wchar_t* argv[]) {
   }
 
   if (argc < 2) {
-    printf("Usage: sv_poc_injector.exe <target_exe> [--cfg] [--acg] [--fuzz-only]\n");
+    printf(
+        "Usage: sv_poc_injector.exe <target_exe> [--cfg] [--acg] [--fuzz-only] [--v4-hooks] "
+        "[--no-user32]\n");
     return 2;
   }
 
   bool enable_cfg = false;
   bool enable_acg = false;
   bool fuzz_only = false;
+  bool v4_hooks = false;
+  bool no_user32 = false;
   const wchar_t* target_exe = NULL;
 
   for (int i = 1; i < argc; ++i) {
@@ -1269,10 +1350,15 @@ int wmain(int argc, wchar_t* argv[]) {
       enable_acg = true;
     } else if (wcscmp(argv[i], L"--fuzz-only") == 0) {
       fuzz_only = true;
+    } else if (wcscmp(argv[i], L"--v4-hooks") == 0) {
+      v4_hooks = true;
+    } else if (wcscmp(argv[i], L"--no-user32") == 0) {
+      no_user32 = true;
     } else if (target_exe == NULL) {
       target_exe = argv[i];
     }
   }
+  g_control_flags = no_user32 ? kSvControlFlagNone : kSvControlFlagEnableUser32Hook;
 
   if (!RunUntrustedRingFuzzTests()) {
     printf("[INJECTOR] FAIL: Untrusted ring fuzz tests failed!\n");
@@ -1287,7 +1373,9 @@ int wmain(int argc, wchar_t* argv[]) {
   }
 
   wchar_t cmd_line[MAX_PATH + 64] = {0};
-  if (enable_acg) {
+  if (v4_hooks) {
+    (void)swprintf_s(cmd_line, MAX_PATH + 64, L"\"%s\" --v4-hooks", target_exe);
+  } else if (enable_acg) {
     (void)swprintf_s(cmd_line, MAX_PATH + 64, L"\"%s\" --quick", target_exe);
   } else {
     (void)swprintf_s(cmd_line, MAX_PATH + 64, L"\"%s\"", target_exe);
@@ -1478,6 +1566,67 @@ int wmain(int argc, wchar_t* argv[]) {
         (int)root->remote_block_freed, (unsigned long long)root->fn_ldr_load,
         (unsigned long long)root->fn_ldr_getp,
         (unsigned long)((root->data_hdr_view != NULL) ? root->data_hdr_view->init_status : 0));
+  }
+
+  if (v4_hooks) {
+    const bool user32_ok =
+        no_user32 ? (root->stats.v4_set_windows_hook_a_events == 0u)
+                  : (root->stats.v4_set_windows_hook_a_events >= 1u);
+    const bool v4_pass =
+        (root_exit == 0u) && abi_hash_match && root->remote_block_freed &&
+        root->remote_stub_freed && (root->stats.ring_tamper_rejects == 0u) &&
+        (root->stats.hook_init_events >= 1u) && (root->stats.v4_veh_app_events >= 1u) &&
+        (root->stats.v4_veh_unbacked_events >= 1u) && (root->stats.sig_rw_to_rx >= 1u) &&
+        (root->stats.v4_nt_unload_driver_events >= 2u) && root->stats.saw_v4_unload_driver_path &&
+        (root->stats.bad_pointer_recoveries >= 1u) &&
+        (root->stats.v4_nt_duplicate_token_events >= 1u) &&
+        (root->stats.v4_set_thread_token_events >= 2u) &&
+        (root->stats.v4_create_proc_token_w_events >= 1u) && root->stats.saw_v4_cpwt_path &&
+        user32_ok && (root->stats.v4_create_service_a_events >= 1u) &&
+        root->stats.saw_v4_create_service_a_name && (root->stats.v4_url_download_a_events >= 1u) &&
+        root->stats.saw_v4_url_download_a_url &&
+        (root->stats.v4_internet_connect_a_events >= 1u) &&
+        root->stats.saw_v4_internet_connect_a_port &&
+        (root->stats.v4_http_send_req_a_events >= 1u) && root->stats.saw_v4_http_send_req_a_hdr;
+    printf(
+        "\n=== Sandvisor.Hook Detection v4 10-Hook Verification (%s%s) ===\n"
+        "Root PID=%lu Exit=%lu ActiveHooks=%u AbiHash=0x%016llX(match=%d) Tamper=%llu\n"
+        "  VEH: app=%llu unbacked=%llu RwToRxSig=%llu\n"
+        "  NtUnloadDriver=%llu(path=%d,badPtr=%llu) NtDuplicateToken=%llu SetThreadToken=%llu\n"
+        "  CreateProcessWithTokenW=%llu(path=%d) SetWindowsHookExA=%llu(user32=%d) "
+        "CreateServiceA=%llu(name=%d)\n"
+        "  URLDownloadToFileA=%llu(url=%d) InternetConnectA=%llu(host+port=%d) "
+        "HttpSendRequestA=%llu(hdr+len=%d)\n"
+        "VERDICT: %s\n",
+        root->is_wow64 ? "x86-WoW64" : "x64", no_user32 ? " [no-user32]" : "",
+        (unsigned long)root->pid, (unsigned long)root_exit, root_hooks,
+        (unsigned long long)root_abi_hash, (int)abi_hash_match,
+        (unsigned long long)root->stats.ring_tamper_rejects,
+        (unsigned long long)root->stats.v4_veh_app_events,
+        (unsigned long long)root->stats.v4_veh_unbacked_events,
+        (unsigned long long)root->stats.sig_rw_to_rx,
+        (unsigned long long)root->stats.v4_nt_unload_driver_events,
+        (int)root->stats.saw_v4_unload_driver_path,
+        (unsigned long long)root->stats.bad_pointer_recoveries,
+        (unsigned long long)root->stats.v4_nt_duplicate_token_events,
+        (unsigned long long)root->stats.v4_set_thread_token_events,
+        (unsigned long long)root->stats.v4_create_proc_token_w_events,
+        (int)root->stats.saw_v4_cpwt_path,
+        (unsigned long long)root->stats.v4_set_windows_hook_a_events, no_user32 ? 0 : 1,
+        (unsigned long long)root->stats.v4_create_service_a_events,
+        (int)root->stats.saw_v4_create_service_a_name,
+        (unsigned long long)root->stats.v4_url_download_a_events,
+        (int)root->stats.saw_v4_url_download_a_url,
+        (unsigned long long)root->stats.v4_internet_connect_a_events,
+        (int)root->stats.saw_v4_internet_connect_a_port,
+        (unsigned long long)root->stats.v4_http_send_req_a_events,
+        (int)root->stats.saw_v4_http_send_req_a_hdr, v4_pass ? "PASS" : "FAIL");
+    for (int i = 0; i < kMaxMonitoredProcesses; ++i) {
+      if (pool[i].active) {
+        CleanupMonitoredProcess(&pool[i]);
+      }
+    }
+    return v4_pass ? 0 : 1;
   }
 
   printf(

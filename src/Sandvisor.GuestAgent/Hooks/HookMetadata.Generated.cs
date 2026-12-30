@@ -92,6 +92,10 @@ internal enum SvApiId : uint
     CreateFiber = 0x013Au,
     SwitchToFiber = 0x013Bu,
     ConvertThreadToFiber = 0x013Cu,
+    RtlAddVectoredExceptionHandler = 0x013Du,
+    NtUnloadDriver = 0x013Eu,
+    NtDuplicateToken = 0x013Fu,
+    SetThreadToken = 0x0140u,
     NtCreateFile = 0x0201u,
     NtOpenFile = 0x0202u,
     NtSetInformationFile = 0x0203u,
@@ -122,6 +126,7 @@ internal enum SvApiId : uint
     VssDeleteSnapshots = 0x021Cu,
     NtFsControlFile = 0x021Du,
     CopyFile2 = 0x021Eu,
+    UrlDownloadToFileA = 0x021Fu,
     NtCreateKey = 0x0301u,
     NtOpenKey = 0x0302u,
     NtOpenKeyEx = 0x0303u,
@@ -220,6 +225,8 @@ internal enum SvApiId : uint
     MsQuicOpenVersion = 0x061Du,
     MsQuicOpen2 = 0x061Eu,
     MsQuicStreamSend = 0x061Fu,
+    InternetConnectA = 0x0620u,
+    HttpSendRequestA = 0x0621u,
     AmsiScanBuffer = 0x0701u,
     AmsiScanString = 0x0702u,
     ClrJitCompileMethod = 0x0703u,
@@ -289,6 +296,7 @@ internal enum SvApiId : uint
     GetClipboardData = 0x0B03u,
     SetClipboardData = 0x0B04u,
     BitBlt = 0x0B05u,
+    SetWindowsHookExA = 0x0B06u,
     OpenSCManagerW = 0x0C01u,
     OpenServiceW = 0x0C02u,
     CreateServiceW = 0x0C03u,
@@ -301,6 +309,8 @@ internal enum SvApiId : uint
     ImpersonateLoggedOnUser = 0x0C0Au,
     CreateProcessWithLogonW = 0x0C0Bu,
     CreateProcessAsUserW = 0x0C0Cu,
+    CreateProcessWithTokenW = 0x0C0Du,
+    CreateServiceA = 0x0C0Eu,
     GoTlsConnWrite = 0x0D01u,
     GoTlsConnRead = 0x0D02u,
     GoHttpTransportRoundTrip = 0x0D03u,
@@ -385,33 +395,36 @@ internal enum TlvFormatKind : byte
 internal enum TlvEnumId : ushort
 {
     None = 0,
-    ClipboardFormat = 1,
-    CompressionFormat = 2,
-    FileAccessMask = 3,
-    FileAttributes = 4,
-    FileCreateDisposition = 5,
-    FileInfoClass = 6,
-    FileShareMode = 7,
-    FirmwareProvider = 8,
-    FsctlCode = 9,
-    MemAllocType = 10,
-    ObjectInfoClass = 11,
-    PageProtect = 12,
-    ProcessAccess = 13,
-    ProcessInfoClass = 14,
-    RegValueType = 15,
-    ScManagerAccess = 16,
-    SectionAllocAttrs = 17,
-    ServiceAccess = 18,
-    ServiceStartType = 19,
-    SystemInfoClass = 20,
-    SystemMetrics = 21,
-    ThreadAccess = 22,
-    ThreadInfoClass = 23,
-    TlsSecretLabel = 24,
-    ToolhelpFlags = 25,
-    WindowsHookType = 26,
-    WinhttpOption = 27,
+    CallerTrustTier = 1,
+    ClipboardFormat = 2,
+    CompressionFormat = 3,
+    FileAccessMask = 4,
+    FileAttributes = 5,
+    FileCreateDisposition = 6,
+    FileInfoClass = 7,
+    FileShareMode = 8,
+    FirmwareProvider = 9,
+    FsctlCode = 10,
+    ImpersonationLevel = 11,
+    MemAllocType = 12,
+    ObjectInfoClass = 13,
+    PageProtect = 14,
+    ProcessAccess = 15,
+    ProcessInfoClass = 16,
+    RegValueType = 17,
+    ScManagerAccess = 18,
+    SectionAllocAttrs = 19,
+    ServiceAccess = 20,
+    ServiceStartType = 21,
+    SystemInfoClass = 22,
+    SystemMetrics = 23,
+    ThreadAccess = 24,
+    ThreadInfoClass = 25,
+    TlsSecretLabel = 26,
+    TokenType = 27,
+    ToolhelpFlags = 28,
+    WindowsHookType = 29,
+    WinhttpOption = 30,
 }
 
 internal static class HookMetadataGenerated
@@ -419,9 +432,9 @@ internal static class HookMetadataGenerated
     private const int MaxTlvEntries = 32;
     private const byte MaxValidTlvSlotExclusive = 240;
 
-    public const ulong GeneratedAbiHash = 0xF9711DA2B89FBBA2UL;
+    public const ulong GeneratedAbiHash = 0x511212DC28BBB261UL;
     public const int SpecCategoryCount = 15;
-    public const int SpecApiCount = 279;
+    public const int SpecApiCount = 289;
     public const int SpecSignalCount = 38;
 
     public static string FormatCategory(SvApiCategory category)
@@ -513,6 +526,10 @@ internal static class HookMetadataGenerated
             0x013Au => ("CreateFiber", "kernelbase.dll"),
             0x013Bu => ("SwitchToFiber", "kernelbase.dll"),
             0x013Cu => ("ConvertThreadToFiber", "kernelbase.dll"),
+            0x013Du => ("RtlAddVectoredExceptionHandler", "ntdll.dll"),
+            0x013Eu => ("NtUnloadDriver", "ntdll.dll"),
+            0x013Fu => ("NtDuplicateToken", "ntdll.dll"),
+            0x0140u => ("SetThreadToken", "kernelbase.dll"),
             0x0201u => ("NtCreateFile", "ntdll.dll"),
             0x0202u => ("NtOpenFile", "ntdll.dll"),
             0x0203u => ("NtSetInformationFile", "ntdll.dll"),
@@ -543,6 +560,7 @@ internal static class HookMetadataGenerated
             0x021Cu => ("VssDeleteSnapshots", "vssapi.dll"),
             0x021Du => ("NtFsControlFile", "ntdll.dll"),
             0x021Eu => ("CopyFile2", "kernelbase.dll"),
+            0x021Fu => ("URLDownloadToFileA", "urlmon.dll"),
             0x0301u => ("NtCreateKey", "ntdll.dll"),
             0x0302u => ("NtOpenKey", "ntdll.dll"),
             0x0303u => ("NtOpenKeyEx", "ntdll.dll"),
@@ -641,6 +659,8 @@ internal static class HookMetadataGenerated
             0x061Du => ("MsQuicOpenVersion", "msquic.dll"),
             0x061Eu => ("MsQuicOpen2", "msquic.dll"),
             0x061Fu => ("MsQuicStreamSend", "msquic.dll"),
+            0x0620u => ("InternetConnectA", "wininet.dll"),
+            0x0621u => ("HttpSendRequestA", "wininet.dll"),
             0x0701u => ("AmsiScanBuffer", "amsi.dll"),
             0x0702u => ("AmsiScanString", "amsi.dll"),
             0x0703u => ("compileMethod", "clrjit.dll"),
@@ -710,6 +730,7 @@ internal static class HookMetadataGenerated
             0x0B03u => ("GetClipboardData", "user32.dll"),
             0x0B04u => ("SetClipboardData", "user32.dll"),
             0x0B05u => ("BitBlt", "gdi32.dll"),
+            0x0B06u => ("SetWindowsHookExA", "user32.dll"),
             0x0C01u => ("OpenSCManagerW", "advapi32.dll"),
             0x0C02u => ("OpenServiceW", "advapi32.dll"),
             0x0C03u => ("CreateServiceW", "advapi32.dll"),
@@ -722,6 +743,8 @@ internal static class HookMetadataGenerated
             0x0C0Au => ("ImpersonateLoggedOnUser", "advapi32.dll"),
             0x0C0Bu => ("CreateProcessWithLogonW", "advapi32.dll"),
             0x0C0Cu => ("CreateProcessAsUserW", "advapi32.dll"),
+            0x0C0Du => ("CreateProcessWithTokenW", "advapi32.dll"),
+            0x0C0Eu => ("CreateServiceA", "sechost.dll"),
             0x0D01u => ("GoTlsConnWrite", "go:crypto/tls"),
             0x0D02u => ("GoTlsConnRead", "go:crypto/tls"),
             0x0D03u => ("GoHttpTransportRoundTrip", "go:net/http"),
@@ -2151,6 +2174,71 @@ internal static class HookMetadataGenerated
                 formatKind = TlvFormatKind.Default;
                 enumId = TlvEnumId.None;
                 return true;
+            case 0x13D00UL:
+                label = "first";
+                formatKind = TlvFormatKind.Bool;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x13D01UL:
+                label = "handler";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x13D02UL:
+                label = "handlerTrust";
+                formatKind = TlvFormatKind.Enum;
+                enumId = TlvEnumId.CallerTrustTier;
+                return true;
+            case 0x13D03UL:
+                label = "handlerModule";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x13E00UL:
+                label = "driverServiceName";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x13F00UL:
+                label = "token";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x13F01UL:
+                label = "access";
+                formatKind = TlvFormatKind.Hex;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x13F02UL:
+                label = "tokenType";
+                formatKind = TlvFormatKind.Enum;
+                enumId = TlvEnumId.TokenType;
+                return true;
+            case 0x13F03UL:
+                label = "impersonationLevel";
+                formatKind = TlvFormatKind.Enum;
+                enumId = TlvEnumId.ImpersonationLevel;
+                return true;
+            case 0x13F04UL:
+                label = "newToken";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x14000UL:
+                label = "target";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x14001UL:
+                label = "tid";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x14002UL:
+                label = "token";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
             case 0x20100UL:
                 label = "path";
                 formatKind = TlvFormatKind.Default;
@@ -2493,6 +2581,16 @@ internal static class HookMetadataGenerated
                 return true;
             case 0x21E01UL:
                 label = "dst";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x21F00UL:
+                label = "url";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x21F01UL:
+                label = "file";
                 formatKind = TlvFormatKind.Default;
                 enumId = TlvEnumId.None;
                 return true;
@@ -3501,6 +3599,36 @@ internal static class HookMetadataGenerated
                 formatKind = TlvFormatKind.Default;
                 enumId = TlvEnumId.None;
                 return true;
+            case 0x62000UL:
+                label = "server";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x62001UL:
+                label = "port";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x62002UL:
+                label = "service";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x62100UL:
+                label = "headers";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x62101UL:
+                label = "body";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x62102UL:
+                label = "optionalLen";
+                formatKind = TlvFormatKind.Size;
+                enumId = TlvEnumId.None;
+                return true;
             case 0x70100UL:
                 label = "contentName";
                 formatKind = TlvFormatKind.Default;
@@ -4226,6 +4354,21 @@ internal static class HookMetadataGenerated
                 formatKind = TlvFormatKind.Hex;
                 enumId = TlvEnumId.None;
                 return true;
+            case 0xB0600UL:
+                label = "hookType";
+                formatKind = TlvFormatKind.Enum;
+                enumId = TlvEnumId.WindowsHookType;
+                return true;
+            case 0xB0601UL:
+                label = "threadId";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xB0602UL:
+                label = "proc";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
             case 0xC0100UL:
                 label = "machine";
                 formatKind = TlvFormatKind.Default;
@@ -4351,6 +4494,46 @@ internal static class HookMetadataGenerated
                 formatKind = TlvFormatKind.Hex;
                 enumId = TlvEnumId.None;
                 return true;
+            case 0xC0D00UL:
+                label = "app";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0D01UL:
+                label = "cmdLine";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0D02UL:
+                label = "logonFlags";
+                formatKind = TlvFormatKind.Hex;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0D03UL:
+                label = "creationFlags";
+                formatKind = TlvFormatKind.Hex;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0D04UL:
+                label = "token";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0E00UL:
+                label = "service";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0E01UL:
+                label = "binaryPath";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0E02UL:
+                label = "startType";
+                formatKind = TlvFormatKind.Enum;
+                enumId = TlvEnumId.ServiceStartType;
+                return true;
             case 0xD0100UL:
                 label = "conn";
                 formatKind = TlvFormatKind.Default;
@@ -4463,12 +4646,14 @@ internal static class HookMetadataGenerated
     {
         return enumId switch
         {
+            TlvEnumId.CallerTrustTier => FormatEnum_CALLER_TRUST_TIER(value),
             TlvEnumId.ClipboardFormat => FormatEnum_CLIPBOARD_FORMAT(value),
             TlvEnumId.CompressionFormat => FormatEnum_COMPRESSION_FORMAT(value),
             TlvEnumId.FileCreateDisposition => FormatEnum_FILE_CREATE_DISPOSITION(value),
             TlvEnumId.FileInfoClass => FormatEnum_FILE_INFO_CLASS(value),
             TlvEnumId.FirmwareProvider => FormatEnum_FIRMWARE_PROVIDER(value),
             TlvEnumId.FsctlCode => FormatEnum_FSCTL_CODE(value),
+            TlvEnumId.ImpersonationLevel => FormatEnum_IMPERSONATION_LEVEL(value),
             TlvEnumId.ObjectInfoClass => FormatEnum_OBJECT_INFO_CLASS(value),
             TlvEnumId.ProcessInfoClass => FormatEnum_PROCESS_INFO_CLASS(value),
             TlvEnumId.RegValueType => FormatEnum_REG_VALUE_TYPE(value),
@@ -4477,6 +4662,7 @@ internal static class HookMetadataGenerated
             TlvEnumId.SystemMetrics => FormatEnum_SYSTEM_METRICS(value),
             TlvEnumId.ThreadInfoClass => FormatEnum_THREAD_INFO_CLASS(value),
             TlvEnumId.TlsSecretLabel => FormatEnum_TLS_SECRET_LABEL(value),
+            TlvEnumId.TokenType => FormatEnum_TOKEN_TYPE(value),
             TlvEnumId.WindowsHookType => FormatEnum_WINDOWS_HOOK_TYPE(value),
             TlvEnumId.WinhttpOption => FormatEnum_WINHTTP_OPTION(value),
             _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
@@ -4503,6 +4689,17 @@ internal static class HookMetadataGenerated
             TlvEnumId.ServiceAccess => FormatBitmask_SERVICE_ACCESS(value),
             TlvEnumId.ThreadAccess => FormatBitmask_THREAD_ACCESS(value),
             TlvEnumId.ToolhelpFlags => FormatBitmask_TOOLHELP_FLAGS(value),
+            _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
+        };
+    }
+
+    public static string FormatEnum_CALLER_TRUST_TIER(ulong value)
+    {
+        return value switch
+        {
+            0x0UL => "SystemUi",
+            0x1UL => "App",
+            0x2UL => "UnbackedExec",
             _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
         };
     }
@@ -4593,6 +4790,18 @@ internal static class HookMetadataGenerated
             0x900EBUL => "FSCTL_READ_FILE_USN_DATA",
             0x900F4UL => "FSCTL_QUERY_USN_JOURNAL",
             0x900F8UL => "FSCTL_DELETE_USN_JOURNAL",
+            _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
+        };
+    }
+
+    public static string FormatEnum_IMPERSONATION_LEVEL(ulong value)
+    {
+        return value switch
+        {
+            0x0UL => "SecurityAnonymous",
+            0x1UL => "SecurityIdentification",
+            0x2UL => "SecurityImpersonation",
+            0x3UL => "SecurityDelegation",
             _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
         };
     }
@@ -4733,6 +4942,16 @@ internal static class HookMetadataGenerated
             0x6UL => "EXPORTER_SECRET",
             0x7UL => "CLIENT_EARLY_TRAFFIC_SECRET",
             0x8UL => "EARLY_EXPORTER_SECRET",
+            _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
+        };
+    }
+
+    public static string FormatEnum_TOKEN_TYPE(ulong value)
+    {
+        return value switch
+        {
+            0x1UL => "TokenPrimary",
+            0x2UL => "TokenImpersonation",
             _ => string.Create(CultureInfo.InvariantCulture, $"0x{value:X}"),
         };
     }

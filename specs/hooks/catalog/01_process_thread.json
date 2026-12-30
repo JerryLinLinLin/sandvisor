@@ -731,6 +731,55 @@
       "params": [
         { "slot": 0, "label": "param", "wire_type": "Ptr" }
       ]
+    },
+    {
+      "id": "0x013D",
+      "symbol": "RtlAddVectoredExceptionHandler",
+      "api_name": "RtlAddVectoredExceptionHandler",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "first", "wire_type": "U32", "format": "bool" },
+        { "slot": 1, "label": "handler", "wire_type": "Ptr" },
+        { "slot": 2, "label": "handlerTrust", "wire_type": "U32", "format": "enum:CALLER_TRUST_TIER" },
+        { "slot": 3, "label": "handlerModule", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x013E",
+      "symbol": "NtUnloadDriver",
+      "api_name": "NtUnloadDriver",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "driverServiceName", "wire_type": "Utf8" }
+      ]
+    },
+    {
+      "id": "0x013F",
+      "symbol": "NtDuplicateToken",
+      "api_name": "NtDuplicateToken",
+      "module": "ntdll.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "token", "wire_type": "Ptr" },
+        { "slot": 1, "label": "access", "wire_type": "U32", "format": "hex" },
+        { "slot": 2, "label": "tokenType", "wire_type": "U32", "format": "enum:TOKEN_TYPE" },
+        { "slot": 3, "label": "impersonationLevel", "wire_type": "U32", "format": "enum:IMPERSONATION_LEVEL" },
+        { "slot": 4, "label": "newToken", "wire_type": "Ptr" }
+      ]
+    },
+    {
+      "id": "0x0140",
+      "symbol": "SetThreadToken",
+      "api_name": "SetThreadToken",
+      "module": "kernelbase.dll",
+      "category": "Process",
+      "params": [
+        { "slot": 0, "label": "target", "wire_type": "HandlePid" },
+        { "slot": 1, "label": "tid", "wire_type": "U32" },
+        { "slot": 2, "label": "token", "wire_type": "Ptr" }
+      ]
     }
   ]
 }

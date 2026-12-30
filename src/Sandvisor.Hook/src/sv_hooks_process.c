@@ -903,7 +903,21 @@ typedef NTSTATUS(NTAPI* SvNtChangeProcessStateFn)(_In_ HANDLE state_change_handl
 
 typedef PVOID(NTAPI* SvRtlEncodeSystemPointerFn)(_In_opt_ PVOID ptr);
 
+typedef PVOID(NTAPI* SvRtlAddVectoredExceptionHandlerFn)(_In_ ULONG first_handler,
+                                                         _In_opt_ PVOID handler);
+
 typedef NTSTATUS(NTAPI* SvNtLoadDriverFn)(_In_ PUNICODE_STRING driver_service_name);
+
+typedef NTSTATUS(NTAPI* SvNtUnloadDriverFn)(_In_ PUNICODE_STRING driver_service_name);
+
+typedef NTSTATUS(NTAPI* SvNtDuplicateTokenFn)(_In_ HANDLE existing_token_handle,
+                                              _In_ ACCESS_MASK desired_access,
+                                              _In_opt_ POBJECT_ATTRIBUTES object_attributes,
+                                              _In_ BOOLEAN effective_only,
+                                              _In_ TOKEN_TYPE token_type,
+                                              _Out_ PHANDLE new_token_handle);
+
+typedef BOOL(WINAPI* SvSetThreadTokenFn)(_In_opt_ PHANDLE thread, _In_opt_ HANDLE token);
 
 typedef NTSTATUS(NTAPI* SvNtSetInformationProcessFn)(_In_ HANDLE process_handle,
                                                      _In_ ULONG info_class, _In_ PVOID info,
@@ -985,7 +999,11 @@ static void* g_orig_nt_debug_active_process = NULL;
 static void* g_orig_nt_create_process_state_change = NULL;
 static void* g_orig_nt_change_process_state = NULL;
 static void* g_orig_rtl_encode_system_pointer = NULL;
+static void* g_orig_rtl_add_veh = NULL;
 static void* g_orig_nt_load_driver = NULL;
+static void* g_orig_nt_unload_driver = NULL;
+static void* g_orig_nt_duplicate_token = NULL;
+static void* g_orig_set_thread_token = NULL;
 static void* g_orig_nt_set_info_process = NULL;
 static void* g_orig_create_fiber = NULL;
 static void* g_orig_switch_to_fiber = NULL;
@@ -4006,6 +4024,205 @@ static NTSTATUS NTAPI HookNtLoadDriver(_In_ PUNICODE_STRING driver_service_name)
   return status;
 }
 
+static PVOID NTAPI HookRtlAddVectoredExceptionHandler(_In_ ULONG first_handler,
+                                                      _In_opt_ PVOID handler) {
+  SvRtlAddVectoredExceptionHandlerFn orig =
+      (SvRtlAddVectoredExceptionHandlerFn)g_orig_rtl_add_veh;
+  const void* ret_addr = _ReturnAddress();
+  PVOID veh_handle = orig(first_handler, handler);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+
+    // Classify the VEH handler callback address directly without stack-walking so unbacked
+    // shellcode handlers are distinguished cleanly from OS/CLR/UI-framework handlers.
+    SvCallerInfo handler_info = {0};
+    if (handler != NULL) {
+      SvClassifyCallerAddressNoWalk(handler, &handler_info);
+    }
+
+    const bool unbacked_handler =
+        (handler != NULL && handler_info.trust_tier == kSvCallerTrustUnbackedExec);
+    const bool benign_runtime_handler =
+        (handler != NULL &&
+         (handler_info.trust_tier == kSvCallerTrustSystemUi ||
+          handler_info.clr_engine_kind == (uint8_t)kSvClrEngineSelfContainedDll));
+
+    if (unbacked_handler || (caller.trust_tier >= kSvCallerTrustApp && !benign_runtime_handler)) {
+      SvCallerInfo publish_caller = caller;
+      if (unbacked_handler && publish_caller.trust_tier < kSvCallerTrustUnbackedExec) {
+        publish_caller.trust_tier = (uint32_t)kSvCallerTrustUnbackedExec;
+      }
+
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddU32(&tlv, 0u, (first_handler != 0u) ? 1u : 0u);
+      (void)SvTlvAddPtr(&tlv, 1u, handler);
+      (void)SvTlvAddU32(&tlv, 2u, (handler != NULL) ? handler_info.trust_tier : 0u);
+      if (handler != NULL && handler_info.module_len > 0u) {
+        (void)SvTlvAddUtf8(&tlv, 3u, handler_info.caller_module, handler_info.module_len);
+      }
+
+      SvHookPublishTlvWithCaller(kSvApiRtlAddVectoredExceptionHandler, kSvApiCatProcess, 0u,
+                                 (veh_handle != NULL) ? 1 : 0, &publish_caller,
+                                 (uint64_t)(uintptr_t)handler, &tlv);
+      if (unbacked_handler) {
+        static const char kVehUnbackedTag[] = "veh:unbacked";
+        (void)SvRingPublishSecuritySignal(kSvSignalRwToRxUnpack, kSvSeverityHigh, 90u,
+                                          publish_caller.trust_tier, publish_caller.caller_rva,
+                                          (uint64_t)(uintptr_t)handler, kVehUnbackedTag,
+                                          (uint16_t)(sizeof(kVehUnbackedTag) - 1u));
+      }
+    }
+    SvReentrancyLeave(slot);
+  }
+  return veh_handle;
+}
+
+static NTSTATUS NTAPI HookNtUnloadDriver(_In_ PUNICODE_STRING driver_service_name) {
+  SvNtUnloadDriverFn orig = (SvNtUnloadDriverFn)g_orig_nt_unload_driver;
+  uint32_t slot = 0u;
+  if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
+    volatile NTSTATUS passthrough_status = orig(driver_service_name);
+    return passthrough_status;
+  }
+  const void* ret_addr = _ReturnAddress();
+  SvTlvBuilder tlv;
+  SvTlvInit(&tlv);
+  (void)SvTlvAddUnicodeString(&tlv, 0u, driver_service_name, 180u);
+
+  volatile NTSTATUS status = orig(driver_service_name);
+
+  SvCallerInfo caller = {0};
+  SvClassifyCallerAddress(ret_addr, &caller);
+  SvHookPublishTlvWithCaller(kSvApiNtUnloadDriver, kSvApiCatProcess, 0u, (int32_t)status, &caller,
+                             1u, &tlv);
+  SvReentrancyLeave(slot);
+  return status;
+}
+
+__declspec(noinline) static bool ReadObjAttrImpersonationLevel(
+    _In_opt_ const OBJECT_ATTRIBUTES* oa_ptr, _Out_ uint32_t* out_level,
+    _Inout_ uint16_t* io_flags) {
+  *out_level = 0u;
+  if (oa_ptr == NULL) {
+    return false;
+  }
+  OBJECT_ATTRIBUTES local_oa = {0};
+  if (!SvSafeCopyBytes(&local_oa, oa_ptr, sizeof(local_oa))) {
+    *io_flags |= (uint16_t)kSvEventFlagBadPointerRecovered;
+    return false;
+  }
+  if (local_oa.SecurityQualityOfService == NULL) {
+    return false;
+  }
+  SECURITY_QUALITY_OF_SERVICE sqos = {0};
+  if (!SvSafeCopyBytes(&sqos, local_oa.SecurityQualityOfService, sizeof(sqos))) {
+    *io_flags |= (uint16_t)kSvEventFlagBadPointerRecovered;
+    return false;
+  }
+  const DWORD min_len = (DWORD)(offsetof(SECURITY_QUALITY_OF_SERVICE, ImpersonationLevel) +
+                                sizeof(sqos.ImpersonationLevel));
+  if (sqos.Length < min_len) {
+    return false;
+  }
+  *out_level = (uint32_t)sqos.ImpersonationLevel;
+  return true;
+}
+
+static NTSTATUS NTAPI HookNtDuplicateToken(_In_ HANDLE existing_token_handle,
+                                           _In_ ACCESS_MASK desired_access,
+                                           _In_opt_ POBJECT_ATTRIBUTES object_attributes,
+                                           _In_ BOOLEAN effective_only, _In_ TOKEN_TYPE token_type,
+                                           _Out_ PHANDLE new_token_handle) {
+  SvNtDuplicateTokenFn orig = (SvNtDuplicateTokenFn)g_orig_nt_duplicate_token;
+  uint32_t slot = 0u;
+  if (!SvRingIsActive() || !SvReentrancyEnter(&slot)) {
+    volatile NTSTATUS passthrough_status = orig(existing_token_handle, desired_access,
+                                                object_attributes, effective_only, token_type,
+                                                new_token_handle);
+    return passthrough_status;
+  }
+  const void* ret_addr = _ReturnAddress();
+
+  uint32_t imp_level = 0u;
+  uint16_t ev_flags = 0u;
+  const bool has_imp_level =
+      ReadObjAttrImpersonationLevel(object_attributes, &imp_level, &ev_flags);
+
+  volatile NTSTATUS status = orig(existing_token_handle, desired_access, object_attributes,
+                                  effective_only, token_type, new_token_handle);
+
+  SvCallerInfo caller = {0};
+  SvClassifyCallerAddress(ret_addr, &caller);
+  if (caller.trust_tier >= kSvCallerTrustApp) {
+    HANDLE dup_tok = NULL;
+    if (NT_SUCCESS(status) && new_token_handle != NULL) {
+      if (!SvSafeReadPtr((const void*)new_token_handle, &dup_tok)) {
+        ev_flags |= (uint16_t)kSvEventFlagBadPointerRecovered;
+        dup_tok = NULL;
+      }
+    }
+    SvTlvBuilder tlv;
+    SvTlvInit(&tlv);
+    (void)SvTlvAddPtr(&tlv, 0u, existing_token_handle);
+    (void)SvTlvAddU32(&tlv, 1u, (uint32_t)desired_access);
+    (void)SvTlvAddU32(&tlv, 2u, (uint32_t)token_type);
+    if (has_imp_level) {
+      (void)SvTlvAddU32(&tlv, 3u, imp_level);
+    }
+    if (dup_tok != NULL) {
+      (void)SvTlvAddPtr(&tlv, 4u, dup_tok);
+    }
+    const uint64_t aux = ((uint64_t)(has_imp_level ? (imp_level & 0xFFFFu) : 0u) << 48) |
+                         ((uint64_t)((uint32_t)token_type & 0xFFFFu) << 32) |
+                         (uint64_t)(uint32_t)desired_access;
+    SvHookPublishTlvWithCaller(kSvApiNtDuplicateToken, kSvApiCatProcess, ev_flags, (int32_t)status,
+                               &caller, aux, &tlv);
+  }
+  SvReentrancyLeave(slot);
+  return status;
+}
+
+static BOOL WINAPI HookSetThreadToken(_In_opt_ PHANDLE thread, _In_opt_ HANDLE token) {
+  SvSetThreadTokenFn orig = (SvSetThreadTokenFn)g_orig_set_thread_token;
+  const void* ret_addr = _ReturnAddress();
+  const BOOL ok = orig(thread, token);
+
+  uint32_t slot = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    SvCallerInfo caller = {0};
+    SvClassifyCallerAddress(ret_addr, &caller);
+    if (caller.trust_tier >= kSvCallerTrustApp) {
+      HANDLE thread_handle = NULL;
+      uint32_t target_pid = 0u;
+      uint32_t target_tid = 0u;
+      uint16_t ev_flags = 0u;
+      if (thread == NULL) {
+        thread_handle = SV_NT_CURRENT_THREAD;
+        target_pid = SvGetCurrentProcessId();
+        target_tid = SvGetCurrentThreadId();
+      } else if (SvSafeReadPtr((const void*)thread, &thread_handle)) {
+        SvHookQueryPidTidFromThreadHandle(thread_handle, &target_pid, &target_tid);
+      } else {
+        ev_flags |= (uint16_t)kSvEventFlagBadPointerRecovered;
+      }
+
+      SvTlvBuilder tlv;
+      SvTlvInit(&tlv);
+      (void)SvTlvAddHandlePid(&tlv, 0u, thread_handle, target_pid);
+      (void)SvTlvAddU32(&tlv, 1u, target_tid);
+      (void)SvTlvAddPtr(&tlv, 2u, token);
+      SvHookPublishTlvWithCaller(kSvApiSetThreadToken, kSvApiCatProcess, ev_flags, ok ? 1 : 0,
+                                 &caller, (uint64_t)(uintptr_t)token, &tlv);
+    }
+    SvReentrancyLeave(slot);
+  }
+  return ok;
+}
+
 static NTSTATUS NTAPI HookNtSetInformationProcess(_In_ HANDLE process_handle, _In_ ULONG info_class,
                                                   _In_ PVOID info, _In_ ULONG length) {
   SvNtSetInformationProcessFn orig = (SvNtSetInformationProcessFn)g_orig_nt_set_info_process;
@@ -4229,7 +4446,13 @@ static const SvHookSpec kSvProcessNtdllSpecs[] = {
      &g_orig_nt_change_process_state, false},
     {"RtlEncodeSystemPointer", "ntdll!RtlEncodeSystemPointer", (void*)HookRtlEncodeSystemPointer,
      &g_orig_rtl_encode_system_pointer, false},
+    {"RtlAddVectoredExceptionHandler", "ntdll!RtlAddVectoredExceptionHandler",
+     (void*)HookRtlAddVectoredExceptionHandler, &g_orig_rtl_add_veh, false},
     {"NtLoadDriver", "ntdll!NtLoadDriver", (void*)HookNtLoadDriver, &g_orig_nt_load_driver, false},
+    {"NtUnloadDriver", "ntdll!NtUnloadDriver", (void*)HookNtUnloadDriver, &g_orig_nt_unload_driver,
+     false},
+    {"NtDuplicateToken", "ntdll!NtDuplicateToken", (void*)HookNtDuplicateToken,
+     &g_orig_nt_duplicate_token, false},
     {"NtSetInformationProcess", "ntdll!NtSetInformationProcess", (void*)HookNtSetInformationProcess,
      &g_orig_nt_set_info_process, false},
     // Deferred LAST so all earlier patches run with NtProtectVirtualMemory unhooked!
@@ -4252,6 +4475,8 @@ static const SvHookSpec kSvProcessKernelSpecs[] = {
      (void*)HookCreateToolhelp32Snapshot, &g_orig_create_toolhelp32, false},
     {"OpenProcessToken", "kernelbase!OpenProcessToken", (void*)HookOpenProcessToken,
      &g_orig_open_process_token, false},
+    {"SetThreadToken", "kernelbase!SetThreadToken", (void*)HookSetThreadToken,
+     &g_orig_set_thread_token, false},
     {"LookupPrivilegeValueW", "sechost!LookupPrivilegeValueW", (void*)HookLookupPrivilegeValueW,
      &g_orig_lookup_privilege_w, false},
     {"CreateFiber", "kernelbase!CreateFiber", (void*)HookCreateFiber, &g_orig_create_fiber, false},

@@ -343,6 +343,30 @@
         { "slot": 1, "label": "flags", "wire_type": "U32", "format": "hex" },
         { "slot": 2, "label": "data", "wire_type": "BytesPreview" }
       ]
+    },
+    {
+      "id": "0x0620",
+      "symbol": "InternetConnectA",
+      "api_name": "InternetConnectA",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "server", "wire_type": "Utf8" },
+        { "slot": 1, "label": "port", "wire_type": "U32" },
+        { "slot": 2, "label": "service", "wire_type": "U32" }
+      ]
+    },
+    {
+      "id": "0x0621",
+      "symbol": "HttpSendRequestA",
+      "api_name": "HttpSendRequestA",
+      "module": "wininet.dll",
+      "category": "Network",
+      "params": [
+        { "slot": 0, "label": "headers", "wire_type": "Utf8" },
+        { "slot": 1, "label": "body", "wire_type": "BytesPreview" },
+        { "slot": 2, "label": "optionalLen", "wire_type": "U32", "format": "size" }
+      ]
     }
   ]
 }
