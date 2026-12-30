@@ -221,6 +221,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         ActiveDecisionModelDisplayName = Loc.Instance.SettingsBuiltinOfflineModel;
 
         InitializeSkeletonGates();
+        InitializeOverviewFilterOptions();
         InitializeReportModelDefaults();
         InitializeFilteringMetadata();
     }
@@ -2032,6 +2033,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
         }
 
         NotifySelectedSandboxRuntimeProperties();
+        RefreshOverviewLocalizedText();
         NotifyOverviewEditStateChanged();
         NotifyAllSortHeaders();
         NotifyPaginationChanged();
@@ -2170,6 +2172,19 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             CloseColumnFilterPopover();
             CloseGlobalFilterDialog();
             ClearTelemetryViews();
+
+            // Entering or switching to a different sandbox instance resets to the first tab (Live Analysis);
+            // returning to the same instance preserves the user's last active tab.
+            _suppressTabSwitchQuery = true;
+            try
+            {
+                SelectedEventsSubTab = InspectorEventsSubTab.Processes;
+                SelectedTab = InspectorTab.Analysis;
+            }
+            finally
+            {
+                _suppressTabSwitchQuery = false;
+            }
         }
 
         if (!_suppressSelectionFetch && !IsOverviewMode)
@@ -3900,10 +3915,19 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             if (SelectedSandbox is not null
                 && string.Equals(SelectedSandbox.SandboxId, summary.SandboxId, StringComparison.OrdinalIgnoreCase))
             {
+                int? previousScore = SelectedSandbox.SafetyScore;
+                bool previousMonitoring = SelectedSandbox.IsMonitoringEnabled;
+                SelectedSandbox.IsMonitoringEnabled = summary.IsMonitoringEnabled;
                 SelectedSandbox.SafetyScore = summary.SafetyScore;
                 SelectedSandbox.Verdict = summary.Verdict;
                 SelectedSandbox.DetectionAlertCount = summary.DetectionAlertCount;
                 SelectedSandbox.IsForensicHoldActive = summary.IsForensicHoldActive;
+
+                if (previousScore != summary.SafetyScore || previousMonitoring != summary.IsMonitoringEnabled)
+                {
+                    RebuildOverviewGroups();
+                    NotifyOverviewEditStateChanged();
+                }
             }
 
             NotifySelectedSandboxRuntimeProperties();

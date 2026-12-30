@@ -19,8 +19,8 @@ public sealed partial class InspectorViewModel
     // ---------- Overview Scheme A Edit Mode ----------
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ShowOverviewStoppedSection))]
-    [NotifyPropertyChangedFor(nameof(ShowStoppedSectionTopSpacing))]
+    [NotifyPropertyChangedFor(nameof(CanEnterOverviewEditMode))]
+    [NotifyPropertyChangedFor(nameof(OverviewEditButtonTooltip))]
     [NotifyPropertyChangedFor(nameof(ShowOverviewEditEnterButton))]
     [NotifyPropertyChangedFor(nameof(ShowOverviewEditHeaderControls))]
     [NotifyPropertyChangedFor(nameof(ShowOverviewEditActionBar))]
@@ -41,9 +41,17 @@ public sealed partial class InspectorViewModel
     [NotifyCanExecuteChangedFor(nameof(ExportSingleOverviewReportCommand))]
     public partial bool IsBusyHistoryAction { get; set; }
 
-    public bool ShowOverviewEditEnterButton => HasStoppedOverviewSandboxes && !IsOverviewEditMode;
+    public bool ShowOverviewEditEnterButton => !IsOverviewEditMode;
 
-    public bool ShowOverviewEditHeaderControls => HasAnyStoppedSandboxes && IsOverviewEditMode;
+    public bool CanEnterOverviewEditMode => !IsOverviewEditMode
+        && OverviewStatusFilter != InspectorOverviewStatusFilter.Running
+        && HasVisibleStoppedOverviewSandboxes;
+
+    public string? OverviewEditButtonTooltip => CanEnterOverviewEditMode
+        ? null
+        : Loc.Instance.InspectorOverviewEditDisabledTooltip;
+
+    public bool ShowOverviewEditHeaderControls => IsOverviewEditMode;
 
     public int SelectedEditCount
     {
@@ -70,20 +78,23 @@ public sealed partial class InspectorViewModel
     {
         get
         {
-            if (StoppedOverviewSandboxes.Count == 0)
+            bool hasStopped = false;
+            for (int i = 0; i < OverviewSandboxes.Count; i++)
             {
-                return false;
-            }
+                InspectorSandboxOption item = OverviewSandboxes[i];
+                if (item.IsRunning)
+                {
+                    continue;
+                }
 
-            for (int i = 0; i < StoppedOverviewSandboxes.Count; i++)
-            {
-                if (!StoppedOverviewSandboxes[i].IsSelectedForEdit)
+                hasStopped = true;
+                if (!item.IsSelectedForEdit)
                 {
                     return false;
                 }
             }
 
-            return true;
+            return hasStopped;
         }
     }
 
@@ -136,7 +147,7 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void EnterOverviewEditMode()
     {
-        if (!HasStoppedOverviewSandboxes)
+        if (!CanEnterOverviewEditMode)
         {
             return;
         }
@@ -165,20 +176,26 @@ public sealed partial class InspectorViewModel
     [RelayCommand]
     private void ToggleSelectAllStopped()
     {
-        if (!IsOverviewEditMode || StoppedOverviewSandboxes.Count == 0)
+        if (!IsOverviewEditMode || !HasVisibleStoppedOverviewSandboxes)
         {
             return;
         }
 
         bool selectAll = !AreAllStoppedSelected;
-        for (int i = 0; i < StoppedOverviewSandboxes.Count; i++)
+        string? lastStoppedId = null;
+        for (int i = 0; i < OverviewSandboxes.Count; i++)
         {
-            StoppedOverviewSandboxes[i].IsSelectedForEdit = selectAll;
+            InspectorSandboxOption item = OverviewSandboxes[i];
+            if (item.IsRunning)
+            {
+                continue;
+            }
+
+            item.IsSelectedForEdit = selectAll;
+            lastStoppedId = item.SandboxId;
         }
 
-        _lastSelectionAnchorId = selectAll && StoppedOverviewSandboxes.Count > 0
-            ? StoppedOverviewSandboxes[^1].SandboxId
-            : null;
+        _lastSelectionAnchorId = selectAll ? lastStoppedId : null;
         NotifyOverviewEditStateChanged();
     }
 
@@ -190,7 +207,7 @@ public sealed partial class InspectorViewModel
         NotifyOverviewEditStateChanged();
     }
 
-    public void HandleStoppedSpecimenActivated(InspectorSandboxOption option, bool isShiftHeld)
+    public void HandleSpecimenActivated(InspectorSandboxOption option, bool isShiftHeld)
     {
         ArgumentNullException.ThrowIfNull(option);
         if (option.IsRenaming)
@@ -201,6 +218,11 @@ public sealed partial class InspectorViewModel
         if (!IsOverviewEditMode)
         {
             OpenSandboxDetail(option);
+            return;
+        }
+
+        if (option.IsRunning)
+        {
             return;
         }
 
@@ -219,15 +241,21 @@ public sealed partial class InspectorViewModel
         {
             int anchorIdx = -1;
             int clickedIdx = -1;
-            for (int i = 0; i < StoppedOverviewSandboxes.Count; i++)
+            for (int i = 0; i < OverviewSandboxes.Count; i++)
             {
-                if (string.Equals(StoppedOverviewSandboxes[i].SandboxId, _lastSelectionAnchorId, StringComparison.OrdinalIgnoreCase))
+                InspectorSandboxOption candidate = OverviewSandboxes[i];
+                if (candidate.IsRunning)
+                {
+                    continue;
+                }
+
+                if (string.Equals(candidate.SandboxId, _lastSelectionAnchorId, StringComparison.OrdinalIgnoreCase))
                 {
                     anchorIdx = i;
                 }
 
-                if (ReferenceEquals(StoppedOverviewSandboxes[i], option)
-                    || string.Equals(StoppedOverviewSandboxes[i].SandboxId, option.SandboxId, StringComparison.OrdinalIgnoreCase))
+                if (ReferenceEquals(candidate, option)
+                    || string.Equals(candidate.SandboxId, option.SandboxId, StringComparison.OrdinalIgnoreCase))
                 {
                     clickedIdx = i;
                 }
@@ -239,7 +267,10 @@ public sealed partial class InspectorViewModel
                 int end = Math.Max(anchorIdx, clickedIdx);
                 for (int i = start; i <= end; i++)
                 {
-                    StoppedOverviewSandboxes[i].IsSelectedForEdit = true;
+                    if (!OverviewSandboxes[i].IsRunning)
+                    {
+                        OverviewSandboxes[i].IsSelectedForEdit = true;
+                    }
                 }
 
                 _lastSelectionAnchorId = option.SandboxId;
@@ -262,7 +293,7 @@ public sealed partial class InspectorViewModel
         if (target is null
             || !target.CanRenameArchived
             || IsBusyHistoryAction
-            || !StoppedOverviewSandboxes.Contains(target))
+            || !OverviewSandboxes.Contains(target))
         {
             return;
         }
@@ -857,7 +888,7 @@ public sealed partial class InspectorViewModel
             found = item;
         }
 
-        return found is { CanRenameArchived: true } && StoppedOverviewSandboxes.Contains(found)
+        return found is { CanRenameArchived: true } && OverviewSandboxes.Contains(found)
             ? found
             : null;
     }
@@ -895,8 +926,9 @@ public sealed partial class InspectorViewModel
     private void NotifyOverviewEditStateChanged()
     {
         OnPropertyChanged(nameof(HasAnyStoppedSandboxes));
-        OnPropertyChanged(nameof(ShowOverviewStoppedSection));
-        OnPropertyChanged(nameof(ShowStoppedSectionTopSpacing));
+        OnPropertyChanged(nameof(HasVisibleStoppedOverviewSandboxes));
+        OnPropertyChanged(nameof(CanEnterOverviewEditMode));
+        OnPropertyChanged(nameof(OverviewEditButtonTooltip));
         OnPropertyChanged(nameof(ShowOverviewEditEnterButton));
         OnPropertyChanged(nameof(ShowOverviewEditHeaderControls));
         OnPropertyChanged(nameof(SelectedEditCount));

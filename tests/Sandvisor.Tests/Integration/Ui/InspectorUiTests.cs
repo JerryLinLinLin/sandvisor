@@ -2955,7 +2955,9 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 ProcessIconsBase64: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)));
 
             viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
+            Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
             await viewModel.Inspector.RefreshTelemetryAsync();
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
             Assert.NotNull(viewModel.Inspector.GraphModel);
@@ -4565,6 +4567,37 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                     IsMonitoringEnabled: true,
                     AgentHealth: GuestAgentHealth.Unresponsive));
 
+            static DetectionAnalysisResponse MakeScoreAnalysis(string sandboxId, int score, DetectionVerdict verdict) =>
+                new(
+                    SandboxId: sandboxId,
+                    BootSeq: 1,
+                    AnalysisRevision: 1,
+                    HasData: true,
+                    IsLegacyUnscored: false,
+                    CurrentSafetyScore: score,
+                    LowestSafetyScore: score,
+                    LowestSafetyScoreElapsedSec: 15.0,
+                    Verdict: verdict,
+                    HardCeiling: 100,
+                    HasCoverageGap: false,
+                    CoverageGapReason: null,
+                    ActiveElapsedSec: 30.0,
+                    BenignRadarAxes: [],
+                    MaliciousRadarAxes: [],
+                    AttckHits: [],
+                    Slices: [],
+                    Findings: [],
+                    ActiveDecisionModelName: "Built-in",
+                    IsUsingOfflineBaseline: true,
+                    DecisionCallsUsed: 0,
+                    DecisionCallBudget: 24);
+
+            backend.SetDetectionAnalysis(pPdf.Id, MakeScoreAnalysis(pPdf.Id, 12, DetectionVerdict.Malicious));
+            backend.SetDetectionAnalysis(pApp.Id, MakeScoreAnalysis(pApp.Id, 96, DetectionVerdict.Safe));
+            backend.SetDetectionAnalysis(pFolder.Id, MakeScoreAnalysis(pFolder.Id, 52, DetectionVerdict.Suspicious));
+            backend.SetDetectionAnalysis(pZip.Id, MakeScoreAnalysis(pZip.Id, 88, DetectionVerdict.Safe));
+            backend.SetDetectionAnalysis(pScript.Id, MakeScoreAnalysis(pScript.Id, 19, DetectionVerdict.Malicious));
+
             using var iconCache = new SandboxLaunchIconCache(cacheDirectory: iconCacheDir);
             using var rail = new RecordingRailSessionController();
             using var viewModel = new MainViewModel(backend, rail, launchIconCache: iconCache);
@@ -4587,45 +4620,68 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                     PumpUi(window);
                 }
 
-                // 1. Lands on Level 1 Showcase with Running (4) and Stopped (4) separated cleanly.
+                // 1. Lands on Level 1 Unified Showcase with Apps-style header subtitle, status SegTrack (4 running / 4 stopped), and score filter.
                 Assert.True(viewModel.Inspector.IsOverviewMode);
                 Assert.True(viewModel.Inspector.ShowOverviewStage);
                 Assert.False(viewModel.Inspector.ShowDetailStage);
-                Assert.Equal(4, viewModel.Inspector.RunningOverviewSandboxes.Count);
-                Assert.Equal(4, viewModel.Inspector.StoppedOverviewSandboxes.Count);
+                Assert.Equal(8, viewModel.Inspector.OverviewSandboxes.Count);
+                Assert.Equal(8, viewModel.Inspector.TotalOverviewCount);
+                Assert.Equal(4, viewModel.Inspector.RunningOverviewCount);
+                Assert.Equal(4, viewModel.Inspector.StoppedOverviewCount);
+                Assert.True(viewModel.Inspector.IsOverviewFilterAll);
                 Assert.All(viewModel.Inspector.Sandboxes, static s => Assert.NotNull(s.LaunchIconBitmap));
 
-                // Verify borderless C1 micro-metrics rules (signals appear strictly in the micro-metric row below each name).
-                InspectorSandboxOption pdfOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pPdf.Id);
-                InspectorSandboxOption appOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pApp.Id);
-                InspectorSandboxOption folderOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pFolder.Id);
-                InspectorSandboxOption warnOpt = Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pWarn.Id);
-                InspectorSandboxOption deskOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == pDesktop.Id);
-                InspectorSandboxOption txtOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == pTxt.Id);
-                Assert.True(pdfOpt.ShowMicroMetricsRow);
-                Assert.True(pdfOpt.HasProcesses);
-                Assert.True(pdfOpt.HasExtractableArtifacts);
-                Assert.True(pdfOpt.HasPersistenceAlerts);
-                Assert.True(pdfOpt.HasBlockedNetworkAlerts);
-                Assert.True(appOpt.ShowMicroMetricsRow);
-                Assert.False(appOpt.HasPersistenceAlerts);
-                Assert.False(appOpt.HasBlockedNetworkAlerts);
-                Assert.True(folderOpt.ShowMicroMetricsRow);
+                // Verify Variant E editorial score-only rules on specimen tiles while preserving rich hover tooltip metadata.
+                InspectorSandboxOption pdfOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pPdf.Id);
+                InspectorSandboxOption appOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pApp.Id);
+                InspectorSandboxOption folderOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pFolder.Id);
+                InspectorSandboxOption warnOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pWarn.Id);
+                InspectorSandboxOption zipOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pZip.Id);
+                InspectorSandboxOption scriptOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pScript.Id);
+                InspectorSandboxOption deskOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pDesktop.Id);
+                InspectorSandboxOption txtOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pTxt.Id);
+
+                Assert.True(pdfOpt.ShowScoreRow);
+                Assert.True(pdfOpt.IsSafetyScoreDanger);
+                Assert.Equal("12", pdfOpt.SafetyScoreNumberText);
+                Assert.Equal(Loc.Instance.InspectorVerdictMalicious, pdfOpt.SafetyVerdictShortText);
+                Assert.Contains("12", pdfOpt.SpecimenTooltip, StringComparison.Ordinal);
+                Assert.Contains(pdfOpt.ProcessCountText, pdfOpt.SpecimenTooltip, StringComparison.Ordinal);
+                Assert.Contains(pdfOpt.ExtractableArtifactsText, pdfOpt.SpecimenTooltip, StringComparison.Ordinal);
+                Assert.True(appOpt.ShowScoreRow);
+                Assert.True(appOpt.IsSafetyScoreGood);
+                Assert.Equal(Loc.Instance.InspectorVerdictSafe, appOpt.SafetyVerdictShortText);
+                Assert.True(folderOpt.ShowScoreRow);
+                Assert.True(folderOpt.IsSafetyScoreWarn);
+                Assert.Equal(Loc.Instance.InspectorVerdictSuspicious, folderOpt.SafetyVerdictShortText);
                 Assert.Equal(2, folderOpt.ExtractableArtifactCount);
                 Assert.True(warnOpt.IsAgentUnresponsive);
-                Assert.False(warnOpt.ShowMicroMetricsRow);
+                Assert.False(warnOpt.ShowScoreRow);
+                Assert.True(zipOpt.IsSafetyScoreGood);
+                Assert.True(scriptOpt.IsSafetyScoreDanger);
                 Assert.True(deskOpt.IsUnmonitored);
                 Assert.True(deskOpt.ShowUnmonitoredIcon);
-                Assert.True(txtOpt.ShowIdleTimeMetric);
+                Assert.False(deskOpt.ShowScoreRow);
+                Assert.True(txtOpt.ShowPendingScore);
+                Assert.Equal(Loc.Instance.InspectorVerdictUnknown, txtOpt.SafetyVerdictShortText);
 
                 InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
                 Assert.Empty(inspectorView.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
 
-                // Verify strictly zero nested icon borders, zero resting background washes on any status,
-                // transparent resting border (reserved 1px for jitter-free keyboard focus), 10px radius, and zero bottom bar.
+                // Verify Apps-style subtitle header, status SegTrack without any status dots, uniform Borderless C1 tiles
+                // without any running status dots on tiles, and SpecimenScoreControl per tile.
                 InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(inspectorView);
-                Assert.Null(overviewView.FindControl<Border>("InspectorOverviewWhisperBar"));
-                List<Button> specimenButtons = inspectorView
+                TextBlock headerSubtitle = Assert.IsType<TextBlock>(overviewView.FindControl<TextBlock>("OverviewHeaderSubtitle"));
+                Assert.True(headerSubtitle.IsVisible);
+                Assert.Equal(Loc.Instance.InspectorOverviewHeaderDesc, headerSubtitle.Text);
+
+                Border statusTrack = Assert.IsType<Border>(overviewView.FindControl<Border>("OverviewStatusFilterTrack"));
+                Assert.Empty(statusTrack.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>());
+
+                ItemsControl unifiedItemsControl = Assert.IsType<ItemsControl>(overviewView.FindControl<ItemsControl>("OverviewItemsControl"));
+                Assert.Empty(unifiedItemsControl.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Ellipse>());
+
+                List<Button> specimenButtons = unifiedItemsControl
                     .GetVisualDescendants()
                     .OfType<Button>()
                     .Where(static b => b.Classes.Contains("OverviewSpecimen"))
@@ -4637,24 +4693,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                     Assert.Equal(Brushes.Transparent, b.BorderBrush);
                     Assert.Equal(Brushes.Transparent, b.Background);
                 });
-
-                // Verify compact metric formatting keeps 4-digit counters within specimen width while keeping exact tooltips.
-                int originalPdfProcesses = pdfOpt.ProcessCount;
-                pdfOpt.ProcessCount = 1200;
-                Assert.Equal("1.2k", pdfOpt.ProcessCountNumberText);
-                Assert.Contains("1200", pdfOpt.ProcessCountText, StringComparison.Ordinal);
-                pdfOpt.ProcessCount = originalPdfProcesses;
-
-                // Verify Running pulse ring matches green DotOnBrush and hides cleanly when Animations are disabled.
-                Avalonia.Controls.Shapes.Ellipse runningPulse = Assert.IsType<Avalonia.Controls.Shapes.Ellipse>(
-                    overviewView.FindControl<Avalonia.Controls.Shapes.Ellipse>("OverviewRunningPulseRing"));
-                Assert.True(runningPulse.IsVisible);
-                viewModel.Inspector.IsAnimationEnabled = false;
-                PumpUi(window);
-                Assert.False(runningPulse.IsVisible);
-                viewModel.Inspector.IsAnimationEnabled = true;
-                PumpUi(window);
-                Assert.True(runningPulse.IsVisible);
+                Assert.Equal(8, unifiedItemsControl.GetVisualDescendants().OfType<SpecimenScoreControl>().Count());
 
                 // Capture Light showcase.
                 viewModel.Notifications.Clear();
@@ -4666,12 +4705,30 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 PumpUi(window);
                 CaptureIfRequested(window, screenshotDir, "inspector-overview-c1-dark.png");
 
-                // Compact 820x560 Light showcase check.
+                // Compact 820x560 Light showcase + zero toolbar clipping across en-US and ja-JP.
                 viewModel.Settings.SetThemeLightCommand.Execute(null);
                 await viewModel.Settings.WaitForPendingSaveAsync();
                 window.Width = 820;
                 window.Height = 560;
                 PumpUi(window);
+
+                Button overviewRefreshBtn = Assert.IsType<Button>(overviewView.FindControl<Button>("OverviewRefreshButton"));
+                foreach (string lang in new[] { SandvisorLocalizer.EnglishLanguageCode, SandvisorLocalizer.JapaneseLanguageCode })
+                {
+                    SandvisorLocalizer.SetLanguage(lang);
+                    viewModel.Inspector.RefreshLocalizedText();
+                    PumpUi(window);
+                    Point? refreshRight = overviewRefreshBtn.TranslatePoint(new Point(overviewRefreshBtn.Bounds.Width, 0), overviewView);
+                    Assert.NotNull(refreshRight);
+                    Assert.True(
+                        refreshRight.Value.X <= overviewView.Bounds.Width + 0.5,
+                        $"OverviewRefreshButton clipped at 820x560 ({lang}): right={refreshRight.Value.X:F1}, viewWidth={overviewView.Bounds.Width:F1}");
+                }
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                viewModel.Inspector.RefreshLocalizedText();
+                PumpUi(window);
+                Assert.Equal(Loc.Instance.InspectorVerdictMalicious, pdfOpt.SafetyVerdictShortText);
                 CaptureIfRequested(
                     window,
                     screenshotDir,
@@ -4679,21 +4736,88 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                     minWidth: 800,
                     minHeight: 500);
 
-                // Restore default viewport for interaction checks.
+                // Restore default viewport & English locale for interaction checks.
                 window.Width = 1160;
                 window.Height = 700;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                viewModel.Inspector.RefreshLocalizedText();
                 PumpUi(window);
 
-                // Verify unmonitored running sandbox suppresses metric counts behind EyeOff icon.
+                // 2. Status SegTrack (All / Running / Stopped) & Score Band ComboBox (All / High risk / Suspicious / Safe).
+                viewModel.Inspector.SetOverviewFilterRunningCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsOverviewFilterRunning);
+                Assert.Equal(4, viewModel.Inspector.OverviewSandboxes.Count);
+                Assert.All(viewModel.Inspector.OverviewSandboxes, static s => Assert.True(s.IsRunning));
+                Assert.False(viewModel.Inspector.CanEnterOverviewEditMode);
+                CaptureIfRequested(window, screenshotDir, "inspector-overview-running-light.png");
+
+                viewModel.Inspector.SetOverviewFilterStoppedCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsOverviewFilterStopped);
+                Assert.Equal(4, viewModel.Inspector.OverviewSandboxes.Count);
+                Assert.All(viewModel.Inspector.OverviewSandboxes, static s => Assert.False(s.IsRunning));
+                Assert.True(viewModel.Inspector.CanEnterOverviewEditMode);
+
+                viewModel.Inspector.SetOverviewFilterAllCommand.Execute(null);
+                viewModel.Inspector.SelectedOverviewScoreFilter = viewModel.Inspector.OverviewScoreFilterOptions
+                    .Single(static o => o.Value == InspectorOverviewScoreFilter.Malicious);
+                PumpUi(window);
+                Assert.Equal(2, viewModel.Inspector.OverviewSandboxes.Count);
+                Assert.All(viewModel.Inspector.OverviewSandboxes, static s => Assert.True(s.IsSafetyScoreDanger));
+                CaptureIfRequested(window, screenshotDir, "inspector-overview-highrisk-light.png");
+
+                viewModel.Inspector.SelectedOverviewScoreFilter = viewModel.Inspector.OverviewScoreFilterOptions
+                    .Single(static o => o.Value == InspectorOverviewScoreFilter.Suspicious);
+                PumpUi(window);
+                Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pFolder.Id);
+
+                viewModel.Inspector.SelectedOverviewScoreFilter = viewModel.Inspector.OverviewScoreFilterOptions
+                    .Single(static o => o.Value == InspectorOverviewScoreFilter.Safe);
+                PumpUi(window);
+                Assert.Equal(2, viewModel.Inspector.OverviewSandboxes.Count);
+                Assert.All(viewModel.Inspector.OverviewSandboxes, static s => Assert.True(s.IsSafetyScoreGood));
+
+                // Regression (R1-F1): mutating SafetyScore via Detail ApplySummaryAsync while Safe filter is active
+                // must immediately re-filter OverviewSandboxes rather than leaving a Malicious card under Safe.
+                viewModel.Inspector.OpenSandboxDetailCommand.Execute(appOpt);
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                backend.SetDetectionAnalysis(pApp.Id, MakeScoreAnalysis(pApp.Id, 15, DetectionVerdict.Malicious));
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+                await viewModel.Inspector.RefreshOverviewCoreAsync();
+                PumpUi(window);
+                Assert.DoesNotContain(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pApp.Id);
+                Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pZip.Id);
+
+                // Restore pApp score back to Safe (96) for remaining assertions.
+                backend.SetDetectionAnalysis(pApp.Id, MakeScoreAnalysis(pApp.Id, 96, DetectionVerdict.Safe));
+                await viewModel.Inspector.RefreshOverviewCoreAsync();
+                PumpUi(window);
+                Assert.Equal(2, viewModel.Inspector.OverviewSandboxes.Count);
+
+                // Combined filter -> empty state -> Show all resets status, score, and search cleanly.
+                viewModel.Inspector.SetOverviewFilterStoppedCommand.Execute(null);
+                viewModel.Inspector.SelectedOverviewScoreFilter = viewModel.Inspector.OverviewScoreFilterOptions
+                    .Single(static o => o.Value == InspectorOverviewScoreFilter.Suspicious);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.ShowOverviewFilterEmpty);
+                viewModel.Inspector.ClearOverviewFiltersCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsOverviewFilterAll);
+                Assert.False(viewModel.Inspector.HasOverviewScoreFilter);
+                Assert.Equal(8, viewModel.Inspector.OverviewSandboxes.Count);
+
+                // Verify unmonitored running sandbox suppresses score row behind EyeOff icon.
                 bool originalPdfMonitoring = pdfOpt.IsMonitoringEnabled;
                 pdfOpt.IsMonitoringEnabled = false;
-                Assert.False(pdfOpt.ShowMicroMetricsRow);
+                Assert.False(pdfOpt.ShowScoreRow);
                 Assert.True(pdfOpt.ShowUnmonitoredIcon);
                 pdfOpt.IsMonitoringEnabled = originalPdfMonitoring;
-                Assert.True(pdfOpt.ShowMicroMetricsRow);
+                Assert.True(pdfOpt.ShowScoreRow);
                 Assert.False(pdfOpt.ShowUnmonitoredIcon);
 
-                // 3. Inline search filters live while retaining TextBox focus across Running -> Stopped -> Empty transitions + Escape clears.
+                // 3. Inline search filters live while retaining TextBox focus across transitions + Escape clears.
                 TextBox searchBox = Assert.IsType<TextBox>(overviewView.FindControl<TextBox>("OverviewSearchBox"));
                 Assert.True(searchBox.Focus());
                 PumpUi(window);
@@ -4701,13 +4825,12 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
                 viewModel.Inspector.OverviewSearchText = "invoice";
                 PumpUi(window);
-                Assert.Empty(viewModel.Inspector.RunningOverviewSandboxes);
-                Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes);
+                Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pZip.Id);
                 Assert.True(searchBox.IsFocused);
 
                 viewModel.Inspector.OverviewSearchText = "does-not-exist-xyz";
                 PumpUi(window);
-                Assert.True(viewModel.Inspector.ShowOverviewSearchEmpty);
+                Assert.True(viewModel.Inspector.ShowOverviewFilterEmpty);
                 Assert.True(searchBox.IsFocused);
 
                 // Verify MatchesOverviewSearch matches renamed directory launch targets even with trailing backslash.
@@ -4717,14 +4840,14 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 folderOpt.LaunchTargetPath = sampleFolder + Path.DirectorySeparatorChar;
                 viewModel.Inspector.OverviewSearchText = "Unverified_Plugin_Src";
                 PumpUi(window);
-                Assert.Single(viewModel.Inspector.RunningOverviewSandboxes, s => s.SandboxId == pFolder.Id);
+                Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == pFolder.Id);
                 folderOpt.Name = originalFolderName;
                 folderOpt.LaunchTargetPath = originalFolderTarget;
 
                 window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
                 PumpUi(window);
                 Assert.False(viewModel.Inspector.HasOverviewSearchText);
-                Assert.Equal(4, viewModel.Inspector.RunningOverviewSandboxes.Count);
+                Assert.Equal(8, viewModel.Inspector.OverviewSandboxes.Count);
 
                 // 4. Single-click specimen -> enters Level 2 Detail View (Analysis default) with Back button + Icon Dropdown.
                 //    Graph physics timer stays false at idle (0% CPU at rest) and starts strictly during active drag/physics.
@@ -4759,12 +4882,49 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.True(backBtn.IsVisible);
                 CaptureIfRequested(window, screenshotDir, "inspector-detail-with-back-light.png");
 
-                // 5. Dropdown switches sandbox directly inside Level 2 without going back.
+                // 4b. Tab-memory rule: exiting to Overview and re-opening the SAME instance preserves the active tab (Graph);
+                //     opening a DIFFERENT instance resets back to the default first tab (Analysis).
+                viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+                PumpUi(window);
+                Assert.True(viewModel.Inspector.IsOverviewMode);
+
+                viewModel.Inspector.OpenSandboxDetailCommand.Execute(pdfOpt);
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                PumpUi(window);
+                Assert.Equal(pPdf.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+                Assert.Equal(InspectorTab.Graph, viewModel.Inspector.SelectedTab);
+
+                viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+                PumpUi(window);
+                viewModel.Inspector.OpenSandboxDetailCommand.Execute(folderOpt);
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                PumpUi(window);
+                Assert.Equal(pFolder.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+                Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+
+                // Also verify Events sub-tab preserves for same instance and resets for different instance.
+                viewModel.Inspector.SelectTabNetworkCommand.Execute(null);
+                await viewModel.Inspector.WaitForPendingPageQueryAsync();
+                PumpUi(window);
+                Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+                Assert.Equal(InspectorEventsSubTab.Network, viewModel.Inspector.SelectedEventsSubTab);
+
+                viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+                PumpUi(window);
+                viewModel.Inspector.OpenSandboxDetailCommand.Execute(folderOpt);
+                await viewModel.Inspector.RefreshTelemetryAsync();
+                PumpUi(window);
+                Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
+                Assert.Equal(InspectorEventsSubTab.Network, viewModel.Inspector.SelectedEventsSubTab);
+
+                // 5. Dropdown switches sandbox directly inside Level 2 without going back -> resets to Analysis + Processes.
                 viewModel.Inspector.SelectedSandbox = appOpt;
                 await viewModel.Inspector.RefreshTelemetryAsync();
                 PumpUi(window);
                 Assert.True(viewModel.Inspector.IsDetailMode);
                 Assert.Equal(pApp.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
+                Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+                Assert.Equal(InspectorEventsSubTab.Processes, viewModel.Inspector.SelectedEventsSubTab);
 
                 // Verify L4: Ctrl+Alt+Left must NOT trigger Alt+Left back navigation.
                 window.KeyPress(Key.Left, RawInputModifiers.Control | RawInputModifiers.Alt, PhysicalKey.ArrowLeft, null);
@@ -5317,6 +5477,38 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             HasDisk: false,
             ArchivedAtUtc: now.AddHours(-5)));
 
+        static DetectionAnalysisResponse MakeHistoryScore(string id, int score, DetectionVerdict verdict) =>
+            new(
+                SandboxId: id,
+                BootSeq: 1,
+                AnalysisRevision: 1,
+                HasData: true,
+                IsLegacyUnscored: false,
+                CurrentSafetyScore: score,
+                LowestSafetyScore: score,
+                LowestSafetyScoreElapsedSec: 10.0,
+                Verdict: verdict,
+                HardCeiling: 100,
+                HasCoverageGap: false,
+                CoverageGapReason: null,
+                ActiveElapsedSec: 20.0,
+                BenignRadarAxes: [],
+                MaliciousRadarAxes: [],
+                AttckHits: [],
+                Slices: [],
+                Findings: [],
+                ActiveDecisionModelName: "Built-in",
+                IsUsingOfflineBaseline: true,
+                DecisionCallsUsed: 0,
+                DecisionCallBudget: 24);
+
+        backend.SetDetectionAnalysis(ReviewSandboxId, MakeHistoryScore(ReviewSandboxId, 18, DetectionVerdict.Malicious));
+        backend.SetDetectionAnalysis(TriageSandboxId, MakeHistoryScore(TriageSandboxId, 92, DetectionVerdict.Safe));
+        backend.SetDetectionAnalysis(DevSandboxId, MakeHistoryScore(DevSandboxId, 86, DetectionVerdict.Safe));
+        backend.SetDetectionAnalysis(EphMemId, MakeHistoryScore(EphMemId, 8, DetectionVerdict.Malicious));
+        backend.SetDetectionAnalysis(EphDropId, MakeHistoryScore(EphDropId, 46, DetectionVerdict.Suspicious));
+        backend.SetDetectionAnalysis(EphNetId, MakeHistoryScore(EphNetId, 97, DetectionVerdict.Safe));
+
         using var rail = new RecordingRailSessionController();
         using var viewModel = new MainViewModel(backend, rail);
         viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
@@ -5329,10 +5521,11 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.RefreshOverviewCoreAsync();
             PumpUi(window);
 
-            // 1. Overview Browse Mode: Running + Stopped (persistent + 3 archived ephemeral), ZERO horizontal divider!
+            // 1. Overview Browse Mode: Unified grid (2 running + 4 stopped), ZERO horizontal divider!
             Assert.True(viewModel.Inspector.IsOverviewMode);
-            Assert.Equal(2, viewModel.Inspector.RunningOverviewSandboxes.Count);
-            Assert.Equal(4, viewModel.Inspector.StoppedOverviewSandboxes.Count);
+            Assert.Equal(6, viewModel.Inspector.OverviewSandboxes.Count);
+            Assert.Equal(2, viewModel.Inspector.RunningOverviewCount);
+            Assert.Equal(4, viewModel.Inspector.StoppedOverviewCount);
 
             InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(window);
             Assert.DoesNotContain(
@@ -5342,24 +5535,34 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "stopped-history-overview-browse-light.png");
 
-            // 2. Enter Edit Mode -> Running section dims, checkboxes appear, floating bottom bar appears on selection.
+            // 2. Enter Edit Mode -> Running tiles dim, checkboxes appear on stopped tiles, floating bottom bar appears on selection.
             viewModel.Inspector.EnterOverviewEditModeCommand.Execute(null);
             PumpUi(window);
             Assert.True(viewModel.Inspector.IsOverviewEditMode);
             Assert.False(viewModel.Inspector.ShowOverviewEditActionBar);
-            StackPanel? runningSection = overviewView.FindControl<StackPanel>("OverviewRunningSection");
-            Assert.NotNull(runningSection);
-            Assert.Contains("EditDimmed", runningSection.Classes);
-
-            InspectorSandboxOption ephMemOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == EphMemId);
-            InspectorSandboxOption devOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == DevSandboxId);
-
-            // Real Avalonia mouse Shift+Click range select through Button + tunnel handler!
-            List<Button> stoppedButtons = overviewView
-                .FindControl<ItemsControl>("OverviewStoppedItemsControl")!
+            ItemsControl overviewItemsControl = Assert.IsType<ItemsControl>(overviewView.FindControl<ItemsControl>("OverviewItemsControl"));
+            Assert.Contains("EditMode", overviewItemsControl.Classes);
+            List<Button> runningButtons = overviewItemsControl
                 .GetVisualDescendants()
                 .OfType<Button>()
-                .Where(b => b.Classes.Contains("OverviewSpecimen"))
+                .Where(static b => b.Classes.Contains("OverviewSpecimen") && b.Classes.Contains("Running"))
+                .ToList();
+            Assert.Equal(2, runningButtons.Count);
+            Assert.All(runningButtons, static b =>
+            {
+                Assert.False(b.IsHitTestVisible);
+                Assert.False(b.Focusable);
+                Assert.False(b.IsTabStop);
+            });
+
+            InspectorSandboxOption ephMemOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == EphMemId);
+            InspectorSandboxOption devOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == DevSandboxId);
+
+            // Real Avalonia mouse Shift+Click range select through Button + tunnel handler across stopped tiles!
+            List<Button> stoppedButtons = overviewItemsControl
+                .GetVisualDescendants()
+                .OfType<Button>()
+                .Where(static b => b.Classes.Contains("OverviewSpecimen") && b.Classes.Contains("Stopped"))
                 .ToList();
             Assert.Equal(4, stoppedButtons.Count);
             viewModel.Inspector.ClearOverviewSelectionCommand.Execute(null);
@@ -5380,31 +5583,30 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Equal(3, viewModel.Inspector.SelectedEditCount);
 
             // Searching with 0 stopped matches in Edit Mode keeps Done button visible, disables Select All,
-            // keeps Stopped header above the empty state (when 0 total matches), and preserves selections across 4s poll!
+            // keeps Edit header row above the empty state (when 0 total matches), and preserves selections across 4s poll!
             viewModel.Inspector.OverviewSearchText = "7-Zip Review Lab";
             PumpUi(window);
-            Assert.True(viewModel.Inspector.ShowOverviewStoppedSection);
             Button? editDoneBtn = overviewView.FindControl<Button>("OverviewEditDoneButton");
             Button? selectAllBtn = overviewView.FindControl<Button>("OverviewSelectAllButton");
-            StackPanel? stoppedSection = overviewView.FindControl<StackPanel>("OverviewStoppedSection");
+            Grid? headerRow = overviewView.FindControl<Grid>("OverviewHeaderRow");
             StackPanel? searchEmptyState = overviewView.FindControl<StackPanel>("OverviewSearchEmptyState");
             Assert.NotNull(editDoneBtn);
             Assert.NotNull(selectAllBtn);
-            Assert.NotNull(stoppedSection);
+            Assert.NotNull(headerRow);
             Assert.NotNull(searchEmptyState);
             Assert.True(editDoneBtn.IsVisible);
             Assert.False(selectAllBtn.IsEnabled);
 
             viewModel.Inspector.OverviewSearchText = "zzz-no-such-sandbox";
             PumpUi(window);
-            Assert.True(viewModel.Inspector.ShowOverviewStoppedSection);
+            Assert.True(viewModel.Inspector.ShowOverviewFilterEmpty);
             Assert.True(searchEmptyState.IsVisible);
             Assert.False(selectAllBtn.IsEnabled);
-            Point? stoppedTop = stoppedSection.TranslatePoint(new Point(0, 0), overviewView);
+            Point? headerTop = headerRow.TranslatePoint(new Point(0, 0), overviewView);
             Point? emptyTop = searchEmptyState.TranslatePoint(new Point(0, 0), overviewView);
-            Assert.NotNull(stoppedTop);
+            Assert.NotNull(headerTop);
             Assert.NotNull(emptyTop);
-            Assert.True(stoppedTop.Value.Y < emptyTop.Value.Y, $"Expected Stopped header above search empty state ({stoppedTop.Value.Y:F1} < {emptyTop.Value.Y:F1}).");
+            Assert.True(headerTop.Value.Y < emptyTop.Value.Y, $"Expected header row above filter empty state ({headerTop.Value.Y:F1} < {emptyTop.Value.Y:F1}).");
             await viewModel.Inspector.RefreshOverviewCoreAsync();
             PumpUi(window);
             Assert.True(viewModel.Inspector.IsOverviewEditMode);
@@ -5413,8 +5615,18 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Inspector.ClearOverviewSelectionCommand.Execute(null);
             PumpUi(window);
 
+            // Switching to Running status filter while in Edit Mode exits Edit Mode cleanly!
+            viewModel.Inspector.SetOverviewFilterRunningCommand.Execute(null);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.IsOverviewEditMode);
+            Assert.False(viewModel.Inspector.CanEnterOverviewEditMode);
+            viewModel.Inspector.SetOverviewFilterAllCommand.Execute(null);
+            viewModel.Inspector.EnterOverviewEditModeCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsOverviewEditMode);
+
             // Verify selecting a single archived item then filtering it out disables rename (preventing hidden-TextBox deadlock).
-            viewModel.Inspector.HandleStoppedSpecimenActivated(ephMemOpt, isShiftHeld: false);
+            viewModel.Inspector.HandleSpecimenActivated(ephMemOpt, isShiftHeld: false);
             PumpUi(window);
             Assert.True(viewModel.Inspector.CanRenameSingleSelectedEditItem);
             viewModel.Inspector.OverviewSearchText = "Dev Workspace";
@@ -5427,8 +5639,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             // Select 1 archived + 1 persistent stopped item -> floating action bar visible!
-            viewModel.Inspector.HandleStoppedSpecimenActivated(ephMemOpt, isShiftHeld: false);
-            viewModel.Inspector.HandleStoppedSpecimenActivated(devOpt, isShiftHeld: false);
+            viewModel.Inspector.HandleSpecimenActivated(ephMemOpt, isShiftHeld: false);
+            viewModel.Inspector.HandleSpecimenActivated(devOpt, isShiftHeld: false);
             PumpUi(window);
 
             Assert.Equal(2, viewModel.Inspector.SelectedEditCount);
@@ -5460,7 +5672,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             // Deselect persistent -> single archived selected -> rename button becomes visible; test inline rename!
-            viewModel.Inspector.HandleStoppedSpecimenActivated(devOpt, isShiftHeld: false);
+            viewModel.Inspector.HandleSpecimenActivated(devOpt, isShiftHeld: false);
             PumpUi(window);
             Assert.True(viewModel.Inspector.CanRenameSingleSelectedEditItem);
 
@@ -5621,9 +5833,9 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
             await viewModel.Inspector.RefreshOverviewCoreAsync();
             viewModel.Inspector.EnterOverviewEditModeCommand.Execute(null);
-            InspectorSandboxOption ephDropOpt = Assert.Single(viewModel.Inspector.StoppedOverviewSandboxes, s => s.SandboxId == EphDropId);
-            viewModel.Inspector.HandleStoppedSpecimenActivated(ephDropOpt, isShiftHeld: false);
-            viewModel.Inspector.HandleStoppedSpecimenActivated(devOpt, isShiftHeld: false);
+            InspectorSandboxOption ephDropOpt = Assert.Single(viewModel.Inspector.OverviewSandboxes, s => s.SandboxId == EphDropId);
+            viewModel.Inspector.HandleSpecimenActivated(ephDropOpt, isShiftHeld: false);
+            viewModel.Inspector.HandleSpecimenActivated(devOpt, isShiftHeld: false);
             viewModel.Inspector.RequestDeleteSelectedOverviewCommand.Execute(null);
             PumpUi(window);
 
@@ -6446,12 +6658,12 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorDetailDrawerView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorFilterDialogView>());
 
-            // 1b. SpecimenMicroMetricsControl replaces 45-control per-card template; zero eager SpecimenInlineRename TextBoxes
+            // 1b. SpecimenScoreControl renders single-visual Variant E score strips; zero eager SpecimenInlineRename TextBoxes
             //     exist on resting cards, and shared ContextMenu opens/executes cleanly.
             InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(inspectorView);
             Assert.Equal(
-                viewModel.Inspector.RunningOverviewSandboxes.Count + viewModel.Inspector.StoppedOverviewSandboxes.Count,
-                overviewView.GetVisualDescendants().OfType<SpecimenMicroMetricsControl>().Count());
+                viewModel.Inspector.OverviewSandboxes.Count,
+                overviewView.GetVisualDescendants().OfType<SpecimenScoreControl>().Count());
             Assert.DoesNotContain(
                 overviewView.GetVisualDescendants().OfType<TextBox>(),
                 static tb => tb.Classes.Contains("SpecimenInlineRename"));

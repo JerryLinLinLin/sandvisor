@@ -1016,6 +1016,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
         long storageBytes = snap.DatabaseSizeBytes > 0
             ? snap.DatabaseSizeBytes
             : (_telemetryBySandboxId.ContainsKey(sandboxId) ? 512 * 1024 : 0);
+        _analysisBySandboxId.TryGetValue(sandboxId, out DetectionAnalysisResponse? analysis);
+        _forensicHoldReasonBySandboxId.TryGetValue(sandboxId, out string? forensicHoldReason);
 
         return new TelemetrySandboxOverviewItem(
             SandboxId: sandboxId,
@@ -1027,6 +1029,10 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             BlockedNetworkCount: blockedCount,
             LastEventUtc: lastEvent,
             PrimaryProcessIconBase64: primaryIcon,
+            SafetyScore: analysis is { HasData: true } ? analysis.CurrentSafetyScore : null,
+            Verdict: analysis is { HasData: true } ? analysis.Verdict.ToString() : null,
+            DetectionAlertCount: analysis?.Findings.Count(static f => f.Severity > TelemetrySignalSeverity.Info) ?? 0,
+            IsForensicHoldActive: !string.IsNullOrWhiteSpace(forensicHoldReason),
             SandboxName: snap.SandboxName,
             IsArchived: isArchived,
             LifecycleMode: sandboxId.StartsWith("eph-", StringComparison.OrdinalIgnoreCase)

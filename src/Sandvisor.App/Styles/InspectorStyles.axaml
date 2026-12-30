@@ -380,11 +380,11 @@
     <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
   </Style>
 
-  <!-- Inspector Level 1 Showcase (Borderless C1: Open-Canvas Bare Explorer Icons + 10px Hover Surface + Lucide Micro-Metrics) -->
+  <!-- Inspector Level 1 Showcase (Unified Borderless C1 Grid: Bare Explorer Icons + 10px Hover Surface + Editorial Score Strip) -->
   <Style Selector="Button.OverviewSpecimen">
-    <Setter Property="Width" Value="152" />
+    <Setter Property="Width" Value="148" />
     <Setter Property="Padding" Value="9,13,9,10" />
-    <Setter Property="Margin" Value="0,0,12,10" />
+    <Setter Property="Margin" Value="0,0,10,10" />
     <Setter Property="CornerRadius" Value="10" />
     <Setter Property="Background" Value="Transparent" />
     <Setter Property="BorderBrush" Value="Transparent" />
@@ -392,11 +392,6 @@
     <Setter Property="HorizontalContentAlignment" Value="Stretch" />
     <Setter Property="VerticalContentAlignment" Value="Top" />
     <Setter Property="Cursor" Value="Hand" />
-  </Style>
-  <Style Selector="Button.OverviewSpecimen.Stopped">
-    <Setter Property="Width" Value="144" />
-    <Setter Property="Padding" Value="8,11,8,9" />
-    <Setter Property="Margin" Value="0,0,10,10" />
   </Style>
   <Style Selector="Button.OverviewSpecimen:pointerover">
     <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
@@ -412,13 +407,6 @@
   <!-- Bare Real Explorer Icon Host (Zero Nested Frame) -->
   <Style Selector="Panel.SpecimenIconHost">
     <Setter Property="Height" Value="52" />
-    <Setter Property="Opacity" Value="1.0" />
-  </Style>
-  <Style Selector="Button.OverviewSpecimen.Stopped Panel.SpecimenIconHost">
-    <Setter Property="Height" Value="42" />
-    <Setter Property="Opacity" Value="0.88" />
-  </Style>
-  <Style Selector="Button.OverviewSpecimen.Stopped:pointerover Panel.SpecimenIconHost">
     <Setter Property="Opacity" Value="1.0" />
   </Style>
   <Style Selector="Button.OverviewSpecimen.Unmonitored Panel.SpecimenIconHost">
@@ -438,13 +426,6 @@
     <Setter Property="MinHeight" Value="34" />
     <Setter Property="TextTrimming" Value="CharacterEllipsis" />
     <Setter Property="LineHeight" Value="17" />
-  </Style>
-  <Style Selector="Button.OverviewSpecimen.Stopped TextBlock.SpecimenName">
-    <Setter Property="FontWeight" Value="Normal" />
-    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
-  </Style>
-  <Style Selector="Button.OverviewSpecimen.Stopped:pointerover TextBlock.SpecimenName">
-    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
   </Style>
   <Style Selector="Button.OverviewSpecimen.Unmonitored TextBlock.SpecimenName">
     <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
@@ -596,16 +577,12 @@
     <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
   </Style>
 
-  <!-- Inspector Overview Stopped Section Spacing & Edit Mode (Zero Divider Line, Minimalist Scheme A) -->
-  <Style Selector="StackPanel.OverviewRunningSection.EditDimmed">
+  <!-- Inspector Overview Unified Grid Edit Mode (Running Tiles Softly Dimmed, Stopped Tiles Selectable) -->
+  <Style Selector="ItemsControl.EditMode Button.OverviewSpecimen.Running">
     <Setter Property="Opacity" Value="0.40" />
     <Setter Property="IsHitTestVisible" Value="False" />
-  </Style>
-  <Style Selector="StackPanel.OverviewStoppedSection.HasRunningAbove">
-    <Setter Property="Margin" Value="0,24,0,0" />
-  </Style>
-  <Style Selector="Grid.OverviewStoppedHeader.IsTopSection">
-    <Setter Property="Margin" Value="0,0,252,0" />
+    <Setter Property="Focusable" Value="False" />
+    <Setter Property="IsTabStop" Value="False" />
   </Style>
 
   <Style Selector="Button.OverviewSpecimen.Stopped.EditSelected">
@@ -618,12 +595,16 @@
   </Style>
 
   <Style Selector="Border.OverviewEditCheckBox">
+    <Setter Property="IsVisible" Value="False" />
     <Setter Property="Width" Value="16" />
     <Setter Property="Height" Value="16" />
     <Setter Property="CornerRadius" Value="4.5" />
     <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
     <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
     <Setter Property="BorderThickness" Value="1.25" />
+  </Style>
+  <Style Selector="ItemsControl.EditMode Button.OverviewSpecimen.Stopped Border.OverviewEditCheckBox">
+    <Setter Property="IsVisible" Value="True" />
   </Style>
   <Style Selector="Border.OverviewEditCheckBox.Checked">
     <Setter Property="Background" Value="{DynamicResource AccentBrush}" />

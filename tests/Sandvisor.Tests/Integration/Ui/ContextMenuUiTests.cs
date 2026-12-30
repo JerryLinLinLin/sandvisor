@@ -561,7 +561,7 @@ public sealed class ContextMenuUiTests : AvaloniaUiTestBase
             window.Show();
             await viewModel.RefreshStateAsync();
             viewModel.NavigateInspectorCommand.Execute(null);
-            await WaitForConditionAsync(() => viewModel.Inspector.RunningOverviewSandboxes.Count > 0, window);
+            await WaitForConditionAsync(() => viewModel.Inspector.OverviewSandboxes.Count > 0, window);
             PumpUi(window);
 
             string? copiedInspectorText = null;
@@ -574,10 +574,10 @@ public sealed class ContextMenuUiTests : AvaloniaUiTestBase
             InspectorOverviewView overviewView = FindSingleDescendant<InspectorOverviewView>(window);
 
             // 1. Running specimen context menu (Tier 1 parity) + CanExtractOverviewArtifacts gating.
-            ItemsControl? runningItems = overviewView.FindControl<ItemsControl>("OverviewRunningItemsControl");
-            Assert.NotNull(runningItems);
+            ItemsControl? overviewItems = overviewView.FindControl<ItemsControl>("OverviewItemsControl");
+            Assert.NotNull(overviewItems);
             Button runningSpecimenBtn = Assert.Single(
-                runningItems!.GetVisualDescendants().OfType<Button>(),
+                overviewItems!.GetVisualDescendants().OfType<Button>(),
                 static b => b.DataContext is InspectorSandboxOption opt && opt.SandboxId == ReviewSandboxId);
             InspectorSandboxOption runningOpt = (InspectorSandboxOption)runningSpecimenBtn.DataContext!;
             runningOpt.ExtractableArtifactCount = 3;
