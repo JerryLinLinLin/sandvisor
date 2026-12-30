@@ -398,13 +398,24 @@
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate sandboxed applications do not bypass guest telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
       "maliciousContext": "Confirms from outside the guest VM that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from guest telemetry.",
-      "coversHostSignal": [
-        "WfpBlockedBurst"
-      ],
-      "event": "host.signal",
+      "event": "network.observe",
       "where": {
-        "signal": "WfpBlockedBurst"
-      }
+        "all": [
+          {
+            "field": "trustLevel",
+            "op": "equals",
+            "value": "HostVerified"
+          },
+          {
+            "field": "blocked",
+            "op": "equals",
+            "value": "true"
+          }
+        ]
+      },
+      "count": 5,
+      "withinSeconds": 60,
+      "distinctBy": "endpoint"
     },
     {
       "id": "SV.Host.Agent.BinaryTampered",
@@ -1151,11 +1162,25 @@
               "Created",
               "Modified"
             ]
+          }
+        ]
+      },
+      "except": {
+        "all": [
+          {
+            "field": "action",
+            "op": "equals",
+            "value": "Created"
           },
           {
             "field": "signatureValid",
             "op": "equals",
-            "value": "false"
+            "value": "true"
+          },
+          {
+            "field": "signer",
+            "op": "contains",
+            "value": "Microsoft"
           }
         ]
       }

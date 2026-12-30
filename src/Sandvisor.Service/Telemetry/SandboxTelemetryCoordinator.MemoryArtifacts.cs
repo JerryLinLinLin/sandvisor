@@ -404,7 +404,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 linkedProcessId: processId > 0 ? processId : null,
                 linkedProcessStartKey: processStartKey);
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
+        catch (Exception ex) when (ex is BadImageFormatException or IOException or InvalidDataException or ArgumentException)
         {
             return null;
         }

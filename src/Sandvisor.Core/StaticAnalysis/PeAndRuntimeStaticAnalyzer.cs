@@ -76,14 +76,17 @@ public static class PeAndRuntimeStaticAnalyzer
             Facts = StaticFactFlags.FormatIsPe,
         };
 
-        PEReader peReader;
+        PEReader? peReader = null;
+        PEHeaders headers;
         try
         {
             stream.Position = 0;
             peReader = new PEReader(stream, PEStreamOptions.LeaveOpen);
+            headers = peReader.PEHeaders;
         }
-        catch (Exception ex) when (ex is BadImageFormatException or IOException or ArgumentException)
+        catch (Exception ex) when (ex is BadImageFormatException or IOException or ArgumentException or InvalidOperationException)
         {
+            peReader?.Dispose();
             return CreateNonPeFallback(
                 sha256Hex,
                 guestPathOrArtifactRef,
@@ -96,7 +99,6 @@ public static class PeAndRuntimeStaticAnalyzer
 
         using (peReader)
         {
-            PEHeaders headers = peReader.PEHeaders;
             PEHeader? optHeader = headers.PEHeader;
             if (optHeader is null)
             {
@@ -379,7 +381,7 @@ public static class PeAndRuntimeStaticAnalyzer
             if (headers.CorHeader is { } corHeader
                 && corHeader.MetadataDirectory.Size > 0
                 && corHeader.MetadataDirectory.Size <= MaxMetadataDirectoryBytes
-                && peReader.HasMetadata
+                && TryHasDotNetMetadata(peReader)
                 && !IsBudgetExceeded(stopwatch, ref truncated))
             {
                 isDotNet = TryInspectDotNetMetadata(peReader, evidence, stopwatch, ref truncated);
@@ -2391,6 +2393,18 @@ public static class PeAndRuntimeStaticAnalyzer
             Machine.Arm or Machine.ArmThumb2 => "arm",
             _ => "unknown",
         };
+
+    private static bool TryHasDotNetMetadata(PEReader peReader)
+    {
+        try
+        {
+            return peReader.HasMetadata;
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or IOException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
 
     private static StaticCapabilityProfile CreateNonPeFallback(
         string sha256Hex,

@@ -1712,11 +1712,63 @@
       "maliciousContext": "Writing AppInit_DLLs, KnownDLLs, IFEO Debugger, SilentProcessExit, BITS NotifyCmdLine, SIP providers, or HKCU COM InprocServer32 hijacks execution flow.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Windows NT\\CurrentVersion\\Windows",
-        "value": [
-          "AppInit_DLLs",
-          "LoadAppInit_DLLs",
-          "RequireSignedAppInit_DLLs"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Windows NT\\CurrentVersion\\Windows"
+          },
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "AppInit_DLLs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "notEmpty"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "LoadAppInit_DLLs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "equals",
+                    "value": [
+                      "0x00000001 (1)",
+                      "1"
+                    ]
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "RequireSignedAppInit_DLLs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "equals",
+                    "value": [
+                      "0x00000000 (0)",
+                      "0"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
         ]
       }
     },
@@ -1795,8 +1847,22 @@
       "maliciousContext": "Writing AppInit_DLLs, KnownDLLs, IFEO Debugger, SilentProcessExit, BITS NotifyCmdLine, SIP providers, or HKCU COM InprocServer32 hijacks execution flow.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
-        "value": "Debugger"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Debugger"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -1831,8 +1897,22 @@
       "maliciousContext": "Writing AppInit_DLLs, KnownDLLs, IFEO Debugger, SilentProcessExit, BITS NotifyCmdLine, SIP providers, or HKCU COM InprocServer32 hijacks execution flow.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\",
-        "value": "VerifierDlls"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "VerifierDlls"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       }
     },
     {
@@ -2016,10 +2096,46 @@
       "maliciousContext": "Writing AppInit_DLLs, KnownDLLs, IFEO Debugger, SilentProcessExit, BITS NotifyCmdLine, SIP providers, or HKCU COM InprocServer32 hijacks execution flow.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Windows NT\\CurrentVersion\\SilentProcessExit\\",
-        "value": [
-          "MonitorProcess",
-          "ReportingMode"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Windows NT\\CurrentVersion\\SilentProcessExit\\"
+          },
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "MonitorProcess"
+                  },
+                  {
+                    "field": "data",
+                    "op": "notEmpty"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "ReportingMode"
+                  },
+                  {
+                    "field": "data",
+                    "op": "equals",
+                    "value": [
+                      "0x00000001 (1)",
+                      "1"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
         ]
       }
     },

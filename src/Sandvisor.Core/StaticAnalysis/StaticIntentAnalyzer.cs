@@ -277,6 +277,22 @@ public sealed class StaticIntentAnalyzer
             {
                 ArrayPool<byte>.Shared.Return(rented);
             }
+
+            // If an in-memory PE capture had stomped/truncated headers causing PEReader fallback to Unknown,
+            // fall back cleanly to raw shellcode + Tier-2 scanning so obfuscated/stomped payloads still get analyzed.
+            if (result.FormatKind == StaticArtifactFormatKind.Unknown
+                && sourceKind is StaticArtifactSourceKind.MemoryCapturePe or StaticArtifactSourceKind.MemoryCaptureShellcode)
+            {
+                stopwatch.Restart();
+                result = AnalyzeRawShellcodeBytes(
+                    bytes,
+                    sha256Hex,
+                    safeRef,
+                    sourceKind,
+                    stopwatch,
+                    linkedProcessId,
+                    linkedProcessStartKey);
+            }
         }
         else if (sourceKind == StaticArtifactSourceKind.MemoryCaptureShellcode
             || sourceKind == StaticArtifactSourceKind.MemoryCapturePe)

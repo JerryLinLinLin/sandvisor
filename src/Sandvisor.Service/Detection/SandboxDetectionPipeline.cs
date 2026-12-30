@@ -910,6 +910,7 @@ internal sealed partial class SandboxDetectionPipeline
                                         plan.ZeroGuestStringPrompt,
                                         prefs.ModelProxyUrl,
                                         prefs.AllowPrivateLanProxy,
+                                        _ownerSid,
                                         ct)
                                     .ConfigureAwait(false);
                             },
@@ -974,6 +975,7 @@ internal sealed partial class SandboxDetectionPipeline
                                 plan.ZeroGuestStringPrompt,
                                 prefs.ModelProxyUrl,
                                 prefs.AllowPrivateLanProxy,
+                                _ownerSid,
                                 ct)
                             .ConfigureAwait(false);
                     },
@@ -1233,6 +1235,7 @@ internal sealed partial class SandboxDetectionPipeline
                             analysisProfile,
                             prefs.ModelProxyUrl,
                             prefs.AllowPrivateLanProxy,
+                            _ownerSid,
                             ct);
                     },
                     cancellationToken)

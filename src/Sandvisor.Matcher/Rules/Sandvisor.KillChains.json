@@ -5955,6 +5955,11 @@
                 ]
               }
             ]
+          },
+          "except": {
+            "field": "isPlan9Share",
+            "op": "equals",
+            "value": "true"
           }
         }
       ],
@@ -6103,6 +6108,11 @@
                     ]
                   }
                 ]
+              },
+              "except": {
+                "field": "isPlan9Share",
+                "op": "equals",
+                "value": "true"
               }
             }
           ]
@@ -6231,6 +6241,11 @@
                 ]
               }
             ]
+          },
+          "except": {
+            "field": "isPlan9Share",
+            "op": "equals",
+            "value": "true"
           }
         },
         {
