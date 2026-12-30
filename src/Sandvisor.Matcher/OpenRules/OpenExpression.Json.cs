@@ -18,10 +18,11 @@ internal sealed partial class OpenExpression
         JsonElement element,
         string eventName,
         IReadOnlyDictionary<string, string[]> lists,
-        ref int budget)
+        ref int budget,
+        bool isBuiltIn = false)
     {
         int leaves = MaxLeaves;
-        return Read(element, eventName, lists, 1, ref leaves, ref budget);
+        return Read(element, eventName, lists, 1, ref leaves, ref budget, isBuiltIn);
     }
 
     internal void Write(Utf8JsonWriter writer)
@@ -101,13 +102,14 @@ internal sealed partial class OpenExpression
         IReadOnlyDictionary<string, string[]> lists,
         int depth,
         ref int leaves,
-        ref int budget)
+        ref int budget,
+        bool isBuiltIn)
     {
         Require(depth <= MaxDepth && obj.ValueKind == JsonValueKind.Object, "Invalid condition or nesting depth.");
         if (obj.TryGetProperty("not", out JsonElement inner))
         {
             ObjectFields(obj, "not");
-            OpenExpression child = Read(inner, name, lists, depth + 1, ref leaves, ref budget);
+            OpenExpression child = Read(inner, name, lists, depth + 1, ref leaves, ref budget, isBuiltIn);
             Require(!child.HasCommandTerm, "Command terms require a positive condition.");
             return new OpenExpression(Form.Not, [child]);
         }
@@ -123,7 +125,7 @@ internal sealed partial class OpenExpression
             int index = 0;
             foreach (JsonElement node in array.EnumerateArray())
             {
-                children[index++] = Read(node, name, lists, depth + 1, ref leaves, ref budget);
+                children[index++] = Read(node, name, lists, depth + 1, ref leaves, ref budget, isBuiltIn);
             }
 
             return new OpenExpression(any ? Form.Any : Form.All, children);
@@ -140,17 +142,17 @@ internal sealed partial class OpenExpression
             if (op == "notEmpty")
             {
                 Require(!hasValue && !hasList && !sensitive.HasValue, "notEmpty does not take a value, list, or caseSensitive option.");
-                return Leaf(name, field, op, [], null, null, ref leaves, ref budget);
+                return Leaf(name, field, op, [], null, null, ref leaves, ref budget, isBuiltIn);
             }
 
             Require(hasValue != hasList, "A condition needs exactly one literal or named list.");
             string? listName = hasList ? Text(list, 64) : null;
             string[] choices = listName is null
-                ? ReadChoices(value)
+                ? ReadChoices(value, isBuiltIn)
                 : lists.TryGetValue(listName, out string[]? values)
                     ? values
                     : throw new InvalidDataException("Unknown named list.");
-            return Leaf(name, field, op, choices, listName, sensitive, ref leaves, ref budget);
+            return Leaf(name, field, op, choices, listName, sensitive, ref leaves, ref budget, isBuiltIn);
         }
 
         // Legacy field maps remain a concise conjunction. Resolve aliases before
@@ -165,7 +167,7 @@ internal sealed partial class OpenExpression
             string field = split < 0 ? property : property[..split];
             string op = split < 0 ? "equals" : property[(split + 1)..];
             Require(op != "notEmpty", "notEmpty requires structured condition syntax.");
-            OpenExpression leaf = Leaf(name, field, op, ReadChoices(entry.Value), null, null, ref leaves, ref budget);
+            OpenExpression leaf = Leaf(name, field, op, ReadChoices(entry.Value, isBuiltIn), null, null, ref leaves, ref budget, isBuiltIn);
             Require(names.Add(leaf._term!.Name), "Duplicate field condition.");
             entries.Add(leaf);
         }
@@ -183,13 +185,18 @@ internal sealed partial class OpenExpression
         string? list,
         bool? sensitive,
         ref int leaves,
-        ref int budget)
+        ref int budget,
+        bool isBuiltIn)
     {
         Require(AllowsV2(name, field), "Field is not defined for this event.");
         Require(--leaves >= 0 && (op == "notEmpty" ? choices.Length == 0 : choices.Length > 0), "Invalid condition size.");
-        // Charge every reference, including repeated uses of a named list.
-        budget -= Charge(op, choices.Length);
-        Require(budget >= 0, "Condition budget exceeded.");
+        // Built-in named lists are charged once on declaration; custom packs charge every reference.
+        if (!(isBuiltIn && list is not null))
+        {
+            budget -= Charge(op, choices.Length);
+            Require(budget >= 0, "Condition budget exceeded.");
+        }
+
         switch (op)
         {
             case "notEmpty":
@@ -198,7 +205,7 @@ internal sealed partial class OpenExpression
             case "equals" or "startsWith" or "endsWith" or "contains":
                 break;
             case "windowsPath":
-                Require(field is "path" or "imagePath" or "oldPath", "Expected a file or image path.");
+                Require(field is "path" or "imagePath" or "oldPath" or "localPath", "Expected a file or image path.");
                 Require(choices.All(static text => text.Length <= MaxPatternChars), "Pattern too long.");
                 break;
             case "regex" or "glob":
@@ -207,15 +214,17 @@ internal sealed partial class OpenExpression
             case "lt" or "lte" or "gt" or "gte":
                 Require(!sensitive.HasValue, "Numeric comparisons do not take a case option.");
                 Require(
-                    choices.Length == 1 && field is "port" or "bytesSent" or "sizeBytes" or "nameLength"
-                        or "oldNameLength" or "commandLength" or "integrityLevel" or "imageFolder" or "registryNumber"
-                        or "registryType" or "dataBytes" or "entropy" or "cpuPercent" or "sustainedSeconds"
-                        or "userMs" or "kernelMs" or "sampleMs" or "coreCount" or "workingSetBytes",
+                    choices.Length == 1 && field is "port" or "sourcePort" or "bytesSent" or "sizeBytes"
+                        or "dataSizeBytes" or "nameLength" or "oldNameLength" or "commandLength"
+                        or "integrityLevel" or "imageFolder" or "registryNumber" or "registryType"
+                        or "dataBytes" or "entropy" or "cpuPercent" or "sustainedSeconds"
+                        or "userMs" or "kernelMs" or "sampleMs" or "coreCount" or "workingSetBytes"
+                        or "dnsQueryType" or "dnsStatus" or "signatureLevel" or "signatureType" or "flags",
                     "Expected one threshold for a numeric field.");
                 break;
             case "commandTerm" or "commandSwitch":
                 Require(
-                    field == "commandLine" && choices.All(static text =>
+                    field is "commandLine" or "content" or "wmiQuery" && choices.All(static text =>
                         text.Length is > 0 and <= MaxTermChars
                         && char.IsAsciiLetter(text[0])
                         && char.IsAsciiLetterOrDigit(text[^1])
@@ -230,14 +239,15 @@ internal sealed partial class OpenExpression
         return new OpenExpression(name, new Condition(field, op, choices, exact), list, sensitive);
     }
 
-    private static string[] ReadChoices(JsonElement value)
+    private static string[] ReadChoices(JsonElement value, bool isBuiltIn)
     {
         if (value.ValueKind != JsonValueKind.Array)
         {
             return [Text(value, MaxLiteralChars)];
         }
 
-        Require(value.GetArrayLength() is > 0 and <= MaxChoices, "Invalid number of alternatives.");
+        int maxInlineChoices = isBuiltIn ? 64 : MaxChoices;
+        Require(value.GetArrayLength() is > 0 and <= 64 && value.GetArrayLength() <= maxInlineChoices, "Invalid number of alternatives.");
         var choices = new string[value.GetArrayLength()];
         int index = 0;
         foreach (JsonElement choice in value.EnumerateArray())

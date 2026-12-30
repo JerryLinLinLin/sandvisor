@@ -123,7 +123,9 @@ internal sealed partial class OpenExpression
 
         if (field == "commandLength")
         {
-            return item.Fields.GetValueOrDefault("commandLine") is { Length: > 0 } command
+            string? text = item.Fields.GetValueOrDefault("commandLine")
+                ?? (item.Event == "script.observe" ? item.Fields.GetValueOrDefault("content") : null);
+            return text is { Length: > 0 } command
                 ? command.Length.ToString(CultureInfo.InvariantCulture)
                 : null;
         }

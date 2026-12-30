@@ -1,0 +1,2683 @@
+{
+  "locale": "zh-CN",
+  "packs": {
+    "benign-profiles": {
+      "name": "良性工作负载画像",
+      "description": "识别合法安装程序、更新程序、浏览器、开发工具、实用工具及办公软件活动的信息级画像规则。"
+    },
+    "windows-baseline": {
+      "name": "Windows 行为基线检测",
+      "description": "覆盖自启动持久化、服务与计划任务、离地工具（LOLBin）、脚本、WMI、信息探测爆发、安全机制篡改及 DLL 劫持。"
+    },
+    "threat-behaviors": {
+      "name": "威胁行为特征检测",
+      "description": "覆盖勒索加密与恢复破坏、凭据窃取与 Kerberos、挖矿、蠕虫与 SMB 横向移动、C2/DNS 隧道与外传、Office 宏滥用、浏览器劫持及 BYOVD 未签名驱动。"
+    },
+    "api-hooks": {
+      "name": "深度用户态 API 与钩子检测",
+      "description": "基于进程内用户态 API 钩子与运行时信号，覆盖进程注入、反分析、AMSI/ETW 篡改、令牌滥用、命名管道及隐蔽网络调用。"
+    },
+    "kill-chains": {
+      "name": "多阶段攻击链检测",
+      "description": "高精度多步骤事件序列与跨进程活动图规则，串联凭据窃取、勒索加密、内存注入、挖矿、横向扩散与后门持久化完整链路。"
+    },
+    "host-integrity": {
+      "name": "宿主机验证完整性与离线差异",
+      "description": "由宿主机权威生成的 WFP/VPN 隔离告警、访客代理篡改检测、未映射内存 PE 捕获、离线 VHDX/注册表差异及数字签名异常规则。"
+    }
+  },
+  "groups": {
+    "SV.Benign.Installer.Engine": {
+      "groupTitle": "软件安装引擎活动",
+      "benignContext": "桌面软件安装过程中，标准安装框架会解压文件并执行安装步骤。",
+      "maliciousContext": "少数木马化的安装包可能会在正常安装流程中夹带恶意载荷。"
+    },
+    "SV.Benign.Installer.Registration": {
+      "groupTitle": "应用程序安装注册",
+      "benignContext": "正规安装程序会将文件写入 Program Files、创建开始菜单快捷方式并注册卸载项或服务。",
+      "maliciousContext": "持久化恶意软件可能模仿安装注册行为，试图隐藏在常规目录或服务列表中。"
+    },
+    "SV.Benign.Updater.Activity": {
+      "groupTitle": "软件更新与包维护",
+      "benignContext": "操作系统与应用程序更新器会定期检查更新清单、读取更新策略并部署新版本。",
+      "maliciousContext": "攻击者偶尔会篡改更新配置或伪装更新程序名称以掩盖外联通信。"
+    },
+    "SV.Benign.Browser.Engine": {
+      "groupTitle": "浏览器运行时活动",
+      "benignContext": "现代浏览器在浏览网页时会启动多进程渲染器、维护配置文件缓存并生成临时下载后缀文件。",
+      "maliciousContext": "若浏览器被劫持或加载恶意扩展，可能伴随异常子进程或可疑凭据访问。"
+    },
+    "SV.Benign.Browser.Config": {
+      "groupTitle": "浏览器集成与配置",
+      "benignContext": "浏览器及联网应用会注册协议处理程序、代理配置、附件区域策略和辅助扩展项。",
+      "maliciousContext": "广告软件或中间人工具可能在未经授权的情况下篡改代理配置或注册恶意处理程序。"
+    },
+    "SV.Benign.Developer.Toolchain": {
+      "groupTitle": "软件开发工具链",
+      "benignContext": "开发者日常会调用编译器、构建工具、包管理器、版本控制客户端与集成开发环境来编译和测试代码。",
+      "maliciousContext": "无文件或离地攻击偶尔会滥用系统自带的 csc.exe 或 msbuild.exe 编译载荷。"
+    },
+    "SV.Benign.Developer.Workspace": {
+      "groupTitle": "开发工作区与诊断配置",
+      "benignContext": "开发环境通常会写入构建产物、配置本地崩溃转储目录、调整脚本策略或管理本地 Web 服务。",
+      "maliciousContext": "若与不可信二进制配合，攻击者可能利用分析器环境变量或脚本策略项实现持久化。"
+    },
+    "SV.Benign.Utility.DesktopTools": {
+      "groupTitle": "桌面实用工具应用",
+      "benignContext": "日常 Windows 实用工具包括压缩解压软件、文件搜索工具、媒体播放器、文本编辑器、PDF 阅读器及系统监控工具。",
+      "maliciousContext": "恶意软件较少伪装主流实用工具，但被捆绑篡改的安装包可能伴随异常外联或落盘行为。"
+    },
+    "SV.Benign.Utility.Operations": {
+      "groupTitle": "常规工具文件与系统操作",
+      "benignContext": "桌面工具常会将压缩包解压至临时目录、保存 JSON/INI 偏好设置、写入本地缓存并查询硬件或显示信息。",
+      "maliciousContext": "单纯的硬件查询或临时解压属正常行为，仅在伴随反分析规避或恶意载荷时才具风险。"
+    },
+    "SV.Benign.Office.Suite": {
+      "groupTitle": "办公文档编辑与打印",
+      "benignContext": "办公软件在编辑文档时会创建锁文件（~$*）、执行临时文件原子保存、更新最近文档记录并提交打印假脱机。",
+      "maliciousContext": "恶意文档通常会偏离正常编辑模式，表现为拉起脚本解释器、命令行或加载远程模板。"
+    },
+    "SV.Persist.Autostart.HighRisk": {
+      "groupTitle": "高危登录与自启动持久化",
+      "benignContext": "企业组策略或旧版管理脚本偶尔会修改启动策略键，但现代安装程序通常仅使用常规 Run 键。",
+      "maliciousContext": "攻击者常滥用策略 Run 键、Winlogon Load、Active Setup、RunOnceEx 或将脚本重命名移入启动目录以维持持久化。"
+    },
+    "SV.Persist.Logon.Hijack": {
+      "groupTitle": "Winlogon 外壳与登录组件劫持",
+      "benignContext": "自助终端外壳或特定企业终端代理偶尔会定制 Winlogon 登录组件。",
+      "maliciousContext": "篡改 Winlogon Shell、Userinit、Notify、自定义外壳策略或屏保程序可在每次用户登录时隐蔽执行恶意代码。"
+    },
+    "SV.Persist.Boot.Hijack": {
+      "groupTitle": "系统引导、会话管理器与安全模式篡改",
+      "benignContext": "全盘加密工具或底层系统修复程序偶尔会修改 BootExecute 或 BCD 引导项。",
+      "maliciousContext": "修改 BootExecute、SubSystems、引导校验程序、安全模式外壳或开启测试签名可用于早期引导持久化或绕过内核签名校验。"
+    },
+    "SV.Persist.Service.Suspicious": {
+      "groupTitle": "可疑 Windows 服务创建或配置修改",
+      "benignContext": "正规安装程序创建的 Windows 服务通常指向 Program Files 或 System32 下的签名程序。",
+      "maliciousContext": "攻击者常创建或篡改服务使其指向 Temp/AppData、命令行、恶意 ServiceDll、失败恢复命令或未签名驱动。"
+    },
+    "SV.Persist.Task.Suspicious": {
+      "groupTitle": "可疑计划任务注册与隐藏任务",
+      "benignContext": "软件更新器或系统维护组件通常会注册指向 Program Files 签名程序的定时任务。",
+      "maliciousContext": "恶意软件常通过 schtasks、PowerShell 注册任务或直接写入任务 XML，以高权限周期执行脚本或用户目录载荷。"
+    },
+    "SV.Persist.Auth.Intercept": {
+      "groupTitle": "LSA 认证包与凭据提供程序劫持",
+      "benignContext": "企业单点登录客户端、智能卡驱动或密码策略产品会合法注册已签名的 LSA 包或凭据提供程序。",
+      "maliciousContext": "向 LSA 认证包、安全包、密码过滤器、凭据提供程序或 Netsh 助手 DLL 注入不可信模块可窃取明文密码并在 LSASS 内持久化。"
+    },
+    "SV.Persist.DllHijack.Registry": {
+      "groupTitle": "基于注册表的 DLL 注入与执行劫持",
+      "benignContext": "软件调试器或兼容性诊断工具在排障时偶尔会配置 IFEO 或 AppVerifier 键。",
+      "maliciousContext": "修改 AppInit_DLLs、KnownDLLs、IFEO 调试器、静默退出监控、BITS 通知、SIP 提供程序或 HKCU COM 劫持可隐蔽注入并持久化。"
+    },
+    "SV.PrivEsc.Uac.Hijack": {
+      "groupTitle": "UAC 自动提权注册表与安装策略劫持",
+      "benignContext": "常规桌面软件绝不会篡改 HKCU ms-settings、mscfile、sdclt 或 AlwaysInstallElevated 策略键。",
+      "maliciousContext": "经典的 Windows UAC 绕过原语，通过劫持自动提权系统程序打开命令或开启高权 MSI 策略实现无弹窗提权。"
+    },
+    "SV.Persist.Handler.Hijack": {
+      "groupTitle": "文件关联、命令行自启与运行时分析器劫持",
+      "benignContext": "开发工具偶尔会在受控测试环境下修改 PowerShell 配置文件或分析器设置。",
+      "maliciousContext": "劫持可执行文件关联、系统环境变量路径、COR_PROFILER、CMD AutoRun、PowerShell Profile 或 AppCertDlls 可实现隐蔽驻留。"
+    },
+    "SV.Exec.LolBin.Proxy": {
+      "groupTitle": "系统签名二进制代理执行（LOLBin）",
+      "benignContext": "运维脚本和旧版安装包偶尔会使用 rundll32、regsvr32 或 msiexec 操作本地合规组件。",
+      "maliciousContext": "攻击者常借用 mshta、rundll32、regsvr32、certutil、bitsadmin、msiexec、mavinject 或 installutil 绕过应用白名单执行载荷。"
+    },
+    "SV.Exec.LolBin.LivingOffLand": {
+      "groupTitle": "扩展型离地工具代理与内联任务执行",
+      "benignContext": "软件编译会正常调用 msbuild.exe 处理项目文件，管理员偶尔使用 forfiles 或 wmic。",
+      "maliciousContext": "攻击者常利用 msbuild 内联任务、forfiles、pcalua、wmic XSL、cmstp 或 infdefaultinstall 隐藏父进程并绕过拦截。"
+    },
+    "SV.Exec.LolBin.ScriptHost": {
+      "groupTitle": "可疑脚本解释器命令行执行",
+      "benignContext": "自动化部署或企业登录脚本偶尔会以静默参数运行 PowerShell、WScript 或 CMD。",
+      "maliciousContext": "编码 PowerShell、下载执行链、隐藏策略绕过、运行临时目录脚本与无头 conhost 是恶意载荷投递核心手法。"
+    },
+    "SV.Script.PowerShell.Malicious": {
+      "groupTitle": "恶意 PowerShell 脚本块内容特征",
+      "benignContext": "常规运维脚本不会包含修补 AMSI/ETW、反射加载内存程序集或重度字符混淆的逻辑。",
+      "maliciousContext": "脚本块内容分析检测到明确的 AMSI/ETW 绕过、反射加载、远程下载执行、凭据转储或高强度混淆代码。"
+    },
+    "SV.Script.Engine.Suspicious": {
+      "groupTitle": "可疑 AMSI、VBScript、JScript、HTA 与批处理脚本",
+      "benignContext": "旧式企业管理脚本偶尔使用常规 WScript.Shell 或批处理逻辑，但不含混淆或禁用安全软件指令。",
+      "maliciousContext": "AMSI 与脚本内容监测捕获到高危标签、脱字符混淆批处理、ActiveX 下载器、HTA 载荷或关闭 Defender 脚本。"
+    },
+    "SV.Wmi.Exec.Suspicious": {
+      "groupTitle": "可疑 WMI 执行与安全软件查询",
+      "benignContext": "企业资产盘点代理和管理控制台偶尔会查询 WMI 类或执行本地管理任务。",
+      "maliciousContext": "攻击者常通过 WMI Win32_Process 创建进程、删除卷影副本、远程 WMI 执行及查询杀软列表实施无文件执行与侦察。"
+    },
+    "SV.Wmi.Persist.Subscription": {
+      "groupTitle": "WMI 永久事件订阅持久化",
+      "benignContext": "桌面终端上合法软件极少注册自定义的 WMI 永久事件消费者。",
+      "maliciousContext": "创建 __EventFilter、CommandLineEventConsumer、ActiveScriptEventConsumer 与绑定对象是经典的无文件 SYSTEM 持久化手法。"
+    },
+    "SV.Discovery.Burst.System": {
+      "groupTitle": "系统、账户与网络信息探测爆发",
+      "benignContext": "运维诊断脚本或排障工具偶尔会连续调用多个系统信息查询命令。",
+      "maliciousContext": "短时间内高频连续运行多个侦察命令（whoami、net、ipconfig、nltest、tasklist 等）是入侵后环境摸排的典型特征。"
+    },
+    "SV.Discovery.Wmi.Recon": {
+      "groupTitle": "反分析虚拟机探测与 WMI 枚举",
+      "benignContext": "硬件信息工具与软件授权模块偶尔会通过 WMI 读取主板、BIOS 或系统属性。",
+      "maliciousContext": "恶意软件常查询虚拟化 WMI 类、虚拟机注册表键、杀软状态或域信任关系，用于反沙盒规避或横向规划。"
+    },
+    "SV.Defense.Defender.Tamper": {
+      "groupTitle": "Windows Defender、SmartScreen 与内存完整性篡改",
+      "benignContext": "普通应用程序绝不会通过命令行或注册表添加 Defender 排除路径、关闭实时保护、禁用 SmartScreen 或关闭 HVCI。",
+      "maliciousContext": "直接削弱终端安全防线，为后续载荷落盘、执行或 BYOVD 攻击清除障碍。"
+    },
+    "SV.Defense.Logging.Tamper": {
+      "groupTitle": "事件日志、Sysmon、ETW 与审计策略破坏",
+      "benignContext": "合规日志维护依赖系统轮转策略，普通程序不会清空安全日志、删除 .evtx 文件或关闭审计与 ETW 通道。",
+      "maliciousContext": "清除事件日志、禁用 Sysmon/ETW/PowerShell 日志或清空审计策略旨在抹除入侵痕迹并致盲安全监控。"
+    },
+    "SV.Defense.Firewall.Lockout": {
+      "groupTitle": "防火墙禁用与系统管理工具锁定",
+      "benignContext": "正常应用不会全局关闭 Windows 防火墙，更不会禁用用户的任务管理器、注册表编辑器或控制面板。",
+      "maliciousContext": "关闭防火墙暴露后门端口，而禁用系统管理工具（常见于勒索或流氓软件）用于阻止用户中止恶意进程。"
+    },
+    "SV.Observe.Persistence.Info": {
+      "groupTitle": "常规持久化位置变动观测（信息级）",
+      "benignContext": "许多合规桌面工具、同步客户端与安装程序会正常写入 Run 启动键、启动文件夹或计划任务。",
+      "maliciousContext": "单独的信息级观测不计入风险分，仅作为取证上下文辅助还原程序行为全貌。"
+    },
+    "SV.Observe.Recon.Info": {
+      "groupTitle": "常规系统信息查询观测（信息级）",
+      "benignContext": "管理工具、安装脚本或开发者终端偶尔会运行 whoami、ipconfig、systeminfo 或包含网址的命令。",
+      "maliciousContext": "零权重信息级记录，仅用于时间线可见性，不会对良性软件产生误报扣分。"
+    },
+    "SV.Observe.System.Info": {
+      "groupTitle": "常规系统配置变更观测（信息级）",
+      "benignContext": "企业代理、本地调试工具、VPN 或系统更新偶尔会涉及根证书存储、RDP 配置、BITS 传输或 WMI 宿主。",
+      "maliciousContext": "零权重审计记录，且绝不提供良性加分折扣（例如根证书写入始终保持中性）。"
+    },
+    "SV.Ransomware.Recovery.Command": {
+      "groupTitle": "系统恢复与备份破坏命令",
+      "benignContext": "企业备份管理员在计划维护时偶发调整卷影存储，但普通桌面软件绝不会清空卷影或禁用启动恢复。",
+      "maliciousContext": "勒索软件在加密文件前通常会删除卷影副本、禁用启动恢复、清除备份目录并删除 NTFS USN 日志。"
+    },
+    "SV.Ransomware.FileRate.Burst": {
+      "groupTitle": "高频用户文档覆写、重命名与删除爆发",
+      "benignContext": "批量编辑或云同步工具偶尔会操作多个文件，但很少原地覆写已有文档或批量附加未知后缀。",
+      "maliciousContext": "滑动窗口速率监控用于捕获高速及慢速勒索软件批量覆写、追加加密后缀或删除已有用户文档。"
+    },
+    "SV.Ransomware.Rename.Evasion": {
+      "groupTitle": "勒索后缀篡改、改名规避与服务停止",
+      "benignContext": "升级脚本偶尔会重启特定服务或生成 .bak 备份，但不会批量把文档改为勒索后缀或停止数据库/卷影服务。",
+      "maliciousContext": "检测已知勒索后缀、.bak/.tmp 改名规避、加密压缩破坏、勒索壁纸篡改及停止备份/数据库服务。"
+    },
+    "SV.Ransomware.Note.Disk": {
+      "groupTitle": "勒索信投放、磁盘擦除与引导区破坏",
+      "benignContext": "普通桌面软件不会在多个用户目录批量投放解密说明、擦除空闲磁盘空间或直接写入原始磁盘/MBR。",
+      "maliciousContext": "勒索或破坏型擦除软件常投放勒索信、使用 cipher /w 抹除恢复痕迹或直接破坏原始卷与主引导记录。"
+    },
+    "SV.Creds.Browser.Store": {
+      "groupTitle": "非所属进程访问浏览器凭据与扩展存储",
+      "benignContext": "正规浏览器仅读写自身配置目录，其他第三方程序不应直接读取浏览器的 Login Data、Local State、Cookies 或 key4.db。",
+      "maliciousContext": "窃密木马常直接读取浏览器密码库、会话 Cookie 或触发 Chromium ABE 提权服务以窃取已登录凭据。"
+    },
+    "SV.Creds.Lsass.Dump": {
+      "groupTitle": "LSASS 内存转储与 SAM/NTDS 数据库提取",
+      "benignContext": "常规桌面软件绝不会写入 SAM 文件、以读内存权限打开 LSASS 或执行 procdump/comsvcs/reg save 导出系统凭据。",
+      "maliciousContext": "高危凭据转储特征，直指 LSASS 进程内存、SAM/SYSTEM/SECURITY 配置单元或活动目录 NTDS 数据库。"
+    },
+    "SV.Creds.Secrets.Harvest": {
+      "groupTitle": "私钥、DPAPI 主密钥、加密钱包与聊天令牌采集",
+      "benignContext": "开发 CLI、钱包软件与聊天客户端仅访问各自目录，其他程序读取这些敏感文件属于异常凭据采集。",
+      "maliciousContext": "窃密木马常开启 WDigest 明文缓存并批量读取 DPAPI 主密钥、SSH/云密钥、加密钱包与 Discord/Telegram 令牌。"
+    },
+    "SV.Creds.Kerberos.Domain": {
+      "groupTitle": "Kerberos 票据滥用与离线凭据窃取",
+      "benignContext": "域管理员排障时偶尔使用 klist 查看票据，但普通软件不会批量请求 SPN 票据、运行票据攻击工具或挂载卷影提取配置单元。",
+      "maliciousContext": "检测 Kerberoasting SPN 请求、票据伪造工具、卷影挂载窃取配置单元及 LSASS 转储文件落地。"
+    },
+    "SV.Miner.Activity.Strong": {
+      "groupTitle": "加密货币挖矿高危特征",
+      "benignContext": "性能测试或视频渲染虽然占用高 CPU，但不会出现挖矿参数、Stratum 矿池端口、矿池域名解析或 XMRig 配置文件。",
+      "maliciousContext": "通过挖矿命令行参数、Stratum 端口、矿池 DNS 查询、矿工配置落地及持续满载 CPU 识别恶意挖矿。"
+    },
+    "SV.Miner.Activity.Info": {
+      "groupTitle": "GPU 计算与高 CPU 负载观测（信息级）",
+      "benignContext": "游戏、机器学习框架、编译器与视频转码软件会常规加载 OpenCL/CUDA 库并出现持续高 CPU 占用。",
+      "maliciousContext": "零权重信息观测，仅用于配合矿池通信形成挖矿攻击链，不对正常计算类应用扣分。"
+    },
+    "SV.Worm.Smb.Spread": {
+      "groupTitle": "SMB 管理共享与局域网蠕虫扩散",
+      "benignContext": "常规桌面软件不会扫描内网网段、向远程 ADMIN$/C$/IPC$ 写入可执行载荷、触发 PsExec/Impacket 模式或向移动磁盘自我复制。",
+      "maliciousContext": "检测局域网横向端口扫描、SMB 管理共享投递、PsExec/Impacket 特征及移动存储蠕虫传播。"
+    },
+    "SV.Worm.Lateral.Exec": {
+      "groupTitle": "远程服务、WinRM、RDP、SSH 与命名管道横向移动",
+      "benignContext": "服务器运维人员会按需使用 WinRM、SSH 或 RDP，但沙盒中运行的普通程序发起远程服务、WinRM 或 DCOM 横向执行高度异常。",
+      "maliciousContext": "检测远程 sc.exe 创建服务、WinRM 远程命令、RDP/SSH 隧道转发、DCOM 横向执行与可疑命名管道。"
+    },
+    "SV.C2.Channel.Abuse": {
+      "groupTitle": "隐蔽 C2 通道：粘贴板、Webhook、DDNS、Tor 与直连 IP",
+      "benignContext": "开发者偶尔会访问代码片段或调试 Webhook，但普通程序频繁连接粘贴板、聊天 Webhook、动态域名、Tor 或非标端口直连 IP 风险较高。",
+      "maliciousContext": "恶意样本常滥用粘贴板、Discord/Telegram Webhook、动态域名、Tor、内网穿透隧道、DoH 或直连 IP 非标端口实施 C2 通信。"
+    },
+    "SV.C2.Dns.Tunneling": {
+      "groupTitle": "DNS 隧道、DGA 域名生成与 DoH 绕过",
+      "benignContext": "CDN 或反垃圾邮件校验偶尔会发起较长 TXT 查询，但持续高频超长子域名、大量 NXDOMAIN 失败或非浏览器 DoH 极不寻常。",
+      "maliciousContext": "检测超长编码子域名、TXT/NULL DNS 隧道爆发、高频 NXDOMAIN DGA、绕过系统解析器的直连 UDP/53 与非浏览器 DoH。"
+    },
+    "SV.C2.Exfil.Transfer": {
+      "groupTitle": "数据暂存打包、云同步外传与共享目录读取",
+      "benignContext": "用户在主动备份或发布代码时可能使用 curl、rclone 或压缩工具，但后台未知程序执行此类动作往往涉及数据窃取。",
+      "maliciousContext": "检测命令行上传、rclone 云盘外传、Temp 批量打包暂存、非浏览器大流量外发、BITS 远程传输及批量读取宿主机共享目录。"
+    },
+    "SV.C2.Rmm.Tools": {
+      "groupTitle": "远程运维工具（RMM）与反向代理隧道",
+      "benignContext": "IT 支持团队在授权远程协助时会使用 AnyDesk 或 TeamViewer，但未知安装包静默释放便携版 RMM 或内网穿透代理高度可疑。",
+      "maliciousContext": "攻击者常在 Temp/AppData 投放便携版 RMM 代理、chisel/frp/plink 反向隧道或 netcat 反弹工具以长期控制主机。"
+    },
+    "SV.Office.Execution.Abuse": {
+      "groupTitle": "Office 异常子进程、DDE 与漏洞利用执行",
+      "benignContext": "正常阅读或编辑 Word、Excel、PowerPoint 或 Outlook 文档绝不会派生 cmd、PowerShell、wscript、mshta 或公式编辑器载荷。",
+      "maliciousContext": "恶意宏、DDE 公式注入、MSDT 漏洞或公式编辑器溢出常导致办公软件拉起 Shell、脚本宿主、LOLBin 或 WMI 子进程。"
+    },
+    "SV.Office.Tamper.Persistence": {
+      "groupTitle": "Office 宏安全削弱与加载项持久化",
+      "benignContext": "企业加载项通常经受管部署且具备签名，普通程序不会关闭 VBA 宏警告、禁用受保护视图或向 Office 启动目录投放可执行插件。",
+      "maliciousContext": "检测降低 VBA 宏安全级别、关闭受保护视图、远程模板注入、Office Startup/XLL/WLL 落地、COM 插件劫持及宏释放可执行体。"
+    },
+    "SV.Browser.Abuse.Credential": {
+      "groupTitle": "浏览器调试端口滥用、ABE 绕过与强制扩展安装",
+      "benignContext": "前端自动化测试开发者会主动启用 --remote-debugging-port，但恶意软件借此窃取已解密的 Cookie 与会话令牌。",
+      "maliciousContext": "检测滥用远程调试端口、无头模式提取、--load-extension 侧载、策略强制安装扩展、快捷方式参数劫持及 ABE 触发。"
+    },
+    "SV.Browser.Abuse.Session": {
+      "groupTitle": "浏览器配置窃取、进程伪装与策略劫持",
+      "benignContext": "正规浏览器仅在标准安装目录运行并自行维护配置库，不会将浏览器二进制伪装在临时目录或批量拷贝 Cookie 数据库。",
+      "maliciousContext": "检测向临时目录拷贝浏览器数据库、在非安装目录伪装浏览器名称、访问浏览器内存及劫持主页/搜索策略。"
+    },
+    "SV.Driver.Byovd.Abuse": {
+      "groupTitle": "BYOVD 已知漏洞驱动与未签名内核驱动滥用",
+      "benignContext": "少数旧版硬件工具曾捆绑老旧驱动，但现代 Windows 默认拦截已知易受攻击驱动以防内核提权。",
+      "maliciousContext": "检测加载或落地已知 BYOVD 漏洞驱动、加载未签名内核驱动、在临时目录注册驱动服务及绕过驱动签名校验。"
+    },
+    "SV.Driver.Module.Anomaly": {
+      "groupTitle": "未签名 DLL 侧载与异常模块加载",
+      "benignContext": "绿色便携软件有时会从自身程序目录加载配套未签名 DLL，但在 Temp/Public/移动介质加载或版本降级风险显著。",
+      "maliciousContext": "检测从 Temp、AppData、Public 或可移动介质加载未签名 DLL、系统 DLL 版本降级及异常驱动注册路径。"
+    },
+    "SV.Hook.Inject.Signal": {
+      "groupTitle": "跨进程内存与进程注入信号",
+      "benignContext": "仅专业调试器、性能分析器或虚拟化引擎才会向其他进程写入代码或替换映像。",
+      "maliciousContext": "运行时钩子捕获到远程 PE 注入、进程镂空、PoolParty、幽灵进程或线程劫持等典型注入行为。"
+    },
+    "SV.Hook.Integrity.Critical": {
+      "groupTitle": "运行时追踪、AMSI 与监控完整性篡改",
+      "benignContext": "正常应用程序绝不会修补 ntdll/amsi/ETW 函数、破坏钩子缓冲环、篡改插桩回调或试图终止监控进程。",
+      "maliciousContext": "明确的对抗性防御规避行为，旨在致盲用户态钩子、AMSI 扫描、ETW 日志或沙盒代理。"
+    },
+    "SV.Hook.Integrity.Evasion": {
+      "groupTitle": "反调试、系统调用规避与诊断篡改",
+      "benignContext": "商业加壳器、DRM 或反作弊组件偶尔会隐藏调试线程或修改运行时诊断状态。",
+      "maliciousContext": "恶意代码常用反调试隐藏线程、代码段重保护、调用栈伪造及停止追踪来逃避安全检测。"
+    },
+    "SV.Hook.Recovery.Critical": {
+      "groupTitle": "进程内恢复与日志破坏钩子",
+      "benignContext": "企业备份软件或磁盘管理工具在计划维护时偶尔会调用卷影副本或卷控制接口。",
+      "maliciousContext": "勒索软件常直接调用卷影删除、USN 日志清除或底层卷 IOCTL，以阻断系统恢复并清除取证记录。"
+    },
+    "SV.Hook.Creds.Critical": {
+      "groupTitle": "LSASS 内存转储与高危凭据权限钩子",
+      "benignContext": "诊断转储工具或授权安全产品偶尔会启用 SeDebugPrivilege 或检查系统进程。",
+      "maliciousContext": "凭据窃取工具常通过打开/读取 LSASS 内存、调用 MiniDumpWriteDump 或提权来提取账户哈希与明文凭据。"
+    },
+    "SV.Hook.Creds.Collection": {
+      "groupTitle": "浏览器凭据、DPAPI 与凭据保管库钩子",
+      "benignContext": "浏览器、云同步客户端和密码管理器会正常访问自身配置、DPAPI 数据或凭据保管库。",
+      "maliciousContext": "窃密木马会批量调用 DPAPI 解密、Chromium ABE 提权、凭据枚举以及跨进程打开浏览器凭据库。"
+    },
+    "SV.Hook.Input.Surveillance": {
+      "groupTitle": "键盘记录、剪贴板监控与截屏钩子",
+      "benignContext": "热键工具、远程协助、辅助功能软件及截图工具会正常安装输入钩子或截取桌面画面。",
+      "maliciousContext": "间谍软件和远控木马常通过全局键盘钩子、轮询按键状态、劫持剪贴板或后台截屏窃取敏感信息。"
+    },
+    "SV.Hook.Inject.Primitives": {
+      "groupTitle": "进程内隐蔽执行与注入原语钩子",
+      "benignContext": "JIT 引擎、调试器及协程库偶尔会注册向量化异常处理、使用纤程或管理动态代码页。",
+      "maliciousContext": "恶意加载器常利用 VEH 硬件断点、NtContinue 重定向、纤程执行 Shellcode、事务镂空及无映射远程调用规避检测。"
+    },
+    "SV.Hook.PrivEsc.TokenDriver": {
+      "groupTitle": "令牌模拟、驱动控制与账户管理钩子",
+      "benignContext": "系统管理工具、服务进程及安装助手在管理员授权下会调整令牌、管理驱动或配置本地账户。",
+      "maliciousContext": "后渗透工具常通过模拟高权令牌或命名管道、加载/卸载安全驱动及创建管理员账户实现提权与持久化。"
+    },
+    "SV.Hook.Service.AnsiPipe": {
+      "groupTitle": "服务控制、命名管道、COM 名字对象与进程内 WMI 钩子",
+      "benignContext": "安装程序、进程间通信服务和管理客户端会合法创建 Windows 服务、命名管道、COM 对象或 WMI 调用。",
+      "maliciousContext": "恶意软件常调用 ANSI 服务接口、创建 C2 命名管道、利用提权 COM 名字对象或进程内 WMI 执行来持久化或提权。"
+    },
+    "SV.Hook.Network.Covert": {
+      "groupTitle": "隐蔽套接字、挖矿、SMB 与下载 API 钩子",
+      "benignContext": "浏览器、更新程序与同步客户端会正常调用 WinINet、WinHTTP、WebSocket、QUIC 或 SMB 网络接口。",
+      "maliciousContext": "恶意样本常通过套接字发送 Stratum 挖矿协议、挂载 SMB 管理共享、爆发式扫描内网、调用 ANSI 下载器或建立隐蔽 C2。"
+    },
+    "SV.Hook.Ransomware.Crypto": {
+      "groupTitle": "批量加密、Restart Manager 与破坏性文件钩子",
+      "benignContext": "备份工具、加密压缩软件和安装程序偶尔会批量加密文件、调用 Restart Manager 关闭占用程序或设置隐藏属性。",
+      "maliciousContext": "勒索软件常结合高频对称加密调用、Restart Manager 解锁文件、隐藏系统属性篡改与批量删除来实施加密破坏。"
+    },
+    "SV.Hook.Office.ScriptAmsi": {
+      "groupTitle": "办公软件模块加载、AMSI 内容、CLR 托管与脚本钩子",
+      "benignContext": "合规办公插件、.NET 应用和企业脚本会正常加载托管运行时或触发 AMSI 内容扫描。",
+      "maliciousContext": "恶意文档与无文件加载器常使办公进程异常加载脚本/CLR/网络 DLL、命中高危 AMSI 标签或在内存中解压执行载荷。"
+    },
+    "SV.Hook.Observe.Info": {
+      "groupTitle": "信息级运行时钩子观测",
+      "benignContext": "现代运行时、JIT 编译器、浏览器和系统工具会常规触发内存属性切换、节对象打开、证书检查或系统调用观测。",
+      "maliciousContext": "单独的信息级钩子事件不构成恶意判定，但在与可疑行为关联时可为多阶段攻击链提供佐证。"
+    },
+    "SV.Chain.Stealer.BrowserHook": {
+      "groupTitle": "浏览器凭据窃取攻击链（钩子证实）",
+      "benignContext": "正规浏览器仅读取自身配置文件；合法第三方软件不会跨进程读取浏览器密码库并立即调用 DPAPI/ABE 解密。",
+      "maliciousContext": "已证实的窃密木马完整链路：非所属进程读取浏览器凭据后调用 DPAPI/NSS/ABE 解密并外传。"
+    },
+    "SV.Chain.Stealer.BrowserEtw": {
+      "groupTitle": "凭据与钱包窃取攻击链（纯内核 ETW 证实）",
+      "benignContext": "正常桌面软件不会在读取其他浏览器密码库、加密钱包或聊天令牌后立即外联外部主机或打包至临时目录。",
+      "maliciousContext": "纯内核 ETW 行为链可精准捕获绕过用户态钩子的 Go/Rust/系统调用型窃密木马。"
+    },
+    "SV.Chain.Stealer.VaultExfil": {
+      "groupTitle": "凭据保管库、私钥与令牌外传链",
+      "benignContext": "Git 凭据助手和云 CLI 仅在用户操作下使用对应令牌，普通程序不会在采集保管库、SSH/云私钥或钱包后立即打包外传。",
+      "maliciousContext": "多阶段凭据窃取链路，将凭据库、私钥或钱包读取与归档打包或网络外传精确关联。"
+    },
+    "SV.Chain.Stealer.AccessSoft": {
+      "groupTitle": "凭据访问与剪贴板暂存序列",
+      "benignContext": "密码导入工具或剪贴板管理器在用户手动操作时可能读取浏览器配置或剪贴板内容。",
+      "maliciousContext": "可疑的凭据采集与剪贴板外传序列，需结合进程信任与后续动作综合评估。"
+    },
+    "SV.Chain.Creds.LsassKill": {
+      "groupTitle": "LSASS 与 SAM 配置单元转储攻击链",
+      "benignContext": "普通桌面软件绝不会在触发防御篡改后访问 LSASS、将 LSASS 内存转储写入磁盘或外传 SAM 配置单元。",
+      "maliciousContext": "高置信度凭据转储攻击链，串联 LSASS/SAM 内存读取、防御绕过与转储文件落地或外传。"
+    },
+    "SV.Chain.Creds.DumpTools": {
+      "groupTitle": "离地工具凭据转储命令链",
+      "benignContext": "系统管理员在灾备演练时偶发使用导出工具，但普通沙盒软件不会导出 SAM/SYSTEM 或调用 comsvcs MiniDump。",
+      "maliciousContext": "直接滥用 comsvcs.dll、reg save、ntdsutil IFM 或卷影符号链接窃取离线账户哈希。"
+    },
+    "SV.Chain.Ransomware.Kill": {
+      "groupTitle": "勒索软件加密与破坏恢复攻击链",
+      "benignContext": "正常软件不会在删除卷影副本、清除 USN 日志或停止备份服务后立即批量加密、改名或删除用户文档。",
+      "maliciousContext": "已证实的勒索攻击链：串联恢复破坏或加密 API 调用与用户文档改写、换后缀、批量删除及勒索信落地。"
+    },
+    "SV.Chain.Ransomware.Soft": {
+      "groupTitle": "辅助勒索解锁与系统锁定链",
+      "benignContext": "安装更新程序偶尔会使用 Restart Manager 释放被占用的文件句柄。",
+      "maliciousContext": "将文件解锁与批量覆写、备份禁用与归档、勒索信与禁用系统工具关联，强化勒索判定。"
+    },
+    "SV.Chain.Inject.Kill": {
+      "groupTitle": "无文件与远程进程注入攻击链",
+      "benignContext": "正常桌面应用不会将编码 PowerShell、无文件 CLR 托管、直接系统调用或 VEH 硬件断点与远程进程注入串联。",
+      "maliciousContext": "已证实的加载器攻击链，将防御规避原语与跨进程内存写入、镂空、PoolParty 或远程线程执行串联。"
+    },
+    "SV.Chain.Inject.Stage": {
+      "groupTitle": "脚本投递落盘与绕过执行链",
+      "benignContext": "开发初始化脚本偶尔会在安装期间向临时目录下载工具并执行。",
+      "maliciousContext": "高风险投递链：传统脚本宿主、AMSI/ETW 绕过或无映射内存释放可执行文件并立即拉起运行。"
+    },
+    "SV.Chain.Dropper.Workflow": {
+      "groupTitle": "文档、浏览器、归档与快捷方式投递链",
+      "benignContext": "正常的办公软件、PDF 阅读器、聊天工具或移动介质快捷方式不应派生混淆脚本并投递载荷或植入持久化。",
+      "maliciousContext": "高精度初始访问攻击链，串联文档/PDF/浏览器/LNK/BITS/MSHTA 启动与临时载荷落地及持久化。"
+    },
+    "SV.Chain.Dropper.Soft": {
+      "groupTitle": "脚本驱动载荷落地与持久化序列",
+      "benignContext": "自动化安装脚本或管理员 PowerShell 偶尔会在临时目录释放辅助工具或注册任务。",
+      "maliciousContext": "可疑的脚本释放执行、临时脚本计划任务或 DLL 侧载执行序列，需结合签名与上下文综合研判。"
+    },
+    "SV.Chain.PrivEsc.Uac": {
+      "groupTitle": "UAC 自动提权、令牌、服务与 BYOVD 提权链",
+      "benignContext": "正规软件通过正常 UAC 弹窗申请管理员权限，绝不会劫持 ms-settings/mscfile 注册表键值或加载漏洞驱动。",
+      "maliciousContext": "已证实的提权链：串联注册表劫持与自动提权程序、令牌模拟与进程派生、服务路径篡改与启动或 BYOVD 致盲安全软件。"
+    },
+    "SV.Chain.Miner.Kill": {
+      "groupTitle": "加密货币挖矿攻击链",
+      "benignContext": "视频转码、游戏或编译任务虽然高占 CPU/GPU，但不会连接 Stratum 矿池端口、发送挖矿协议或携带矿池参数。",
+      "maliciousContext": "高精度挖矿攻击链，将 Stratum 端口/协议、矿池 DNS、GPU 计算库或矿工参数与持续高 CPU 精确关联。"
+    },
+    "SV.Chain.Worm.LateralKill": {
+      "groupTitle": "SMB、WMI 与凭据驱动的横向移动攻击链",
+      "benignContext": "普通桌面软件不会扫描内网网段、向远程 ADMIN$/C$ 共享投放可执行文件并远程创建启动服务或任务。",
+      "maliciousContext": "已证实的蠕虫扩散与横向移动链：串联内网扫描、SMB 管理共享投递、远程服务/任务执行或凭据窃取后横向扩散。"
+    },
+    "SV.Chain.Backdoor.Kill": {
+      "groupTitle": "后门、反弹 Shell 与规避型 C2 攻击链",
+      "benignContext": "常规应用不会修补 ETW、关闭 Defender、安装全局键盘记录器或从命令行/无映射内存建立原始套接字 C2。",
+      "maliciousContext": "高精度后门与远控攻击链，将防御篡改、反弹 Shell、Go/无映射信标或键盘记录与持久化及外联通信串联。"
+    },
+    "SV.Host.Network.Breach": {
+      "groupTitle": "宿主机验证的网络隔离与遥测异常",
+      "benignContext": "正常沙盒程序不会绕过访客遥测归因、探测云元数据地址或触发宿主机防火墙阻断阈值。",
+      "maliciousContext": "从虚拟机外部权威证实存在违反 WFP/VPN 隔离、扫描内网/云元数据或隐蔽外联的行为。"
+    },
+    "SV.Host.Agent.Tamper": {
+      "groupTitle": "宿主机验证的监控代理篡改",
+      "benignContext": "正常用户软件绝不会修改、终止或破坏沙盒监控代理、服务配置或钩子通道。",
+      "maliciousContext": "直接证实恶意样本试图破坏监控组件以致盲行为分析。"
+    },
+    "SV.Host.Memory.Payload": {
+      "groupTitle": "宿主机验证的内存未映射载荷",
+      "benignContext": "常规编译程序从磁盘映射镜像执行，不会在未映射可执行内存中释放 PE 或包含直接系统调用、API 哈希循环。",
+      "maliciousContext": "宿主机侧分析已证实访客内存中存在反射加载 PE、进程镂空或高特异性规避特征的 Shellcode。"
+    },
+    "SV.Host.Disk.Ransomware": {
+      "groupTitle": "宿主机离线磁盘勒索差异",
+      "benignContext": "正常文档编辑不会批量破坏文件头、导致大量用户文档熵值飙升或散布勒索说明文件。",
+      "maliciousContext": "虚拟机外部的离线 VHDX 差异比对已证实存在批量加密、文件头损毁、批量删除或勒索信落地。"
+    },
+    "SV.Host.Disk.SystemTamper": {
+      "groupTitle": "宿主机离线系统文件篡改与伪装 PE",
+      "benignContext": "Windows 更新替换系统文件时会保持有效微软签名且版本号递增；正常文档或图片不会隐藏 MZ/PE 可执行头。",
+      "maliciousContext": "离线 VHDX 扫描发现了未签名系统二进制篡改、系统组件版本降级或伪装成文档/图片的可执行文件。"
+    },
+    "SV.Host.Disk.Persistence": {
+      "groupTitle": "宿主机离线持久化残留",
+      "benignContext": "常规软件安装不会留下未签名内核驱动或高危 Winlogon/IFEO/LSA 注册表劫持项。",
+      "maliciousContext": "离线 VHDX 与注册表配置单元差异比对证实存在可在重启后持续生效的持久化植入物。"
+    },
+    "SV.Host.Signature.Anomaly": {
+      "groupTitle": "宿主机验证的 Authenticode 签名与 TOCTOU 异常",
+      "benignContext": "合法已签名软件在启动与运行期间保持完整哈希一致，且证书链受系统信任。",
+      "maliciousContext": "宿主机独立 Authenticode 验证检测到签名篡改、运行时 TOCTOU 替换二进制、伪造根证书或已吊销证书。"
+    },
+    "HookCoincidence.Injection": {
+      "groupTitle": "跨批次远程进程注入对",
+      "benignContext": "专业调试器或崩溃报告代理在极少数情况下可能附加到另一进程并写入上下文。",
+      "maliciousContext": "经典的跨进程代码注入组合：向目标进程写入内存并在 500 毫秒内触发远程线程、APC 或上下文执行。"
+    }
+  },
+  "rules": {
+    "SV.Benign.Installer.Msiexec": {
+      "title": "Windows Installer 安装包执行",
+      "description": "msiexec.exe 启动以安装、修复或更新本地 MSI/MSP 安装包。"
+    },
+    "SV.Benign.Installer.NsisUnpack": {
+      "title": "NSIS 安装包临时解压目录写入",
+      "description": "安装程序将安装资源解压至标准的 NSIS 临时目录（ns*.tmp）。"
+    },
+    "SV.Benign.Installer.InnoSetup": {
+      "title": "Inno Setup 临时安装运行文件创建",
+      "description": "安装程序在用户临时目录创建了标准的 Inno Setup 临时安装文件（is-*.tmp）。"
+    },
+    "SV.Benign.Installer.WixBurn": {
+      "title": "WiX Burn 引导安装程序包缓存写入",
+      "description": "WiX Burn 安装引导程序在标准的 Package Cache 目录暂存了安装组件。"
+    },
+    "SV.Benign.Installer.DeploymentServicing": {
+      "title": "Windows 部署或组件维护工具启动",
+      "description": "DISM、PkgMgr 或系统组件安装维护工具启动以配置系统功能或软件包。"
+    },
+    "SV.Benign.Installer.UninstallKey": {
+      "title": "写入应用程序卸载注册表项",
+      "description": "进程在 Windows 注册表中写入标准的“添加或删除程序”卸载信息。"
+    },
+    "SV.Benign.Installer.StartMenuShortcut": {
+      "title": "创建开始菜单快捷方式",
+      "description": "进程在 Windows 开始菜单“程序”目录下创建了 .lnk 快捷方式。"
+    },
+    "SV.Benign.Installer.ProgramFilesWrite": {
+      "title": "向 Program Files 部署应用程序文件",
+      "description": "进程在 Program Files 或 Program Files (x86) 目录中写入了多个应用程序文件。"
+    },
+    "SV.Benign.Installer.ShellIntegration": {
+      "title": "注册资源管理器扩展或右键菜单处理程序",
+      "description": "进程注册了 Windows 资源管理器图标覆盖、右键菜单处理程序或 COM 组件。"
+    },
+    "SV.Benign.Installer.ServiceOrFirewallReg": {
+      "title": "注册常规应用防火墙规则或服务说明",
+      "description": "安装程序写入了标准的应用防火墙放行规则或服务显示描述信息。"
+    },
+    "SV.Benign.Updater.WindowsUpdatePolicy": {
+      "title": "写入 Windows 更新源或维护策略",
+      "description": "进程写入了受管 Windows 更新服务器地址或更新维护配置键。"
+    },
+    "SV.Benign.Updater.AutoUpdatePolicy": {
+      "title": "写入自动更新计划策略",
+      "description": "进程配置了自动更新通知或安装计划策略设置。"
+    },
+    "SV.Benign.Updater.RebootPolicy": {
+      "title": "更新重启调度或维护窗口状态",
+      "description": "Windows 更新协调器更新了待重启或系统维护窗口元数据。"
+    },
+    "SV.Benign.Updater.BrowserUpdater": {
+      "title": "标准浏览器后台更新程序启动",
+      "description": "Google、Microsoft Edge、Mozilla 或 Brave 更新组件从标准安装路径启动。"
+    },
+    "SV.Benign.Updater.PackageManager": {
+      "title": "Windows 软件包管理器运行",
+      "description": "WinGet、Chocolatey 或 Scoop 运行以查询、安装或升级受管软件包。"
+    },
+    "SV.Benign.Updater.SquirrelVelopack": {
+      "title": "Squirrel/Velopack 桌面应用更新器运行",
+      "description": "桌面应用程序在 LocalAppData 目录运行了 Squirrel 或 Velopack 的 Update.exe 自更新程序。"
+    },
+    "SV.Benign.Updater.StoreServicing": {
+      "title": "Microsoft Store 或 AppX 部署维护活动",
+      "description": "Windows AppX 部署或应用商店安装服务正在执行常规包更新维护。"
+    },
+    "SV.Benign.Updater.SoftwareDistWrite": {
+      "title": "Windows SoftwareDistribution 更新缓存写入",
+      "description": "系统更新服务向 Windows SoftwareDistribution 目录写入了已下载的更新缓存文件。"
+    },
+    "SV.Benign.Browser.ChromiumLaunch": {
+      "title": "Chromium 内核浏览器启动",
+      "description": "Microsoft Edge、Google Chrome、Brave、Opera 或 Vivaldi 从标准安装目录启动。"
+    },
+    "SV.Benign.Browser.FirefoxLaunch": {
+      "title": "Mozilla Firefox 浏览器启动",
+      "description": "Firefox 从标准的 Program Files 安装目录启动。"
+    },
+    "SV.Benign.Browser.WebView2Host": {
+      "title": "嵌入式 Edge WebView2 运行时启动",
+      "description": "Microsoft Edge WebView2 宿主进程启动，用于在桌面应用中渲染内嵌网页界面。"
+    },
+    "SV.Benign.Browser.CacheProfileWrite": {
+      "title": "浏览器配置缓存文件更新",
+      "description": "浏览器在其用户配置目录下更新了常规 HTTP 缓存、GPU 缓存或代码缓存文件。"
+    },
+    "SV.Benign.Browser.DownloadTempSuffix": {
+      "title": "浏览器临时下载文件完成重命名",
+      "description": "浏览器将下载中的临时文件（.crdownload、.part、.partial）重命名为最终文件名。"
+    },
+    "SV.Benign.Browser.ProtocolHandler": {
+      "title": "注册 HTTP/HTTPS URL 协议处理程序",
+      "description": "进程写入了 Windows 的 HTTP 或 HTTPS 网址协议关联注册表项。"
+    },
+    "SV.Benign.Browser.AttachmentPolicy": {
+      "title": "写入附件区域保留策略",
+      "description": "进程更新了注册表中的 Windows 附件管理器来源区域保留设置。"
+    },
+    "SV.Benign.Browser.ProxyConfig": {
+      "title": "更新 Windows 互联网代理设置",
+      "description": "进程写入了 Windows Internet Settings 中的代理或自动配置注册表值。"
+    },
+    "SV.Benign.Browser.HelperExtensionReg": {
+      "title": "注册浏览器辅助对象或原生消息宿主",
+      "description": "进程注册了浏览器辅助对象（BHO）或浏览器原生消息宿主清单键。"
+    },
+    "SV.Benign.Developer.CompilerInvoke": {
+      "title": "代码编译器被调用",
+      "description": "常见编译器（csc、cl、clang、gcc、rustc、go、javac 或 vbc）启动以编译代码。"
+    },
+    "SV.Benign.Developer.BuildRunner": {
+      "title": "软件构建系统启动",
+      "description": "构建工具（MSBuild、dotnet、CMake、Ninja、Gradle 或 Maven）启动以执行项目构建。"
+    },
+    "SV.Benign.Developer.PackageManager": {
+      "title": "开发包管理器运行",
+      "description": "编程语言包管理器（npm、pip、NuGet、pnpm、yarn、uv 或 conda）启动运行。"
+    },
+    "SV.Benign.Developer.VersionControl": {
+      "title": "版本控制客户端运行",
+      "description": "Git、GitHub CLI 或 Subversion 运行以管理或同步源代码仓库。"
+    },
+    "SV.Benign.Developer.IdeLaunch": {
+      "title": "集成开发环境（IDE）启动",
+      "description": "Visual Studio、VS Code 或 JetBrains 系列 IDE 在沙盒内启动。"
+    },
+    "SV.Benign.Developer.SourceArtifactWrite": {
+      "title": "写入编译中间产物或调试符号文件",
+      "description": "进程写入了编译中间文件或调试符号文件（.obj、.pdb、.pyc、.class、.rlib）。"
+    },
+    "SV.Benign.Developer.CrashDumpConfig": {
+      "title": "配置本地崩溃转储目录",
+      "description": "进程写入了 Windows 错误报告 LocalDumps 本地崩溃转储诊断配置。"
+    },
+    "SV.Benign.Developer.ScriptPolicyWrite": {
+      "title": "更新 PowerShell 模块路径或脚本首选项",
+      "description": "进程更新了 PowerShell 模块搜索路径或本地脚本执行偏好设置。"
+    },
+    "SV.Benign.Developer.ProfilerEnvConfig": {
+      "title": "更新用户 PATH 或 SDK 环境变量",
+      "description": "进程更新了 HKCU\\Environment 下的用户级 PATH 或开发工具环境变量。"
+    },
+    "SV.Benign.Developer.WebServerAdmin": {
+      "title": "本地开发 Web 服务或运行时启动",
+      "description": "本地开发运行时或 Web 服务（Node、Python、IIS Express 或 appcmd）已启动。"
+    },
+    "SV.Benign.Utility.ArchiverTool": {
+      "title": "桌面压缩解压工具启动",
+      "description": "常见的桌面压缩管理工具（7-Zip、WinRAR、Bandizip 或 PeaZip）启动。"
+    },
+    "SV.Benign.Utility.FileManagerSearch": {
+      "title": "文件管理或磁盘搜索工具启动",
+      "description": "桌面文件搜索、空间分析或双栏文件管理工具（Everything、Total Commander、WizTree 等）启动。"
+    },
+    "SV.Benign.Utility.MediaPlayerViewer": {
+      "title": "媒体播放器或看图工具启动",
+      "description": "桌面音视频播放器或图片查看工具（VLC、mpv、PotPlayer、foobar2000、IrfanView 等）启动。"
+    },
+    "SV.Benign.Utility.TextNotesEditor": {
+      "title": "文本或笔记编辑器启动",
+      "description": "纯文本或 Markdown 笔记编辑器（记事本、Notepad++、Sublime Text、Obsidian、Typora）启动。"
+    },
+    "SV.Benign.Utility.PdfViewerLaunch": {
+      "title": "PDF 文档阅读器启动",
+      "description": "桌面 PDF 阅读器（SumatraPDF、Foxit PDF Reader 或 Adobe Acrobat Reader）启动。"
+    },
+    "SV.Benign.Utility.SystemUtilitySuite": {
+      "title": "系统增强或硬件检测实用工具启动",
+      "description": "桌面系统效率或硬件检测工具（PowerToys、Process Explorer、HWiNFO、CPU-Z、Rufus）启动。"
+    },
+    "SV.Benign.Utility.ScreenshotCaptureApp": {
+      "title": "截图与标注工具启动",
+      "description": "桌面截图与贴图标注工具（截图工具、ShareX、Flameshot、Greenshot、Snipaste）启动。"
+    },
+    "SV.Benign.Utility.ClipboardLauncherTool": {
+      "title": "桌面快捷启动或剪贴板管理工具启动",
+      "description": "桌面快捷启动器、热键工具或剪贴板管理器（Ditto、Listary、Flow Launcher、AutoHotkey）启动。"
+    },
+    "SV.Benign.Utility.ArchiveExtractTemp": {
+      "title": "压缩工具向临时目录解压文件",
+      "description": "常见桌面压缩工具将归档内容解压至用户临时目录以便预览或打开。"
+    },
+    "SV.Benign.Utility.UserSettingsIniJson": {
+      "title": "应用在 AppData 中保存用户配置文件",
+      "description": "应用程序在 AppData 目录下保存了常规用户偏好配置（.ini、.json、.xml、.toml、.cfg）。"
+    },
+    "SV.Benign.Utility.LocalAppDataCache": {
+      "title": "应用更新本地日志或缓存数据",
+      "description": "应用程序在 LocalAppData 下更新了常规运行日志或本地缓存数据库文件。"
+    },
+    "SV.Benign.Utility.DownloadFolderSave": {
+      "title": "向图片或媒体目录保存图像与音视频文件",
+      "description": "桌面应用向用户图片、视频或音乐目录保存了常规图像或媒体文件。"
+    },
+    "SV.Benign.Utility.HardwareInfoQuery": {
+      "title": "硬件监控工具查询 WMI 系统硬件类",
+      "description": "已知系统实用工具查询了 WMI 硬件或系统信息类以向用户展示设备状态。"
+    },
+    "SV.Benign.Utility.DisplayAudioConfig": {
+      "title": "更新桌面主题、缩放或音频首选项",
+      "description": "进程在 HKCU 中更新了用户桌面主题、高 DPI 缩放或音频混音偏好设置。"
+    },
+    "SV.Benign.Utility.TrayAppPrefWrite": {
+      "title": "桌面应用保存 HKCU 软件配置",
+      "description": "桌面实用工具在 HKCU\\Software 下保存了常规的用户级应用设置。"
+    },
+    "SV.Benign.Office.SuiteLaunch": {
+      "title": "Microsoft Office 应用启动",
+      "description": "Word、Excel、PowerPoint、Outlook 或 OneNote 从其安装目录启动。"
+    },
+    "SV.Benign.Office.AltSuiteLaunch": {
+      "title": "WPS Office 或 LibreOffice 应用启动",
+      "description": "WPS Office 或 LibreOffice 启动以查看或编辑办公文档。"
+    },
+    "SV.Benign.Office.OwnerLockCreate": {
+      "title": "创建办公文档编辑锁文件",
+      "description": "办公软件打开文档时创建了标准的拥有者锁文件（~$* 或 .~lock.*）。"
+    },
+    "SV.Benign.Office.StandardDocSave": {
+      "title": "办公软件保存常规文档",
+      "description": "办公软件向磁盘保存了标准非宏格式文档（.docx、.xlsx、.pptx、.odt、.rtf 等）。"
+    },
+    "SV.Benign.Office.AtomicTempSave": {
+      "title": "办公软件执行临时文件原子保存重命名",
+      "description": "办公软件将临时保存文件（.tmp）原子重命名为目标文档路径。"
+    },
+    "SV.Benign.Office.TemplateNormal": {
+      "title": "办公软件更新默认用户模板",
+      "description": "办公软件读取或更新了用户目录下的默认模板（Normal.dotm 或 Templates）。"
+    },
+    "SV.Benign.Office.RecentDocsMru": {
+      "title": "办公软件更新最近使用文档记录",
+      "description": "办公软件在打开或保存文件后更新了注册表中的最近使用文档（File MRU）列表。"
+    },
+    "SV.Benign.Office.PrintSpool": {
+      "title": "办公文档打印假脱机文件创建",
+      "description": "办公软件或打印后台处理程序创建了打印任务假脱机文件（.spl/.shd）。"
+    },
+    "SV.Persist.Autostart.PolicyRunKey": {
+      "title": "写入 Explorer 策略启动项（Policies\\Run）",
+      "description": "进程向 Explorer\\Policies\\Run 注册表键写入开机自启项。"
+    },
+    "SV.Persist.Autostart.LegacyWinlogonLoad": {
+      "title": "写入旧版 Windows NT Load/Run 自启动键值",
+      "description": "进程向 Windows NT\\CurrentVersion\\Windows 的 Load 或 Run 键值写入隐蔽自启动项。"
+    },
+    "SV.Persist.Autostart.StartupScriptRename": {
+      "title": "将脚本或可执行文件重命名移入 Startup 启动目录",
+      "description": "进程通过重命名将脚本或可执行文件移入 Windows 启动文件夹以实现持久化。"
+    },
+    "SV.Persist.Autostart.TerminalInitialProgram": {
+      "title": "设置终端服务远程会话初始启动程序（InitialProgram）",
+      "description": "进程写入 Terminal Server InitialProgram 注册表值以在远程会话建立时自动执行命令。"
+    },
+    "SV.Persist.Autostart.ActiveSetupStub": {
+      "title": "写入 Active Setup StubPath 持久化命令",
+      "description": "进程在 Active Setup\\Installed Components 中写入 StubPath，使资源管理器在用户登录时自动执行。"
+    },
+    "SV.Persist.Autostart.RunOnceExDll": {
+      "title": "写入 RunOnceEx 自启动 DLL 或命令",
+      "description": "进程写入 RunOnceEx 注册表项，可在登录时直接通过资源管理器加载指定 DLL 导出函数。"
+    },
+    "SV.Persist.Logon.CustomShellPolicy": {
+      "title": "写入自定义桌面外壳策略键（Policies\\System\\Shell）",
+      "description": "进程修改 Policies\\System\\Shell 以替换默认的 Windows 桌面外壳程序。"
+    },
+    "SV.Persist.Logon.WinlogonExtensions": {
+      "title": "写入 Winlogon 扩展或登录助手设置",
+      "description": "进程修改 Winlogon 扩展或组策略登录助手注册表键值。"
+    },
+    "SV.Persist.Logon.WinlogonNotify": {
+      "title": "注册 Winlogon Notify 通知模块",
+      "description": "进程在 Winlogon\\Notify 下注册通知 DLL，用于在登录、注销或锁屏事件时执行代码。"
+    },
+    "SV.Persist.Logon.WinlogonUserinit": {
+      "title": "修改 Winlogon Userinit 登录初始化链",
+      "description": "进程篡改 Winlogon\\Userinit 键值以在用户登录时附加或替换执行程序。"
+    },
+    "SV.Persist.Logon.WinlogonShellModify": {
+      "title": "修改 Winlogon Shell 外壳启动值",
+      "description": "进程修改 Winlogon\\Shell 键值以替换或在 explorer.exe 之外附加执行自定义载荷。"
+    },
+    "SV.Persist.Logon.ScreensaverHijack": {
+      "title": "修改系统屏保可执行程序（SCRNSAVE.EXE）",
+      "description": "进程写入 Control Panel\\Desktop\\SCRNSAVE.EXE，借系统空闲触发屏保时执行任意载荷。"
+    },
+    "SV.Persist.Boot.SessionManagerExec": {
+      "title": "修改会话管理器 BootExecute 启动列表",
+      "description": "进程修改 Session Manager 的 BootExecute/SetupExecute 键值，在 Win32 子系统启动前执行原生代码。"
+    },
+    "SV.Persist.Boot.SessionSubsystem": {
+      "title": "修改会话管理器子系统定义（SubSystems）",
+      "description": "进程修改 Session Manager\\SubSystems 注册表项以影响核心子系统启动。"
+    },
+    "SV.Persist.Boot.VerificationProgram": {
+      "title": "写入引导校验程序路径（BootVerificationProgram）",
+      "description": "进程写入 BootVerificationProgram\\ImagePath 以在系统启动校验阶段执行自定义程序。"
+    },
+    "SV.Persist.Boot.SafeBootAlternateShell": {
+      "title": "修改安全模式替代外壳（SafeBoot AlternateShell）",
+      "description": "进程篡改 SafeBoot\\AlternateShell 键值以在安全模式引导时运行恶意程序。"
+    },
+    "SV.Persist.Boot.SafeBootServiceDelete": {
+      "title": "修改或删除 SafeBoot 安全模式服务注册项",
+      "description": "进程增删 SafeBoot\\Minimal 或 Network 下的服务键，常用于安全模式勒索或禁用安全驱动。"
+    },
+    "SV.Persist.Boot.BcdTestSigning": {
+      "title": "通过 bcdedit 开启测试签名或禁用完整性检查",
+      "description": "bcdedit.exe 使用 testsigning on、nointegritychecks on 或 safeboot 参数，用于加载未签名驱动或强入安全模式。"
+    },
+    "SV.Persist.Service.ScCreateCmd": {
+      "title": "通过 sc.exe 命令行创建 Windows 服务",
+      "description": "sc.exe 携带 create 与 binPath= 参数运行以注册新 Windows 服务。"
+    },
+    "SV.Persist.Service.ScConfigBinPath": {
+      "title": "通过 sc.exe 修改现有服务的二进制路径",
+      "description": "sc.exe 使用 config 与 binPath= 修改既有服务的执行路径，常用于服务劫持。"
+    },
+    "SV.Persist.Service.UserPathImagePath": {
+      "title": "服务 ImagePath 指向用户可写目录或命令行解释器",
+      "description": "进程将 Services\\*\\ImagePath 设置为 Temp、AppData、Public、cmd.exe 或 PowerShell 路径。"
+    },
+    "SV.Persist.Service.KernelDriverType": {
+      "title": "注册内核驱动类型服务路径（.sys）",
+      "description": "进程在 Services 注册表中写入指向用户目录或临时目录 .sys 文件的驱动服务配置。"
+    },
+    "SV.Persist.Service.FailureCommand": {
+      "title": "配置服务失败恢复命令（FailureCommand）持久化",
+      "description": "进程设置服务的 FailureCommand 或 sc failure command=，借服务异常退出时自动触发命令。"
+    },
+    "SV.Persist.Service.ServiceDllHijack": {
+      "title": "修改 Svchost ServiceDll 参数指向非系统目录",
+      "description": "进程将 Services\\*\\Parameters\\ServiceDll 指向非 System32 路径，用于借 svchost 加载恶意 DLL。"
+    },
+    "SV.Persist.Service.EtwSuspiciousCreate": {
+      "title": "内核 ETW 捕获可疑 Windows 服务安装事件",
+      "description": "服务控制管理器 ETW 记录到指向用户目录、临时目录或命令解释器的新服务安装。"
+    },
+    "SV.Persist.Task.SchtasksScript": {
+      "title": "通过 schtasks 创建调用脚本或 LOLBin 的计划任务",
+      "description": "schtasks.exe 创建指向 cmd、PowerShell、mshta、wscript、cscript 或 rundll32 的计划任务。"
+    },
+    "SV.Persist.Task.SchtasksTempPath": {
+      "title": "通过 schtasks 创建指向 Temp/AppData/Public 目录的计划任务",
+      "description": "schtasks.exe 注册的计划任务指向用户可写目录中的文件以实现持久化。"
+    },
+    "SV.Persist.Task.SchtasksSystem": {
+      "title": "通过 schtasks 创建以 SYSTEM 或最高权限运行的计划任务",
+      "description": "schtasks.exe 使用 /ru SYSTEM 或 /rl HIGHEST 参数创建高权限持久化计划任务。"
+    },
+    "SV.Persist.Task.PowerShellRegister": {
+      "title": "通过 PowerShell 命令注册持久化计划任务",
+      "description": "PowerShell 调用 Register-ScheduledTask 或 New-ScheduledTaskAction 创建持久化计划任务。"
+    },
+    "SV.Persist.Task.HiddenTreeRegistry": {
+      "title": "篡改或删除计划任务安全描述符以隐藏幽灵任务",
+      "description": "进程删除或篡改 TaskCache\\Tree 下的 SD 安全描述符值，使计划任务在管理工具中隐身。"
+    },
+    "SV.Persist.Task.EtwSuspiciousRegister": {
+      "title": "内核 ETW 捕获可疑计划任务注册事件",
+      "description": "计划任务 ETW 记录到调用脚本解释器或用户目录可执行文件的新任务注册。"
+    },
+    "SV.Persist.Task.AtJobLegacy": {
+      "title": "调用旧版 at.exe 注册计划命令",
+      "description": "进程调用已弃用的 at.exe 工具注册定时执行命令。"
+    },
+    "SV.Persist.Auth.LsaPackages": {
+      "title": "修改 LSA 认证包列表（Authentication Packages）",
+      "description": "进程写入 Control\\Lsa\\Authentication Packages，可使 LSASS 加载自定义 DLL 窃取登录凭据。"
+    },
+    "SV.Persist.Auth.SecurityProviders": {
+      "title": "修改 LSA 安全支持提供程序（Security Packages）",
+      "description": "进程修改 LSA Security Packages 或 SecurityProviders 列表以植入恶意 SSP 凭据拦截模块。"
+    },
+    "SV.Persist.Auth.LsaExtensions": {
+      "title": "修改 LSA OSConfig 附加安全包配置",
+      "description": "进程写入 Control\\Lsa\\OSConfig\\Security Packages 以加载额外安全支持提供程序。"
+    },
+    "SV.Persist.Auth.CredentialProvider": {
+      "title": "创建 Windows 登录凭据提供程序注册键",
+      "description": "进程在 Authentication\\Credential Providers 下创建新子键，可能用于拦截交互式登录凭据。"
+    },
+    "SV.Persist.Auth.PasswordFilter": {
+      "title": "修改 LSA 密码过滤器（Notification Packages）",
+      "description": "进程写入 Control\\Lsa\\Notification Packages，可用于在密码变更时捕获明文密码。"
+    },
+    "SV.Persist.Auth.NetshHelperDll": {
+      "title": "注册 Netsh 助手 DLL 持久化模块",
+      "description": "进程通过注册表或 netsh add helper 注册自定义 DLL，在每次调用 netsh 时自动加载。"
+    },
+    "SV.Persist.DllHijack.AppInitDlls": {
+      "title": "修改 AppInit_DLLs 全局注入配置",
+      "description": "进程写入 AppInit_DLLs 或 LoadAppInit_DLLs，可向所有加载 user32.dll 的进程注入指定 DLL。"
+    },
+    "SV.Persist.DllHijack.KnownDlls": {
+      "title": "修改系统 KnownDLLs 映射表",
+      "description": "进程写入 Session Manager\\KnownDLLs 注册表项，可能劫持系统核心 DLL 加载。"
+    },
+    "SV.Persist.DllHijack.IfeoDebugger": {
+      "title": "写入映像劫持（IFEO Debugger）注册表项",
+      "description": "进程设置 Image File Execution Options\\*\\Debugger 以劫持目标程序启动或阻断安全工具运行。"
+    },
+    "SV.Persist.DllHijack.AppVerifier": {
+      "title": "配置 Application Verifier 劫持注入 DLL（VerifierDlls）",
+      "description": "进程在 IFEO 项下写入 VerifierDlls 与 GlobalFlag，强制目标进程加载指定 DLL。"
+    },
+    "SV.Persist.DllHijack.BitsNotify": {
+      "title": "修改 BITS 后台传输服务模块或通知配置",
+      "description": "进程修改 BITS 服务配置键或通知命令，常用于持久化下载和隐蔽执行。"
+    },
+    "SV.Persist.DllHijack.CryptSipProvider": {
+      "title": "修改加密 SIP 签名验证提供程序注册表项",
+      "description": "进程修改 CryptSIPDllVerifyIndirectData 注册表配置，可能用于劫持或伪造代码签名校验。"
+    },
+    "SV.Persist.DllHijack.ComInprocHkcu": {
+      "title": "HKCU COM 组件劫持指向用户可写目录",
+      "description": "进程在 HKCU\\Software\\Classes\\CLSID 中写入指向 Temp、AppData 或 Public 的 InprocServer32/LocalServer32。"
+    },
+    "SV.Persist.DllHijack.SilentProcessExit": {
+      "title": "配置 SilentProcessExit 进程退出监控持久化",
+      "description": "进程写入 SilentProcessExit\\*\\MonitorProcess，在目标进程退出时自动触发恶意载荷或转储。"
+    },
+    "SV.PrivEsc.Uac.MsSettingsDelegate": {
+      "title": "写入 HKCU ms-settings DelegateExecute 提权劫持键",
+      "description": "进程在 HKCU\\Software\\Classes\\ms-settings 下写入 DelegateExecute，用于配合 fodhelper 绕过 UAC。"
+    },
+    "SV.PrivEsc.Uac.MsSettingsCommand": {
+      "title": "写入 HKCU ms-settings 默认打开命令",
+      "description": "进程向 HKCU\\Software\\Classes\\ms-settings\\Shell\\Open\\command 写入任意提权执行命令。"
+    },
+    "SV.PrivEsc.Uac.FodhelperClassHijack": {
+      "title": "写入 CurVer 或 AppX 类劫持键绕过 UAC",
+      "description": "进程篡改 ms-settings\\CurVer 或 wsreset 关联 AppX 类键以绕过 UAC 弹窗。"
+    },
+    "SV.PrivEsc.Uac.EventvwrMscfile": {
+      "title": "劫持 HKCU mscfile 打开命令（eventvwr UAC 绕过）",
+      "description": "进程写入 HKCU\\Software\\Classes\\mscfile\\shell\\open\\command 以借 eventvwr.exe 自动提权。"
+    },
+    "SV.PrivEsc.Uac.SdcltFolderHijack": {
+      "title": "劫持 Folder 或 App Paths\\control.exe（sdclt UAC 绕过）",
+      "description": "进程写入 HKCU Folder 打开命令或 control.exe App Paths，常用于 sdclt.exe UAC 绕过。"
+    },
+    "SV.PrivEsc.Uac.AlwaysInstallElevated": {
+      "title": "启用 AlwaysInstallElevated 高权限 MSI 安装策略",
+      "description": "进程将 AlwaysInstallElevated 设置为 1，允许普通用户以 SYSTEM 权限运行任意 MSI 安装包。"
+    },
+    "SV.Persist.Handler.ExeAssocHijack": {
+      "title": "劫持可执行或脚本文件类型关联打开命令",
+      "description": "进程修改 exefile、batfile、cmdfile 或 comfile 的 shell\\open\\command 注册表项。"
+    },
+    "SV.Persist.Handler.SystemEnvHijack": {
+      "title": "修改系统关键环境变量（ComSpec/PATHEXT/windir）",
+      "description": "进程修改系统级或用户级 ComSpec、PATHEXT 或 windir，常用于劫持命令解析或绕过 UAC。"
+    },
+    "SV.Persist.Handler.CorProfilerHijack": {
+      "title": "设置 .NET COR_PROFILER 环境变量劫持加载 DLL",
+      "description": "进程写入 COR_ENABLE_PROFILING 或 COR_PROFILER_PATH 以劫持所有 .NET 进程加载指定 DLL。"
+    },
+    "SV.Persist.Handler.PowerShellProfile": {
+      "title": "修改 PowerShell 配置文件脚本（profile.ps1）",
+      "description": "进程创建或修改 PowerShell profile.ps1 脚本，使其在每次启动 PowerShell 时自动执行。"
+    },
+    "SV.Persist.Handler.CmdAutoRun": {
+      "title": "写入 Command Processor AutoRun 自启命令",
+      "description": "进程修改 Command Processor\\AutoRun，导致每次启动 cmd.exe 时静默执行附加命令。"
+    },
+    "SV.Persist.Handler.AppCertDlls": {
+      "title": "注册 AppCertDlls 全局进程创建注入键",
+      "description": "进程写入 Session Manager\\AppCertDlls，将指定 DLL 注入到所有调用 CreateProcess 的进程。"
+    },
+    "SV.Exec.LolBin.MshtaRemoteOrScript": {
+      "title": "mshta.exe 执行远程链接、内联脚本或临时目录 HTA",
+      "description": "mshta.exe 加载远程 URL、内联 javascript/vbscript 或位于用户临时目录的 HTA 文件。"
+    },
+    "SV.Exec.LolBin.Rundll32Suspicious": {
+      "title": "rundll32.exe 执行用户目录 DLL 或脚本代理导出",
+      "description": "rundll32.exe 加载 Temp/AppData/Public 下的 DLL、javascript: 伪协议或常见代理执行导出。"
+    },
+    "SV.Exec.LolBin.Regsvr32Scrobj": {
+      "title": "regsvr32.exe 通过 scrobj.dll 或远程链接执行脚本组件",
+      "description": "regsvr32.exe 携带 /i:http 或 scrobj.dll 参数运行，属于经典 Squiblydoo 无文件代理执行。"
+    },
+    "SV.Exec.LolBin.CertutilDownloadDecode": {
+      "title": "certutil.exe 被用于下载远程文件或 Base64/Hex 解码",
+      "description": "certutil.exe 使用 -urlcache、-verifyctl、-decode 或 -decodehex 下载或解码隐藏载荷。"
+    },
+    "SV.Exec.LolBin.BitsadminTransfer": {
+      "title": "bitsadmin.exe 用于远程文件下载或设置通知执行命令",
+      "description": "bitsadmin.exe 携带 /transfer、/addfile 或 /setnotifycmdline 下载载荷或植入回调命令。"
+    },
+    "SV.Exec.LolBin.MsiexecRemoteUrl": {
+      "title": "msiexec.exe 从远程 URL 静默加载安装包",
+      "description": "msiexec.exe 直接指定 http:// 或 https:// 远程 MSI 链接进行静默安装执行。"
+    },
+    "SV.Exec.LolBin.MavInjectProcess": {
+      "title": "MavInject 携带 /INJECTRUNNING 参数执行进程 DLL 注入",
+      "description": "MavInject.exe 使用 /INJECTRUNNING 参数向运行中的进程注入指定 DLL。"
+    },
+    "SV.Exec.LolBin.InstallUtilRegasm": {
+      "title": "InstallUtil/RegAsm/RegSvcs 加载用户目录托管载荷",
+      "description": "签名 .NET 工具对 Temp、AppData 或 Public 目录下的程序集执行代理加载。"
+    },
+    "SV.Exec.LolBin.MsbuildInlineTask": {
+      "title": "MSBuild 执行位于 Temp/AppData/Public 的项目文件",
+      "description": "MSBuild.exe 加载临时或公共目录中的项目文件，常用于内联 C# 任务无文件执行。"
+    },
+    "SV.Exec.LolBin.ForfilesProxy": {
+      "title": "通过 forfiles.exe /c 间接代理执行命令",
+      "description": "forfiles.exe 携带 /c 参数间接执行命令行或脚本以规避直接父子进程检测。"
+    },
+    "SV.Exec.LolBin.PcaluaProxy": {
+      "title": "滥用程序兼容性助手 pcalua.exe -a 代理启动",
+      "description": "pcalua.exe 携带 -a 参数代理启动其他程序以断开可疑进程树关联。"
+    },
+    "SV.Exec.LolBin.WmicProcessCall": {
+      "title": "通过 wmic process call create 脱离进程树启动程序",
+      "description": "wmic.exe 执行 process call create 借由 WmiPrvSE.exe 拉起目标命令以逃避父子进程追踪。"
+    },
+    "SV.Exec.LolBin.WmicXslRemote": {
+      "title": "通过 wmic /format 执行远程或本地 XSL 脚本",
+      "description": "wmic.exe 使用 /format: 参数加载远程 URL 或用户目录下的恶意 XSL 脚本。"
+    },
+    "SV.Exec.LolBin.CmstpInf": {
+      "title": "cmstp.exe 静默执行自定义 INF 配置文件",
+      "description": "cmstp.exe 使用 /s 或 /ni 参数加载自定义 INF 脚本以绕过应用控制或 UAC。"
+    },
+    "SV.Exec.LolBin.InfDefaultInstall": {
+      "title": "InfDefaultInstall 执行用户目录中的 INF 脚本",
+      "description": "InfDefaultInstall.exe 运行 Temp、AppData 或 Public 下的 INF 文件执行任意命令。"
+    },
+    "SV.Exec.LolBin.SyncAppvPublishing": {
+      "title": "滥用 SyncAppvPublishingServer 代理执行 PowerShell",
+      "description": "SyncAppvPublishingServer 携带注入表达式运行，借系统签名脚本间接执行 PowerShell 代码。"
+    },
+    "SV.Exec.LolBin.ScriptHostTemp": {
+      "title": "WScript/CScript 执行用户临时目录脚本",
+      "description": "wscript.exe 或 cscript.exe 运行位于 Temp、AppData 或 Public 的 VBS/JS/WSF 脚本。"
+    },
+    "SV.Exec.LolBin.PowerShellEncoded": {
+      "title": "PowerShell 使用 Base64 编码命令（-EncodedCommand）启动",
+      "description": "PowerShell 携带 -enc/-EncodedCommand 或 FromBase64String 参数隐藏实际脚本内容。"
+    },
+    "SV.Exec.LolBin.PowerShellDownloadCradle": {
+      "title": "PowerShell 远程下载执行链（Download Cradle）",
+      "description": "PowerShell 命令行包含 DownloadString、DownloadFile、Invoke-WebRequest 等远程拉取并执行逻辑。"
+    },
+    "SV.Exec.LolBin.PowerShellHiddenBypass": {
+      "title": "PowerShell 以隐藏窗口且绕过执行策略方式启动",
+      "description": "PowerShell 同时携带隐藏窗口（-w hidden）与策略绕过（-ep bypass）参数运行。"
+    },
+    "SV.Exec.LolBin.CmdChainedDownload": {
+      "title": "cmd.exe 串联 curl/certutil 下载并执行载荷",
+      "description": "cmd.exe 命令行使用 && 串联 curl 或 certutil 下载远程载荷并立即启动执行。"
+    },
+    "SV.Exec.LolBin.ConhostHeadless": {
+      "title": "直接以 --headless 无头模式调用 conhost.exe 隐蔽执行",
+      "description": "进程直接通过 conhost.exe --headless 启动隐藏命令行或脚本，绕过常规窗口检测。"
+    },
+    "SV.Script.Ps.AmsiBypassContent": {
+      "title": "PowerShell 脚本块包含 AMSI 绕过代码",
+      "description": "脚本块日志捕获到访问 AmsiUtils、amsiInitFailed 或修补 AmsiScanBuffer 的绕过代码。"
+    },
+    "SV.Script.Ps.EtwBypassContent": {
+      "title": "PowerShell 脚本块包含 ETW 或日志绕过代码",
+      "description": "脚本内容试图禁用 PSEtwLogProvider、清空 ScriptBlockLogging 缓存或修补 EtwEventWrite。"
+    },
+    "SV.Script.Ps.ReflectiveAssemblyLoad": {
+      "title": "PowerShell 脚本反射加载程序集或调用内存分配 API",
+      "description": "脚本块调用 Reflection.Assembly::Load、VirtualAlloc 或 GetDelegateForFunctionPointer 实现无文件加载。"
+    },
+    "SV.Script.Ps.DownloadExecuteCradle": {
+      "title": "脚本块包含远程下载并动态执行逻辑",
+      "description": "观测脚本内容结合 Net.WebClient/Invoke-WebRequest 与 Invoke-Expression 动态执行远程载荷。"
+    },
+    "SV.Script.Ps.HeavyObfuscation": {
+      "title": "检测到高度混淆或压缩编码的脚本块",
+      "description": "观测脚本内容结合 Base64 解码与 GZipStream/DeflateStream 内存解压以隐藏真实载荷。"
+    },
+    "SV.Script.Ps.CredentialDumpScript": {
+      "title": "脚本块包含凭据转储或票据窃取逻辑",
+      "description": "观测脚本内容包含 Invoke-Mimikatz、MiniDumpWriteDump、sekurlsa 或 Kerberos 票据请求关键字。"
+    },
+    "SV.Script.Engine.AmsiHighRiskTags": {
+      "title": "AMSI 脚本遥测命中高危内容标签",
+      "description": "脚本观测事件的 contentTags 命中绕过、Shellcode 分配或远程下载执行标签。"
+    },
+    "SV.Script.Engine.VbsShellExec": {
+      "title": "VBScript/WSH 脚本组合网络下载与隐藏执行对象",
+      "description": "脚本内容调用 MSXML2.XMLHTTP/ADODB.Stream 与 WScript.Shell 实现下载并执行。"
+    },
+    "SV.Script.Engine.JsActiveXDropper": {
+      "title": "JScript 使用 ActiveXObject 实施下载落盘执行",
+      "description": "观测脚本通过 ActiveXObject 调用 WScript.Shell、FileSystemObject 或 XMLHTTP 投放载荷。"
+    },
+    "SV.Script.Engine.HtaInlineScript": {
+      "title": "HTA 脚本包含隐藏命令行或 PowerShell 执行代码",
+      "description": "观测到的 HTA 脚本内容直接拉起 PowerShell、cmd.exe 或隐藏 ActiveX 命令。"
+    },
+    "SV.Script.Engine.BatchCaretObfuscation": {
+      "title": "批处理或命令行存在脱字符（^）重度混淆",
+      "description": "cmd.exe 命令行包含多层脱字符或环境变量切片混淆，用于绕过静态命令行检测。"
+    },
+    "SV.Script.Engine.ScriptDisableDefender": {
+      "title": "脚本块尝试添加 Defender 排除项或禁用防护",
+      "description": "脚本内容调用 Set-MpPreference 或 Add-MpPreference 禁用实时扫描或排除磁盘路径。"
+    },
+    "SV.Wmi.Exec.Win32ProcessCreate": {
+      "title": "通过 WMI Win32_Process.Create 创建进程",
+      "description": "WMI ETW 捕获进程调用 Win32_Process.Create 方法启动命令或脚本。"
+    },
+    "SV.Wmi.Exec.ShadowCopyDelete": {
+      "title": "通过 WMI 删除卷影副本（Win32_ShadowCopy）",
+      "description": "WMI ETW 捕获针对 Win32_ShadowCopy 的删除方法调用，常见于勒索软件破坏恢复点。"
+    },
+    "SV.Wmi.Exec.RemoteNodeExec": {
+      "title": "向远程主机发起 WMI 横向命令执行",
+      "description": "wmic.exe 使用 /node: 或 WMI 命名空间连接远程主机执行横向操作。"
+    },
+    "SV.Wmi.Exec.SecurityProductQuery": {
+      "title": "通过 WMI SecurityCenter2 查询杀软与防火墙列表",
+      "description": "进程查询 root\\SecurityCenter2 下的 AntiVirusProduct 或 FirewallProduct 以侦察安全防护。"
+    },
+    "SV.Wmi.Exec.PowerShellCimExec": {
+      "title": "PowerShell 通过 Invoke-WmiMethod/Invoke-CimMethod 创建进程",
+      "description": "PowerShell 调用 WMI/CIM 方法创建进程以脱离标准父子进程树。"
+    },
+    "SV.Wmi.Persist.EventFilter": {
+      "title": "创建 WMI 永久事件过滤器（__EventFilter）",
+      "description": "WMI 订阅监控捕获创建永久 __EventFilter 触发条件，常用于无文件持久化。"
+    },
+    "SV.Wmi.Persist.CommandLineConsumer": {
+      "title": "注册 WMI CommandLineEventConsumer 持久化消费者",
+      "description": "WMI 订阅监控捕获注册 CommandLineEventConsumer，用于以 SYSTEM 权限持久化运行命令。"
+    },
+    "SV.Wmi.Persist.ActiveScriptConsumer": {
+      "title": "注册 WMI ActiveScriptEventConsumer 无文件脚本消费者",
+      "description": "WMI 订阅监控捕获注册 ActiveScriptEventConsumer，用于以 SYSTEM 权限执行内嵌脚本。"
+    },
+    "SV.Wmi.Persist.FilterToConsumerBinding": {
+      "title": "绑定 WMI 事件过滤器与消费者（__FilterToConsumerBinding）",
+      "description": "WMI 订阅监控捕获 __FilterToConsumerBinding 绑定完成，激活永久持久化触发器。"
+    },
+    "SV.Discovery.Burst.ReconCommands": {
+      "title": "30 秒内连续调用 4 种以上系统信息侦察工具",
+      "description": "进程在 30 秒内快速执行至少 4 种不同的系统/网络侦察命令，符合入侵后自动化摸排特征。"
+    },
+    "SV.Discovery.Burst.AdDomainEnum": {
+      "title": "枚举活动目录域信任或域管理员组",
+      "description": "进程执行 net /domain、nltest 或 dsquery 枚举域控制器、域信任或域管理员成员。"
+    },
+    "SV.Discovery.Burst.NetworkShareEnum": {
+      "title": "枚举网络共享、ARP 拓扑或明文 Wi-Fi 密码",
+      "description": "进程运行 net view、net share 或 netsh wlan show profiles key=clear 探测共享资源与无线凭据。"
+    },
+    "SV.Discovery.Burst.AccountGroupEnum": {
+      "title": "枚举本地账户、特权令牌或管理员组成员",
+      "description": "进程运行 whoami /priv、whoami /all 或 net localgroup administrators 评估当前权限级别。"
+    },
+    "SV.Discovery.Burst.SecurityToolQuery": {
+      "title": "通过 fltmc 或 tasklist 枚举安全微过滤驱动与服务",
+      "description": "进程调用 fltmc filters 或 tasklist /svc 探测系统中运行的安全驱动或防御服务。"
+    },
+    "SV.Discovery.Burst.VaultCmdkeyList": {
+      "title": "通过 cmdkey /list 枚举本地保存的凭据条目",
+      "description": "cmdkey.exe 使用 /list 参数列出当前用户的 Windows 凭据管理器条目。"
+    },
+    "SV.Discovery.Wmi.VmAntiAnalysis": {
+      "title": "通过 WMI 查询 BIOS/磁盘/温度类以探测虚拟机环境",
+      "description": "非硬件监控进程查询 Win32_BIOS、Win32_ComputerSystem、Win32_DiskDrive 或温度传感器以识别沙盒。"
+    },
+    "SV.Discovery.Wmi.ProcessServiceEnum": {
+      "title": "通过 WMI 枚举运行中进程或系统服务",
+      "description": "进程通过 WMI 查询 Win32_Process 或 Win32_Service 盘点活动进程与安全服务。"
+    },
+    "SV.Discovery.Wmi.NetworkShareEnum": {
+      "title": "通过 WMI 枚举网络共享、网卡或已登录用户",
+      "description": "进程通过 WMI 查询 Win32_Share、Win32_LoggedOnUser 或网卡配置用于横向移动侦察。"
+    },
+    "SV.Discovery.Wmi.LogicalDiskEnum": {
+      "title": "通过 WMI 枚举逻辑卷、映射驱动器或卷影副本",
+      "description": "进程通过 WMI 查询逻辑磁盘、网络映射盘或卷影副本状态。"
+    },
+    "SV.Discovery.Wmi.RegQueryVmKeys": {
+      "title": "通过 reg.exe 查询虚拟机硬件或 BIOS 注册表键",
+      "description": "reg.exe 查询 VMware、VirtualBox、Hyper-V 或 BIOS 描述键以识别分析沙盒。"
+    },
+    "SV.Discovery.Wmi.PowerShellSysRecon": {
+      "title": "PowerShell 运行安全状态或域信息探测命令",
+      "description": "PowerShell 执行 Get-MpComputerStatus、Get-MpPreference 或域查询命令评估防护状态。"
+    },
+    "SV.Defense.Defender.ExclusionAdd": {
+      "title": "添加 Windows Defender 扫描排除路径或进程",
+      "description": "进程通过 PowerShell Add-MpPreference 或注册表向 Defender 添加排除项以逃避查杀。"
+    },
+    "SV.Defense.Defender.RealtimeDisableCmd": {
+      "title": "通过命令行禁用 Windows Defender 实时保护或清除病毒库",
+      "description": "进程运行 Set-MpPreference 关闭实时监控/云保护或调用 MpCmdRun 清除特征库。"
+    },
+    "SV.Defense.Defender.RegistryDisable": {
+      "title": "通过注册表禁用 Windows Defender 或写入排除项",
+      "description": "进程修改 Windows Defender 注册表键以关闭反间谍/实时监控或直接添加排除目录。"
+    },
+    "SV.Defense.Defender.SmartScreenDisable": {
+      "title": "通过注册表禁用 Windows SmartScreen 筛选器",
+      "description": "进程将 EnableSmartScreen 设为 0 或 SmartScreenEnabled 设为 Off 以关闭恶意下载拦截。"
+    },
+    "SV.Defense.Defender.HvciIntegrityOff": {
+      "title": "注册表关闭内存完整性保护（HVCI）",
+      "description": "进程将 HypervisorEnforcedCodeIntegrity\\Enabled 设为 0 以削弱内核代码完整性保护。"
+    },
+    "SV.Defense.Defender.DriverBlocklistOff": {
+      "title": "注册表关闭易受攻击内核驱动阻止列表",
+      "description": "进程将 VulnerableDriverBlocklistEnable 设为 0，常用于为加载漏洞驱动（BYOVD）铺路。"
+    },
+    "SV.Defense.Defender.TamperProtectionOff": {
+      "title": "尝试修改 Defender 防篡改（TamperProtection）或安全中心开关",
+      "description": "进程修改 Defender\\Features\\TamperProtection 或 Security Center 配置以关闭安全告警。"
+    },
+    "SV.Defense.Logging.WevtutilClearLog": {
+      "title": "通过 wevtutil 或 PowerShell 清空 Windows 事件日志",
+      "description": "进程运行 wevtutil cl/clear-log 或 Clear-EventLog 清除系统、安全或 PowerShell 事件日志。"
+    },
+    "SV.Defense.Logging.SysmonLogDelete": {
+      "title": "请求删除 Sysmon Operational 事件日志文件",
+      "description": "进程尝试删除 Sysmon Operational .evtx 日志文件以掩盖系统活动痕迹。"
+    },
+    "SV.Defense.Logging.SysmonChannelDisable": {
+      "title": "禁用 Sysmon Operational 日志通道或删除其注册表键",
+      "description": "进程将 Sysmon Operational 通道 Enabled 置为 0 或删除该通道注册表键。"
+    },
+    "SV.Defense.Logging.EtwLogDelete": {
+      "title": "请求删除 Security 或内核 ETW 事件日志文件",
+      "description": "进程尝试直接删除 Security.evtx 或内核 EventTracing 事件日志文件。"
+    },
+    "SV.Defense.Logging.EtwChannelDisable": {
+      "title": "禁用内核 EventTracing 通道或 AutoLogger 会话",
+      "description": "进程将 Kernel-EventTracing 通道或 AutoLogger 会话 Start 值置为 0 以逃避追踪。"
+    },
+    "SV.Defense.Logging.PowerShellLoggingOff": {
+      "title": "通过注册表关闭 PowerShell 脚本块或模块日志",
+      "description": "进程将 PowerShell ScriptBlockLogging 或 ModuleLogging 策略设为 0 以隐藏恶意脚本执行。"
+    },
+    "SV.Defense.Logging.AuditPolicyDisable": {
+      "title": "通过 auditpol 清除或禁用 Windows 安全审计策略",
+      "description": "auditpol.exe 使用 /clear、/remove 或 disable 参数关闭系统审计记录。"
+    },
+    "SV.Defense.Firewall.NetshDisable": {
+      "title": "通过 netsh 关闭 Windows 防火墙或放行入站端口",
+      "description": "netsh.exe 关闭防火墙配置文件或添加允许外部入站的防火墙放行规则。"
+    },
+    "SV.Defense.Firewall.ProfileRegistryOff": {
+      "title": "通过注册表禁用 Windows 防火墙配置文件",
+      "description": "进程将 FirewallPolicy 下的 EnableFirewall 设为 0 以关闭域/专用/公用防火墙。"
+    },
+    "SV.Defense.Lockout.TaskMgrRestrict": {
+      "title": "禁用任务管理器（DisableTaskMgr=1）",
+      "description": "进程写入 DisableTaskMgr=1 阻止用户打开任务管理器结束恶意进程。"
+    },
+    "SV.Defense.Lockout.RegeditRestrict": {
+      "title": "禁用注册表编辑器（DisableRegistryTools=1）",
+      "description": "进程写入 DisableRegistryTools=1 阻止用户打开注册表编辑器清理持久化项。"
+    },
+    "SV.Defense.Lockout.ShellDesktopRestrict": {
+      "title": "禁用命令提示符、控制面板或桌面界面",
+      "description": "进程启用 DisableCMD、NoControlPanel 或 NoDesktop 策略限制用户排查与恢复操作。"
+    },
+    "SV.Defense.Lockout.PairedToolsRestrict": {
+      "title": "1 分钟内连续禁用多项系统管理工具",
+      "description": "同一进程在 60 秒内连续启用至少 2 项系统工具禁用策略，高度符合勒索或锁定型恶意软件特征。"
+    },
+    "SV.Observe.Persist.RunKeyWrite": {
+      "title": "写入常规 Run/RunOnce 开机启动键",
+      "description": "进程向标准 CurrentVersion\\Run 或 RunOnce 注册表项写入启动值。"
+    },
+    "SV.Observe.Persist.StartupFolderWrite": {
+      "title": "向 Windows 启动文件夹写入文件",
+      "description": "进程在用户或公共 Startup 启动目录中创建或写入了文件。"
+    },
+    "SV.Observe.Persist.TaskFileModify": {
+      "title": "修改计划任务存储目录文件",
+      "description": "进程在 Windows\\System32\\Tasks 目录下创建或修改了计划任务文件。"
+    },
+    "SV.Observe.Persist.HostsFileModify": {
+      "title": "修改系统 hosts 解析文件",
+      "description": "进程修改了 Windows\\System32\\drivers\\etc\\hosts 域名映射文件。"
+    },
+    "SV.Observe.Recon.IdentityWhoami": {
+      "title": "运行 whoami 查询当前用户身份",
+      "description": "whoami.exe 启动以查看当前登录账户身份。"
+    },
+    "SV.Observe.Recon.NetworkConfig": {
+      "title": "运行网络配置查看命令",
+      "description": "ipconfig、netstat、route 或 nslookup 启动以检查本地网络配置。"
+    },
+    "SV.Observe.Recon.SystemInventory": {
+      "title": "运行系统信息查看工具",
+      "description": "systeminfo、hostname 或 tasklist 启动以查看主机系统摘要信息。"
+    },
+    "SV.Observe.Recon.CommandLineUrl": {
+      "title": "进程命令行包含 HTTP/HTTPS 网址",
+      "description": "新启动进程的命令行参数中引用了 http:// 或 https:// 网址。"
+    },
+    "SV.Observe.System.RootCertWrite": {
+      "title": "写入受信任根证书存储区（中性记录）",
+      "description": "进程向 SystemCertificates\\Root 写入证书数据（保留中性审计，不授予良性加分）。"
+    },
+    "SV.Observe.System.RdpConfigWrite": {
+      "title": "修改远程桌面（RDP）配置项",
+      "description": "进程修改了 Terminal Server 远程桌面端口或连接策略设置。"
+    },
+    "SV.Observe.System.BitsJobObserve": {
+      "title": "观测到 BITS 后台文件传输任务",
+      "description": "BITS ETW 记录到一个后台智能传输服务文件传输任务。"
+    },
+    "SV.Observe.System.WmiHostLaunch": {
+      "title": "WMI 提供程序宿主或客户端启动",
+      "description": "wmiprvse.exe 或 wmic.exe 启动以处理系统 WMI 查询或管理操作。"
+    },
+    "SV.Ransomware.Recovery.VssAdminDelete": {
+      "title": "通过 vssadmin.exe 删除或收缩卷影副本",
+      "description": "vssadmin.exe 使用 delete shadows 或 resize shadowstorage 删除系统卷影快照。"
+    },
+    "SV.Ransomware.Recovery.WmicShadowDelete": {
+      "title": "通过 wmic.exe 删除卷影副本",
+      "description": "wmic.exe 执行 shadowcopy delete 命令清除卷影快照。"
+    },
+    "SV.Ransomware.Recovery.PsShadowDelete": {
+      "title": "通过 PowerShell 删除 Win32_ShadowCopy 卷影副本",
+      "description": "PowerShell 针对 Win32_ShadowCopy 调用 Delete/Remove-WmiObject/Remove-CimInstance 清除快照。"
+    },
+    "SV.Ransomware.Recovery.BcdeditDisable": {
+      "title": "通过 bcdedit 禁用 Windows 自动启动恢复",
+      "description": "bcdedit.exe 设置 recoveryenabled no 或 bootstatuspolicy ignoreallfailures 阻止系统恢复。"
+    },
+    "SV.Ransomware.Recovery.WbadminCatalogWipe": {
+      "title": "通过 wbadmin.exe 删除 Windows 备份目录",
+      "description": "wbadmin.exe 执行 delete catalog 或 delete systemstatebackup 销毁系统备份。"
+    },
+    "SV.Ransomware.Recovery.FsutilUsnDelete": {
+      "title": "通过 fsutil.exe 删除 NTFS USN 变更日志",
+      "description": "fsutil.exe 执行 usn deletejournal 清除磁盘变更记录以破坏恢复与取证。"
+    },
+    "SV.Ransomware.Rate.SlowDocOverwrite": {
+      "title": "高速原地覆写已有用户文档（15 秒内 20 次）",
+      "description": "滑动窗口速率引擎检测到单进程在 15 秒内覆写 20 个已有用户文档。"
+    },
+    "SV.Ransomware.Rate.SustainedDocOverwrite": {
+      "title": "持续原地覆写已有用户文档（60 秒内 35 次）",
+      "description": "滑动窗口速率引擎检测到单进程在 60 秒内覆写 35 个已有用户文档。"
+    },
+    "SV.Ransomware.Rate.FastSuffixAppend": {
+      "title": "快速批量追加异常后缀重命名文档（10 秒内 8 次）",
+      "description": "滑动窗口速率引擎在 10 秒内捕获 8 次向用户文档追加非良性后缀的重命名。"
+    },
+    "SV.Ransomware.Rate.SustainedSuffixAppend": {
+      "title": "持续追加异常后缀重命名文档（60 秒内 20 次）",
+      "description": "滑动窗口速率引擎在 60 秒内捕获 20 次向用户文档追加非良性后缀的重命名。"
+    },
+    "SV.Ransomware.Rate.InnerExtWriteBurst": {
+      "title": "快速创建双扩展名加密文档（30 秒内 15 次）",
+      "description": "进程在 30 秒内连续写入至少 15 个包含内层文档后缀的新扩展名文件（如 report.docx.locked）。"
+    },
+    "SV.Ransomware.Rate.MassDocDeleteBurst": {
+      "title": "60 秒内批量删除 20 个以上不同用户文档",
+      "description": "单进程在 60 秒内删除至少 20 个用户目录中的文档文件，符合加密复制并删除原件模式。"
+    },
+    "SV.Ransomware.Rename.SlowExtChange": {
+      "title": "慢速批量篡改 20 个用户文档扩展名",
+      "description": "进程在 60 秒内将至少 20 个不同用户文档重命名为新的非良性扩展名。"
+    },
+    "SV.Ransomware.Rename.TempExtEvasion": {
+      "title": "批量将用户文档重命名为 .bak/.tmp/.temp（规避后缀检测）",
+      "description": "进程在 60 秒内将 10 个不同用户文档改为 .bak/.tmp/.temp 以规避勒索扩展名监测。"
+    },
+    "SV.Ransomware.Rename.KnownExtension": {
+      "title": "用户目录连续出现已知勒索家族加密扩展名",
+      "description": "进程在用户目录创建或重命名至少 3 个带有常见勒索加密扩展名的文件。"
+    },
+    "SV.Ransomware.Rename.SystemRestoreDisable": {
+      "title": "通过注册表禁用 Windows 系统还原（DisableSR=1）",
+      "description": "进程将 SystemRestore\\DisableSR 或 DisableConfig 设为 1 以阻断系统还原点恢复。"
+    },
+    "SV.Ransomware.Rename.WallpaperChange": {
+      "title": "将桌面壁纸修改为临时或公共目录图片",
+      "description": "进程篡改 Desktop\\Wallpaper 指向 Temp/Public 目录图片，常见于勒索软件展示勒索提示桌面。"
+    },
+    "SV.Ransomware.Rename.StopBackupDbService": {
+      "title": "强行停止数据库、备份或卷影相关服务",
+      "description": "进程调用 net/sc/taskkill 停止 SQL、Veeam、VSS 或备份服务，常用于释放加密锁定的文件。"
+    },
+    "SV.Ransomware.Note.MultiDirBurst": {
+      "title": "在 3 个以上用户目录批量投放勒索说明文件",
+      "description": "进程在 60 秒内于至少 3 个不同用户文件夹创建包含解密/恢复关键词的勒索信。"
+    },
+    "SV.Ransomware.Note.HighRiskName": {
+      "title": "用户目录创建高特征勒索说明文件名",
+      "description": "进程在桌面或文档目录创建明确包含 HOW_TO_DECRYPT / RESTORE-MY-FILES 等高特征勒索文件名。"
+    },
+    "SV.Ransomware.Disk.DiskCryptorTool": {
+      "title": "命令行调用 DiskCryptor 或 BitLocker 强制全盘加密",
+      "description": "进程调用 dcrypt/dccon 或 manage-bde -on 自动化加密整块磁盘卷，常见于磁盘级勒索攻击。"
+    },
+    "SV.Ransomware.Disk.RawPhysicalDrive": {
+      "title": "访问原始物理磁盘 PhysicalDrive0 或执行 diskpart clean",
+      "description": "进程引用 \\\\.\\PhysicalDrive0 或调用 diskpart clean 试图破坏分区表与主引导记录。"
+    },
+    "SV.Ransomware.Disk.CipherWipeFreeSpace": {
+      "title": "通过 cipher /w 或 sdelete 覆写磁盘空闲空间阻止恢复",
+      "description": "进程调用 cipher /w 或 sdelete 擦除已删除文件扇区，防止勒索后数据恢复。"
+    },
+    "SV.Ransomware.Disk.RecycleBinPurge": {
+      "title": "通过命令行强制清空回收站阻止恢复",
+      "description": "进程运行 Clear-RecycleBin 或 rd /s $Recycle.Bin 强制清除已删除文件备份。"
+    },
+    "SV.Creds.Browser.ChromeStoreRead": {
+      "title": "非 Chrome 进程读取 Google Chrome 凭据存储",
+      "description": "非标准 Chrome 进程读取了 Chrome 的 Login Data 或 Local State 加密密钥文件。"
+    },
+    "SV.Creds.Browser.EdgeStoreRead": {
+      "title": "非 Edge 进程读取 Microsoft Edge 凭据存储",
+      "description": "非标准 Edge 进程读取了 Edge 的 Login Data 或 Local State 文件。"
+    },
+    "SV.Creds.Browser.FirefoxStoreRead": {
+      "title": "非 Firefox 进程读取 logins.json 或 key4.db",
+      "description": "非标准 Firefox 进程读取了 Firefox 的 logins.json 或 key4.db 凭据数据库。"
+    },
+    "SV.Creds.Browser.ChromiumCookiesRead": {
+      "title": "非所属进程读取浏览器会话 Cookies 数据库",
+      "description": "非所属浏览器进程读取了 Chrome、Edge、Brave、Opera 或 Firefox 的 Cookies 会话库。"
+    },
+    "SV.Creds.Browser.AltChromiumStoreRead": {
+      "title": "非所属进程读取 Brave/Opera/Vivaldi 凭据库",
+      "description": "非所属进程读取了 Brave、Opera 或 Vivaldi 浏览器的密码与密钥文件。"
+    },
+    "SV.Creds.Browser.ExtensionWalletRead": {
+      "title": "非浏览器进程读取浏览器钱包扩展存储（MetaMask/Phantom 等）",
+      "description": "非所属进程读取 MetaMask、Phantom、Ronin 等浏览器加密钱包插件存储数据。"
+    },
+    "SV.Creds.Lsass.SamHiveWrite": {
+      "title": "尝试直接写入系统 SAM 账户配置单元文件",
+      "description": "进程请求直接写入 Windows\\System32\\config\\SAM 本地账户数据库文件。"
+    },
+    "SV.Creds.Lsass.EtwProcessAccess": {
+      "title": "内核 ETW 捕获进程请求读取 lsass.exe 内存权限",
+      "description": "内核 ETW 检测到非系统进程以 VM_READ 或 ALL_ACCESS 权限打开 lsass.exe。"
+    },
+    "SV.Creds.Lsass.ProcdumpCmd": {
+      "title": "使用 ProcDump 等转储工具命令行提取 LSASS 内存",
+      "description": "进程调用 procdump 或转储工具并指定 lsass 作为转储目标。"
+    },
+    "SV.Creds.Lsass.DumpFileCreated": {
+      "title": "磁盘生成疑似 LSASS 内存转储文件（lsass*.dmp）",
+      "description": "进程在 Temp、Public 或 AppData 目录创建包含 lsass 字样的转储文件。"
+    },
+    "SV.Creds.Lsass.RegSaveHiveCmd": {
+      "title": "命令行导出 SAM、SECURITY 或 SYSTEM 注册表配置单元",
+      "description": "命令行调用 reg save 或 reg export 提取本地 SAM/SECURITY/SYSTEM 凭据配置单元。"
+    },
+    "SV.Creds.Lsass.SamFileRead": {
+      "title": "读取系统 SAM/SECURITY 或 RegBack 凭据配置单元",
+      "description": "非系统进程读取 System32\\config 或 RegBack 目录中的 SAM/SECURITY 账户数据库。"
+    },
+    "SV.Creds.Secrets.WdigestPlaintext": {
+      "title": "开启 WDigest 明文密码内存缓存（UseLogonCredential=1）",
+      "description": "进程将 WDigest\\UseLogonCredential 设为 1，迫使系统在 LSASS 内存中保留明文登录密码。"
+    },
+    "SV.Creds.Secrets.DpapiMasterKeyRead": {
+      "title": "非系统进程读取用户 DPAPI 主密钥或凭据目录",
+      "description": "非系统进程读取 Microsoft\\Protect 或 Microsoft\\Credentials 目录中的加密凭据文件。"
+    },
+    "SV.Creds.Secrets.SshCloudKeyRead": {
+      "title": "非 CLI 工具读取 SSH 私钥或云服务凭据文件",
+      "description": "非 SSH/Git/云命令行工具读取 .ssh 私钥、AWS 凭据、Kubeconfig 或 Azure 令牌。"
+    },
+    "SV.Creds.Secrets.CryptoWalletRead": {
+      "title": "进程读取桌面加密货币钱包数据文件",
+      "description": "进程读取 Exodus、Electrum、Atomic 或 Bitcoin Core 的 wallet.dat 加密钱包数据。"
+    },
+    "SV.Creds.Secrets.ChatTokenStoreRead": {
+      "title": "非所属进程读取 Discord 或 Telegram 会话令牌",
+      "description": "非 Discord/Telegram 进程读取聊天软件的 leveldb 或 tdata 登录会话文件。"
+    },
+    "SV.Creds.Kerberos.SpnTicketRequest": {
+      "title": "PowerShell 发起 Kerberoasting 服务票据批量请求",
+      "description": "PowerShell 调用 KerberosRequestorSecurityToken 等接口提取域服务票据用于离线破解。"
+    },
+    "SV.Creds.Kerberos.TicketToolCli": {
+      "title": "命令行包含 Kerberos 票据提取或传递攻击参数",
+      "description": "进程命令行出现 asktgt、kerberoast、asreproast、sekurlsa 或黄金票据相关参数。"
+    },
+    "SV.Creds.Kerberos.KlistDumpTickets": {
+      "title": "通过 klist 枚举缓存的 Kerberos 票据或 TGT",
+      "description": "klist.exe 使用 tgt、tickets 或 sessions 参数枚举当前缓存的域身份票据。"
+    },
+    "SV.Creds.Kerberos.ShadowCopyMount": {
+      "title": "通过符号链接挂载卷影副本以绕过文件锁",
+      "description": "进程使用 mklink 将 HarddiskVolumeShadowCopy 映射为本地路径以读取锁定文件。"
+    },
+    "SV.Creds.Kerberos.VaultBackupFile": {
+      "title": "读取 Windows 无人值守安装应答文件（Unattend.xml）",
+      "description": "非系统进程读取可能含明文或编码管理员密码的 Unattend.xml 或 Sysprep.xml。"
+    },
+    "SV.Miner.Activity.CliFlags": {
+      "title": "进程携带显式加密货币挖矿参数启动",
+      "description": "进程命令行包含 --donate-level、stratum+tcp://、--algo rx/0 等典型挖矿参数。"
+    },
+    "SV.Miner.Activity.StratumPort": {
+      "title": "向外部常见 Stratum 矿池端口发起网络连接",
+      "description": "进程向公网 3333、4444、5555、7777、14433 或 14444 等常见矿池端口发起外联。"
+    },
+    "SV.Miner.Activity.PoolDomainDns": {
+      "title": "DNS 查询解析已知加密货币矿池域名",
+      "description": "进程向 DNS 请求解析 2miners、supportxmr、nanopool、f2pool、hashvault 等公共矿池域名。"
+    },
+    "SV.Miner.Activity.XmrigConfigDrop": {
+      "title": "在用户目录释放 XMRig 等挖矿程序或配置文件",
+      "description": "进程在 Temp/AppData/Public 目录创建匹配 xmrig、nbminer、phoenixminer 特征的文件。"
+    },
+    "SV.Miner.Activity.ExtremeCpuSustained": {
+      "title": "单进程连续 6 个采样周期维持极高 CPU 占用（>=85%）",
+      "description": "单个进程在 2 分钟内连续 6 次采样达到 85% 及以上 CPU 占用率。"
+    },
+    "SV.Miner.Observe.GpuDllHook": {
+      "title": "通过 API 钩子观测加载 OpenCL/CUDA GPU 计算库",
+      "description": "进程调用 LoadLibrary/LdrLoadDll 加载了 opencl.dll 或 nvcuda.dll。"
+    },
+    "SV.Miner.Observe.GpuModuleLoad": {
+      "title": "模块加载遥测观测到加载 OpenCL/CUDA 库",
+      "description": "内核模块加载事件记录到进程载入 opencl.dll 或 nvcuda.dll。"
+    },
+    "SV.Miner.Observe.SustainedHighCpu": {
+      "title": "观测到进程持续出现 70% 以上高 CPU 占用",
+      "description": "单进程在 60 秒内连续 3 次采样维持 70% 以上 CPU 负载。"
+    },
+    "SV.Miner.Observe.AltMiningPort": {
+      "title": "连接到常见加密货币节点或备用矿池端口",
+      "description": "进程外联至公网 8333、9999、18080 或 18081 端口。"
+    },
+    "SV.Miner.Observe.CrossDriveExeCopy": {
+      "title": "向非系统卷或移动驱动器复制可执行文件",
+      "description": "进程在 D: 至 Z: 盘创建了可执行文件（中性观测，供蠕虫链关联）。"
+    },
+    "SV.Worm.Smb.LanScanBurst": {
+      "title": "60 秒内扫描 5 个以上内网主机的横向端口",
+      "description": "进程在 60 秒内连续连接 5 个及以上 RFC1918 内网 IP 的 135/139/445/3389 端口。"
+    },
+    "SV.Worm.Smb.AdminShareCreate": {
+      "title": "在远程 SMB 管理共享（ADMIN$/C$/IPC$）创建文件",
+      "description": "进程通过 UNC 路径向远程主机的 ADMIN$、C$ 或 IPC$ 管理共享创建文件。"
+    },
+    "SV.Worm.Smb.AdminShareExecWrite": {
+      "title": "向远程 SMB 管理共享写入可执行文件或脚本",
+      "description": "进程向远程主机 ADMIN$ 或 C$ 共享直接写入可执行文件、DLL 或脚本载荷。"
+    },
+    "SV.Worm.Smb.NetUseAdminShare": {
+      "title": "通过 net use 挂载远程主机管理共享",
+      "description": "net.exe 命令行挂载远程主机 ADMIN$、C$ 或 IPC$ 管理共享，常用于横向拷贝与执行。"
+    },
+    "SV.Worm.Smb.PsExecTool": {
+      "title": "调用 PsExec/PAExec 执行远程横向命令",
+      "description": "进程运行 PsExec/PAExec 指向远程主机（\\\\*）或创建 PSEXESVC 服务管道。"
+    },
+    "SV.Worm.Smb.ImpacketExecPattern": {
+      "title": "检测到 Impacket（smbexec/wmiexec/atexec）横向重定向特征",
+      "description": "命令行出现 Impacket 典型的 ADMIN$\\__ 输出重定向或 cmd /Q /c 横向执行特征。"
+    },
+    "SV.Worm.Smb.RemovableAutorun": {
+      "title": "向移动存储驱动器写入 autorun.inf 蠕虫传播文件",
+      "description": "进程在 D:-Z: 非系统卷根目录创建 autorun.inf，符合可移动介质蠕虫传播特征。"
+    },
+    "SV.Worm.Lateral.RemoteScService": {
+      "title": "通过 sc.exe \\\\远程主机 创建或启动远程服务",
+      "description": "sc.exe 指定远程主机名（\\\\*）以创建、修改或启动远程 Windows 服务。"
+    },
+    "SV.Worm.Lateral.WinRmExec": {
+      "title": "通过 WinRM 或 PowerShell 远程会话执行横向命令",
+      "description": "进程运行 winrs.exe 或 Invoke-Command -ComputerName 向其他主机发起远程执行。"
+    },
+    "SV.Worm.Lateral.RdpShadowOrTunnel": {
+      "title": "RDP 会话劫持（tscon/shadow）或 netsh 端口转发",
+      "description": "进程执行 tscon、mstsc /shadow 或 netsh interface portproxy add 进行会话劫持或内网端口代理。"
+    },
+    "SV.Worm.Lateral.SshPivotFlags": {
+      "title": "通过 SSH/Plink 建立反向端口或 SOCKS 动态隧道",
+      "description": "ssh.exe 或 plink.exe 使用 -R、-D 或 -L 参数建立内网穿透或反向转发隧道。"
+    },
+    "SV.Worm.Lateral.DcomExec": {
+      "title": "通过 PowerShell DCOM 远程激活 COM 对象实施横向移动",
+      "description": "PowerShell 使用 CreateInstance/GetTypeFromProgID 远程激活 MMC20.Application 或 ShellWindows。"
+    },
+    "SV.Worm.Lateral.NamedPipeObject": {
+      "title": "内核对象遥测捕获疑似横向或 C2 命名管道",
+      "description": "内核对象事件记录到匹配常见远控信标或横向工具命名特征的命名管道。"
+    },
+    "SV.Worm.Lateral.RemoteTaskSchtasks": {
+      "title": "通过 schtasks /s 在远程主机创建或运行计划任务",
+      "description": "schtasks.exe 携带 /s 参数针对远程主机执行任务创建或立即运行。"
+    },
+    "SV.C2.Channel.PasteSiteFetch": {
+      "title": "非浏览器进程访问公共粘贴板站点（Pastebin 等）",
+      "description": "非浏览器进程解析或连接 pastebin、paste.ee、rentry 等常用于 C2 配置与脚本投递的站点。"
+    },
+    "SV.C2.Channel.WebhookExfil": {
+      "title": "非聊天客户端访问 Discord Webhook 或 Telegram Bot API",
+      "description": "非浏览器非聊天软件进程连接 api.telegram.org 或 Discord Webhook，是窃密木马最常见的外传通道。"
+    },
+    "SV.C2.Channel.DynamicDns": {
+      "title": "非浏览器进程解析动态域名（DDNS）",
+      "description": "非浏览器进程查询 duckdns、no-ip、ddns.net、hopto.org 等远控木马高频使用的免费动态域名。"
+    },
+    "SV.C2.Channel.TorOnionProxy": {
+      "title": "检测到 Tor 匿名代理端口（9050/9150）或 .onion 域名访问",
+      "description": "进程连接 Tor 代理端口或解析 .onion / tor2web 暗网中继域名。"
+    },
+    "SV.C2.Channel.CloudTunnel": {
+      "title": "非浏览器进程连接公共内网穿透隧道（ngrok/trycloudflare 等）",
+      "description": "非浏览器进程访问 ngrok、trycloudflare、serveo 或 localtunnel 穿透域名。"
+    },
+    "SV.C2.Channel.RawIpNonStdPort": {
+      "title": "非浏览器进程直连公网裸 IP 的非标准端口",
+      "description": "非浏览器进程绕过域名解析直接连接公网 IP 地址的非 53/80/443 端口。"
+    },
+    "SV.C2.Channel.KnownDohBypass": {
+      "title": "非浏览器进程连接公共 DoH 解析器以规避系统 DNS 审计",
+      "description": "非浏览器进程直接连接已知 DNS-over-HTTPS 解析器，常用于隐藏恶意域名解析。"
+    },
+    "SV.C2.Dns.LongSubdomainQuery": {
+      "title": "非浏览器进程高频发起超长编码 DNS 隧道查询",
+      "description": "非浏览器进程在 60 秒内发起至少 5 次长度超过 120 字符的不同超长域名查询。"
+    },
+    "SV.C2.Dns.TxtNullBurst": {
+      "title": "非系统进程高频发起 DNS TXT/NULL 记录隧道查询",
+      "description": "非系统进程在 60 秒内发起至少 10 次不同的 DNS TXT 或 NULL 记录查询。"
+    },
+    "SV.C2.Dns.HighNxdomainDga": {
+      "title": "高频 NXDOMAIN 解析失败爆发（疑似 DGA 域名生成算法）",
+      "description": "非浏览器进程在 60 秒内产生至少 15 个不同域名的 NXDOMAIN（9003）解析失败。"
+    },
+    "SV.C2.Dns.DirectExternalUdp53": {
+      "title": "非系统进程绕过系统 DNS 解析器直接外发 UDP/53",
+      "description": "非系统进程直接向外部公网 IP 的 53 端口发送 DNS 流量以规避本地 DNS 客户端审计。"
+    },
+    "SV.C2.Dns.HexEncodedLabel": {
+      "title": "非浏览器进程发起十六进制编码长标签 DNS 查询",
+      "description": "非浏览器进程连续查询包含 32 位以上十六进制编码前缀的域名，疑似 DNS 数据回传。"
+    },
+    "SV.C2.Dns.UncommonQtype": {
+      "title": "非系统进程高频查询非常见 DNS 记录类型（ANY/MX/CNAME）",
+      "description": "非系统进程在 60 秒内发起至少 8 次不同域名的 ANY/MX/CNAME 隧道型 DNS 查询。"
+    },
+    "SV.C2.Dns.ScriptDnsLookup": {
+      "title": "通过 Resolve-DnsName 或 nslookup 查询 TXT 记录获取载荷",
+      "description": "PowerShell 或 nslookup 显式查询 TXT 记录，常用于无文件 DNS 载荷拉取。"
+    },
+    "SV.C2.Exfil.CurlUpload": {
+      "title": "通过 curl.exe 命令行上传本地文件数据",
+      "description": "curl.exe 使用 -F、-T、--upload-file 或 -d @ 参数向外部服务器上传本地文件。"
+    },
+    "SV.C2.Exfil.ArchiveStagingBurst": {
+      "title": "命令行压缩工具将用户文档打包至临时目录",
+      "description": "7z、rar、tar 或 Compress-Archive 将用户目录敏感文件压缩至 Temp/Public 准备外传。"
+    },
+    "SV.C2.Exfil.LargeNonBrowserSend": {
+      "title": "非浏览器进程向外部发送大流量数据（>=10 MB）",
+      "description": "非浏览器进程在单次外联连接中向公网地址上传 10 MB 及以上数据。"
+    },
+    "SV.C2.Exfil.FtpCliUpload": {
+      "title": "命令行脚本模式执行 FTP/SFTP 外传",
+      "description": "ftp.exe -s: 或 pscp/winscp 以批处理脚本模式执行自动化文件外传。"
+    },
+    "SV.C2.Exfil.RcloneCloudExfil": {
+      "title": "运行 rclone 或云盘同步工具执行数据外传",
+      "description": "rclone 或 megacmd 携带 copy/sync 参数运行，常见于双重勒索攻击前的数据窃取阶段。"
+    },
+    "SV.C2.Exfil.BitsRemoteTransfer": {
+      "title": "BITS 传输任务将远程文件保存至用户可写目录",
+      "description": "BITS ETW 检测到从外部 URL 下载文件并直接写入 Temp、AppData 或 Public 目录。"
+    },
+    "SV.C2.Exfil.Plan9ShareBulkRead": {
+      "title": "30 秒内批量读取宿主机共享目录（Plan 9）25 个以上文件",
+      "description": "单进程在 30 秒内连续读取宿主机映射共享目录中的 25 个以上不同文件，疑似扫描窃取。"
+    },
+    "SV.C2.Rmm.AnyDeskTeamViewer": {
+      "title": "从用户可写目录启动便携版 AnyDesk 或 TeamViewer",
+      "description": "AnyDesk 或 TeamViewer 从 Temp、AppData、Downloads 或 Public 目录启动，常见于无授权远控植入。"
+    },
+    "SV.C2.Rmm.RustDeskMeshAgent": {
+      "title": "运行 RustDesk、MeshAgent 等无人值守远程运维代理",
+      "description": "检测到 RustDesk、MeshAgent、AnyViewer 等常被恶意利用的远控代理进程启动。"
+    },
+    "SV.C2.Rmm.ScreenConnectAtera": {
+      "title": "运行 ScreenConnect、Atera 或 SimpleHelp 远程管理客户端",
+      "description": "沙盒内运行了 ScreenConnect、AteraAgent 或 SimpleHelp 商业 RMM 代理。"
+    },
+    "SV.C2.Rmm.ChiselFrpSocks": {
+      "title": "运行 Chisel、FRP、Ligolo 或 Cloudflared 反向隧道工具",
+      "description": "进程运行 chisel、frpc、ligolo、ngrok 或 cloudflared 建立隐蔽内网穿透隧道。"
+    },
+    "SV.C2.Rmm.PlinkNonInteractive": {
+      "title": "PuTTY Plink 携带硬编码密码参数建立静默隧道",
+      "description": "plink.exe 同时使用 -pw 与转发参数运行，典型用于自动化建立无交互 SSH 后门隧道。"
+    },
+    "SV.C2.Rmm.NetcatSocatShell": {
+      "title": "Netcat、Ncat 或 Socat 绑定命令行交互式反弹 Shell",
+      "description": "nc.exe、ncat.exe 或 socat.exe 携带 -e/-c/EXEC 参数将 cmd/PowerShell 绑定到网络连接。"
+    },
+    "SV.Office.Exec.SpawnShell": {
+      "title": "办公软件派生 cmd.exe 或 PowerShell 子进程",
+      "description": "Word、Excel、PowerPoint、Outlook 或 WPS 直接启动了 cmd.exe 或 PowerShell，极可能由恶意宏触发。"
+    },
+    "SV.Office.Exec.SpawnScriptHost": {
+      "title": "办公软件派生 WScript、CScript 或 MSHTA 脚本宿主",
+      "description": "办公软件进程直接拉起 wscript.exe、cscript.exe 或 mshta.exe 执行恶意载荷。"
+    },
+    "SV.Office.Exec.SpawnLolBin": {
+      "title": "办公软件派生系统代理工具（rundll32/regsvr32/certutil 等）",
+      "description": "办公软件直接拉起 rundll32、regsvr32、certutil、bitsadmin、msiexec 或 curl 代理执行载荷。"
+    },
+    "SV.Office.Exec.DdeFormula": {
+      "title": "检测到 Office DDE 公式命令注入执行",
+      "description": "Office 派生进程命令行包含 DDE 公式注入特征（如 DDEAUTO 或经公式触发的命令）。"
+    },
+    "SV.Office.Exec.EquationEditor": {
+      "title": "触发高危旧版公式编辑器（EQNEDT32.EXE）执行",
+      "description": "检测到 EQNEDT32.EXE 启动或派生子进程，高度关联 RTF 文档漏洞利用攻击。"
+    },
+    "SV.Office.Exec.MsdtFollina": {
+      "title": "办公软件拉起 msdt.exe 诊断工具（Follina 漏洞利用模式）",
+      "description": "Office 派生 msdt.exe 或命令行包含 PCWDiagnostic / IT_RebrowseForFile 漏洞利用参数。"
+    },
+    "SV.Office.Exec.WmiChildSpawn": {
+      "title": "办公软件通过 WMI Win32_Process 脱链派生子进程",
+      "description": "Office 进程调用 WMI Win32_Process 创建子进程以逃避常规父子进程链监控。"
+    },
+    "SV.Office.Tamper.VbaSecurityOff": {
+      "title": "降低 Office VBA 宏安全级别或开启 AccessVBOM",
+      "description": "进程将 Office VBAWarnings 设为 1（启用所有宏）或将 AccessVBOM 设为 1 以便代码操作宏工程。"
+    },
+    "SV.Office.Tamper.ProtectedViewOff": {
+      "title": "通过注册表禁用 Office 受保护视图",
+      "description": "进程关闭了 Office 针对互联网下载文档或邮件附件的受保护视图安全沙盒。"
+    },
+    "SV.Office.Tamper.RemoteTemplateFetch": {
+      "title": "Office 进程外联拉取远程文档模板（模板注入特征）",
+      "description": "Word/Excel 等办公进程向外部网络发起远程模板或可执行资源请求。"
+    },
+    "SV.Office.Tamper.StartupAddinDrop": {
+      "title": "向 Office STARTUP/XLSTART 目录投放持久化加载项",
+      "description": "进程向 Word STARTUP 或 Excel XLSTART 目录写入宏模板或插件文件，每次启动 Office 时自动执行。"
+    },
+    "SV.Office.Tamper.XllWllDrop": {
+      "title": "在用户目录释放原生二进制 Office 插件（.xll/.wll）",
+      "description": "进程在 Downloads、Temp 或 AppData 写入原生可执行 Office 插件 .xll/.wll（常被恶意邮件投递）。"
+    },
+    "SV.Office.Tamper.ComAddinRegistry": {
+      "title": "注册 Office COM 加载项或 Outlook 主页脚本持久化",
+      "description": "进程写入 Office Addins LoadBehavior 或 Outlook WebView URL 注册表项实现持久化。"
+    },
+    "SV.Office.Tamper.MacroDropExecutable": {
+      "title": "办公软件向磁盘写入可执行文件或脚本载荷",
+      "description": "Word、Excel、PowerPoint 或 Outlook 在用户可写目录创建了可执行文件、DLL 或脚本。"
+    },
+    "SV.Browser.Abuse.RemoteDebugPort": {
+      "title": "浏览器以远程调试端口参数启动（疑似绕过 ABE 窃取会话）",
+      "description": "Chromium 或 Firefox 携带 --remote-debugging-port 参数启动，常被用于绕过 App-Bound Encryption 读取 Cookie。"
+    },
+    "SV.Browser.Abuse.HeadlessDumpFlag": {
+      "title": "浏览器以无头模式加载用户配置目录",
+      "description": "浏览器以 --headless 无界面模式并指定 --user-data-dir 启动，可能用于静默提取会话数据。"
+    },
+    "SV.Browser.Abuse.LoadUnpackedExt": {
+      "title": "浏览器通过 --load-extension 参数侧载未打包扩展",
+      "description": "Chromium 浏览器携带 --load-extension 参数加载本地目录扩展，常用于窃取网页凭据或注入脚本。"
+    },
+    "SV.Browser.Abuse.ExtensionForcelist": {
+      "title": "通过注册表策略强制安装浏览器扩展",
+      "description": "进程写入 Chrome/Edge ExtensionInstallForcelist 或 Extensions 键值强制注入浏览器扩展。"
+    },
+    "SV.Browser.Abuse.ShortcutHijack": {
+      "title": "非安装程序修改桌面或任务栏浏览器快捷方式",
+      "description": "非浏览器或安装进程修改了 Chrome、Edge 或 Firefox 的 .lnk 快捷方式以注入启动参数。"
+    },
+    "SV.Browser.Abuse.AbeServiceProbe": {
+      "title": "非浏览器进程调用或访问 Chromium elevation_service",
+      "description": "非标准浏览器进程直接启动或访问 elevation_service.exe，疑似绕过 Chromium ABE 保护。"
+    },
+    "SV.Browser.Session.ProfileCopyOut": {
+      "title": "命令行复制浏览器配置文件或密码数据库",
+      "description": "命令行工具直接引用 Chrome/Edge/Firefox 的 User Data 或 Login Data 路径进行拷贝。"
+    },
+    "SV.Browser.Session.CookieTempCopy": {
+      "title": "非浏览器进程在临时目录写出 Login Data/Cookies 副本",
+      "description": "非浏览器进程在 Temp 或 Public 目录生成名为 Login Data、Local State 或 Cookies 的暂存副本。"
+    },
+    "SV.Browser.Session.MasqueradePath": {
+      "title": "在临时或公共目录运行伪装成浏览器的可执行文件",
+      "description": "chrome.exe、msedge.exe 或 firefox.exe 从 Temp、AppData\\Roaming 或 Public 等异常目录启动。"
+    },
+    "SV.Browser.Session.PolicyHijack": {
+      "title": "削弱浏览器安全策略（关闭 SafeBrowsing 或篡改扩展策略）",
+      "description": "进程通过注册表关闭 Chrome/Edge 安全浏览保护或篡改 ExtensionSettings 策略。"
+    },
+    "SV.Browser.Session.BrowserKillBeforeTheft": {
+      "title": "通过 taskkill 强行结束浏览器进程以解除数据库文件锁",
+      "description": "taskkill.exe 强行终止 Chrome/Edge/Firefox 进程，常见于窃密木马读取锁定中的 Cookie/密码库之前。"
+    },
+    "SV.Browser.Session.WebAuthDataRead": {
+      "title": "非所属进程读取浏览器 Web Data（自动填充与银行卡信息）",
+      "description": "非所属进程读取 Chrome、Edge 或 Brave 的 Web Data 数据库。"
+    },
+    "SV.Driver.Byovd.KnownVulnLoad": {
+      "title": "加载已知存在内核提权漏洞的 BYOVD 驱动",
+      "description": "内核模块加载事件发现加载了常见用于关闭安全软件或内核提权的已知漏洞驱动。"
+    },
+    "SV.Driver.Byovd.KnownVulnDrop": {
+      "title": "向磁盘释放已知易受攻击的 BYOVD 内核驱动文件",
+      "description": "进程在磁盘写入匹配已知 BYOVD 漏洞驱动文件名的 .sys 驱动。"
+    },
+    "SV.Driver.Byovd.UnsignedKernelLoad": {
+      "title": "加载未签名或签名无效的 .sys 内核驱动",
+      "description": "内核模块加载事件记录到载入缺乏有效数字签名的 .sys 驱动文件。"
+    },
+    "SV.Driver.Byovd.TempPathService": {
+      "title": "从临时或用户目录注册内核驱动服务",
+      "description": "服务事件或 sc.exe 注册了指向 Temp、AppData 或 Public 目录 .sys 文件的内核驱动服务。"
+    },
+    "SV.Driver.Byovd.ScCreateKernelCmd": {
+      "title": "通过 sc.exe type= kernel 创建内核驱动服务",
+      "description": "sc.exe 使用 create 与 type= kernel 参数注册新的内核模式驱动服务。"
+    },
+    "SV.Driver.Byovd.SystemDriversDrop": {
+      "title": "非系统维护进程向 System32\\drivers 写入 .sys 驱动",
+      "description": "非安装或系统维护进程直接向 Windows\\System32\\drivers 目录写入内核驱动文件。"
+    },
+    "SV.Driver.Module.UnsignedTempDll": {
+      "title": "从 Temp 临时目录加载未签名 DLL",
+      "description": "进程加载了位于 Temp 临时目录下的未签名 DLL，常见于 DLL 侧载或临时载荷解包。"
+    },
+    "SV.Driver.Module.UnsignedPublicDll": {
+      "title": "从 Users\\Public 或 ProgramData 加载未签名 DLL",
+      "description": "进程从公共目录加载未签名 DLL，是 DLL 劫持与侧载攻击的典型落点。"
+    },
+    "SV.Driver.Module.SignedHostTempDll": {
+      "title": "系统进程从用户可写目录加载未签名 DLL（疑似 DLL 侧载）",
+      "description": "系统核心程序从 Temp、AppData 或 Public 加载了未签名 DLL，高度疑似白加黑侧载。"
+    },
+    "SV.Driver.Module.RemovableMediaDll": {
+      "title": "进程从可移动存储介质直接加载 DLL 模块",
+      "description": "进程直接从 U 盘或可移动驱动器载入动态链接库模块。"
+    },
+    "SV.Driver.Module.SystemDllDowngrade": {
+      "title": "加载了版本降级的 Windows 系统 DLL",
+      "description": "模块加载监测发现载入的系统 DLL 文件版本号低于基线系统版本，存在降级利用风险。"
+    },
+    "SV.Driver.Module.SuspiciousClrLoad": {
+      "title": "原生 Windows 系统工具异常加载 .NET CLR 运行时 DLL",
+      "description": "notepad、rundll32、regsvr32 或 svchost 等原生程序加载了 clr.dll/mscoree.dll，常为无文件注入托管载荷特征。"
+    },
+    "SV.Hook.Inject.RemotePe": {
+      "title": "钩子捕获跨进程 PE 写入",
+      "description": "用户态钩子检测到进程向另一个进程的虚拟内存中写入 PE 可执行镜像头。"
+    },
+    "SV.Hook.Inject.ProcessHollowing": {
+      "title": "钩子捕获进程镂空模式",
+      "description": "用户态钩子检测到挂起创建进程并结合解除原镜像映射与替换代码节的进程镂空模式。"
+    },
+    "SV.Hook.Inject.WaitingThreadHijack": {
+      "title": "钩子捕获等待线程劫持模式",
+      "description": "用户态钩子检测到针对目标进程等待状态线程栈返回地址的劫持改写行为。"
+    },
+    "SV.Hook.Inject.EarlyCascade": {
+      "title": "钩子捕获 Early Cascade 注入模式",
+      "description": "用户态钩子检测到在挂起子进程加载器初始化前实施的 Early Cascade 指针劫持注入。"
+    },
+    "SV.Hook.Inject.PoolParty": {
+      "title": "钩子捕获 PoolParty 远程线程池注入",
+      "description": "用户态钩子检测到跨进程操纵目标进程的 Windows 线程池或 Worker Factory 对象。"
+    },
+    "SV.Hook.Inject.ProcessGhosting": {
+      "title": "钩子捕获进程幽灵（Delete-Pending）模式",
+      "description": "用户态钩子检测到从已标记待删除的文件创建镜像节并启动进程的进程幽灵手法。"
+    },
+    "SV.Hook.Inject.ProcessHerpaderping": {
+      "title": "钩子捕获进程变形（Herpaderping）镜像改写",
+      "description": "用户态钩子检测到进程在镜像节映射后立即覆写磁盘可执行文件以掩盖真实载荷。"
+    },
+    "SV.Hook.Integrity.EtwEventWritePatched": {
+      "title": "钩子捕获内存修补 ETW 追踪函数",
+      "description": "用户态钩子检测到进程在内存中修补 EtwEventWrite 或 NtTraceEvent 以抑制事件追踪。"
+    },
+    "SV.Hook.Integrity.AmsiTampered": {
+      "title": "钩子捕获 AMSI 扫描例程被篡改",
+      "description": "用户态钩子检测到针对 amsi.dll 扫描函数的内存修改或绕过补丁。"
+    },
+    "SV.Hook.Integrity.EtwSessionTamper": {
+      "title": "钩子捕获 ETW 追踪会话篡改",
+      "description": "用户态钩子检测到试图停止、禁用或剥离活动 ETW 追踪会话提供程序的调用。"
+    },
+    "SV.Hook.Integrity.HookTampered": {
+      "title": "钩子自保护捕获钩子被篡改或摘除",
+      "description": "用户态自保护检测到正在运行的安全 API 钩子跳板被覆盖或还原摘除。"
+    },
+    "SV.Hook.Integrity.HookRingTampered": {
+      "title": "钩子遥测环形缓冲区完整性受损",
+      "description": "用户态自保护检测到针对钩子遥测环形缓冲区的未授权写入或内存保护篡改。"
+    },
+    "SV.Hook.Integrity.InstrumentationTampered": {
+      "title": "钩子捕获进程插桩回调被篡改",
+      "description": "用户态钩子检测到通过 NtSetInformationProcess 清除或替换 ProcessInstrumentationCallback 的行为。"
+    },
+    "SV.Hook.Integrity.AgentOpenProcess": {
+      "title": "钩子拦截打开监控代理进程的尝试",
+      "description": "用户态钩子拦截到针对沙盒监控代理进程请求高权限句柄的尝试。"
+    },
+    "SV.Hook.Integrity.AgentTerminate": {
+      "title": "钩子拦截终止监控代理进程的尝试",
+      "description": "用户态钩子拦截到试图强行终止沙盒监控代理进程的调用。"
+    },
+    "SV.Hook.Evasion.UnhookProtectText": {
+      "title": "系统 DLL 代码节被修改为可写属性",
+      "description": "用户态钩子观测到进程将系统 DLL 的可执行代码节修改为可写，常见于脱钩还原操作前夕。"
+    },
+    "SV.Hook.Evasion.DotNetEtwTampered": {
+      "title": "托管 .NET CLR 诊断追踪配置被修改",
+      "description": "用户态钩子观测到针对 .NET CLR 事件追踪机制的禁用或内存修改操作。"
+    },
+    "SV.Hook.Evasion.AntiDebugHideThread": {
+      "title": "进程调用 ThreadHideFromDebugger 隐藏调试线程",
+      "description": "用户态钩子检测到进程调用 NtSetInformationThread(ThreadHideFromDebugger) 以对抗调试器附加。"
+    },
+    "SV.Hook.Evasion.CallStackSpoofedSyscall": {
+      "title": "钩子检测到伪造调用栈的系统调用",
+      "description": "系统调用监控检测到返回地址链存在伪造或异常构造的直接/间接系统调用。"
+    },
+    "SV.Hook.Evasion.AmsiMemoryProtect": {
+      "title": "通过 NtProtectVirtualMemory 修改 amsi.dll 内存保护",
+      "description": "进程针对 amsi.dll 调用 NtProtectVirtualMemory 修改内存属性，通常用于内存修补 AMSI。"
+    },
+    "SV.Hook.Evasion.EtwTraceControlStop": {
+      "title": "非系统进程调用 ControlTraceW 或 StopTraceW",
+      "description": "非系统调用方调用 ControlTraceW 或 StopTraceW 试图停止或更改 Windows ETW 追踪会话。"
+    },
+    "SV.Hook.Recovery.VssShadowDelete": {
+      "title": "钩子捕获卷影副本删除接口调用",
+      "description": "用户态钩子检测到进程通过 VSS 接口直接请求删除卷影副本。"
+    },
+    "SV.Hook.Recovery.UsnJournalDelete": {
+      "title": "通过 NtFsControlFile 请求删除 NTFS USN 日志",
+      "description": "进程调用 NtFsControlFile 并传入 FSCTL_DELETE_USN_JOURNAL 以清除 NTFS 变更日志。"
+    },
+    "SV.Hook.Recovery.DirectVolumeIoControl": {
+      "title": "非系统进程发起原始磁盘锁定或卷卸载 IOCTL",
+      "description": "非系统调用方通过 NtDeviceIoControlFile 发出原始磁盘锁定、卷卸载或引导扇区控制请求。"
+    },
+    "SV.Hook.Creds.DumpSignal": {
+      "title": "钩子捕获凭据转储行为信号",
+      "description": "用户态钩子检测到针对 LSASS 或 SAM 机密的高置信度凭据转储行为。"
+    },
+    "SV.Hook.Creds.LsassMemoryAccess": {
+      "title": "针对 LSASS 的进程打开、内存读取或 MiniDump 调用",
+      "description": "进程调用 NtOpenProcess、NtReadVirtualMemory 或 MiniDumpWriteDump 直接访问 LSASS 内存。"
+    },
+    "SV.Hook.Creds.SamSecurityHiveOpen": {
+      "title": "非系统进程直接打开 SAM/SECURITY 注册表句柄",
+      "description": "非系统调用方通过 NtOpenKey 或 RegOpenKeyExW 直接请求打开 SAM、SECURITY 或 LSA Secrets 敏感注册表项。"
+    },
+    "SV.Hook.Creds.SeDebugPrivilegeEnable": {
+      "title": "非系统进程启用 SeDebugPrivilege 等高危特权",
+      "description": "非系统进程通过 NtAdjustPrivilegesToken 为自身令牌启用了 SeDebugPrivilege、SeTcbPrivilege 或 SeLoadDriverPrivilege。"
+    },
+    "SV.Hook.Creds.ChromiumAbeAttempt": {
+      "title": "钩子拦截 Chromium 应用绑定加密（ABE）凭据请求",
+      "description": "用户态钩子捕获到针对 Chromium App-Bound Encryption 密钥的提权 COM IElevator 解密请求。"
+    },
+    "SV.Hook.Creds.DpapiDecryptBurst": {
+      "title": "非系统进程高频调用 DPAPI/CNG 凭据解密",
+      "description": "非系统调用方在 30 秒内调用 CryptUnprotectData、NCryptDecrypt 或 NCryptUnprotectSecret 至少 15 次。"
+    },
+    "SV.Hook.Creds.VaultEnumApi": {
+      "title": "非系统进程通过 API 枚举凭据管理器或保管库",
+      "description": "非浏览器、非系统进程调用 CredEnumerateW、VaultEnumerateItems、VaultGetItem 或 CredReadDomainCredentialsW 读取已存凭据。"
+    },
+    "SV.Hook.Creds.BrowserStoreOpenApi": {
+      "title": "非所属进程通过 NtCreateFile 打开浏览器凭据库",
+      "description": "用户态文件钩子发现非所属浏览器进程直接打开 Chrome、Edge、Brave、Opera 或 Firefox 的凭据文件。"
+    },
+    "SV.Hook.Creds.ClipboardHarvestBurst": {
+      "title": "进程高频轮询读取系统剪贴板数据",
+      "description": "非系统进程在 30 秒内调用 GetClipboardData 至少 10 次，存在窃取复制密码或地址的风险。"
+    },
+    "SV.Hook.Input.KeyloggerSignal": {
+      "title": "钩子捕获全局键盘或输入监听钩子",
+      "description": "用户态钩子检测到进程安装了系统级 WH_KEYBOARD_LL 或 WH_MOUSE_LL 全局输入监听钩子。"
+    },
+    "SV.Hook.Input.AnsiKeyloggerHook": {
+      "title": "通过 ANSI 接口 SetWindowsHookExA 安装全局键盘钩子",
+      "description": "进程调用较旧的 ANSI 接口 SetWindowsHookExA 安装全局键盘或日志记录钩子。"
+    },
+    "SV.Hook.Input.AsyncKeyStateBurst": {
+      "title": "高频轮询 GetAsyncKeyState 采集按键状态",
+      "description": "非系统进程在 10 秒内高频调用 GetAsyncKeyState 至少 50 次，符合轮询型键盘记录器特征。"
+    },
+    "SV.Hook.Input.ScreenCaptureBurst": {
+      "title": "进程高频调用 BitBlt 连续截取桌面画面",
+      "description": "非系统进程在 30 秒内通过 BitBlt 连续截屏至少 8 次，存在后台监控屏幕行为。"
+    },
+    "SV.Hook.Input.ClipboardHijackSet": {
+      "title": "剪贴板读取后立即覆写（疑似地址替换木马）",
+      "description": "非系统进程读取剪贴板内容后在 5 秒内立即调用 SetClipboardData 覆写，符合加密货币地址劫持特征。"
+    },
+    "SV.Hook.Inject.UnbackedSensitiveCall": {
+      "title": "无磁盘映射内存发起远程注入类 API 调用",
+      "description": "未映射可执行内存区域直接调用了远程内存写入、节映射、远程线程、APC 或线程上下文修改接口。"
+    },
+    "SV.Hook.Inject.VehHardwareBreakpoint": {
+      "title": "注册 VEH 异常处理并配置硬件断点（DR0-DR3）",
+      "description": "进程注册向量化异常处理程序并设置线程硬件调试寄存器，常用于无补丁绕过 AMSI/ETW 或隐蔽劫持控制流。"
+    },
+    "SV.Hook.Inject.NtContinueRedirect": {
+      "title": "通过 NtContinue/NtContinueEx 劫持执行上下文",
+      "description": "无映射内存调用方通过 NtContinue/NtContinueEx 跳转执行流或绕过常规调用栈检测。"
+    },
+    "SV.Hook.Inject.FiberShellcodeExec": {
+      "title": "利用 Windows 纤程（Fiber）执行无映射内存载荷",
+      "description": "进程将线程转换为纤程并调用 CreateFiber/SwitchToFiber 跳转至无映射动态内存执行。"
+    },
+    "SV.Hook.Inject.TransactedHollowing": {
+      "title": "NTFS 事务创建镜像节并回滚（进程分身模式）",
+      "description": "进程创建 NTFS 事务并映射镜像节后回滚事务，符合 Process Doppelganging 无落盘加载手法。"
+    },
+    "SV.Hook.Inject.RemoteSectionMap": {
+      "title": "非系统进程向远程进程映射可执行内存节",
+      "description": "非系统进程通过 NtMapViewOfSection/NtMapViewOfSectionEx 向目标进程映射共享内存节。"
+    },
+    "SV.Hook.Inject.ProcessDebugAttach": {
+      "title": "非系统进程调用 NtDebugActiveProcess 附加远程进程",
+      "description": "非系统进程对其他进程调用 NtDebugActiveProcess，可能用于调试对象注入或内存窃取。"
+    },
+    "SV.Hook.PrivEsc.TokenImpersonation": {
+      "title": "非系统进程调用令牌模拟或复制接口",
+      "description": "非系统调用方调用 ImpersonateLoggedOnUser、SetThreadToken 或 DuplicateTokenEx 试图窃取或模拟高权限安全上下文。"
+    },
+    "SV.Hook.PrivEsc.NamedPipeImpersonate": {
+      "title": "非系统进程调用命名管道客户端令牌模拟",
+      "description": "非系统进程调用 ImpersonateNamedPipeClient，该接口是 Potato 等命名管道提权的核心原语。"
+    },
+    "SV.Hook.PrivEsc.CreateProcessAsUser": {
+      "title": "非系统进程使用替代令牌启动子进程",
+      "description": "非系统进程调用 CreateProcessAsUserW、CreateProcessWithTokenW 或 CreateProcessWithLogonW 以其他身份启动进程。"
+    },
+    "SV.Hook.PrivEsc.NtLoadDriver": {
+      "title": "直接调用 NtLoadDriver 加载内核驱动",
+      "description": "进程绕过常规服务控制管理器直接调用 NtLoadDriver 加载内核驱动，常见于 BYOVD 提权或 Rootkit。"
+    },
+    "SV.Hook.PrivEsc.NtUnloadDriver": {
+      "title": "非系统进程调用 NtUnloadDriver 试图卸载内核驱动",
+      "description": "非系统进程直接调用 NtUnloadDriver，常用于卸载安全产品微过滤驱动或防御内核模块。"
+    },
+    "SV.Hook.PrivEsc.NetUserAdminAdd": {
+      "title": "通过 NetApi32 创建本地账户或加入管理组",
+      "description": "进程调用 NetUserAdd 或 NetLocalGroupAddMembers 创建新本地用户或将用户加入管理员组。"
+    },
+    "SV.Hook.Service.AnsiCreateModify": {
+      "title": "通过旧版 ANSI 接口创建或修改 Windows 服务",
+      "description": "进程调用 CreateServiceA 或 ChangeServiceConfigA 创建或变更 Windows 服务配置。"
+    },
+    "SV.Hook.Service.WideCreateModify": {
+      "title": "非系统进程通过 CreateServiceW 注册可疑路径服务",
+      "description": "非系统进程调用 CreateServiceW 或 ChangeServiceConfigW 将服务指向用户目录、临时目录或命令解释器。"
+    },
+    "SV.Hook.Service.DeleteServiceApi": {
+      "title": "非系统进程调用 DeleteService 删除 Windows 服务",
+      "description": "非系统进程调用 DeleteService 删除现有 Windows 服务，常用于清除安全或备份服务。"
+    },
+    "SV.Hook.Service.SuspiciousNamedPipe": {
+      "title": "钩子捕获疑似 C2 或横向移动命名管道",
+      "description": "非系统进程创建或连接了匹配常见后渗透框架或 SMB 远控信标命名模式的命名管道。"
+    },
+    "SV.Hook.Service.ComElevatedMoniker": {
+      "title": "调用提权 COM 名字对象或高危 DCOM CLSID",
+      "description": "非系统进程通过 CoGetObject 或 CoCreateInstanceEx 激活提权 COM 名字对象或远程执行 CLSID。"
+    },
+    "SV.Hook.Service.InProcessWmiExec": {
+      "title": "进程内通过 WbemExecMethod 直接执行 WMI 方法",
+      "description": "非系统进程绕过 wmic.exe 直接通过 COM 调用 WbemExecMethod 执行进程创建或系统操作。"
+    },
+    "SV.Hook.Network.StratumJsonRpc": {
+      "title": "套接字发送钩子捕获 Stratum JSON-RPC 挖矿流量",
+      "description": "套接字发送钩子检测到包含 mining.subscribe/authorize/submit 等 Stratum 挖矿协议通信。"
+    },
+    "SV.Hook.Network.SmbAdminShareMount": {
+      "title": "通过 WNetAddConnection2W 连接 SMB 管理共享",
+      "description": "进程调用 WNetAddConnection2W 挂载远程主机的 ADMIN$、C$ 或 IPC$ 管理共享。"
+    },
+    "SV.Hook.Network.LanConnectBurst": {
+      "title": "套接字向 5 个以上内网横向端口发起爆发连接",
+      "description": "进程在 60 秒内通过套接字连接至少 5 个不同 RFC1918 内网主机的 135/139/445/3389 端口。"
+    },
+    "SV.Hook.Network.AnsiHttpDownload": {
+      "title": "通过旧版 ANSI WinINet 或 URLDownloadToFileA 下载通信",
+      "description": "非系统进程调用 ANSI 版 WinINet 或 URLDownloadToFileA 接口，常见于精简型原生下载器与 Shellcode 加载器。"
+    },
+    "SV.Hook.Network.UrlDownloadToFile": {
+      "title": "通过 URLDownloadToFileW 向临时或用户目录直接下载文件",
+      "description": "非系统进程调用 URLDownloadToFileW 将远程文件直接下载保存到 Temp、AppData 或 Public 目录。"
+    },
+    "SV.Hook.Network.WebSocketOrQuicUnbacked": {
+      "title": "无映射内存通过 WebSocket 或 QUIC 发送数据",
+      "description": "无映射可执行内存调用 WinHTTP WebSocket 或 MsQuic 流发送数据，常用于现代隐蔽 C2 通信。"
+    },
+    "SV.Hook.Ransomware.CryptoEncryptBurst": {
+      "title": "非系统进程高频调用对称加密 API",
+      "description": "非系统进程在 30 秒内调用 BCryptEncrypt 或 CryptEncrypt 至少 100 次。"
+    },
+    "SV.Hook.Ransomware.RestartManagerShutdown": {
+      "title": "调用 Restart Manager 关闭占用文件的进程",
+      "description": "进程启动 Windows Restart Manager 会话并在 30 秒内调用 RmShutdown 强行关闭占用文档或数据库的进程。"
+    },
+    "SV.Hook.Ransomware.HiddenSystemFileAttr": {
+      "title": "通过 SetFileAttributesW 为落盘文件设置隐藏和系统属性",
+      "description": "非系统进程调用 SetFileAttributesW 为 Temp、AppData 或 Public 目录下的文件同时附加隐藏和系统属性。"
+    },
+    "SV.Hook.Ransomware.DeleteFileBurstApi": {
+      "title": "通过文件删除 API 在 30 秒内批量删除大量文件",
+      "description": "非系统进程在 30 秒内调用 DeleteFileW 或 NtDeleteFile 针对 20 个以上不同用户路径执行删除。"
+    },
+    "SV.Hook.Office.SuspiciousDllLoad": {
+      "title": "办公软件进程动态加载脚本、CLR 或网络下载 DLL",
+      "description": "Office 进程通过 LdrLoadDll 或 LoadLibrary 加载了脚本引擎、.NET CLR 或网络下载组件（如 vbscript.dll、mscoree.dll、urlmon.dll）。"
+    },
+    "SV.Hook.Script.AmsiMaliciousContentTag": {
+      "title": "AMSI 扫描钩子命中高危脚本或绕过内容标签",
+      "description": "AmsiScanBuffer 或 AmsiScanString 扫描的脚本文本命中了 AMSI 绕过、反射加载、下载执行链或凭据窃取特征标签。"
+    },
+    "SV.Hook.Script.UnmanagedClrHost": {
+      "title": "原生或无映射代码在进程内初始化 .NET CLR 运行时",
+      "description": "原生或无映射内存调用方通过 CLRCreateInstance 等接口拉起 .NET CLR，用于内存加载托管载荷。"
+    },
+    "SV.Hook.Script.InProcessActiveScript": {
+      "title": "进程内 VBScript/JScript 引擎执行动态脚本文本",
+      "description": "非系统进程通过 ActiveScriptParseText 或 JsRunScript 在进程内直接解析执行动态脚本。"
+    },
+    "SV.Hook.Script.UnbackedDecompress": {
+      "title": "无映射内存调用 RtlDecompressBuffer 在内存中解压载荷",
+      "description": "无映射可执行内存调用 RtlDecompressBuffer/RtlDecompressBufferEx 进行内存解包，常见于多阶段加载器。"
+    },
+    "SV.Hook.Observe.AntiVmRootDevice": {
+      "title": "钩子观测到设备环境检测",
+      "description": "用户态钩子观测到进程查询与虚拟化设备或固件相关的路径。"
+    },
+    "SV.Hook.Observe.KnownDllsNtdllOpen": {
+      "title": "钩子观测到打开 KnownDlls\\ntdll.dll 节对象",
+      "description": "用户态钩子观测到进程打开 \\KnownDlls\\ntdll.dll 节对象，可能用于检查或后续脱钩。"
+    },
+    "SV.Hook.Observe.RwToRxUnpack": {
+      "title": "钩子观测到内存页由可写转为可执行",
+      "description": "用户态钩子观测到进程将内存页属性从可写切换为可执行（常见于 JIT 编译器或脱壳器）。"
+    },
+    "SV.Hook.Observe.DotNetInMemoryAssembly": {
+      "title": "钩子观测到内存中加载 .NET 托管程序集",
+      "description": "用户态钩子观测到进程从内存字节数组加载 .NET 程序集。"
+    },
+    "SV.Hook.Observe.RogueRootCertInstall": {
+      "title": "钩子观测到添加受信任根证书请求",
+      "description": "用户态钩子观测到进程尝试向 Windows 根证书存储区写入证书。"
+    },
+    "SV.Hook.Observe.ComWmiLateralOrExec": {
+      "title": "钩子观测到 COM 或 WMI 执行接口调用",
+      "description": "用户态钩子观测到进程发起 COM 或 WMI 管理执行接口调用。"
+    },
+    "SV.Hook.Observe.ComTaskScheduler": {
+      "title": "钩子观测到计划任务 COM 接口操作",
+      "description": "用户态钩子观测到进程调用计划任务服务的 COM 接口。"
+    },
+    "SV.Hook.Observe.ScreenCapture": {
+      "title": "钩子观测到单次桌面屏幕截取",
+      "description": "用户态钩子观测到进程执行了桌面图像抓取操作。"
+    },
+    "SV.Hook.Observe.DirectSyscall": {
+      "title": "插桩监控观测到直接系统调用",
+      "description": "系统调用监控观测到来自 ntdll/win32u 之外的直接 syscall 指令（Go 程序或自定义存根常见）。"
+    },
+    "SV.Hook.Observe.IndirectSyscall": {
+      "title": "插桩监控观测到间接系统调用跳转",
+      "description": "系统调用监控观测到外部代码直接跳转至 ntdll 系统调用指令的间接调用。"
+    },
+    "SV.Hook.Observe.AgentPipeProbed": {
+      "title": "钩子观测到探测监控资源路径或管道",
+      "description": "用户态钩子观测到进程查询了与遥测基础设施相关的路径或命名管道。"
+    },
+    "SV.Hook.Observe.CircuitBreakerTripped": {
+      "title": "进程内钩子限流熔断器触发",
+      "description": "单进程高频 API 调用触发了钩子限流保护熔断，避免性能过载。"
+    },
+    "SV.Chain.Stealer.ChromeCredDpapi": {
+      "title": "Chromium 浏览器凭据读取后调用 DPAPI 解密",
+      "description": "非所属进程读取 Chrome、Brave 或 Opera 凭据库并在 60 秒内调用 DPAPI/CNG 解密接口。"
+    },
+    "SV.Chain.Stealer.ChromeCredDpapiExfil": {
+      "title": "Chromium 凭据窃取完整链：读取、DPAPI 解密并网络外传",
+      "description": "非所属进程读取 Chrome/Brave/Opera 凭据、调用 DPAPI 解密并在 120 秒内通过网络外传。"
+    },
+    "SV.Chain.Stealer.EdgeCredDpapi": {
+      "title": "Microsoft Edge 凭据读取后调用 DPAPI 解密",
+      "description": "非 Edge 进程读取 Edge 密码库、Local State 或 Cookies 并在 60 秒内调用 DPAPI 解密。"
+    },
+    "SV.Chain.Stealer.EdgeCredDpapiExfil": {
+      "title": "Edge 凭据窃取完整链：读取、DPAPI 解密并外传",
+      "description": "非 Edge 进程读取 Edge 凭据、调用 DPAPI 解密并在 120 秒内发起外部网络传输。"
+    },
+    "SV.Chain.Stealer.FirefoxNssOrExfil": {
+      "title": "Firefox 凭据读取后调用 NSS 解密或网络外传",
+      "description": "非 Firefox 进程读取 logins.json 或 key4.db 并在 60 秒内调用 PK11_Decrypt 或网络发送接口。"
+    },
+    "SV.Chain.Stealer.ChromiumAbeThenExfil": {
+      "title": "Chromium ABE 凭据解密绕过后立即网络外传",
+      "description": "进程触发 Chromium 应用绑定加密（ABE）访问信号并在 120 秒内向外部发送数据。"
+    },
+    "SV.Chain.Stealer.EtwBrowserCredExfil": {
+      "title": "纯内核 ETW 链：非所属进程读取浏览器凭据后外联外部网络",
+      "description": "不依赖用户态钩子，非所属进程读取浏览器密码/Cookie 文件并在 120 秒内发起外部网络连接。"
+    },
+    "SV.Chain.Stealer.EtwBrowserCredArchive": {
+      "title": "纯内核 ETW 链：读取浏览器凭据后在用户目录打包归档",
+      "description": "非所属进程读取浏览器凭据文件并在 120 秒内于 Temp 或 AppData 创建压缩归档。"
+    },
+    "SV.Chain.Stealer.EtwWalletExfil": {
+      "title": "纯内核 ETW 链：读取加密货币钱包文件后外联外部网络",
+      "description": "进程读取桌面加密货币钱包数据并在 120 秒内建立外部网络连接。"
+    },
+    "SV.Chain.Stealer.EtwChatTokenExfil": {
+      "title": "纯内核 ETW 链：读取聊天软件会话令牌后外联外部网络",
+      "description": "非所属进程读取 Discord 或 Telegram 令牌存储并在 120 秒内建立外部网络连接。"
+    },
+    "SV.Chain.Stealer.VaultOrCredManagerExfil": {
+      "title": "枚举 Windows 凭据管理器/保管库后立即打包或外传",
+      "description": "非浏览器非系统进程枚举凭据管理器或保管库并在 60 秒内发送外联数据或生成归档文件。"
+    },
+    "SV.Chain.Stealer.WalletArchiveStaging": {
+      "title": "读取加密货币钱包文件后创建压缩包暂存",
+      "description": "进程读取加密货币钱包数据并在 120 秒内创建压缩归档文件准备外传。"
+    },
+    "SV.Chain.Stealer.DiscordTokenApiExfil": {
+      "title": "非 Discord 进程读取令牌存储后发起网络发送 API",
+      "description": "非 Discord 进程读取 Discord leveldb 令牌数据并在 60 秒内调用 HTTP 或套接字发送接口。"
+    },
+    "SV.Chain.Stealer.SshAwsKubeKeyExfil": {
+      "title": "非命令行工具读取 SSH/AWS/Kubernetes 私钥并外传",
+      "description": "非 SSH/Git/云 CLI 进程读取私钥或云凭据文件并在 120 秒内向外部发送数据。"
+    },
+    "SV.Chain.Stealer.DpapiMasterKeyExfil": {
+      "title": "读取用户 DPAPI 主密钥目录后打包或网络外传",
+      "description": "非系统进程读取 AppData\\Roaming\\Microsoft\\Protect 下的 DPAPI 主密钥文件并在 120 秒内打包或外传。"
+    },
+    "SV.Chain.Stealer.BrowserCopyThenExfil": {
+      "title": "读取浏览器数据库并复制至临时目录后外传",
+      "description": "非所属进程读取浏览器凭据库、向 Temp 写入临时副本并在 120 秒内发起外部网络传输。"
+    },
+    "SV.Chain.Stealer.BrowserCredFileAccess": {
+      "title": "非所属进程读取浏览器凭据数据库",
+      "description": "非标准所属浏览器进程读取了 Chrome、Edge、Brave、Opera 或 Firefox 的密码与密钥存储文件。"
+    },
+    "SV.Chain.Stealer.DpapiArchiveExfil": {
+      "title": "凭据读取、DPAPI 解密、打包归档及外传序列",
+      "description": "非系统进程依次执行凭据库读取、DPAPI 解密、Temp/AppData 压缩打包与外部网络传输。"
+    },
+    "SV.Chain.Stealer.ClipboardBurstExfil": {
+      "title": "读取剪贴板数据后通过网络发送",
+      "description": "非系统进程调用 GetClipboardData 读取剪贴板并在 60 秒内发起网络发送。"
+    },
+    "SV.Chain.Stealer.ScriptVaultReadStage": {
+      "title": "脚本解释器读取用户凭据目录并在临时目录写入暂存文件",
+      "description": "PowerShell/WScript/CMD 读取用户凭据目录并在 60 秒内向临时目录写入暂存文件。"
+    },
+    "SV.Chain.Creds.LsassMiniDumpWrite": {
+      "title": "LSASS 内存转储 API 调用后在磁盘生成转储文件",
+      "description": "进程针对 LSASS 调用 MiniDumpWriteDump 或读取内存，并在 30 秒内向 Temp/Public 写入转储文件。"
+    },
+    "SV.Chain.Creds.LsassDumpWithEvasion": {
+      "title": "防御篡改后紧接访问或转储 LSASS 内存",
+      "description": "进程触发 AMSI/ETW/钩子篡改信号后，在 60 秒内请求访问或转储 LSASS 内存。"
+    },
+    "SV.Chain.Creds.SamHiveReadThenExfil": {
+      "title": "读取 SAM/SECURITY 配置单元后发起网络外传",
+      "description": "非系统进程读取 SAM、SYSTEM 或 SECURITY 配置单元并在 120 秒内向外部发送数据。"
+    },
+    "SV.Chain.Creds.EtwProcessAccessLsassDump": {
+      "title": "内核 ETW 链：访问 LSASS 进程后在磁盘写出转储文件",
+      "description": "内核 ETW 观测到进程高权限访问 lsass.exe 并在 30 秒内向磁盘写入 .dmp 或临时文件。"
+    },
+    "SV.Chain.Creds.ComsvcsMiniDump": {
+      "title": "通过 rundll32 调用 comsvcs.dll MiniDump 转储 LSASS",
+      "description": "rundll32.exe 使用 comsvcs.dll MiniDump 或序号 #24 参数启动，用于转储 LSASS 进程内存。"
+    },
+    "SV.Chain.Creds.RegSaveSamSystem": {
+      "title": "通过 reg.exe 导出 SAM、SYSTEM 或 SECURITY 注册表配置单元",
+      "description": "reg.exe 使用 save 参数导出 HKLM\\SAM、HKLM\\SYSTEM 或 HKLM\\SECURITY 凭据数据库。"
+    },
+    "SV.Chain.Creds.NtdsUtilIfm": {
+      "title": "通过 ntdsutil IFM 导出活动目录 NTDS 数据库",
+      "description": "ntdsutil.exe 使用 create full / ifm 参数启动以导出域控制器 NTDS.dit 凭据库。"
+    },
+    "SV.Chain.Creds.ShadowSymlinkSamCopy": {
+      "title": "通过卷影副本路径复制锁定中的 SAM/SYSTEM 文件",
+      "description": "进程引用 HarddiskVolumeShadowCopy 路径试图绕过文件锁复制 SAM、SYSTEM 或 NTDS.dit。"
+    },
+    "SV.Chain.Ransomware.VssDeleteThenRename": {
+      "title": "删除卷影副本后批量修改用户文档扩展名",
+      "description": "进程或其子进程执行卷影删除命令后，在 5 分钟内将用户文档重命名为异常新扩展名。"
+    },
+    "SV.Chain.Ransomware.VssApiThenDocEncrypt": {
+      "title": "VSS 删除、对称加密与用户文档覆写攻击链",
+      "description": "同一进程依次触发卷影删除、对称加密 API 并覆写用户文档，构成确定性勒索加密链。"
+    },
+    "SV.Chain.Ransomware.CryptoApiThenDocRename": {
+      "title": "非系统进程调用加密 API 后连续篡改 5 个用户文档后缀",
+      "description": "非系统进程调用对称加密 API 后，在 2 分钟内将 5 个不同用户文档重命名为新的非良性扩展名。"
+    },
+    "SV.Chain.Ransomware.UsnDeleteThenRename": {
+      "title": "删除 NTFS USN 变更日志后修改用户文档扩展名",
+      "description": "进程调用 NtFsControlFile 删除 USN 日志后，在 3 分钟内重命名用户文档并修改扩展名。"
+    },
+    "SV.Chain.Ransomware.RecoveryWipeAndNote": {
+      "title": "破坏系统恢复机制后在用户目录投放勒索信",
+      "description": "进程清除卷影副本或禁用启动恢复后，在 5 分钟内于用户目录创建勒索解密说明文件。"
+    },
+    "SV.Chain.Ransomware.StopServiceThenEncrypt": {
+      "title": "停止数据库或备份服务后修改/加密用户文档",
+      "description": "进程停止 SQL、备份或卷影服务后，在 3 分钟内批量修改或重命名用户文档。"
+    },
+    "SV.Chain.Ransomware.CryptoApiThenDocDelete": {
+      "title": "调用加密 API 后连续删除 5 个用户文档（加密拷贝删除模式）",
+      "description": "非系统进程调用对称加密 API 后在 2 分钟内删除 5 个不同用户文档，符合创建密文并删除原件模式。"
+    },
+    "SV.Chain.Ransomware.RestartManagerOverwrite": {
+      "title": "Restart Manager 关闭占用进程后覆写 5 个用户文档",
+      "description": "进程调用 RmShutdown 释放文件锁后，在 2 分钟内连续覆写至少 5 个用户文档。"
+    },
+    "SV.Chain.Ransomware.NoteAndToolLockout": {
+      "title": "投放勒索说明并同步禁用任务管理器或注册表编辑器",
+      "description": "进程在用户目录创建勒索信的同时通过策略键禁用任务管理器或注册表编辑器。"
+    },
+    "SV.Chain.Ransomware.ArchiveEncryptDelete": {
+      "title": "命令行加密压缩工具运行后批量删除用户文档",
+      "description": "命令行压缩工具携带加密参数（-p/-hp）运行后，在 2 分钟内删除用户文档，符合工具型勒索手法。"
+    },
+    "SV.Chain.Inject.PsEncodedThenInject": {
+      "title": "编码 PowerShell 执行后发起远程进程注入",
+      "description": "PowerShell 以编码或隐藏参数启动并在 2 分钟内执行跨进程内存写入或远程线程注入。"
+    },
+    "SV.Chain.Inject.DotNetReflectiveRemote": {
+      "title": "托管 CLR 加载后串联远程内存写入与线程执行",
+      "description": "进程在内存中初始化 CLR 运行时后，依次对远程进程写入内存并创建远程线程/APC。"
+    },
+    "SV.Chain.Inject.HollowingChain": {
+      "title": "完整进程镂空 API 链：创建、卸载节/远程写入 PE 并恢复执行",
+      "description": "进程创建挂起子进程、卸载原映射节或写入远程 PE 后调用 NtResumeThread 恢复执行。"
+    },
+    "SV.Chain.Inject.DirectSyscallRemoteWrite": {
+      "title": "直接或间接系统调用绕过后执行远程内存注入",
+      "description": "进程触发直接/间接系统调用绕过信号并在 60 秒内执行跨进程内存写入或节映射。"
+    },
+    "SV.Chain.Inject.PoolPartyChain": {
+      "title": "跨进程写入内存后实施 PoolParty 线程池注入",
+      "description": "进程向远程进程写入载荷内存并在 60 秒内触发 PoolParty 远程线程池注入信号。"
+    },
+    "SV.Chain.Inject.VehBpThenInjectOrBypass": {
+      "title": "配置 VEH 硬件断点后加载托管脚本或实施远程注入",
+      "description": "进程注册 VEH 硬件断点后在 60 秒内执行无文件 CLR/脚本加载或跨进程注入。"
+    },
+    "SV.Chain.Inject.EtwThreadContextHijack": {
+      "title": "内核 ETW 链：高权限访问远程进程并篡改其线程上下文",
+      "description": "内核 ETW 捕获进程打开远程进程句柄并在 30 秒内修改目标进程线程上下文。"
+    },
+    "SV.Chain.Inject.AmsiPatchThenScriptExec": {
+      "title": "篡改 AMSI 后紧接执行脚本或托管程序集",
+      "description": "进程触发 AMSI 篡改后在 60 秒内运行脚本或加载内存 .NET 程序集。"
+    },
+    "SV.Chain.Inject.ScriptHostDropAndExec": {
+      "title": "传统脚本宿主在 Temp/AppData 释放可执行文件并启动",
+      "description": "WScript、CScript 或 MSHTA 向 Temp/AppData 写入可执行文件并在 5 分钟内直接拉起该文件。"
+    },
+    "SV.Chain.Inject.UrlDownloadDropExec": {
+      "title": "通过 URLDownloadToFile 下载载荷后立即派生执行",
+      "description": "进程通过 URLDownloadToFile 下载文件并在 2 分钟内从 Temp/AppData/Public 目录启动新进程。"
+    },
+    "SV.Chain.Inject.UnbackedAllocRemoteThread": {
+      "title": "内存由可写转可执行后创建远程线程或 APC",
+      "description": "进程触发内存页 RW->RX 脱壳转换并在 60 秒内向其他进程发起远程线程或 APC 执行。"
+    },
+    "SV.Chain.Inject.EtwBypassThenDotNet": {
+      "title": "修补 ETW 追踪后紧接在内存中加载 .NET 程序集",
+      "description": "进程触发 ETW 修补信号后在 60 秒内从内存加载无盘 .NET 托管程序集。"
+    },
+    "SV.Chain.Dropper.OfficeScriptTempDrop": {
+      "title": "办公软件或 PDF 阅读器派生脚本解释器并向 Temp 投递载荷",
+      "description": "Office 或 PDF 阅读器拉起脚本解释器，随后在 2 分钟内向 Temp/AppData 写入脚本或可执行文件。"
+    },
+    "SV.Chain.Dropper.BrowserScriptPersist": {
+      "title": "浏览器或聊天软件派生脚本解释器并写入持久化启动项",
+      "description": "浏览器或聊天客户端拉起脚本解释器，随后在 2 分钟内向启动项注册表写入持久化配置。"
+    },
+    "SV.Chain.Dropper.OfficeLolBinDownload": {
+      "title": "办公软件或 PDF 阅读器派生带远程下载链接的系统工具",
+      "description": "Office 或 PDF 阅读器拉起 mshta、certutil、curl、bitsadmin 或 PowerShell 访问远程下载 URL。"
+    },
+    "SV.Chain.Dropper.ObfuscatedPsDownloadDrop": {
+      "title": "混淆 PowerShell 外联下载并释放可执行载荷",
+      "description": "PowerShell 以编码/隐藏/绕过策略启动后连接外部网络，并在 Temp/AppData 释放可执行文件或脚本。"
+    },
+    "SV.Chain.Dropper.LnkRemovableWmiWorm": {
+      "title": "移动介质快捷方式触发脚本/WMI 执行并植入持久化",
+      "description": "来自可移动驱动器的快捷方式或脚本拉起 WMI/命令宿主，随后投放载荷或写入持久化。"
+    },
+    "SV.Chain.Dropper.ArchiveExtractScriptExec": {
+      "title": "压缩包解压脚本/快捷方式至 Temp 后立即拉起脚本解释器",
+      "description": "压缩工具将脚本或 .lnk 解压到临时目录后，2 分钟内有脚本解释器启动执行该临时脚本。"
+    },
+    "SV.Chain.Dropper.MshtaDropPersist": {
+      "title": "MSHTA 执行远程/内联脚本后植入持久化",
+      "description": "mshta.exe 运行远程链接或内联脚本，并在 2 分钟内由其进程树写入注册表启动项或计划任务。"
+    },
+    "SV.Chain.Dropper.BitsDownloadExec": {
+      "title": "BITS 后台传输下载载荷并触发执行",
+      "description": "BITS 传输任务将远程载荷下载至本地并在 3 分钟内通过通知命令或子进程拉起执行。"
+    },
+    "SV.Chain.Dropper.PowerShellDropAndExec": {
+      "title": "PowerShell 向 Temp/AppData 写入可执行文件并启动",
+      "description": "PowerShell 在 Temp 或 AppData 目录生成可执行文件并在 5 分钟内直接运行该文件。"
+    },
+    "SV.Chain.Dropper.ArchiveChildTempScript": {
+      "title": "脚本宿主引用压缩包并派生子 Shell 在 Temp 写出脚本",
+      "description": "脚本宿主引用压缩包后派生子命令行并在 2 分钟内向 Temp 目录写入脚本文件。"
+    },
+    "SV.Chain.Dropper.TempScriptThenTask": {
+      "title": "临时目录释放脚本后注册计划任务",
+      "description": "进程在 Temp/AppData/Public 写入脚本后，2 分钟内通过 schtasks 或计划任务事件注册持久化任务。"
+    },
+    "SV.Chain.Dropper.BrowserDownloadScript": {
+      "title": "浏览器下载脚本或镜像后立即启动脚本解释器",
+      "description": "浏览器在 Downloads 目录保存脚本/HTA/LNK/ISO 文件后，2 分钟内触发了脚本解释器执行。"
+    },
+    "SV.Chain.Dropper.OfficeMacroPersist": {
+      "title": "办公软件加载脚本模块后写入持久化注册表键",
+      "description": "Office 进程加载脚本或 VBA 相关 DLL 后，2 分钟内写入启动项或 Office 加载项持久化键。"
+    },
+    "SV.Chain.Dropper.DllDropAndRundll32": {
+      "title": "在用户目录释放 DLL 后由 rundll32 或 regsvr32 加载执行",
+      "description": "进程在 Temp/AppData/Public 释放 DLL 后，2 分钟内调用 rundll32.exe 或 regsvr32.exe 执行该目录载荷。"
+    },
+    "SV.Chain.PrivEsc.MsSettingsFodhelper": {
+      "title": "劫持 ms-settings 注册表后启动 fodhelper/computerdefaults 自动提权",
+      "description": "进程篡改 HKCU ms-settings 打开命令或 DelegateExecute 后，60 秒内启动自动提权程序 fodhelper.exe 或 computerdefaults.exe。"
+    },
+    "SV.Chain.PrivEsc.EventvwrMscfileChain": {
+      "title": "劫持 mscfile/Folder 注册表后启动 eventvwr 或 sdclt 绕过 UAC",
+      "description": "进程篡改 HKCU mscfile/Folder shell 打开命令并在 60 秒内运行 eventvwr.exe 或 sdclt.exe。"
+    },
+    "SV.Chain.PrivEsc.TokenImpersonateSpawn": {
+      "title": "模拟令牌后立即使用替代令牌派生新进程",
+      "description": "非系统进程调用令牌模拟接口并在 30 秒内通过 CreateProcessAsUserW/CreateProcessWithTokenW 启动新进程。"
+    },
+    "SV.Chain.PrivEsc.ServiceBinPathAndStart": {
+      "title": "篡改服务 ImagePath 至可疑路径后立即启动服务",
+      "description": "进程将服务 ImagePath 修改为用户目录或命令行工具，并在 60 秒内启动该服务获取高权限执行。"
+    },
+    "SV.Chain.PrivEsc.AlwaysInstallElevatedMsi": {
+      "title": "开启 AlwaysInstallElevated 策略后启动 msiexec 提权",
+      "description": "进程写入 AlwaysInstallElevated=1 策略后在 2 分钟内调用 msiexec.exe 以 SYSTEM 权限执行安装包。"
+    },
+    "SV.Chain.PrivEsc.ByovdThenSecurityKill": {
+      "title": "加载内核驱动后卸载安全驱动或篡改监控代理",
+      "description": "进程加载内核驱动后在 2 分钟内调用 NtUnloadDriver 或触发防御/代理篡改（BYOVD 致盲模式）。"
+    },
+    "SV.Chain.Miner.StratumPortHighCpu": {
+      "title": "外部 Stratum 矿池连接并伴随持续高 CPU 占用",
+      "description": "进程连接外部 Stratum 矿池端口，并在 3 分钟内表现出持续 70% 以上的 CPU 占用。"
+    },
+    "SV.Chain.Miner.StratumRpcHighCpu": {
+      "title": "发送 Stratum JSON-RPC 挖矿协议并伴随持续高 CPU 占用",
+      "description": "进程通过套接字发送 Stratum JSON-RPC 协议并在 3 分钟内维持 70% 以上 CPU 占用。"
+    },
+    "SV.Chain.Miner.GpuComputeWithStratum": {
+      "title": "加载 GPU 计算库（OpenCL/CUDA）后连接外部矿池",
+      "description": "进程加载 opencl.dll 或 nvcuda.dll 后在 3 分钟内连接外部 Stratum 矿池，符合显卡挖矿特征。"
+    },
+    "SV.Chain.Miner.CliFlagsWithStratum": {
+      "title": "携带挖矿命令行参数并连接外部矿池",
+      "description": "进程携带显式挖矿参数启动并在 3 分钟内建立外部 Stratum 矿池连接。"
+    },
+    "SV.Chain.Miner.DropperExtremeCpu": {
+      "title": "用户临时目录释放的程序外联并持续维持极高 CPU 占用",
+      "description": "位于 Temp/AppData 的进程建立外部连接后连续出现 85% 以上极高 CPU 占用。"
+    },
+    "SV.Chain.Miner.DnsPoolThenHighCpu": {
+      "title": "解析矿池域名后出现持续高 CPU 占用",
+      "description": "进程通过 DNS 解析知名加密货币矿池域名，并在 3 分钟内维持 70% 以上高 CPU 负载。"
+    },
+    "SV.Chain.Worm.LanScanSmbDrop": {
+      "title": "扫描内网横向端口后向远程 SMB 管理共享投递文件",
+      "description": "进程探测内网 RFC1918 横向端口后，在 3 分钟内向远程 ADMIN$/C$/IPC$ 共享写入文件。"
+    },
+    "SV.Chain.Worm.SmbMountRemoteService": {
+      "title": "挂载 SMB 管理共享后紧接创建或启动远程服务",
+      "description": "进程通过 WNetAddConnection2W 连接 ADMIN$/C$/IPC$ 管理共享并在 2 分钟内创建或启动服务。"
+    },
+    "SV.Chain.Worm.WmiLateralSmbCopy": {
+      "title": "WMI 远程执行与 SMB 管理共享文件拷贝联动",
+      "description": "进程执行 WMI 远程命令并在 3 分钟内向远程 SMB 管理共享拷贝载荷文件。"
+    },
+    "SV.Chain.Worm.SelfReplicatePersist": {
+      "title": "跨卷复制可执行载荷并写入持久化启动项",
+      "description": "进程向非系统卷或移动驱动器（D:-Z:）复制可执行文件并在 2 分钟内写入登录持久化键。"
+    },
+    "SV.Chain.Worm.SmbDropRemoteTask": {
+      "title": "向远程 SMB 管理共享投放载荷后创建远程计划任务",
+      "description": "进程向远程 ADMIN$/C$ 共享写入文件后，在 3 分钟内执行远程计划任务创建命令。"
+    },
+    "SV.Chain.Worm.CredDumpThenSmbSpread": {
+      "title": "窃取 LSASS 凭据后立即发起内网 SMB 横向扩散",
+      "description": "进程访问或转储 LSASS 凭据后，在 5 分钟内挂载远程 SMB 管理共享或扫描内网横向端口。"
+    },
+    "SV.Chain.Backdoor.ReverseShellChain": {
+      "title": "命令行或编码 PowerShell 直接建立外部反弹连接",
+      "description": "cmd.exe 或编码 PowerShell 在 2 分钟内直接通过底层套接字连接外部主机，符合反弹 Shell 特征。"
+    },
+    "SV.Chain.Backdoor.PowerShellRawSocket": {
+      "title": "PowerShell 建立非 HTTP 原始套接字外部连接",
+      "description": "PowerShell 直接通过 WSAConnect/connect 向非 80/443/53 端口的外部主机发起原始 TCP 连接。"
+    },
+    "SV.Chain.Backdoor.EtwPatchThenPersist": {
+      "title": "篡改 ETW 或钩子后紧接植入持久化机制",
+      "description": "进程触发 ETW/钩子篡改信号后，在 2 分钟内写入注册表启动项、服务或计划任务实现持久驻留。"
+    },
+    "SV.Chain.Backdoor.UnbackedNetworkBeacon": {
+      "title": "无磁盘映射内存持续发起网络通信信标",
+      "description": "无映射可执行内存区域在 2 分钟内至少 3 次调用网络发送接口，符合内存驻留 C2 信标特征。"
+    },
+    "SV.Chain.Backdoor.GoExecThenTlsC2": {
+      "title": "Go 程序执行系统 Shell 命令并与 Go TLS/HTTP C2 通信联动",
+      "description": "Go 进程通过 GoExecCmdStart 拉起 Shell/LOLBin 并与 GoTlsConnWrite/GoHttpTransportRoundTrip 在 2 分钟内关联。"
+    },
+    "SV.Chain.Backdoor.KeyloggerThenExfil": {
+      "title": "安装全局键盘记录钩子后对外传输数据",
+      "description": "进程安装全局键盘监听钩子并在 2 分钟内向外部网络发送数据。"
+    },
+    "SV.Chain.Backdoor.DefenderDisableThenC2": {
+      "title": "禁用 Defender 或添加排除路径后外联外部主机",
+      "description": "进程执行添加 Defender 排除项或关闭实时保护的操作后，在 2 分钟内发起外部网络连接。"
+    },
+    "SV.Chain.Backdoor.WmiSubThenOutbound": {
+      "title": "注册 WMI 永久事件订阅并伴随外部网络通信",
+      "description": "进程创建 WMI 永久事件过滤器/消费者持久化订阅，并在 3 分钟内与外部主机通信。"
+    },
+    "SV.Host.Network.TelemetryMismatch": {
+      "title": "宿主机检测到访客隐瞒的网络外联",
+      "description": "宿主机网络监测捕获到访客 ETW 遥测未上报或不一致的外联流量。"
+    },
+    "SV.Host.Network.WfpIsolationBreach": {
+      "title": "宿主机 WFP 拦截隔离突破或隐蔽外传尝试",
+      "description": "宿主机 WFP 防火墙在宿主机边界拦截了隐蔽外传通道、DNS 隧道或网络隔离突破尝试。"
+    },
+    "SV.Host.Network.ImdsMetadataProbe": {
+      "title": "宿主机检测到云实例元数据地址（169.254.169.254）探测",
+      "description": "宿主机网络监测捕获到访问链路本地云元数据服务地址 169.254.169.254 的连接尝试。"
+    },
+    "SV.Host.Network.WfpLanScanBurst": {
+      "title": "宿主机 WFP 拦截横向内网扫描爆发",
+      "description": "宿主机 WFP 防火墙在 60 秒内阻断了对 5 个及以上不同 RFC1918 内网主机横向端口的连接扫描。"
+    },
+    "SV.Host.Network.UnattributedGuestEgress": {
+      "title": "宿主机捕获无访客进程归因的外部出站连接",
+      "description": "宿主机 VPN/WFP 桥接监测到未能关联到任何访客上报进程的外部网络连接。"
+    },
+    "SV.Host.Network.WfpBlockedBurst": {
+      "title": "宿主机 WFP 拦截密集的受阻出站连接爆发",
+      "description": "宿主机 WFP 防火墙拦截了面向多个目标端点的持续受阻出站连接爆发。"
+    },
+    "SV.Host.Agent.BinaryTampered": {
+      "title": "宿主机证实访客代理或钩子 DLL 文件遭到篡改",
+      "description": "宿主机完整性校验确认沙盒内 GuestAgent 或注入钩子 DLL 二进制文件遭到修改或破坏。"
+    },
+    "SV.Host.Agent.ServiceTampered": {
+      "title": "宿主机检测到访客代理服务被篡改或心跳异常中断",
+      "description": "宿主机监控发现访客代理服务配置遭到未授权修改或遥测心跳异常终止。"
+    },
+    "SV.Host.Agent.HookChannelTampered": {
+      "title": "宿主机检测到 API 钩子环形缓冲区或传输通道被破坏",
+      "description": "宿主机遥测接收端检测到用户态 API 钩子环形缓冲区或传输通道遭到篡改破坏。"
+    },
+    "SV.Host.Agent.EtwWatchdogTamper": {
+      "title": "宿主机看门狗证实访客内核 ETW 会话被强行中止",
+      "description": "宿主机看门狗确认沙盒内关键内核 ETW 遥测会话遭到强行停止或篡改。"
+    },
+    "SV.Host.Memory.UnmappedPePayload": {
+      "title": "宿主机从访客内存提取到未映射 PE 可执行载荷",
+      "description": "宿主机内存捕获机制从访客进程内存中提取出反射加载或无磁盘映射的 PE 可执行镜像。"
+    },
+    "SV.Host.Memory.Tier2DirectSyscallOrPeb": {
+      "title": "宿主机反汇编证实内存载荷含直接系统调用或 PEB 遍历",
+      "description": "宿主机二级静态反汇编在内存捕获载荷中检测到直接系统调用指令或 PEB 模块遍历逻辑。"
+    },
+    "SV.Host.Memory.Tier2ApiHashOrXorLoop": {
+      "title": "宿主机反汇编证实内存载荷含 API 哈希或异或解密循环",
+      "description": "宿主机二级静态反汇编在内存捕获样本中识别出 API 哈希解析、非零 XOR 解密循环或栈字符串构造。"
+    },
+    "SV.Host.Memory.HollowedImageMismatch": {
+      "title": "宿主机证实运行进程镜像与磁盘文件节区不一致（进程镂空）",
+      "description": "宿主机内存校验确认运行中进程的内存镜像代码节与其磁盘 PE 文件内容完全背离。"
+    },
+    "SV.Host.Memory.AmsiOrEtwBypassScript": {
+      "title": "宿主机静态分析证实捕获脚本包含 AMSI 或 ETW 绕过载荷",
+      "description": "宿主机对内存捕获脚本的静态分析确认存在明确的 AMSI 或 ETW 防护绕过代码。"
+    },
+    "SV.Host.Disk.HighEntropyBurst": {
+      "title": "宿主机离线磁盘差异检测到大量高熵值用户文件",
+      "description": "离线 VHDX 比对发现至少 10 个非压缩格式用户文件的香农熵值达到或超过 7.5，符合勒索加密特征。"
+    },
+    "SV.Host.Disk.DocumentHeaderLostBurst": {
+      "title": "宿主机离线磁盘差异检测到多个文档文件头被破坏",
+      "description": "离线 VHDX 比对证实至少 5 个用户文档在修改后丢失了原有文件魔数头。"
+    },
+    "SV.Host.Disk.MassDocDeletionDiff": {
+      "title": "宿主机离线磁盘差异证实大量用户文档被删除",
+      "description": "离线 VHDX 比对证实用户目录下至少有 20 个不同文档文件被永久删除。"
+    },
+    "SV.Host.Disk.RansomNoteOfflineDiff": {
+      "title": "宿主机离线磁盘差异在多个目录发现勒索说明文件",
+      "description": "离线 VHDX 扫描在至少 3 个不同用户目录中发现了疑似勒索解密说明文件。"
+    },
+    "SV.Host.Disk.SystemBinaryTamper": {
+      "title": "宿主机离线磁盘差异检测到 Windows 系统二进制被篡改",
+      "description": "离线 VHDX 比对发现 System32 或 SysWOW64 目录下写入了未签名或签名无效的可执行文件或 DLL。"
+    },
+    "SV.Host.Disk.SystemVersionDowngrade": {
+      "title": "宿主机离线磁盘差异检测到 System32 组件版本降级",
+      "description": "离线 VHDX 比对发现 Windows 系统文件被替换为更旧的 FileVersion，符合已知降级攻击手法。"
+    },
+    "SV.Host.Disk.DisguisedPeHeader": {
+      "title": "宿主机离线磁盘差异发现伪装成非可执行文件的 PE 载荷",
+      "description": "离线 VHDX 扫描确认带有文档、图片或文本后缀的新增/修改文件实际包含有效的 MZ/PE 可执行头。"
+    },
+    "SV.Host.Disk.PersistenceRegistryHijack": {
+      "title": "宿主机离线注册表差异发现高危持久化劫持",
+      "description": "离线注册表配置单元比对发现高危的 IFEO、Winlogon、LSA、AppInit_DLLs 或安全模式持久化修改。"
+    },
+    "SV.Host.Disk.UnsignedDriverDrop": {
+      "title": "宿主机离线磁盘差异发现未签名内核驱动落地",
+      "description": "离线 VHDX 比对发现 Windows\\System32\\drivers 目录下新增了未签名 .sys 内核驱动。"
+    },
+    "SV.Host.Disk.TaskOrStartupImplant": {
+      "title": "宿主机离线磁盘差异发现启动项或计划任务植入物",
+      "description": "离线 VHDX 扫描发现启动目录中新增了未签名脚本/可执行文件，或计划任务目录写入了新任务。"
+    },
+    "SV.Host.Signature.InvalidOrTampered": {
+      "title": "宿主机检测到 Authenticode 数字签名哈希失配或篡改",
+      "description": "宿主机独立 Authenticode 校验发现运行中二进制文件的 PE 摘要与其内嵌数字签名不匹配。"
+    },
+    "SV.Host.Signature.LiveToctouSwap": {
+      "title": "宿主机检测到运行时 TOCTOU 二进制文件替换",
+      "description": "宿主机校验发现可执行镜像哈希在进程启动与验证之间发生变化，符合 TOCTOU 替换规避手法。"
+    },
+    "SV.Host.Signature.UntrustedRootSpoof": {
+      "title": "宿主机检测到不受信任根证书或自签名伪造发布者",
+      "description": "宿主机 Authenticode 验证发现二进制文件使用了不受信任的根证书或伪造的自签名发布者证书。"
+    },
+    "SV.Host.Signature.CertificateRevoked": {
+      "title": "宿主机检测到已吊销的代码签名证书",
+      "description": "宿主机 Authenticode 校验确认二进制文件使用了已被吊销或被明确拉黑的代码签名证书。"
+    },
+    "SV.Host.Signature.OfflineInvalidPe": {
+      "title": "宿主机离线磁盘扫描发现数字签名无效或遭破坏的 PE",
+      "description": "离线 VHDX 数字签名扫描发现新增或修改的 PE 文件携带已损坏或遭篡改的 Authenticode 签名。"
+    },
+    "HookCoincidence.RemoteInjectionPair": {
+      "title": "跨批次远程内存写入与远程执行原语配对",
+      "description": "进程在 500 毫秒内向同一目标 PID 写入远程虚拟内存并触发远程线程、APC 或线程上下文执行。"
+    }
+  }
+}

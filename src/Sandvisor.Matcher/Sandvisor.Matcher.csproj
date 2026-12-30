@@ -5,10 +5,65 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Rules\Sandvisor.Community.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Community.json" />
-    <EmbeddedResource Include="Rules\Sandvisor.System.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.System.json" />
-    <EmbeddedResource Include="Rules\Sandvisor.Monitoring.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Monitoring.json" />
-    <EmbeddedResource Include="Rules\Sandvisor.Hooks.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Hooks.json" />
-    <EmbeddedResource Include="Rules\Sandvisor.Specific.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Specific.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.BenignProfiles.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.BenignProfiles.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.WindowsBaseline.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.WindowsBaseline.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.ThreatBehaviors.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.ThreatBehaviors.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.ApiHooks.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.ApiHooks.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.KillChains.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.KillChains.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.HostIntegrity.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.HostIntegrity.json" />
   </ItemGroup>
+
+  <ItemGroup>
+    <RuleLocaleSource Include="Rules\Locales\zh-CN.json" Locale="zh-CN" />
+    <RuleLocaleSource Include="Rules\Locales\zh-TW.json" Locale="zh-TW" />
+    <RuleLocaleSource Include="Rules\Locales\ja-JP.json" Locale="ja-JP" />
+  </ItemGroup>
+
+  <UsingTask
+    TaskName="CompressRuleLocaleGzip"
+    TaskFactory="RoslynCodeTaskFactory"
+    AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <InputFile ParameterType="System.String" Required="true" />
+      <OutputFile ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Code Type="Fragment" Language="cs">
+        <![CDATA[
+        string dir = Path.GetDirectoryName(OutputFile);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        using (var input = File.OpenRead(InputFile))
+        using (var output = File.Create(OutputFile))
+        using (var gzip = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: false))
+        {
+            input.CopyTo(gzip);
+        }
+        ]]>
+      </Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="CompressRuleLocales"
+          Inputs="%(RuleLocaleSource.FullPath)"
+          Outputs="$(IntermediateOutputPath)RuleLocales\%(RuleLocaleSource.Locale).json.gz">
+    <CompressRuleLocaleGzip
+      InputFile="%(RuleLocaleSource.FullPath)"
+      OutputFile="$(IntermediateOutputPath)RuleLocales\%(RuleLocaleSource.Locale).json.gz" />
+  </Target>
+
+  <Target Name="RegisterCompressedRuleLocales"
+          BeforeTargets="AssignTargetPaths;PrepareResourceNames"
+          DependsOnTargets="CompressRuleLocales">
+    <ItemGroup>
+      <EmbeddedResource Include="$(IntermediateOutputPath)RuleLocales\%(RuleLocaleSource.Locale).json.gz"
+                        LogicalName="Sandvisor.Matcher.Rules.Locales.%(RuleLocaleSource.Locale).json.gz" />
+      <FileWrites Include="$(IntermediateOutputPath)RuleLocales\%(RuleLocaleSource.Locale).json.gz" />
+    </ItemGroup>
+  </Target>
 </Project>

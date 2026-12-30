@@ -76,6 +76,7 @@ public sealed class OpenRuleSession
         "companyName", "productName", "imageSha256", "integrityLevel", "fileDescription", "managed", "imageFolder",
         "role", "fileKind", "internalName", "productVersion", "fileVersion",
         "signatureType", "signatureValid", "removableVolume", "systemAccount", "administrator",
+        "signatureLevel", "parentProcess", "parentImagePath",
     ];
 
     private readonly OpenRuleSet _rules;
@@ -553,6 +554,8 @@ public sealed class OpenRuleSession
             _activities?.Begin(item);
         }
 
+        _sequences?.Begin();
+
         List<OpenHit>? hits = null;
         IReadOnlyList<Matching.RateTrigger>? rateHits = plan.UsesRates && runProcessTracking
             ? _rates?.Observe(item)
@@ -564,15 +567,24 @@ public sealed class OpenRuleSession
 
         foreach (Rule rule in currentRules)
         {
+            // Enforce rule-level HostVerified provenance boundary inside the session (defense in depth).
+            if (rule.RequiredTrust == EventTrustLevel.HostVerified && effectiveTrust != EventTrustLevel.HostVerified)
+            {
+                continue;
+            }
+
             OpenActivityState.Proof? proof = null;
             ulong[]? witnesses = null;
+            long[]? sequenceNumbers = null;
+            ulong[]? sequenceActors = null;
             bool match = rule switch
             {
                 { ActivityGraph: { } activity } => !enrichment
                     && (proof = _activities!.Observe(rule.Index, activity, rule.WithinSeconds, item)) is not null,
                 { FileRate: not null } => HasRateHit(rateHits, rule.Index),
                 { Graph: { } graph } => _graphs!.Observe(rule.Index, graph, rule.WithinSeconds, item, out witnesses, lineageOnly),
-                { Sequence: { } steps } => !enrichment && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item),
+                { Sequence: { } steps } => !enrichment
+                    && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item, out sequenceNumbers, out sequenceActors),
                 _ => Accept(rule, item, start, enrichment, lead: false)
                     && (rule.WithinSeconds == 0 || Correlate(rule, item, lead: false)),
             };
@@ -595,8 +607,8 @@ public sealed class OpenRuleSession
                 PackId = _rules.PackId,
                 TrustLevel = effectiveTrust,
                 GraphProcessStartKeys = witnesses,
-                ActivityProcessStartKeys = proof?.Actors,
-                ActivitySequences = proof?.Sequences,
+                ActivityProcessStartKeys = proof?.Actors ?? sequenceActors,
+                ActivitySequences = proof?.Sequences ?? sequenceNumbers,
                 ArtifactBinding = rule.ActivityGraph?.Identity,
                 IsSingleEvent = rule.Where is not null && rule.WithinSeconds == 0,
                 Group = rule.Group,
@@ -611,10 +623,16 @@ public sealed class OpenRuleSession
         }
 
         LastSearchSteps += _activities?.SearchSteps ?? 0;
+        LastSearchSteps += _sequences?.SearchSteps ?? 0;
 
         // A record must never serve as its own "after" prerequisite.
         foreach (Rule rule in leadRules)
         {
+            if (rule.RequiredTrust == EventTrustLevel.HostVerified && effectiveTrust != EventTrustLevel.HostVerified)
+            {
+                continue;
+            }
+
             if (Accept(rule, item, start, enrichment, lead: true))
             {
                 Correlate(rule, item, lead: true);
@@ -769,9 +787,19 @@ public sealed class OpenRuleSession
         "outcome" or "trust" when name == ApiSignal => value == "unknown",
         "outcome" => value is "success" or "failure" or "unknown",
         "trust" => value is "system" or "app" or "other" or "unknown",
-        "isRemote" or "isPrivateIp" => value is "true" or "false",
-        "path" or "endpoint" => value.Length is > 0 and <= 512 && !value.Contains('\0'),
-        "port" => value.Length is > 0 and <= 5 && value.All(char.IsAsciiDigit),
+        "isRemote" or "isPrivateIp" or "isRawIp" or "isKnownDohResolver" or "isPeHeader" => value is "true" or "false",
+        "path" or "endpoint" or "localPath" or "remoteUrl" or "pipeName" or "wmiQuery" =>
+            value.Length is > 0 and <= 512 && !value.Contains('\0'),
+        "domain" => value.Length is > 0 and <= 255
+            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_'),
+        "port" or "sourcePort" => value.Length is > 0 and <= 5 && value.All(char.IsAsciiDigit),
+        "dataSizeBytes" => value.Length is > 0 and <= 20 && value.All(char.IsAsciiDigit),
+        "clsid" => value.Length is > 0 and <= 64
+            && value.All(static c => char.IsAsciiHexDigit(c) || c is '{' or '}' or '-'),
+        "accessMask" or "fileAttributes" or "flags" => value.Length is > 0 and <= 96
+            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '|' or '.' or '-'),
+        "contentTags" => value.Length is > 0 and <= 256
+            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-' or ',' or ':'),
         _ => value.Length is > 0 and <= 96 && value[0] is not ('.' or '-')
             && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-'),
     };

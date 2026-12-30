@@ -17,26 +17,30 @@ public sealed record AstaBatchEvaluationResult(
 
 /// <summary>
 /// Evaluates active rule packs across one sandbox telemetry batch in strict priority order:
-/// <c>HostVerified -&gt; Specific -&gt; ApiHook -&gt; Generic(Suspicious) -&gt; Generic(Info) -&gt; Custom(10% sub-budget)</c>
-/// within <see cref="MaxChecksPerBatch"/>. Low-priority budget overflow marks <c>BudgetShed</c>
-/// without clearing or disrupting high-priority state machines.
+/// <c>HostVerified -&gt; Specific -&gt; ApiHook -&gt; Generic(Suspicious) -&gt; Generic(BenignProfiles reserved slice + Info) -&gt; Custom(10% sub-budget)</c>
+/// within <see cref="MaxChecksPerBatch"/>. Host-verified-only packs (<c>host-integrity</c>) never
+/// evaluate guest events, and <c>benign-profiles</c> receives a reserved check slice so heavy
+/// installers never shed their own benign profiles.
 /// </summary>
 public sealed class AstaRuleBatchEvaluator
 {
     public const int DefaultMaxChecksPerBatch = 2_000_000;
     public const double CustomSubBudgetRatio = 0.10;
+    public const double BenignProfileReservedBudgetRatio = 0.05;
 
     private sealed record PackSlot(string PackId, OpenRuleSet RuleSet, OpenRuleSession Session);
 
     private readonly PackSlot[] _allSlots;
     private readonly PackSlot[] _builtInHostSlots;
-    private readonly PackSlot[] _specificSlots;
+    private readonly PackSlot[] _specificGuestSlots;
     private readonly PackSlot[] _apiHookSlots;
-    private readonly PackSlot[] _genericSlots;
+    private readonly PackSlot[] _genericRegularSlots;
+    private readonly PackSlot[] _benignProfileSlots;
     private readonly PackSlot[] _customSlots;
     private readonly ReadOnlyDictionary<string, OpenRuleSession> _sessionsByPackId;
     private readonly int _maxChecksPerBatch;
     private readonly int _maxCustomChecksPerBatch;
+    private readonly int _reservedBenignProfileChecks;
     private long _batchSequence;
 
     public AstaRuleBatchEvaluator(
@@ -51,9 +55,11 @@ public sealed class AstaRuleBatchEvaluator
         _maxCustomChecksPerBatch = Math.Max(1, (int)(maxChecksPerBatch * CustomSubBudgetRatio));
 
         var all = new List<PackSlot>(ruleSets.Count);
-        var specific = new List<PackSlot>();
+        var hostVerifiedOnly = new List<PackSlot>();
+        var specificGuest = new List<PackSlot>();
         var apiHook = new List<PackSlot>();
-        var generic = new List<PackSlot>();
+        var genericRegular = new List<PackSlot>();
+        var benignProfiles = new List<PackSlot>();
         var custom = new List<PackSlot>();
         var byPackId = new Dictionary<string, OpenRuleSession>(ruleSets.Count, StringComparer.OrdinalIgnoreCase);
 
@@ -74,13 +80,30 @@ public sealed class AstaRuleBatchEvaluator
             switch (ruleSet.Layer)
             {
                 case AstaRuleLayer.Specific:
-                    specific.Add(slot);
+                    if (ruleSet.IsHostVerifiedOnly)
+                    {
+                        hostVerifiedOnly.Add(slot);
+                    }
+                    else
+                    {
+                        specificGuest.Add(slot);
+                    }
+
                     break;
                 case AstaRuleLayer.ApiHook:
                     apiHook.Add(slot);
                     break;
                 case AstaRuleLayer.Generic:
-                    generic.Add(slot);
+                    if (ruleSet.IsProfileOnly
+                        || string.Equals(packId, BuiltInRulePackRegistry.BenignProfilesPackId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        benignProfiles.Add(slot);
+                    }
+                    else
+                    {
+                        genericRegular.Add(slot);
+                    }
+
                     break;
                 case AstaRuleLayer.Custom:
                     custom.Add(slot);
@@ -90,24 +113,32 @@ public sealed class AstaRuleBatchEvaluator
             }
         }
 
-        // HostVerified lane checks Specific -> ApiHook -> Generic (never Custom).
-        var builtInHost = new List<PackSlot>(specific.Count + apiHook.Count + generic.Count);
-        builtInHost.AddRange(specific);
+        // HostVerified lane checks HostVerifiedOnly packs first, then other built-in layers (never Custom or BenignProfiles).
+        var builtInHost = new List<PackSlot>(
+            hostVerifiedOnly.Count + specificGuest.Count + apiHook.Count + genericRegular.Count);
+        builtInHost.AddRange(hostVerifiedOnly);
+        builtInHost.AddRange(specificGuest);
         builtInHost.AddRange(apiHook);
-        builtInHost.AddRange(generic);
+        builtInHost.AddRange(genericRegular);
 
         _allSlots = [.. all];
         _builtInHostSlots = [.. builtInHost];
-        _specificSlots = [.. specific];
+        _specificGuestSlots = [.. specificGuest];
         _apiHookSlots = [.. apiHook];
-        _genericSlots = [.. generic];
+        _genericRegularSlots = [.. genericRegular];
+        _benignProfileSlots = [.. benignProfiles];
         _customSlots = [.. custom];
         _sessionsByPackId = new ReadOnlyDictionary<string, OpenRuleSession>(byPackId);
+        _reservedBenignProfileChecks = _benignProfileSlots.Length > 0 && maxChecksPerBatch >= 20
+            ? Math.Max(1, (int)(maxChecksPerBatch * BenignProfileReservedBudgetRatio))
+            : 0;
     }
 
     public int MaxChecksPerBatch => _maxChecksPerBatch;
 
     public int MaxCustomChecksPerBatch => _maxCustomChecksPerBatch;
+
+    public int ReservedBenignProfileChecks => _reservedBenignProfileChecks;
 
     public IReadOnlyDictionary<string, OpenRuleSession> SessionsByPackId => _sessionsByPackId;
 
@@ -173,13 +204,17 @@ public sealed class AstaRuleBatchEvaluator
 
         var matches = new List<OpenMatch>();
         var shedPackIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        int remainingBudget = _maxChecksPerBatch;
+        int reservedBenignBudget = guestEvents.Count > 0 ? _reservedBenignProfileChecks : 0;
+        int remainingBudget = _maxChecksPerBatch - reservedBenignBudget;
+        int totalChecksUsed = 0;
         bool budgetShed = false;
         AstaEvaluationLane? firstShedLane = null;
 
-        // Lane 0: HostVerified (authoritative host signals, WFP/VPN, offline disk/hive diffs)
+        // Lane 0: HostVerified (authoritative host signals, WFP/VPN, offline disk/hive diffs).
+        // Host-verified-only packs (such as host-integrity) evaluate ONLY in this lane.
         if (hostVerifiedEvents.Count > 0)
         {
+            int before = remainingBudget;
             EvaluateLane(
                 AstaEvaluationLane.HostVerified,
                 _builtInHostSlots,
@@ -191,14 +226,16 @@ public sealed class AstaRuleBatchEvaluator
                 shedPackIds,
                 ref budgetShed,
                 ref firstShedLane);
+            totalChecksUsed += Math.Max(0, before - Math.Max(0, remainingBudget));
         }
 
-        // Lane 1: Specific threat chains
+        // Lane 1: Specific threat chains (excludes HostVerifiedOnly packs so host-integrity never sees guestEvents).
         if (guestEvents.Count > 0 && !budgetShed)
         {
+            int before = remainingBudget;
             EvaluateLane(
                 AstaEvaluationLane.Specific,
-                _specificSlots,
+                _specificGuestSlots,
                 guestEvents,
                 OpenRuleSession.RuleEvaluationFilter.All,
                 splitBatchId: 0,
@@ -207,11 +244,13 @@ public sealed class AstaRuleBatchEvaluator
                 shedPackIds,
                 ref budgetShed,
                 ref firstShedLane);
+            totalChecksUsed += Math.Max(0, before - Math.Max(0, remainingBudget));
         }
 
         // Lane 2: Deep API & Hook rules
         if (guestEvents.Count > 0 && !budgetShed)
         {
+            int before = remainingBudget;
             EvaluateLane(
                 AstaEvaluationLane.ApiHook,
                 _apiHookSlots,
@@ -223,14 +262,16 @@ public sealed class AstaRuleBatchEvaluator
                 shedPackIds,
                 ref budgetShed,
                 ref firstShedLane);
+            totalChecksUsed += Math.Max(0, before - Math.Max(0, remainingBudget));
         }
 
         // Lane 3: Generic (Suspicious & Malicious rules only)
         if (guestEvents.Count > 0 && !budgetShed)
         {
+            int before = remainingBudget;
             EvaluateLane(
                 AstaEvaluationLane.GenericSuspicious,
-                _genericSlots,
+                _genericRegularSlots,
                 guestEvents,
                 OpenRuleSession.RuleEvaluationFilter.SuspiciousOrHigher,
                 splitBatchId,
@@ -239,14 +280,50 @@ public sealed class AstaRuleBatchEvaluator
                 shedPackIds,
                 ref budgetShed,
                 ref firstShedLane);
+            totalChecksUsed += Math.Max(0, before - Math.Max(0, remainingBudget));
         }
 
-        // Lane 4: Generic (Info rules only — low-priority overflow never clears Lanes 0..3)
-        if (guestEvents.Count > 0 && !budgetShed)
+        // Lane 4a: Benign Workload Profiles (always runs with its guaranteed reserved slice so heavy
+        // installers never shed their own benign profiles, plus any unused main budget when un-shed).
+        if (guestEvents.Count > 0 && _benignProfileSlots.Length > 0)
         {
+            int profileBudget = budgetShed
+                ? reservedBenignBudget
+                : reservedBenignBudget + Math.Max(0, remainingBudget);
+            int profileStart = profileBudget;
+            bool profileShed = false;
             EvaluateLane(
                 AstaEvaluationLane.GenericInfo,
-                _genericSlots,
+                _benignProfileSlots,
+                guestEvents,
+                OpenRuleSession.RuleEvaluationFilter.InfoOnly,
+                splitBatchId: 0,
+                ref profileBudget,
+                matches,
+                shedPackIds,
+                ref profileShed,
+                ref firstShedLane);
+            int profileUsed = Math.Max(0, profileStart - Math.Max(0, profileBudget));
+            totalChecksUsed += profileUsed;
+            if (!budgetShed)
+            {
+                remainingBudget = Math.Max(0, profileBudget);
+            }
+
+            budgetShed |= profileShed;
+        }
+        else if (reservedBenignBudget > 0)
+        {
+            remainingBudget += reservedBenignBudget;
+        }
+
+        // Lane 4b: Generic (Observational Info rules — low-priority overflow never clears Lanes 0..4a)
+        if (guestEvents.Count > 0 && !budgetShed)
+        {
+            int before = remainingBudget;
+            EvaluateLane(
+                AstaEvaluationLane.GenericInfo,
+                _genericRegularSlots,
                 guestEvents,
                 OpenRuleSession.RuleEvaluationFilter.InfoOnly,
                 splitBatchId,
@@ -255,6 +332,7 @@ public sealed class AstaRuleBatchEvaluator
                 shedPackIds,
                 ref budgetShed,
                 ref firstShedLane);
+            totalChecksUsed += Math.Max(0, before - Math.Max(0, remainingBudget));
         }
 
         // Lane 5: Custom packs with strict 10% CPU sub-budget; always GuestReported
@@ -287,12 +365,12 @@ public sealed class AstaRuleBatchEvaluator
                     ref customShed,
                     ref firstShedLane);
                 customChecksUsed = Math.Max(0, customBudgetStart - Math.Max(0, customBudget));
-                remainingBudget = Math.Max(0, remainingBudget - customChecksUsed);
+                totalChecksUsed += customChecksUsed;
                 budgetShed |= customShed;
             }
         }
 
-        int totalChecksUsed = Math.Max(0, _maxChecksPerBatch - Math.Max(0, remainingBudget));
+        totalChecksUsed = Math.Clamp(totalChecksUsed, 0, _maxChecksPerBatch);
         ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial);
         ClearAllBatchGapFlags();
         return new AstaBatchEvaluationResult(

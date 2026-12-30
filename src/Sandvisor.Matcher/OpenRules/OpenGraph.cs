@@ -36,7 +36,11 @@ internal sealed class OpenGraph
 
     internal int Cost { get; }
 
-    internal static OpenGraph Parse(JsonElement element, IReadOnlyDictionary<string, string[]> lists, ref int budget)
+    internal static OpenGraph Parse(
+        JsonElement element,
+        IReadOnlyDictionary<string, string[]> lists,
+        ref int budget,
+        bool isBuiltIn = false)
     {
         ObjectFields(element, "nodes", "edges", "distinctOnly");
         JsonElement predicates = Required(element, "nodes");
@@ -54,9 +58,9 @@ internal sealed class OpenGraph
         foreach (JsonElement node in predicates.EnumerateArray())
         {
             ObjectFields(node, "where", "except");
-            OpenExpression where = OpenExpression.Parse(Required(node, "where"), "process.start", lists, ref budget);
+            OpenExpression where = OpenExpression.Parse(Required(node, "where"), "process.start", lists, ref budget, isBuiltIn);
             OpenExpression? except = node.TryGetProperty("except", out JsonElement exclusion)
-                ? OpenExpression.Parse(exclusion, "process.start", lists, ref budget)
+                ? OpenExpression.Parse(exclusion, "process.start", lists, ref budget, isBuiltIn)
                 : null;
             CheckExclusion(except);
             nodes[index++] = new Node(where, except);

@@ -1,0 +1,2588 @@
+{
+  "version": 3,
+  "packId": "benign-profiles",
+  "name": "Benign Workload Profiles",
+  "description": "Informational profiles identifying legitimate installer, updater, browser, developer, utility, and office activity.",
+  "lists": {
+    "programFilesRoots": [
+      "?:\\Program Files\\**\\*",
+      "?:\\Program Files (x86)\\**\\*"
+    ],
+    "startMenuPaths": [
+      "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\**\\*.lnk",
+      "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\**\\*.lnk"
+    ],
+    "officeProcs": [
+      "et.exe",
+      "excel.exe",
+      "onenote.exe",
+      "outlook.exe",
+      "powerpnt.exe",
+      "soffice.bin",
+      "winword.exe",
+      "wpp.exe",
+      "wps.exe"
+    ],
+    "browserProcs": [
+      "brave.exe",
+      "chrome.exe",
+      "firefox.exe",
+      "msedge.exe",
+      "opera.exe",
+      "vivaldi.exe"
+    ],
+    "devCompilers": [
+      "cargo.exe",
+      "cl.exe",
+      "clang.exe",
+      "csc.exe",
+      "gcc.exe",
+      "go.exe",
+      "javac.exe",
+      "rustc.exe",
+      "vbc.exe"
+    ],
+    "devBuildTools": [
+      "cmake.exe",
+      "dotnet.exe",
+      "gradle.exe",
+      "msbuild.exe",
+      "mvn.cmd",
+      "ninja.exe",
+      "nmake.exe"
+    ],
+    "devPkgManagers": [
+      "bun.exe",
+      "conda.exe",
+      "npm.cmd",
+      "nuget.exe",
+      "pip.exe",
+      "pnpm.exe",
+      "poetry.exe",
+      "uv.exe",
+      "yarn.cmd"
+    ],
+    "devIdes": [
+      "code.exe",
+      "cursor.exe",
+      "devenv.exe",
+      "idea64.exe",
+      "pycharm64.exe",
+      "rider64.exe",
+      "windsurf.exe"
+    ],
+    "archiverTools": [
+      "7z.exe",
+      "7zfm.exe",
+      "7zg.exe",
+      "bandizip.exe",
+      "peazip.exe",
+      "winrar.exe"
+    ],
+    "fileManagerTools": [
+      "everything.exe",
+      "files.exe",
+      "freecommander.exe",
+      "totalcmd.exe",
+      "totalcmd64.exe",
+      "windirstat.exe",
+      "wiztree.exe",
+      "wiztree64.exe"
+    ],
+    "mediaViewerTools": [
+      "foobar2000.exe",
+      "i_view64.exe",
+      "irfanview.exe",
+      "mpv.exe",
+      "nomacs.exe",
+      "potplayermini64.exe",
+      "vlc.exe"
+    ],
+    "textEditorTools": [
+      "notepad++.exe",
+      "notepad.exe",
+      "obsidian.exe",
+      "sublime_text.exe",
+      "typora.exe"
+    ],
+    "pdfViewerTools": [
+      "acrobat.exe",
+      "acrord32.exe",
+      "foxitpdfreader.exe",
+      "pdfxcview.exe",
+      "sumatrapdf.exe"
+    ],
+    "sysUtilTools": [
+      "autoruns64.exe",
+      "cpuz.exe",
+      "gpuz.exe",
+      "hwinfo64.exe",
+      "powertoys.exe",
+      "procexp64.exe",
+      "procmon64.exe",
+      "rufus.exe"
+    ],
+    "screenshotTools": [
+      "flameshot.exe",
+      "greenshot.exe",
+      "screenclippinghost.exe",
+      "sharex.exe",
+      "snippingtool.exe",
+      "snipaste.exe"
+    ],
+    "launcherTools": [
+      "autohotkey.exe",
+      "autohotkey64.exe",
+      "ditto.exe",
+      "flow.launcher.exe",
+      "listary.exe"
+    ],
+    "officeDocExts": [
+      "doc",
+      "docx",
+      "odp",
+      "ods",
+      "odt",
+      "ppt",
+      "pptx",
+      "rtf",
+      "xls",
+      "xlsx"
+    ]
+  },
+  "rules": [
+    {
+      "id": "SV.Benign.Installer.Msiexec",
+      "title": "Windows Installer package execution",
+      "description": "Msiexec launched to install, repair, or update a local MSI or MSP package.",
+      "group": "SV.Benign.Installer.Engine",
+      "groupTitle": "Software installer execution",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.msiexec"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard Windows installation frameworks unpack files and run setup actions when installing desktop software.",
+      "maliciousContext": "Installers can occasionally be trojanized to bundle unwanted payloads alongside a legitimate setup wrapper.",
+      "event": "process.start",
+      "where": {
+        "process": "msiexec.exe",
+        "commandLine|contains": [
+          ".msi",
+          ".msp",
+          "/i",
+          "/package"
+        ]
+      },
+      "except": {
+        "commandLine|contains": [
+          "http://",
+          "https://",
+          "\\\\"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.NsisUnpack",
+      "title": "NSIS temporary unpacker directory write",
+      "description": "An installer unpacked setup resources into a standard NSIS temporary directory (ns*.tmp).",
+      "group": "SV.Benign.Installer.Engine",
+      "groupTitle": "Software installer execution",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.nsis"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard Windows installation frameworks unpack files and run setup actions when installing desktop software.",
+      "maliciousContext": "Installers can occasionally be trojanized to bundle unwanted payloads alongside a legitimate setup wrapper.",
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": [
+          "?:\\Users\\*\\AppData\\Local\\Temp\\ns*.tmp\\*",
+          "?:\\Users\\*\\AppData\\Local\\Temp\\ns*.tmp\\**\\*"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.InnoSetup",
+      "title": "Inno Setup temporary runtime creation",
+      "description": "An installer unpacked an Inno Setup temporary launcher (is-*.tmp) in the user Temp directory.",
+      "group": "SV.Benign.Installer.Engine",
+      "groupTitle": "Software installer execution",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.inno"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard Windows installation frameworks unpack files and run setup actions when installing desktop software.",
+      "maliciousContext": "Installers can occasionally be trojanized to bundle unwanted payloads alongside a legitimate setup wrapper.",
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": [
+          "?:\\Users\\*\\AppData\\Local\\Temp\\is-*.tmp\\*",
+          "?:\\Users\\*\\AppData\\Local\\Temp\\is-*.tmp\\**\\*"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.WixBurn",
+      "title": "WiX Burn bundle package cache write",
+      "description": "A WiX Burn bootstrapper staged installer packages in the standard Package Cache directory.",
+      "group": "SV.Benign.Installer.Engine",
+      "groupTitle": "Software installer execution",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.wix"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard Windows installation frameworks unpack files and run setup actions when installing desktop software.",
+      "maliciousContext": "Installers can occasionally be trojanized to bundle unwanted payloads alongside a legitimate setup wrapper.",
+      "event": "file.create",
+      "where": {
+        "path|windowsPath": [
+          "?:\\ProgramData\\Package Cache\\**\\*",
+          "?:\\Users\\*\\AppData\\Local\\Package Cache\\**\\*"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.DeploymentServicing",
+      "title": "Windows deployment or package servicing tool started",
+      "description": "DISM, PkgMgr, or Windows Installer servicing utility started to configure software features.",
+      "group": "SV.Benign.Installer.Engine",
+      "groupTitle": "Software installer execution",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.deployment"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard Windows installation frameworks unpack files and run setup actions when installing desktop software.",
+      "maliciousContext": "Installers can occasionally be trojanized to bundle unwanted payloads alongside a legitimate setup wrapper.",
+      "event": "process.start",
+      "where": {
+        "process": [
+          "dism.exe",
+          "dismhost.exe",
+          "pkgmgr.exe",
+          "tiworker.exe",
+          "trustedinstaller.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.UninstallKey",
+      "title": "Application Uninstall registry entry written",
+      "description": "A process registered standard Add/Remove Programs uninstall metadata in the Windows registry.",
+      "group": "SV.Benign.Installer.Registration",
+      "groupTitle": "Application installation registration",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.uninstall_reg"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate installers write binaries into Program Files, create Start Menu shortcuts, and register uninstall metadata or services.",
+      "maliciousContext": "Persistent malware may imitate installer registration to blend into normal system directories or service lists.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": [
+          "\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\",
+          "\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.StartMenuShortcut",
+      "title": "Start Menu application shortcut created",
+      "description": "A process created a .lnk shortcut inside the Windows Start Menu Programs folder.",
+      "group": "SV.Benign.Installer.Registration",
+      "groupTitle": "Application installation registration",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.startmenu"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate installers write binaries into Program Files, create Start Menu shortcuts, and register uninstall metadata or services.",
+      "maliciousContext": "Persistent malware may imitate installer registration to blend into normal system directories or service lists.",
+      "event": "file.create",
+      "where": {
+        "field": "path",
+        "op": "windowsPath",
+        "list": "startMenuPaths"
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.ProgramFilesWrite",
+      "title": "Application files deployed into Program Files",
+      "description": "A process wrote multiple application files under Program Files or Program Files (x86).",
+      "group": "SV.Benign.Installer.Registration",
+      "groupTitle": "Application installation registration",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.programfiles"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate installers write binaries into Program Files, create Start Menu shortcuts, and register uninstall metadata or services.",
+      "maliciousContext": "Persistent malware may imitate installer registration to blend into normal system directories or service lists.",
+      "event": "file.create",
+      "where": {
+        "field": "path",
+        "op": "windowsPath",
+        "list": "programFilesRoots"
+      },
+      "count": 5,
+      "withinSeconds": 30,
+      "distinctBy": "path"
+    },
+    {
+      "id": "SV.Benign.Installer.ShellIntegration",
+      "title": "Shell extension or context menu handler registered",
+      "description": "A process registered a Windows Explorer shell overlay, context menu handler, or COM server.",
+      "group": "SV.Benign.Installer.Registration",
+      "groupTitle": "Application installation registration",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.shell_integration"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate installers write binaries into Program Files, create Start Menu shortcuts, and register uninstall metadata or services.",
+      "maliciousContext": "Persistent malware may imitate installer registration to blend into normal system directories or service lists.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": [
+          "\\ShellIconOverlayIdentifiers\\",
+          "\\shellex\\ContextMenuHandlers\\",
+          "\\Shell Extensions\\Approved"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.ServiceOrFirewallReg",
+      "title": "Standard application firewall rule or service display metadata registered",
+      "description": "An installer wrote standard firewall application rule entries or service description metadata.",
+      "group": "SV.Benign.Installer.Registration",
+      "groupTitle": "Application installation registration",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.service_fw"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Legitimate installers write binaries into Program Files, create Start Menu shortcuts, and register uninstall metadata or services.",
+      "maliciousContext": "Persistent malware may imitate installer registration to blend into normal system directories or service lists.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": [
+          "\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
+          "\\CurrentControlSet\\Control\\Print\\Monitors\\",
+          "\\CurrentControlSet\\Control\\Print\\Environments\\"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.WindowsUpdatePolicy",
+      "title": "Windows Update source or servicing policy written",
+      "description": "A process wrote managed Windows Update server or servicing configuration keys.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.wu_source"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "registry.set",
+      "where": {
+        "key|equals": [
+          "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+          "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.AutoUpdatePolicy",
+      "title": "Automatic update schedule policy written",
+      "description": "A process configured automatic update notification or installation scheduling settings.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.wu_auto"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": "\\Windows\\WindowsUpdate\\AU"
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.RebootPolicy",
+      "title": "Update restart deferral or orchestrator state updated",
+      "description": "Windows Update Orchestrator updated pending restart or maintenance window metadata.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.wu_reboot"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": "\\Microsoft\\WindowsUpdate\\UX\\Settings"
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.BrowserUpdater",
+      "title": "Canonical browser background updater started",
+      "description": "Google, Microsoft Edge, Mozilla, or Brave update helper started from a standard install path.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.browser_updater"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "braveupdate.exe",
+              "googleupdate.exe",
+              "maintenanceservice.exe",
+              "microsoftedgeupdate.exe",
+              "opera_autoupdate.exe",
+              "updater.exe"
+            ]
+          },
+          {
+            "field": "imagePath",
+            "op": "windowsPath",
+            "list": "programFilesRoots"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.PackageManager",
+      "title": "Windows package manager client executed",
+      "description": "WinGet, Chocolatey, or Scoop executed to query, install, or upgrade managed software packages.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.pkg_manager"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "process.start",
+      "where": {
+        "process": [
+          "choco.exe",
+          "scoop.cmd",
+          "winget.exe",
+          "windowspackagemanagerserver.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.SquirrelVelopack",
+      "title": "Squirrel or Velopack desktop app updater executed",
+      "description": "An Electron or .NET desktop application ran its Update.exe self-updater from LocalAppData.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.squirrel"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": "update.exe"
+          },
+          {
+            "field": "imagePath",
+            "op": "windowsPath",
+            "value": "?:\\Users\\*\\AppData\\Local\\*\\Update.exe"
+          },
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": [
+              "--update",
+              "--processStart",
+              "--checkInstall"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.StoreServicing",
+      "title": "Microsoft Store or AppX deployment servicing active",
+      "description": "Windows AppX deployment or Store install agent performed routine package servicing.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.store_servicing"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "process.start",
+      "where": {
+        "process": [
+          "appxdeploymentserver.exe",
+          "usoclient.exe",
+          "wuauclt.exe",
+          "wsappx.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.SoftwareDistWrite",
+      "title": "Windows SoftwareDistribution cache updated",
+      "description": "System update services wrote downloaded update payloads into Windows SoftwareDistribution.",
+      "group": "SV.Benign.Updater.Activity",
+      "groupTitle": "Software update and package servicing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.softwaredist"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Operating system and application updaters periodically check manifests, apply update policies, and stage new release builds.",
+      "maliciousContext": "Attackers sometimes hijack update configurations or mimic updater filenames to maintain outbound communication.",
+      "event": "file.write",
+      "where": {
+        "path|windowsPath": "?:\\Windows\\SoftwareDistribution\\**\\*"
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.ChromiumLaunch",
+      "title": "Chromium-based web browser started",
+      "description": "Microsoft Edge, Google Chrome, Brave, Opera, or Vivaldi launched from a standard install location.",
+      "group": "SV.Benign.Browser.Engine",
+      "groupTitle": "Web browser runtime activity",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.chromium"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern web browsers spawn multi-process renderers, maintain profile caches, and write temporary download extensions during browsing.",
+      "maliciousContext": "Malicious browser extensions or hijacked browser processes can abuse trusted browser sessions if paired with abnormal child processes.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "brave.exe",
+              "chrome.exe",
+              "msedge.exe",
+              "opera.exe",
+              "vivaldi.exe"
+            ]
+          },
+          {
+            "field": "imagePath",
+            "op": "windowsPath",
+            "list": "programFilesRoots"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.FirefoxLaunch",
+      "title": "Mozilla Firefox web browser started",
+      "description": "Firefox launched from its canonical Program Files installation directory.",
+      "group": "SV.Benign.Browser.Engine",
+      "groupTitle": "Web browser runtime activity",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.firefox"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern web browsers spawn multi-process renderers, maintain profile caches, and write temporary download extensions during browsing.",
+      "maliciousContext": "Malicious browser extensions or hijacked browser processes can abuse trusted browser sessions if paired with abnormal child processes.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": "firefox.exe"
+          },
+          {
+            "field": "imagePath",
+            "op": "windowsPath",
+            "list": "programFilesRoots"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.WebView2Host",
+      "title": "Embedded Edge WebView2 runtime active",
+      "description": "Microsoft Edge WebView2 host launched to render embedded web UI inside a desktop application.",
+      "group": "SV.Benign.Browser.Engine",
+      "groupTitle": "Web browser runtime activity",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.webview2"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern web browsers spawn multi-process renderers, maintain profile caches, and write temporary download extensions during browsing.",
+      "maliciousContext": "Malicious browser extensions or hijacked browser processes can abuse trusted browser sessions if paired with abnormal child processes.",
+      "event": "process.start",
+      "where": {
+        "process": "msedgewebview2.exe"
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.CacheProfileWrite",
+      "title": "Browser profile cache files updated",
+      "description": "A browser updated standard HTTP cache, GPU cache, or Code Cache files under its profile folder.",
+      "group": "SV.Benign.Browser.Engine",
+      "groupTitle": "Web browser runtime activity",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.cache"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern web browsers spawn multi-process renderers, maintain profile caches, and write temporary download extensions during browsing.",
+      "maliciousContext": "Malicious browser extensions or hijacked browser processes can abuse trusted browser sessions if paired with abnormal child processes.",
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "path",
+            "op": "contains",
+            "value": [
+              "\\Cache\\Cache_Data\\",
+              "\\Code Cache\\",
+              "\\GPUCache\\",
+              "\\cache2\\entries\\"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.DownloadTempSuffix",
+      "title": "Browser temporary download rename completed",
+      "description": "A browser renamed a temporary download artifact (.crdownload, .part, .partial) to its final filename.",
+      "group": "SV.Benign.Browser.Engine",
+      "groupTitle": "Web browser runtime activity",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.download_temp"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern web browsers spawn multi-process renderers, maintain profile caches, and write temporary download extensions during browsing.",
+      "maliciousContext": "Malicious browser extensions or hijacked browser processes can abuse trusted browser sessions if paired with abnormal child processes.",
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "oldPath",
+            "op": "endsWith",
+            "value": [
+              ".crdownload",
+              ".download",
+              ".part",
+              ".partial"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.ProtocolHandler",
+      "title": "HTTP/HTTPS URL protocol handler registered",
+      "description": "A process wrote Windows URL association keys for HTTP or HTTPS protocol handling.",
+      "group": "SV.Benign.Browser.Config",
+      "groupTitle": "Web browser integration and settings",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.protocol_handler"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers and web-enabled applications register URL protocol handlers, proxy settings, attachment zone policies, and helper extensions.",
+      "maliciousContext": "Adware or MITM tools may alter browser proxy settings or register rogue handlers without user consent.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": [
+          "\\Software\\Classes\\http\\shell\\open\\command",
+          "\\Software\\Classes\\https\\shell\\open\\command",
+          "\\RegisteredApplications"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.AttachmentPolicy",
+      "title": "Windows attachment zone policy written",
+      "description": "A process updated Windows Attachment Manager zone preservation settings in the registry.",
+      "group": "SV.Benign.Browser.Config",
+      "groupTitle": "Web browser integration and settings",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.attachment_policy"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers and web-enabled applications register URL protocol handlers, proxy settings, attachment zone policies, and helper extensions.",
+      "maliciousContext": "Adware or MITM tools may alter browser proxy settings or register rogue handlers without user consent.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments"
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.ProxyConfig",
+      "title": "Windows Internet proxy setting updated",
+      "description": "A process wrote Windows Internet Settings proxy or auto-configuration registry values.",
+      "group": "SV.Benign.Browser.Config",
+      "groupTitle": "Web browser integration and settings",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.proxy_config"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers and web-enabled applications register URL protocol handlers, proxy settings, attachment zone policies, and helper extensions.",
+      "maliciousContext": "Adware or MITM tools may alter browser proxy settings or register rogue handlers without user consent.",
+      "event": "registry.set",
+      "where": {
+        "key|endsWith": "\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        "value": [
+          "AutoConfigURL",
+          "ProxyEnable",
+          "ProxyOverride",
+          "ProxyServer"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Browser.HelperExtensionReg",
+      "title": "Browser helper object or native messaging host registered",
+      "description": "A process registered a browser helper object or native messaging host manifest key.",
+      "group": "SV.Benign.Browser.Config",
+      "groupTitle": "Web browser integration and settings",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "browser",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "browser.helper_reg"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Browsers and web-enabled applications register URL protocol handlers, proxy settings, attachment zone policies, and helper extensions.",
+      "maliciousContext": "Adware or MITM tools may alter browser proxy settings or register rogue handlers without user consent.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": [
+          "\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects",
+          "\\Google\\Chrome\\NativeMessagingHosts\\",
+          "\\Microsoft\\Edge\\NativeMessagingHosts\\",
+          "\\Mozilla\\NativeMessagingHosts\\"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.CompilerInvoke",
+      "title": "Language compiler invoked",
+      "description": "A standard compiler (csc, cl, clang, gcc, rustc, go, javac, or vbc) executed to compile code.",
+      "group": "SV.Benign.Developer.Toolchain",
+      "groupTitle": "Software development toolchain",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.compiler"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers routinely invoke compilers, build runners, package managers, version control clients, and IDEs to build and test software.",
+      "maliciousContext": "Living-off-the-land attacks occasionally invoke built-in compilers like csc.exe or msbuild.exe to compile payloads on disk.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "devCompilers"
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.BuildRunner",
+      "title": "Software build system invoked",
+      "description": "A build runner (MSBuild, dotnet, CMake, Ninja, Gradle, or Maven) started to build a project.",
+      "group": "SV.Benign.Developer.Toolchain",
+      "groupTitle": "Software development toolchain",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.build_runner"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers routinely invoke compilers, build runners, package managers, version control clients, and IDEs to build and test software.",
+      "maliciousContext": "Living-off-the-land attacks occasionally invoke built-in compilers like csc.exe or msbuild.exe to compile payloads on disk.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "devBuildTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.PackageManager",
+      "title": "Developer package manager executed",
+      "description": "A language package manager (npm, pip, NuGet, pnpm, yarn, uv, or conda) executed.",
+      "group": "SV.Benign.Developer.Toolchain",
+      "groupTitle": "Software development toolchain",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.pkg_manager"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers routinely invoke compilers, build runners, package managers, version control clients, and IDEs to build and test software.",
+      "maliciousContext": "Living-off-the-land attacks occasionally invoke built-in compilers like csc.exe or msbuild.exe to compile payloads on disk.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "devPkgManagers"
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.VersionControl",
+      "title": "Version control client executed",
+      "description": "Git, GitHub CLI, or Subversion executed to inspect or synchronize source repositories.",
+      "group": "SV.Benign.Developer.Toolchain",
+      "groupTitle": "Software development toolchain",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.vcs"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers routinely invoke compilers, build runners, package managers, version control clients, and IDEs to build and test software.",
+      "maliciousContext": "Living-off-the-land attacks occasionally invoke built-in compilers like csc.exe or msbuild.exe to compile payloads on disk.",
+      "event": "process.start",
+      "where": {
+        "process": [
+          "gh.exe",
+          "git-remote-https.exe",
+          "git.exe",
+          "svn.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.IdeLaunch",
+      "title": "Integrated development environment launched",
+      "description": "Visual Studio, VS Code, or a JetBrains IDE started in the sandbox.",
+      "group": "SV.Benign.Developer.Toolchain",
+      "groupTitle": "Software development toolchain",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.ide"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers routinely invoke compilers, build runners, package managers, version control clients, and IDEs to build and test software.",
+      "maliciousContext": "Living-off-the-land attacks occasionally invoke built-in compilers like csc.exe or msbuild.exe to compile payloads on disk.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "devIdes"
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.SourceArtifactWrite",
+      "title": "Compiled object or symbol artifacts written",
+      "description": "A process wrote compiler intermediate or debug symbol files (.obj, .pdb, .pyc, .class, .rlib).",
+      "group": "SV.Benign.Developer.Workspace",
+      "groupTitle": "Developer workspace and diagnostics",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.build_artifacts"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Engineering environments write build outputs, configure local crash dump folders, adjust script settings, and run local web servers.",
+      "maliciousContext": "Adversaries can abuse profiler environment variables or script policy keys if paired with untrusted binaries.",
+      "event": "file.create",
+      "where": {
+        "extension": [
+          "class",
+          "ilk",
+          "obj",
+          "pdb",
+          "pyc",
+          "rlib"
+        ]
+      },
+      "count": 3,
+      "withinSeconds": 30,
+      "distinctBy": "path"
+    },
+    {
+      "id": "SV.Benign.Developer.CrashDumpConfig",
+      "title": "Local crash dump folder configured",
+      "description": "A process wrote Windows Error Reporting LocalDumps settings for crash diagnostics.",
+      "group": "SV.Benign.Developer.Workspace",
+      "groupTitle": "Developer workspace and diagnostics",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.crash_dump"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Engineering environments write build outputs, configure local crash dump folders, adjust script settings, and run local web servers.",
+      "maliciousContext": "Adversaries can abuse profiler environment variables or script policy keys if paired with untrusted binaries.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": "\\Windows\\Windows Error Reporting\\LocalDumps"
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.ScriptPolicyWrite",
+      "title": "PowerShell module path or local execution preference updated",
+      "description": "A process updated PowerShell module search path or shell execution preference keys.",
+      "group": "SV.Benign.Developer.Workspace",
+      "groupTitle": "Developer workspace and diagnostics",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.script_policy"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Engineering environments write build outputs, configure local crash dump folders, adjust script settings, and run local web servers.",
+      "maliciousContext": "Adversaries can abuse profiler environment variables or script policy keys if paired with untrusted binaries.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": "\\SOFTWARE\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell"
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.ProfilerEnvConfig",
+      "title": "Developer SDK path or runtime tool environment configured",
+      "description": "A process updated user PATH or SDK environment variables under HKCU\\Environment.",
+      "group": "SV.Benign.Developer.Workspace",
+      "groupTitle": "Developer workspace and diagnostics",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.path_env"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Engineering environments write build outputs, configure local crash dump folders, adjust script settings, and run local web servers.",
+      "maliciousContext": "Adversaries can abuse profiler environment variables or script policy keys if paired with untrusted binaries.",
+      "event": "registry.set",
+      "where": {
+        "key|equals": "HKCU\\Environment",
+        "value": [
+          "GOPATH",
+          "JAVA_HOME",
+          "PATH",
+          "Path",
+          "RUSTUP_HOME"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Developer.WebServerAdmin",
+      "title": "Local web development server or IIS admin started",
+      "description": "A local web server or runtime host (Node, Python, IIS Express, Kestrel, or appcmd) started.",
+      "group": "SV.Benign.Developer.Workspace",
+      "groupTitle": "Developer workspace and diagnostics",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "developer",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "developer.web_server"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Engineering environments write build outputs, configure local crash dump folders, adjust script settings, and run local web servers.",
+      "maliciousContext": "Adversaries can abuse profiler environment variables or script policy keys if paired with untrusted binaries.",
+      "event": "process.start",
+      "where": {
+        "process": [
+          "appcmd.exe",
+          "iisexpress.exe",
+          "nginx.exe",
+          "node.exe",
+          "python.exe",
+          "python3.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.ArchiverTool",
+      "title": "Archive manager utility launched",
+      "description": "A standard desktop archive manager (7-Zip, WinRAR, Bandizip, or PeaZip) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.archiver"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "archiverTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.FileManagerSearch",
+      "title": "File manager or disk search utility launched",
+      "description": "A desktop file search, disk analyzer, or commander tool (Everything, Total Commander, WizTree) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.file_manager"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "fileManagerTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.MediaPlayerViewer",
+      "title": "Media player or image viewer launched",
+      "description": "A desktop audio/video player or image viewer (VLC, mpv, PotPlayer, foobar2000, IrfanView) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.media_viewer"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "mediaViewerTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.TextNotesEditor",
+      "title": "Text or note editor launched",
+      "description": "A plain-text or Markdown editor (Notepad, Notepad++, Sublime Text, Obsidian, Typora) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.text_editor"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "textEditorTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.PdfViewerLaunch",
+      "title": "PDF document viewer launched",
+      "description": "A desktop PDF reader (SumatraPDF, Foxit PDF Reader, Adobe Acrobat Reader) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.pdf_viewer"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "pdfViewerTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.SystemUtilitySuite",
+      "title": "System inspection or productivity utility launched",
+      "description": "A desktop system utility (PowerToys, Process Explorer, HWiNFO, CPU-Z, Rufus) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.system_suite"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "sysUtilTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.ScreenshotCaptureApp",
+      "title": "Screenshot or annotation utility launched",
+      "description": "A user-initiated screenshot utility (Snipping Tool, ShareX, Flameshot, Greenshot, Snipaste) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.screenshot_tool"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "screenshotTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.ClipboardLauncherTool",
+      "title": "Desktop launcher, hotkey, or clipboard manager launched",
+      "description": "A desktop quick launcher, hotkey tool, or clipboard manager (Ditto, Listary, Flow Launcher, AutoHotkey) started.",
+      "group": "SV.Benign.Utility.DesktopTools",
+      "groupTitle": "Desktop utility applications",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.launcher_tool"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Everyday Windows desktop utilities include archivers, file search tools, media players, text editors, PDF viewers, and system monitors.",
+      "maliciousContext": "Malware rarely mimics signed desktop utilities, though trojanized downloads can execute alongside a utility launcher.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "equals",
+        "list": "launcherTools"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.ArchiveExtractTemp",
+      "title": "Archiver extracted files into temporary directory",
+      "description": "A recognized desktop archive tool extracted files into the user Temp folder.",
+      "group": "SV.Benign.Utility.Operations",
+      "groupTitle": "Routine utility file and system operations",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.archive_extract"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Desktop utilities routinely extract archives to Temp, save JSON/INI preferences, cache thumbnails, and query hardware or display metrics.",
+      "maliciousContext": "Standalone hardware queries or temporary extractions are benign unless corroborated by anti-analysis evasion or malicious payloads.",
+      "event": "file.create",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "archiverTools"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.UserSettingsIniJson",
+      "title": "Application saved user configuration file in AppData",
+      "description": "A process persisted routine user preferences (.ini, .json, .xml, .toml, .cfg) under AppData.",
+      "group": "SV.Benign.Utility.Operations",
+      "groupTitle": "Routine utility file and system operations",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.user_config"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Desktop utilities routinely extract archives to Temp, save JSON/INI preferences, cache thumbnails, and query hardware or display metrics.",
+      "maliciousContext": "Standalone hardware queries or temporary extractions are benign unless corroborated by anti-analysis evasion or malicious payloads.",
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Users\\*\\AppData\\Roaming\\**\\*",
+              "?:\\Users\\*\\AppData\\Local\\**\\*"
+            ]
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "cfg",
+              "ini",
+              "json",
+              "toml",
+              "xml"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "path|contains": [
+          "\\Login Data",
+          "\\Local State",
+          "\\logins.json",
+          "\\Microsoft\\Windows\\Start Menu\\"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.LocalAppDataCache",
+      "title": "Application updated local log or thumbnail cache",
+      "description": "A process wrote routine application logs or database cache files under LocalAppData.",
+      "group": "SV.Benign.Utility.Operations",
+      "groupTitle": "Routine utility file and system operations",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.local_cache"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Desktop utilities routinely extract archives to Temp, save JSON/INI preferences, cache thumbnails, and query hardware or display metrics.",
+      "maliciousContext": "Standalone hardware queries or temporary extractions are benign unless corroborated by anti-analysis evasion or malicious payloads.",
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": "?:\\Users\\*\\AppData\\Local\\**\\*"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "cache",
+              "db-wal",
+              "log"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "path|contains": [
+          "\\Login Data",
+          "\\Cookies",
+          "\\key4.db"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.DownloadFolderSave",
+      "title": "Media or image file saved in user Pictures or Videos",
+      "description": "A desktop application saved a standard image or media file into Pictures, Videos, or Music.",
+      "group": "SV.Benign.Utility.Operations",
+      "groupTitle": "Routine utility file and system operations",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.media_export"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Desktop utilities routinely extract archives to Temp, save JSON/INI preferences, cache thumbnails, and query hardware or display metrics.",
+      "maliciousContext": "Standalone hardware queries or temporary extractions are benign unless corroborated by anti-analysis evasion or malicious payloads.",
+      "event": "file.create",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Users\\*\\Pictures\\**\\*",
+              "?:\\Users\\*\\Videos\\**\\*",
+              "?:\\Users\\*\\Music\\**\\*"
+            ]
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "bmp",
+              "flac",
+              "gif",
+              "jpeg",
+              "jpg",
+              "mkv",
+              "mp3",
+              "mp4",
+              "png",
+              "webp"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.HardwareInfoQuery",
+      "title": "Hardware monitoring tool queried WMI system classes",
+      "description": "A recognized system utility queried WMI hardware or OS classes for display to the user.",
+      "group": "SV.Benign.Utility.Operations",
+      "groupTitle": "Routine utility file and system operations",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.hw_query"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Desktop utilities routinely extract archives to Temp, save JSON/INI preferences, cache thumbnails, and query hardware or display metrics.",
+      "maliciousContext": "Standalone hardware queries or temporary extractions are benign unless corroborated by anti-analysis evasion or malicious payloads.",
+      "event": "wmi.query",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "sysUtilTools"
+          },
+          {
+            "field": "wmiClass",
+            "op": "contains",
+            "value": [
+              "Win32_BaseBoard",
+              "Win32_OperatingSystem",
+              "Win32_Processor",
+              "Win32_VideoController"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.DisplayAudioConfig",
+      "title": "Desktop appearance or sound preference updated",
+      "description": "A process updated user desktop theme, DPI scaling, or audio mixer preferences in HKCU.",
+      "group": "SV.Benign.Utility.Operations",
+      "groupTitle": "Routine utility file and system operations",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.ui_prefs"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Desktop utilities routinely extract archives to Temp, save JSON/INI preferences, cache thumbnails, and query hardware or display metrics.",
+      "maliciousContext": "Standalone hardware queries or temporary extractions are benign unless corroborated by anti-analysis evasion or malicious payloads.",
+      "event": "registry.set",
+      "where": {
+        "key|contains": [
+          "\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+          "\\Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.TrayAppPrefWrite",
+      "title": "Desktop application persisted HKCU Software preferences",
+      "description": "A desktop utility saved standard per-user application settings under HKCU\\Software.",
+      "group": "SV.Benign.Utility.Operations",
+      "groupTitle": "Routine utility file and system operations",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.app_reg"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Desktop utilities routinely extract archives to Temp, save JSON/INI preferences, cache thumbnails, and query hardware or display metrics.",
+      "maliciousContext": "Standalone hardware queries or temporary extractions are benign unless corroborated by anti-analysis evasion or malicious payloads.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "7zfm.exe",
+              "everything.exe",
+              "notepad++.exe",
+              "powertoys.exe",
+              "sumatrapdf.exe",
+              "vlc.exe"
+            ]
+          },
+          {
+            "field": "key",
+            "op": "startsWith",
+            "value": "HKCU\\Software\\"
+          }
+        ]
+      },
+      "except": {
+        "key|contains": [
+          "\\CurrentVersion\\Run",
+          "\\Winlogon\\",
+          "\\Policies\\"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.SuiteLaunch",
+      "title": "Microsoft Office application started",
+      "description": "Word, Excel, PowerPoint, Outlook, or OneNote started from its installation folder.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.suite_launch"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "process.start",
+      "where": {
+        "process": [
+          "excel.exe",
+          "onenote.exe",
+          "outlook.exe",
+          "powerpnt.exe",
+          "winword.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.AltSuiteLaunch",
+      "title": "WPS Office or LibreOffice application started",
+      "description": "WPS Office or LibreOffice started to view or edit office documents.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.alt_suite"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "process.start",
+      "where": {
+        "process": [
+          "et.exe",
+          "soffice.bin",
+          "wpp.exe",
+          "wps.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.OwnerLockCreate",
+      "title": "Office document owner lock file created",
+      "description": "An office suite created a standard owner lock file (~$* or .~lock.*) while opening a document.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.lock_file"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "file.create",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "officeProcs"
+          },
+          {
+            "field": "fileName",
+            "op": "startsWith",
+            "value": [
+              ".~lock.",
+              "~$"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.StandardDocSave",
+      "title": "Office application saved a standard document",
+      "description": "An office suite wrote a standard non-macro document (.docx, .xlsx, .pptx, .odt, .rtf) to disk.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.document_save"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "officeProcs"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "officeDocExts"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.AtomicTempSave",
+      "title": "Office atomic temporary-to-document save rename",
+      "description": "An office application renamed a temporary save file (.tmp) into the target document path.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.atomic_save"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "officeProcs"
+          },
+          {
+            "field": "oldExtension",
+            "op": "equals",
+            "value": "tmp"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "officeDocExts"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.TemplateNormal",
+      "title": "Office updated standard user document template",
+      "description": "An office application read or updated its standard Normal.dotm or Templates configuration.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.normal_template"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "officeProcs"
+          },
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Templates\\*"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.RecentDocsMru",
+      "title": "Office updated recent documents list",
+      "description": "An office suite updated its Most Recently Used (File MRU) registry key after opening a file.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.recent_mru"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "officeProcs"
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Software\\Microsoft\\Office\\"
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\File MRU",
+              "\\Place MRU",
+              "\\User MRU"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Office.PrintSpool",
+      "title": "Office document print spool file created",
+      "description": "An office application or print spooler created a print job spool file (.spl/.shd) for printing.",
+      "group": "SV.Benign.Office.Suite",
+      "groupTitle": "Office document editing and printing",
+      "severity": "info",
+      "enabled": true,
+      "role": "profile",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "office",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "office.print_spool"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Office productivity suites create owner lock files (~$*), perform atomic temporary saves, update recent lists, and spool print jobs.",
+      "maliciousContext": "Malicious documents typically diverge from normal editing by spawning script interpreters, shells, or external template fetches.",
+      "event": "file.create",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": "?:\\Windows\\System32\\spool\\PRINTERS\\*"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "shd",
+              "spl"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
