@@ -293,10 +293,11 @@ public static class PeAndRuntimeStaticAnalyzer
                 }
             }
 
-            // Also check trailing bytes for PyInstaller CArchive cookie (tail 4 KiB).
-            if (!evidence.HasFact(StaticFactFlags.PyInstallerMarker) && fileLength >= 64)
+            // Also check trailing overlay bytes for PyInstaller CArchive cookie (tail 4 KiB of overlay).
+            // Real PyInstaller CArchive footers always reside in the PE overlay, never inside compiled sections.
+            if (!evidence.HasFact(StaticFactFlags.PyInstallerMarker) && overlaySize >= 64 && fileLength >= 64)
             {
-                int tailProbe = (int)Math.Min(4096L, fileLength);
+                int tailProbe = (int)Math.Min(4096L, overlaySize);
                 Span<byte> tailBuf = stackalloc byte[tailProbe];
                 int tailRead = ReadSlice(stream, fileLength - tailProbe, tailBuf);
                 if (tailRead > 0 && tailBuf[..tailRead].IndexOf(PyInstallerCookie) >= 0)
@@ -2132,6 +2133,14 @@ public static class PeAndRuntimeStaticAnalyzer
                     codeBuf = ArrayPool<byte>.Shared.Rent(want);
                     codeLen = ReadSlice(stream, rawOff, codeBuf.AsSpan(0, want));
                 }
+            }
+            else if (fileLength > 0)
+            {
+                // Header-stomped, zero-section, or packer-obfuscated PEs without an executable
+                // section flag still get bounded raw image Tier-2 opcode scanning.
+                int want = (int)Math.Min(fileLength, Tier2OpcodePatternScanner.MaxCodeScanBytes);
+                codeBuf = ArrayPool<byte>.Shared.Rent(want);
+                codeLen = ReadSlice(stream, 0, codeBuf.AsSpan(0, want));
             }
 
             if (dataSectionIndex >= 0 && dataSectionIndex < sections.Length)

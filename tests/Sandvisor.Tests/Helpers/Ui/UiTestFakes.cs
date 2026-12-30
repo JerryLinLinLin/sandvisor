@@ -325,6 +325,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
                 Success: true,
                 RulePacks: new ListRulePacksResponse([.. RulePacks], MaxCustomPacks: 4, MaxTotalCustomGraphRules: 64)),
 
+            IpcCommands.GetRulePackPreview => HandleGetRulePackPreview(request),
+
             IpcCommands.ToggleRulePack => HandleToggleRulePack(request),
 
             IpcCommands.ImportCustomRulePack => HandleImportCustomRulePack(request),
@@ -1938,6 +1940,30 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             LatestReport: reportDto);
         _reportBySandboxId[sandboxId] = response;
         return new IpcResponse(request.RequestId, Success: true, DetectionReport: response);
+    }
+
+    private IpcResponse HandleGetRulePackPreview(IpcRequest request)
+    {
+        GetRulePackPreviewRequest? req = request.RulePackPreview;
+        if (req is null || string.IsNullOrWhiteSpace(req.PackId))
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Missing pack preview request.");
+        }
+
+        RulePackInfo? pack = RulePacks.FirstOrDefault(
+            p => string.Equals(p.PackId, req.PackId, StringComparison.OrdinalIgnoreCase));
+        if (pack is null)
+        {
+            return new IpcResponse(request.RequestId, Success: false, ErrorMessage: "Rule pack not found.", ErrorCode: IpcErrorCodes.NotFound);
+        }
+
+        string json = !string.IsNullOrWhiteSpace(pack.PreviewJson)
+            ? pack.PreviewJson
+            : $"{{\n  \"packId\": \"{pack.PackId}\",\n  \"name\": \"{pack.Name}\",\n  \"rules\": []\n}}";
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            RulePackPreview: new RulePackPreviewResponse(pack.PackId, json));
     }
 
     private IpcResponse HandleToggleRulePack(IpcRequest request)

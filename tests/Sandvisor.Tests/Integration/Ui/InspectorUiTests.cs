@@ -7254,6 +7254,229 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
         }
     }
 
+    [AvaloniaFact]
+    public async Task DetectionV4BehaviorContextCardAsyncRulePackPreviewAndLanguageSwitchLightDarkAsync()
+    {
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        SandvisorStateDocument seed = CreateSeedState("zh-CN");
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-3);
+
+        // Seed 6 Detection v4 built-in packs with PreviewJson omitted from LISTRULEPACKS to verify lazy GETRULEPACKPREVIEW!
+        backend.RulePacks =
+        [
+            new("benign-profiles", "良性行为画像", AstaRuleLayer.Generic, true, true, 60, 0, "识别安装程序、浏览器与开发工具等正常活动", Version: "4.0.0", PreviewJson: null),
+            new("windows-baseline", "Windows 行为基线", AstaRuleLayer.Generic, true, true, 145, 4, "启动项、服务、计划任务与系统脚本行为基线", Version: "4.0.0", PreviewJson: null),
+            new("threat-behaviors", "威胁行为指标", AstaRuleLayer.Generic, true, true, 135, 8, "勒索加密、凭据窃取、挖矿与横向移动行为指标", Version: "4.0.0", PreviewJson: null),
+            new("api-hooks", "用户态 API 与 Hook 规则", AstaRuleLayer.ApiHook, true, true, 84, 4, "进程注入、反分析、AMSI/ETW 篡改与令牌滥用规则", Version: "4.0.0", PreviewJson: null),
+            new("kill-chains", "多阶段攻击链", AstaRuleLayer.Specific, true, true, 90, 12, "高精度多步行为序列与跨进程攻击链关联", Version: "4.0.0", PreviewJson: null),
+            new("host-integrity", "主机完整性与离线差异校验", AstaRuleLayer.Specific, true, true, 30, 0, "WFP 网络隔离、内存提取与离线 VHDX 完整性校验", Version: "4.0.0", PreviewJson: null),
+        ];
+
+        backend.SetTelemetry(ReviewSandboxId, CreateRichTelemetrySnapshot(ReviewSandboxId, "Sample Analysis Lab", isRunning: true));
+
+        var dualContextFindingZh = new DetectionFindingDto(
+            FindingId: "f:1:3:SV.Chain.Stealer.EtwOnly:tree:1",
+            BootSeq: 1,
+            Layer: AstaRuleLayer.Specific,
+            RuleId: "SV.Chain.Stealer.EtwBrowserCredExfil",
+            GroupKey: "SV.Chain.Stealer.EtwOnly",
+            ExecutionTreeGroup: "tree:1",
+            Severity: TelemetrySignalSeverity.Critical,
+            TrustLevel: TelemetryTrustLevel.GuestReported,
+            Title: "非浏览器进程读取凭据库并外联（ETW 独立链路）",
+            Detail: "非官方浏览器进程读取了 Chromium 或 Firefox 凭据数据库，随后在短时间内向公网地址发起外连，无需依赖 API Hook 即可识别窃密外泄行为。",
+            AttckIds: ["T1555.003", "T1041"],
+            Occurrences: 1,
+            FirstUtc: t0,
+            LastUtc: t0.AddSeconds(2),
+            LeadActor: "stealer.exe",
+            LeadPid: 4040,
+            IsStrong: true,
+            EvidenceSummaries:
+            [
+                @"file.read: C:\Users\SandvisorUser\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+                "network.observe: TCP 198.51.100.42:443 (outbound)",
+            ],
+            GroupTitle: "纯 ETW 浏览器凭据外泄链路",
+            BenignContext: "合法的浏览器只读取自身配置目录中的凭据库；普通软件不会静默读取第三方浏览器的 Login Data 或 Local State 并立即外发数据。",
+            MaliciousContext: "信息窃取木马在未启用深度 API 钩子时仍会通过文件读取与外网传输完成凭据盗取，属于高置信度恶意行为。");
+
+        backend.SetDetectionAnalysis(ReviewSandboxId, new DetectionAnalysisResponse(
+            SandboxId: ReviewSandboxId,
+            BootSeq: 1,
+            AnalysisRevision: 12,
+            HasData: true,
+            IsLegacyUnscored: false,
+            CurrentSafetyScore: 28,
+            LowestSafetyScore: 28,
+            LowestSafetyScoreElapsedSec: 1.8,
+            Verdict: DetectionVerdict.Malicious,
+            HardCeiling: 30,
+            HasCoverageGap: false,
+            CoverageGapReason: null,
+            ActiveElapsedSec: 12.0,
+            BenignRadarAxes: [new("utility", 10)],
+            MaliciousRadarAxes: [new("stealer", 92)],
+            AttckHits: [new("T1555.003", "Credential Access", TelemetrySignalSeverity.Critical, 1, [dualContextFindingZh.FindingId])],
+            Slices: [new DetectionSliceDto(0, t0, t0.AddSeconds(5), 5.0, 28, -72, false, null, "offline", [])],
+            Findings: [dualContextFindingZh],
+            ActiveDecisionModelName: "Built-in Offline Baseline",
+            IsUsingOfflineBaseline: true));
+
+        backend.SetDetectionReport(ReviewSandboxId, new DetectionReportResponse(
+            SandboxId: ReviewSandboxId,
+            ReportRevision: 1,
+            HasReport: true,
+            CanGenerateInterim: true,
+            CooldownRemainingSeconds: 0,
+            IsGenerationInProgress: false,
+            LatestReport: new DetectionReportDto(
+                ReportId: 1,
+                BootSeq: 1,
+                GeneratedUtc: t0.AddSeconds(12),
+                ReportKind: DetectionReportKind.Final,
+                IsInterim: false,
+                IsStaleAfterOfflineScan: false,
+                ModelProfileId: null,
+                ModelDisplayName: "Built-in Deterministic Summary",
+                IsDeterministicFallback: true,
+                FallbackReason: null,
+                FinalSafetyScore: 28,
+                LowestSafetyScore: 28,
+                Verdict: DetectionVerdict.Malicious,
+                Kpi: new DetectionReportKpiDto(28, 28, 1.8, 12.0, 1, 1, 0, 0, 6, 4, 2, false, false),
+                ExecutiveSummary: "检测到高置信度浏览器凭据读取并外联行为。",
+                Sections: [new("关键发现", "stealer.exe 读取 Chrome 凭据存储并外连公网端点。")],
+                SummaryParagraphs: ["检测到高置信度浏览器凭据读取并外联行为。"],
+                CitedFindingIds: [dualContextFindingZh.FindingId],
+                RecommendedActions: ["检查进程详情与网络连接记录。"])));
+
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        viewModel.Inspector.SetSkeletonTimingsForTesting(TimeSpan.FromMilliseconds(500), TimeSpan.Zero);
+
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+        window.Show();
+
+        try
+        {
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            // 1. Navigate to Inspector -> Report -> click Finding card -> verify calm Behavior Context Card!
+            viewModel.NavigateInspectorCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(
+                viewModel.Inspector.Sandboxes.Single(static s => s.SandboxId == ReviewSandboxId));
+            await WaitUntilAsync(() => viewModel.Inspector.ShowAnalysisActive, window);
+
+            viewModel.Inspector.SelectTabReportCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowReportReady, window);
+            PumpUi(window);
+
+            InspectorReportFindingRow findingRow = Assert.Single(viewModel.Inspector.FilteredReportFindings);
+            viewModel.Inspector.OpenReportFindingDetailCommand.Execute(findingRow);
+            PumpUi(window);
+
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.NotNull(viewModel.Inspector.SelectedDetail);
+            Assert.True(viewModel.Inspector.SelectedDetail!.HasDetectionContextCard);
+            Assert.True(viewModel.Inspector.SelectedDetail.HasDetectionBenignContext);
+            Assert.True(viewModel.Inspector.SelectedDetail.HasDetectionMaliciousContext);
+
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            InspectorDetailDrawerView drawerView = FindSingleDescendant<InspectorDetailDrawerView>(inspectorView);
+            Border? contextCard = drawerView.FindControl<Border>("DetectionBehaviorContextCard");
+            Assert.NotNull(contextCard);
+            Assert.True(contextCard!.IsVisible);
+
+            // Scroll the detail drawer so the calm Behavior Context Card (description + benign/malicious rows) is centered in view!
+            ScrollViewer? drawerScroll = drawerView.FindControl<ScrollViewer>("DrawerScrollViewer");
+            Assert.NotNull(drawerScroll);
+            drawerScroll!.Offset = new Vector(0, 260);
+            PumpUi(window);
+
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v4-drawer-context-card-light.png");
+
+            // Dark theme capture
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            drawerScroll.Offset = new Vector(0, 260);
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v4-drawer-context-card-dark.png");
+
+            // Compact viewport capture (820x560)
+            window.Width = 820;
+            window.Height = 560;
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "v4-drawer-context-card-compact-dark.png", minWidth: 800, minHeight: 500);
+
+            // Restore Light & 1160x700
+            window.Width = 1160;
+            window.Height = 700;
+            viewModel.Settings.SetThemeLightCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            // 2. Live language switch (zh-CN -> en-US) MUST trigger re-fetching GetDetectionAnalysis with en-US!
+            int analysisReqCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.GetDetectionAnalysis);
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            viewModel.Inspector.RefreshLocalizedText();
+            await WaitUntilAsync(
+                () => backend.SentRequests.Count(r => r.Command == IpcCommands.GetDetectionAnalysis) > analysisReqCountBefore,
+                window);
+            IpcRequest lastAnalysisReq = backend.SentRequests.Last(r => r.Command == IpcCommands.GetDetectionAnalysis);
+            Assert.Equal("en-US", lastAnalysisReq.DetectionAnalysis?.LanguageCode);
+
+            // 3. Settings -> Rule Packs Modal (6 packs) + async lazy GETRULEPACKPREVIEW in Light & Dark!
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+            viewModel.Settings.OpenRulePacksModalCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.IsRulePacksModalOpen && viewModel.RulePacksModal.RulePacks.Count == 6, window);
+            PumpUi(window);
+
+            Assert.True(viewModel.IsRulePacksModalOpen);
+            Assert.Equal(6, viewModel.RulePacksModal.RulePacks.Count);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v4-rule-packs-modal-light.png");
+
+            // Inspect Kill Chains pack -> lazily calls GETRULEPACKPREVIEW!
+            RulePackRowViewModel killChainsRow = viewModel.RulePacksModal.RulePacks.Single(static p => p.PackId == "kill-chains");
+            await viewModel.RulePacksModal.InspectRulePackCommand.ExecuteAsync(killChainsRow);
+            PumpUi(window);
+            Assert.True(viewModel.RulePacksModal.IsInspectingRulePack);
+            Assert.Contains("kill-chains", viewModel.RulePacksModal.InspectingPreviewJson, StringComparison.Ordinal);
+            Assert.Contains(backend.SentRequests, r => r.Command == IpcCommands.GetRulePackPreview && r.RulePackPreview?.PackId == "kill-chains");
+            CaptureIfRequested(window, screenshotDir, "v4-rule-pack-preview-light.png");
+
+            // Back to 6-pack list in Dark theme
+            viewModel.RulePacksModal.CloseRulePackInspectorCommand.Execute(null);
+            viewModel.Settings.SetThemeDarkCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "v4-rule-packs-modal-dark.png");
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate, Window window, int timeoutMs = 4000)
     {
         DateTimeOffset deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
