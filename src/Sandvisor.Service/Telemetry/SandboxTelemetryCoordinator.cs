@@ -2632,7 +2632,16 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         quarantined = false;
         try
         {
-            return new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, readOnly: readOnly);
+            var db = new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, readOnly: readOnly);
+            if (readOnly && db.LoadedSchemaVersion < 6)
+            {
+                // Stopped/archived pre-v6 databases require one-time transactional DDL migration
+                // (creating sandbox_counters, detection_reports, unified_events, etc.) before querying.
+                db.Dispose();
+                db = new SandboxTelemetryDatabase(sandboxId, sandboxName, dbPath, _logger, readOnly: false);
+            }
+
+            return db;
         }
         catch (SqliteException ex) when (SqliteDatabaseSupport.IsCorruptionError(ex))
         {

@@ -167,20 +167,20 @@ internal sealed partial class SandboxTelemetryCoordinator
             return;
         }
 
-        string? sandboxName = null;
-        string? ownerSid = null;
-        if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? running) && running is not null)
-        {
-            sandboxName = running.Name;
-            ownerSid = running.OwnerSid;
-        }
-
         lock (GetIngestLock(trimmedId))
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }
+
+            if (!_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? running) || running is null)
+            {
+                return;
+            }
+
+            string sandboxName = running.Name;
+            string? ownerSid = running.OwnerSid;
 
             SandboxDetectionPipeline pipeline = GetOrCreatePipeline(trimmedId, sandboxName, ownerSid);
             if (pipeline.IsFinalized)
@@ -1371,6 +1371,13 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         lock (GetIngestLock(sandboxId))
         {
+            if (Volatile.Read(ref _disposed) != 0
+                || !_hostCoalescers.TryGetValue(sandboxId, out HostFeedCoalescer? currentCoalescer)
+                || !ReferenceEquals(currentCoalescer, coalescer))
+            {
+                return;
+            }
+
             SandboxDetectionPipeline pipeline = GetOrCreatePipeline(sandboxId, sandboxName, ownerSid);
             long maxStorageBytes = Volatile.Read(ref _maxStorageBytes);
             AsyncDecisionDispatchPlan? reservedPlan = null;
@@ -2569,13 +2576,13 @@ internal sealed partial class SandboxTelemetryCoordinator
 
     private void ClearDetectionRuntimeState(string sandboxId)
     {
-        if (_hostCoalescers.TryRemove(sandboxId, out HostFeedCoalescer? coalescer))
-        {
-            coalescer.Dispose();
-        }
-
         lock (GetIngestLock(sandboxId))
         {
+            if (_hostCoalescers.TryRemove(sandboxId, out HostFeedCoalescer? coalescer))
+            {
+                coalescer.Dispose();
+            }
+
             if (_pipelines.TryRemove(sandboxId, out SandboxDetectionPipeline? removed))
             {
                 removed.MarkFinalized();

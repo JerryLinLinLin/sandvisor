@@ -1924,15 +1924,22 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 Assert.True(res.IsPe);
             }
 
-            // Wait briefly for the 100 ms host signal coalescer to flush into SQLite.
+            // Wait for the 100 ms host signal coalescer (including first-time rule-pack cold load)
+            // to flush into SQLite cleanly without brittle fixed-delay races.
             await Task.Delay(350, TestContext.Current.CancellationToken);
-
+            DateTimeOffset flushDeadline = DateTimeOffset.UtcNow.AddSeconds(5);
             foreach ((string sbId, _, SvMemoryPayloadReason reason, bool expectSignal) in cases)
             {
                 string dbPath = SandboxTelemetryDatabase.GetDatabasePath(workspace, sbId);
                 HashSet<string> signals = ReadAllSignalCodesFromSqlite(dbPath);
                 if (expectSignal)
                 {
+                    while (!signals.Contains("HostUnmappedPeDetected") && DateTimeOffset.UtcNow < flushDeadline)
+                    {
+                        await Task.Delay(50, TestContext.Current.CancellationToken);
+                        signals = ReadAllSignalCodesFromSqlite(dbPath);
+                    }
+
                     Assert.True(
                         signals.Contains("HostUnmappedPeDetected"),
                         $"Expected HostUnmappedPeDetected for reason={reason} ({sbId}).");

@@ -7428,15 +7428,29 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Settings.WaitForPendingSaveAsync();
             PumpUi(window);
 
-            // 2. Live language switch (zh-CN -> en-US) MUST trigger re-fetching GetDetectionAnalysis with en-US!
+            // 2. Live language switch (zh-CN -> en-US) MUST trigger re-fetching GetDetectionAnalysis with en-US
+            //    and MUST NOT reset active ReportCooldownSeconds or clobber IsGeneratingReport!
+            viewModel.Inspector.ReportCooldownSeconds = 19;
+            viewModel.Inspector.IsGeneratingReport = true;
             int analysisReqCountBefore = backend.SentRequests.Count(r => r.Command == IpcCommands.GetDetectionAnalysis);
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
             viewModel.Inspector.RefreshLocalizedText();
             await WaitUntilAsync(
                 () => backend.SentRequests.Count(r => r.Command == IpcCommands.GetDetectionAnalysis) > analysisReqCountBefore,
                 window);
+            PumpUi(window);
             IpcRequest lastAnalysisReq = backend.SentRequests.Last(r => r.Command == IpcCommands.GetDetectionAnalysis);
             Assert.Equal("en-US", lastAnalysisReq.DetectionAnalysis?.LanguageCode);
+            Assert.Equal(19, viewModel.Inspector.ReportCooldownSeconds);
+            Assert.True(viewModel.Inspector.IsGeneratingReport);
+            viewModel.Inspector.IsGeneratingReport = false;
+            viewModel.Inspector.ReportCooldownSeconds = 0;
+
+            // Verify InspectorAnalysisDriverRow prefers localized MatchedFinding.Title over raw Driver.Title
+            var driverRow = new InspectorAnalysisDriverRow(
+                new DetectionSliceDriverDto("SV.Chain.Stealer.EtwBrowserCredExfil", AstaRuleLayer.Specific, TelemetrySignalSeverity.Critical, 40.0, "Raw English"),
+                dualContextFindingZh);
+            Assert.Equal(dualContextFindingZh.Title, driverRow.Title);
 
             // 3. Settings -> Rule Packs Modal (6 packs) + async lazy GETRULEPACKPREVIEW in Light & Dark!
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);

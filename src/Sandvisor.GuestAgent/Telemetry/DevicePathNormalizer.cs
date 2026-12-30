@@ -254,18 +254,25 @@ internal sealed class DevicePathNormalizer
         return NormalizeWithSystemCache(trimmed, isNoisyFilePath);
     }
 
+    private static readonly string s_windowsDirWithSlash = ResolveWindowsDirWithSlash();
+
+    private static string ResolveWindowsDirWithSlash()
+    {
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (string.IsNullOrWhiteSpace(winDir))
+        {
+            return @"C:\Windows\";
+        }
+
+        return string.Concat(winDir.TrimEnd('\\'), @"\");
+    }
+
     private static bool TryNormalizeSystemRootPrefix(string path, out string normalized)
     {
         const string SystemRootPrefix = @"\SystemRoot\";
         if (path.StartsWith(SystemRootPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            if (string.IsNullOrWhiteSpace(winDir))
-            {
-                winDir = @"C:\Windows";
-            }
-
-            normalized = string.Concat(winDir.TrimEnd('\\'), @"\", path[SystemRootPrefix.Length..]);
+            normalized = string.Concat(s_windowsDirWithSlash, path.AsSpan(SystemRootPrefix.Length));
             return true;
         }
 

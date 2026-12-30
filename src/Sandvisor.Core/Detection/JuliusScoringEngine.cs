@@ -92,6 +92,8 @@ public static class JuliusScoringEngine
     private const double PeriodicEarlyIntervalSeconds = 30.0;
     private const double PeriodicLateIntervalSeconds = 45.0;
     private const int MaxTrackedRadarRuleAxisKeys = 1024;
+    private const string EvictedClusterFloorId = "EVICTED";
+    private const string EvictedRadarPeakToken = "__peak__";
     private const double Ln4 = 1.3862943611198906;
 
     private const double ScoreWeightBenign = 98.0;
@@ -112,6 +114,8 @@ public static class JuliusScoringEngine
         public int HardCeiling { get; set; } = 100;
 
         public bool HasSpecificOrHostOrStrongApi { get; set; }
+
+        public bool HasAnyApiHookSuspicious { get; set; }
 
         public bool HasStrongPhase3 { get; set; }
 
@@ -167,7 +171,8 @@ public static class JuliusScoringEngine
                 TacticUndampedRisk: TacticUndampedRisk.Count > 0 ? new Dictionary<string, double>(TacticUndampedRisk, StringComparer.OrdinalIgnoreCase) : null,
                 FamilyRisk: FamilyRisk.Count > 0 ? new Dictionary<string, double>(FamilyRisk, StringComparer.OrdinalIgnoreCase) : null,
                 BenignProfileHitsByAxis: BenignProfileHitsByAxis.Count > 0 ? new Dictionary<string, int>(BenignProfileHitsByAxis, StringComparer.OrdinalIgnoreCase) : null,
-                LastDeterministicScore: LastDeterministicScore);
+                LastDeterministicScore: LastDeterministicScore,
+                HasAnyApiHookSuspicious: HasAnyApiHookSuspicious);
     }
 
     public static DetectionVerdict ClassifyVerdict(int safetyScore)
@@ -599,6 +604,11 @@ public static class JuliusScoringEngine
                 cluster.HasSpecificOrHostOrStrongApi = true;
             }
 
+            if (finding.Layer == AstaRuleLayer.ApiHook)
+            {
+                cluster.HasAnyApiHookSuspicious = true;
+            }
+
             if (isRedlineEffective)
             {
                 cluster.HasRedlineHit = true;
@@ -797,7 +807,7 @@ public static class JuliusScoringEngine
 
         foreach (MutableClusterState cluster in clusters.Values)
         {
-            EvaluateClusterDeterministicScore(cluster, groupHitCounts, clusterAliases);
+            EvaluateClusterDeterministicScore(cluster);
             if (cluster.BenignCalibrationApplied)
             {
                 anyBenignCalibrationApplied = true;
@@ -1068,9 +1078,21 @@ public static class JuliusScoringEngine
             }
         }
 
-        IReadOnlyDictionary<string, JuliusClusterRiskState> persistedClusters = BuildPersistedClusterStates(
+        Dictionary<string, JuliusClusterRiskState> persistedClusters = BuildPersistedClusterStates(
             clusters,
             worstClusterId);
+        if (clusters.Count > persistedClusters.Count
+            || groupHitCounts.Count > 512
+            || customWeightTotals.Count > 512
+            || observedRadarBoosts.Count > 512)
+        {
+            PruneEvictedClusterMaps(
+                persistedClusters,
+                clusterAliases,
+                groupHitCounts,
+                customWeightTotals,
+                observedRadarBoosts);
+        }
 
         var updatedState = new JuliusStateSnapshot(
             BootSeq: state.BootSeq,
@@ -2066,6 +2088,7 @@ public static class JuliusScoringEngine
                     target.LowConfidenceTotalRisk + SanitizeNonNegativeFinite(snapshot.LowConfidenceTotalRisk));
                 target.HardCeiling = Math.Min(target.HardCeiling, Math.Clamp(snapshot.HardCeiling, HardCeilingKillChain, 100));
                 target.HasSpecificOrHostOrStrongApi |= snapshot.HasSpecificOrHostOrStrongApi;
+                target.HasAnyApiHookSuspicious |= snapshot.HasAnyApiHookSuspicious;
                 target.HasStrongPhase3 |= snapshot.HasStrongPhase3;
                 target.HasStrongPhase4 |= snapshot.HasStrongPhase4;
                 if (snapshot.LastStrongPhase3ElapsedSec is { } p3 && double.IsFinite(p3) && p3 >= 0.0)
@@ -2173,6 +2196,33 @@ public static class JuliusScoringEngine
             }
 
             result[legacyId] = legacy;
+        }
+
+        // Backfill HasAnyApiHookSuspicious once for pre-flag snapshots in a single O(|groupHitCounts|) pass
+        // so per-cluster evaluation stays strictly O(1).
+        if (state.GroupHitCounts is { Count: > 0 } priorGroupHits && result.Count > 0)
+        {
+            string apiHookPrefix = string.Concat(((int)AstaRuleLayer.ApiHook).ToString(CultureInfo.InvariantCulture), ":");
+            foreach ((string key, int count) in priorGroupHits)
+            {
+                if (count <= 0 || !key.StartsWith(apiHookPrefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                int lastPipe = key.LastIndexOf('|');
+                if (lastPipe < 0 || lastPipe + 1 >= key.Length)
+                {
+                    continue;
+                }
+
+                string rawCluster = key[(lastPipe + 1)..];
+                string resolved = ResolveClusterId(rawCluster, TelemetryTrustLevel.GuestReported, aliases);
+                if (result.TryGetValue(resolved, out MutableClusterState? target))
+                {
+                    target.HasAnyApiHookSuspicious = true;
+                }
+            }
         }
 
         return result;
@@ -2393,10 +2443,7 @@ public static class JuliusScoringEngine
         && finding.Severity == TelemetrySignalSeverity.Critical
         && (finding.Layer == AstaRuleLayer.Specific || effectiveTrust == TelemetryTrustLevel.HostVerified);
 
-    private static void EvaluateClusterDeterministicScore(
-        MutableClusterState cluster,
-        Dictionary<string, int> groupHitCounts,
-        IReadOnlyDictionary<string, string>? clusterAliases)
+    private static void EvaluateClusterDeterministicScore(MutableClusterState cluster)
     {
         int activeTactics = 0;
         int activePhase3Tactics = 0;
@@ -2443,10 +2490,9 @@ public static class JuliusScoringEngine
         // Tree-local Phase 1-2 Benign Calibration:
         // Eligible ONLY when 0 redlines && 0 Specific/ApiHook/HostVerified && activePhase3Or4Tactics == 0
         // && activeSuspiciousTactics <= 2 && !IsMixedTrust && BenignProfileHits >= 2 on dominant benign axis.
-        bool hasAnyApiHookSuspicious = HasClusterSuspiciousLayer(groupHitCounts, cluster.ClusterId, AstaRuleLayer.ApiHook, clusterAliases);
         bool benignCalibrationEligible = !cluster.HasRedlineHit
             && !cluster.HasSpecificOrHostOrStrongApi
-            && !hasAnyApiHookSuspicious
+            && !cluster.HasAnyApiHookSuspicious
             && activePhase3Or4Tactics == 0
             && activeTactics <= 2
             && !cluster.IsMixedTrust
@@ -2557,35 +2603,157 @@ public static class JuliusScoringEngine
         return false;
     }
 
-    private static bool HasClusterSuspiciousLayer(
+    private static void PruneEvictedClusterMaps(
+        Dictionary<string, JuliusClusterRiskState> persistedClusters,
+        IReadOnlyDictionary<string, string>? clusterAliases,
         Dictionary<string, int> groupHitCounts,
-        string clusterId,
-        AstaRuleLayer layer,
-        IReadOnlyDictionary<string, string>? clusterAliases)
+        Dictionary<string, double> customWeightTotals,
+        Dictionary<string, double> observedRadarBoosts)
     {
-        string prefix = string.Concat(((int)layer).ToString(CultureInfo.InvariantCulture), ":");
-        foreach ((string key, int count) in groupHitCounts)
+        bool IsRetainedCluster(string rawCluster)
         {
-            if (count <= 0 || !key.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            int lastPipe = key.LastIndexOf('|');
-            if (lastPipe < 0 || lastPipe + 1 >= key.Length)
-            {
-                continue;
-            }
-
-            string rawCluster = key[(lastPipe + 1)..];
-            string resolved = ResolveClusterId(rawCluster, TelemetryTrustLevel.GuestReported, clusterAliases);
-            if (string.Equals(resolved, clusterId, StringComparison.Ordinal))
+            if (string.Equals(rawCluster, HostAuditClusterId, StringComparison.Ordinal)
+                || string.Equals(rawCluster, EvictedClusterFloorId, StringComparison.Ordinal))
             {
                 return true;
             }
+
+            string resolved = ResolveClusterId(rawCluster, TelemetryTrustLevel.GuestReported, clusterAliases);
+            return string.Equals(resolved, HostAuditClusterId, StringComparison.Ordinal)
+                || string.Equals(resolved, EvictedClusterFloorId, StringComparison.Ordinal)
+                || persistedClusters.ContainsKey(resolved);
         }
 
-        return false;
+        if (groupHitCounts.Count > 0)
+        {
+            List<string>? toRemove = null;
+            foreach (string key in groupHitCounts.Keys)
+            {
+                string? rawCluster = TryExtractClusterFromGroupHitKey(key);
+                if (rawCluster is not null && !IsRetainedCluster(rawCluster))
+                {
+                    toRemove ??= [];
+                    toRemove.Add(key);
+                }
+            }
+
+            if (toRemove is not null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    _ = groupHitCounts.Remove(toRemove[i]);
+                }
+            }
+        }
+
+        if (customWeightTotals.Count > 0)
+        {
+            List<string>? toRemove = null;
+            foreach (string key in customWeightTotals.Keys)
+            {
+                string? rawCluster = TryExtractClusterFromGroupHitKey(key);
+                if (rawCluster is not null && !IsRetainedCluster(rawCluster))
+                {
+                    toRemove ??= [];
+                    toRemove.Add(key);
+                }
+            }
+
+            if (toRemove is not null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    _ = customWeightTotals.Remove(toRemove[i]);
+                }
+            }
+        }
+
+        if (observedRadarBoosts.Count > 0)
+        {
+            List<string>? toRemove = null;
+            Dictionary<(char Dir, string Cluster, string Axis), double>? evictedClusterTotals = null;
+
+            foreach ((string key, double boost) in observedRadarBoosts)
+            {
+                if (key.Length < 4 || key[1] != ':')
+                {
+                    continue;
+                }
+
+                char dir = char.ToUpperInvariant(key[0]);
+                if (dir is not ('B' or 'M'))
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<char> payload = key.AsSpan(2);
+                int lastPipe = payload.LastIndexOf('|');
+                if (lastPipe <= 0 || lastPipe + 1 >= payload.Length)
+                {
+                    continue;
+                }
+
+                int firstPipe = payload[..lastPipe].IndexOf('|');
+                string rawCluster = firstPipe > 0 ? payload[..firstPipe].ToString() : LegacyClusterId;
+                if (IsRetainedCluster(rawCluster))
+                {
+                    continue;
+                }
+
+                toRemove ??= [];
+                toRemove.Add(key);
+
+                if (double.IsFinite(boost) && boost > 0.0)
+                {
+                    string resolvedCluster = ResolveClusterId(rawCluster, TelemetryTrustLevel.GuestReported, clusterAliases);
+                    string axis = payload[(lastPipe + 1)..].ToString().ToLowerInvariant();
+                    evictedClusterTotals ??= [];
+                    (char Dir, string Cluster, string Axis) clusterAxisKey = (dir, resolvedCluster, axis);
+                    evictedClusterTotals[clusterAxisKey] = Math.Min(
+                        100.0,
+                        evictedClusterTotals.GetValueOrDefault(clusterAxisKey, 0.0) + boost);
+                }
+            }
+
+            if (toRemove is not null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                {
+                    _ = observedRadarBoosts.Remove(toRemove[i]);
+                }
+            }
+
+            // Preserve peak per-cluster radar scores from evicted clusters in at most 12 fixed
+            // EVICTED floor keys so radar history never disappears while per-rule maps stay bounded.
+            if (evictedClusterTotals is not null)
+            {
+                foreach (((char dir, _, string axis), double clusterTotal) in evictedClusterTotals)
+                {
+                    string floorKey = string.Concat(dir == 'M' ? "M:" : "B:", EvictedClusterFloorId, "|", EvictedRadarPeakToken, "|", axis);
+                    double existingPeak = observedRadarBoosts.GetValueOrDefault(floorKey, 0.0);
+                    if (clusterTotal > existingPeak)
+                    {
+                        observedRadarBoosts[floorKey] = Math.Min(100.0, clusterTotal);
+                    }
+                }
+            }
+        }
+    }
+
+    private static string? TryExtractClusterFromGroupHitKey(string key)
+    {
+        if (key.StartsWith(BenignProfileDedupPrefix, StringComparison.Ordinal))
+        {
+            int pipe = key.IndexOf('|', BenignProfileDedupPrefix.Length);
+            return pipe > BenignProfileDedupPrefix.Length
+                ? key[BenignProfileDedupPrefix.Length..pipe]
+                : null;
+        }
+
+        int lastPipe = key.LastIndexOf('|');
+        return lastPipe >= 0 && lastPipe + 1 < key.Length
+            ? key[(lastPipe + 1)..]
+            : null;
     }
 
     private static bool IsWorseCluster(MutableClusterState candidate, MutableClusterState currentWorst)
@@ -3126,7 +3294,44 @@ public static class JuliusScoringEngine
 
         if (observedRadarBoosts.Count >= MaxTrackedRadarRuleAxisKeys)
         {
-            return;
+            if (!string.Equals(directionPrefix, "M", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            // Never let benign or lower-boost radar entries starve new malicious radar boosts.
+            string? evictBenignKey = null;
+            string? evictLowestMaliciousKey = null;
+            double lowestMaliciousBoost = safeBoost;
+
+            foreach ((string existingKey, double existingBoost) in observedRadarBoosts)
+            {
+                if (existingKey.Contains("|" + EvictedRadarPeakToken + "|", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (existingKey.StartsWith("B:", StringComparison.OrdinalIgnoreCase))
+                {
+                    evictBenignKey = existingKey;
+                    break;
+                }
+
+                if (existingKey.StartsWith("M:", StringComparison.OrdinalIgnoreCase)
+                    && existingBoost < lowestMaliciousBoost)
+                {
+                    lowestMaliciousBoost = existingBoost;
+                    evictLowestMaliciousKey = existingKey;
+                }
+            }
+
+            string? victimKey = evictBenignKey ?? evictLowestMaliciousKey;
+            if (victimKey is null)
+            {
+                return;
+            }
+
+            _ = observedRadarBoosts.Remove(victimKey);
         }
 
         observedRadarBoosts[key] = safeBoost;

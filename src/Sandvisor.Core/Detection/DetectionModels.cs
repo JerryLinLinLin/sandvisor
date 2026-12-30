@@ -493,7 +493,8 @@ public sealed record JuliusClusterRiskState(
     IReadOnlyDictionary<string, double>? TacticUndampedRisk = null,
     IReadOnlyDictionary<string, double>? FamilyRisk = null,
     IReadOnlyDictionary<string, int>? BenignProfileHitsByAxis = null,
-    int LastDeterministicScore = 100);
+    int LastDeterministicScore = 100,
+    bool HasAnyApiHookSuspicious = false);
 
 public sealed record JuliusFindingInput(
     string RuleId,

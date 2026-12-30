@@ -710,6 +710,7 @@ public sealed partial class NeroReportEngine
         }
 
         string redacted = redactor.RedactText(candidate);
+        redacted = TelemetryContextRedactor.ScrubInlinePrivateAndImdsIpLiterals(redacted);
         return StripControlAndFormatChars(redacted, maxChars);
     }
 

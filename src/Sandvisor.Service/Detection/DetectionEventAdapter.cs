@@ -483,6 +483,10 @@ internal sealed class DetectionEventAdapter
     private readonly List<PendingHostNetworkEntry> _pendingHostNetworkRing = [];
     private readonly Dictionary<(int Pid, ulong StartKey), TaintedContainerEdge> _taintedContainers = [];
     private readonly Dictionary<int, (string ClusterId, DateTimeOffset RecordedAtUtc)> _unbackedSpawnedChildClusters = [];
+    private const int MaxHealthWatermarkSessions = 64;
+    private const int MaxHealthSessionNameChars = 128;
+    private const string OverflowHealthSessionKey = "__overflow__";
+
     private readonly Dictionary<string, SessionHealthWatermark> _healthWatermarks = new(StringComparer.OrdinalIgnoreCase);
     private ulong _hookRingDroppedWatermark;
     private readonly List<string> _plan9SharePrefixes =
@@ -659,8 +663,19 @@ internal sealed class DetectionEventAdapter
             for (int i = 0; i < health.Count; i++)
             {
                 TelemetryHealthMetric metric = health[i];
-                string sessionKey = string.IsNullOrWhiteSpace(metric.SessionName) ? "__default__" : metric.SessionName;
-                _healthWatermarks.TryGetValue(sessionKey, out SessionHealthWatermark? prev);
+                string rawSessionName = string.IsNullOrWhiteSpace(metric.SessionName)
+                    ? "__default__"
+                    : metric.SessionName.Trim();
+                if (rawSessionName.Length > MaxHealthSessionNameChars)
+                {
+                    rawSessionName = rawSessionName[..MaxHealthSessionNameChars];
+                }
+
+                string watermarkKey = _healthWatermarks.ContainsKey(rawSessionName)
+                    || _healthWatermarks.Count < MaxHealthWatermarkSessions
+                    ? rawSessionName
+                    : OverflowHealthSessionKey;
+                _healthWatermarks.TryGetValue(watermarkKey, out SessionHealthWatermark? prev);
 
                 ulong curEventsLost = metric.EventsLost > 0 ? (ulong)metric.EventsLost : 0UL;
                 ulong curBuffersLost = metric.RealTimeBuffersLost > 0 ? (ulong)metric.RealTimeBuffersLost : 0UL;
@@ -676,7 +691,7 @@ internal sealed class DetectionEventAdapter
                 ulong deltaHookDropped = ComputeMonotonicDelta(curHookDropped, _hookRingDroppedWatermark);
                 _hookRingDroppedWatermark = Math.Max(_hookRingDroppedWatermark, curHookDropped);
 
-                _healthWatermarks[sessionKey] = new SessionHealthWatermark(
+                _healthWatermarks[watermarkKey] = new SessionHealthWatermark(
                     Math.Max(prev?.EventsLost ?? 0UL, curEventsLost),
                     Math.Max(prev?.RealTimeBuffersLost ?? 0UL, curBuffersLost),
                     Math.Max(prev?.RingDropped ?? 0UL, curRingDropped),
@@ -692,18 +707,18 @@ internal sealed class DetectionEventAdapter
                     // Classify by known GuestEnvironmentLayout session suffixes rather than brittle "Crit" substring
                     // matching (the 5 randomized primary session prefixes SysDiagTrace/PerfMonSess/EvtKernelLog/
                     // DevTraceSess/DispPerfTrace carry no suffix and host Critical Kernel-Process/Network/DNS/WMI).
-                    if (sessionKey.EndsWith("_Bulk", StringComparison.OrdinalIgnoreCase)
-                        || sessionKey.Contains("Bulk", StringComparison.OrdinalIgnoreCase))
+                    if (rawSessionName.EndsWith("_Bulk", StringComparison.OrdinalIgnoreCase)
+                        || rawSessionName.Contains("Bulk", StringComparison.OrdinalIgnoreCase))
                     {
                         // _Bulk hosts both Kernel-File (Create/Write/Rename/Delete) and Kernel-Registry, not only FileRead.
                         mask |= EventCategoryMask.FileMutation | EventCategoryMask.Registry | EventCategoryMask.FileRead;
                     }
-                    else if (sessionKey.EndsWith("_SysProc", StringComparison.OrdinalIgnoreCase))
+                    else if (rawSessionName.EndsWith("_SysProc", StringComparison.OrdinalIgnoreCase))
                     {
                         mask |= EventCategoryMask.Process;
                     }
-                    else if (sessionKey.EndsWith("_Watchdog", StringComparison.OrdinalIgnoreCase)
-                        || sessionKey.Contains("Watchdog", StringComparison.OrdinalIgnoreCase))
+                    else if (rawSessionName.EndsWith("_Watchdog", StringComparison.OrdinalIgnoreCase)
+                        || rawSessionName.Contains("Watchdog", StringComparison.OrdinalIgnoreCase))
                     {
                         mask |= EventCategoryMask.Process | EventCategoryMask.Network;
                     }

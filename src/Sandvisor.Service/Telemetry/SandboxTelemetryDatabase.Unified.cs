@@ -398,7 +398,13 @@ internal sealed partial class SandboxTelemetryDatabase
                 remotePort: remotePort);
         }
 
-        if (!existingSeq.HasValue && !string.IsNullOrEmpty(secondaryMatchKey))
+        // For HostVerified network rows with no guest process identity, FindMatchingUnifiedSeqLocked
+        // delegates to FindUniqueHostVerifiedGuestNetworkRowLocked which already matches on
+        // remoteEndpoint + remotePort independently of matchKey; skip the redundant second lookup.
+        bool isHostVerifiedUnattributed = processStartKey == 0
+            && processId <= 0
+            && trust == TelemetryTrustLevel.HostVerified;
+        if (!existingSeq.HasValue && !isHostVerifiedUnattributed && !string.IsNullOrEmpty(secondaryMatchKey))
         {
             existingSeq = FindMatchingUnifiedSeqLocked(
                 tx,

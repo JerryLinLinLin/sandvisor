@@ -210,9 +210,18 @@ internal sealed partial class RulePackManager
 
                 bool isBuiltIn = BuiltInRulePackRegistry.TryGetDescriptor(packId, out RulePackDescriptor? builtInDescriptor)
                     && builtInDescriptor is not null;
+                bool hadPreviousBuiltInOverride = false;
+                bool previousBuiltInOverride = false;
+                int customIndex = -1;
+                LoadedCustomPack? previousCustomPack = null;
+
                 if (isBuiltIn)
                 {
-                    if (request.Enabled == builtInDescriptor!.DefaultEnabled)
+                    hadPreviousBuiltInOverride = _builtInOverrides.TryGetValue(
+                        builtInDescriptor!.PackId,
+                        out previousBuiltInOverride);
+
+                    if (request.Enabled == builtInDescriptor.DefaultEnabled)
                     {
                         _builtInOverrides.Remove(builtInDescriptor.PackId);
                     }
@@ -223,7 +232,7 @@ internal sealed partial class RulePackManager
                 }
                 else
                 {
-                    int customIndex = FindCustomPackIndexLocked(packId);
+                    customIndex = FindCustomPackIndexLocked(packId);
                     if (customIndex < 0)
                     {
                         return new IpcResponse(
@@ -233,18 +242,41 @@ internal sealed partial class RulePackManager
                             ErrorCode: IpcErrorCodes.NotFound);
                     }
 
-                    LoadedCustomPack existing = _customPacks[customIndex];
-                    _customPacks[customIndex] = existing with
+                    previousCustomPack = _customPacks[customIndex];
+                    _customPacks[customIndex] = previousCustomPack with
                     {
-                        Metadata = existing.Metadata with { Enabled = request.Enabled },
+                        Metadata = previousCustomPack.Metadata with { Enabled = request.Enabled },
                     };
                 }
 
-                CompiledSelectionSnapshot candidate = BuildAndValidateSelectionLocked();
-                PersistConfigLocked();
-                _selection = candidate;
-                updatedSnapshot = candidate;
-                updatedPack = FindPackInfo(candidate.AllPackInfos, packId);
+                try
+                {
+                    CompiledSelectionSnapshot candidate = BuildAndValidateSelectionLocked();
+                    PersistConfigLocked();
+                    _selection = candidate;
+                    updatedSnapshot = candidate;
+                    updatedPack = FindPackInfo(candidate.AllPackInfos, packId);
+                }
+                catch
+                {
+                    if (isBuiltIn)
+                    {
+                        if (hadPreviousBuiltInOverride)
+                        {
+                            _builtInOverrides[builtInDescriptor!.PackId] = previousBuiltInOverride;
+                        }
+                        else
+                        {
+                            _builtInOverrides.Remove(builtInDescriptor!.PackId);
+                        }
+                    }
+                    else if (customIndex >= 0 && previousCustomPack is not null)
+                    {
+                        _customPacks[customIndex] = previousCustomPack;
+                    }
+
+                    throw;
+                }
             }
 
             return new IpcResponse(
@@ -514,18 +546,27 @@ internal sealed partial class RulePackManager
 
                 LoadedCustomPack removed = _customPacks[index];
                 string filePath = Path.Combine(_customDirectory, removed.Metadata.FileName);
+
+                _customPacks.RemoveAt(index);
+                try
+                {
+                    CompiledSelectionSnapshot candidate = BuildAndValidateSelectionLocked();
+                    PersistConfigLocked();
+                    _selection = candidate;
+                    updatedSnapshot = candidate;
+                }
+                catch
+                {
+                    _customPacks.Insert(index, removed);
+                    throw;
+                }
+
                 if (ResourceIdValidator.IsPathWithinDirectory(filePath, _customDirectory)
                     && File.Exists(filePath)
                     && (File.GetAttributes(filePath) & FileAttributes.ReparsePoint) == 0)
                 {
-                    File.Delete(filePath);
+                    TryDeleteFileBestEffort(filePath);
                 }
-
-                _customPacks.RemoveAt(index);
-                CompiledSelectionSnapshot candidate = BuildAndValidateSelectionLocked();
-                PersistConfigLocked();
-                _selection = candidate;
-                updatedSnapshot = candidate;
             }
 
             LogCustomRulePackDeleted(_logger, packId);
@@ -575,6 +616,7 @@ internal sealed partial class RulePackManager
         // Strictly read-only load when no config exists: NEVER create <DataRoot>\detection\ or custom\ here!
         PersistedRulePackConfig? config = TryLoadPersistedConfigLocked();
         bool migratedLegacyConfig = false;
+        bool anyCustomPackLoadFailed = false;
         if (config is not null)
         {
             if (config.BuiltInEnabledOverrides is not null)
@@ -602,21 +644,30 @@ internal sealed partial class RulePackManager
                 migratedLegacyConfig = true;
             }
 
-            if (config.CustomPacks is not null
-                && Directory.Exists(_customDirectory)
-                && !DirectoryAclHelper.IsDirectoryReparsePoint(_customDirectory))
+            if (config.CustomPacks is { Count: > 0 })
             {
-                for (int i = 0; i < config.CustomPacks.Count && _customPacks.Count < OpenRuleSet.MaxCustomSources; i++)
+                if (Directory.Exists(_customDirectory)
+                    && !DirectoryAclHelper.IsDirectoryReparsePoint(_customDirectory))
                 {
-                    CustomRulePackManifestEntry meta = config.CustomPacks[i];
-                    TryLoadSingleCustomPackLocked(meta);
+                    for (int i = 0; i < config.CustomPacks.Count && _customPacks.Count < OpenRuleSet.MaxCustomSources; i++)
+                    {
+                        CustomRulePackManifestEntry meta = config.CustomPacks[i];
+                        if (!TryLoadSingleCustomPackLocked(meta))
+                        {
+                            anyCustomPackLoadFailed = true;
+                        }
+                    }
+                }
+                else
+                {
+                    anyCustomPackLoadFailed = true;
                 }
             }
         }
 
         _selection = BuildAndValidateSelectionLocked();
 
-        if (migratedLegacyConfig && File.Exists(_configPath))
+        if (migratedLegacyConfig && !anyCustomPackLoadFailed && File.Exists(_configPath))
         {
             try
             {
@@ -632,48 +683,55 @@ internal sealed partial class RulePackManager
     private void ApplyMigratedBuiltInOverridesLocked(Dictionary<string, bool> rawOverrides)
     {
         var explicitV2Overrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        var legacyMappedOverrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var normalizedRaw = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         foreach (KeyValuePair<string, bool> pair in rawOverrides)
         {
+            normalizedRaw[pair.Key] = pair.Value;
             if (BuiltInRulePackRegistry.TryGetDescriptor(pair.Key, out RulePackDescriptor? directDesc)
                 && directDesc is not null)
             {
                 explicitV2Overrides[directDesc.PackId] = pair.Value;
-                continue;
-            }
-
-            if (BuiltInRulePackRegistry.TryMapLegacyPackIds(pair.Key, out IReadOnlyList<string> mappedIds))
-            {
-                for (int i = 0; i < mappedIds.Count; i++)
-                {
-                    string mappedId = mappedIds[i];
-                    if (legacyMappedOverrides.TryGetValue(mappedId, out bool existing))
-                    {
-                        // If two legacy packs map to the same v2 pack (community + system -> windows-baseline),
-                        // preserve enabled if either legacy override explicitly enabled it.
-                        legacyMappedOverrides[mappedId] = existing || pair.Value;
-                    }
-                    else
-                    {
-                        legacyMappedOverrides[mappedId] = pair.Value;
-                    }
-                }
             }
         }
 
-        foreach (KeyValuePair<string, bool> pair in legacyMappedOverrides)
+        // For each v2 pack with legacy mappings (e.g., community + system -> windows-baseline),
+        // evaluate ALL mapped legacy packs together using v1's implicit default-enabled (true)
+        // semantics: disable the v2 pack ONLY if every mapped legacy pack was explicitly disabled.
+        IReadOnlyList<RulePackDescriptor> allDescriptors = BuiltInRulePackRegistry.AllDescriptors;
+        for (int i = 0; i < allDescriptors.Count; i++)
         {
-            if (explicitV2Overrides.ContainsKey(pair.Key))
+            RulePackDescriptor desc = allDescriptors[i];
+            if (explicitV2Overrides.ContainsKey(desc.PackId))
             {
                 continue;
             }
 
-            if (BuiltInRulePackRegistry.TryGetDescriptor(pair.Key, out RulePackDescriptor? desc)
-                && desc is not null
-                && pair.Value != desc.DefaultEnabled)
+            IReadOnlyList<string> legacyIds = BuiltInRulePackRegistry.GetLegacyPackIdsMappedTo(desc.PackId);
+            if (legacyIds.Count == 0)
             {
-                _builtInOverrides[desc.PackId] = pair.Value;
+                continue;
+            }
+
+            bool anyLegacyMentioned = false;
+            bool anyLegacyEnabled = false;
+            for (int j = 0; j < legacyIds.Count; j++)
+            {
+                if (normalizedRaw.TryGetValue(legacyIds[j], out bool explicitValue))
+                {
+                    anyLegacyMentioned = true;
+                    anyLegacyEnabled |= explicitValue;
+                }
+                else
+                {
+                    // Legacy v1 configs only persisted non-default (false) overrides; omitted means enabled.
+                    anyLegacyEnabled = true;
+                }
+            }
+
+            if (anyLegacyMentioned && anyLegacyEnabled != desc.DefaultEnabled)
+            {
+                _builtInOverrides[desc.PackId] = anyLegacyEnabled;
             }
         }
 
@@ -720,7 +778,7 @@ internal sealed partial class RulePackManager
         }
     }
 
-    private void TryLoadSingleCustomPackLocked(CustomRulePackManifestEntry meta)
+    private bool TryLoadSingleCustomPackLocked(CustomRulePackManifestEntry meta)
     {
         if (meta is null
             || string.IsNullOrWhiteSpace(meta.PackId)
@@ -728,34 +786,34 @@ internal sealed partial class RulePackManager
             || !ResourceIdValidator.IsValidId(meta.PackId)
             || BuiltInRulePackRegistry.TryGetDescriptor(meta.PackId, out _))
         {
-            return;
+            return false;
         }
 
         string safeFileName = Path.GetFileName(meta.FileName);
         if (!string.Equals(safeFileName, meta.FileName, StringComparison.Ordinal)
             || !safeFileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            return false;
         }
 
         string fullPath = Path.Combine(_customDirectory, safeFileName);
         if (!ResourceIdValidator.IsPathWithinDirectory(fullPath, _customDirectory)
             || !File.Exists(fullPath))
         {
-            return;
+            return false;
         }
 
         try
         {
             if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
             {
-                return;
+                return false;
             }
 
             var info = new FileInfo(fullPath);
             if (info.Length is <= 0 or > OpenRuleSet.MaxBytes)
             {
-                return;
+                return false;
             }
 
             byte[] bytes = File.ReadAllBytes(fullPath);
@@ -770,10 +828,12 @@ internal sealed partial class RulePackManager
             OpenRuleSet.ValidateCustomPack(parsed, BuiltInRulePackRegistry.AllRuleSets, existingCustomSets);
 
             _customPacks.Add(new LoadedCustomPack(meta, parsed));
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             LogCustomPackSkippedOnLoad(_logger, meta.PackId, ex);
+            return false;
         }
     }
 

@@ -2634,11 +2634,19 @@ public static class PeStaticInspector
         }
 
         byte[] verBuf = ArrayPool<byte>.Shared.Rent((int)dataSize);
-        stream.Position = dataOffset;
-        if (!TryReadExact(stream, verBuf.AsSpan(0, (int)dataSize)))
+        try
+        {
+            stream.Position = dataOffset;
+            if (!TryReadExact(stream, verBuf.AsSpan(0, (int)dataSize)))
+            {
+                ArrayPool<byte>.Shared.Return(verBuf);
+                return false;
+            }
+        }
+        catch
         {
             ArrayPool<byte>.Shared.Return(verBuf);
-            return false;
+            throw;
         }
 
         rentedBuf = verBuf;

@@ -195,17 +195,30 @@ public sealed partial class KernelTelemetryCollector
 
     private void DisposeUnmanagedRingsLocked()
     {
-        _criticalRing?.Dispose();
-        _criticalRing = null;
+        bool correlatorAlive = IsCorrelatorActive || _correlatorThread?.IsAlive == true;
+        if (!correlatorAlive && _criticalConsumerThread?.IsAlive != true)
+        {
+            _criticalRing?.Dispose();
+            _criticalRing = null;
+        }
 
-        _sysProcRing?.Dispose();
-        _sysProcRing = null;
+        if (!correlatorAlive && _sysProcConsumerThread?.IsAlive != true)
+        {
+            _sysProcRing?.Dispose();
+            _sysProcRing = null;
+        }
 
-        _bulkRing?.Dispose();
-        _bulkRing = null;
+        if (!correlatorAlive && _bulkConsumerThread?.IsAlive != true)
+        {
+            _bulkRing?.Dispose();
+            _bulkRing = null;
+        }
 
-        _watchdogRing?.Dispose();
-        _watchdogRing = null;
+        if (!correlatorAlive && _watchdogConsumerThread?.IsAlive != true)
+        {
+            _watchdogRing?.Dispose();
+            _watchdogRing = null;
+        }
     }
 
     private unsafe bool StartEtwSessionCore()

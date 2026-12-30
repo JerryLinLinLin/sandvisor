@@ -1699,6 +1699,226 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public void Round4LifecyclePerformanceAndMigrationRegressions()
+    {
+        DateTimeOffset t0 = new(2026, 12, 22, 10, 0, 0, TimeSpan.Zero);
+
+        // 1. OpenGraphState eviction above 4,096 actors must clean ProcessAssignment without KeyNotFoundException.
+        var graphEvaluator = new AstaRuleBatchEvaluator(BuiltInRulePackRegistry.AllRuleSets);
+        var stormEvents = new List<OpenEvent>(4_300);
+        for (int i = 1; i <= 4_200; i++)
+        {
+            ulong startKey = 100_000UL + (ulong)i;
+            int parentPid = i == 1 ? 100 : (i % 10 == 0 ? i - 1 : 100);
+            stormEvents.Add(new OpenEvent(
+                Event: "process.start",
+                Sequence: i,
+                TimestampUtc: t0.AddMilliseconds(i),
+                ProcessId: i,
+                ProcessStartKey: startKey,
+                Fields: new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["process"] = i % 10 == 0 ? "powershell.exe" : "cmd.exe",
+                    ["imagePath"] = i % 10 == 0 ? @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" : @"C:\Windows\System32\cmd.exe",
+                    ["commandLine"] = "cmd.exe /c echo ok",
+                })
+            {
+                ParentProcessId = parentPid,
+            });
+        }
+
+        AstaBatchEvaluationResult stormRes = graphEvaluator.EvaluateBatch(stormEvents);
+        Assert.NotNull(stormRes);
+
+        // 2. Tier2OpcodePatternScanner deadline math: stopwatch already past 25ms must still get its full budgetMs!
+        byte[] shellcode = BuildShellcodeWithAllTier2Primitives();
+        var elapsedSw = Stopwatch.StartNew();
+        Thread.Sleep(30);
+        StaticStructuralAnomalies tier2Flags = Tier2OpcodePatternScanner.Scan(
+            shellcode,
+            supplementalDataBytes: shellcode,
+            stopwatch: elapsedSw,
+            budgetMs: 25,
+            out bool tier2Truncated);
+        Assert.False(tier2Truncated);
+        Assert.True((tier2Flags & StaticStructuralAnomalies.Tier2PebAccess) != 0);
+        Assert.True((tier2Flags & StaticStructuralAnomalies.Tier2DirectSyscall) != 0);
+        Assert.True((tier2Flags & StaticStructuralAnomalies.Tier2ApiHashLoop) != 0);
+        Assert.True((tier2Flags & StaticStructuralAnomalies.Tier2NzxorLoop) != 0);
+
+        // 3. RulePackManager v1->v2 migration: disabling ONLY 'community' keeps 'windows-baseline' enabled
+        //    because 'system' was implicitly enabled in v1; disabling BOTH disables 'windows-baseline'.
+        string migPartialRoot = Path.Combine(_tempRoot, "rulepack_mig_partial");
+        Directory.CreateDirectory(Path.Combine(migPartialRoot, "detection"));
+        File.WriteAllText(
+            Path.Combine(migPartialRoot, "detection", "rule-config.json"),
+            """{"schemaVersion":1,"builtInEnabledOverrides":{"community":false},"customPacks":[]}""");
+        var partialMgr = new RulePackManager(migPartialRoot, NullLogger.Instance);
+        RulePackInfo partialBaseline = Assert.Single(partialMgr.ListRulePacks("en-US").Packs, static p => p.PackId == "windows-baseline");
+        Assert.True(partialBaseline.IsEnabled);
+
+        string migBothRoot = Path.Combine(_tempRoot, "rulepack_mig_both");
+        Directory.CreateDirectory(Path.Combine(migBothRoot, "detection"));
+        File.WriteAllText(
+            Path.Combine(migBothRoot, "detection", "rule-config.json"),
+            """{"schemaVersion":1,"builtInEnabledOverrides":{"community":false,"system":false},"customPacks":[]}""");
+        var bothMgr = new RulePackManager(migBothRoot, NullLogger.Instance);
+        RulePackInfo bothBaseline = Assert.Single(bothMgr.ListRulePacks("en-US").Packs, static p => p.PackId == "windows-baseline");
+        Assert.False(bothBaseline.IsEnabled);
+
+        // 4. JuliusScoringEngine evicted-cluster pruning keeps GroupHitCounts & ObservedRadarRuleAxisBoosts
+        //    bounded under 120-cluster churn while preserving evicted cluster radar peaks via EVICTED floor.
+        var jState = new JuliusStateSnapshot(BootSeq: 1);
+        for (int c = 1; c <= 120; c++)
+        {
+            JuliusFindingInput finding = c == 1
+                ? new JuliusFindingInput(
+                    RuleId: "SV.Creds.Browser.SqliteRead",
+                    GroupKey: "SV.Creds.Browser.Vault",
+                    ExecutionTreeGroup: $"tree:{c}",
+                    Layer: CoreAstaRuleLayer.Generic,
+                    Severity: TelemetrySignalSeverity.Medium,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    MaliciousContributions: [new JuliusAxisContribution("stealer", 65, IsPrimary: true)],
+                    PrimaryTactic: "TA0006")
+                : new JuliusFindingInput(
+                    RuleId: $"SV.Benign.Util.Hit{c}",
+                    GroupKey: $"SV.Benign.Util.Group{c}",
+                    ExecutionTreeGroup: $"tree:{c}",
+                    Layer: CoreAstaRuleLayer.Generic,
+                    Severity: TelemetrySignalSeverity.Info,
+                    TrustLevel: TelemetryTrustLevel.GuestReported,
+                    RuleRole: "BenignProfile",
+                    BenignContributions: [new JuliusAxisContribution("utility", 20, IsPrimary: true)]);
+
+            JuliusDecisionResult step = JuliusScoringEngine.EvaluateSlice(
+                jState,
+                new JuliusSliceInput(
+                    SliceIndex: c - 1,
+                    StartUtc: t0.AddSeconds(c * 2),
+                    EndUtc: t0.AddSeconds((c * 2) + 2),
+                    ActiveDeltaSeconds: 2.0,
+                    IsActiveSlice: true,
+                    IsCriticalPartial: false,
+                    IsPartial: false,
+                    GapReason: null,
+                    Findings: [finding]));
+            jState = step.State;
+        }
+
+        Assert.NotNull(jState.ClusterStates);
+        Assert.True(jState.ClusterStates!.Count <= JuliusScoringEngine.MaxPersistedClusters);
+        Assert.NotNull(jState.GroupHitCounts);
+        Assert.True(jState.GroupHitCounts!.Count < 128, $"Expected pruned GroupHitCounts, got {jState.GroupHitCounts.Count}");
+        Assert.NotNull(jState.ObservedRadarRuleAxisBoosts);
+        Assert.True(
+            jState.ObservedRadarRuleAxisBoosts!.Count < 128,
+            $"Expected pruned ObservedRadarRuleAxisBoosts, got {jState.ObservedRadarRuleAxisBoosts.Count}");
+        Assert.True(
+            jState.AstaMaliciousRadar is not null && jState.AstaMaliciousRadar["stealer"] >= 65.0,
+            "Malicious stealer radar peak must remain preserved across 120-cluster churn.");
+
+        // 5. NeroReportEngine Balanced mode scrubs inline private LAN and cloud IMDS IP literals.
+        string balancedPayload = NeroReportEngine.BuildRedactedTelemetryPayload(
+            new NeroReportInput(
+                SandboxId: "sbx-r4-redaction",
+                SandboxName: "Redaction Check",
+                BootSeq: 1,
+                ReportKind: DetectionReportKind.Final,
+                LanguageCode: "en-US",
+                StrictRedaction: false,
+                FinalSafetyScore: 42,
+                LowestSafetyScore: 42,
+                LowestSafetyScoreElapsedSec: 3.0,
+                Verdict: DetectionVerdict.Suspicious,
+                HardCeiling: 45,
+                ActiveElapsedSec: 10.0,
+                HasCoverageGap: false,
+                CoverageGapReason: null,
+                BenignRadarAxes: [new("utility", 10)],
+                MaliciousRadarAxes: [new("c2", 60)],
+                Kpi: new DetectionReportKpiDto(42, 42, 3.0, 10.0, 1, 0, 1, 0, 2, 1, 2, false, false),
+                Findings:
+                [
+                    new DetectionFindingDto(
+                        FindingId: "f:1:1:SV.C2.Test:tree:1",
+                        BootSeq: 1,
+                        Layer: CoreAstaRuleLayer.Generic,
+                        RuleId: "SV.C2.Test",
+                        GroupKey: "SV.C2.Test",
+                        ExecutionTreeGroup: "tree:1",
+                        Severity: TelemetrySignalSeverity.Medium,
+                        TrustLevel: TelemetryTrustLevel.GuestReported,
+                        Title: "Curl to internal host",
+                        Detail: "curl http://192.168.1.50:8080/a and http://169.254.169.254/latest/meta-data/",
+                        AttckIds: ["T1071"],
+                        Occurrences: 1,
+                        FirstUtc: t0,
+                        LastUtc: t0,
+                        LeadActor: "curl.exe",
+                        LeadPid: 5001,
+                        IsStrong: false),
+                ],
+                AttckHits: [],
+                ProcessHighlights:
+                [
+                    new NeroProcessHighlight(
+                        ProcessId: 5001,
+                        ImageStem: "curl.exe",
+                        Depth: 1,
+                        IsAlive: false,
+                        ExitCode: 0,
+                        SignalCount: 1,
+                        ImagePath: @"C:\Windows\System32\curl.exe",
+                        CommandLineSnippet: "curl.exe http://192.168.1.50:8080/x http://169.254.169.254/latest/meta-data/"),
+                ]));
+        Assert.DoesNotContain("192.168.1.50", balancedPayload, StringComparison.Ordinal);
+        Assert.DoesNotContain("169.254.169.254", balancedPayload, StringComparison.Ordinal);
+        Assert.Contains("[PRIVATE_LAN_IP]", balancedPayload, StringComparison.Ordinal);
+        Assert.Contains("[CLOUD_IMDS]", balancedPayload, StringComparison.Ordinal);
+
+        // 6. SQLite GetDetectionAnalysis localizes slice driver titles in zh-CN & ja-JP.
+        string dbPath = Path.Combine(_tempRoot, "r4_driver_i18n.sqlite");
+        try
+        {
+            using var db = new SandboxTelemetryDatabase("sbx-r4-drv", "Driver Locale Lab", dbPath);
+            db.AppendDetectionSlice(
+                bootSeq: 1,
+                new DetectionSliceDto(
+                    SliceIndex: 0,
+                    StartUtc: t0,
+                    EndUtc: t0.AddSeconds(5),
+                    ActiveElapsedSec: 5.0,
+                    SafetyScore: 30,
+                    SafetyDelta: -70,
+                    IsPartial: false,
+                    GapReason: null,
+                    Source: "offline",
+                    Drivers:
+                    [
+                        new DetectionSliceDriverDto(
+                            RuleId: "SV.Chain.Stealer.EtwBrowserCredExfil",
+                            Layer: CoreAstaRuleLayer.Specific,
+                            Severity: TelemetrySignalSeverity.Critical,
+                            WeightDelta: 45.0,
+                            Title: "Raw Stored English Title"),
+                    ]));
+
+            DetectionAnalysisResponse zhRes = db.GetDetectionAnalysis(new DetectionAnalysisRequest("sbx-r4-drv", LanguageCode: "zh-CN"));
+            DetectionAnalysisResponse jaRes = db.GetDetectionAnalysis(new DetectionAnalysisRequest("sbx-r4-drv", LanguageCode: "ja-JP"));
+            LocalizedRuleText expectedZh = RuleLocalizationCatalog.GetRuleText("SV.Chain.Stealer.EtwBrowserCredExfil", "zh-CN");
+            LocalizedRuleText expectedJa = RuleLocalizationCatalog.GetRuleText("SV.Chain.Stealer.EtwBrowserCredExfil", "ja-JP");
+            Assert.Equal(expectedZh.Title, zhRes.Slices[0].Drivers![0].Title);
+            Assert.Equal(expectedJa.Title, jaRes.Slices[0].Drivers![0].Title);
+            Assert.NotEqual(expectedZh.Title, expectedJa.Title);
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+        }
+    }
+
     private static byte[] BuildShellcodeWithAllTier2Primitives()
     {
         var buf = new List<byte>(256);

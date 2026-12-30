@@ -18,6 +18,8 @@ namespace Sandvisor.Core.Detection;
 /// </summary>
 public static class TelemetryContextRedactor
 {
+    private static readonly DiagnosticRedactor s_defaultRedactor = new();
+
     public static IReadOnlyList<string>? NormalizeMappedHostPrefixes(IReadOnlyList<string>? prefixes)
     {
         if (prefixes is null || prefixes.Count == 0)
@@ -66,10 +68,13 @@ public static class TelemetryContextRedactor
                 result = result.Replace(prefix, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
             }
 
-            string forwardSlash = prefix.Replace('\\', '/');
-            if (result.Contains(forwardSlash, StringComparison.OrdinalIgnoreCase))
+            if (result.Contains('/') && prefix.Contains('\\'))
             {
-                result = result.Replace(forwardSlash, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
+                string forwardSlash = prefix.Replace('\\', '/');
+                if (result.Contains(forwardSlash, StringComparison.OrdinalIgnoreCase))
+                {
+                    result = result.Replace(forwardSlash, "[HOST_SHARE]", StringComparison.OrdinalIgnoreCase);
+                }
             }
         }
 
@@ -200,7 +205,7 @@ public static class TelemetryContextRedactor
 
         // Step 1: Redact FIRST (before any truncation so boundary-straddling secrets are caught).
         string text = StripMappedHostPrefixes(raw, normalizedMappedHostPrefixes);
-        DiagnosticRedactor activeRedactor = redactor ?? new DiagnosticRedactor();
+        DiagnosticRedactor activeRedactor = redactor ?? s_defaultRedactor;
         text = activeRedactor.RedactText(text);
         text = ScrubInlinePrivateAndImdsIpLiterals(text);
 
@@ -383,7 +388,11 @@ public static class TelemetryContextRedactor
         return trimmed;
     }
 
-    private static string ScrubInlinePrivateAndImdsIpLiterals(string text)
+    /// <summary>
+    /// Replaces inline RFC 1918, CGNAT, loopback, link-local, ULA, and cloud IMDS IP literals
+    /// embedded inside free-form command lines or paths with <c>[PRIVATE_LAN_IP]</c> or <c>[CLOUD_IMDS]</c>.
+    /// </summary>
+    public static string ScrubInlinePrivateAndImdsIpLiterals(string text)
     {
         if (string.IsNullOrEmpty(text))
         {

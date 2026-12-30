@@ -1413,31 +1413,84 @@ internal sealed class ProcessTrustTable
         }
         else if (_staticProfilesByKey.Count >= MaxStaticProfileEntries)
         {
-            // Evict lowest-priority non-high-specificity hint before dropping new host profiles.
-            string? evictKey = null;
+            // Enforce strict MaxStaticProfileEntries cap across all source kinds:
+            // Priority 1: non-high-spec GuestLaunchedPeHint
+            // Priority 2: any GuestLaunchedPeHint
+            // Priority 3: non-high-spec Host profile (only for incoming Host profiles)
+            // Priority 4: first key (only when incoming Host profile has high-spec primitives)
+            string? evictNonHighHint = null;
+            string? evictAnyHint = null;
+            string? evictNonHighHost = null;
+            string? evictFirstKey = null;
+
             foreach (KeyValuePair<string, StaticCapabilityProfile> pair in _staticProfilesByKey)
             {
-                if (!pair.Value.HasHighSpecificityMaliciousPrimitive
-                    && pair.Value.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint)
+                evictFirstKey ??= pair.Key;
+                bool isHint = pair.Value.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint;
+                if (isHint)
                 {
-                    evictKey = pair.Key;
-                    break;
+                    evictAnyHint ??= pair.Key;
+                    if (!pair.Value.HasHighSpecificityMaliciousPrimitive)
+                    {
+                        evictNonHighHint = pair.Key;
+                        break;
+                    }
+                }
+                else if (!pair.Value.HasHighSpecificityMaliciousPrimitive)
+                {
+                    evictNonHighHost ??= pair.Key;
                 }
             }
 
-            if (evictKey is not null)
-            {
-                _ = _staticProfilesByKey.Remove(evictKey);
-            }
-            else if (profile.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint)
+            bool incomingIsHint = profile.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint;
+            string? evictKey = evictNonHighHint
+                ?? (incomingIsHint
+                    ? (profile.HasHighSpecificityMaliciousPrimitive ? evictAnyHint : null)
+                    : (evictAnyHint ?? evictNonHighHost ?? (profile.HasHighSpecificityMaliciousPrimitive ? evictFirstKey : null)));
+
+            if (evictKey is null)
             {
                 return;
+            }
+
+            if (_staticProfilesByKey.Remove(evictKey, out StaticCapabilityProfile? evictedProfile)
+                && evictedProfile is not null)
+            {
+                string evictedPath = TrustDampingPolicy.NormalizePath(evictedProfile.GuestPathOrArtifactRef);
+                if (evictedPath.Length > 0
+                    && _staticProfilesByGuestPath.TryGetValue(evictedPath, out StaticCapabilityProfile? mapped)
+                    && ReferenceEquals(mapped, evictedProfile))
+                {
+                    _ = _staticProfilesByGuestPath.Remove(evictedPath);
+                }
             }
         }
 
         _staticProfilesByKey[key] = profile;
         if (normalizedPath.Length > 0)
         {
+            if (!_staticProfilesByGuestPath.ContainsKey(normalizedPath)
+                && _staticProfilesByGuestPath.Count >= MaxStaticProfileEntries)
+            {
+                string? evictPathKey = null;
+                foreach (KeyValuePair<string, StaticCapabilityProfile> pair in _staticProfilesByGuestPath)
+                {
+                    if (!pair.Value.HasHighSpecificityMaliciousPrimitive
+                        && pair.Value.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint)
+                    {
+                        evictPathKey = pair.Key;
+                        break;
+                    }
+
+                    evictPathKey ??= pair.Key;
+                }
+
+                if (evictPathKey is not null)
+                {
+                    _ = _staticProfilesByGuestPath.Remove(evictPathKey);
+                }
+            }
+
             if (!_staticProfilesByGuestPath.TryGetValue(normalizedPath, out StaticCapabilityProfile? existingByPath)
                 || existingByPath.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint
                 || profile.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint)

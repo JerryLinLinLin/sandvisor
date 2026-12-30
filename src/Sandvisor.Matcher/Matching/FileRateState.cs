@@ -4,10 +4,12 @@ internal sealed record RateBand(int Id, int ActivityClass, int Tier, int Minimum
 
 internal sealed record RateTrigger(int Id, long Count, long ElapsedTicks);
 
+internal delegate bool ExtensionPredicate(ReadOnlySpan<char> extension);
+
 internal sealed record FileRateTrackSpec(
     int ActivityClass,
     RateBand[] Bands,
-    Func<string, bool> IncludesExtension,
+    ExtensionPredicate IncludesExtension,
     bool ExcludeCreatedInSession = false,
     Func<string, bool>? MatchesPathPrefix = null,
     Func<string, bool>? HasBenignSuffix = null);
@@ -35,7 +37,7 @@ internal sealed class FileRateState
         Activity activity,
         CompiledBand[] bands,
         int maxDedupEntries,
-        Func<string, bool> includesExtension,
+        ExtensionPredicate includesExtension,
         bool excludeCreatedInSession,
         Func<string, bool>? matchesPathPrefix,
         Func<string, bool>? hasBenignSuffix)
@@ -46,7 +48,7 @@ internal sealed class FileRateState
 
         internal int MaxDedupEntries { get; } = maxDedupEntries;
 
-        internal Func<string, bool> IncludesExtension { get; } = includesExtension;
+        internal ExtensionPredicate IncludesExtension { get; } = includesExtension;
 
         internal bool ExcludeCreatedInSession { get; } = excludeCreatedInSession;
 
@@ -646,7 +648,7 @@ internal sealed class FileRateState
     private static bool IncludesLeaf(CompiledTrack track, string path)
     {
         ReadOnlySpan<char> extension = WindowsPath.Extension(path);
-        return extension.Length > 1 && track.IncludesExtension(extension[1..].ToString().ToLowerInvariant());
+        return extension.Length > 1 && track.IncludesExtension(extension[1..]);
     }
 
     private static bool IncludesInnerExtension(CompiledTrack track, string path)
@@ -657,7 +659,7 @@ internal sealed class FileRateState
         {
             leaf = leaf[(dot + 1)..];
             dot = leaf.IndexOf('.');
-            if (dot > 0 && track.IncludesExtension(leaf[..dot].ToString().ToLowerInvariant()))
+            if (dot > 0 && track.IncludesExtension(leaf[..dot]))
             {
                 return true;
             }

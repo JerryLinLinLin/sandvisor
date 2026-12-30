@@ -136,6 +136,7 @@ public static class Tier2OpcodePatternScanner
         }
 
         int effectiveBudgetMs = Math.Clamp(budgetMs, 1, MaxScanBudgetMs);
+        long deadlineMs = stopwatch.ElapsedMilliseconds + effectiveBudgetMs;
         ReadOnlySpan<byte> code = codeBytes;
         if (code.Length > MaxCodeScanBytes)
         {
@@ -153,43 +154,43 @@ public static class Tier2OpcodePatternScanner
 
         if (!code.IsEmpty)
         {
-            if (HasPebAccess(code, stopwatch, effectiveBudgetMs, ref truncated))
+            if (HasPebAccess(code, stopwatch, deadlineMs, ref truncated))
             {
                 flags |= StaticStructuralAnomalies.Tier2PebAccess;
             }
 
-            if (!IsBudgetExceeded(stopwatch, effectiveBudgetMs, ref truncated)
-                && HasDirectSyscall(code, stopwatch, effectiveBudgetMs, ref truncated))
+            if (!IsBudgetExceeded(stopwatch, deadlineMs, ref truncated)
+                && HasDirectSyscall(code, stopwatch, deadlineMs, ref truncated))
             {
                 flags |= StaticStructuralAnomalies.Tier2DirectSyscall;
             }
 
-            if (!IsBudgetExceeded(stopwatch, effectiveBudgetMs, ref truncated)
-                && HasApiHashLoop(code, stopwatch, effectiveBudgetMs, ref truncated))
+            if (!IsBudgetExceeded(stopwatch, deadlineMs, ref truncated)
+                && HasApiHashLoop(code, stopwatch, deadlineMs, ref truncated))
             {
                 flags |= StaticStructuralAnomalies.Tier2ApiHashLoop;
             }
 
-            if (!IsBudgetExceeded(stopwatch, effectiveBudgetMs, ref truncated)
-                && HasNzxorLoop(code, stopwatch, effectiveBudgetMs, ref truncated))
+            if (!IsBudgetExceeded(stopwatch, deadlineMs, ref truncated)
+                && HasNzxorLoop(code, stopwatch, deadlineMs, ref truncated))
             {
                 flags |= StaticStructuralAnomalies.Tier2NzxorLoop;
             }
 
-            if (!IsBudgetExceeded(stopwatch, effectiveBudgetMs, ref truncated)
-                && HasStackStrings(code, stopwatch, effectiveBudgetMs, ref truncated))
+            if (!IsBudgetExceeded(stopwatch, deadlineMs, ref truncated)
+                && HasStackStrings(code, stopwatch, deadlineMs, ref truncated))
             {
                 flags |= StaticStructuralAnomalies.Tier2StackStrings;
             }
 
-            if (!IsBudgetExceeded(stopwatch, effectiveBudgetMs, ref truncated)
-                && HasAntiDebugInstructionCluster(code, stopwatch, effectiveBudgetMs, ref truncated))
+            if (!IsBudgetExceeded(stopwatch, deadlineMs, ref truncated)
+                && HasAntiDebugInstructionCluster(code, stopwatch, deadlineMs, ref truncated))
             {
                 flags |= StaticStructuralAnomalies.Tier2AntiDebugInsn;
             }
         }
 
-        if (!IsBudgetExceeded(stopwatch, effectiveBudgetMs, ref truncated)
+        if (!IsBudgetExceeded(stopwatch, deadlineMs, ref truncated)
             && (HasCryptoOrSocketImmediates(code) || HasCryptoOrSocketImmediates(data)))
         {
             flags |= StaticStructuralAnomalies.Tier2CryptoOrSocketImmediates;
@@ -198,9 +199,9 @@ public static class Tier2OpcodePatternScanner
         return flags;
     }
 
-    private static bool IsBudgetExceeded(Stopwatch stopwatch, int budgetMs, ref bool truncated)
+    private static bool IsBudgetExceeded(Stopwatch stopwatch, long deadlineMs, ref bool truncated)
     {
-        if (stopwatch.ElapsedMilliseconds >= budgetMs)
+        if (stopwatch.ElapsedMilliseconds >= deadlineMs)
         {
             truncated = true;
             return true;
@@ -216,12 +217,12 @@ public static class Tier2OpcodePatternScanner
     private static bool HasPebAccess(
         ReadOnlySpan<byte> code,
         Stopwatch stopwatch,
-        int budgetMs,
+        long deadlineMs,
         ref bool truncated)
     {
         for (int i = 0; i < code.Length - 4; i++)
         {
-            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, budgetMs, ref truncated))
+            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, deadlineMs, ref truncated))
             {
                 return false;
             }
@@ -384,12 +385,12 @@ public static class Tier2OpcodePatternScanner
     private static bool HasDirectSyscall(
         ReadOnlySpan<byte> code,
         Stopwatch stopwatch,
-        int budgetMs,
+        long deadlineMs,
         ref bool truncated)
     {
         for (int i = 0; i < code.Length - 6; i++)
         {
-            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, budgetMs, ref truncated))
+            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, deadlineMs, ref truncated))
             {
                 return false;
             }
@@ -478,12 +479,12 @@ public static class Tier2OpcodePatternScanner
     private static bool HasApiHashLoop(
         ReadOnlySpan<byte> code,
         Stopwatch stopwatch,
-        int budgetMs,
+        long deadlineMs,
         ref bool truncated)
     {
         for (int i = 0; i < code.Length - 3; i++)
         {
-            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, budgetMs, ref truncated))
+            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, deadlineMs, ref truncated))
             {
                 return false;
             }
@@ -535,12 +536,12 @@ public static class Tier2OpcodePatternScanner
     private static bool HasNzxorLoop(
         ReadOnlySpan<byte> code,
         Stopwatch stopwatch,
-        int budgetMs,
+        long deadlineMs,
         ref bool truncated)
     {
         for (int i = 0; i < code.Length - 4; i++)
         {
-            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, budgetMs, ref truncated))
+            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, deadlineMs, ref truncated))
             {
                 return false;
             }
@@ -687,7 +688,7 @@ public static class Tier2OpcodePatternScanner
     private static bool HasStackStrings(
         ReadOnlySpan<byte> code,
         Stopwatch stopwatch,
-        int budgetMs,
+        long deadlineMs,
         ref bool truncated)
     {
         int consecutiveStores = 0;
@@ -696,7 +697,7 @@ public static class Tier2OpcodePatternScanner
 
         for (int i = 0; i < code.Length - 4; i++)
         {
-            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, budgetMs, ref truncated))
+            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, deadlineMs, ref truncated))
             {
                 return false;
             }
@@ -888,7 +889,7 @@ public static class Tier2OpcodePatternScanner
     private static bool HasAntiDebugInstructionCluster(
         ReadOnlySpan<byte> code,
         Stopwatch stopwatch,
-        int budgetMs,
+        long deadlineMs,
         ref bool truncated)
     {
         int lastRdtscPos = -1;
@@ -897,7 +898,7 @@ public static class Tier2OpcodePatternScanner
 
         for (int i = 0; i < code.Length - 1; i++)
         {
-            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, budgetMs, ref truncated))
+            if ((i & 0x3FFF) == 0 && IsBudgetExceeded(stopwatch, deadlineMs, ref truncated))
             {
                 return false;
             }

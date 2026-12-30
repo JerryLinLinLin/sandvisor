@@ -56,6 +56,10 @@ internal sealed partial class SandboxDetectionPipeline
     private const int MaxZone2ActivityItemsPerBucket = 24;
     private const int MaxEvidenceSnippetsPerFinding = 4;
     private const int MaxHcnEgressWindowEntries = 256;
+    private const int MaxSessionFindings = 2_048;
+    private const int MaxProcessRollups = 4_096;
+    private const int MaxTrackedWorkloads = 1_024;
+    private const int TrackedWorkloadEvictBatch = 128;
     private const int MultiPackMarkerMagic = 0x31505653; // "SVP1"
 
     private static readonly TimeSpan s_interimReportCooldown = TimeSpan.FromSeconds(30);
@@ -141,6 +145,7 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly List<JuliusBackfillSliceRecord> _backfillHistory = [];
     private readonly HashSet<string> _observedBenignFeatures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> _offlineFileEntropiesByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<(bool IsSignal, long Sequence), OpenEvent> _recentRawEventsBySeq = [];
     private readonly Dictionary<(bool IsSignal, long Sequence), string> _redactedEventSummariesBySeq = [];
     private readonly Queue<(bool IsSignal, long Sequence)> _redactedEventSeqOrder = new();
     private readonly Dictionary<(int Pid, ulong StartKey), RedactedProcessStartEntry> _processStartRingByKey = [];
@@ -431,6 +436,7 @@ internal sealed partial class SandboxDetectionPipeline
             _processRollups.Clear();
             _offlineFileEntropiesByPath.Clear();
             _offlineFileSignaturesByPath.Clear();
+            _recentRawEventsBySeq.Clear();
             _redactedEventSummariesBySeq.Clear();
             _redactedEventSeqOrder.Clear();
             _processStartRingByKey.Clear();
@@ -1298,12 +1304,18 @@ internal sealed partial class SandboxDetectionPipeline
         List<DirectHostSignalCandidate>? directHostCandidates = null,
         List<SignatureAnomalyDescriptor>? signatureAnomalies = null)
     {
-        // Index incoming events into the bounded 512-entry redacted event ring, 256-entry process.start ring,
+        // Index incoming events into the bounded 512-entry raw-event ring, 256-entry process.start ring,
         // and session-cumulative Zone 2 ACTIVITY buckets before evaluating rules so single-event AND
-        // cross-batch OpenHit.ActivitySequences evidence resolves in O(1).
-        Dictionary<(string EventName, int Pid), string>? batchZeroSeqSnippets = null;
+        // cross-batch OpenHit.ActivitySequences evidence resolves lazily in O(1) without regex work on
+        // non-matching events.
+        Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq = null;
+        Dictionary<(string EventName, int Pid), OpenEvent>? batchZeroSeqEvents = null;
         HashSet<long>? unbackedApiSequences = null;
-        IndexBatchEventsForEvidenceAndZone2(events, ref batchZeroSeqSnippets, ref unbackedApiSequences);
+        IndexBatchEventsForEvidenceAndZone2(
+            events,
+            ref batchEventsBySeq,
+            ref batchZeroSeqEvents,
+            ref unbackedApiSequences);
 
         AstaBatchEvaluationResult evalResult = _evaluator.EvaluateBatch(events, preBatchGaps);
 
@@ -1347,7 +1359,8 @@ internal sealed partial class SandboxDetectionPipeline
             List<string>? evidenceSnippets = ResolveEvidenceSnippetsForMatch(
                 match,
                 tree.ResolvedStartKey,
-                batchZeroSeqSnippets);
+                batchEventsBySeq,
+                batchZeroSeqEvents);
 
             string findingId = BuildFindingId(_bootSeq, coreLayer, match.GroupKey, tree.ExecutionTreeGroup);
             DetectionFindingDto dto = MergeFinding(
@@ -2024,8 +2037,47 @@ internal sealed partial class SandboxDetectionPipeline
             GroupTitle: groupTitle,
             BenignContext: benignContext,
             MaliciousContext: maliciousContext);
+        if (_sessionFindings.Count >= MaxSessionFindings)
+        {
+            EvictLowestPrioritySessionFinding();
+        }
+
         _sessionFindings[findingId] = created;
         return created;
+    }
+
+    private void EvictLowestPrioritySessionFinding()
+    {
+        string? victimId = null;
+        TelemetrySignalSeverity victimSeverity = TelemetrySignalSeverity.Critical;
+        bool victimHostVerified = true;
+        DateTimeOffset victimLastUtc = DateTimeOffset.MaxValue;
+
+        foreach (KeyValuePair<string, DetectionFindingDto> pair in _sessionFindings)
+        {
+            DetectionFindingDto candidate = pair.Value;
+            bool candHostVerified = candidate.TrustLevel == TelemetryTrustLevel.HostVerified;
+
+            bool isBetterVictim = victimId is null
+                || (victimHostVerified && !candHostVerified)
+                || (victimHostVerified == candHostVerified && candidate.Severity < victimSeverity)
+                || (victimHostVerified == candHostVerified
+                    && candidate.Severity == victimSeverity
+                    && candidate.LastUtc < victimLastUtc);
+            if (isBetterVictim)
+            {
+                victimId = pair.Key;
+                victimSeverity = candidate.Severity;
+                victimHostVerified = candHostVerified;
+                victimLastUtc = candidate.LastUtc;
+            }
+        }
+
+        if (victimId is not null)
+        {
+            _ = _sessionFindings.Remove(victimId);
+            _ = _sessionJuliusFindings.Remove(victimId);
+        }
     }
 
     private static bool IsHostSignalCoveredByAstaMatches(
@@ -2110,6 +2162,11 @@ internal sealed partial class SandboxDetectionPipeline
     {
         if (!_processRollups.TryGetValue(instanceKey, out ProcessRollupAccumulator? acc))
         {
+            if (_processRollups.Count >= MaxProcessRollups)
+            {
+                EvictLowPriorityProcessRollups();
+            }
+
             acc = new ProcessRollupAccumulator();
             _processRollups[instanceKey] = acc;
         }
@@ -2128,6 +2185,28 @@ internal sealed partial class SandboxDetectionPipeline
         }
 
         dirtyKeys.Add(instanceKey);
+    }
+
+    private void EvictLowPriorityProcessRollups()
+    {
+        const int BatchSize = 128;
+        var candidates = new List<(string Key, TelemetrySignalSeverity Sev, int Count)>(_processRollups.Count);
+        foreach (KeyValuePair<string, ProcessRollupAccumulator> pair in _processRollups)
+        {
+            candidates.Add((pair.Key, pair.Value.MaxSeverity, pair.Value.TotalCount));
+        }
+
+        candidates.Sort(static (a, b) =>
+        {
+            int sevCmp = a.Sev.CompareTo(b.Sev);
+            return sevCmp != 0 ? sevCmp : a.Count.CompareTo(b.Count);
+        });
+
+        int toRemove = Math.Min(BatchSize, candidates.Count);
+        for (int i = 0; i < toRemove; i++)
+        {
+            _ = _processRollups.Remove(candidates[i].Key);
+        }
     }
 
     private void ResetPendingSliceAccumulators()
@@ -2270,10 +2349,10 @@ internal sealed partial class SandboxDetectionPipeline
         bool isAlive = proc.IsAlive && !proc.ExitedAtUtc.HasValue;
         DateTimeOffset? exitUtc = proc.ExitedAtUtc?.ToUniversalTime();
         (int Pid, ulong StartKey) key = (proc.ProcessId, proc.ProcessStartKey);
-        if (_trackedWorkloads.Count >= 1024 && !_trackedWorkloads.ContainsKey(key))
+        if (_trackedWorkloads.Count >= MaxTrackedWorkloads && !_trackedWorkloads.ContainsKey(key))
         {
-            // Evict expired/oldest exited processes first; never wipe currently live workloads
-            // so a 1,024-process fork storm cannot blind sustained HCN egress tracking.
+            // Evict expired/oldest exited processes first, and only if still at hard capacity
+            // evict a bounded batch of oldest live start keys so memory stays strictly O(1).
             PruneTrackedWorkloadsForCapacity(DateTimeOffset.UtcNow);
         }
 
@@ -2283,8 +2362,7 @@ internal sealed partial class SandboxDetectionPipeline
     private void PruneTrackedWorkloadsForCapacity(DateTimeOffset nowUtc)
     {
         List<(int Pid, ulong StartKey)>? expiredExited = null;
-        (int Pid, ulong StartKey)? oldestExitedKey = null;
-        DateTimeOffset oldestExitTime = DateTimeOffset.MaxValue;
+        List<((int Pid, ulong StartKey) Key, DateTimeOffset ExitedAtUtc)>? recentExited = null;
 
         foreach (KeyValuePair<(int Pid, ulong StartKey), TrackedWorkloadLifetime> kv in _trackedWorkloads)
         {
@@ -2299,10 +2377,10 @@ internal sealed partial class SandboxDetectionPipeline
                 expiredExited ??= [];
                 expiredExited.Add(kv.Key);
             }
-            else if (exitedAt < oldestExitTime)
+            else
             {
-                oldestExitTime = exitedAt;
-                oldestExitedKey = kv.Key;
+                recentExited ??= [];
+                recentExited.Add((kv.Key, exitedAt));
             }
         }
 
@@ -2313,12 +2391,48 @@ internal sealed partial class SandboxDetectionPipeline
                 _trackedWorkloads.Remove(expiredExited[i]);
             }
 
-            return;
+            if (_trackedWorkloads.Count < MaxTrackedWorkloads)
+            {
+                return;
+            }
         }
 
-        if (oldestExitedKey.HasValue)
+        if (recentExited is { Count: > 0 })
         {
-            _trackedWorkloads.Remove(oldestExitedKey.Value);
+            recentExited.Sort(static (a, b) => a.ExitedAtUtc.CompareTo(b.ExitedAtUtc));
+            int removeCount = Math.Min(TrackedWorkloadEvictBatch, recentExited.Count);
+            for (int i = 0; i < removeCount; i++)
+            {
+                _trackedWorkloads.Remove(recentExited[i].Key);
+            }
+
+            if (_trackedWorkloads.Count < MaxTrackedWorkloads)
+            {
+                return;
+            }
+        }
+
+        // All remaining entries are live: evict a bounded batch of the oldest live start keys
+        // so sustained 1,024+ live-process fork storms cannot cause unbounded growth or O(N) churn.
+        if (_trackedWorkloads.Count >= MaxTrackedWorkloads)
+        {
+            var liveKeys = new List<(int Pid, ulong StartKey)>(_trackedWorkloads.Count);
+            foreach ((int Pid, ulong StartKey) k in _trackedWorkloads.Keys)
+            {
+                liveKeys.Add(k);
+            }
+
+            liveKeys.Sort(static (a, b) =>
+            {
+                int skCmp = a.StartKey.CompareTo(b.StartKey);
+                return skCmp != 0 ? skCmp : a.Pid.CompareTo(b.Pid);
+            });
+
+            int removeCount = Math.Min(TrackedWorkloadEvictBatch, liveKeys.Count);
+            for (int i = 0; i < removeCount; i++)
+            {
+                _trackedWorkloads.Remove(liveKeys[i]);
+            }
         }
     }
 
@@ -2351,7 +2465,8 @@ internal sealed partial class SandboxDetectionPipeline
 
     private void IndexBatchEventsForEvidenceAndZone2(
         List<OpenEvent> events,
-        ref Dictionary<(string EventName, int Pid), string>? batchZeroSeqSnippets,
+        ref Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq,
+        ref Dictionary<(string EventName, int Pid), OpenEvent>? batchZeroSeqEvents,
         ref HashSet<long>? unbackedApiSequences)
     {
         for (int i = 0; i < events.Count; i++)
@@ -2366,19 +2481,18 @@ internal sealed partial class SandboxDetectionPipeline
                 unbackedApiSequences.Add(ev.Sequence);
             }
 
-            string snippet = FormatRedactedEventSnippet(ev);
-            if (snippet.Length > 0)
+            if (ev.Sequence > 0)
             {
-                if (ev.Sequence > 0)
-                {
-                    bool isSignal = string.Equals(ev.Event, "api.signal", StringComparison.Ordinal);
-                    StoreRedactedEventSnippetBySequence(isSignal, ev.Sequence, snippet);
-                }
-                else
-                {
-                    batchZeroSeqSnippets ??= [];
-                    batchZeroSeqSnippets[(ev.Event, ev.ProcessId)] = snippet;
-                }
+                bool isSignal = string.Equals(ev.Event, "api.signal", StringComparison.Ordinal);
+                (bool IsSignal, long Sequence) seqKey = (isSignal, ev.Sequence);
+                batchEventsBySeq ??= new Dictionary<(bool IsSignal, long Sequence), OpenEvent>(Math.Min(events.Count, 1024));
+                batchEventsBySeq[seqKey] = ev;
+                StoreRecentRawEventBySequence(seqKey, ev);
+            }
+            else
+            {
+                batchZeroSeqEvents ??= [];
+                batchZeroSeqEvents[(ev.Event, ev.ProcessId)] = ev;
             }
 
             if (ev.Event == "process.start" && ev.ProcessId > 0)
@@ -2390,21 +2504,60 @@ internal sealed partial class SandboxDetectionPipeline
         }
     }
 
-    private void StoreRedactedEventSnippetBySequence(bool isSignal, long sequence, string snippet)
+    private void StoreRecentRawEventBySequence((bool IsSignal, long Sequence) key, OpenEvent ev)
     {
-        (bool IsSignal, long Sequence) key = (isSignal, sequence);
-        if (!_redactedEventSummariesBySeq.ContainsKey(key))
+        if (!_recentRawEventsBySeq.ContainsKey(key))
         {
             while (_redactedEventSeqOrder.Count >= MaxRedactedEventRingEntries)
             {
                 (bool IsSignal, long Sequence) evicted = _redactedEventSeqOrder.Dequeue();
+                _ = _recentRawEventsBySeq.Remove(evicted);
                 _ = _redactedEventSummariesBySeq.Remove(evicted);
             }
 
             _redactedEventSeqOrder.Enqueue(key);
         }
+        else
+        {
+            _ = _redactedEventSummariesBySeq.Remove(key);
+        }
 
-        _redactedEventSummariesBySeq[key] = snippet;
+        _recentRawEventsBySeq[key] = ev;
+    }
+
+    private string? ResolveLazyRedactedSnippet(
+        bool isSignal,
+        long sequence,
+        Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq)
+    {
+        (bool IsSignal, long Sequence) key = (isSignal, sequence);
+        if (_redactedEventSummariesBySeq.TryGetValue(key, out string? cached))
+        {
+            return cached;
+        }
+
+        OpenEvent? rawEvent = null;
+        if (batchEventsBySeq is not null && batchEventsBySeq.TryGetValue(key, out OpenEvent? batchEv))
+        {
+            rawEvent = batchEv;
+        }
+        else if (_recentRawEventsBySeq.TryGetValue(key, out OpenEvent? ringEv))
+        {
+            rawEvent = ringEv;
+        }
+
+        if (rawEvent is null)
+        {
+            return null;
+        }
+
+        string formatted = FormatRedactedEventSnippet(rawEvent);
+        if (formatted.Length > 0 && _recentRawEventsBySeq.ContainsKey(key))
+        {
+            _redactedEventSummariesBySeq[key] = formatted;
+        }
+
+        return formatted.Length > 0 ? formatted : null;
     }
 
     private void RecordProcessStartRingEntry(OpenEvent ev)
@@ -2899,7 +3052,8 @@ internal sealed partial class SandboxDetectionPipeline
     private List<string>? ResolveEvidenceSnippetsForMatch(
         OpenMatch match,
         ulong resolvedStartKey,
-        Dictionary<(string EventName, int Pid), string>? batchZeroSeqSnippets)
+        Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq,
+        Dictionary<(string EventName, int Pid), OpenEvent>? batchZeroSeqEvents)
     {
         List<string>? snippets = null;
 
@@ -2919,15 +3073,15 @@ internal sealed partial class SandboxDetectionPipeline
             snippets.Add(candidate);
         }
 
-        // 1. Cross-batch / multi-step sequence and activityGraph evidence via ActivitySequences (O(1) per sequence).
+        // 1. Cross-batch / multi-step sequence and activityGraph evidence via ActivitySequences (O(1) lazy redaction).
         if (match.Hit.ActivitySequences is { Length: > 0 } activitySeqs)
         {
             for (int i = 0; i < activitySeqs.Length; i++)
             {
                 long seq = activitySeqs[i];
-                if (seq > 0 && _redactedEventSummariesBySeq.TryGetValue((false, seq), out string? summary))
+                if (seq > 0)
                 {
-                    AddSnippet(summary);
+                    AddSnippet(ResolveLazyRedactedSnippet(isSignal: false, seq, batchEventsBySeq));
                 }
             }
         }
@@ -2950,20 +3104,19 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
 
-        // 3. Single-event sequenced match lookup (O(1), isolated by api.signal vs operation namespace).
+        // 3. Single-event sequenced match lookup (O(1) lazy redaction, isolated by api.signal vs operation namespace).
         bool isSignalDirect = string.Equals(match.Hit.Event, "api.signal", StringComparison.Ordinal);
-        if (match.Hit.Sequence > 0
-            && _redactedEventSummariesBySeq.TryGetValue((isSignalDirect, match.Hit.Sequence), out string? directSnippet))
+        if (match.Hit.Sequence > 0)
         {
-            AddSnippet(directSnippet);
+            AddSnippet(ResolveLazyRedactedSnippet(isSignalDirect, match.Hit.Sequence, batchEventsBySeq));
         }
 
         // 4. Fallback for Sequence == 0 events (process.start, host.signal, disk.file, disk.registry, host network).
         if ((snippets is null || snippets.Count == 0)
-            && batchZeroSeqSnippets is not null
-            && batchZeroSeqSnippets.TryGetValue((match.Hit.Event, match.ProcessId), out string? zeroSeqSnippet))
+            && batchZeroSeqEvents is not null
+            && batchZeroSeqEvents.TryGetValue((match.Hit.Event, match.ProcessId), out OpenEvent? zeroSeqEvent))
         {
-            AddSnippet(zeroSeqSnippet);
+            AddSnippet(FormatRedactedEventSnippet(zeroSeqEvent));
         }
 
         if ((snippets is null || snippets.Count == 0)

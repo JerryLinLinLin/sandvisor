@@ -204,7 +204,7 @@ internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks, int createObs
                     throw new InvalidDataException("Unknown file rate extension list.");
                 }
 
-                var extensions = new HashSet<string>(StringComparer.Ordinal);
+                var extensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string value in values)
                 {
                     Require(
@@ -319,13 +319,15 @@ internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks, int createObs
             }
 
             HashSet<string> extensions = validatedExtLists[exemplar.Extensions];
+            HashSet<string>.AlternateLookup<ReadOnlySpan<char>> extLookup =
+                extensions.GetAlternateLookup<ReadOnlySpan<char>>();
             Func<string, bool>? pathPrefixMatcher = BuildPathPrefixMatcher(rawPrefixes);
             Func<string, bool>? benignSuffixMatcher = BuildBenignSuffixMatcher(rawSuffixes);
 
             compiledTracks.Add(new FileRateTrackSpec(
                 ActivityClass: exemplar.ActivityClass,
                 Bands: [.. enabledBands],
-                IncludesExtension: extensions.Contains,
+                IncludesExtension: ext => extLookup.Contains(ext),
                 ExcludeCreatedInSession: exemplar.ExcludeCreatedInSession,
                 MatchesPathPrefix: pathPrefixMatcher,
                 HasBenignSuffix: benignSuffixMatcher));

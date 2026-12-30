@@ -837,6 +837,7 @@ internal sealed partial class SandboxTelemetryDatabase
             List<DetectionSliceDto> slices = LoadDetectionSlicesLocked(resolvedBootSeq, maxSlices);
             List<DetectionFindingDto> findings = LoadDetectionFindingsLocked(resolvedBootSeq, maxFindings);
             LocalizeFindingsInPlace(findings, effectiveLanguage, customRuleResolver);
+            LocalizeSliceDriversInPlace(slices, effectiveLanguage, customRuleResolver);
             SandboxCounterSnapshot counters = ReadCountersLocked();
 
             bool hasData = sessionState is not null || slices.Count > 0 || findings.Count > 0;
@@ -1525,6 +1526,47 @@ internal sealed partial class SandboxTelemetryDatabase
                     BenignContext = !string.IsNullOrWhiteSpace(localized.BenignContext) ? localized.BenignContext : finding.BenignContext,
                     MaliciousContext = !string.IsNullOrWhiteSpace(localized.MaliciousContext) ? localized.MaliciousContext : finding.MaliciousContext,
                 };
+            }
+        }
+    }
+
+    private static void LocalizeSliceDriversInPlace(
+        List<DetectionSliceDto> slices,
+        string languageCode,
+        Func<string, OpenRule?>? customRuleResolver)
+    {
+        for (int i = 0; i < slices.Count; i++)
+        {
+            DetectionSliceDto slice = slices[i];
+            if (slice.Drivers is not { Count: > 0 } drivers)
+            {
+                continue;
+            }
+
+            List<DetectionSliceDriverDto>? updatedDrivers = null;
+            for (int j = 0; j < drivers.Count; j++)
+            {
+                DetectionSliceDriverDto driver = drivers[j];
+                OpenRule? customRule = driver.Layer == DetectionAstaRuleLayer.Custom
+                    ? customRuleResolver?.Invoke(driver.RuleId)
+                    : null;
+                if (RuleLocalizationCatalog.TryGetRuleText(
+                        driver.RuleId,
+                        languageCode,
+                        out LocalizedRuleText? localized,
+                        customRule: customRule)
+                    && localized is not null
+                    && !string.IsNullOrWhiteSpace(localized.Title)
+                    && !string.Equals(localized.Title, driver.Title, StringComparison.Ordinal))
+                {
+                    updatedDrivers ??= [.. drivers];
+                    updatedDrivers[j] = driver with { Title = localized.Title };
+                }
+            }
+
+            if (updatedDrivers is not null)
+            {
+                slices[i] = slice with { Drivers = updatedDrivers };
             }
         }
     }

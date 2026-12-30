@@ -225,6 +225,7 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
     private int _maxCustomPacks = 4;
     private int _loadGeneration;
     private int _previewLoadGeneration;
+    private CancellationTokenSource? _previewLoadCts;
     private bool _disposed;
 
     public RulePacksModalViewModel(
@@ -315,7 +316,7 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
             return;
         }
 
-        Interlocked.Increment(ref _previewLoadGeneration);
+        CancelPendingPreviewLoad();
         IsLoadingPreview = false;
         InspectingRulePack = null;
         await ReloadFromServiceAsync();
@@ -428,6 +429,25 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
     public void Dispose()
     {
         _disposed = true;
+        CancelPendingPreviewLoad();
+    }
+
+    private void CancelPendingPreviewLoad()
+    {
+        Interlocked.Increment(ref _previewLoadGeneration);
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _previewLoadCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            cts.Dispose();
+        }
     }
 
     // ---------- Commands ----------
@@ -440,13 +460,13 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
             return;
         }
 
-        Interlocked.Increment(ref _previewLoadGeneration);
+        CancelPendingPreviewLoad();
         IsLoadingPreview = false;
         InspectingRulePack = null;
         _closeModal();
     }
 
-    [RelayCommand]
+    [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task InspectRulePackAsync(RulePackRowViewModel? pack)
     {
         if (pack is null || _disposed)
@@ -457,19 +477,37 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
         InspectingRulePack = pack;
         if (pack.HasLoadedPreviewJson)
         {
-            Interlocked.Increment(ref _previewLoadGeneration);
+            CancelPendingPreviewLoad();
             IsLoadingPreview = false;
             OnPropertyChanged(nameof(InspectingPreviewJson));
             return;
         }
 
-        int generation = Interlocked.Increment(ref _previewLoadGeneration);
+        CancelPendingPreviewLoad();
+        int generation = Volatile.Read(ref _previewLoadGeneration);
+        var cts = new CancellationTokenSource();
+        CancellationTokenSource? prior = Interlocked.Exchange(ref _previewLoadCts, cts);
+        if (prior is not null)
+        {
+            try
+            {
+                prior.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prior.Dispose();
+        }
+
+        CancellationToken ct = cts.Token;
         IsLoadingPreview = true;
         try
         {
-            IpcResponse response = await _backend.GetRulePackPreviewAsync(pack.PackId);
+            IpcResponse response = await _backend.GetRulePackPreviewAsync(pack.PackId, ct);
             if (_disposed
-                || generation != _previewLoadGeneration
+                || ct.IsCancellationRequested
+                || generation != Volatile.Read(ref _previewLoadGeneration)
                 || !ReferenceEquals(InspectingRulePack, pack))
             {
                 return;
@@ -495,7 +533,12 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
         }
         finally
         {
-            if (generation == _previewLoadGeneration)
+            if (Interlocked.CompareExchange(ref _previewLoadCts, null, cts) == cts)
+            {
+                cts.Dispose();
+            }
+
+            if (!_disposed && generation == Volatile.Read(ref _previewLoadGeneration))
             {
                 IsLoadingPreview = false;
                 OnPropertyChanged(nameof(InspectingPreviewJson));
@@ -506,7 +549,7 @@ public sealed partial class RulePacksModalViewModel : ObservableObject, IDisposa
     [RelayCommand]
     private void CloseRulePackInspector()
     {
-        Interlocked.Increment(ref _previewLoadGeneration);
+        CancelPendingPreviewLoad();
         IsLoadingPreview = false;
         InspectingRulePack = null;
     }

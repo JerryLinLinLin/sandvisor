@@ -819,7 +819,7 @@ public sealed partial class KernelTelemetryCollector
 
     private GuestImageSignatureWorker? GetOrCreateImageSignatureWorker()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled || Volatile.Read(ref _stoppingEtw) != 0)
         {
             return null;
         }
@@ -832,7 +832,7 @@ public sealed partial class KernelTelemetryCollector
 
         lock (_imageSigWorkerLock)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || !IsTelemetryEnabled || Volatile.Read(ref _stoppingEtw) != 0)
             {
                 return null;
             }
@@ -1796,6 +1796,16 @@ public sealed partial class KernelTelemetryCollector
 
     private void StopCorrelatorThread()
     {
+        Volatile.Write(ref _correlatorStopRequested, 1);
+        WakeCorrelator();
+
+        Thread? thread = _correlatorThread;
+        bool correlatorJoined = true;
+        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
+        {
+            correlatorJoined = thread.Join(TimeSpan.FromSeconds(3));
+        }
+
         if (Interlocked.Exchange(ref _imageSigSubscribed, 0) != 0)
         {
             TrackedProcessPromoted -= OnTrackedProcessPromotedForImageSignature;
@@ -1810,16 +1820,9 @@ public sealed partial class KernelTelemetryCollector
 
         workerToDispose?.Dispose();
 
-        Volatile.Write(ref _correlatorStopRequested, 1);
-        WakeCorrelator();
-
-        Thread? thread = _correlatorThread;
-        if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
+        if (!correlatorJoined)
         {
-            if (!thread.Join(TimeSpan.FromSeconds(3)))
-            {
-                return;
-            }
+            return;
         }
 
         _correlatorThread = null;
@@ -1873,7 +1876,19 @@ public sealed partial class KernelTelemetryCollector
                         continue;
                     }
 
-                    _ = _correlatorWakeEvent.WaitOne(150);
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _correlatorStopRequested) != 0)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        _ = _correlatorWakeEvent.WaitOne(150);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        break;
+                    }
                 }
             }
 
@@ -2672,7 +2687,7 @@ public sealed partial class KernelTelemetryCollector
             ? (signatureLevel < 12 || !isUnderWindowsSystemDir)
             : (signatureLevel is 0 or 1 && !isOsModuleDir);
 
-        if (shouldInspectSignature)
+        if (shouldInspectSignature && IsTelemetryEnabled && Volatile.Read(ref _stoppingEtw) == 0)
         {
             ulong dedupeProcKey = isKernelDriver
                 ? 0ul

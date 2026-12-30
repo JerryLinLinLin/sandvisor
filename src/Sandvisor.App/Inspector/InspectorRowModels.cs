@@ -2048,9 +2048,9 @@ public sealed partial class InspectorAnalysisDriverRow : ObservableObject
 
     public DetectionFindingDto? MatchedFinding { get; }
 
-    public string Title => !string.IsNullOrWhiteSpace(Driver.Title)
-        ? Driver.Title
-        : (!string.IsNullOrWhiteSpace(MatchedFinding?.Title) ? MatchedFinding.Title : Driver.RuleId);
+    public string Title => !string.IsNullOrWhiteSpace(MatchedFinding?.Title)
+        ? MatchedFinding.Title
+        : (!string.IsNullOrWhiteSpace(Driver.Title) ? Driver.Title : Driver.RuleId);
 
     public string RuleId => Driver.RuleId;
 

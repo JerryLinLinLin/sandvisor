@@ -783,26 +783,40 @@ public sealed class OpenRuleSession
         return false;
     }
 
+    private static readonly System.Buffers.SearchValues<char> s_asciiDigits =
+        System.Buffers.SearchValues.Create("0123456789");
+    private static readonly System.Buffers.SearchValues<char> s_apiDomainChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-");
+    private static readonly System.Buffers.SearchValues<char> s_apiClsidChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFabcdef{}-");
+    private static readonly System.Buffers.SearchValues<char> s_apiMaskChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_|.-");
+    private static readonly System.Buffers.SearchValues<char> s_apiContentTagChars =
+        System.Buffers.SearchValues.Create("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.-,:");
+
     private static bool ValidApiField(string name, string field, string value) => field switch
     {
         "outcome" or "trust" when name == ApiSignal => value == "unknown",
         "outcome" => value is "success" or "failure" or "unknown",
         "trust" => value is "system" or "app" or "other" or "unknown",
-        "isRemote" or "isPrivateIp" or "isRawIp" or "isKnownDohResolver" or "isPeHeader" => value is "true" or "false",
+        "isRemote" or "isPrivateIp" or "isRawIp" or "isKnownDohResolver" or "isPeHeader" or "isGlobal" =>
+            value is "true" or "false",
         "path" or "endpoint" or "localPath" or "remoteUrl" or "pipeName" or "wmiQuery" =>
             value.Length is > 0 and <= 512 && !value.Contains('\0'),
         "domain" => value.Length is > 0 and <= 255
-            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_'),
-        "port" or "sourcePort" => value.Length is > 0 and <= 5 && value.All(char.IsAsciiDigit),
-        "dataSizeBytes" => value.Length is > 0 and <= 20 && value.All(char.IsAsciiDigit),
+            && !value.AsSpan().ContainsAnyExcept(s_apiDomainChars),
+        "port" or "sourcePort" => value.Length is > 0 and <= 5
+            && !value.AsSpan().ContainsAnyExcept(s_asciiDigits),
+        "dataSizeBytes" => value.Length is > 0 and <= 20
+            && !value.AsSpan().ContainsAnyExcept(s_asciiDigits),
         "clsid" => value.Length is > 0 and <= 64
-            && value.All(static c => char.IsAsciiHexDigit(c) || c is '{' or '}' or '-'),
+            && !value.AsSpan().ContainsAnyExcept(s_apiClsidChars),
         "accessMask" or "fileAttributes" or "flags" => value.Length is > 0 and <= 96
-            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '|' or '.' or '-'),
+            && !value.AsSpan().ContainsAnyExcept(s_apiMaskChars),
         "contentTags" => value.Length is > 0 and <= 256
-            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-' or ',' or ':'),
+            && !value.AsSpan().ContainsAnyExcept(s_apiContentTagChars),
         _ => value.Length is > 0 and <= 96 && value[0] is not ('.' or '-')
-            && value.All(static c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-'),
+            && !value.AsSpan().ContainsAnyExcept(s_apiDomainChars),
     };
 
     private static bool CountDistinct(Window state, Rule rule, long nowTicks, long earliest, string value)

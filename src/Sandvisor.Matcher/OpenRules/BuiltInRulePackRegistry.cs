@@ -139,6 +139,34 @@ public static class BuiltInRulePackRegistry
         return false;
     }
 
+    /// <summary>
+    /// Returns all legacy v3 pack identifiers that map to the specified v4 built-in pack identifier.
+    /// </summary>
+    public static IReadOnlyList<string> GetLegacyPackIdsMappedTo(string? v2PackId)
+    {
+        if (string.IsNullOrWhiteSpace(v2PackId))
+        {
+            return [];
+        }
+
+        string trimmed = v2PackId.Trim();
+        List<string>? matches = null;
+        foreach (KeyValuePair<string, string[]> entry in s_legacyPackMap)
+        {
+            for (int i = 0; i < entry.Value.Length; i++)
+            {
+                if (string.Equals(entry.Value[i], trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    matches ??= [];
+                    matches.Add(entry.Key);
+                    break;
+                }
+            }
+        }
+
+        return matches is null ? [] : matches;
+    }
+
     public static OpenRuleSet GetRuleSet(string packId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(packId);

@@ -380,7 +380,7 @@ public sealed partial class InspectorViewModel
 
         if (_reportResponse is not null)
         {
-            ApplyReportResponse(_reportResponse);
+            RebuildReportFindingsFromAnalysis();
         }
 
         if (SelectedDetail is not null)

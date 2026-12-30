@@ -126,6 +126,10 @@ internal sealed class OpenGraphState
         {
             _starts.Remove(victimKey);
             _stamps.Remove(victimKey);
+            foreach (ProcessAssignment state in _graphs.Values)
+            {
+                _memberships -= state.RemoveActor(victimKey);
+            }
         }
     }
 

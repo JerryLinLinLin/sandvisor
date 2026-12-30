@@ -256,6 +256,9 @@ __declspec(noinline) static uint16_t ResolveEtwStopTargetNamePreCall(
   if (qres != 0u && qres != 234u /* ERROR_MORE_DATA */) {
     return 0u;
   }
+  if (query.hdr.wnode_buffer_size > (uint32_t)sizeof(query)) {
+    query.hdr.wnode_buffer_size = (uint32_t)sizeof(query);
+  }
 
   return ReadTracePropertiesLoggerName(&query, out_buf, out_cap);
 }
