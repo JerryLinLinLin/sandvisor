@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Data.Sqlite;
 using Sandvisor.Core.Detection;
+using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Matcher.OpenRules;
 using DetectionAstaRuleLayer = Sandvisor.Core.Detection.AstaRuleLayer;
@@ -29,7 +30,18 @@ internal sealed record StoredDetectionStateExt(
     Dictionary<string, double>? ObservedRadarRuleAxisBoosts = null,
     Dictionary<string, double>? LowConfidencePrimaryAxisRisk = null,
     Dictionary<string, double>? PrimaryMaliciousAxisRisk = null,
-    List<double>? RecentDecisionCallElapsedSecs = null);
+    List<double>? RecentDecisionCallElapsedSecs = null,
+    bool HasCompletedEarlyBaseline = false,
+    int NonQuietSliceCount = 0,
+    int? LastModelNonQuietSliceCount = null,
+    string? WorstClusterId = null,
+    bool HadStrongSpecificApiOrHost = false,
+    bool HadCriticalSpecificOrHost = false,
+    List<JuliusDecisionCallRecord>? RecentDecisionCalls = null,
+    Dictionary<string, JuliusClusterRiskState>? ClusterStates = null,
+    Dictionary<string, string>? ClusterAliases = null,
+    int SemanticMilestoneStreak = 0,
+    double? LastSemanticMilestoneElapsedSec = null);
 
 internal sealed record StoredFindingEvidenceEnvelope(
     bool IsStrong = false,
@@ -49,6 +61,15 @@ internal sealed record StoredReportBodyEnvelope(
 [JsonSerializable(typeof(StoredDetectionStateExt))]
 [JsonSerializable(typeof(StoredFindingEvidenceEnvelope))]
 [JsonSerializable(typeof(StoredReportBodyEnvelope))]
+[JsonSerializable(typeof(JuliusDecisionCallTier))]
+[JsonSerializable(typeof(JuliusDecisionCallRecord))]
+[JsonSerializable(typeof(List<JuliusDecisionCallRecord>))]
+[JsonSerializable(typeof(JuliusClusterRiskState))]
+[JsonSerializable(typeof(Dictionary<string, JuliusClusterRiskState>))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(Dictionary<string, int>))]
+[JsonSerializable(typeof(IReadOnlyDictionary<string, double>))]
+[JsonSerializable(typeof(IReadOnlyDictionary<string, int>))]
 [JsonSerializable(typeof(List<DetectionReportSectionDto>))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(List<double>))]
@@ -796,12 +817,16 @@ internal sealed partial class SandboxTelemetryDatabase
         DetectionAnalysisRequest request,
         string? activeDecisionModelName = null,
         bool? isUsingOfflineBaseline = null,
-        int? decisionCallBudget = null)
+        int? decisionCallBudget = null,
+        Func<string, OpenRule?>? customRuleResolver = null)
     {
         ArgumentNullException.ThrowIfNull(request);
 
         int maxSlices = Math.Clamp(request.MaxSlices <= 0 ? 512 : request.MaxSlices, 1, MaxDetectionSliceRows);
         int maxFindings = Math.Clamp(request.MaxFindings <= 0 ? 512 : request.MaxFindings, 1, MaxHostDetectionFindingRows + MaxGuestDetectionFindingRows);
+        string effectiveLanguage = !string.IsNullOrWhiteSpace(request.LanguageCode)
+            ? request.LanguageCode.Trim()
+            : SandvisorLocalizer.EffectiveLanguage;
 
         lock (_readLock)
         {
@@ -811,6 +836,7 @@ internal sealed partial class SandboxTelemetryDatabase
             JuliusStateSnapshot? sessionState = LoadDetectionSessionStateLocked(resolvedBootSeq);
             List<DetectionSliceDto> slices = LoadDetectionSlicesLocked(resolvedBootSeq, maxSlices);
             List<DetectionFindingDto> findings = LoadDetectionFindingsLocked(resolvedBootSeq, maxFindings);
+            LocalizeFindingsInPlace(findings, effectiveLanguage, customRuleResolver);
             SandboxCounterSnapshot counters = ReadCountersLocked();
 
             bool hasData = sessionState is not null || slices.Count > 0 || findings.Count > 0;
@@ -1342,7 +1368,24 @@ internal sealed partial class SandboxTelemetryDatabase
                 : null,
             RecentDecisionCallElapsedSecs: state.RecentDecisionCallElapsedSecs is { Count: > 0 }
                 ? [.. state.RecentDecisionCallElapsedSecs]
-                : null);
+                : null,
+            HasCompletedEarlyBaseline: state.HasCompletedEarlyBaseline,
+            NonQuietSliceCount: state.NonQuietSliceCount,
+            LastModelNonQuietSliceCount: state.LastModelNonQuietSliceCount,
+            WorstClusterId: state.WorstClusterId,
+            HadStrongSpecificApiOrHost: state.HadStrongSpecificApiOrHost,
+            HadCriticalSpecificOrHost: state.HadCriticalSpecificOrHost,
+            RecentDecisionCalls: state.RecentDecisionCalls is { Count: > 0 }
+                ? [.. state.RecentDecisionCalls]
+                : null,
+            ClusterStates: state.ClusterStates is { Count: > 0 }
+                ? new Dictionary<string, JuliusClusterRiskState>(state.ClusterStates, StringComparer.OrdinalIgnoreCase)
+                : null,
+            ClusterAliases: state.ClusterAliases is { Count: > 0 }
+                ? new Dictionary<string, string>(state.ClusterAliases, StringComparer.OrdinalIgnoreCase)
+                : null,
+            SemanticMilestoneStreak: state.SemanticMilestoneStreak,
+            LastSemanticMilestoneElapsedSec: state.LastSemanticMilestoneElapsedSec);
 
         string extKey = string.Create(CultureInfo.InvariantCulture, $"{MetaKeyDetectionStateExtPrefix}{bootSeq}");
         string extJson = JsonSerializer.Serialize(ext, ServiceDetectionStorageJsonContext.Default.StoredDetectionStateExt);
@@ -1442,7 +1485,48 @@ internal sealed partial class SandboxTelemetryDatabase
             ObservedRadarRuleAxisBoosts: ext?.ObservedRadarRuleAxisBoosts,
             LowConfidencePrimaryAxisRisk: ext?.LowConfidencePrimaryAxisRisk,
             PrimaryMaliciousAxisRisk: ext?.PrimaryMaliciousAxisRisk,
-            RecentDecisionCallElapsedSecs: ext?.RecentDecisionCallElapsedSecs);
+            RecentDecisionCallElapsedSecs: ext?.RecentDecisionCallElapsedSecs,
+            HasCompletedEarlyBaseline: ext?.HasCompletedEarlyBaseline ?? false,
+            NonQuietSliceCount: ext?.NonQuietSliceCount ?? 0,
+            LastModelNonQuietSliceCount: ext?.LastModelNonQuietSliceCount,
+            WorstClusterId: ext?.WorstClusterId,
+            HadStrongSpecificApiOrHost: ext?.HadStrongSpecificApiOrHost ?? false,
+            HadCriticalSpecificOrHost: ext?.HadCriticalSpecificOrHost ?? false,
+            RecentDecisionCalls: ext?.RecentDecisionCalls,
+            ClusterStates: ext?.ClusterStates,
+            ClusterAliases: ext?.ClusterAliases,
+            SemanticMilestoneStreak: ext?.SemanticMilestoneStreak ?? 0,
+            LastSemanticMilestoneElapsedSec: ext?.LastSemanticMilestoneElapsedSec);
+    }
+
+    private static void LocalizeFindingsInPlace(
+        List<DetectionFindingDto> findings,
+        string languageCode,
+        Func<string, OpenRule?>? customRuleResolver)
+    {
+        for (int i = 0; i < findings.Count; i++)
+        {
+            DetectionFindingDto finding = findings[i];
+            OpenRule? customRule = finding.Layer == DetectionAstaRuleLayer.Custom
+                ? customRuleResolver?.Invoke(finding.RuleId)
+                : null;
+            if (RuleLocalizationCatalog.TryGetRuleText(
+                    finding.RuleId,
+                    languageCode,
+                    out LocalizedRuleText? localized,
+                    customRule: customRule)
+                && localized is not null)
+            {
+                findings[i] = finding with
+                {
+                    Title = !string.IsNullOrWhiteSpace(localized.Title) ? localized.Title : finding.Title,
+                    Detail = !string.IsNullOrWhiteSpace(localized.Description) ? localized.Description : finding.Detail,
+                    GroupTitle = !string.IsNullOrWhiteSpace(localized.GroupTitle) ? localized.GroupTitle : finding.GroupTitle,
+                    BenignContext = !string.IsNullOrWhiteSpace(localized.BenignContext) ? localized.BenignContext : finding.BenignContext,
+                    MaliciousContext = !string.IsNullOrWhiteSpace(localized.MaliciousContext) ? localized.MaliciousContext : finding.MaliciousContext,
+                };
+            }
+        }
     }
 
     private StoredDetectionStateExt? TryReadDetectionStateExtLocked(int bootSeq)

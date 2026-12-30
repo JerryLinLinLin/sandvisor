@@ -195,6 +195,10 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             TryGetCopiedInBaselineFiles,
             CountUnreportedOfflineFiles,
             TryGetPersistentWatchlistSeed);
+        _runtime.OnHostHcnEgressSampled = RecordHostHcnEgressBytes;
+        _runtime.AttachTelemetryStaticCapabilityProfileHook(RecordStaticCapabilityProfile);
+        _runtime.AttachOfflineDiskStaticInspector(InspectOfflineDiskFileStaticCapabilities);
+        _runtime.AttachTelemetryMappedHostPathPrefixesHook(SyncMappedHostPathPrefixes);
     }
 
     internal TimeSpan IdleDatabaseTimeout
@@ -835,6 +839,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 || (batch.Network is { Count: > 0 })
                 || (batch.ApiEvents is { Count: > 0 })
                 || (batch.SecuritySignals is { Count: > 0 })
+                || (batch.ProcessImageSignatures is { Count: > 0 })
+                || (batch.StructuredEtwEvents is { Count: > 0 })
+                || (batch.ScriptBlobs is { Count: > 0 })
                 || (batch.HealthMetrics is { Count: > 0 })
                 || (batch.ProcessIconsBase64 is { Count: > 0 })
                 || (batch.ProcessCpuDeltas is { Count: > 0 })
@@ -1063,6 +1070,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                         || (effectiveBatch.ApiEvents is { Count: > 0 })
                         || (effectiveBatch.SecuritySignals is { Count: > 0 })
                         || (effectiveBatch.ProcessImageSignatures is { Count: > 0 })
+                        || (effectiveBatch.StructuredEtwEvents is { Count: > 0 })
+                        || (effectiveBatch.ScriptBlobs is { Count: > 0 })
                         || (effectiveBatch.HealthMetrics is { Count: > 0 })
                         || (effectiveBatch.ProcessIconsBase64 is { Count: > 0 })
                         || (effectiveBatch.ProcessCpuDeltas is { Count: > 0 })
@@ -2351,6 +2360,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         _memoryArtifactStates.Clear();
         DisposeDetectionResources();
+        _modelProtocolClients.Dispose();
     }
 
     private static void WaitForClosingClearedLocked(SandboxDbSlot slot)

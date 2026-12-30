@@ -4,14 +4,15 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 using Sandvisor.Service.Diagnostics;
 
@@ -19,6 +20,8 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class GuestControlClient
 {
+    internal const int MaxAsyncSiblingStaticFiles = 63;
+
     public async Task SendFileAsync(
         Guid runtimeVmId,
         string hostFilePath,
@@ -29,6 +32,8 @@ internal sealed partial class GuestControlClient
         Action<CopiedInBaselineFile>? onFileCopied = null,
         Action<long, long>? onProgress = null,
         Action<PreVerifiedLaunchFileInput>? onPreVerifiedFile = null,
+        StaticArtifactSourceKind staticSourceKind = StaticArtifactSourceKind.PreLaunchCopied,
+        bool analyzeStaticSynchronously = true,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostFilePath);
@@ -83,11 +88,20 @@ internal sealed partial class GuestControlClient
         long bytesCopied = 0;
         string sha256Hex;
         PeStaticInspectionResult? preInspection = null;
+        StaticCapabilityProfile? staticProfile = null;
         await using (fileStream)
         {
             if (onPreVerifiedFile is not null)
             {
                 preInspection = TryInspectPinnedStreamBestEffort(fileStream);
+                if (analyzeStaticSynchronously)
+                {
+                    staticProfile = TryAnalyzePinnedStreamStaticBestEffort(
+                        fileStream,
+                        guestDestinationPath,
+                        staticSourceKind,
+                        allowTier2: false);
+                }
             }
 
             onProgress?.Invoke(0, fileLength);
@@ -107,13 +121,14 @@ internal sealed partial class GuestControlClient
 
         onProgress?.Invoke(bytesCopied, bytesCopied);
         onFileCopied?.Invoke(new CopiedInBaselineFile(guestDestinationPath, bytesCopied, lastWriteTimeUtc, sha256Hex));
-        if (onPreVerifiedFile is not null && preInspection is { IsPe: true })
+        if (onPreVerifiedFile is not null && (preInspection is { IsPe: true } || staticProfile is not null))
         {
             onPreVerifiedFile(new PreVerifiedLaunchFileInput(
                 guestDestinationPath,
                 bytesCopied,
-                preInspection,
-                IsWritableCopy: true));
+                preInspection ?? CreateNonPeInspectionResult(bytesCopied),
+                IsWritableCopy: true,
+                StaticProfile: staticProfile));
         }
     }
 
@@ -233,6 +248,8 @@ internal sealed partial class GuestControlClient
         Action<int, int, long, long>? onProgress = null,
         Action<CopiedInBaselineFile>? onFileCopied = null,
         Action<PreVerifiedLaunchFileInput>? onPreVerifiedFile = null,
+        Action<StaticCapabilityProfile>? onAsyncSiblingStaticProfile = null,
+        StaticArtifactSourceKind staticSourceKind = StaticArtifactSourceKind.PreLaunchCopied,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostDirectoryPath);
@@ -334,6 +351,8 @@ internal sealed partial class GuestControlClient
                     int filesCompleted = 0;
                     long lastProgressTick = Environment.TickCount64;
                     long remainingPreVerifyHashBudget = PeStaticInspector.DefaultSandboxHashBudgetBytes;
+                    List<(string HostPath, string GuestPath)>? asyncSiblingCandidates =
+                        onAsyncSiblingStaticProfile is not null ? [] : null;
 
                     for (int i = 0; i < filesToCopy.Count; i++)
                     {
@@ -397,11 +416,29 @@ internal sealed partial class GuestControlClient
                                     IsWritableCopy: true));
                             }
 
+                            if (asyncSiblingCandidates is not null
+                                && asyncSiblingCandidates.Count < MaxAsyncSiblingStaticFiles
+                                && (preInspection is { IsPe: true }
+                                    || IsStaticInspectableExtension(Path.GetExtension(guestFilePath))))
+                            {
+                                asyncSiblingCandidates.Add((finalFilePath, guestFilePath));
+                            }
+
                             onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
                         }
                     }
 
                     onProgress?.Invoke(filesCompleted, totalFiles, bytesCopied, Math.Max(totalBytes, bytesCopied));
+
+                    if (onAsyncSiblingStaticProfile is not null && asyncSiblingCandidates is { Count: > 0 })
+                    {
+                        DispatchAsyncSiblingStaticAnalysis(
+                            caller,
+                            finalRootPath,
+                            asyncSiblingCandidates,
+                            staticSourceKind,
+                            onAsyncSiblingStaticProfile);
+                    }
                 }
                 catch
                 {
@@ -867,6 +904,197 @@ internal sealed partial class GuestControlClient
 
         return chunk;
     }
+
+    internal static PeStaticInspectionResult CreateNonPeInspectionResult(long fileLength) =>
+        new(
+            IsPe: false,
+            HasEmbeddedSignature: false,
+            FileSizeBytes: Math.Max(0L, fileLength),
+            BytesHashed: 0,
+            HeaderIdentity: default,
+            Flags: PeStaticAnomalies.NotPe,
+            AuthentihashSha256Hex: null,
+            CertBlobSha256Hex: null,
+            EmbeddedPkcs7Der: null,
+            VersionProfile: new PeStaticVersionProfile());
+
+    internal static bool IsStaticInspectableExtension(string? extension)
+    {
+        if (string.IsNullOrEmpty(extension))
+        {
+            return false;
+        }
+
+        return extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".dll", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".sys", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".scr", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".cpl", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".ocx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".com", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".drv", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".efi", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".msi", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".msp", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".mst", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".psm1", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".psd1", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".bat", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".vbs", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".vbe", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".js", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".jse", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".hta", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".wsf", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".wsh", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".doc", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".docm", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".docx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".xls", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".xlsm", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".xlsx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".ppt", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".pptm", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".pptx", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".rtf", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static StaticCapabilityProfile? TryAnalyzePinnedStreamStaticBestEffort(
+        Stream pinnedStream,
+        string guestPath,
+        StaticArtifactSourceKind sourceKind,
+        bool allowTier2 = false)
+    {
+        if (pinnedStream is null || !pinnedStream.CanRead || !pinnedStream.CanSeek)
+        {
+            return null;
+        }
+
+        long originalPosition = pinnedStream.Position;
+        try
+        {
+            StaticCapabilityProfile profile = StaticIntentAnalyzer.Shared.AnalyzeStream(
+                pinnedStream,
+                guestPath,
+                sourceKind,
+                allowTier2);
+            return IsMeaningfulStaticProfile(profile) ? profile : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException or InvalidDataException)
+        {
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (pinnedStream.CanSeek)
+                {
+                    pinnedStream.Position = originalPosition;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    internal static void DispatchAsyncSiblingStaticAnalysis(
+        CallerIdentityInfo caller,
+        string? canonicalRootDir,
+        IReadOnlyList<(string HostPath, string GuestPath)> candidates,
+        StaticArtifactSourceKind sourceKind,
+        Action<StaticCapabilityProfile> onProfileAnalyzed)
+    {
+        ArgumentNullException.ThrowIfNull(caller);
+        ArgumentNullException.ThrowIfNull(onProfileAnalyzed);
+        if (candidates is null or { Count: 0 })
+        {
+            return;
+        }
+
+        SafeKernelHandle? bgCallerToken = null;
+        if (ProcessTokenHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle openedToken)
+            && !openedToken.IsInvalid)
+        {
+            bgCallerToken = openedToken;
+        }
+        else
+        {
+            openedToken.Dispose();
+            if (caller.RunImpersonated is not null)
+            {
+                return;
+            }
+        }
+
+        int limit = Math.Min(candidates.Count, MaxAsyncSiblingStaticFiles);
+        var snapshot = new List<(string HostPath, string GuestPath)>(limit);
+        for (int i = 0; i < limit; i++)
+        {
+            snapshot.Add(candidates[i]);
+        }
+
+        _ = Task.Run(
+            () =>
+            {
+                using (bgCallerToken)
+                {
+                    for (int i = 0; i < snapshot.Count; i++)
+                    {
+                        (string hostPath, string guestPath) = snapshot[i];
+                        try
+                        {
+                            (SafeFileHandle handle, string finalPath, long len, _, _, _) =
+                                SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
+                                    caller,
+                                    hostPath,
+                                    bgCallerToken);
+                            using (handle)
+                            {
+                                if (!string.IsNullOrEmpty(canonicalRootDir)
+                                    && !HostPathMappingPolicy.IsSameOrDescendant(finalPath, canonicalRootDir))
+                                {
+                                    continue;
+                                }
+
+                                StaticCapabilityProfile profile = StaticIntentAnalyzer.Shared.AnalyzeHandle(
+                                    handle,
+                                    guestPath,
+                                    sourceKind,
+                                    knownLength: len,
+                                    allowTier2: false);
+                                if (IsMeaningfulStaticProfile(profile))
+                                {
+                                    onProfileAnalyzed(profile);
+                                }
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException
+                            or UnauthorizedAccessException
+                            or ArgumentException
+                            or NotSupportedException
+                            or PathTooLongException
+                            or InvalidDataException
+                            or ObjectDisposedException)
+                        {
+                            // Best-effort background static enrichment for sibling files.
+                        }
+                    }
+                }
+            },
+            CancellationToken.None);
+    }
+
+    private static bool IsMeaningfulStaticProfile(StaticCapabilityProfile profile) =>
+        profile.FormatKind != StaticArtifactFormatKind.Unknown
+        || profile.CapabilityBits != StaticCapabilityBits.None
+        || profile.StructuralFlags != StaticStructuralAnomalies.None
+        || profile.Capabilities.Count > 0;
 
     internal static PeStaticInspectionResult? TryInspectPinnedStreamBestEffort(Stream pinnedStream)
     {

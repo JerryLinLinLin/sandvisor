@@ -14,6 +14,7 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private const int UnifiedSourceKindEtw = (int)UnifiedSourceMask.Etw;
     private const int UnifiedSourceKindApi = (int)UnifiedSourceMask.Api;
+    private const long HostNetworkGuestFusionWindowTicks = 3_000L * TimeSpan.TicksPerMillisecond;
 
     private SqliteCommand? _upsertTimelineDensityCmd;
 
@@ -390,7 +391,11 @@ internal sealed partial class SandboxTelemetryDatabase
                 primaryMatchKey,
                 tsTicks,
                 TelemetryCorrelationEngine.NetworkFusionWindowTicks,
-                requireMissingEtwBit: true);
+                requireMissingEtwBit: true,
+                incomingTrustLevel: trust,
+                protocol: protocol,
+                remoteEndpoint: remoteEndpoint,
+                remotePort: remotePort);
         }
 
         if (!existingSeq.HasValue && !string.IsNullOrEmpty(secondaryMatchKey))
@@ -403,7 +408,11 @@ internal sealed partial class SandboxTelemetryDatabase
                 secondaryMatchKey,
                 tsTicks,
                 TelemetryCorrelationEngine.NetworkFusionWindowTicks,
-                requireMissingEtwBit: true);
+                requireMissingEtwBit: true,
+                incomingTrustLevel: trust,
+                protocol: protocol,
+                remoteEndpoint: remoteEndpoint,
+                remotePort: remotePort);
         }
 
         if (existingSeq.HasValue)
@@ -415,8 +424,19 @@ internal sealed partial class SandboxTelemetryDatabase
                 SET sources_mask = sources_mask | @etwBit,
                     linked_count = linked_count + 1,
                     action = CASE WHEN length(trim(@protocol)) > 0 THEN @protocol ELSE action END,
-                    target = @target,
-                    detail = COALESCE(@detail, detail),
+                    target = CASE
+                        WHEN domain_name IS NOT NULL AND length(trim(domain_name)) > 0
+                             AND (@domain IS NULL OR length(trim(@domain)) = 0)
+                        THEN target
+                        ELSE @target
+                    END,
+                    detail = CASE
+                        WHEN domain_name IS NOT NULL AND length(trim(domain_name)) > 0
+                             AND (@domain IS NULL OR length(trim(@domain)) = 0)
+                             AND detail IS NOT NULL AND length(trim(detail)) > 0
+                        THEN detail
+                        ELSE COALESCE(@detail, detail)
+                    END,
                     protocol = CASE WHEN length(trim(@protocol)) > 0 THEN @protocol ELSE protocol END,
                     domain_name = COALESCE(@domain, domain_name),
                     remote_port = CASE WHEN @port > 0 THEN @port ELSE remote_port END,
@@ -425,8 +445,16 @@ internal sealed partial class SandboxTelemetryDatabase
                     severity = MAX(severity, @sev),
                     is_highlighted = CASE WHEN @blocked <> 0 THEN 1 ELSE is_highlighted END,
                     trust_level = MIN(trust_level, @trust),
-                    anchor_table = 'network_events',
-                    anchor_seq = @anchorSeq
+                    anchor_table = CASE
+                        WHEN @trust = 0 AND (process_start_key <> 0 OR process_id > 0) AND anchor_table = 'network_events'
+                        THEN anchor_table
+                        ELSE 'network_events'
+                    END,
+                    anchor_seq = CASE
+                        WHEN @trust = 0 AND (process_start_key <> 0 OR process_id > 0) AND anchor_table = 'network_events'
+                        THEN anchor_seq
+                        ELSE @anchorSeq
+                    END
                 WHERE unified_seq = @uSeq;
                 """;
             updateCmd.Parameters.AddWithValue("@etwBit", UnifiedSourceKindEtw);
@@ -655,7 +683,11 @@ internal sealed partial class SandboxTelemetryDatabase
         string matchKey,
         long timestampUtcTicks,
         long windowTicks,
-        bool requireMissingEtwBit)
+        bool requireMissingEtwBit,
+        TelemetryTrustLevel incomingTrustLevel = TelemetryTrustLevel.GuestReported,
+        string? protocol = null,
+        string? remoteEndpoint = null,
+        int remotePort = 0)
     {
         long minTicks = Math.Max(0L, timestampUtcTicks - windowTicks);
         long maxTicks = timestampUtcTicks <= long.MaxValue - windowTicks ? timestampUtcTicks + windowTicks : long.MaxValue;
@@ -696,6 +728,17 @@ internal sealed partial class SandboxTelemetryDatabase
                 """;
             cmd.Parameters.AddWithValue("@pid", processId);
         }
+        else if (domain == UnifiedBehaviorDomain.Network
+            && incomingTrustLevel == TelemetryTrustLevel.HostVerified)
+        {
+            return FindUniqueHostVerifiedGuestNetworkRowLocked(
+                tx,
+                protocol,
+                remoteEndpoint,
+                remotePort,
+                matchKey,
+                timestampUtcTicks);
+        }
         else
         {
             return null;
@@ -709,6 +752,110 @@ internal sealed partial class SandboxTelemetryDatabase
 
         object? scalar = cmd.ExecuteScalar();
         return scalar is null or DBNull ? null : Convert.ToInt64(scalar, CultureInfo.InvariantCulture);
+    }
+
+    private long? FindUniqueHostVerifiedGuestNetworkRowLocked(
+        SqliteTransaction tx,
+        string? protocol,
+        string? remoteEndpoint,
+        int remotePort,
+        string endpointMatchKey,
+        long timestampUtcTicks)
+    {
+        string normalizedEndpoint = string.IsNullOrWhiteSpace(remoteEndpoint)
+            ? string.Empty
+            : remoteEndpoint.Trim().Trim('[', ']');
+        if (normalizedEndpoint.Length == 0 || remotePort <= 0)
+        {
+            return null;
+        }
+
+        string normalizedProtocol = string.IsNullOrWhiteSpace(protocol) ? string.Empty : protocol.Trim();
+        string endpointTarget = TelemetryCorrelationEngine.FormatHostPortTarget(normalizedEndpoint, remotePort);
+        string? computedMatchKey = TelemetryCorrelationEngine.BuildNetworkMatchKey(normalizedEndpoint, remotePort);
+        string effectiveMatchKey = !string.IsNullOrEmpty(computedMatchKey) ? computedMatchKey : endpointMatchKey;
+
+        long hostMinTicks = Math.Max(0L, timestampUtcTicks - HostNetworkGuestFusionWindowTicks);
+        long hostMaxTicks = timestampUtcTicks <= long.MaxValue - HostNetworkGuestFusionWindowTicks
+            ? timestampUtcTicks + HostNetworkGuestFusionWindowTicks
+            : long.MaxValue;
+
+        using SqliteCommand cmd = _connection!.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT unified_seq, protocol
+            FROM unified_events
+            WHERE domain = @domain
+              AND (process_start_key <> 0 OR process_id > 0)
+              AND remote_port = @port
+              AND timestamp_utc_ticks >= @minTicks
+              AND timestamp_utc_ticks <= @maxTicks
+              AND (
+                  match_key = @mk
+                  OR detail = @endpoint COLLATE NOCASE
+                  OR target = @endpointTarget COLLATE NOCASE
+              )
+            LIMIT 4;
+            """;
+        cmd.Parameters.AddWithValue("@domain", (int)UnifiedBehaviorDomain.Network);
+        cmd.Parameters.AddWithValue("@port", remotePort);
+        cmd.Parameters.AddWithValue("@minTicks", hostMinTicks);
+        cmd.Parameters.AddWithValue("@maxTicks", hostMaxTicks);
+        cmd.Parameters.AddWithValue("@mk", effectiveMatchKey);
+        cmd.Parameters.AddWithValue("@endpoint", normalizedEndpoint);
+        cmd.Parameters.AddWithValue("@endpointTarget", endpointTarget);
+
+        long matchedSeq = 0;
+        int matchCount = 0;
+        using SqliteDataReader reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            string? rowProtocol = reader.IsDBNull(1) ? null : reader.GetString(1);
+            if (!IsMatchingNetworkProtocol(rowProtocol, normalizedProtocol))
+            {
+                continue;
+            }
+
+            matchedSeq = reader.GetInt64(0);
+            matchCount++;
+            if (matchCount > 1)
+            {
+                // Ambiguous (>1 guest network candidates in +-3s) -> strictly fail-safe.
+                return null;
+            }
+        }
+
+        return matchCount == 1 ? matchedSeq : null;
+    }
+
+    private static bool IsMatchingNetworkProtocol(string? guestProtocol, string hostProtocol)
+    {
+        if (string.IsNullOrWhiteSpace(hostProtocol)
+            || hostProtocol.Equals("IP", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrWhiteSpace(guestProtocol))
+        {
+            return true;
+        }
+
+        string trimmedGuest = guestProtocol.Trim();
+        if (trimmedGuest.Equals(hostProtocol, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (hostProtocol.Equals("TCP", StringComparison.OrdinalIgnoreCase)
+            && trimmedGuest.StartsWith("TCP", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (hostProtocol.Equals("UDP", StringComparison.OrdinalIgnoreCase)
+            && trimmedGuest.StartsWith("UDP", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private long? FindUniqueRegistryValueCandidateLocked(

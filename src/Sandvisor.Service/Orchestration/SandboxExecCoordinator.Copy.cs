@@ -12,6 +12,7 @@ using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 
 namespace Sandvisor.Service.Orchestration;
@@ -366,6 +367,12 @@ internal sealed partial class SandboxExecCoordinator
 
             PeStaticInspectionResult? singlePreInspection =
                 GuestControlClient.TryInspectPinnedStreamBestEffort(hostFileStream);
+            StaticCapabilityProfile? singleStaticProfile =
+                GuestControlClient.TryAnalyzePinnedStreamStaticBestEffort(
+                    hostFileStream,
+                    finalGuestDest,
+                    StaticArtifactSourceKind.RuntimeCopied,
+                    allowTier2: false);
 
             await using Stream guestStream = await _guestControlClient
                 .OpenAuthenticatedControlStreamAsync(session.RuntimeVmId, cancellationToken)
@@ -388,11 +395,19 @@ internal sealed partial class SandboxExecCoordinator
                 session.Name,
                 session.OwnerSid,
                 [new CopiedInBaselineFile(writtenGuestPath, bytesWritten, lastWriteUtc, sha256)]);
-            if (singlePreInspection is { IsPe: true })
+            if (singlePreInspection is { IsPe: true } || singleStaticProfile is not null)
             {
+                StaticCapabilityProfile? boundSingleStatic = singleStaticProfile is not null
+                    ? singleStaticProfile with { GuestPathOrArtifactRef = writtenGuestPath }
+                    : null;
                 _telemetryCoordinator.RecordPreVerifiedLaunchFiles(
                     session.SandboxId,
-                    [new PreVerifiedLaunchFileInput(writtenGuestPath, bytesWritten, singlePreInspection, IsWritableCopy: true)]);
+                    [new PreVerifiedLaunchFileInput(
+                        writtenGuestPath,
+                        bytesWritten,
+                        singlePreInspection ?? GuestControlClient.CreateNonPeInspectionResult(bytesWritten),
+                        IsWritableCopy: true,
+                        StaticProfile: boundSingleStatic)]);
             }
 
             session.RecordDeliveredDropPath(writtenGuestPath);
@@ -484,6 +499,7 @@ internal sealed partial class SandboxExecCoordinator
             long bytesTransferred = 0;
             var baselineFiles = new List<CopiedInBaselineFile>(files.Count);
             var preVerifiedFiles = new List<PreVerifiedLaunchFileInput>();
+            var asyncSiblingStaticCandidates = new List<(string HostPath, string GuestPath)>();
             long remainingPreVerifyHashBudget = PeStaticInspector.DefaultSandboxHashBudgetBytes;
             var warnings = new List<string>();
             if (skippedReparse > 0)
@@ -622,6 +638,13 @@ internal sealed partial class SandboxExecCoordinator
                             filePreInspection,
                             IsWritableCopy: true));
                     }
+
+                    if (asyncSiblingStaticCandidates.Count < GuestControlClient.MaxAsyncSiblingStaticFiles
+                        && (filePreInspection is { IsPe: true }
+                            || GuestControlClient.IsStaticInspectableExtension(Path.GetExtension(writtenPath))))
+                    {
+                        asyncSiblingStaticCandidates.Add((fFinalPath, writtenPath));
+                    }
                 }
             }
             catch
@@ -662,6 +685,20 @@ internal sealed partial class SandboxExecCoordinator
                 _telemetryCoordinator.RecordPreVerifiedLaunchFiles(
                     session.SandboxId,
                     preVerifiedFiles);
+            }
+
+            if (asyncSiblingStaticCandidates.Count > 0)
+            {
+                GuestControlClient.DispatchAsyncSiblingStaticAnalysis(
+                    caller,
+                    pinnedHostDir,
+                    asyncSiblingStaticCandidates,
+                    StaticArtifactSourceKind.RuntimeCopied,
+                    staticProfile => _telemetryCoordinator.RecordStaticCapabilityProfile(
+                        session.SandboxId,
+                        staticProfile,
+                        session.Name,
+                        session.OwnerSid));
             }
 
             session.RecordDeliveredDropPath(guestRootPath);

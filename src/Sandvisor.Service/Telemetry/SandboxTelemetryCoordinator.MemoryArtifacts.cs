@@ -13,6 +13,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 using Sandvisor.Service.Diagnostics;
 
@@ -33,7 +34,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         int SectionCount,
         string? DotNetAssemblyName = null,
         string? DotNetModuleName = null,
-        string? DotNetRuntimeVersion = null);
+        string? DotNetRuntimeVersion = null,
+        StaticCapabilityProfile? StaticProfile = null);
 
     private sealed class InFlightMemoryArtifact : IDisposable
     {
@@ -319,6 +321,18 @@ internal sealed partial class SandboxTelemetryCoordinator
             return null;
         }
 
+        StaticCapabilityProfile? staticProfile = AnalyzeReconstructedMemoryArtifactBestEffort(
+            finalBytes,
+            hostFilePath,
+            completed.Reason,
+            unmapped.IsPe,
+            completed.ProcessId,
+            completed.ProcessStartKey);
+        if (staticProfile is not null)
+        {
+            RecordStaticCapabilityProfile(sandboxId, staticProfile, sandboxName, ownerSid);
+        }
+
         var result = new MemoryArtifactIngestResult(
             HostFilePath: hostFilePath,
             Sha256Hex: finalSha256,
@@ -330,7 +344,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             SectionCount: unmapped.SectionCount,
             DotNetAssemblyName: unmapped.DotNetAssemblyName,
             DotNetModuleName: unmapped.DotNetModuleName,
-            DotNetRuntimeVersion: unmapped.DotNetRuntimeVersion);
+            DotNetRuntimeVersion: unmapped.DotNetRuntimeVersion,
+            StaticProfile: staticProfile);
 
         if (result.IsPe)
         {
@@ -341,10 +356,58 @@ internal sealed partial class SandboxTelemetryCoordinator
                 completed.ProcessId,
                 completed.Reason,
                 hostFilePath,
-                result);
+                result,
+                staticProfile);
+        }
+        else if (staticProfile is not null)
+        {
+            RecordHostMemoryShellcodePrimitivesSignal(
+                sandboxId,
+                sandboxName,
+                ownerSid,
+                completed.ProcessId,
+                completed.Reason,
+                hostFilePath,
+                result,
+                staticProfile);
         }
 
         return result;
+    }
+
+    private static StaticCapabilityProfile? AnalyzeReconstructedMemoryArtifactBestEffort(
+        byte[] finalBytes,
+        string hostFilePath,
+        uint reason,
+        bool isPe,
+        int processId,
+        ulong processStartKey)
+    {
+        if (finalBytes.Length == 0)
+        {
+            return null;
+        }
+
+        SvMemoryPayloadReason payloadReason = (SvMemoryPayloadReason)reason;
+        StaticArtifactSourceKind sourceKind = payloadReason == SvMemoryPayloadReason.AmsiFullScript
+            ? StaticArtifactSourceKind.MemoryCaptureAmsiScript
+            : (isPe
+                ? StaticArtifactSourceKind.MemoryCapturePe
+                : StaticArtifactSourceKind.MemoryCaptureShellcode);
+
+        try
+        {
+            return StaticIntentAnalyzer.Shared.AnalyzeMemoryBytes(
+                finalBytes,
+                Path.GetFileName(hostFilePath),
+                sourceKind,
+                linkedProcessId: processId > 0 ? processId : null,
+                linkedProcessStartKey: processStartKey);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     private static void PurgeExpiredInFlightLocked(SandboxMemoryArtifactState state, long nowTimestamp)

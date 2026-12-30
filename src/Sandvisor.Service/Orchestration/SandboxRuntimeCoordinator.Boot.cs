@@ -14,6 +14,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Diagnostics;
@@ -23,8 +24,15 @@ namespace Sandvisor.Service.Orchestration;
 
 internal sealed partial class SandboxRuntimeCoordinator
 {
+    private const int MaxMappedDirectoryStaticScanDepth = 2;
+
     private Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>>? _onPreVerifiedLaunchFilesRecorded;
+    private Action<string, StaticCapabilityProfile, string?, string?>? _onStaticCapabilityProfileRecorded;
+    private Action<string, IReadOnlyList<string>?>? _onMappedHostPathPrefixesUpdated;
     private Func<string, OfflineDiskSignatureSnapshot?>? _offlineDiskSignatureInspector;
+    private Func<string, long, StaticCapabilityProfile?>? _offlineDiskStaticInspector;
+
+    internal Func<string, long, StaticCapabilityProfile?>? OfflineDiskStaticInspector => _offlineDiskStaticInspector;
 
     internal void AttachTelemetryPreVerifiedLaunchFilesHook(
         Action<string, IReadOnlyList<PreVerifiedLaunchFileInput>> onPreVerifiedLaunchFilesRecorded)
@@ -33,11 +41,32 @@ internal sealed partial class SandboxRuntimeCoordinator
         _onPreVerifiedLaunchFilesRecorded = onPreVerifiedLaunchFilesRecorded;
     }
 
+    internal void AttachTelemetryStaticCapabilityProfileHook(
+        Action<string, StaticCapabilityProfile, string?, string?> onStaticCapabilityProfileRecorded)
+    {
+        ArgumentNullException.ThrowIfNull(onStaticCapabilityProfileRecorded);
+        _onStaticCapabilityProfileRecorded = onStaticCapabilityProfileRecorded;
+    }
+
+    internal void AttachTelemetryMappedHostPathPrefixesHook(
+        Action<string, IReadOnlyList<string>?> onMappedHostPathPrefixesUpdated)
+    {
+        ArgumentNullException.ThrowIfNull(onMappedHostPathPrefixesUpdated);
+        _onMappedHostPathPrefixesUpdated = onMappedHostPathPrefixesUpdated;
+    }
+
     internal void AttachOfflineDiskSignatureInspector(
         Func<string, OfflineDiskSignatureSnapshot?> inspector)
     {
         ArgumentNullException.ThrowIfNull(inspector);
         _offlineDiskSignatureInspector = inspector;
+    }
+
+    internal void AttachOfflineDiskStaticInspector(
+        Func<string, long, StaticCapabilityProfile?> inspector)
+    {
+        ArgumentNullException.ThrowIfNull(inspector);
+        _offlineDiskStaticInspector = inspector;
     }
 
     private void InvokeTelemetryPreVerifiedLaunchFilesBestEffort(
@@ -57,6 +86,267 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             LogTelemetryLifecycleHookWarning(_logger, sandboxId, "pre-verified-launch-files", ex);
         }
+    }
+
+    private void InvokeTelemetryStaticCapabilityProfileBestEffort(
+        string sandboxId,
+        StaticCapabilityProfile profile,
+        string? sandboxName = null,
+        string? ownerSid = null)
+    {
+        if (profile is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _onStaticCapabilityProfileRecorded?.Invoke(sandboxId, profile, sandboxName, ownerSid);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, sandboxId, "static-capability-profile", ex);
+        }
+    }
+
+    private void SyncSessionMappedHostPathPrefixesBestEffort(ActiveSandboxSession session)
+    {
+        Action<string, IReadOnlyList<string>?>? hook = _onMappedHostPathPrefixesUpdated;
+        if (hook is null || session.IsTemplateMaintenance)
+        {
+            return;
+        }
+
+        try
+        {
+            var prefixes = new List<string>();
+            void AddPrefix(string? rawPath)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath))
+                {
+                    return;
+                }
+
+                if (!prefixes.Contains(rawPath, StringComparer.OrdinalIgnoreCase))
+                {
+                    prefixes.Add(rawPath);
+                }
+            }
+
+            RunningSandboxInfo runningInfo = session.ToRunningInfo();
+            if (runningInfo.ActiveSharedFolders is { Count: > 0 } activeFolders)
+            {
+                for (int i = 0; i < activeFolders.Count; i++)
+                {
+                    AddPrefix(activeFolders[i].HostPath);
+                }
+            }
+
+            if (runningInfo.ActiveSessionMounts is { Count: > 0 } activeMounts)
+            {
+                for (int i = 0; i < activeMounts.Count; i++)
+                {
+                    AddPrefix(activeMounts[i].HostPath);
+                }
+            }
+
+            IReadOnlyList<ActiveVirtualPlan9Mount> virtualMounts = session.GetVirtualPlan9MountsSnapshot();
+            for (int i = 0; i < virtualMounts.Count; i++)
+            {
+                AddPrefix(virtualMounts[i].HostPath);
+                AddPrefix(virtualMounts[i].ConfiguredHostPath);
+            }
+
+            hook(session.SandboxId, prefixes.Count > 0 ? prefixes : null);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            LogTelemetryLifecycleHookWarning(_logger, session.SandboxId, "mapped-host-path-prefixes", ex);
+        }
+    }
+
+    private void DispatchAsyncPlan9DirectoryStaticScanBestEffort(
+        string sandboxId,
+        string sandboxName,
+        string? ownerSid,
+        CallerIdentityInfo caller,
+        List<(string HostDirPath, string GuestMountPoint)> mountedDirectories)
+    {
+        if (_onStaticCapabilityProfileRecorded is null
+            || mountedDirectories is null or { Count: 0 })
+        {
+            return;
+        }
+
+        SafeKernelHandle? bgCallerToken = null;
+        if (ProcessTokenHelper.TryOpenVerifiedCallerPrimaryToken(caller, out SafeKernelHandle openedToken)
+            && !openedToken.IsInvalid)
+        {
+            bgCallerToken = openedToken;
+        }
+        else
+        {
+            openedToken.Dispose();
+            if (caller.RunImpersonated is not null)
+            {
+                return;
+            }
+        }
+
+        var dirSnapshot = new List<(string HostDirPath, string GuestMountPoint)>(mountedDirectories.Count);
+        for (int i = 0; i < mountedDirectories.Count; i++)
+        {
+            dirSnapshot.Add(mountedDirectories[i]);
+        }
+
+        _ = Task.Run(
+            () =>
+            {
+                using (bgCallerToken)
+                {
+                    int inspectedCount = 0;
+                    var enumOptions = new EnumerationOptions
+                    {
+                        AttributesToSkip = FileAttributes.ReparsePoint,
+                        IgnoreInaccessible = true,
+                        RecurseSubdirectories = false,
+                    };
+
+                    for (int d = 0; d < dirSnapshot.Count && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles; d++)
+                    {
+                        (string hostDirPath, string guestMountPoint) = dirSnapshot[d];
+                        try
+                        {
+                            (SafeFileHandle rootDirHandle, string canonicalRoot) =
+                                SafeHostFileAccess.OpenDirectoryHandleLockedNoReparseAsCaller(
+                                    caller,
+                                    hostDirPath,
+                                    requireWriteAccess: false,
+                                    callerPrimaryToken: bgCallerToken);
+                            using (rootDirHandle)
+                            {
+                                var stack = new Stack<(string FullDir, string RelDir, int Depth)>();
+                                stack.Push((canonicalRoot, string.Empty, 0));
+
+                                while (stack.Count > 0 && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles)
+                                {
+                                    (string currentDir, string currentRel, int depth) = stack.Pop();
+                                    (List<string> childDirs, List<string> childFiles) = ProcessTokenHelper.RunWithCallerToken(
+                                        caller,
+                                        bgCallerToken,
+                                        () =>
+                                        {
+                                            var dirs = new List<string>();
+                                            var files = new List<string>();
+                                            try
+                                            {
+                                                foreach (string file in Directory.EnumerateFiles(currentDir, "*", enumOptions))
+                                                {
+                                                    if (GuestControlClient.IsStaticInspectableExtension(Path.GetExtension(file)))
+                                                    {
+                                                        files.Add(file);
+                                                    }
+                                                }
+
+                                                if (depth < MaxMappedDirectoryStaticScanDepth)
+                                                {
+                                                    foreach (string subDir in Directory.EnumerateDirectories(currentDir, "*", enumOptions))
+                                                    {
+                                                        dirs.Add(subDir);
+                                                    }
+                                                }
+                                            }
+                                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                                            {
+                                            }
+
+                                            return (dirs, files);
+                                        });
+
+                                    for (int f = 0; f < childFiles.Count && inspectedCount < GuestControlClient.MaxAsyncSiblingStaticFiles; f++)
+                                    {
+                                        string hostFile = childFiles[f];
+                                        string fileName = Path.GetFileName(hostFile);
+                                        string relPath = string.IsNullOrEmpty(currentRel)
+                                            ? fileName
+                                            : Path.Combine(currentRel, fileName);
+                                        string guestFilePath = Path.Combine(guestMountPoint, relPath);
+
+                                        try
+                                        {
+                                            (SafeFileHandle fileHandle, string finalFilePath, long fileLen, _, _, _) =
+                                                SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(
+                                                    caller,
+                                                    hostFile,
+                                                    bgCallerToken);
+                                            using (fileHandle)
+                                            {
+                                                if (!HostPathMappingPolicy.IsSameOrDescendant(finalFilePath, canonicalRoot))
+                                                {
+                                                    continue;
+                                                }
+
+                                                StaticCapabilityProfile staticProfile = StaticIntentAnalyzer.Shared.AnalyzeHandle(
+                                                    fileHandle,
+                                                    guestFilePath,
+                                                    StaticArtifactSourceKind.PreLaunchMapped,
+                                                    knownLength: fileLen,
+                                                    allowTier2: false);
+                                                inspectedCount++;
+                                                if (staticProfile.FormatKind != StaticArtifactFormatKind.Unknown
+                                                    || staticProfile.CapabilityBits != StaticCapabilityBits.None
+                                                    || staticProfile.StructuralFlags != StaticStructuralAnomalies.None
+                                                    || staticProfile.Capabilities.Count > 0)
+                                                {
+                                                    InvokeTelemetryStaticCapabilityProfileBestEffort(
+                                                        sandboxId,
+                                                        staticProfile,
+                                                        sandboxName,
+                                                        ownerSid);
+                                                }
+                                            }
+                                        }
+                                        catch (Exception ex) when (ex is IOException
+                                            or UnauthorizedAccessException
+                                            or ArgumentException
+                                            or NotSupportedException
+                                            or PathTooLongException
+                                            or InvalidDataException
+                                            or ObjectDisposedException)
+                                        {
+                                        }
+                                    }
+
+                                    if (depth < MaxMappedDirectoryStaticScanDepth)
+                                    {
+                                        for (int s = 0; s < childDirs.Count; s++)
+                                        {
+                                            string dirName = Path.GetFileName(Path.TrimEndingDirectorySeparator(childDirs[s]));
+                                            if (string.IsNullOrEmpty(dirName))
+                                            {
+                                                continue;
+                                            }
+
+                                            string relSub = string.IsNullOrEmpty(currentRel)
+                                                ? dirName
+                                                : Path.Combine(currentRel, dirName);
+                                            stack.Push((childDirs[s], relSub, depth + 1));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catch (Exception ex) when (ex is IOException
+                            or UnauthorizedAccessException
+                            or ArgumentException
+                            or NotSupportedException
+                            or PathTooLongException)
+                        {
+                        }
+                    }
+                }
+            },
+            CancellationToken.None);
     }
 
     internal sealed class TrackedCopyOperation
@@ -3060,10 +3350,13 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 string? callerProfileForVirtual = ProcessTokenHelper.TryResolveCallerUserProfileDirectory(caller);
                 var mountedVirtualShares = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                List<(string ShareAccessName, string ShareId, string GuestPath)>? asyncVirtualStaticTargets = null;
 
                 for (int i = 0; i < plannedVirtualMounts.Count; i++)
                 {
                     PlannedVirtualFileMount vmMount = plannedVirtualMounts[i];
+                    string guestVirtualFilePath = Path.Combine(vmMount.GuestMountPoint, vmMount.VirtualFileName);
+                    bool analyzeSync = !isTemplateMaintenance && i == 0;
                     (SafeFileHandle pinnedHandle, string finalPath, long len, DateTime writeUtc, DateTime createUtc, DateTime accessUtc) =
                         SafeHostFileAccess.OpenPinnedReadOnlyFileHandleNoReparseAsCaller(caller, vmMount.HostFilePath);
 
@@ -3091,22 +3384,52 @@ internal sealed partial class SandboxRuntimeCoordinator
                             len,
                             createUtc,
                             writeUtc,
-                            accessUtc);
+                            accessUtc,
+                            guestPath: guestVirtualFilePath,
+                            analyzeStaticSynchronously: analyzeSync);
                         handleOwnershipTransferred = true;
 
-                        if (!isTemplateMaintenance
-                            && virtualPlan9Server.TryGetPreInspection(
+                        if (!isTemplateMaintenance)
+                        {
+                            bool hasPe = virtualPlan9Server.TryGetPreInspection(
                                 vmMount.ShareAccessName,
                                 vmMount.ShareId,
                                 out PeStaticInspectionResult? preInspection,
                                 out long inspectedLen)
-                            && preInspection is { IsPe: true })
-                        {
-                            preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
-                                GuestPath: Path.Combine(vmMount.GuestMountPoint, vmMount.VirtualFileName),
-                                FileSizeBytes: inspectedLen,
-                                Inspection: preInspection,
-                                IsWritableCopy: false));
+                                && preInspection is { IsPe: true };
+                            StaticCapabilityProfile? staticProfile = null;
+                            long staticLen = len;
+                            bool hasStatic = false;
+                            if (analyzeSync)
+                            {
+                                hasStatic = virtualPlan9Server.TryGetStaticProfile(
+                                    vmMount.ShareAccessName,
+                                    vmMount.ShareId,
+                                    out staticProfile,
+                                    out staticLen)
+                                    && staticProfile is not null;
+                            }
+                            else
+                            {
+                                asyncVirtualStaticTargets ??= [];
+                                if (asyncVirtualStaticTargets.Count < GuestControlClient.MaxAsyncSiblingStaticFiles)
+                                {
+                                    asyncVirtualStaticTargets.Add((vmMount.ShareAccessName, vmMount.ShareId, guestVirtualFilePath));
+                                }
+                            }
+
+                            if (hasPe || hasStatic)
+                            {
+                                long effectiveLen = hasPe ? inspectedLen : staticLen;
+                                preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
+                                    GuestPath: guestVirtualFilePath,
+                                    FileSizeBytes: effectiveLen,
+                                    Inspection: hasPe
+                                        ? preInspection!
+                                        : GuestControlClient.CreateNonPeInspectionResult(effectiveLen),
+                                    IsWritableCopy: false,
+                                    StaticProfile: hasStatic ? staticProfile : null));
+                            }
                         }
                     }
                     finally
@@ -3145,6 +3468,38 @@ internal sealed partial class SandboxRuntimeCoordinator
                         IsProfileRule: vmMount.IsProfileRule,
                         MountedAtUtc: DateTimeOffset.UtcNow,
                         ConfiguredHostPath: vmMount.ConfiguredHostPath ?? vmMount.HostFilePath));
+                }
+
+                if (!isTemplateMaintenance && asyncVirtualStaticTargets is { Count: > 0 })
+                {
+                    VirtualReadOnlyPlan9Server capturedServer = virtualPlan9Server;
+                    string capturedSandboxId = profile.Id;
+                    string capturedSandboxName = profile.Name;
+                    string capturedOwnerSid = !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid;
+                    List<(string ShareAccessName, string ShareId, string GuestPath)> capturedTargets = asyncVirtualStaticTargets;
+
+                    _ = Task.Run(
+                        () =>
+                        {
+                            for (int t = 0; t < capturedTargets.Count; t++)
+                            {
+                                (string shareAccess, string shareId, string targetGuestPath) = capturedTargets[t];
+                                StaticCapabilityProfile? siblingProfile = capturedServer.AnalyzeEntryStaticCapabilities(
+                                    shareAccess,
+                                    shareId,
+                                    targetGuestPath,
+                                    allowTier2: false);
+                                if (siblingProfile is not null)
+                                {
+                                    InvokeTelemetryStaticCapabilityProfileBestEffort(
+                                        capturedSandboxId,
+                                        siblingProfile,
+                                        capturedSandboxName,
+                                        capturedOwnerSid);
+                                }
+                            }
+                        },
+                        CancellationToken.None);
                 }
             }
 
@@ -3323,6 +3678,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 long copyPhaseStart = Stopwatch.GetTimestamp();
                 try
                 {
+                    string copyOwnerSid = !string.IsNullOrWhiteSpace(profile.OwnerSid) ? profile.OwnerSid : caller.Sid;
                     await DeliverCopyBatchAsync(
                         runtimeVmId: vmGuid,
                         sandboxDisplayName: profile.Name,
@@ -3334,7 +3690,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                         trackedCopyOp: trackedCopyOp,
                         onDestinationDelivered: null,
                         preVerifiedLaunchFiles: isTemplateMaintenance ? null : preVerifiedLaunchFiles,
-                        cancellationToken: phaseToken).ConfigureAwait(false);
+                        cancellationToken: phaseToken,
+                        sandboxId: isTemplateMaintenance ? null : profile.Id,
+                        ownerSid: copyOwnerSid).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -3559,6 +3917,24 @@ internal sealed partial class SandboxRuntimeCoordinator
             for (int i = 0; i < plannedDirectoryCopies.Count; i++)
             {
                 session.RecordDeliveredDropPath(plannedDirectoryCopies[i].GuestDestinationRoot);
+            }
+
+            SyncSessionMappedHostPathPrefixesBestEffort(session);
+
+            if (!isTemplateMaintenance && plannedMounts.Count > 0)
+            {
+                var mappedDirs = new List<(string HostDirPath, string GuestMountPoint)>(plannedMounts.Count);
+                for (int i = 0; i < plannedMounts.Count; i++)
+                {
+                    mappedDirs.Add((plannedMounts[i].Share.Path, plannedMounts[i].GuestMountPoint));
+                }
+
+                DispatchAsyncPlan9DirectoryStaticScanBestEffort(
+                    session.SandboxId,
+                    session.Name,
+                    session.OwnerSid,
+                    caller,
+                    mappedDirs);
             }
 
             session.WatcherTask = Task.Run(() => WatchSessionLifecycleAsync(session), CancellationToken.None);
@@ -3809,7 +4185,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
                             },
                             preVerifiedLaunchFiles: session.IsTemplateMaintenance ? null : preVerifiedLaunchFiles,
-                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                            cancellationToken: cancellationToken,
+                            sandboxId: session.IsTemplateMaintenance ? null : session.SandboxId,
+                            ownerSid: session.OwnerSid).ConfigureAwait(false);
 
                         launchDescriptor = SandboxDeliveryPlanner.BuildGuestLaunchDescriptor(
                             item.HostPath,
@@ -3838,21 +4216,40 @@ internal sealed partial class SandboxRuntimeCoordinator
                             caller,
                             cancellationToken).ConfigureAwait(false);
 
-                        if (!session.IsTemplateMaintenance
-                            && session.VirtualPlan9Server is not null
-                            && session.VirtualPlan9Server.TryGetPreInspection(
+                        if (!session.IsTemplateMaintenance && session.VirtualPlan9Server is not null)
+                        {
+                            string guestVirtualPath = Path.Combine(mountedVirtual.GuestMountPoint, mountedVirtual.VirtualFileName);
+                            bool hasPe = session.VirtualPlan9Server.TryGetPreInspection(
                                 mountedVirtual.ShareAccessName,
                                 mountedVirtual.ShareId,
                                 out PeStaticInspectionResult? preInspection,
                                 out long inspectedLen)
-                            && preInspection is { IsPe: true })
-                        {
-                            preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
-                                GuestPath: Path.Combine(mountedVirtual.GuestMountPoint, mountedVirtual.VirtualFileName),
-                                FileSizeBytes: inspectedLen,
-                                Inspection: preInspection,
-                                IsWritableCopy: false));
+                                && preInspection is { IsPe: true };
+                            bool hasStatic = session.VirtualPlan9Server.TryGetStaticProfile(
+                                mountedVirtual.ShareAccessName,
+                                mountedVirtual.ShareId,
+                                out StaticCapabilityProfile? staticProfile,
+                                out long staticLen)
+                                && staticProfile is not null;
+
+                            if (hasPe || hasStatic)
+                            {
+                                long effectiveLen = hasPe ? inspectedLen : staticLen;
+                                StaticCapabilityProfile? boundStatic = hasStatic
+                                    ? staticProfile! with { GuestPathOrArtifactRef = guestVirtualPath }
+                                    : null;
+                                preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
+                                    GuestPath: guestVirtualPath,
+                                    FileSizeBytes: effectiveLen,
+                                    Inspection: hasPe
+                                        ? preInspection!
+                                        : GuestControlClient.CreateNonPeInspectionResult(effectiveLen),
+                                    IsWritableCopy: false,
+                                    StaticProfile: boundStatic));
+                            }
                         }
+
+                        SyncSessionMappedHostPathPrefixesBestEffort(session);
 
                         SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, guestMountPoint);
                         launchDescriptor = SandboxDeliveryPlanner.BuildGuestLaunchDescriptor(
@@ -3884,7 +4281,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
                             },
                             preVerifiedLaunchFiles: session.IsTemplateMaintenance ? null : preVerifiedLaunchFiles,
-                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                            cancellationToken: cancellationToken,
+                            sandboxId: session.IsTemplateMaintenance ? null : session.SandboxId,
+                            ownerSid: session.OwnerSid).ConfigureAwait(false);
 
                         launchDescriptor = SandboxDeliveryPlanner.CreateFolderExplorerLaunchDescriptor(destRoot);
                     }
@@ -3978,6 +4377,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 ConfiguredHostPath: item.HostPath,
                                 MountedAtUtc: DateTimeOffset.UtcNow,
                                 AuthorizerSid: caller.Sid));
+                            SyncSessionMappedHostPathPrefixesBestEffort(session);
+                            if (!session.IsTemplateMaintenance)
+                            {
+                                DispatchAsyncPlan9DirectoryStaticScanBestEffort(
+                                    session.SandboxId,
+                                    session.Name,
+                                    session.OwnerSid,
+                                    caller,
+                                    [(lockedShare.Path, mountPoint)]);
+                            }
+
                             SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
 
                             launchDescriptor = SandboxDeliveryPlanner.BuildGuestLaunchDescriptor(item.HostPath, isDirectory: true, mountPoint, arguments);
@@ -4084,6 +4494,17 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 ConfiguredHostPath: item.HostPath,
                                 MountedAtUtc: DateTimeOffset.UtcNow,
                                 AuthorizerSid: caller.Sid));
+                            SyncSessionMappedHostPathPrefixesBestEffort(session);
+                            if (!session.IsTemplateMaintenance)
+                            {
+                                DispatchAsyncPlan9DirectoryStaticScanBestEffort(
+                                    session.SandboxId,
+                                    session.Name,
+                                    session.OwnerSid,
+                                    caller,
+                                    [(lockedShare.Path, mountPoint)]);
+                            }
+
                             SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, mountPoint);
                         }
                         else if (item.IsDirectory && item.EffectiveMode == FileDeliveryMode.Copy)
@@ -4130,20 +4551,37 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 caller,
                                 cancellationToken).ConfigureAwait(false);
 
-                            if (!session.IsTemplateMaintenance
-                                && session.VirtualPlan9Server is not null
-                                && session.VirtualPlan9Server.TryGetPreInspection(
+                            if (!session.IsTemplateMaintenance && session.VirtualPlan9Server is not null)
+                            {
+                                string guestAggPath = Path.Combine(mountedAgg.GuestMountPoint, mountedAgg.VirtualFileName);
+                                bool hasPe = session.VirtualPlan9Server.TryGetPreInspection(
                                     mountedAgg.ShareAccessName,
                                     mountedAgg.ShareId,
                                     out PeStaticInspectionResult? preInspection,
                                     out long inspectedLen)
-                                && preInspection is { IsPe: true })
-                            {
-                                preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
-                                    GuestPath: Path.Combine(mountedAgg.GuestMountPoint, mountedAgg.VirtualFileName),
-                                    FileSizeBytes: inspectedLen,
-                                    Inspection: preInspection,
-                                    IsWritableCopy: false));
+                                    && preInspection is { IsPe: true };
+                                bool hasStatic = session.VirtualPlan9Server.TryGetStaticProfile(
+                                    mountedAgg.ShareAccessName,
+                                    mountedAgg.ShareId,
+                                    out StaticCapabilityProfile? staticProfile,
+                                    out long staticLen)
+                                    && staticProfile is not null;
+
+                                if (hasPe || hasStatic)
+                                {
+                                    long effectiveLen = hasPe ? inspectedLen : staticLen;
+                                    StaticCapabilityProfile? boundStatic = hasStatic
+                                        ? staticProfile! with { GuestPathOrArtifactRef = guestAggPath }
+                                        : null;
+                                    preVerifiedLaunchFiles.Add(new PreVerifiedLaunchFileInput(
+                                        GuestPath: guestAggPath,
+                                        FileSizeBytes: effectiveLen,
+                                        Inspection: hasPe
+                                            ? preInspection!
+                                            : GuestControlClient.CreateNonPeInspectionResult(effectiveLen),
+                                        IsWritableCopy: false,
+                                        StaticProfile: boundStatic));
+                                }
                             }
 
                             if (!alreadyMounted)
@@ -4151,6 +4589,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 session.SetAggregatedMappedFilesMount(aggShareName, aggMountPoint);
                             }
 
+                            SyncSessionMappedHostPathPrefixesBestEffort(session);
                             SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, aggMountPoint);
                         }
                         else
@@ -4181,7 +4620,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 SandboxDeliveryPlanner.TryAddWatchPath(newWatchPaths, seenWatchPaths, deliveredPath);
                             },
                             preVerifiedLaunchFiles: session.IsTemplateMaintenance ? null : preVerifiedLaunchFiles,
-                            cancellationToken: cancellationToken).ConfigureAwait(false);
+                            cancellationToken: cancellationToken,
+                            sandboxId: session.IsTemplateMaintenance ? null : session.SandboxId,
+                            ownerSid: session.OwnerSid).ConfigureAwait(false);
                     }
 
                     launchDescriptor = SandboxDeliveryPlanner.CreateFolderExplorerLaunchDescriptor(guestDropFolder);
@@ -4729,6 +5170,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         TrackedCopyOperation? trackedCopyOp,
         Action<string>? onDestinationDelivered,
         List<PreVerifiedLaunchFileInput>? preVerifiedLaunchFiles = null,
+        string? sandboxId = null,
+        string? ownerSid = null,
         CancellationToken cancellationToken = default)
     {
         if (looseCopies.Count == 0 && directoryCopies.Count == 0)
@@ -4740,6 +5183,9 @@ internal sealed partial class SandboxRuntimeCoordinator
 
         int completedFiles = 0;
         long copiedBytes = 0;
+        bool enableAsyncStaticSiblings = preVerifiedLaunchFiles is not null
+            && !string.IsNullOrWhiteSpace(sandboxId)
+            && _onStaticCapabilityProfileRecorded is not null;
 
         if (looseCopies.Count > 0)
         {
@@ -4753,6 +5199,8 @@ internal sealed partial class SandboxRuntimeCoordinator
                 trackedCopyOp.UpdateProgress(0, totalLooseFiles, 0, knownLooseTotalBytes);
             }
 
+            List<(string HostPath, string GuestPath)>? asyncLooseSiblings = enableAsyncStaticSiblings ? [] : null;
+
             for (int i = 0; i < looseCopies.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -4762,6 +5210,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 long actualWrittenBytes = estimatedSize;
                 int filesDoneBeforeCurrent = completedFiles;
                 long bytesDoneBeforeCurrent = copiedBytes;
+                bool analyzeSync = i == 0;
 
                 await _guestControlClient.SendFileAsync(
                     runtimeVmId,
@@ -4789,7 +5238,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                                 currentTotalBytes);
                         },
                     onPreVerifiedFile: preVerifiedLaunchFiles is null ? null : preVerifiedLaunchFiles.Add,
-                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                    cancellationToken: cancellationToken,
+                    staticSourceKind: StaticArtifactSourceKind.PreLaunchCopied,
+                    analyzeStaticSynchronously: analyzeSync).ConfigureAwait(false);
+
+                if (!analyzeSync
+                    && asyncLooseSiblings is not null
+                    && asyncLooseSiblings.Count < GuestControlClient.MaxAsyncSiblingStaticFiles)
+                {
+                    asyncLooseSiblings.Add((copy.HostFilePath, copy.GuestDestinationPath));
+                }
 
                 completedFiles++;
                 copiedBytes = bytesDoneBeforeCurrent + actualWrittenBytes;
@@ -4803,6 +5261,21 @@ internal sealed partial class SandboxRuntimeCoordinator
                     knownLooseTotalBytes);
                 onDestinationDelivered?.Invoke(copy.GuestDestinationPath);
             }
+
+            if (enableAsyncStaticSiblings && asyncLooseSiblings is { Count: > 0 })
+            {
+                string capturedSandboxId = sandboxId!;
+                GuestControlClient.DispatchAsyncSiblingStaticAnalysis(
+                    caller,
+                    canonicalRootDir: null,
+                    asyncLooseSiblings,
+                    StaticArtifactSourceKind.PreLaunchCopied,
+                    staticProfile => InvokeTelemetryStaticCapabilityProfileBestEffort(
+                        capturedSandboxId,
+                        staticProfile,
+                        sandboxDisplayName,
+                        ownerSid));
+            }
         }
 
         for (int i = 0; i < directoryCopies.Count; i++)
@@ -4814,6 +5287,13 @@ internal sealed partial class SandboxRuntimeCoordinator
             long bytesDoneBeforeDir = copiedBytes;
             int dirFilesDone = 0;
             long dirBytesDone = 0;
+            Action<StaticCapabilityProfile>? onDirSiblingStatic = enableAsyncStaticSiblings
+                ? staticProfile => InvokeTelemetryStaticCapabilityProfileBestEffort(
+                    sandboxId!,
+                    staticProfile,
+                    sandboxDisplayName,
+                    ownerSid)
+                : null;
 
             await _guestControlClient.SendDirectoryAsync(
                 runtimeVmId,
@@ -4835,7 +5315,9 @@ internal sealed partial class SandboxRuntimeCoordinator
                 },
                 onFileCopied: baseline => copiedBaselineFiles.Add(baseline),
                 onPreVerifiedFile: preVerifiedLaunchFiles is null ? null : preVerifiedLaunchFiles.Add,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                cancellationToken: cancellationToken,
+                onAsyncSiblingStaticProfile: onDirSiblingStatic,
+                staticSourceKind: StaticArtifactSourceKind.PreLaunchCopied).ConfigureAwait(false);
 
             completedFiles = filesDoneBeforeDir + dirFilesDone;
             copiedBytes = bytesDoneBeforeDir + dirBytesDone;
