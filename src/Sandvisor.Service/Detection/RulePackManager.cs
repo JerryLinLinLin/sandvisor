@@ -47,7 +47,7 @@ internal sealed partial class RulePackConfigJsonContext : JsonSerializerContext;
 /// </summary>
 internal sealed partial class RulePackManager
 {
-    private const int CurrentConfigSchemaVersion = 1;
+    private const int CurrentConfigSchemaVersion = 2;
     private const string DetectionDirectoryName = "detection";
     private const string CustomSubdirectoryName = "custom";
     private const string RuleConfigFileName = "rule-config.json";
@@ -56,8 +56,7 @@ internal sealed partial class RulePackManager
 
     private sealed record LoadedCustomPack(
         CustomRulePackManifestEntry Metadata,
-        OpenRuleSet RuleSet,
-        string CanonicalJson);
+        OpenRuleSet RuleSet);
 
     private sealed record CompiledSelectionSnapshot(
         long Revision,
@@ -94,21 +93,95 @@ internal sealed partial class RulePackManager
 
     public IReadOnlyList<OpenRuleSet> GetActiveRuleSets() => EnsureLoaded().ActiveRuleSets;
 
-    public ListRulePacksResponse ListRulePacks()
+    public ListRulePacksResponse ListRulePacks(string? languageCode = null)
     {
         CompiledSelectionSnapshot snapshot = EnsureLoaded();
+        IReadOnlyList<RulePackInfo> localizedPacks = LocalizePackInfos(snapshot.AllPackInfos, languageCode);
         return new ListRulePacksResponse(
-            Packs: snapshot.AllPackInfos,
+            Packs: localizedPacks,
             MaxCustomPacks: OpenRuleSet.MaxCustomSources,
             MaxTotalCustomGraphRules: OpenRuleSet.MaxCustomGraphs);
     }
 
-    public IpcResponse HandleListRulePacks(string requestId)
+    public IpcResponse HandleListRulePacks(string requestId, string? languageCode = null)
     {
         return new IpcResponse(
             RequestId: requestId,
             Success: true,
-            RulePacks: ListRulePacks());
+            RulePacks: ListRulePacks(languageCode));
+    }
+
+    public IpcResponse HandleGetRulePackPreview(
+        string requestId,
+        GetRulePackPreviewRequest? request)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.PackId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"),
+                ErrorCode: IpcErrorCodes.InvalidArgument);
+        }
+
+        string packId = request.PackId.Trim();
+
+        try
+        {
+            if (BuiltInRulePackRegistry.TryGetDescriptor(packId, out RulePackDescriptor? builtIn)
+                && builtIn is not null)
+            {
+                string rawJson = BuiltInRulePackRegistry.GetRawJson(builtIn.PackId);
+                return new IpcResponse(
+                    RequestId: requestId,
+                    Success: true,
+                    RulePackPreview: new RulePackPreviewResponse(builtIn.PackId, rawJson));
+            }
+
+            string? customPackId = null;
+            byte[]? customUtf8 = null;
+            lock (_syncLock)
+            {
+                EnsureLoadedLocked();
+                int index = FindCustomPackIndexLocked(packId);
+                if (index >= 0)
+                {
+                    LoadedCustomPack custom = _customPacks[index];
+                    customPackId = custom.Metadata.PackId;
+                    customUtf8 = custom.RuleSet.Export();
+                }
+            }
+
+            if (customPackId is null || customUtf8 is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: $"Rule pack '{packId}' was not found.",
+                    ErrorCode: IpcErrorCodes.NotFound);
+            }
+
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: true,
+                RulePackPreview: new RulePackPreviewResponse(customPackId, Encoding.UTF8.GetString(customUtf8)));
+        }
+        catch (Exception ex) when (ex is KeyNotFoundException or FileNotFoundException)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: IpcErrorCodes.NotFound);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentException or UnauthorizedAccessException or IOException)
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: ex.Message,
+                ErrorCode: ex is UnauthorizedAccessException ? IpcErrorCodes.AccessDenied : IpcErrorCodes.InvalidArgument);
+        }
     }
 
     public IpcResponse HandleToggleRulePack(
@@ -315,7 +388,6 @@ internal sealed partial class RulePackManager
                     existingCustomSets);
 
                 byte[] canonicalUtf8 = OpenRuleJson.Encode(parsed);
-                string canonicalJson = Encoding.UTF8.GetString(canonicalUtf8);
                 string fileName = packId + ".json";
 
                 EnsureDetectionDirectoriesForWrite(includeCustomDirectory: true);
@@ -345,7 +417,7 @@ internal sealed partial class RulePackManager
                     FileName: fileName,
                     ImportedUtc: DateTimeOffset.UtcNow,
                     Enabled: true);
-                var loadedPack = new LoadedCustomPack(entry, parsed, canonicalJson);
+                var loadedPack = new LoadedCustomPack(entry, parsed);
 
                 _customPacks.Add(loadedPack);
                 try
@@ -500,21 +572,34 @@ internal sealed partial class RulePackManager
         _builtInOverrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         _customPacks = [];
 
-        // Strictly read-only load: NEVER create <DataRoot>\detection\ or custom\ here!
+        // Strictly read-only load when no config exists: NEVER create <DataRoot>\detection\ or custom\ here!
         PersistedRulePackConfig? config = TryLoadPersistedConfigLocked();
+        bool migratedLegacyConfig = false;
         if (config is not null)
         {
             if (config.BuiltInEnabledOverrides is not null)
             {
-                foreach (KeyValuePair<string, bool> pair in config.BuiltInEnabledOverrides)
+                if (config.SchemaVersion < CurrentConfigSchemaVersion)
                 {
-                    if (BuiltInRulePackRegistry.TryGetDescriptor(pair.Key, out RulePackDescriptor? desc)
-                        && desc is not null
-                        && pair.Value != desc.DefaultEnabled)
+                    migratedLegacyConfig = true;
+                    ApplyMigratedBuiltInOverridesLocked(config.BuiltInEnabledOverrides);
+                }
+                else
+                {
+                    foreach (KeyValuePair<string, bool> pair in config.BuiltInEnabledOverrides)
                     {
-                        _builtInOverrides[desc.PackId] = pair.Value;
+                        if (BuiltInRulePackRegistry.TryGetDescriptor(pair.Key, out RulePackDescriptor? desc)
+                            && desc is not null
+                            && pair.Value != desc.DefaultEnabled)
+                        {
+                            _builtInOverrides[desc.PackId] = pair.Value;
+                        }
                     }
                 }
+            }
+            else if (config.SchemaVersion < CurrentConfigSchemaVersion)
+            {
+                migratedLegacyConfig = true;
             }
 
             if (config.CustomPacks is not null
@@ -530,6 +615,77 @@ internal sealed partial class RulePackManager
         }
 
         _selection = BuildAndValidateSelectionLocked();
+
+        if (migratedLegacyConfig && File.Exists(_configPath))
+        {
+            try
+            {
+                PersistConfigLocked();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LogRuleConfigLoadFailed(_logger, _configPath, ex);
+            }
+        }
+    }
+
+    private void ApplyMigratedBuiltInOverridesLocked(Dictionary<string, bool> rawOverrides)
+    {
+        var explicitV2Overrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var legacyMappedOverrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, bool> pair in rawOverrides)
+        {
+            if (BuiltInRulePackRegistry.TryGetDescriptor(pair.Key, out RulePackDescriptor? directDesc)
+                && directDesc is not null)
+            {
+                explicitV2Overrides[directDesc.PackId] = pair.Value;
+                continue;
+            }
+
+            if (BuiltInRulePackRegistry.TryMapLegacyPackIds(pair.Key, out IReadOnlyList<string> mappedIds))
+            {
+                for (int i = 0; i < mappedIds.Count; i++)
+                {
+                    string mappedId = mappedIds[i];
+                    if (legacyMappedOverrides.TryGetValue(mappedId, out bool existing))
+                    {
+                        // If two legacy packs map to the same v2 pack (community + system -> windows-baseline),
+                        // preserve enabled if either legacy override explicitly enabled it.
+                        legacyMappedOverrides[mappedId] = existing || pair.Value;
+                    }
+                    else
+                    {
+                        legacyMappedOverrides[mappedId] = pair.Value;
+                    }
+                }
+            }
+        }
+
+        foreach (KeyValuePair<string, bool> pair in legacyMappedOverrides)
+        {
+            if (explicitV2Overrides.ContainsKey(pair.Key))
+            {
+                continue;
+            }
+
+            if (BuiltInRulePackRegistry.TryGetDescriptor(pair.Key, out RulePackDescriptor? desc)
+                && desc is not null
+                && pair.Value != desc.DefaultEnabled)
+            {
+                _builtInOverrides[desc.PackId] = pair.Value;
+            }
+        }
+
+        foreach (KeyValuePair<string, bool> pair in explicitV2Overrides)
+        {
+            if (BuiltInRulePackRegistry.TryGetDescriptor(pair.Key, out RulePackDescriptor? desc)
+                && desc is not null
+                && pair.Value != desc.DefaultEnabled)
+            {
+                _builtInOverrides[desc.PackId] = pair.Value;
+            }
+        }
     }
 
     private PersistedRulePackConfig? TryLoadPersistedConfigLocked()
@@ -613,8 +769,7 @@ internal sealed partial class RulePackManager
 
             OpenRuleSet.ValidateCustomPack(parsed, BuiltInRulePackRegistry.AllRuleSets, existingCustomSets);
 
-            string canonicalJson = Encoding.UTF8.GetString(OpenRuleJson.Encode(parsed));
-            _customPacks.Add(new LoadedCustomPack(meta, parsed, canonicalJson));
+            _customPacks.Add(new LoadedCustomPack(meta, parsed));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
@@ -652,7 +807,7 @@ internal sealed partial class RulePackManager
                 Description: BuildBuiltInDescription(desc),
                 Version: string.Create(CultureInfo.InvariantCulture, $"v{ruleSet.Version}"),
                 ImportedUtc: null,
-                PreviewJson: BuiltInRulePackRegistry.GetRawJson(desc.PackId)));
+                PreviewJson: null));
         }
 
         for (int i = 0; i < _customPacks.Count; i++)
@@ -674,7 +829,7 @@ internal sealed partial class RulePackManager
                 Description: null,
                 Version: string.Create(CultureInfo.InvariantCulture, $"v{custom.RuleSet.Version}"),
                 ImportedUtc: custom.Metadata.ImportedUtc,
-                PreviewJson: custom.CanonicalJson));
+                PreviewJson: null));
         }
 
         if (activeSets.Count > 0)
@@ -821,14 +976,53 @@ internal sealed partial class RulePackManager
             _ => CoreAstaRuleLayer.Generic,
         };
 
-    private static string BuildBuiltInDescription(RulePackDescriptor desc) =>
-        desc.Layer switch
+    private static IReadOnlyList<RulePackInfo> LocalizePackInfos(
+        IReadOnlyList<RulePackInfo> packs,
+        string? languageCode)
+    {
+        if (packs.Count == 0)
+        {
+            return packs;
+        }
+
+        var localized = new List<RulePackInfo>(packs.Count);
+        for (int i = 0; i < packs.Count; i++)
+        {
+            RulePackInfo pack = packs[i];
+            if (pack.IsBuiltIn
+                && RuleLocalizationCatalog.TryGetPackText(pack.PackId, languageCode, out LocalizedPackText? text)
+                && text is not null)
+            {
+                localized.Add(pack with
+                {
+                    Name = text.Name,
+                    Description = text.Description,
+                });
+            }
+            else
+            {
+                localized.Add(pack);
+            }
+        }
+
+        return localized;
+    }
+
+    private static string BuildBuiltInDescription(RulePackDescriptor desc)
+    {
+        if (!string.IsNullOrWhiteSpace(desc.Description))
+        {
+            return desc.Description;
+        }
+
+        return desc.Layer switch
         {
             MatcherAstaRuleLayer.Generic => "Built-in general Windows behavioral baseline rules.",
             MatcherAstaRuleLayer.ApiHook => "Built-in user-mode API hooking and evasion rules.",
             MatcherAstaRuleLayer.Specific => "Built-in multi-stage threat chain and host-verified rules.",
             _ => "Built-in detection rule pack.",
         };
+    }
 
     private static string SanitizeDisplayName(string? raw)
     {

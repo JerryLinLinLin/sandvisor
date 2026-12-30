@@ -1,5 +1,6 @@
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Orchestration;
 using CoreAstaRuleLayer = Sandvisor.Core.Detection.AstaRuleLayer;
@@ -16,6 +17,45 @@ internal sealed partial class SandboxDetectionPipeline
         new(StringComparer.OrdinalIgnoreCase);
 
     internal ProcessTrustTable ProcessTrustTable => _processTrustTable;
+
+    public void RecordStaticCapabilityProfile(StaticCapabilityProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        _processTrustTable.RecordStaticCapabilityProfile(profile);
+    }
+
+    public IReadOnlyList<NeroStaticProfileHighlight> GetStaticProfileHighlights()
+    {
+        IReadOnlyList<StaticCapabilityProfile> profiles = _processTrustTable.GetStaticCapabilityProfiles(maxCount: 16);
+        if (profiles.Count == 0)
+        {
+            return [];
+        }
+
+        var highlights = new List<NeroStaticProfileHighlight>(profiles.Count);
+        for (int i = 0; i < profiles.Count; i++)
+        {
+            StaticCapabilityProfile profile = profiles[i];
+            IReadOnlyList<string> capTags = StaticCapabilityProfile.FormatCompactCapabilityTags(
+                profile.CapabilityBits,
+                profile.StructuralFlags,
+                maxTags: 8);
+            List<string> structFlags = FormatStructuralFlagNames(profile.StructuralFlags);
+
+            highlights.Add(new NeroStaticProfileHighlight(
+                FileStem: ExtractSafeFileStem(profile.GuestPathOrArtifactRef),
+                SourceKind: profile.SourceKind.ToString(),
+                FormatKind: profile.FormatKind.ToString(),
+                MaxEntropy: profile.MaxCodeOrContentEntropy,
+                PackerOrRuntimeTag: profile.PackerOrRuntimeTag,
+                ImphashMd5: profile.ImphashMd5,
+                StructuralFlags: structFlags,
+                Capabilities: capTags,
+                AttckIds: profile.AttckIds));
+        }
+
+        return highlights;
+    }
 
     private bool IsHostVerifiedLocalAppDataBrowser(int pid, ulong startKey, string? imagePath)
     {
@@ -96,8 +136,30 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
 
-        // 3. Verify incoming SVE2 Tag 7 guest image signatures exclusively on the Host.
-        if (batch.ProcessImageSignatures is null || batch.ProcessImageSignatures.Count == 0 || _authenticodeVerifier is null)
+        // 2b. Process kernel ETW ModuleLoad SignatureLevel == 1 (unsigned) sideload-prone modules
+        //     without overwriting main EXE trust entries.
+        if (batch.StructuredEtwEvents is { Count: > 0 } structuredEtw)
+        {
+            for (int i = 0; i < structuredEtw.Count; i++)
+            {
+                TelemetryStructuredEtwEvent etw = structuredEtw[i];
+                if (etw.Kind == TelemetryStructuredEtwKind.ModuleLoad
+                    && etw.SignatureLevel == 1
+                    && etw.ProcessId > 4
+                    && !string.IsNullOrWhiteSpace(etw.Target))
+                {
+                    _ = _processTrustTable.RecordLoadedModuleSignal(
+                        etw.ProcessId,
+                        etw.ProcessStartKey,
+                        etw.Target,
+                        etw.SignatureLevel);
+                }
+            }
+        }
+
+        // 3. Ingest SVE2 Tag 12 lightweight static hints AND verify incoming Tag 7/12 guest image
+        //    signatures exclusively on the Host.
+        if (batch.ProcessImageSignatures is null || batch.ProcessImageSignatures.Count == 0)
         {
             return null;
         }
@@ -106,6 +168,20 @@ internal sealed partial class SandboxDetectionPipeline
         for (int i = 0; i < batch.ProcessImageSignatures.Count; i++)
         {
             GuestProcessImageSignatureEvent sigEvent = batch.ProcessImageSignatures[i];
+
+            if (sigEvent.StaticCapabilityBits != StaticCapabilityBits.None
+                || sigEvent.StaticStructuralAnomalies != StaticStructuralAnomalies.None
+                || sigEvent.Marker != PeInstallerRuntimeMarker.None)
+            {
+                StaticCapabilityProfile tag12Profile = StaticIntentAnalyzer.FromGuestTag12Hint(sigEvent);
+                _processTrustTable.RecordStaticCapabilityProfile(tag12Profile);
+            }
+
+            if (_authenticodeVerifier is null)
+            {
+                continue;
+            }
+
             HostAuthenticodeVerificationResult verified = _authenticodeVerifier.VerifyGuestEvent(sigEvent);
             IReadOnlyList<SignatureAnomalyDescriptor> itemAnomalies =
                 _processTrustTable.RecordGuestImageSignature(sigEvent, verified);
@@ -120,6 +196,254 @@ internal sealed partial class SandboxDetectionPipeline
         }
 
         return anomalies;
+    }
+
+    private JuliusFindingInput EnrichJuliusFindingWithTrustAndStaticIntent(
+        OpenMatch match,
+        CoreAstaRuleLayer coreLayer,
+        TelemetrySignalSeverity severity,
+        TelemetryTrustLevel trustLevel,
+        ProcessTreeResolution tree,
+        JuliusFindingInput juliusFinding)
+    {
+        ProcessTrustSnapshot? trust = match.ProcessId > 0
+            ? _processTrustTable.TryGetProcessTrust(match.ProcessId, tree.ResolvedStartKey)
+            : null;
+
+        double? dampingMultiplier = EvaluatePostMatchTrustDamping(
+            match,
+            coreLayer,
+            severity,
+            trustLevel,
+            tree,
+            juliusFinding);
+
+        // Re-fetch trust snapshot after RecordSuspiciousBehavior in case MixedTrustLineage just activated.
+        if (match.ProcessId > 0)
+        {
+            trust = _processTrustTable.TryGetProcessTrust(match.ProcessId, tree.ResolvedStartKey);
+        }
+
+        double? staticLift = ComputeStaticCorroborationLift(trust, juliusFinding);
+
+        bool isBrowserActor = IsBrowserActorProcess(tree.LeadActor, trust);
+        bool isMixedTrustActor = trust?.IsMixedTrustLineage ?? false;
+        bool isSignedCleanActor = trust is
+            {
+                SignatureValid: true,
+                IsLolBin: false,
+                IsMixedTrustLineage: false,
+                DampingRevoked: false,
+                Anomalies: HostAuthenticodeAnomalies.None,
+            }
+            && trust.TrustTier is ImageSignatureTrustTier.MicrosoftOs
+                or ImageSignatureTrustTier.MicrosoftApp
+                or ImageSignatureTrustTier.TrustedVendor;
+        bool isUntrustedOrLolBinActor = trust is null
+            ? TrustDampingPolicy.IsLolBin(tree.LeadActor)
+            : (trust.IsLolBin
+                || trust.Anomalies != HostAuthenticodeAnomalies.None
+                || trust.TrustTier is ImageSignatureTrustTier.Unsigned
+                    or ImageSignatureTrustTier.UntrustedRoot
+                    or ImageSignatureTrustTier.Tampered
+                    or ImageSignatureTrustTier.Revoked);
+
+        bool isRedline = coreLayer != CoreAstaRuleLayer.Custom
+            && (match.CatalogEntry.IsRedline
+                || TrustDampingPolicy.IsRedlineBehavior(
+                    match.RuleId,
+                    match.GroupKey,
+                    juliusFinding.AttckIds,
+                    juliusFinding.MaliciousAxes,
+                    isUnbackedMemoryExecution: match.RuleId.Contains("Unbacked", StringComparison.OrdinalIgnoreCase)));
+
+        return juliusFinding with
+        {
+            TrustDampingMultiplier = dampingMultiplier,
+            StaticCorroborationLift = staticLift,
+            IsRedline = isRedline,
+            IsSignedCleanActor = isSignedCleanActor,
+            IsBrowserActor = isBrowserActor,
+            IsMixedTrustActor = isMixedTrustActor,
+            IsUntrustedOrLolBinActor = isUntrustedOrLolBinActor,
+        };
+    }
+
+    private static double? ComputeStaticCorroborationLift(
+        ProcessTrustSnapshot? trust,
+        JuliusFindingInput finding)
+    {
+        if (finding.Severity == TelemetrySignalSeverity.Info
+            || finding.Layer == CoreAstaRuleLayer.Custom
+            || trust is null)
+        {
+            return null;
+        }
+
+        StaticCapabilityProfile? profile = trust.StaticProfile;
+        StaticCapabilityBits bits = trust.StaticCapabilityBits | (profile?.CapabilityBits ?? StaticCapabilityBits.None);
+        StaticStructuralAnomalies flags = trust.StaticStructuralFlags | (profile?.StructuralFlags ?? StaticStructuralAnomalies.None);
+
+        bool hasHighSpecificity = (profile?.HasHighSpecificityMaliciousPrimitive ?? false)
+            || (flags & (StaticStructuralAnomalies.Tier2PebAccess
+                | StaticStructuralAnomalies.Tier2DirectSyscall
+                | StaticStructuralAnomalies.Tier2ApiHashLoop
+                | StaticStructuralAnomalies.Tier2NzxorLoop
+                | StaticStructuralAnomalies.Tier2StackStrings
+                | StaticStructuralAnomalies.ScriptAmsiOrEtwBypass)) != 0
+            || (flags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
+                == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow)
+            || (bits & (StaticCapabilityBits.ProcessInjection
+                | StaticCapabilityBits.LsassAccess
+                | StaticCapabilityBits.ShadowCopyInhibit
+                | StaticCapabilityBits.AntiDebugOrAntiVm
+                | StaticCapabilityBits.ScriptAmsiOrEtwBypass)) != 0;
+
+        if (!hasHighSpecificity)
+        {
+            return null;
+        }
+
+        // 1. Direct ATT&CK technique match between static profile and dynamic finding.
+        if (profile is { AttckIds.Count: > 0 } && finding.AttckIds is { Count: > 0 })
+        {
+            bool rootMatch = false;
+            for (int i = 0; i < profile.AttckIds.Count; i++)
+            {
+                string staticId = profile.AttckIds[i];
+                if (string.IsNullOrWhiteSpace(staticId))
+                {
+                    continue;
+                }
+
+                string staticRoot = ExtractAttckRoot(staticId);
+                for (int j = 0; j < finding.AttckIds.Count; j++)
+                {
+                    string dynId = finding.AttckIds[j];
+                    if (string.IsNullOrWhiteSpace(dynId))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(staticId, dynId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return 1.20;
+                    }
+
+                    if (string.Equals(staticRoot, ExtractAttckRoot(dynId), StringComparison.OrdinalIgnoreCase))
+                    {
+                        rootMatch = true;
+                    }
+                }
+            }
+
+            if (rootMatch)
+            {
+                return 1.18;
+            }
+        }
+
+        // 2. Sub-family / primitive corroboration match (only when static high-specificity primitive
+        //    directly corresponds to the dynamic finding's malicious family or tactic).
+        bool hasLoader = ContainsAxis(finding.MaliciousAxes, DetectionRadarAxes.Loader);
+        bool hasStealer = ContainsAxis(finding.MaliciousAxes, DetectionRadarAxes.Stealer);
+        bool hasRansomware = ContainsAxis(finding.MaliciousAxes, DetectionRadarAxes.Ransomware);
+        string tactic = finding.PrimaryTactic ?? string.Empty;
+
+        const StaticStructuralAnomalies Tier2ShellcodeFlags =
+            StaticStructuralAnomalies.Tier2DirectSyscall
+            | StaticStructuralAnomalies.Tier2PebAccess
+            | StaticStructuralAnomalies.Tier2ApiHashLoop
+            | StaticStructuralAnomalies.Tier2NzxorLoop
+            | StaticStructuralAnomalies.Tier2StackStrings;
+
+        if ((flags & Tier2ShellcodeFlags) != 0
+            && (hasLoader
+                || string.Equals(tactic, "Defense Evasion", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(tactic, "Execution", StringComparison.OrdinalIgnoreCase)))
+        {
+            return 1.20;
+        }
+
+        if ((bits & StaticCapabilityBits.LsassAccess) != 0
+            && (hasStealer || string.Equals(tactic, "Credential Access", StringComparison.OrdinalIgnoreCase)))
+        {
+            return 1.20;
+        }
+
+        if ((bits & StaticCapabilityBits.ShadowCopyInhibit) != 0
+            && (hasRansomware || string.Equals(tactic, "Impact", StringComparison.OrdinalIgnoreCase)))
+        {
+            return 1.20;
+        }
+
+        if (((bits & StaticCapabilityBits.ScriptAmsiOrEtwBypass) != 0
+                || (flags & StaticStructuralAnomalies.ScriptAmsiOrEtwBypass) != 0)
+            && string.Equals(tactic, "Defense Evasion", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1.18;
+        }
+
+        if ((bits & StaticCapabilityBits.ProcessInjection) != 0
+            && (hasLoader || string.Equals(tactic, "Defense Evasion", StringComparison.OrdinalIgnoreCase)))
+        {
+            return 1.15;
+        }
+
+        if ((bits & StaticCapabilityBits.AntiDebugOrAntiVm) != 0
+            && string.Equals(tactic, "Defense Evasion", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1.15;
+        }
+
+        if ((flags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
+                == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow)
+            && (hasLoader
+                || string.Equals(tactic, "Execution", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(tactic, "Initial Access", StringComparison.OrdinalIgnoreCase)))
+        {
+            return 1.15;
+        }
+
+        return null;
+    }
+
+    private static string ExtractAttckRoot(string techniqueId)
+    {
+        string trimmed = techniqueId.Trim();
+        int dot = trimmed.IndexOf('.');
+        return dot > 0 ? trimmed[..dot] : trimmed;
+    }
+
+    private static bool ContainsAxis(IReadOnlyList<string>? axes, string targetAxis)
+    {
+        if (axes is null || axes.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < axes.Count; i++)
+        {
+            if (string.Equals(axes[i], targetAxis, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsBrowserActorProcess(string? imageName, ProcessTrustSnapshot? trust)
+    {
+        if (trust is { IsVerifiedLocalAppDataBrowser: true })
+        {
+            return true;
+        }
+
+        string candidate = !string.IsNullOrWhiteSpace(imageName)
+            ? TrustDampingPolicy.ExtractFileName(imageName)
+            : TrustDampingPolicy.ExtractFileName(trust?.ImageName ?? trust?.ImagePath);
+        return candidate.Length > 0 && s_browserProcessNames.Contains(candidate);
     }
 
     private double? EvaluatePostMatchTrustDamping(
@@ -233,7 +557,11 @@ internal sealed partial class SandboxDetectionPipeline
                 MaliciousAxes: [DetectionRadarAxes.Loader],
                 Title: anomaly.Title,
                 BaseWeight: isCriticalIntegrityTamper ? 42.0 : 28.0,
-                MaliciousContributions: malContributions);
+                MaliciousContributions: malContributions,
+                PrimaryTactic: "Defense Evasion",
+                RuleRole: "Observation",
+                IsRedline: true,
+                IsUntrustedOrLolBinActor: true);
 
             _pendingSliceFindings.Add(juliusInput);
             _sessionJuliusFindings[findingId] = juliusInput with { Occurrences = dto.Occurrences };
@@ -272,23 +600,35 @@ internal sealed partial class SandboxDetectionPipeline
         for (int i = 0; i < ordered.Count && result.Count < MaxJuliusProcessContexts; i++)
         {
             ProcessTrustSnapshot p = ordered[i];
+            bool hasStaticCaps = p.StaticCapabilityBits != StaticCapabilityBits.None
+                || p.StaticStructuralFlags != StaticStructuralAnomalies.None;
             if (p.TrustTier == ImageSignatureTrustTier.Unknown
                 && p.Anomalies == HostAuthenticodeAnomalies.None
                 && !p.IsMixedTrustLineage
-                && p.Marker == PeInstallerRuntimeMarker.None)
+                && p.Marker == PeInstallerRuntimeMarker.None
+                && !hasStaticCaps)
             {
                 continue;
             }
 
+            ProcessTreeResolution tree = _adapter.ResolveTreeGroup(
+                p.ProcessId,
+                p.ProcessStartKey,
+                EventTrustLevel.GuestReported);
             string dirBucket = ClassifyDirectoryBucket(p.ImagePath);
             string? verifiedOrg = p.SignatureValid ? p.VerifiedPublisherOrg : null;
             string? anomaliesText = FormatAnomaliesCompact(p.Anomalies);
             string trustText = p.TrustTier.ToString();
             string markerText = p.Marker.ToString();
+            IReadOnlyList<string> staticCaps = StaticCapabilityProfile.FormatCompactCapabilityTags(
+                p.StaticCapabilityBits,
+                p.StaticStructuralFlags,
+                maxTags: 6);
+            string staticCapsKey = staticCaps.Count > 0 ? string.Join(',', staticCaps) : string.Empty;
 
             string dedupKey = string.Concat(
-                trustText, "|", verifiedOrg ?? string.Empty, "|", dirBucket, "|", markerText, "|",
-                p.IsLolBin ? "1" : "0", "|", p.IsMixedTrustLineage ? "1" : "0", "|", anomaliesText ?? string.Empty);
+                tree.ExecutionTreeGroup, "|", trustText, "|", verifiedOrg ?? string.Empty, "|", dirBucket, "|", markerText, "|",
+                p.IsLolBin ? "1" : "0", "|", p.IsMixedTrustLineage ? "1" : "0", "|", anomaliesText ?? string.Empty, "|", staticCapsKey);
 
             if (!seen.Add(dedupKey))
             {
@@ -302,7 +642,10 @@ internal sealed partial class SandboxDetectionPipeline
                 Marker: markerText,
                 IsLolBin: p.IsLolBin,
                 IsMixedTrust: p.IsMixedTrustLineage,
-                SignatureAnomalies: anomaliesText));
+                SignatureAnomalies: anomaliesText,
+                ProcessId: p.ProcessId,
+                ClusterId: tree.ExecutionTreeGroup,
+                StaticCapabilities: staticCaps.Count > 0 ? staticCaps : null));
         }
 
         return result.Count > 0 ? result : null;
@@ -319,6 +662,11 @@ internal sealed partial class SandboxDetectionPipeline
         if (p.IsMixedTrustLineage)
         {
             score += 80;
+        }
+
+        if (p.StaticProfile is { HasHighSpecificityMaliciousPrimitive: true })
+        {
+            score += 70;
         }
 
         if (p.TrustTier is ImageSignatureTrustTier.Tampered or ImageSignatureTrustTier.Revoked or ImageSignatureTrustTier.UntrustedRoot)
@@ -339,12 +687,45 @@ internal sealed partial class SandboxDetectionPipeline
             score += 15;
         }
 
-        if (p.Marker != PeInstallerRuntimeMarker.None)
+        if (p.Marker != PeInstallerRuntimeMarker.None
+            || p.StaticCapabilityBits != StaticCapabilityBits.None
+            || p.StaticStructuralFlags != StaticStructuralAnomalies.None)
         {
             score += 10;
         }
 
         return score;
+    }
+
+    private static string ExtractSafeFileStem(string? guestPathOrRef)
+    {
+        if (string.IsNullOrWhiteSpace(guestPathOrRef))
+        {
+            return "artifact";
+        }
+
+        string leaf = TrustDampingPolicy.ExtractFileName(guestPathOrRef);
+        return leaf.Length > 0 ? leaf : "artifact";
+    }
+
+    private static List<string> FormatStructuralFlagNames(StaticStructuralAnomalies flags)
+    {
+        if (flags == StaticStructuralAnomalies.None)
+        {
+            return [];
+        }
+
+        var list = new List<string>(8);
+        string[] parts = flags.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        for (int i = 0; i < parts.Length && list.Count < 8; i++)
+        {
+            if (!string.Equals(parts[i], "None", StringComparison.Ordinal))
+            {
+                list.Add(parts[i]);
+            }
+        }
+
+        return list;
     }
 
     private static string ClassifyDirectoryBucket(string? imagePath)
