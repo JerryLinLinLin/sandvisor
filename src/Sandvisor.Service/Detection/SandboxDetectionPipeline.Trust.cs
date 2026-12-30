@@ -9,7 +9,6 @@ namespace Sandvisor.Service.Detection;
 internal sealed partial class SandboxDetectionPipeline
 {
     private const int MaxJuliusProcessContexts = 8;
-    private const int MaxNeroCommandLineSnippetChars = 256;
 
     private readonly ProcessTrustTable _processTrustTable;
     private readonly HostAuthenticodeVerifier? _authenticodeVerifier;
@@ -402,17 +401,16 @@ internal sealed partial class SandboxDetectionPipeline
             ? null
             : anomalies.ToString().Replace(" ", string.Empty, StringComparison.Ordinal);
 
-    private static string? TruncateSingleLineCommandLine(string? commandLine)
+    private static string? NormalizeSingleLineCommandLine(string? commandLine)
     {
         if (string.IsNullOrWhiteSpace(commandLine))
         {
             return null;
         }
 
-        string trimmed = commandLine.Trim().Replace('\r', ' ').Replace('\n', ' ');
-        return trimmed.Length <= MaxNeroCommandLineSnippetChars
-            ? trimmed
-            : trimmed[..MaxNeroCommandLineSnippetChars];
+        // Preserve full SQLite-bounded command line (up to 4096 chars) so NeroReportEngine redacts
+        // secrets and host prefixes BEFORE truncating to 256 chars (preventing boundary-split leaks).
+        return commandLine.Trim().Replace('\r', ' ').Replace('\n', ' ');
     }
 
     private NeroProcessHighlight EnrichProcessHighlightWithTrust(
@@ -448,7 +446,7 @@ internal sealed partial class SandboxDetectionPipeline
             InstallerMarker: marker,
             SignatureAnomalies: anomalies,
             ImagePath: p.ImagePath,
-            CommandLineSnippet: TruncateSingleLineCommandLine(p.CommandLine));
+            CommandLineSnippet: NormalizeSingleLineCommandLine(p.CommandLine));
     }
 
     private NeroArtifactHighlight EnrichArtifactHighlightWithSignature(TelemetryFileEvent f)

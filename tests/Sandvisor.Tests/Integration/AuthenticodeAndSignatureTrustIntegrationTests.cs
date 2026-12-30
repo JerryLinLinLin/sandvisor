@@ -789,6 +789,28 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
             TelemetrySignalSeverity.Low));
         Assert.False(unsignedChromeDecision.IsDamped);
         Assert.Equal(1.0, unsignedChromeDecision.WeightMultiplier);
+
+        // 8. ResetForNewBoot() clears per-boot tracked processes and writable pre-seeds while
+        //    preserving immutable read-only Plan 9 mount pre-seeds for in-place reboot.
+        table.SeedHostVerifiedLaunchFile(new PreVerifiedLaunchFileSignature(
+            GuestPath: @"C:\Users\admin\Desktop\writable_boot1.exe",
+            ExpectedSizeBytes: 1024,
+            ExpectedAuthentihashSha256Hex: trustedVendor.AuthentihashSha256Hex,
+            IsWritableCopy: true,
+            VerificationResult: trustedVendor,
+            VerifiedAtUtc: DateTimeOffset.UtcNow));
+        table.SeedHostVerifiedLaunchFile(new PreVerifiedLaunchFileSignature(
+            GuestPath: @"Z:\readonly_plan9_tool.exe",
+            ExpectedSizeBytes: 1024,
+            ExpectedAuthentihashSha256Hex: trustedVendor.AuthentihashSha256Hex,
+            IsWritableCopy: false,
+            VerificationResult: trustedVendor,
+            VerifiedAtUtc: DateTimeOffset.UtcNow));
+
+        table.ResetForNewBoot();
+        Assert.Null(table.TryGetProcessTrust(6000, 60_000ul));
+        Assert.False(table.TryGetActivePreSeededLaunchFile(@"C:\Users\admin\Desktop\writable_boot1.exe", out _));
+        Assert.True(table.TryGetActivePreSeededLaunchFile(@"Z:\readonly_plan9_tool.exe", out _));
     }
 
     // ---------- Helpers ----------

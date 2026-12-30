@@ -710,6 +710,37 @@ internal sealed class ProcessTrustTable
     private readonly Dictionary<int, ProcessKey> _latestKeyByPid = [];
 
     /// <summary>
+    /// Resets per-boot tracked process trust state and clears writable pre-seeded launch entries
+    /// (preserving only immutable read-only Plan 9 mount pre-seeds if re-booted in-place).
+    /// </summary>
+    public void ResetForNewBoot()
+    {
+        lock (_lock)
+        {
+            _byProcessKey.Clear();
+            _latestKeyByPid.Clear();
+
+            List<string>? writableToRemove = null;
+            foreach (KeyValuePair<string, PreSeededLaunchEntry> pair in _preSeededByGuestPath)
+            {
+                if (pair.Value.Signature.IsWritableCopy)
+                {
+                    writableToRemove ??= [];
+                    writableToRemove.Add(pair.Key);
+                }
+            }
+
+            if (writableToRemove is not null)
+            {
+                for (int i = 0; i < writableToRemove.Count; i++)
+                {
+                    _ = _preSeededByGuestPath.Remove(writableToRemove[i]);
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Seeds a pre-Slice-0 Host-verified launch file (from copied-in file or read-only Plan 9 mount).
     /// </summary>
     public void SeedHostVerifiedLaunchFile(PreVerifiedLaunchFileSignature signature)

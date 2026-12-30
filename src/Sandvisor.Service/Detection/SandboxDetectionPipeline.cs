@@ -220,6 +220,11 @@ internal sealed partial class SandboxDetectionPipeline
             _ruleSelectionRevision = currentRuleRev;
             _evaluator = new AstaRuleBatchEvaluator(_rulePackManager.GetActiveRuleSets());
             _adapter.ResetForBoot(_bootSeq);
+            if (bootChanged)
+            {
+                _processTrustTable.ResetForNewBoot();
+            }
+
             ResetPendingSliceAccumulators();
             _sessionFindings.Clear();
             _sessionJuliusFindings.Clear();
@@ -1350,7 +1355,8 @@ internal sealed partial class SandboxDetectionPipeline
                 HadAnyAstaSuspicious: hadAnyAstaSusp,
                 HadSpecificApiOrHostSuspicious: finalState.HasSpecificOrApiOrHostSuspiciousHit,
                 OriginalSlice: finalSlice,
-                IsFinalEvaluation: isFinalEvaluation));
+                IsFinalEvaluation: isFinalEvaluation,
+                ActivePrimaryMaliciousAxes: JuliusScoringEngine.CountActivePrimaryMaliciousAxes(finalState.PrimaryMaliciousAxisRisk)));
             if (_backfillHistory.Count > MaxRetainedBackfillSlices)
             {
                 _backfillHistory.RemoveRange(0, _backfillHistory.Count - MaxRetainedBackfillSlices);

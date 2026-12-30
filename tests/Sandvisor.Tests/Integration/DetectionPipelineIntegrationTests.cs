@@ -3465,6 +3465,35 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         // Secondary axis spillover (Backdoor) must NOT trigger multi-axis 1.15x cardinality boost!
         Assert.False(floodRes.State.PrimaryMaliciousAxisRisk!.ContainsKey(DetectionRadarAxes.Backdoor));
 
+        // 1b. Null-primary-axis Generic findings still obey the 25.0 low-confidence cap and
+        //     secondary-only contributions across >=2 axes NEVER trigger the 1.15x boost.
+        var secondaryOnlyFlood = new List<JuliusFindingInput>(5);
+        for (int i = 0; i < 5; i++)
+        {
+            secondaryOnlyFlood.Add(new JuliusFindingInput(
+                RuleId: $"Generic.SecondaryOnly.{i}",
+                GroupKey: $"g-sec-{i}",
+                ExecutionTreeGroup: "tree:1",
+                Layer: CoreAstaRuleLayer.Generic,
+                Severity: TelemetrySignalSeverity.Medium,
+                TrustLevel: TelemetryTrustLevel.GuestReported,
+                Occurrences: 1,
+                IsStrong: false,
+                BaseWeight: 12.0,
+                MaliciousContributions:
+                [
+                    new JuliusAxisContribution(DetectionRadarAxes.Loader, 15, IsStrong: false, IsPrimary: false),
+                    new JuliusAxisContribution(DetectionRadarAxes.Backdoor, 15, IsStrong: false, IsPrimary: false),
+                ]));
+        }
+
+        JuliusDecisionResult secFloodRes = JuliusScoringEngine.EvaluateSlice(
+            new JuliusStateSnapshot(BootSeq: 1),
+            new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, secondaryOnlyFlood));
+        Assert.Equal(25.0, secFloodRes.State.LowConfidencePrimaryAxisRisk![DetectionRadarAxes.Loader], precision: 4);
+        Assert.Empty(secFloodRes.State.PrimaryMaliciousAxisRisk!);
+        Assert.True(secFloodRes.DeterministicScore >= 67);
+
         // 2. Multi-axis cardinality boost (1.15x at >=2 primary axes >= 15.0) applies fresh to rEff
         //    and NEVER mutates cumulative rPersist across subsequent quiet slices.
         var multiAxisFindings = new List<JuliusFindingInput>
@@ -3476,7 +3505,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Layer: CoreAstaRuleLayer.Specific,
                 Severity: TelemetrySignalSeverity.High,
                 TrustLevel: TelemetryTrustLevel.GuestReported,
-                BaseWeight: 20.0,
+                BaseWeight: 32.0,
                 MaliciousAxes: [DetectionRadarAxes.Stealer],
                 MaliciousContributions: [new JuliusAxisContribution(DetectionRadarAxes.Stealer, 45, IsStrong: true, IsPrimary: true)]),
             new(
@@ -3486,7 +3515,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Layer: CoreAstaRuleLayer.Specific,
                 Severity: TelemetrySignalSeverity.High,
                 TrustLevel: TelemetryTrustLevel.GuestReported,
-                BaseWeight: 20.0,
+                BaseWeight: 32.0,
                 MaliciousAxes: [DetectionRadarAxes.Backdoor],
                 MaliciousContributions: [new JuliusAxisContribution(DetectionRadarAxes.Backdoor, 45, IsStrong: true, IsPrimary: true)]),
         };
@@ -3498,6 +3527,59 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             new JuliusSliceInput(1, t0.AddSeconds(5), t0.AddSeconds(10), 5.0, false, false, false, null, []));
         Assert.Equal(multi1.State.PersistRisk, multi2.State.PersistRisk, precision: 6);
         Assert.Equal(multi1.DeterministicScore, multi2.DeterministicScore);
+
+        // 2b. Anti-whitewash fusion ceiling + stale benign posterior suppression:
+        //     a confident benign model answer (99% benign) cannot lift a multi-axis Specific
+        //     malicious session (deterministic < 40) back into Safe (>= 75) in either synchronous
+        //     EvaluateSlice or asynchronous ApplyAsyncModelBackfill.
+        var confidentBenignAnswer = new JuliusModelAnswer(
+            BenignProbability: 0.99,
+            LowRiskProbability: 0.01,
+            SuspiciousProbability: 0.0,
+            MaliciousProbability: 0.0,
+            BenignAxisProbabilities: new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
+            MaliciousAxisProbabilities: new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase));
+        JuliusDecisionResult whitewashAttempt = JuliusScoringEngine.EvaluateSlice(
+            new JuliusStateSnapshot(BootSeq: 1),
+            new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, multiAxisFindings),
+            modelAnswer: confidentBenignAnswer);
+        Assert.True(whitewashAttempt.DeterministicScore < JuliusScoringEngine.SuspiciousThreshold);
+        Assert.True(whitewashAttempt.Slice.SafetyScore <= JuliusScoringEngine.SafeThreshold - 1);
+
+        JuliusBackfillResult whitewashBackfill = JuliusScoringEngine.ApplyAsyncModelBackfill(
+            multi1.State,
+            targetSliceIndex: 0,
+            modelAnswer: confidentBenignAnswer,
+            trailingSlices:
+            [
+                new JuliusBackfillSliceRecord(
+                    SliceIndex: 0,
+                    DeterministicScore: multi1.DeterministicScore,
+                    HardCeiling: multi1.State.HardCeiling,
+                    IsCriticalPartial: false,
+                    HadAnyAstaSuspicious: true,
+                    HadSpecificApiOrHostSuspicious: true,
+                    OriginalSlice: multi1.Slice,
+                    IsFinalEvaluation: false,
+                    ActivePrimaryMaliciousAxes: JuliusScoringEngine.CountActivePrimaryMaliciousAxes(multi1.State.PrimaryMaliciousAxisRisk)),
+            ],
+            previousScoreBeforeTarget: 100);
+        Assert.True(whitewashBackfill.UpdatedSlices[0].SafetyScore <= JuliusScoringEngine.SafeThreshold - 1);
+
+        // Stale benign posterior carry-forward from Slice 0 must be suppressed when Slice 1 delivers
+        // newly arriving Specific malicious findings (sleep-then-attack pattern).
+        JuliusDecisionResult sleepSlice0 = JuliusScoringEngine.EvaluateSlice(
+            new JuliusStateSnapshot(BootSeq: 1),
+            new JuliusSliceInput(0, t0, t0.AddSeconds(5), 5.0, true, false, false, null, []),
+            modelAnswer: confidentBenignAnswer);
+        Assert.True(sleepSlice0.Slice.SafetyScore >= JuliusScoringEngine.SafeThreshold);
+        JuliusDecisionResult attackSlice1 = JuliusScoringEngine.EvaluateSlice(
+            sleepSlice0.State,
+            new JuliusSliceInput(1, t0.AddSeconds(5), t0.AddSeconds(20), 15.0, true, false, false, null, multiAxisFindings));
+        Assert.Equal("offline", attackSlice1.Slice.Source);
+        Assert.True(attackSlice1.Slice.SafetyScore < JuliusScoringEngine.SuspiciousThreshold);
+        Assert.True(attackSlice1.ShouldInvokeDecisionModel);
+        Assert.Equal("verdict_transition", attackSlice1.ModelTriggerReason);
 
         // 3. Ordinal median-band clamp: p(malicious) <= 0.50 cannot drop model score below SuspiciousThreshold (40).
         (double clampedScore, _) = JuliusScoringEngine.ComputeModelScoreAndConfidence(0.0, 0.0, 0.55, 0.45);
@@ -3608,7 +3690,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                     VerifiedPublisher: null,
                     InstallerMarker: "Nsis",
                     ImagePath: @"C:\Users\SandvisorUser\Desktop\tool.exe",
-                    CommandLineSnippet: @"C:\Users\SandvisorUser\Desktop\tool.exe --key AKIAIOSFODNN7EXAMPLE --share D:\ClientConfidential\in.dat"),
+                    CommandLineSnippet: @"C:\Users\SandvisorUser\Desktop\tool.exe --pad " + new string('a', 200) + @" --key AKIAIOSFODNN7EXAMPLE --share D:\ClientConfidential\in.dat"),
             ],
             ArtifactHighlights:
             [
@@ -3633,7 +3715,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Contains("[HOST_SHARE]", balancedPayload, StringComparison.Ordinal);
         Assert.DoesNotContain("ClientConfidential", balancedPayload, StringComparison.Ordinal);
         Assert.DoesNotContain("ghp_AbCdEfGhIjKlMnOpQrStUvWxYz123456", balancedPayload, StringComparison.Ordinal);
-        Assert.DoesNotContain("AKIAIOSFODNN7EXAMPLE", balancedPayload, StringComparison.Ordinal);
+        Assert.DoesNotContain("AKIAIOSF", balancedPayload, StringComparison.Ordinal);
         Assert.Contains("[PRIVATE_LAN_IP]", balancedPayload, StringComparison.Ordinal);
         Assert.DoesNotContain("192.168.1.50", balancedPayload, StringComparison.Ordinal);
         Assert.Contains("10.0.0.9", balancedPayload, StringComparison.Ordinal); // Blocked LAN IP preserved as isolation-bypass evidence!
@@ -3656,15 +3738,22 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
               "cited_finding_ids": ["f:1:0:g1:tree:1"],
               "recommended_actions": [
                 "Inspect the unsigned installer in Events.",
+                "Inspect mshta.exe and curl.exe events in Timeline.",
                 "Download fix from https://evil.example/fix.exe immediately.",
-                "Run powershell -enc JABhAD0AMQ== on the host."
+                "Run powershell -enc JABhAD0AMQ== on the host.",
+                "Run powershell /enc JABhAD0AMQ== on the host.",
+                "Run powershell Invoke-Expression $payload on the host."
               ]
             }
             """;
         NeroReportOutput? validated = NeroReportEngine.TryValidateAndBuildReportOutput(injectedResponse, neroInput, mockProfile);
         Assert.NotNull(validated);
-        string onlySafeAction = Assert.Single(validated!.RecommendedActions);
-        Assert.Equal("Inspect the unsigned installer in Events.", onlySafeAction);
+        Assert.Equal(
+            [
+                "Inspect the unsigned installer in Events.",
+                "Inspect mshta.exe and curl.exe events in Timeline.",
+            ],
+            validated!.RecommendedActions);
 
         // 7. New ModelVaultStore defaults to Balanced (StrictRedaction == false), while missing field
         //    in legacy Schema v1 JSON still deserializes safely to StrictRedaction == true.

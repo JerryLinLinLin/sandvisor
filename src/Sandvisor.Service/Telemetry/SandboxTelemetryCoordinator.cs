@@ -349,9 +349,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         // Clear detection runtime state (disposing coalescer timers and removing _pipelines under
         // _ingestLock) BEFORE closing SQLite so zero concurrent backfills mutate the closed/copied DB.
+        ProcessTrustTable? capturedTrustTable = null;
         if (clearRuntimeState)
         {
+            _ = TryGetProcessTrustTable(trimmedId, out capturedTrustTable);
             ClearDetectionRuntimeState(trimmedId);
+            ClearPreVerifiedLaunchSignatures(trimmedId);
         }
 
         CloseAndRetireDatabaseSlotOnStop(trimmedId);
@@ -386,7 +389,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                             capturedPlan.SandboxName,
                             capturedPlan.OwnerSid,
                             DetectionReportKind.Final,
-                            detectionToken).ConfigureAwait(false);
+                            detectionToken,
+                            trustTableOverride: capturedTrustTable).ConfigureAwait(false);
                     }
                 },
                 CancellationToken.None);
@@ -469,9 +473,12 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
 
         // Clear detection runtime state BEFORE closing SQLite so zero concurrent backfills mutate
         // the closed or forensic-copied DB.
+        ProcessTrustTable? capturedTrustTable = null;
         if (clearRuntimeState)
         {
+            _ = TryGetProcessTrustTable(trimmedId, out capturedTrustTable);
             ClearDetectionRuntimeState(trimmedId);
+            ClearPreVerifiedLaunchSignatures(trimmedId);
         }
 
         CloseAndRetireDatabaseSlotOnStop(trimmedId);
@@ -491,7 +498,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                     capturedName,
                     capturedOwnerSid,
                     DetectionReportKind.Final,
-                    reportDetectionToken),
+                    reportDetectionToken,
+                    trustTableOverride: capturedTrustTable),
                 CancellationToken.None);
         }
     }
@@ -613,6 +621,7 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         FlushHostFeedSynchronously(trimmedId);
         _pollCursors.TryRemove(trimmedId, out _);
         ClearMemoryArtifactState(trimmedId);
+        ClearPreVerifiedLaunchSignatures(trimmedId);
 
         _ = TryExecuteWithDatabase(
             trimmedId,

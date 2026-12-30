@@ -512,7 +512,8 @@ public sealed record JuliusBackfillSliceRecord(
     bool HadAnyAstaSuspicious,
     bool HadSpecificApiOrHostSuspicious,
     DetectionSliceDto OriginalSlice,
-    bool IsFinalEvaluation = false);
+    bool IsFinalEvaluation = false,
+    int ActivePrimaryMaliciousAxes = 0);
 
 public sealed record JuliusBackfillResult(
     JuliusStateSnapshot UpdatedState,

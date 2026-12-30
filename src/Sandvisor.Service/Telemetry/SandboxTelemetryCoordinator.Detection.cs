@@ -124,9 +124,12 @@ internal sealed partial class SandboxTelemetryCoordinator
     private SandboxDetectionPipeline CreateTransientPipeline(
         string sandboxId,
         string? sandboxName = null,
-        string? ownerSid = null)
+        string? ownerSid = null,
+        ProcessTrustTable? trustTableOverride = null)
     {
         string trimmedId = sandboxId.Trim();
+        ProcessTrustTable? resolvedTrust = trustTableOverride
+            ?? (TryGetProcessTrustTable(trimmedId, out ProcessTrustTable? existingTrust) ? existingTrust : null);
         return new SandboxDetectionPipeline(
             trimmedId,
             string.IsNullOrWhiteSpace(sandboxName) ? trimmedId : sandboxName.Trim(),
@@ -136,7 +139,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             _modelProtocolClients,
             _neroReportEngine,
             _logger,
-            processTrustTable: TryGetProcessTrustTable(trimmedId, out ProcessTrustTable? existingTrust) ? existingTrust : null,
+            processTrustTable: resolvedTrust,
             authenticodeVerifier: _authenticodeVerifier);
     }
 
@@ -1430,7 +1433,8 @@ internal sealed partial class SandboxTelemetryCoordinator
         string sandboxName,
         string? ownerSid,
         DetectionReportKind reportKind,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProcessTrustTable? trustTableOverride = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || cancellationToken.IsCancellationRequested)
         {
@@ -1454,7 +1458,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         {
             // Never insert a brand-new cached pipeline into _pipelines for a stopped sandbox.
             SandboxDetectionPipeline pipeline = existing
-                ?? CreateTransientPipeline(trimmedId, sandboxName, ownerSid);
+                ?? CreateTransientPipeline(trimmedId, sandboxName, ownerSid, trustTableOverride);
             _ = await GenerateReportWithDatabaseAsync(
                 trimmedId,
                 sandboxName,
@@ -1497,6 +1501,41 @@ internal sealed partial class SandboxTelemetryCoordinator
             CancellationToken cancellationToken)
     {
         List<string>? mappedHostPathPrefixes = null;
+        void AddHostPrefix(string? rawHostPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawHostPath))
+            {
+                return;
+            }
+
+            mappedHostPathPrefixes ??= [];
+            if (!mappedHostPathPrefixes.Contains(rawHostPath, StringComparer.OrdinalIgnoreCase))
+            {
+                mappedHostPathPrefixes.Add(rawHostPath);
+            }
+        }
+
+        if (_runtime.TryGetRunningSession(sandboxId.Trim(), out ActiveSandboxSession? runningSession)
+            && runningSession is not null)
+        {
+            RunningSandboxInfo runningInfo = runningSession.ToRunningInfo();
+            if (runningInfo.ActiveSharedFolders is { Count: > 0 } activeFolders)
+            {
+                for (int i = 0; i < activeFolders.Count; i++)
+                {
+                    AddHostPrefix(activeFolders[i].HostPath);
+                }
+            }
+
+            if (runningInfo.ActiveSessionMounts is { Count: > 0 } activeMounts)
+            {
+                for (int i = 0; i < activeMounts.Count; i++)
+                {
+                    AddHostPrefix(activeMounts[i].HostPath);
+                }
+            }
+        }
+
         try
         {
             SandboxProfile? profile = await _configStore
@@ -1504,13 +1543,9 @@ internal sealed partial class SandboxTelemetryCoordinator
                 .ConfigureAwait(false);
             if (profile?.SharedFolders is { Count: > 0 } folders)
             {
-                mappedHostPathPrefixes = new List<string>(folders.Count);
                 for (int i = 0; i < folders.Count; i++)
                 {
-                    if (!string.IsNullOrWhiteSpace(folders[i].HostPath))
-                    {
-                        mappedHostPathPrefixes.Add(folders[i].HostPath);
-                    }
+                    AddHostPrefix(folders[i].HostPath);
                 }
             }
         }

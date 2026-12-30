@@ -895,7 +895,7 @@ public sealed partial class NeroReportEngine
     [GeneratedRegex("(?i)\\b(?:https?|ftp|file)://\\S+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: 500)]
     private static partial Regex ExternalUrlInActionRegex();
 
-    [GeneratedRegex("(?i)(?:\\b(?:cmd(?:\\.exe)?\\s+/[ck]|powershell(?:\\.exe)?\\s+-[a-z]|pwsh(?:\\.exe)?\\s+-[a-z]|mshta(?:\\.exe)?\\s+|certutil(?:\\.exe)?\\s+-|curl(?:\\.exe)?\\s+|wget\\s+|irm\\s+|iex\\s+|reg(?:\\.exe)?\\s+(?:add|delete)\\s+|schtasks(?:\\.exe)?\\s+/create\\b)|\\|\\s*(?:iex|sh|bash|powershell)\\b)", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: 500)]
+    [GeneratedRegex("(?i)(?:\\b(?:cmd(?:\\.exe)?\\s+/[ck]|(?:powershell|pwsh)(?:\\.exe)?\\s+(?:[-/][a-z]|invoke-|new-object\\b|start-process\\b|iex\\b|irm\\b)|mshta(?:\\.exe)?\\s+(?:https?:|javascript:|vbscript:|file:|\\\\\\\\|[A-Za-z]:\\\\|\\S+\\.(?:hta|sct|wsf|js|vbs)\\b)|certutil(?:\\.exe)?\\s+[-/]|(?:curl(?:\\.exe)?|wget)\\s+(?:-[A-Za-z]|https?://|ftp://)|(?:irm|iex)\\s+(?:https?://|\\(|\\$|['\"])|reg(?:\\.exe)?\\s+(?:add|delete)\\s+|schtasks(?:\\.exe)?\\s+/create\\b)|\\|\\s*(?:iex|sh|bash|powershell|pwsh)\\b)", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: 500)]
     private static partial Regex ShellCommandInActionRegex();
 
     private static string SanitizeModelProse(string? text, int maxChars)

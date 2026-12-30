@@ -396,25 +396,26 @@ public static class JuliusScoringEngine
             // Primary-axis-only low-confidence risk cap (25.0) for Generic and non-strong ApiHook
             // findings so noisy single-axis generic bursts cannot push deterministic score into Malicious.
             // Specific chains, HostVerified signals, and truly strong ApiHook rules remain uncapped.
-            string? primaryMaliciousAxis = ResolvePrimaryMaliciousAxis(finding);
+            string? explicitPrimaryMaliciousAxis = ResolveExplicitPrimaryMaliciousAxis(finding);
             bool isLowConfidenceCapped = effectiveTrust != TelemetryTrustLevel.HostVerified
                 && (finding.Layer == AstaRuleLayer.Generic
                     || (finding.Layer == AstaRuleLayer.ApiHook && !finding.IsStrong));
 
-            if (deltaW > 0.0 && isLowConfidenceCapped && primaryMaliciousAxis is not null)
+            if (deltaW > 0.0 && isLowConfidenceCapped)
             {
-                double usedOnAxis = lowConfidencePrimaryAxisRisk.GetValueOrDefault(primaryMaliciousAxis, 0.0);
+                string lowConfCapKey = ResolveLowConfidenceCapKey(finding, explicitPrimaryMaliciousAxis);
+                double usedOnAxis = lowConfidencePrimaryAxisRisk.GetValueOrDefault(lowConfCapKey, 0.0);
                 double axisHeadroom = Math.Max(0.0, LowConfidencePrimaryAxisCap - usedOnAxis);
                 deltaW = Math.Min(deltaW, axisHeadroom);
-                lowConfidencePrimaryAxisRisk[primaryMaliciousAxis] = usedOnAxis + deltaW;
+                lowConfidencePrimaryAxisRisk[lowConfCapKey] = usedOnAxis + deltaW;
             }
 
             if (deltaW > 0.0)
             {
-                if (primaryMaliciousAxis is not null)
+                if (explicitPrimaryMaliciousAxis is not null)
                 {
-                    primaryMaliciousAxisRisk[primaryMaliciousAxis] =
-                        primaryMaliciousAxisRisk.GetValueOrDefault(primaryMaliciousAxis, 0.0) + deltaW;
+                    primaryMaliciousAxisRisk[explicitPrimaryMaliciousAxis] =
+                        primaryMaliciousAxisRisk.GetValueOrDefault(explicitPrimaryMaliciousAxis, 0.0) + deltaW;
                 }
 
                 if (finding.Layer == AstaRuleLayer.Generic && effectiveTrust != TelemetryTrustLevel.HostVerified)
@@ -545,11 +546,21 @@ public static class JuliusScoringEngine
         }
         else if (lastModelScore.HasValue && lastModelConf.HasValue && lastModelSliceIndex.HasValue)
         {
-            int deltaActiveSlices = Math.Max(0, input.SliceIndex - lastModelSliceIndex.Value);
-            double decayedConf = lastModelConf.Value * Math.Pow(PosteriorDecayPerActiveSlice, deltaActiveSlices);
-            effectiveModelConfidence = double.IsFinite(decayedConf) ? Math.Clamp(decayedConf, 0.0, 1.0) : 0.0;
-            effectiveModelScore = lastModelScore.Value;
-            sourceTag = effectiveModelConfidence >= 0.05 ? "posterior_carry" : "offline";
+            // Never let a stale benign posterior carry-forward mask a newly arriving Specific/ApiHook
+            // malicious slice (e.g., sleep-then-attack payload): drop to offline deterministic score so
+            // verdictTransitioned fires and triggers an immediate fresh Decision Model evaluation.
+            bool suppressStaleBenignCarry = lastModelScore.Value >= SafeThreshold
+                && hasNewSuspiciousFinding
+                && hasSpecificApiOrHostSusp
+                && deterministicScore < SuspiciousThreshold;
+            if (!suppressStaleBenignCarry)
+            {
+                int deltaActiveSlices = Math.Max(0, input.SliceIndex - lastModelSliceIndex.Value);
+                double decayedConf = lastModelConf.Value * Math.Pow(PosteriorDecayPerActiveSlice, deltaActiveSlices);
+                effectiveModelConfidence = double.IsFinite(decayedConf) ? Math.Clamp(decayedConf, 0.0, 1.0) : 0.0;
+                effectiveModelScore = lastModelScore.Value;
+                sourceTag = effectiveModelConfidence >= 0.05 ? "posterior_carry" : "offline";
+            }
         }
 
         bool hasAnyAstaSuspicious = (rPersist + rBurst) > 0.0001 || hasSpecificApiOrHostSusp;
@@ -557,6 +568,15 @@ public static class JuliusScoringEngine
             hasAnyAstaSuspicious,
             effectiveModelConfidence,
             input.IsCriticalPartial);
+
+        // Anti-whitewash fusion cap: neither an external model nor carried posterior may lift a
+        // confirmed multi-axis malicious session (Specific/ApiHook/HostVerified across >= 2 primary
+        // malicious axes with deterministicScore < 40) back into Safe (>= 75).
+        int effectiveFusionCeiling = ComputeEffectiveFusionCeiling(
+            hardCeiling,
+            hasSpecificApiOrHostSusp,
+            activePrimaryMaliciousAxes,
+            deterministicScore);
 
         int finalSafetyScore = effectiveModelScore.HasValue
             && double.IsFinite(effectiveModelScore.Value)
@@ -566,7 +586,7 @@ public static class JuliusScoringEngine
                     ((1.0 - effectiveLambda) * deterministicScore) + (effectiveLambda * effectiveModelScore.Value),
                     MidpointRounding.AwayFromZero),
                 0,
-                hardCeiling)
+                effectiveFusionCeiling)
             : deterministicScore;
 
         int safetyDelta = finalSafetyScore - state.LastSafetyScore;
@@ -722,7 +742,9 @@ public static class JuliusScoringEngine
             lowestElapsed = SanitizeNonNegativeFinite(currentState.LowestSafetyScoreElapsedSec);
         }
 
-        bool irreversibleRedPeakHit = currentState.IrreversibleRedPeakHit;
+        // When backfilling from Slice 0, recompute IrreversibleRedPeakHit strictly from the
+        // backfilled slice sequence so Slice 0 timeline scores and session-level verdict stay consistent.
+        bool irreversibleRedPeakHit = targetSliceIndex <= 0 ? false : currentState.IrreversibleRedPeakHit;
         int latestScore = currentState.LastSafetyScore;
 
         for (int i = 0; i < trailingSlices.Count; i++)
@@ -731,13 +753,18 @@ public static class JuliusScoringEngine
             int deltaSlices = Math.Max(0, record.SliceIndex - targetSliceIndex);
             double cEff = modelConfidence * Math.Pow(PosteriorDecayPerActiveSlice, deltaSlices);
             double lambda = ComputeAdaptiveLambda(record.HadAnyAstaSuspicious, cEff, record.IsCriticalPartial);
+            int fusionCeiling = ComputeEffectiveFusionCeiling(
+                record.HardCeiling,
+                record.HadSpecificApiOrHostSuspicious,
+                record.ActivePrimaryMaliciousAxes,
+                record.DeterministicScore);
 
             int fusedScore = Math.Clamp(
                 (int)Math.Round(
                     ((1.0 - lambda) * record.DeterministicScore) + (lambda * modelScore),
                     MidpointRounding.AwayFromZero),
                 0,
-                record.HardCeiling);
+                fusionCeiling);
 
             if (fusedScore < SuspiciousThreshold && record.HadSpecificApiOrHostSuspicious)
             {
@@ -1418,7 +1445,23 @@ public static class JuliusScoringEngine
         string executionTreeGroup) =>
         string.Concat(((int)layer).ToString(CultureInfo.InvariantCulture), ":", groupKey, "|", executionTreeGroup);
 
-    private static string? ResolvePrimaryMaliciousAxis(JuliusFindingInput finding)
+    private static int ComputeEffectiveFusionCeiling(
+        int hardCeiling,
+        bool hasSpecificApiOrHostSusp,
+        int activePrimaryMaliciousAxes,
+        int deterministicScore)
+    {
+        if (hasSpecificApiOrHostSusp
+            && activePrimaryMaliciousAxes >= 2
+            && deterministicScore < SuspiciousThreshold)
+        {
+            return Math.Min(hardCeiling, SafeThreshold - 1);
+        }
+
+        return hardCeiling;
+    }
+
+    private static string? ResolveExplicitPrimaryMaliciousAxis(JuliusFindingInput finding)
     {
         if (finding.MaliciousContributions is { Count: > 0 } contributions)
         {
@@ -1430,13 +1473,8 @@ public static class JuliusScoringEngine
                 }
             }
 
-            for (int i = 0; i < contributions.Count; i++)
-            {
-                if (IsKnownMaliciousAxis(contributions[i].Axis))
-                {
-                    return contributions[i].Axis;
-                }
-            }
+            // Secondary-only contributions MUST NOT count toward multi-axis primary cardinality boost.
+            return null;
         }
 
         if (finding.MaliciousAxes is { Count: > 0 } axes)
@@ -1451,6 +1489,27 @@ public static class JuliusScoringEngine
         }
 
         return null;
+    }
+
+    private static string ResolveLowConfidenceCapKey(JuliusFindingInput finding, string? explicitPrimaryAxis)
+    {
+        if (explicitPrimaryAxis is not null)
+        {
+            return explicitPrimaryAxis;
+        }
+
+        if (finding.MaliciousContributions is { Count: > 0 } contributions)
+        {
+            for (int i = 0; i < contributions.Count; i++)
+            {
+                if (IsKnownMaliciousAxis(contributions[i].Axis))
+                {
+                    return contributions[i].Axis;
+                }
+            }
+        }
+
+        return "_unassigned";
     }
 
     private static bool IsKnownMaliciousAxis(string? axis)
@@ -1471,7 +1530,7 @@ public static class JuliusScoringEngine
         return false;
     }
 
-    private static int CountActivePrimaryMaliciousAxes(IReadOnlyDictionary<string, double>? primaryAxisRisk)
+    public static int CountActivePrimaryMaliciousAxes(IReadOnlyDictionary<string, double>? primaryAxisRisk)
     {
         if (primaryAxisRisk is null || primaryAxisRisk.Count == 0)
         {
