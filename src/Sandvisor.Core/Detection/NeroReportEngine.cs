@@ -76,11 +76,26 @@ public sealed partial class NeroReportEngine
 
     public static JsonElement ReportJsonSchema => s_reportSchemaDocument.RootElement;
 
-    public async Task<NeroReportOutput> GenerateReportAsync(
+    public Task<NeroReportOutput> GenerateReportAsync(
         NeroReportInput input,
         ModelProfileRecord? analysisProfile,
         string? proxyUrl = null,
         bool allowPrivateLanProxy = false,
+        CancellationToken cancellationToken = default) =>
+        GenerateReportAsync(
+            input,
+            analysisProfile,
+            proxyUrl,
+            allowPrivateLanProxy,
+            ownerSid: null,
+            cancellationToken);
+
+    public async Task<NeroReportOutput> GenerateReportAsync(
+        NeroReportInput input,
+        ModelProfileRecord? analysisProfile,
+        string? proxyUrl,
+        bool allowPrivateLanProxy,
+        string? ownerSid,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
@@ -106,6 +121,7 @@ public sealed partial class NeroReportEngine
                 ReportJsonSchema,
                 proxyUrl,
                 allowPrivateLanProxy,
+                ownerSid,
                 cancellationToken).ConfigureAwait(false);
 
             NeroReportOutput? validated = TryValidateAndBuildReportOutput(

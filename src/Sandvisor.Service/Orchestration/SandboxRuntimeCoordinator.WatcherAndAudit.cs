@@ -1490,6 +1490,7 @@ internal sealed partial class SandboxRuntimeCoordinator
                 guestAgentServiceName: guestAgentServiceName,
                 includeRegistryDiff: true,
                 offlineSignatureInspector: _offlineDiskSignatureInspector,
+                offlineStaticInspector: _offlineDiskStaticInspector,
                 cancellationToken: CancellationToken.None).ConfigureAwait(false);
 
             if (diff.GuestAgentBinaryTampered)
