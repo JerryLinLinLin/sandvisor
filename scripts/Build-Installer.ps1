@@ -7,9 +7,10 @@
     as Native AOT binaries for the target RuntimeIdentifier (default: win-x64) with unified SemVer and PE
     version metadata, stages sparse MSIX visual assets and SHA-256 verifies bundled vendor runtimes
     (WinFsp MSI, HevSocks5Tunnel, and Wintun) via a local cache under artifacts/vendor-cache, generates a
-    SHA-256 verification manifest, compresses them into payload.zip, embeds payload.zip into Sandvisor.Setup,
-    and produces a standalone Native AOT executable at artifacts/installer/Sandvisor-Setup-<version>-<runtime>.exe
-    alongside artifacts/installer/SHA256SUMS.txt.
+    SHA-256 verification manifest embedded into Sandvisor.Setup, packs all staged files plus
+    Sandvisor-Setup.exe into a deterministic single-block solid LZMA2 archive (payload.svlz), links the
+    zero-CRT C17 SFX bootstrapper at artifacts/installer/Sandvisor-Setup-<version>-<runtime>.exe, and
+    emits artifacts/installer/SHA256SUMS.txt.
 
 .PARAMETER Configuration
     MSBuild configuration (default: Release).
@@ -27,10 +28,16 @@
     Keep intermediate staging/publish artifacts under artifacts/installer-work for inspection.
 
 .PARAMETER StageOnly
-    Publish payload binaries and stage bundled vendor runtimes into artifacts/installer-work/payload without packing payload.zip or building Sandvisor.Setup.
+    Publish payload binaries and stage bundled vendor runtimes into artifacts/installer-work/payload without building Sandvisor.Setup or linking the SFX installer.
+
+.PARAMETER BuildSetupOnly
+    Validate staged artifacts/installer-work/payload, generate setup-stage/manifest.sha256, publish manifest-bound Sandvisor-Setup.exe into artifacts/installer-work/setup-stage, verify Avalonia native DLL parity, and exit before SFX packing (used by CI signing).
 
 .PARAMETER PackOnly
-    Pack an already-staged artifacts/installer-work/payload directory into payload.zip, build Sandvisor.Setup, and emit SHA256SUMS.txt.
+    Pack an already-staged artifacts/installer-work/payload directory (building Sandvisor-Setup.exe unless -UseStagedSetup is set) into payload.svlz, link the SFX installer, and emit SHA256SUMS.txt.
+
+.PARAMETER UseStagedSetup
+    Valid only with -PackOnly. Reuses the pre-built (and CI-signed) artifacts/installer-work/setup-stage/Sandvisor-Setup.exe and verifies exact manifest.sha256 parity against artifacts/installer-work/payload before packing payload.svlz.
 
 .PARAMETER StageSupportOnly
     Stage bundled vendor runtimes and visual assets into an already-assembled artifacts/installer-work/payload directory without wiping existing payload binaries, validate full payload completeness, and exit before packing.
@@ -61,7 +68,9 @@ param(
     [string]$OutputDir = '',
     [switch]$KeepWorkDir,
     [switch]$StageOnly,
+    [switch]$BuildSetupOnly,
     [switch]$PackOnly,
+    [switch]$UseStagedSetup,
     [switch]$StageSupportOnly,
     [ValidateSet('App', 'Service', 'GuestAgent', 'Cli', 'ShellExt')]
     [string[]]$Projects = @(),
@@ -75,9 +84,13 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$activeModes = @(@($StageOnly, $PackOnly, $StageSupportOnly) | Where-Object { $_ })
+$activeModes = @(@($StageOnly, $BuildSetupOnly, $PackOnly, $StageSupportOnly) | Where-Object { $_ })
 if ($activeModes.Count -gt 1) {
-    throw 'Parameters -StageOnly, -PackOnly, and -StageSupportOnly are mutually exclusive.'
+    throw 'Parameters -StageOnly, -BuildSetupOnly, -PackOnly, and -StageSupportOnly are mutually exclusive.'
+}
+
+if ($UseStagedSetup -and -not $PackOnly) {
+    throw 'Parameter -UseStagedSetup is only valid with -PackOnly.'
 }
 
 if ($Projects.Count -gt 0 -and -not $StageOnly) {
@@ -88,8 +101,8 @@ if (($SkipHookStaging -or $SkipVendorStaging -or $SkipAssetsStaging) -and -not $
     throw 'Parameters -SkipHookStaging, -SkipVendorStaging, and -SkipAssetsStaging are only valid with -StageOnly.'
 }
 
-if ($SkipHookBuild -and ($SkipHookStaging -or $StageSupportOnly -or $PackOnly)) {
-    throw 'Parameter -SkipHookBuild cannot be combined with -SkipHookStaging, -StageSupportOnly, or -PackOnly.'
+if ($SkipHookBuild -and ($SkipHookStaging -or $StageSupportOnly -or $BuildSetupOnly -or $PackOnly)) {
+    throw 'Parameter -SkipHookBuild cannot be combined with -SkipHookStaging, -StageSupportOnly, -BuildSetupOnly, or -PackOnly.'
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -138,6 +151,9 @@ $numericVersion = "$majorPart.$minorPart.$patchPart.$revisionPart"
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path -Path $repoRoot -ChildPath 'artifacts\installer'
 }
+else {
+    $OutputDir = [System.IO.Path]::GetFullPath($OutputDir, (Get-Location).ProviderPath)
+}
 
 # Ensure Visual Studio Installer (vswhere.exe) is discoverable by .NET Native AOT linker
 $programFilesX86 = ${env:ProgramFiles(x86)}
@@ -155,20 +171,44 @@ $workRoot = Join-Path -Path $repoRoot -ChildPath 'artifacts\installer-work'
 $vendorCacheDir = Join-Path -Path $repoRoot -ChildPath 'artifacts\vendor-cache'
 $publishRoot = Join-Path -Path $workRoot -ChildPath 'publish'
 $payloadDir = Join-Path -Path $workRoot -ChildPath 'payload'
-$payloadZipPath = Join-Path -Path $workRoot -ChildPath 'payload.zip'
+$payloadSvlzPath = Join-Path -Path $workRoot -ChildPath 'payload.svlz'
 $setupPublishDir = Join-Path -Path $workRoot -ChildPath 'setup-publish'
+$setupStageDir = Join-Path -Path $workRoot -ChildPath 'setup-stage'
+$stagedManifestPath = Join-Path -Path $setupStageDir -ChildPath 'manifest.sha256'
+$stagedSetupExePath = Join-Path -Path $setupStageDir -ChildPath 'Sandvisor-Setup.exe'
 
-if ($PackOnly) {
+if ($BuildSetupOnly) {
+    if (-not (Test-Path -LiteralPath $payloadDir -PathType Container)) {
+        throw "Staged payload directory not found at '$payloadDir'. Run with -StageOnly / -StageSupportOnly first."
+    }
+
+    foreach ($stalePath in @($setupPublishDir, $setupStageDir)) {
+        if (Test-Path -LiteralPath $stalePath) {
+            Remove-Item -LiteralPath $stalePath -Recurse -Force
+        }
+    }
+}
+elseif ($PackOnly) {
     if (-not (Test-Path -LiteralPath $payloadDir -PathType Container)) {
         throw "Staged payload directory not found at '$payloadDir'. Run with -StageOnly first."
     }
 
-    foreach ($stalePath in @(
-            (Join-Path -Path $payloadDir -ChildPath 'manifest.sha256'),
-            $payloadZipPath,
-            $setupPublishDir)) {
-        if (Test-Path -LiteralPath $stalePath) {
-            Remove-Item -LiteralPath $stalePath -Recurse -Force
+    if ($UseStagedSetup) {
+        if (-not (Test-Path -LiteralPath $stagedSetupExePath -PathType Leaf)) {
+            throw "Staged Sandvisor-Setup.exe not found at '$stagedSetupExePath'. Run with -BuildSetupOnly first."
+        }
+        if (-not (Test-Path -LiteralPath $stagedManifestPath -PathType Leaf)) {
+            throw "Staged manifest.sha256 not found at '$stagedManifestPath'. Run with -BuildSetupOnly first."
+        }
+        if (Test-Path -LiteralPath $payloadSvlzPath) {
+            Remove-Item -LiteralPath $payloadSvlzPath -Force
+        }
+    }
+    else {
+        foreach ($stalePath in @($payloadSvlzPath, $setupPublishDir, $setupStageDir)) {
+            if (Test-Path -LiteralPath $stalePath) {
+                Remove-Item -LiteralPath $stalePath -Recurse -Force
+            }
         }
     }
 }
@@ -413,7 +453,7 @@ function Stage-BundledVendorFiles {
     Copy-Item -LiteralPath $cachedWintunPath -Destination (Join-Path -Path $DestinationPayloadDir -ChildPath $wintunFileName) -Force
 }
 
-if (-not $PackOnly) {
+if (-not $PackOnly -and -not $BuildSetupOnly) {
     if (-not $SkipVendorStaging) {
         Stage-BundledVendorFiles `
             -TargetRuntime $Runtime `
@@ -508,7 +548,7 @@ else {
     $allPayloadProjects
 }
 
-if (-not $PackOnly) {
+if (-not $PackOnly -and -not $BuildSetupOnly) {
     if (-not $StageSupportOnly) {
         $excludedExtensions = @('.pdb', '.lib', '.exp', '.xml', '.obj', '.map')
 
@@ -619,57 +659,167 @@ if ($StageOnly -or $StageSupportOnly) {
     return
 }
 
-# Guard against stray stage-manifest.sha256 files leaking into payload.zip or manifest.sha256
-$strayStageManifests = @(
+# Guard against stray stage-manifest.sha256 or manifest.sha256 files inside payload directory
+$strayManifests = @(
     Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force |
-        Where-Object { $_.Name.Equals('stage-manifest.sha256', [System.StringComparison]::OrdinalIgnoreCase) }
+        Where-Object {
+            $_.Name.Equals('stage-manifest.sha256', [System.StringComparison]::OrdinalIgnoreCase) -or
+            $_.Name.Equals('manifest.sha256', [System.StringComparison]::OrdinalIgnoreCase)
+        }
 )
-if ($strayStageManifests.Count -gt 0) {
-    $strayList = ($strayStageManifests | ForEach-Object { [System.IO.Path]::GetRelativePath($payloadDir, $_.FullName) }) -join ', '
-    throw "Refusing to pack payload containing stray stage-manifest.sha256 file(s): $strayList"
+if ($strayManifests.Count -gt 0) {
+    $strayList = ($strayManifests | ForEach-Object { [System.IO.Path]::GetRelativePath($payloadDir, $_.FullName) }) -join ', '
+    throw "Refusing to package payload containing stray manifest file(s): $strayList"
 }
 
-# Generate SHA-256 verification manifest inside payload directory
-Write-Host '==> Generating SHA-256 payload manifest...' -ForegroundColor Cyan
-$manifestLines = New-Object System.Collections.Generic.List[string]
-$payloadFiles = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force | Sort-Object -Property FullName)
-
-foreach ($file in $payloadFiles) {
-    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    $relativePath = [System.IO.Path]::GetRelativePath($payloadDir, $file.FullName).Replace('\', '/')
-    $manifestLines.Add("$hash  $relativePath")
-}
-
-$manifestPath = Join-Path -Path $payloadDir -ChildPath 'manifest.sha256'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($manifestPath, ($manifestLines -join "`n") + "`n", $utf8NoBom)
 
-# Compress payload directory into payload.zip (SmallestSize)
-Write-Host '==> Packing compressed payload.zip...' -ForegroundColor Cyan
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-    $payloadDir,
-    $payloadZipPath,
-    [System.IO.Compression.CompressionLevel]::SmallestSize,
-    $false
-)
+if ($PackOnly -and $UseStagedSetup) {
+    # Fail closed: verify staged payload matches setup-stage/manifest.sha256 with exact set equality (zero missing or extra files).
+    Write-Host '==> Verifying staged payload integrity against setup-stage/manifest.sha256...' -ForegroundColor Cyan
+    $expectedHashes = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rawLine in [System.IO.File]::ReadAllLines($stagedManifestPath)) {
+        $trimmed = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) {
+            continue
+        }
+        $splitIdx = $trimmed.IndexOf(' ')
+        if ($splitIdx -ne 64) {
+            throw "Malformed line in '$stagedManifestPath': '$trimmed'"
+        }
+        $expectedHash = $trimmed.Substring(0, 64).ToLowerInvariant()
+        $relPath = $trimmed.Substring($splitIdx).Trim().Replace('\', '/')
+        if (-not $expectedHashes.TryAdd($relPath, $expectedHash)) {
+            throw "Duplicate path '$relPath' in '$stagedManifestPath'."
+        }
+    }
 
-$payloadZipSizeMb = [Math]::Round((Get-Item -LiteralPath $payloadZipPath).Length / 1MB, 2)
-Write-Host "    Payload archive ready: $($payloadFiles.Count) files, $payloadZipSizeMb MB compressed."
+    if ($expectedHashes.Count -eq 0) {
+        throw "Staged manifest '$stagedManifestPath' is empty."
+    }
 
-# Publish final standalone Native AOT Sandvisor.Setup with embedded payload.zip
-Invoke-DotNetPublish `
-    -ProjectRelativePath 'src\Sandvisor.Setup\Sandvisor.Setup.csproj' `
-    -DestinationDir $setupPublishDir `
-    -ExtraArgs @("-p:PayloadZipPath=$payloadZipPath")
+    $actualFiles = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force)
+    $seenCount = 0
+    foreach ($file in $actualFiles) {
+        $relPath = [System.IO.Path]::GetRelativePath($payloadDir, $file.FullName).Replace('\', '/')
+        if (-not $expectedHashes.ContainsKey($relPath)) {
+            throw "Unlisted stray file '$relPath' detected in '$payloadDir' when using -UseStagedSetup."
+        }
+        $actualHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHashes[$relPath]) {
+            throw "SHA-256 mismatch for staged payload file '$relPath' (expected $($expectedHashes[$relPath]), got $actualHash)."
+        }
+        $seenCount++
+    }
 
-$builtSetupExe = Join-Path -Path $setupPublishDir -ChildPath 'Sandvisor.Setup.exe'
-if (-not (Test-Path -LiteralPath $builtSetupExe)) {
-    throw "Expected compiled installer executable at '$builtSetupExe'."
+    if ($seenCount -ne $expectedHashes.Count) {
+        throw "Staged payload file count mismatch against '$stagedManifestPath' (expected $($expectedHashes.Count), found $seenCount)."
+    }
+
+    Write-Host "    Verified exact manifest parity across $seenCount staged payload files."
 }
+else {
+    New-Item -ItemType Directory -Path $setupStageDir -Force | Out-Null
+
+    # Generate deterministic SHA-256 verification manifest in setup-stage\ (embedded strictly inside Sandvisor-Setup.exe, never packed on disk into SVPK).
+    Write-Host '==> Generating SHA-256 payload manifest...' -ForegroundColor Cyan
+    $manifestLines = New-Object System.Collections.Generic.List[string]
+    $payloadFiles = @(Get-ChildItem -LiteralPath $payloadDir -File -Recurse -Force | Sort-Object -Property { [System.IO.Path]::GetRelativePath($payloadDir, $_.FullName).Replace('\', '/').ToLowerInvariant() })
+
+    foreach ($file in $payloadFiles) {
+        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $relativePath = [System.IO.Path]::GetRelativePath($payloadDir, $file.FullName).Replace('\', '/')
+        $manifestLines.Add("$hash  $relativePath")
+    }
+
+    [System.IO.File]::WriteAllText($stagedManifestPath, ($manifestLines -join "`n") + "`n", $utf8NoBom)
+
+    # Publish Native AOT Sandvisor.Setup with embedded manifest.sha256 (~22 MB payload-free setup/uninstaller).
+    Invoke-DotNetPublish `
+        -ProjectRelativePath 'src\Sandvisor.Setup\Sandvisor.Setup.csproj' `
+        -DestinationDir $setupPublishDir `
+        -ExtraArgs @("-p:PayloadManifestPath=$stagedManifestPath")
+
+    $builtSetupExe = Join-Path -Path $setupPublishDir -ChildPath 'Sandvisor.Setup.exe'
+    if (-not (Test-Path -LiteralPath $builtSetupExe -PathType Leaf)) {
+        throw "Expected compiled Setup executable at '$builtSetupExe'."
+    }
+
+    # Verify exact SHA-256 parity of the 3 shared Avalonia native libraries between Sandvisor.Setup and payload/ (from Sandvisor.App).
+    foreach ($avaloniaDll in @('libSkiaSharp.dll', 'libHarfBuzzSharp.dll', 'av_libglesv2.dll')) {
+        $setupDll = Join-Path -Path $setupPublishDir -ChildPath $avaloniaDll
+        $payloadDll = Join-Path -Path $payloadDir -ChildPath $avaloniaDll
+        if (-not (Test-Path -LiteralPath $setupDll -PathType Leaf)) {
+            throw "Expected Avalonia native library '$avaloniaDll' missing from '$setupPublishDir'."
+        }
+        if (-not (Test-Path -LiteralPath $payloadDll -PathType Leaf)) {
+            throw "Expected Avalonia native library '$avaloniaDll' missing from '$payloadDir'."
+        }
+        $setupDllHash = (Get-FileHash -LiteralPath $setupDll -Algorithm SHA256).Hash.ToLowerInvariant()
+        $payloadDllHash = (Get-FileHash -LiteralPath $payloadDll -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($setupDllHash -ne $payloadDllHash) {
+            throw "Avalonia native library SHA-256 drift detected for '$avaloniaDll': Setup=$setupDllHash vs App=$payloadDllHash."
+        }
+    }
+
+    Copy-Item -LiteralPath $builtSetupExe -Destination $stagedSetupExePath -Force
+
+    if ($BuildSetupOnly) {
+        $setupSizeMb = [Math]::Round((Get-Item -LiteralPath $stagedSetupExePath).Length / 1MB, 2)
+        Write-Host ''
+        Write-Host 'Sandvisor-Setup.exe built and staged successfully (-BuildSetupOnly).' -ForegroundColor Green
+        Write-Host "  Setup   : $stagedSetupExePath ($setupSizeMb MB)"
+        Write-Host "  Manifest: $stagedManifestPath ($($payloadFiles.Count) entries)"
+        Write-Host "  Version : $Version (PE $numericVersion)"
+        return
+    }
+}
+
+# Build zero-CRT SFX bootstrapper objects and host LZMA2 solid packer (sv_sfx_pack.exe).
+$sfxBuildScript = Join-Path -Path $repoRoot -ChildPath 'src\Sandvisor.Sfx\scripts\Build-Sfx.ps1'
+if (-not (Test-Path -LiteralPath $sfxBuildScript -PathType Leaf)) {
+    throw "SFX build script not found: '$sfxBuildScript'"
+}
+
+Write-Host '==> Building Sandvisor.Sfx bootstrapper & solid LZMA2 packer...' -ForegroundColor Cyan
+& pwsh -NoProfile -ExecutionPolicy Bypass -File $sfxBuildScript -Configuration $Configuration
+if ($LASTEXITCODE -ne 0) {
+    throw "Build-Sfx.ps1 failed with exit code $LASTEXITCODE."
+}
+
+$sfxPackerExe = Join-Path -Path $repoRoot -ChildPath "src\Sandvisor.Sfx\out\$Configuration\sv_sfx_pack.exe"
+if (-not (Test-Path -LiteralPath $sfxPackerExe -PathType Leaf)) {
+    throw "Expected SFX packer executable missing at '$sfxPackerExe'."
+}
+
+Write-Host '==> Packing deterministic solid LZMA2 archive (payload.svlz)...' -ForegroundColor Cyan
+& $sfxPackerExe --payload-dir $payloadDir --setup-exe $stagedSetupExePath --output $payloadSvlzPath
+if ($LASTEXITCODE -ne 0) {
+    throw "sv_sfx_pack.exe failed with exit code $LASTEXITCODE."
+}
+
+$payloadSvlzSizeMb = [Math]::Round((Get-Item -LiteralPath $payloadSvlzPath).Length / 1MB, 2)
+Write-Host "    Solid LZMA2 archive ready: $payloadSvlzSizeMb MB compressed."
 
 $finalSetupFileName = "Sandvisor-Setup-$Version-$Runtime.exe"
 $finalSetupExe = Join-Path -Path $OutputDir -ChildPath $finalSetupFileName
-Copy-Item -LiteralPath $builtSetupExe -Destination $finalSetupExe -Force
+$peProductVersion = $Version
+$plusIdx = $peProductVersion.IndexOf('+')
+if ($plusIdx -ge 0) {
+    $peProductVersion = $peProductVersion.Substring(0, $plusIdx)
+}
+
+Write-Host "==> Linking zero-CRT SFX installer '$finalSetupFileName'..." -ForegroundColor Cyan
+& pwsh -NoProfile -ExecutionPolicy Bypass -File $sfxBuildScript `
+    -Configuration $Configuration `
+    -LinkInstaller `
+    -PayloadSvlzPath $payloadSvlzPath `
+    -Version $peProductVersion `
+    -NumericVersion $numericVersion `
+    -OutputPath $finalSetupExe
+if ($LASTEXITCODE -ne 0) {
+    throw "Build-Sfx.ps1 -LinkInstaller failed with exit code $LASTEXITCODE."
+}
 
 if (-not $KeepWorkDir) {
     Remove-Item -LiteralPath $workRoot -Recurse -Force

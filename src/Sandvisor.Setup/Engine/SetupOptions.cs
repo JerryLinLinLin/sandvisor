@@ -22,7 +22,8 @@ internal sealed record SetupOptions(
     bool NoDesktopShortcut = false,
     bool NoContextMenu = false,
     bool KeepData = false,
-    bool ParentWaits = false)
+    bool ParentWaits = false,
+    bool SfxStaged = false)
 {
     public static SetupOptions Parse(string[] args)
     {
@@ -40,6 +41,7 @@ internal sealed record SetupOptions(
         bool noContextMenu = false;
         bool keepData = false;
         bool parentWaits = false;
+        bool sfxStaged = false;
         string? installDirOverride = null;
         string? payloadDirectory = null;
         string? uninstallTargetDir = null;
@@ -86,6 +88,12 @@ internal sealed record SetupOptions(
             if (string.Equals(arg, "--parent-waits", StringComparison.OrdinalIgnoreCase))
             {
                 parentWaits = true;
+                continue;
+            }
+
+            if (string.Equals(arg, "--sfx-staged", StringComparison.OrdinalIgnoreCase))
+            {
+                sfxStaged = true;
                 continue;
             }
 
@@ -188,6 +196,11 @@ internal sealed record SetupOptions(
             throw new ArgumentException("Option '--payload' cannot be combined with '--update'.");
         }
 
+        if (sfxStaged && payloadDirectory is not null)
+        {
+            throw new ArgumentException("Option '--payload' cannot be combined with '--sfx-staged'.");
+        }
+
         if (uninstall && installDirOverride is not null)
         {
             throw new ArgumentException("Option '--dir' cannot be combined with '--uninstall' or '--uninstall-worker'.");
@@ -213,7 +226,8 @@ internal sealed record SetupOptions(
             NoDesktopShortcut: noDesktopShortcut,
             NoContextMenu: noContextMenu,
             KeepData: keepData,
-            ParentWaits: parentWaits);
+            ParentWaits: parentWaits,
+            SfxStaged: sfxStaged);
     }
 
     private static bool TryReadValueOption(string[] args, ref int index, string optionName, out string? value)

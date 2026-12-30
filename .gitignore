@@ -10,9 +10,11 @@ obj/
 TestResults/
 artifacts/
 
-# Native C17 hook build outputs (src/Sandvisor.Hook)
+# Native C17 hook & SFX build outputs (src/Sandvisor.Hook, src/Sandvisor.Sfx)
 src/Sandvisor.Hook/build/
 src/Sandvisor.Hook/out/
+src/Sandvisor.Sfx/build/
+src/Sandvisor.Sfx/out/
 *.obj
 *.pdb
 *.ilk

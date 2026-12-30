@@ -3,6 +3,9 @@
     <OutputType>WinExe</OutputType>
     <PublishAot>true</PublishAot>
     <IsAotCompatible>true</IsAotCompatible>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetricsSupport>false</MetricsSupport>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Sandvisor.GuestAgent</RootNamespace>
     <!-- Strip all identifying PE version metadata (FileDescription, Company, Product, OriginalFilename, InternalName) -->

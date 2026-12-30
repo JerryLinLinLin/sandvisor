@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Security.Cryptography;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
@@ -26,23 +25,129 @@ internal sealed partial class InstallerEngine
         }
     }
 
-    private static async Task<IReadOnlyList<string>> StagePayloadAsync(
+    private static Task<IReadOnlyList<string>> StagePayloadAsync(
         string? payloadDirectory,
+        bool sfxStaged,
         string stagingDir,
         bool isUpdate,
         CancellationToken cancellationToken)
     {
+        return StagePayloadCoreAsync(
+            payloadDirectory,
+            sfxStaged,
+            stagingDir,
+            isUpdate,
+            cancellationToken,
+            sfxBundleDirectoryOverride: null,
+            embeddedManifestOverride: null,
+            enforceElevatedBundleAcl: true);
+    }
+
+    internal static async Task<IReadOnlyList<string>> StagePayloadCoreAsync(
+        string? payloadDirectory,
+        bool sfxStaged,
+        string stagingDir,
+        bool isUpdate,
+        CancellationToken cancellationToken,
+        string? sfxBundleDirectoryOverride = null,
+        Stream? embeddedManifestOverride = null,
+        bool enforceElevatedBundleAcl = true)
+    {
+        if (sfxStaged)
+        {
+            if (!string.IsNullOrWhiteSpace(payloadDirectory))
+            {
+                throw new ArgumentException("Option '--payload' cannot be combined with '--sfx-staged'.");
+            }
+
+            using Stream? ownedManifestStream = embeddedManifestOverride is null
+                ? typeof(InstallerEngine).Assembly.GetManifestResourceStream(EmbeddedManifestResourceName)
+                : null;
+            Stream? manifestStream = embeddedManifestOverride ?? ownedManifestStream;
+            if (manifestStream is null)
+            {
+                throw new InvalidOperationException(
+                    "Embedded payload SHA-256 manifest is missing from this installer binary.");
+            }
+
+            IReadOnlyDictionary<string, byte[]> manifestEntries = PayloadManifestParser.Parse(manifestStream);
+
+            string? bundleDir = !string.IsNullOrWhiteSpace(sfxBundleDirectoryOverride)
+                ? sfxBundleDirectoryOverride
+                : Path.GetDirectoryName(Environment.ProcessPath);
+            if (string.IsNullOrWhiteSpace(bundleDir))
+            {
+                throw new DirectoryNotFoundException("Unable to determine staged SFX bundle directory.");
+            }
+
+            string normalizedBundleDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(bundleDir));
+            if (!Directory.Exists(normalizedBundleDir)
+                || DirectoryAclHelper.IsDirectoryReparsePoint(normalizedBundleDir))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Staged SFX bundle directory '{normalizedBundleDir}' is missing or is a reparse point.");
+            }
+
+            if (enforceElevatedBundleAcl && ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
+            {
+                string expectedWinTemp = Path.TrimEndingDirectorySeparator(
+                    Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp")));
+                string? actualParent = Path.GetDirectoryName(normalizedBundleDir);
+                string leafName = Path.GetFileName(normalizedBundleDir);
+
+                if (string.IsNullOrWhiteSpace(actualParent)
+                    || !string.Equals(
+                        Path.TrimEndingDirectorySeparator(Path.GetFullPath(actualParent)),
+                        expectedWinTemp,
+                        StringComparison.OrdinalIgnoreCase)
+                    || !leafName.StartsWith(SfxStagingDirectoryPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Staged SFX bundle directory '{normalizedBundleDir}' must be a direct '{SfxStagingDirectoryPrefix}*' child of '{expectedWinTemp}'.");
+                }
+
+                if (!DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(
+                        normalizedBundleDir,
+                        requireAdminOnlyRead: true,
+                        out string? aclFailureReason))
+                {
+                    throw new UnauthorizedAccessException(
+                        aclFailureReason
+                        ?? $"Staged SFX bundle directory '{normalizedBundleDir}' does not have an Admin+SYSTEM-only ACL.");
+                }
+            }
+
+            var stagedPaths = new List<string>(manifestEntries.Count);
+            foreach (string relativePath in manifestEntries.Keys)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                string sourceFile = ResolveSafeRelativeSourceFileNoReparse(normalizedBundleDir, relativePath);
+                string destinationFile = Path.Combine(stagingDir, relativePath);
+                string? destinationParent = Path.GetDirectoryName(destinationFile);
+                if (!string.IsNullOrWhiteSpace(destinationParent))
+                {
+                    Directory.CreateDirectory(destinationParent);
+                }
+
+                await CopyFileAsync(sourceFile, destinationFile, cancellationToken).ConfigureAwait(false);
+                stagedPaths.Add(relativePath);
+            }
+
+            return stagedPaths;
+        }
+
         if (!string.IsNullOrWhiteSpace(payloadDirectory))
         {
             string setupExePath = Environment.ProcessPath ?? string.Empty;
             bool allowExternalPayload = !isUpdate
-                && !HasEmbeddedPayload()
+                && !HasEmbeddedManifest()
                 && !string.IsNullOrWhiteSpace(setupExePath)
                 && AuthenticodeVerifier.GetBinarySignatureState(setupExePath) == BinarySignatureState.ConfirmedUnsigned;
             if (!allowExternalPayload)
             {
                 throw new UnauthorizedAccessException(
-                    "External '--payload' directories are not permitted for signed, update, or payload-embedded installers.");
+                    "External '--payload' directories are not permitted for signed, update, or manifest-bound installers.");
             }
 
             if (!Directory.Exists(payloadDirectory))
@@ -50,19 +155,54 @@ internal sealed partial class InstallerEngine
                 throw new DirectoryNotFoundException($"Payload directory '{payloadDirectory}' was not found.");
             }
 
+            if (DirectoryAclHelper.IsDirectoryReparsePoint(payloadDirectory))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Payload directory '{payloadDirectory}' cannot be a reparse point.");
+            }
+
             return await CopyPayloadDirectoryAsync(payloadDirectory, stagingDir, cancellationToken).ConfigureAwait(false);
         }
 
-        using Stream? resourceStream = typeof(InstallerEngine).Assembly
-            .GetManifestResourceStream(EmbeddedPayloadResourceName);
+        throw new InvalidOperationException(
+            "No staged installer payload is available. Run the full Sandvisor installer package or pass --payload <dir> in unsigned development builds.");
+    }
 
-        if (resourceStream is null)
+    private static string ResolveSafeRelativeSourceFileNoReparse(string normalizedRootDir, string normalizedRelativePath)
+    {
+        string[] segments = normalizedRelativePath.Split('\\');
+        string current = normalizedRootDir;
+        for (int i = 0; i < segments.Length - 1; i++)
         {
-            throw new InvalidOperationException(
-                "No embedded payload was found in this installer binary. Build with scripts/Build-Installer.ps1 or pass --payload <dir>.");
+            current = Path.Combine(current, segments[i]);
+            if (!Directory.Exists(current))
+            {
+                throw new DirectoryNotFoundException(
+                    $"Expected staged payload subdirectory '{segments[i]}' was not found under '{normalizedRootDir}'.");
+            }
+
+            if (DirectoryAclHelper.IsDirectoryReparsePoint(current))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Refusing to follow reparse point directory '{current}' in staged payload.");
+            }
         }
 
-        return await ExtractZipPayloadAsync(resourceStream, stagingDir, cancellationToken).ConfigureAwait(false);
+        string sourceFile = Path.Combine(current, segments[^1]);
+        if (!File.Exists(sourceFile))
+        {
+            throw new FileNotFoundException(
+                $"Expected staged payload file '{normalizedRelativePath}' was not found.",
+                sourceFile);
+        }
+
+        if ((File.GetAttributes(sourceFile) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new UnauthorizedAccessException(
+                $"Refusing to read reparse point file '{sourceFile}' from staged payload.");
+        }
+
+        return sourceFile;
     }
 
     private static async Task<IReadOnlyList<string>> CopyPayloadDirectoryAsync(
@@ -100,121 +240,140 @@ internal sealed partial class InstallerEngine
         return relativePaths;
     }
 
-    private static async Task<IReadOnlyList<string>> ExtractZipPayloadAsync(
-        Stream zipStream,
-        string stagingDir,
-        CancellationToken cancellationToken)
-    {
-        var relativePaths = new List<string>();
-        string normalizedStaging = EnsureTrailingSeparator(Path.GetFullPath(stagingDir));
-
-        using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: false);
-        for (int i = 0; i < archive.Entries.Count; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            ZipArchiveEntry entry = archive.Entries[i];
-            if (string.IsNullOrEmpty(entry.Name))
-            {
-                continue;
-            }
-
-            string normalizedRelative = entry.FullName.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-            string destinationPath = Path.GetFullPath(Path.Combine(stagingDir, normalizedRelative));
-
-            // Zip Slip protection
-            if (!destinationPath.StartsWith(normalizedStaging, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new InvalidDataException($"Payload archive contains an invalid path entry: '{entry.FullName}'.");
-            }
-
-            string? parentDir = Path.GetDirectoryName(destinationPath);
-            if (!string.IsNullOrWhiteSpace(parentDir))
-            {
-                Directory.CreateDirectory(parentDir);
-            }
-
-            await using Stream entryStream = await entry.OpenAsync(cancellationToken).ConfigureAwait(false);
-            await using FileStream fileStream = File.Create(destinationPath);
-            await entryStream.CopyToAsync(fileStream, cancellationToken).ConfigureAwait(false);
-
-            if (!string.Equals(normalizedRelative, ManifestFileName, StringComparison.OrdinalIgnoreCase))
-            {
-                relativePaths.Add(normalizedRelative);
-            }
-        }
-
-        if (relativePaths.Count == 0)
-        {
-            throw new InvalidDataException("Embedded payload archive contains no files.");
-        }
-
-        return relativePaths;
-    }
-
-    private static async Task VerifyStagedPayloadAsync(
+    private static Task VerifyStagedPayloadAsync(
         string stagingDir,
         string? sourcePayloadDirectory,
+        bool sfxStaged,
         IReadOnlyList<string> stagedRelativePaths,
         CancellationToken cancellationToken)
     {
-        string manifestPath = Path.Combine(stagingDir, ManifestFileName);
-        if (File.Exists(manifestPath))
+        return VerifyStagedPayloadCoreAsync(
+            stagingDir,
+            sourcePayloadDirectory,
+            sfxStaged,
+            stagedRelativePaths,
+            cancellationToken,
+            embeddedManifestOverride: null);
+    }
+
+    internal static async Task VerifyStagedPayloadCoreAsync(
+        string stagingDir,
+        string? sourcePayloadDirectory,
+        bool sfxStaged,
+        IReadOnlyList<string> stagedRelativePaths,
+        CancellationToken cancellationToken,
+        Stream? embeddedManifestOverride = null)
+    {
+        if (sfxStaged)
         {
-            var expectedHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            string[] lines = await File.ReadAllLinesAsync(manifestPath, cancellationToken).ConfigureAwait(false);
-            for (int i = 0; i < lines.Length; i++)
+            using Stream? ownedManifestStream = embeddedManifestOverride is null
+                ? typeof(InstallerEngine).Assembly.GetManifestResourceStream(EmbeddedManifestResourceName)
+                : null;
+            Stream? manifestStream = embeddedManifestOverride ?? ownedManifestStream;
+            if (manifestStream is null)
             {
-                string line = lines[i].Trim();
-                if (string.IsNullOrEmpty(line))
-                {
-                    continue;
-                }
-
-                int splitIndex = line.IndexOf(' ', StringComparison.Ordinal);
-                if (splitIndex <= 0)
-                {
-                    throw new InvalidDataException($"Malformed SHA-256 manifest line: '{line}'.");
-                }
-
-                string expectedHash = line[..splitIndex].Trim().ToLowerInvariant();
-                string relativePath = line[splitIndex..].Trim().Replace('/', Path.DirectorySeparatorChar);
-                expectedHashes[relativePath] = expectedHash;
+                throw new InvalidOperationException(
+                    "Embedded payload SHA-256 manifest is missing; refusing to verify staged payload.");
             }
 
-            foreach (KeyValuePair<string, string> pair in expectedHashes)
+            IReadOnlyDictionary<string, byte[]> expectedHashes = PayloadManifestParser.Parse(manifestStream);
+
+            string normalizedStaging = Path.GetFullPath(stagingDir);
+            int observedFileCount = 0;
+            foreach (string stagedFile in Directory.EnumerateFiles(normalizedStaging, "*", SearchOption.AllDirectories))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                string stagedFile = Path.Combine(stagingDir, pair.Key);
-                if (!File.Exists(stagedFile))
-                {
-                    throw new FileNotFoundException($"Expected payload file '{pair.Key}' is missing after extraction.", stagedFile);
-                }
-
-                string actualHash = await ComputeSha256HexAsync(stagedFile, cancellationToken).ConfigureAwait(false);
-                if (!string.Equals(actualHash, pair.Value, StringComparison.OrdinalIgnoreCase))
+                string rawRel = Path.GetRelativePath(normalizedStaging, stagedFile);
+                string normalizedRel = PayloadManifestParser.NormalizeManifestRelativePath(rawRel);
+                if (!expectedHashes.ContainsKey(normalizedRel))
                 {
                     throw new InvalidDataException(
-                        $"SHA-256 verification failed for '{pair.Key}' (expected {pair.Value}, got {actualHash}).");
+                        $"Unexpected unlisted file '{normalizedRel}' found in staged payload directory.");
+                }
+
+                observedFileCount++;
+            }
+
+            if (observedFileCount != expectedHashes.Count)
+            {
+                throw new InvalidDataException(
+                    $"Staged payload file count mismatch (expected {expectedHashes.Count}, found {observedFileCount}).");
+            }
+
+            foreach (KeyValuePair<string, byte[]> pair in expectedHashes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string stagedFile = Path.Combine(normalizedStaging, pair.Key);
+                if (!File.Exists(stagedFile))
+                {
+                    throw new FileNotFoundException(
+                        $"Expected payload file '{pair.Key}' is missing after staging.",
+                        stagedFile);
+                }
+
+                if ((File.GetAttributes(stagedFile) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidDataException($"Staged payload file '{pair.Key}' cannot be a reparse point.");
+                }
+
+                byte[] actualBytes = await ComputeSha256BytesAsync(stagedFile, cancellationToken).ConfigureAwait(false);
+                if (!CryptographicOperations.FixedTimeEquals(actualBytes, pair.Value))
+                {
+                    throw new InvalidDataException(
+                        $"SHA-256 verification failed for '{pair.Key}' "
+                        + $"(expected {Convert.ToHexStringLower(pair.Value)}, got {Convert.ToHexStringLower(actualBytes)}).");
                 }
             }
         }
         else if (!string.IsNullOrWhiteSpace(sourcePayloadDirectory))
         {
-            // For dev --payload <dir> without manifest.sha256, verify staged files match source hashes byte-for-byte.
-            for (int i = 0; i < stagedRelativePaths.Count; i++)
+            string manifestPath = Path.Combine(stagingDir, ManifestFileName);
+            if (File.Exists(manifestPath))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                string relativePath = stagedRelativePaths[i];
-                string sourceFile = Path.Combine(sourcePayloadDirectory, relativePath);
-                string stagedFile = Path.Combine(stagingDir, relativePath);
-                string sourceHash = await ComputeSha256HexAsync(sourceFile, cancellationToken).ConfigureAwait(false);
-                string stagedHash = await ComputeSha256HexAsync(stagedFile, cancellationToken).ConfigureAwait(false);
-                if (!string.Equals(sourceHash, stagedHash, StringComparison.Ordinal))
+                string manifestText = await File.ReadAllTextAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+                IReadOnlyDictionary<string, byte[]> expectedHashes = PayloadManifestParser.ParseText(manifestText);
+                foreach (KeyValuePair<string, byte[]> pair in expectedHashes)
                 {
-                    throw new InvalidDataException($"SHA-256 verification failed while staging '{relativePath}'.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string stagedFile = Path.Combine(stagingDir, pair.Key);
+                    if (!File.Exists(stagedFile))
+                    {
+                        throw new FileNotFoundException(
+                            $"Expected payload file '{pair.Key}' is missing after staging.",
+                            stagedFile);
+                    }
+
+                    byte[] actualBytes = await ComputeSha256BytesAsync(stagedFile, cancellationToken).ConfigureAwait(false);
+                    if (!CryptographicOperations.FixedTimeEquals(actualBytes, pair.Value))
+                    {
+                        throw new InvalidDataException(
+                            $"SHA-256 verification failed for '{pair.Key}' "
+                            + $"(expected {Convert.ToHexStringLower(pair.Value)}, got {Convert.ToHexStringLower(actualBytes)}).");
+                    }
                 }
             }
+            else
+            {
+                // For dev --payload <dir> without manifest.sha256, verify staged files match source hashes byte-for-byte.
+                for (int i = 0; i < stagedRelativePaths.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string relativePath = stagedRelativePaths[i];
+                    string sourceFile = Path.Combine(sourcePayloadDirectory, relativePath);
+                    string stagedFile = Path.Combine(stagingDir, relativePath);
+                    byte[] sourceHash = await ComputeSha256BytesAsync(sourceFile, cancellationToken).ConfigureAwait(false);
+                    byte[] stagedHash = await ComputeSha256BytesAsync(stagedFile, cancellationToken).ConfigureAwait(false);
+                    if (!CryptographicOperations.FixedTimeEquals(sourceHash, stagedHash))
+                    {
+                        throw new InvalidDataException($"SHA-256 verification failed while staging '{relativePath}'.");
+                    }
+                }
+            }
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                "Cannot verify staged payload without an SFX-staged embedded manifest or development payload directory.");
         }
 
         VerifyStagedServicePublisherIfSetupSigned(stagingDir);
@@ -257,11 +416,10 @@ internal sealed partial class InstallerEngine
         }
     }
 
-    private static async Task<string> ComputeSha256HexAsync(string filePath, CancellationToken cancellationToken)
+    private static async Task<byte[]> ComputeSha256BytesAsync(string filePath, CancellationToken cancellationToken)
     {
         await using FileStream stream = File.OpenRead(filePath);
-        byte[] hash = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-        return Convert.ToHexStringLower(hash);
+        return await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task StopRunningSandvisorProcessesAsync(

@@ -7,6 +7,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -18,6 +19,8 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
+using Sandvisor.Core.Updates;
+using Sandvisor.Core.Versioning;
 using Sandvisor.Service.Detection;
 using Sandvisor.Tests.Helpers;
 using Xunit;
@@ -47,6 +50,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     private static readonly string[] s_storeUpgradeSilentArgs = ["--silent", "--no-launch", "--no-autostart"];
     private static readonly string[] s_explicitDisableSilentArgs = ["--silent", "--no-context-menu", "--no-desktop-shortcut"];
     private static readonly string[] s_freshSilentArgs = ["--silent"];
+    private static readonly string[] s_sfxStagedDuplicateSilentArgs = ["--sfx-staged", "--sfx-staged", "--silent"];
 
     private readonly string _tempRoot;
     private readonly string _testRegistryBasePath;
@@ -108,7 +112,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void RuntimeBootstrapPrefersEmbeddedPayloadOverAdjacentDecoyDlls()
+    public void RuntimeBootstrapEnforcesEmbeddedManifestSha256AcrossProtectedAndUntrustedDirectories()
     {
         Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
         Type runtimeBootstrapType = setupAssembly.GetType("Sandvisor.Setup.Engine.RuntimeBootstrap", throwOnError: true)!;
@@ -126,65 +130,91 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         Assert.NotNull(shouldUseAdjacentMethod);
         Assert.NotNull(bootstrapMethod);
 
-        // Policy matrix: embedded payload ALWAYS wins over adjacent DLLs (e.g. Downloads\ decoy files).
-        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [true, true])!);
-        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [true, false])!);
-        Assert.True((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [false, true])!);
-        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [false, false])!);
+        // Policy matrix: embedded manifest permits adjacent fast-path ONLY when directory is write-protected.
+        Assert.True((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [true, true, true])!);
+        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [true, true, false])!);
+        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [true, false, true])!);
+        Assert.True((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [false, true, false])!);
+        Assert.False((bool)InvokeUnwrapping(shouldUseAdjacentMethod, [false, false, true])!);
 
         IReadOnlyList<string> nativeDllNames = (IReadOnlyList<string>)libraryNamesProperty.GetValue(null)!;
-        Assert.NotEmpty(nativeDllNames);
+        Assert.Equal(3, nativeDllNames.Count);
 
-        // Populate an adjacent directory (simulating Downloads\) with attacker-planted decoy DLLs.
-        string decoyAdjacentDir = Path.Combine(_tempRoot, "adjacent-downloads-decoys");
+        string validAdjacentDir = Path.Combine(_tempRoot, "valid-adjacent-dlls");
+        string decoyAdjacentDir = Path.Combine(_tempRoot, "decoy-adjacent-dlls");
         string tempExtractBaseDir = Path.Combine(_tempRoot, "isolated-runtime-base");
+        Directory.CreateDirectory(validAdjacentDir);
         Directory.CreateDirectory(decoyAdjacentDir);
         Directory.CreateDirectory(tempExtractBaseDir);
 
-        var expectedPayloadByDll = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        using var payloadZipStream = new MemoryStream();
-        using (var archive = new ZipArchive(payloadZipStream, ZipArchiveMode.Create, leaveOpen: true))
+        var manifestBuilder = new StringBuilder();
+        var trustedBytesByDll = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < nativeDllNames.Count; i++)
         {
-            for (int i = 0; i < nativeDllNames.Count; i++)
+            string dllName = nativeDllNames[i];
+            byte[] trustedBytes = Encoding.UTF8.GetBytes($"TRUSTED-AVALONIA-{dllName}-{Guid.NewGuid():N}");
+            trustedBytesByDll[dllName] = trustedBytes;
+            File.WriteAllBytes(Path.Combine(validAdjacentDir, dllName), trustedBytes);
+            File.WriteAllBytes(Path.Combine(decoyAdjacentDir, dllName), Encoding.UTF8.GetBytes($"DECOY-{dllName}"));
+
+            string shaHex = Convert.ToHexStringLower(SHA256.HashData(trustedBytes));
+            manifestBuilder.Append(shaHex).Append("  ").Append(dllName).Append('\n');
+        }
+
+        byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestBuilder.ToString());
+
+        // 1. Untrusted directory fallback: valid DLLs are staged into hardened temp dir after SHA-256 verification.
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            string? stagedRuntimeDir = (string?)InvokeUnwrapping(
+                bootstrapMethod,
+                [ms, validAdjacentDir, tempExtractBaseDir, false, false]);
+            Assert.False(string.IsNullOrWhiteSpace(stagedRuntimeDir));
+            _hardenedDirectories.Add(stagedRuntimeDir);
+
+            string normalizedTempBase = Path.GetFullPath(tempExtractBaseDir) + Path.DirectorySeparatorChar;
+            Assert.StartsWith(normalizedTempBase, Path.GetFullPath(stagedRuntimeDir), StringComparison.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, byte[]> pair in trustedBytesByDll)
             {
-                string dllName = nativeDllNames[i];
-                byte[] decoyBytes = Encoding.UTF8.GetBytes($"DECOY-ADJACENT-{dllName}");
-                File.WriteAllBytes(Path.Combine(decoyAdjacentDir, dllName), decoyBytes);
-
-                byte[] trustedPayloadBytes = Encoding.UTF8.GetBytes($"TRUSTED-EMBEDDED-PAYLOAD-{dllName}-{Guid.NewGuid():N}");
-                expectedPayloadByDll[dllName] = trustedPayloadBytes;
-
-                ZipArchiveEntry entry = archive.CreateEntry(dllName);
-                using Stream entryStream = entry.Open();
-                entryStream.Write(trustedPayloadBytes, 0, trustedPayloadBytes.Length);
+                Assert.Equal(pair.Value, File.ReadAllBytes(Path.Combine(stagedRuntimeDir, pair.Key)));
             }
         }
 
-        payloadZipStream.Position = 0;
-
-        string? extractedRuntimeDir = (string?)InvokeUnwrapping(
-            bootstrapMethod,
-            [payloadZipStream, decoyAdjacentDir, tempExtractBaseDir, false]);
-
-        Assert.False(string.IsNullOrWhiteSpace(extractedRuntimeDir));
-        _hardenedDirectories.Add(extractedRuntimeDir);
-
-        string normalizedTempBase = Path.GetFullPath(tempExtractBaseDir) + Path.DirectorySeparatorChar;
-        string normalizedExtracted = Path.GetFullPath(extractedRuntimeDir);
-        Assert.StartsWith(normalizedTempBase, normalizedExtracted, StringComparison.OrdinalIgnoreCase);
-        Assert.NotEqual(Path.GetFullPath(decoyAdjacentDir), normalizedExtracted, StringComparer.OrdinalIgnoreCase);
-
-        foreach (KeyValuePair<string, byte[]> pair in expectedPayloadByDll)
+        // 2. Untrusted directory with decoy DLLs: rejected immediately by embedded-manifest SHA-256 check!
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
         {
-            string extractedDllPath = Path.Combine(extractedRuntimeDir, pair.Key);
-            Assert.True(File.Exists(extractedDllPath), $"Expected embedded DLL '{pair.Key}' to be extracted.");
-            Assert.Equal(pair.Value, File.ReadAllBytes(extractedDllPath));
+            Assert.Throws<InvalidDataException>(() =>
+                InvokeUnwrapping(bootstrapMethod, [ms, decoyAdjacentDir, tempExtractBaseDir, false, false]));
         }
 
-        // Unbundled dev build (no embedded payload): adjacent libraries are permitted and no temp dir is created.
+        // 3. Protected directory fast path: verified in-place with ZERO temp directory created; decoys still rejected.
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            string? fastPathDir = (string?)InvokeUnwrapping(
+                bootstrapMethod,
+                [ms, validAdjacentDir, tempExtractBaseDir, false, true]);
+            Assert.Null(fastPathDir);
+        }
+
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            Assert.Throws<InvalidDataException>(() =>
+                InvokeUnwrapping(bootstrapMethod, [ms, decoyAdjacentDir, tempExtractBaseDir, false, true]));
+        }
+
+        // 4. Incomplete embedded manifest (missing one Avalonia DLL) fails closed.
+        byte[] incompleteManifestBytes = Encoding.UTF8.GetBytes(
+            $"{Convert.ToHexStringLower(SHA256.HashData(trustedBytesByDll[nativeDllNames[0]]))}  {nativeDllNames[0]}\n");
+        using (var ms = new MemoryStream(incompleteManifestBytes, writable: false))
+        {
+            Assert.Throws<InvalidDataException>(() =>
+                InvokeUnwrapping(bootstrapMethod, [ms, validAdjacentDir, tempExtractBaseDir, false, true]));
+        }
+
+        // 5. Dev/xUnit build (no embedded manifest): returns null without temp extraction.
         string? devBuildRuntimeDir = (string?)InvokeUnwrapping(
             bootstrapMethod,
-            [null, decoyAdjacentDir, tempExtractBaseDir, false]);
+            [null, decoyAdjacentDir, tempExtractBaseDir, false, null]);
         Assert.Null(devBuildRuntimeDir);
     }
 
@@ -2391,7 +2421,7 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
         object engine = Activator.CreateInstance(installerEngineType)!;
         object installReq = Activator.CreateInstance(
             installRequestType,
-            [nonEmptyForeignDir, false, false, false, fakePayloadDir, false, false, false, false])!;
+            [nonEmptyForeignDir, false, false, false, fakePayloadDir, false, false, false, false, false])!;
         MethodInfo installAsyncMethod = installerEngineType.GetMethod("InstallAsync", BindingFlags.Public | BindingFlags.Instance)!;
 
         await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
@@ -2484,6 +2514,254 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             store.UpdateAdminSettingsAsync(callerSid: null, initialState.Settings with { DataRootPath = nonEmptyWrongDir }, ct));
         await Assert.ThrowsAsync<ArgumentException>(() =>
             store.UpdateAdminSettingsAsync(callerSid: null, initialState.Settings with { DataRootPath = @"\\attacker\share\sandvisor" }, ct));
+    }
+
+    [Fact]
+    public async Task SfxInstallerSecurityEnforcesDaclProtectionManifestStagingAndPeIdentity()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Assembly setupAssembly = SetupAssemblyLoader.LoadSetupAssembly();
+        Type optionsType = setupAssembly.GetType("Sandvisor.Setup.Engine.SetupOptions", throwOnError: true)!;
+        Type installerEngineType = setupAssembly.GetType("Sandvisor.Setup.Engine.InstallerEngine", throwOnError: true)!;
+
+        // 1. DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites: live OS + rule evaluator checks.
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        Assert.True(
+            DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(programFiles, requireAdminOnlyRead: false, out string? pfFail),
+            $"Expected '{programFiles}' to pass non-admin-write protection check: {pfFail}");
+        Assert.False(DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(programFiles, requireAdminOnlyRead: true));
+        Assert.False(DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(programData, requireAdminOnlyRead: false));
+        Assert.False(DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(_tempRoot, requireAdminOnlyRead: false));
+
+        DirectorySecurity adminOnlySec = DirectoryAclHelper.CreateAdminSystemOnlyDirectorySecurity();
+        adminOnlySec.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        Assert.True(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(adminOnlySec, "admin-only", requireAdminOnlyRead: false, out _));
+        Assert.True(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(adminOnlySec, "admin-only", requireAdminOnlyRead: true, out _));
+
+        DirectorySecurity installReadableSec = DirectoryAclHelper.CreateInstallDirectorySecurity();
+        installReadableSec.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        Assert.True(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(installReadableSec, "install-dir", requireAdminOnlyRead: false, out _));
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(installReadableSec, "install-dir", requireAdminOnlyRead: true, out _));
+
+        DirectorySecurity userWritableSec = DirectoryAclHelper.CreateInstallDirectorySecurity();
+        userWritableSec.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        userWritableSec.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            FileSystemRights.WriteData,
+            InheritanceFlags.None,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(userWritableSec, "user-writable", requireAdminOnlyRead: false, out _));
+
+        DirectorySecurity nonAdminOwnerSec = DirectoryAclHelper.CreateAdminSystemOnlyDirectorySecurity();
+        nonAdminOwnerSec.SetOwner(new SecurityIdentifier(WellKnownSidType.WorldSid, null));
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(nonAdminOwnerSec, "world-owner", requireAdminOnlyRead: false, out _));
+
+        // InheritOnly non-privileged write/FullControl ACE must be rejected for both modes
+        // (children created inside the directory would inherit non-admin write access).
+        DirectorySecurity inheritOnlyUserWriteSec = DirectoryAclHelper.CreateAdminSystemOnlyDirectorySecurity();
+        inheritOnlyUserWriteSec.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        inheritOnlyUserWriteSec.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.InheritOnly,
+            AccessControlType.Allow));
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(inheritOnlyUserWriteSec, "inherit-only-user-write", requireAdminOnlyRead: false, out _));
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(inheritOnlyUserWriteSec, "inherit-only-user-write", requireAdminOnlyRead: true, out _));
+
+        // CREATOR OWNER InheritOnly FullControl is permitted on read-only install roots
+        // (matching stock C:\Program Files) but rejected when Admin+SYSTEM-only reads are required.
+        DirectorySecurity creatorOwnerInheritOnlySec = DirectoryAclHelper.CreateInstallDirectorySecurity();
+        creatorOwnerInheritOnlySec.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        creatorOwnerInheritOnlySec.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.CreatorOwnerSid, null),
+            FileSystemRights.FullControl,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.InheritOnly,
+            AccessControlType.Allow));
+        Assert.True(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(creatorOwnerInheritOnlySec, "creator-owner-io", requireAdminOnlyRead: false, out _));
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(creatorOwnerInheritOnlySec, "creator-owner-io", requireAdminOnlyRead: true, out _));
+
+        // Direct children of %WINDIR%\Temp require SE_DACL_PROTECTED (non-inheriting DACL).
+        DirectorySecurity unprotectedAdminSec = DirectoryAclHelper.CreateAdminSystemOnlyDirectorySecurity();
+        unprotectedAdminSec.SetOwner(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null));
+        unprotectedAdminSec.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+        Assert.False(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(unprotectedAdminSec, "unprotected-admin", requireAdminOnlyRead: true, out _, requireProtectedDacl: true));
+        Assert.True(DirectoryAclHelper.IsDirectorySecurityProtectedFromNonAdminWrites(adminOnlySec, "protected-admin", requireAdminOnlyRead: true, out _, requireProtectedDacl: true));
+
+        if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
+        {
+            string winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+            Assert.False(DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(winTemp, requireAdminOnlyRead: false));
+
+            string elevatedSfxDir = DirectoryAclHelper.CreateSecureAdminTempDirectory("Sandvisor-Sfx-AclTest");
+            string elevatedUnprotectedDir = Path.Combine(winTemp, $"Sandvisor-Sfx-Unprot-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(elevatedUnprotectedDir);
+            try
+            {
+                Assert.True(
+                    DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(elevatedSfxDir, requireAdminOnlyRead: true, out string? elevFail),
+                    $"Expected elevated Admin-only dir '{elevatedSfxDir}' to pass requireAdminOnlyRead: {elevFail}");
+                Assert.False(
+                    DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(elevatedUnprotectedDir, requireAdminOnlyRead: false),
+                    $"Expected unprotected child '{elevatedUnprotectedDir}' under Windows\\Temp to be rejected for non-admin writes.");
+                Assert.False(
+                    DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(elevatedUnprotectedDir, requireAdminOnlyRead: true),
+                    $"Expected unprotected child '{elevatedUnprotectedDir}' under Windows\\Temp to be rejected.");
+            }
+            finally
+            {
+                if (Directory.Exists(elevatedSfxDir))
+                {
+                    Directory.Delete(elevatedSfxDir, recursive: true);
+                }
+
+                if (Directory.Exists(elevatedUnprotectedDir))
+                {
+                    Directory.Delete(elevatedUnprotectedDir, recursive: true);
+                }
+            }
+        }
+
+        // 2. SetupOptions parses --sfx-staged idempotently and rejects --sfx-staged + --payload.
+        MethodInfo parseMethod = optionsType.GetMethod("Parse", BindingFlags.Public | BindingFlags.Static)!;
+        PropertyInfo sfxStagedProp = optionsType.GetProperty("SfxStaged", BindingFlags.Public | BindingFlags.Instance)!;
+
+        object sfxOpts = InvokeUnwrapping(parseMethod, [s_sfxStagedDuplicateSilentArgs])!;
+        Assert.True((bool)sfxStagedProp.GetValue(sfxOpts)!);
+
+        Assert.Throws<ArgumentException>(() =>
+            InvokeUnwrapping(parseMethod, [new[] { "--sfx-staged", "--payload", _tempRoot }]));
+
+        // 3. StagePayloadCoreAsync & VerifyStagedPayloadCoreAsync enforce exact embedded-manifest set, SHA-256, and non-reparse.
+        MethodInfo stageCoreMethod = installerEngineType.GetMethod("StagePayloadCoreAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo verifyCoreMethod = installerEngineType.GetMethod("VerifyStagedPayloadCoreAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.NotNull(stageCoreMethod);
+        Assert.NotNull(verifyCoreMethod);
+
+        string bundleDir = Path.Combine(_tempRoot, "sfx-bundle");
+        string bundleAssetsDir = Path.Combine(bundleDir, "Assets");
+        string stagingDir = Path.Combine(_tempRoot, "sfx-staging");
+        Directory.CreateDirectory(bundleAssetsDir);
+        Directory.CreateDirectory(stagingDir);
+
+        byte[] appBytes = Encoding.UTF8.GetBytes("FAKE-APP-BINARY");
+        byte[] logoBytes = Encoding.UTF8.GetBytes("FAKE-PNG-ASSET");
+        await File.WriteAllBytesAsync(Path.Combine(bundleDir, "Sandvisor.App.exe"), appBytes, ct);
+        await File.WriteAllBytesAsync(Path.Combine(bundleAssetsDir, "StoreLogo.png"), logoBytes, ct);
+        await File.WriteAllBytesAsync(Path.Combine(bundleDir, "Sandvisor-Setup.exe"), Encoding.UTF8.GetBytes("SELF"), ct);
+        await File.WriteAllBytesAsync(Path.Combine(bundleDir, "unlisted-extra.bin"), Encoding.UTF8.GetBytes("EXTRA"), ct);
+
+        string manifestText =
+            $"{Convert.ToHexStringLower(SHA256.HashData(appBytes))}  Sandvisor.App.exe\n" +
+            $"{Convert.ToHexStringLower(SHA256.HashData(logoBytes))}  Assets/StoreLogo.png\n";
+        byte[] manifestBytes = Encoding.UTF8.GetBytes(manifestText);
+
+        IReadOnlyList<string> stagedPaths;
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            stagedPaths = await (Task<IReadOnlyList<string>>)InvokeUnwrapping(
+                stageCoreMethod,
+                [null, true, stagingDir, false, ct, bundleDir, ms, false])!;
+        }
+
+        Assert.Equal(2, stagedPaths.Count);
+        Assert.False(File.Exists(Path.Combine(stagingDir, "Sandvisor-Setup.exe")));
+        Assert.False(File.Exists(Path.Combine(stagingDir, "unlisted-extra.bin")));
+
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            await (Task)InvokeUnwrapping(verifyCoreMethod, [stagingDir, null, true, stagedPaths, ct, ms])!;
+        }
+
+        // Unlisted file injected into stagingDir is rejected.
+        string injectedFile = Path.Combine(stagingDir, "rogue.dll");
+        await File.WriteAllTextAsync(injectedFile, "rogue", ct);
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await (Task)InvokeUnwrapping(verifyCoreMethod, [stagingDir, null, true, stagedPaths, ct, ms])!);
+        }
+
+        File.Delete(injectedFile);
+
+        // Tampered staged file is rejected.
+        await File.WriteAllTextAsync(Path.Combine(stagingDir, "Sandvisor.App.exe"), "TAMPERED", ct);
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await (Task)InvokeUnwrapping(verifyCoreMethod, [stagingDir, null, true, stagedPaths, ct, ms])!);
+        }
+
+        // Neither sfxStaged nor payloadDirectory fails closed (never silently skips verification).
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await (Task)InvokeUnwrapping(verifyCoreMethod, [stagingDir, null, false, stagedPaths, ct, null])!);
+
+        // NTFS junction subdirectory inside bundleDir is rejected.
+        string juncBundleDir = Path.Combine(_tempRoot, "sfx-junc-bundle");
+        string juncTargetDir = Path.Combine(_tempRoot, "sfx-junc-target");
+        string juncStagingDir = Path.Combine(_tempRoot, "sfx-junc-staging");
+        Directory.CreateDirectory(juncBundleDir);
+        Directory.CreateDirectory(juncTargetDir);
+        Directory.CreateDirectory(juncStagingDir);
+        await File.WriteAllBytesAsync(Path.Combine(juncBundleDir, "Sandvisor.App.exe"), appBytes, ct);
+        await File.WriteAllBytesAsync(Path.Combine(juncTargetDir, "StoreLogo.png"), logoBytes, ct);
+        string juncAssets = Path.Combine(juncBundleDir, "Assets");
+        TestFsHelpers.CreateNtfsJunction(juncAssets, juncTargetDir);
+        _junctionPaths.Add(juncAssets);
+
+        using (var ms = new MemoryStream(manifestBytes, writable: false))
+        {
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+                await (Task<IReadOnlyList<string>>)InvokeUnwrapping(
+                    stageCoreMethod,
+                    [null, true, juncStagingDir, false, ct, juncBundleDir, ms, false])!);
+        }
+
+        // 4. Real zero-CRT C17 SFX smoke binary (sv_sfx_smoke.exe) matches UpdatePackageVerifier PE identity contract.
+        string repoRoot = ResolveRepositoryRoot();
+        string smokeSfxPath = Path.Combine(repoRoot, "src", "Sandvisor.Sfx", "out", "Release", "sv_sfx_smoke.exe");
+        Assert.True(
+            File.Exists(smokeSfxPath),
+            $"Expected built SFX smoke executable at '{smokeSfxPath}'. Run .\\src\\Sandvisor.Sfx\\scripts\\Build-Sfx.ps1 -Configuration Release -BuildTests first.");
+
+        FileVersionInfo vi = FileVersionInfo.GetVersionInfo(smokeSfxPath);
+        Assert.Equal(UpdatePackageVerifier.ExpectedInstallerProductName, vi.ProductName?.Trim());
+        Assert.Equal(UpdatePackageVerifier.ExpectedInstallerOriginalFilename, vi.OriginalFilename?.Trim());
+        Assert.Equal(UpdatePackageVerifier.ExpectedInstallerInternalName, vi.InternalName?.Trim());
+        Assert.True(SemVer2.TryParseStrict(vi.ProductVersion, out SemVer2 parsedSfxVer));
+        Assert.Equal("1.9.0-rc.1", parsedSfxVer.NormalizedString);
+
+        string smokeSha = Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(smokeSfxPath, ct)));
+        UpdatePackageVerificationResult verifyResult = UpdatePackageVerifier.VerifyUpdatePackageFile(
+            stagedFilePath: smokeSfxPath,
+            referenceSignedBinaryPath: smokeSfxPath,
+            expectedSha256: smokeSha,
+            expectedVersion: "1.9.0-rc.1",
+            currentInstalledVersion: "1.8.0",
+            requestedChannel: UpdateChannel.Prerelease,
+            checkOnlineRevocation: false,
+            allowUnsignedDevOverride: true);
+        Assert.True(verifyResult.IsValid, $"UpdatePackageVerifier failed on sv_sfx_smoke.exe: {verifyResult.FailureCode} - {verifyResult.FailureReason}");
+        Assert.Equal("1.9.0-rc.1", verifyResult.VerifiedVersion);
+    }
+
+    private static string ResolveRepositoryRoot()
+    {
+        DirectoryInfo? current = new(AppContext.BaseDirectory);
+        while (current is not null)
+        {
+            if (File.Exists(Path.Combine(current.FullName, "Sandvisor.slnx")))
+            {
+                return current.FullName;
+            }
+
+            current = current.Parent;
+        }
+
+        throw new DirectoryNotFoundException("Unable to locate Sandvisor.slnx repository root.");
     }
 
     [LibraryImport("ole32.dll")]

@@ -50,6 +50,7 @@
   "Complete.RemovedTitle": "Sandvisor 已移除",
   "Error.InstallTitle": "安装未能完成",
   "Error.UninstallTitle": "卸载未能完成",
+  "Error.PayloadUnavailable": "此 Sandvisor 安装程序副本不包含安装文件，请运行完整的 Sandvisor 安装包进行安装。",
   "Error.RollbackSucceededNote": "已自动回滚并恢复先前的 Sandvisor 安装状态。",
   "Error.RollbackPartialNote": "尝试自动回滚时遇到部分错误，请检查服务与安装目录状态。",
   "Prereq.Title.WindowsVersion": "Windows 11（64 位）",

@@ -17,6 +17,7 @@ public sealed partial class SetupViewModel : ObservableObject
     private readonly SetupOptions _options;
     private readonly InstalledVersionInfo _existingInstall;
     private readonly bool _launchedDirectlyInUninstallMode;
+    private readonly bool _payloadUnavailableErrorOnly;
     private readonly IHostPrerequisiteProbe? _prerequisiteProbe;
     private HostPrerequisiteReport _prerequisites = null!;
     private string _lastCheckedVolumeRoot = string.Empty;
@@ -27,6 +28,15 @@ public sealed partial class SetupViewModel : ObservableObject
     }
 
     internal SetupViewModel(SetupOptions options, IHostPrerequisiteProbe? prerequisiteProbe)
+        : this(options, prerequisiteProbe, hasEmbeddedManifestOverride: null, existingInstallOverride: null)
+    {
+    }
+
+    internal SetupViewModel(
+        SetupOptions options,
+        IHostPrerequisiteProbe? prerequisiteProbe,
+        bool? hasEmbeddedManifestOverride,
+        InstalledVersionInfo? existingInstallOverride)
     {
         _options = options;
         _prerequisiteProbe = prerequisiteProbe;
@@ -45,8 +55,13 @@ public sealed partial class SetupViewModel : ObservableObject
 
         App.ApplyLocaleFontFamily(Loc.CurrentLanguageCode);
 
-        _existingInstall = InstallerEngine.DetectExistingInstallation();
-        _launchedDirectlyInUninstallMode = options.Uninstall;
+        _existingInstall = existingInstallOverride ?? InstallerEngine.DetectExistingInstallation();
+        bool hasEmbeddedManifest = hasEmbeddedManifestOverride ?? InstallerEngine.HasEmbeddedManifest();
+        bool isPayloadFreeLaunch = hasEmbeddedManifest
+            && !options.SfxStaged
+            && string.IsNullOrWhiteSpace(options.PayloadDirectory);
+        _launchedDirectlyInUninstallMode = options.Uninstall || (isPayloadFreeLaunch && _existingInstall.IsInstalled);
+        _payloadUnavailableErrorOnly = !options.Uninstall && isPayloadFreeLaunch && !_existingInstall.IsInstalled;
 
         RequiredPrerequisiteItems = new ObservableCollection<PrerequisiteItemViewModel>();
         RecommendedPrerequisiteItems = new ObservableCollection<PrerequisiteItemViewModel>();
@@ -64,7 +79,20 @@ public sealed partial class SetupViewModel : ObservableObject
         PurgeUserData = options.PurgeData;
 
         OperationMode = DetermineInitialOperationMode();
-        CurrentScreen = options.Uninstall ? SetupScreen.UninstallConfirm : SetupScreen.Ready;
+        if (_launchedDirectlyInUninstallMode)
+        {
+            CurrentScreen = SetupScreen.UninstallConfirm;
+        }
+        else if (_payloadUnavailableErrorOnly)
+        {
+            ErrorMessage = Loc.ErrorPayloadUnavailable;
+            CurrentScreen = SetupScreen.Error;
+        }
+        else
+        {
+            CurrentScreen = SetupScreen.Ready;
+        }
+
         CurrentStep = SetupStep.ValidatingPayload;
 
         InitializeTheme(options.InitialTheme);
@@ -148,6 +176,8 @@ public sealed partial class SetupViewModel : ObservableObject
     public bool IsAlreadyInstalled => _existingInstall.IsInstalled;
 
     public bool CanReturnFromUninstall => !_launchedDirectlyInUninstallMode;
+
+    public bool CanRetryFromError => !_payloadUnavailableErrorOnly;
 
     public bool CanInstall => _prerequisites.CanInstallGui;
 
@@ -289,7 +319,8 @@ public sealed partial class SetupViewModel : ObservableObject
             PayloadDirectory: _options.PayloadDirectory,
             CreateDesktopShortcut: CreateShortcuts && !_options.NoDesktopShortcut,
             EnableAutoStart: !_options.NoAutoStart,
-            PersistMachineWideContextMenuOptOut: !InstallContextMenu);
+            PersistMachineWideContextMenuOptOut: !InstallContextMenu,
+            SfxStaged: _options.SfxStaged);
 
         var progress = new Progress<SetupProgress>(report =>
         {
@@ -336,6 +367,12 @@ public sealed partial class SetupViewModel : ObservableObject
         if (_launchedDirectlyInUninstallMode)
         {
             CurrentScreen = SetupScreen.UninstallConfirm;
+            return;
+        }
+
+        if (_payloadUnavailableErrorOnly)
+        {
+            CurrentScreen = SetupScreen.Error;
             return;
         }
 
@@ -496,7 +533,7 @@ public sealed partial class SetupViewModel : ObservableObject
 
     private SetupOperationMode DetermineInitialOperationMode()
     {
-        if (_options.Uninstall)
+        if (_launchedDirectlyInUninstallMode)
         {
             return SetupOperationMode.Uninstall;
         }
@@ -589,5 +626,10 @@ public sealed partial class SetupViewModel : ObservableObject
         OnPropertyChanged(nameof(ProgressStepText));
         OnPropertyChanged(nameof(CompleteHeadline));
         OnPropertyChanged(nameof(ErrorHeadline));
+
+        if (_payloadUnavailableErrorOnly)
+        {
+            ErrorMessage = Loc.ErrorPayloadUnavailable;
+        }
     }
 }

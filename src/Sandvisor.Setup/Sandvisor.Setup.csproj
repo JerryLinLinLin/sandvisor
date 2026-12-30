@@ -3,6 +3,9 @@
     <OutputType>WinExe</OutputType>
     <PublishAot>true</PublishAot>
     <IsAotCompatible>true</IsAotCompatible>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetricsSupport>false</MetricsSupport>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <EnableAvaloniaXamlCompilation>true</EnableAvaloniaXamlCompilation>
@@ -28,10 +31,7 @@
     <AvaloniaResource Include="Assets\sandvisor.ico" />
   </ItemGroup>
 
-  <ItemGroup Condition="'$(PayloadZipPath)' != '' And Exists('$(PayloadZipPath)')">
-    <EmbeddedResource Include="$(PayloadZipPath)" LogicalName="Sandvisor.Setup.payload.zip" />
-  </ItemGroup>
-  <ItemGroup Condition="('$(PayloadZipPath)' == '' Or !Exists('$(PayloadZipPath)')) And Exists('payload.zip')">
-    <EmbeddedResource Include="payload.zip" LogicalName="Sandvisor.Setup.payload.zip" />
+  <ItemGroup Condition="'$(PayloadManifestPath)' != '' And Exists('$(PayloadManifestPath)')">
+    <EmbeddedResource Include="$(PayloadManifestPath)" LogicalName="Sandvisor.Setup.manifest.sha256" />
   </ItemGroup>
 </Project>

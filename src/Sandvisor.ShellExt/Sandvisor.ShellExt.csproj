@@ -4,6 +4,9 @@
     <PublishAot>true</PublishAot>
     <NativeLib>Shared</NativeLib>
     <IsAotCompatible>true</IsAotCompatible>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetricsSupport>false</MetricsSupport>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Sandvisor.ShellExt</RootNamespace>
   </PropertyGroup>

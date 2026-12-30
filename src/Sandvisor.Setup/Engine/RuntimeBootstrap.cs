@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Sandvisor.Core.Interop;
@@ -26,60 +25,153 @@ public static class RuntimeBootstrap
 
     public static void EnsureAvaloniaNativeLibrariesLoaded()
     {
-        using Stream? payloadStream = typeof(RuntimeBootstrap).Assembly
-            .GetManifestResourceStream(InstallerEngine.EmbeddedPayloadResourceName);
+        using Stream? manifestStream = typeof(RuntimeBootstrap).Assembly
+            .GetManifestResourceStream(InstallerEngine.EmbeddedManifestResourceName);
 
         _ = BootstrapAvaloniaNativeLibraries(
-            payloadStream,
+            manifestStream,
             AppContext.BaseDirectory,
             baseTempDirectory: null,
             loadLibraries: true);
     }
 
-    internal static bool ShouldUseAdjacentLibraries(bool hasEmbeddedPayload, bool allAdjacentPresent)
+    internal static bool ShouldUseAdjacentLibraries(
+        bool hasEmbeddedManifest,
+        bool allAdjacentPresent,
+        bool isAdjacentDirectoryProtected)
     {
-        return !hasEmbeddedPayload && allAdjacentPresent;
+        if (!allAdjacentPresent)
+        {
+            return false;
+        }
+
+        return !hasEmbeddedManifest || isAdjacentDirectoryProtected;
     }
 
     internal static string? BootstrapAvaloniaNativeLibraries(
-        Stream? payloadStream,
+        Stream? manifestStream,
         string adjacentDirectory,
         string? baseTempDirectory = null,
-        bool loadLibraries = true)
+        bool loadLibraries = true,
+        bool? treatAdjacentAsProtectedOverride = null)
     {
-        bool hasEmbeddedPayload = payloadStream is not null;
-        bool allAdjacent = !hasEmbeddedPayload && AreAllAdjacentLibrariesPresent(adjacentDirectory);
-        if (ShouldUseAdjacentLibraries(hasEmbeddedPayload, allAdjacent) || !hasEmbeddedPayload)
+        bool hasEmbeddedManifest = manifestStream is not null;
+        if (!hasEmbeddedManifest)
         {
+            // Local dev / xUnit test build without embedded manifest: use adjacent DLLs directly.
             return null;
         }
 
+        IReadOnlyDictionary<string, byte[]> manifestEntries = PayloadManifestParser.Parse(manifestStream!);
+        var expectedHashes = new (string DllName, byte[] ExpectedSha256)[s_avaloniaNativeLibraries.Length];
+        for (int i = 0; i < s_avaloniaNativeLibraries.Length; i++)
+        {
+            string dllName = s_avaloniaNativeLibraries[i];
+            if (!manifestEntries.TryGetValue(dllName, out byte[]? expectedSha256))
+            {
+                throw new InvalidDataException(
+                    $"Embedded payload manifest is missing required Avalonia native library '{dllName}'.");
+            }
+
+            expectedHashes[i] = (dllName, expectedSha256);
+        }
+
+        if (string.IsNullOrWhiteSpace(adjacentDirectory))
+        {
+            throw new DirectoryNotFoundException("Unable to determine adjacent runtime directory.");
+        }
+
+        string fullAdjacentDir = Path.GetFullPath(adjacentDirectory);
+        if (!Directory.Exists(fullAdjacentDir) || DirectoryAclHelper.IsDirectoryReparsePoint(fullAdjacentDir))
+        {
+            throw new UnauthorizedAccessException(
+                $"Adjacent runtime directory '{fullAdjacentDir}' is missing or is a reparse point.");
+        }
+
+        bool isProtected = treatAdjacentAsProtectedOverride
+            ?? DirectoryAclHelper.IsDirectoryProtectedFromNonAdminWrites(
+                fullAdjacentDir,
+                requireAdminOnlyRead: false);
+
+        if (isProtected)
+        {
+            // Fast path: directory is protected from non-admin writes (e.g., %WINDIR%\Temp\Sandvisor-Sfx-*,
+            // %WINDIR%\Temp\Sandvisor-Uninstall-*, or C:\Program Files\Sandvisor). Verify every DLL against
+            // its signed embedded SHA-256 BEFORE registering the directory or loading any native module.
+            var verifiedPaths = new string[expectedHashes.Length];
+            for (int i = 0; i < expectedHashes.Length; i++)
+            {
+                string dllPath = Path.Combine(fullAdjacentDir, expectedHashes[i].DllName);
+                if (!File.Exists(dllPath))
+                {
+                    throw new FileNotFoundException(
+                        $"Required Avalonia native library '{expectedHashes[i].DllName}' was not found alongside Setup.",
+                        dllPath);
+                }
+
+                VerifyFileSha256(dllPath, expectedHashes[i].ExpectedSha256);
+                verifiedPaths[i] = dllPath;
+            }
+
+            if (loadLibraries)
+            {
+                _ = ProcessHardening.TryAddDllDirectory(fullAdjacentDir);
+                for (int i = 0; i < verifiedPaths.Length; i++)
+                {
+                    _ = NativeLibrary.TryLoad(verifiedPaths[i], out _);
+                }
+            }
+
+            return null;
+        }
+
+        // Fallback path: Setup was launched from a user-writable or untrusted directory (e.g., Downloads\ or
+        // C:\ProgramData). Never add adjacentDirectory to the DLL search path; copy each non-reparse DLL into a
+        // hardened Admin+SYSTEM temp directory and enforce exact embedded-manifest SHA-256 match before loading.
         string runtimeDir = DirectoryAclHelper.CreateSecureAdminTempDirectory(RuntimeTempPrefix, baseTempDirectory);
         if (loadLibraries)
         {
             RegisterRuntimeDirectoryForCleanup(runtimeDir);
         }
 
-        var extractedLibraries = new List<(string Path, byte[] ExpectedSha256)>(s_avaloniaNativeLibraries.Length);
-
+        var stagedLibraries = new (string Path, byte[] ExpectedSha256)[expectedHashes.Length];
         try
         {
-            using (var archive = new ZipArchive(payloadStream!, ZipArchiveMode.Read, leaveOpen: false))
+            for (int i = 0; i < expectedHashes.Length; i++)
             {
-                for (int i = 0; i < s_avaloniaNativeLibraries.Length; i++)
+                (string dllName, byte[] expectedSha256) = expectedHashes[i];
+                string sourcePath = Path.Combine(fullAdjacentDir, dllName);
+                if (!File.Exists(sourcePath))
                 {
-                    string dllName = s_avaloniaNativeLibraries[i];
-                    ZipArchiveEntry? entry = FindArchiveEntry(archive, dllName);
-                    if (entry is null)
-                    {
-                        continue;
-                    }
-
-                    string destinationPath = Path.Combine(runtimeDir, dllName);
-                    using Stream entryStream = entry.Open();
-                    byte[] expectedSha256 = ExtractStreamWithSha256(entryStream, destinationPath);
-                    extractedLibraries.Add((destinationPath, expectedSha256));
+                    throw new FileNotFoundException(
+                        $"Required Avalonia native library '{dllName}' was not found alongside Setup.",
+                        sourcePath);
                 }
+
+                if ((File.GetAttributes(sourcePath) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new InvalidDataException($"Refusing to copy reparse point '{sourcePath}'.");
+                }
+
+                string destinationPath = Path.Combine(runtimeDir, dllName);
+                byte[] copiedSha256;
+                using (var sourceStream = new FileStream(
+                    sourcePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read))
+                {
+                    copiedSha256 = ExtractStreamWithSha256(sourceStream, destinationPath);
+                }
+
+                if (!CryptographicOperations.FixedTimeEquals(copiedSha256, expectedSha256))
+                {
+                    throw new InvalidDataException(
+                        $"SHA-256 verification failed for '{dllName}' "
+                        + $"(expected {Convert.ToHexStringLower(expectedSha256)}, got {Convert.ToHexStringLower(copiedSha256)}).");
+                }
+
+                stagedLibraries[i] = (destinationPath, expectedSha256);
             }
 
             if (loadLibraries)
@@ -87,9 +179,9 @@ public static class RuntimeBootstrap
                 _ = ProcessHardening.TryAddDllDirectory(runtimeDir);
             }
 
-            for (int i = 0; i < extractedLibraries.Count; i++)
+            for (int i = 0; i < stagedLibraries.Length; i++)
             {
-                (string dllPath, byte[] expectedSha256) = extractedLibraries[i];
+                (string dllPath, byte[] expectedSha256) = stagedLibraries[i];
                 VerifyFileSha256(dllPath, expectedSha256);
                 if (loadLibraries)
                 {
@@ -113,30 +205,12 @@ public static class RuntimeBootstrap
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    // Best-effort cleanup when extraction/verification fails in non-loading mode.
+                    // Best-effort cleanup when staging/verification fails in non-loading mode.
                 }
             }
 
             throw;
         }
-    }
-
-    private static bool AreAllAdjacentLibrariesPresent(string baseDirectory)
-    {
-        if (string.IsNullOrWhiteSpace(baseDirectory))
-        {
-            return false;
-        }
-
-        for (int i = 0; i < s_avaloniaNativeLibraries.Length; i++)
-        {
-            if (!File.Exists(Path.Combine(baseDirectory, s_avaloniaNativeLibraries[i])))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     public static byte[] ExtractStreamWithSha256(Stream sourceStream, string destinationPath)
@@ -285,19 +359,5 @@ public static class RuntimeBootstrap
     private static void OnProcessExit(object? sender, EventArgs e)
     {
         CleanupRuntimeDirectory();
-    }
-
-    private static ZipArchiveEntry? FindArchiveEntry(ZipArchive archive, string fileName)
-    {
-        for (int i = 0; i < archive.Entries.Count; i++)
-        {
-            ZipArchiveEntry entry = archive.Entries[i];
-            if (string.Equals(entry.Name, fileName, StringComparison.OrdinalIgnoreCase))
-            {
-                return entry;
-            }
-        }
-
-        return null;
     }
 }
