@@ -1,7 +1,7 @@
 {
   "version": 3,
   "packId": "kill-chains",
-  "name": "Multi-Stage Kill Chains",
+  "name": "Multi-Step Attack Chains",
   "description": "High-precision multi-step sequences and cross-process activity graphs linking credential theft, ransomware, injection, mining, lateral spread, and backdoor workflows.",
   "lists": {
     "userDocFolders": [
@@ -243,7 +243,7 @@
       "title": "Chromium browser credential read followed by DPAPI decryption",
       "description": "A non-owning process read Chrome, Brave, or Opera credential stores and invoked DPAPI/CNG decryption within sixty seconds.",
       "group": "SV.Chain.Stealer.BrowserHook",
-      "groupTitle": "Browser credential theft kill chain (Hook-corroborated)",
+      "groupTitle": "Browser credential theft and exfiltration",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -325,7 +325,7 @@
       "title": "Chromium credential theft chain: read, DPAPI decryption, and exfiltration",
       "description": "A non-owning process read Chrome, Brave, or Opera credentials, decrypted them with DPAPI, and sent data over the network.",
       "group": "SV.Chain.Stealer.BrowserHook",
-      "groupTitle": "Browser credential theft kill chain (Hook-corroborated)",
+      "groupTitle": "Browser credential theft and exfiltration",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -448,7 +448,7 @@
       "title": "Microsoft Edge credential read followed by DPAPI decryption",
       "description": "A non-Edge process read Edge Login Data, Local State, or Cookies and invoked DPAPI/CNG decryption within sixty seconds.",
       "group": "SV.Chain.Stealer.BrowserHook",
-      "groupTitle": "Browser credential theft kill chain (Hook-corroborated)",
+      "groupTitle": "Browser credential theft and exfiltration",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -530,7 +530,7 @@
       "title": "Microsoft Edge credential theft chain: read, DPAPI decryption, and exfiltration",
       "description": "A non-Edge process read Edge credentials, decrypted them with DPAPI, and transmitted data over the network.",
       "group": "SV.Chain.Stealer.BrowserHook",
-      "groupTitle": "Browser credential theft kill chain (Hook-corroborated)",
+      "groupTitle": "Browser credential theft and exfiltration",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -653,7 +653,7 @@
       "title": "Firefox credential store read followed by NSS decryption or network exfiltration",
       "description": "A non-Firefox process read Firefox logins.json or key4.db and invoked PK11_Decrypt or outbound network APIs within sixty seconds.",
       "group": "SV.Chain.Stealer.BrowserHook",
-      "groupTitle": "Browser credential theft kill chain (Hook-corroborated)",
+      "groupTitle": "Browser credential theft and exfiltration",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -737,9 +737,9 @@
     {
       "id": "SV.Chain.Stealer.ChromiumAbeThenExfil",
       "title": "Chromium App-Bound Encryption bypass followed by outbound exfiltration",
-      "description": "A process triggered a Chromium ABE decryption signal and transmitted data externally within two minutes.",
+      "description": "A program tried to decrypt credentials protected by Chromium App-Bound Encryption (ABE) and sent data externally within two minutes.",
       "group": "SV.Chain.Stealer.BrowserHook",
-      "groupTitle": "Browser credential theft kill chain (Hook-corroborated)",
+      "groupTitle": "Browser credential theft and exfiltration",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -818,10 +818,10 @@
     },
     {
       "id": "SV.Chain.Stealer.EtwBrowserCredExfil",
-      "title": "ETW-only browser credential read followed by external network connection",
-      "description": "A non-owning process read Chrome, Edge, Brave, Opera, or Firefox credential files and established an external network connection within 120 seconds without requiring API hooks.",
+      "title": "Non-owner read browser credentials, then connected externally",
+      "description": "A program other than the browser read its password or cookie files and connected to an external network within two minutes.",
       "group": "SV.Chain.Stealer.BrowserEtw",
-      "groupTitle": "Credential or wallet theft kill chain (ETW-only corroborated)",
+      "groupTitle": "Credential, wallet, and session token theft",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -846,7 +846,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate desktop utilities do not read another browser's password store, crypto wallet, or chat token database and immediately open external connections or stage Temp archives.",
-      "maliciousContext": "Pure kernel ETW kill chain catching infostealers (including Go/Rust/direct-syscall stealers) that read sensitive stores and exfiltrate or archive them without user-mode hooks.",
+      "maliciousContext": "Infostealers read browser passwords, wallets, or chat tokens, then archive them or send them out.",
       "sequence": [
         {
           "event": "file.read",
@@ -892,10 +892,10 @@
     },
     {
       "id": "SV.Chain.Stealer.EtwBrowserCredArchive",
-      "title": "ETW-only browser credential read followed by archive staging",
-      "description": "A non-owning process read browser credential files and created a compressed archive in Temp or AppData within 120 seconds.",
+      "title": "Browser credentials read by another program, then archived",
+      "description": "A program other than the browser read its password or cookie files and created an archive in a user-writable folder within two minutes.",
       "group": "SV.Chain.Stealer.BrowserEtw",
-      "groupTitle": "Credential or wallet theft kill chain (ETW-only corroborated)",
+      "groupTitle": "Credential, wallet, and session token theft",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -920,7 +920,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate desktop utilities do not read another browser's password store, crypto wallet, or chat token database and immediately open external connections or stage Temp archives.",
-      "maliciousContext": "Pure kernel ETW kill chain catching infostealers (including Go/Rust/direct-syscall stealers) that read sensitive stores and exfiltrate or archive them without user-mode hooks.",
+      "maliciousContext": "Infostealers read browser passwords, wallets, or chat tokens, then archive them or send them out.",
       "sequence": [
         {
           "event": "file.read",
@@ -961,10 +961,10 @@
     },
     {
       "id": "SV.Chain.Stealer.EtwWalletExfil",
-      "title": "ETW-only cryptocurrency wallet read followed by external network connection",
-      "description": "A process read desktop cryptocurrency wallet files and connected to an external network host within 120 seconds.",
+      "title": "Cryptocurrency wallet read, then external network access",
+      "description": "A program read desktop cryptocurrency wallet files and connected to an external network within two minutes.",
       "group": "SV.Chain.Stealer.BrowserEtw",
-      "groupTitle": "Credential or wallet theft kill chain (ETW-only corroborated)",
+      "groupTitle": "Credential, wallet, and session token theft",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -989,7 +989,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate desktop utilities do not read another browser's password store, crypto wallet, or chat token database and immediately open external connections or stage Temp archives.",
-      "maliciousContext": "Pure kernel ETW kill chain catching infostealers (including Go/Rust/direct-syscall stealers) that read sensitive stores and exfiltrate or archive them without user-mode hooks.",
+      "maliciousContext": "Infostealers read browser passwords, wallets, or chat tokens, then archive them or send them out.",
       "sequence": [
         {
           "event": "file.read",
@@ -1036,10 +1036,10 @@
     },
     {
       "id": "SV.Chain.Stealer.EtwChatTokenExfil",
-      "title": "ETW-only chat application token read followed by external network connection",
-      "description": "A non-owning process read Discord or Telegram session token files and established an external connection within 120 seconds.",
+      "title": "Chat app session tokens read, then external network access",
+      "description": "A program other than Discord or Telegram read their saved sign-in tokens and connected to an external network within two minutes.",
       "group": "SV.Chain.Stealer.BrowserEtw",
-      "groupTitle": "Credential or wallet theft kill chain (ETW-only corroborated)",
+      "groupTitle": "Credential, wallet, and session token theft",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1064,7 +1064,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate desktop utilities do not read another browser's password store, crypto wallet, or chat token database and immediately open external connections or stage Temp archives.",
-      "maliciousContext": "Pure kernel ETW kill chain catching infostealers (including Go/Rust/direct-syscall stealers) that read sensitive stores and exfiltrate or archive them without user-mode hooks.",
+      "maliciousContext": "Infostealers read browser passwords, wallets, or chat tokens, then archive them or send them out.",
       "sequence": [
         {
           "event": "file.read",
@@ -1285,8 +1285,8 @@
     },
     {
       "id": "SV.Chain.Stealer.DiscordTokenApiExfil",
-      "title": "Discord token store read followed by outbound API send",
-      "description": "A non-Discord process read Discord Local Storage leveldb files and invoked outbound HTTP or socket send APIs within sixty seconds.",
+      "title": "Discord tokens read by another program, then data sent",
+      "description": "A program other than Discord read the saved Discord sign-in tokens and sent data through an HTTP or socket call within sixty seconds.",
       "group": "SV.Chain.Stealer.VaultExfil",
       "groupTitle": "Credential vault, private key, and token exfiltration chains",
       "severity": "malicious",
@@ -1991,8 +1991,8 @@
     },
     {
       "id": "SV.Chain.Creds.LsassMiniDumpWrite",
-      "title": "LSASS memory dump API followed by dump file written to disk",
-      "description": "A process called MiniDumpWriteDump or NtReadVirtualMemory against LSASS and wrote a dump artifact to Temp or Public within thirty seconds.",
+      "title": "LSASS memory read or dumped, then a file written",
+      "description": "A program read LSASS memory through MiniDumpWriteDump or NtReadVirtualMemory and wrote a file to a temporary or Public folder within thirty seconds.",
       "group": "SV.Chain.Creds.LsassKill",
       "groupTitle": "LSASS and SAM hive dump kill chains",
       "severity": "malicious",
@@ -2043,8 +2043,8 @@
     },
     {
       "id": "SV.Chain.Creds.LsassDumpWithEvasion",
-      "title": "Defense tampering signal followed by LSASS process access or dump",
-      "description": "A process triggered an AMSI, ETW, hook, or instrumentation tamper signal and accessed LSASS memory within sixty seconds.",
+      "title": "Security tampering, then LSASS memory accessed or dumped",
+      "description": "A program tampered with AMSI, ETW, or the sandbox monitor and tried to access or dump LSASS memory within sixty seconds.",
       "group": "SV.Chain.Creds.LsassKill",
       "groupTitle": "LSASS and SAM hive dump kill chains",
       "severity": "malicious",
@@ -2186,8 +2186,8 @@
     },
     {
       "id": "SV.Chain.Creds.EtwProcessAccessLsassDump",
-      "title": "ETW LSASS process access followed by dump file write",
-      "description": "Kernel ETW observed high-privilege access targeting lsass.exe followed by a .dmp or Temp file write within thirty seconds.",
+      "title": "LSASS accessed, then a dump file written",
+      "description": "A program opened the LSASS process with access to read its memory and, within thirty seconds, wrote a dump file or a file in a temporary or Public folder.",
       "group": "SV.Chain.Creds.LsassKill",
       "groupTitle": "LSASS and SAM hive dump kill chains",
       "severity": "malicious",
@@ -2658,8 +2658,8 @@
     },
     {
       "id": "SV.Chain.Ransomware.CryptoApiThenDocRename",
-      "title": "Non-system encryption API followed by five extension-changing user document renames",
-      "description": "A non-system process invoked BCryptEncrypt or CryptEncrypt and then renamed five distinct user documents to new extensions within two minutes.",
+      "title": "Data encrypted, then extensions of 5 user documents changed",
+      "description": "A non-system process encrypted data through BCryptEncrypt or CryptEncrypt and changed the extensions of five user documents within two minutes.",
       "group": "SV.Chain.Ransomware.Kill",
       "groupTitle": "Ransomware encryption and recovery-destruction kill chains",
       "severity": "malicious",
@@ -3048,8 +3048,8 @@
     },
     {
       "id": "SV.Chain.Ransomware.CryptoApiThenDocDelete",
-      "title": "Non-system encryption API followed by five user document deletions",
-      "description": "A non-system process called BCryptEncrypt/CryptEncrypt and deleted five distinct user documents within two minutes (encrypt-copy-delete pattern).",
+      "title": "Data encrypted, then 5 user documents deleted",
+      "description": "A non-system process encrypted data through BCryptEncrypt or CryptEncrypt and deleted five user documents within two minutes. Ransomware often writes an encrypted copy and then deletes the original.",
       "group": "SV.Chain.Ransomware.Kill",
       "groupTitle": "Ransomware encryption and recovery-destruction kill chains",
       "severity": "malicious",
@@ -3174,7 +3174,7 @@
     },
     {
       "id": "SV.Chain.Ransomware.NoteAndToolLockout",
-      "title": "Ransom note drop correlated with Task Manager or Registry Editor lockout",
+      "title": "Ransom note dropped and Task Manager or Registry Editor disabled",
       "description": "A process dropped a ransom note in user folders and disabled Task Manager, Registry Editor, or desktop settings within two minutes.",
       "group": "SV.Chain.Ransomware.Soft",
       "groupTitle": "Secondary ransomware file-unlocking and lockout chains",
@@ -3498,8 +3498,8 @@
     },
     {
       "id": "SV.Chain.Inject.HollowingChain",
-      "title": "Process hollowing API sequence: create, unmap or remote PE inject, and resume",
-      "description": "A process created a child process, unmapped a section or injected a remote PE image, and resumed the remote thread within sixty seconds.",
+      "title": "Process started, its content replaced, then resumed (hollowing)",
+      "description": "A program started a process, removed its original program image or wrote another program into it, then resumed it through NtResumeThread or NtAlertResumeThread.",
       "group": "SV.Chain.Inject.Kill",
       "groupTitle": "Fileless and remote process injection kill chains",
       "severity": "malicious",
@@ -3574,8 +3574,8 @@
     },
     {
       "id": "SV.Chain.Inject.DirectSyscallRemoteWrite",
-      "title": "Direct or indirect syscall bypass followed by remote memory injection",
-      "description": "A process executed a direct or indirect syscall bypass and performed remote memory write or section mapping within sixty seconds.",
+      "title": "Direct or indirect syscall, then remote memory injection",
+      "description": "A program made direct, indirect, or disguised system calls and, within sixty seconds, wrote to another process's memory or mapped a section into it.",
       "group": "SV.Chain.Inject.Kill",
       "groupTitle": "Fileless and remote process injection kill chains",
       "severity": "malicious",
@@ -3654,7 +3654,7 @@
     {
       "id": "SV.Chain.Inject.PoolPartyChain",
       "title": "Remote memory write followed by PoolParty thread pool injection",
-      "description": "A process wrote memory into a remote process and triggered a PoolParty remote thread pool injection signal within sixty seconds.",
+      "description": "A program wrote to another process's memory and, within sixty seconds, injected code through a thread pool (PoolParty).",
       "group": "SV.Chain.Inject.Kill",
       "groupTitle": "Fileless and remote process injection kill chains",
       "severity": "malicious",
@@ -3812,8 +3812,8 @@
     },
     {
       "id": "SV.Chain.Inject.EtwThreadContextHijack",
-      "title": "ETW remote process access followed by remote thread context modification",
-      "description": "Kernel ETW observed high-privilege remote process access followed by remote thread context modification within thirty seconds.",
+      "title": "Another process opened, then a thread context changed",
+      "description": "A program opened another process with access to write its memory and changed a thread context within thirty seconds, which can redirect the code that process runs.",
       "group": "SV.Chain.Inject.Stage",
       "groupTitle": "Staged script-to-executable drop and bypass chains",
       "severity": "suspicious",
@@ -3867,7 +3867,7 @@
     },
     {
       "id": "SV.Chain.Inject.AmsiPatchThenScriptExec",
-      "title": "AMSI tamper signal followed by script or CLR execution",
+      "title": "AMSI tampering followed by script or CLR execution",
       "description": "A process tampered with AMSI and executed in-memory scripts, PowerShell blocks, or CLR assemblies within sixty seconds.",
       "group": "SV.Chain.Inject.Stage",
       "groupTitle": "Staged script-to-executable drop and bypass chains",
@@ -4047,8 +4047,8 @@
     },
     {
       "id": "SV.Chain.Inject.UrlDownloadDropExec",
-      "title": "URLDownloadToFile drop followed immediately by child execution",
-      "description": "A process downloaded a payload via URLDownloadToFile and spawned an executable from Temp, AppData, or Public within two minutes.",
+      "title": "File downloaded, then a new process started right away",
+      "description": "A program downloaded a file through URLDownloadToFile and, within two minutes, a program in a user-writable folder was started.",
       "group": "SV.Chain.Inject.Stage",
       "groupTitle": "Staged script-to-executable drop and bypass chains",
       "severity": "suspicious",
@@ -4155,8 +4155,8 @@
     },
     {
       "id": "SV.Chain.Inject.EtwBypassThenDotNet",
-      "title": "ETW patching followed by in-memory .NET assembly load",
-      "description": "A process patched ETW tracing and loaded an in-memory .NET assembly within sixty seconds.",
+      "title": "ETW logging disabled or patched, then .NET loaded from memory",
+      "description": "A program turned off or patched ETW event logging and loaded a .NET assembly from memory within sixty seconds.",
       "group": "SV.Chain.Inject.Stage",
       "groupTitle": "Staged script-to-executable drop and bypass chains",
       "severity": "suspicious",
@@ -4921,7 +4921,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
-      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "maliciousContext": "Scripts that drop and run files, register tasks from Temp, or side-load DLLs are suspicious, but installers can do the same.",
       "activityGraph": {
         "identity": "path",
         "actions": [
@@ -5017,7 +5017,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
-      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "maliciousContext": "Scripts that drop and run files, register tasks from Temp, or side-load DLLs are suspicious, but installers can do the same.",
       "sequence": [
         {
           "event": "process.start",
@@ -5171,7 +5171,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
-      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "maliciousContext": "Scripts that drop and run files, register tasks from Temp, or side-load DLLs are suspicious, but installers can do the same.",
       "sequence": [
         {
           "event": "process.start",
@@ -5251,7 +5251,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
-      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "maliciousContext": "Scripts that drop and run files, register tasks from Temp, or side-load DLLs are suspicious, but installers can do the same.",
       "sequence": [
         {
           "event": "file.write",
@@ -5330,7 +5330,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
-      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "maliciousContext": "Scripts that drop and run files, register tasks from Temp, or side-load DLLs are suspicious, but installers can do the same.",
       "sequence": [
         {
           "event": "file.create",
@@ -5406,7 +5406,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
-      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "maliciousContext": "Scripts that drop and run files, register tasks from Temp, or side-load DLLs are suspicious, but installers can do the same.",
       "sequence": [
         {
           "event": "module.load",
@@ -5470,7 +5470,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
-      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "maliciousContext": "Scripts that drop and run files, register tasks from Temp, or side-load DLLs are suspicious, but installers can do the same.",
       "sequence": [
         {
           "event": "file.write",
@@ -7401,7 +7401,7 @@
     },
     {
       "id": "SV.Chain.Miner.StratumPortHighCpu",
-      "title": "External Stratum pool connection correlated with sustained high CPU",
+      "title": "External Stratum pool connection with sustained high CPU use",
       "description": "A process connected to an external Stratum mining port and sustained >= 70% CPU utilization within three minutes.",
       "group": "SV.Chain.Miner.Kill",
       "groupTitle": "Cryptocurrency mining kill chains",
@@ -7458,7 +7458,7 @@
     },
     {
       "id": "SV.Chain.Miner.StratumRpcHighCpu",
-      "title": "Stratum JSON-RPC socket send correlated with sustained high CPU",
+      "title": "Stratum mining messages sent with sustained high CPU use",
       "description": "A process sent Stratum JSON-RPC mining messages and sustained >= 70% CPU utilization within three minutes.",
       "group": "SV.Chain.Miner.Kill",
       "groupTitle": "Cryptocurrency mining kill chains",
@@ -7958,7 +7958,7 @@
     },
     {
       "id": "SV.Chain.Worm.WmiLateralSmbCopy",
-      "title": "WMI remote execution correlated with SMB administrative file copy",
+      "title": "WMI remote execution with file copy to an SMB admin share",
       "description": "A process performed WMI lateral execution and copied a payload onto a remote SMB administrative share within three minutes.",
       "group": "SV.Chain.Worm.LateralKill",
       "groupTitle": "SMB, WMI, and credential-driven lateral movement chains",
@@ -8473,8 +8473,8 @@
     },
     {
       "id": "SV.Chain.Backdoor.EtwPatchThenPersist",
-      "title": "ETW or hook tampering followed by persistence installation",
-      "description": "A process triggered an ETW or hook tampering signal and installed registry, service, or task persistence within two minutes.",
+      "title": "ETW or sandbox monitor tampering, then persistence installed",
+      "description": "A program tampered with ETW or the sandbox monitor and, within two minutes, added a registry autostart entry, a service, or a scheduled task.",
       "group": "SV.Chain.Backdoor.Kill",
       "groupTitle": "Backdoor, reverse shell, and defense-evasion C2 chains",
       "severity": "malicious",
@@ -8606,8 +8606,8 @@
     },
     {
       "id": "SV.Chain.Backdoor.GoExecThenTlsC2",
-      "title": "Go runtime shell/LOLBin command execution correlated with Go TLS or HTTP transport",
-      "description": "A Go binary invoked cmd/PowerShell/LOLBins via os/exec.(*Cmd).Start and communicated via Go TLS or HTTP within two minutes.",
+      "title": "Go program ran system commands, then used the network",
+      "description": "A Go program ran a command shell or a built-in system tool and communicated over TLS, HTTP, or another network connection within two minutes.",
       "group": "SV.Chain.Dropper.Workflow",
       "groupTitle": "Document, browser, archive, and LNK malware delivery chains",
       "severity": "malicious",

@@ -1,8 +1,8 @@
 {
   "version": 3,
   "packId": "host-integrity",
-  "name": "Host-Verified Integrity & Diff",
-  "description": "Host-authoritative WFP/VPN isolation alerts, GuestAgent tamper checks, unmapped memory PE captures, offline VHDX/registry diffs, and Authenticode anomalies.",
+  "name": "Host Integrity Checks",
+  "description": "Network isolation breaches, sandbox monitor tampering, hidden programs in memory, damage to user and system files, planted autostart entries, and digital signature problems.",
   "lists": {
     "userDocFolders": [
       "?:\\Users\\*\\Desktop\\**\\*",
@@ -126,10 +126,10 @@
   "rules": [
     {
       "id": "SV.Host.Network.TelemetryMismatch",
-      "title": "Host-verified network telemetry mismatch outside guest",
-      "description": "Host network inspection observed outbound traffic that was missing from or inconsistent with guest ETW network telemetry.",
+      "title": "Unreported network connection inside the sandbox",
+      "description": "Some outbound traffic from the sandbox is missing from, or does not match, the network activity recorded inside it. A program may be hiding its connections.",
       "group": "SV.Host.Network.Breach",
-      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "groupTitle": "Network isolation bypass and hidden network activity",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -153,8 +153,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "benignContext": "Legitimate programs do not hide their network connections, contact cloud metadata addresses, or keep connecting to blocked addresses.",
+      "maliciousContext": "Malware may try to bypass network isolation, probe the local network, or hide its connections.",
       "coversHostSignal": [
         "HostNetworkMismatch",
         "UnreportedGuestConnection",
@@ -171,10 +171,10 @@
     },
     {
       "id": "SV.Host.Network.WfpIsolationBreach",
-      "title": "Host-verified WFP isolation breach or covert exfiltration attempt",
-      "description": "Host WFP enforcement intercepted a covert exfiltration channel, DNS tunneling attempt, or isolation breach blocked at the host boundary.",
+      "title": "Attempt to break network isolation or send data covertly",
+      "description": "A program in the sandbox tried to break network isolation or to send data out covertly, for example through a DNS tunnel. The connection was blocked.",
       "group": "SV.Host.Network.Breach",
-      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "groupTitle": "Network isolation bypass and hidden network activity",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -205,8 +205,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "benignContext": "Legitimate programs do not hide their network connections, contact cloud metadata addresses, or keep connecting to blocked addresses.",
+      "maliciousContext": "Malware may try to bypass network isolation, probe the local network, or hide its connections.",
       "coversHostSignal": [
         "DnsTunnelingBlocked",
         "HostNetworkMismatchTampering",
@@ -227,10 +227,10 @@
     },
     {
       "id": "SV.Host.Network.ImdsMetadataProbe",
-      "title": "Host-verified cloud IMDS metadata endpoint probe (169.254.169.254)",
-      "description": "Host network monitoring detected a connection attempt toward link-local cloud instance metadata address 169.254.169.254.",
+      "title": "Attempt to reach the cloud metadata address (169.254.169.254)",
+      "description": "A program tried to connect to 169.254.169.254, the address where cloud servers provide instance information and access credentials.",
       "group": "SV.Host.Network.Breach",
-      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "groupTitle": "Network isolation bypass and hidden network activity",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -261,8 +261,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "benignContext": "Legitimate programs do not hide their network connections, contact cloud metadata addresses, or keep connecting to blocked addresses.",
+      "maliciousContext": "Malware may try to bypass network isolation, probe the local network, or hide its connections.",
       "event": "network.observe",
       "where": {
         "trustLevel": "HostVerified",
@@ -271,10 +271,10 @@
     },
     {
       "id": "SV.Host.Network.WfpLanScanBurst",
-      "title": "Host-verified WFP blocked lateral LAN scan across five internal hosts",
-      "description": "Host WFP firewall blocked connection attempts across five or more distinct RFC1918 internal hosts on lateral ports within sixty seconds.",
+      "title": "Scan of local network computers blocked",
+      "description": "Programs in the sandbox tried to connect to port 135, 139, 445, or 3389 on at least five local network computers within sixty seconds. The connections were blocked.",
       "group": "SV.Host.Network.Breach",
-      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "groupTitle": "Network isolation bypass and hidden network activity",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -298,8 +298,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "benignContext": "Legitimate programs do not hide their network connections, contact cloud metadata addresses, or keep connecting to blocked addresses.",
+      "maliciousContext": "Malware may try to bypass network isolation, probe the local network, or hide its connections.",
       "event": "network.observe",
       "where": {
         "all": [
@@ -331,10 +331,10 @@
     },
     {
       "id": "SV.Host.Network.UnattributedGuestEgress",
-      "title": "Host-verified external egress unattributed by sandbox telemetry",
-      "description": "Host VPN/WFP bridge observed external network connections that carried no matching guest process attribution.",
+      "title": "External connections with no known source program",
+      "description": "Connections to at least three external addresses within sixty seconds could not be matched to any program in the sandbox. A program may be hiding its connections.",
       "group": "SV.Host.Network.Breach",
-      "groupTitle": "Host-verified network isolation and telemetry breach",
+      "groupTitle": "Network isolation bypass and hidden network activity",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -358,8 +358,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "benignContext": "Legitimate programs do not hide their network connections, contact cloud metadata addresses, or keep connecting to blocked addresses.",
+      "maliciousContext": "Malware may try to bypass network isolation, probe the local network, or hide its connections.",
       "event": "network.observe",
       "where": {
         "trustLevel": "HostVerified",
@@ -372,10 +372,10 @@
     },
     {
       "id": "SV.Host.Agent.BinaryTampered",
-      "title": "Host-verified tampering of GuestAgent or hook DLL binary",
-      "description": "Host-side integrity checking confirmed modification or corruption of the GuestAgent or injected hook DLL binary.",
+      "title": "Sandbox monitor program files tampered with",
+      "description": "An executable or DLL of the monitor inside the sandbox was modified or damaged.",
       "group": "SV.Host.Agent.Tamper",
-      "groupTitle": "Host-verified monitoring agent tamper",
+      "groupTitle": "Sandbox monitor tampering",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -406,8 +406,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
-      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "benignContext": "Legitimate software does not modify, stop, or damage the programs, services, or data of the sandbox monitor.",
+      "maliciousContext": "Malware may break the sandbox monitor so that its later activity is not recorded.",
       "coversHostSignal": [
         "GuestAgentBinaryModified",
         "GuestAgentDiskTampered",
@@ -424,10 +424,10 @@
     },
     {
       "id": "SV.Host.Agent.ServiceTampered",
-      "title": "Host-verified GuestAgent service tampering or heartbeat loss",
-      "description": "Host supervisor detected unauthorized modification of the GuestAgent service or unexpected telemetry heartbeat termination.",
+      "title": "Sandbox monitor service tampered with or not responding",
+      "description": "The settings of the monitor service inside the sandbox were changed without permission, or the service unexpectedly stopped responding.",
       "group": "SV.Host.Agent.Tamper",
-      "groupTitle": "Host-verified monitoring agent tamper",
+      "groupTitle": "Sandbox monitor tampering",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -450,8 +450,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
-      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "benignContext": "Legitimate software does not modify, stop, or damage the programs, services, or data of the sandbox monitor.",
+      "maliciousContext": "Malware may break the sandbox monitor so that its later activity is not recorded.",
       "coversHostSignal": [
         "GuestAgentHeartbeatLost",
         "GuestAgentServiceTampered"
@@ -466,10 +466,10 @@
     },
     {
       "id": "SV.Host.Agent.HookChannelTampered",
-      "title": "Host-verified API hook ring buffer or transport corruption",
-      "description": "Host telemetry ingestion detected tampering or protocol corruption on the user-mode API hook ring channel.",
+      "title": "Sandbox monitor data channel damaged",
+      "description": "The channel that the sandbox monitor uses to keep or send activity records was tampered with or damaged.",
       "group": "SV.Host.Agent.Tamper",
-      "groupTitle": "Host-verified monitoring agent tamper",
+      "groupTitle": "Sandbox monitor tampering",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -500,8 +500,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
-      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "benignContext": "Legitimate software does not modify, stop, or damage the programs, services, or data of the sandbox monitor.",
+      "maliciousContext": "Malware may break the sandbox monitor so that its later activity is not recorded.",
       "coversHostSignal": [
         "HookChannelHijacked",
         "HookRingCorrupted"
@@ -516,10 +516,10 @@
     },
     {
       "id": "SV.Host.Agent.EtwWatchdogTamper",
-      "title": "Host-verified guest ETW tracing session stopped or tampered",
-      "description": "Host watchdog confirmed that a critical kernel ETW telemetry session inside the guest was forcibly stopped or altered.",
+      "title": "Kernel ETW session used by the monitor was forcibly stopped",
+      "description": "A kernel ETW session that the sandbox monitor depends on was forcibly stopped or altered, so some later activity may not be recorded.",
       "group": "SV.Host.Agent.Tamper",
-      "groupTitle": "Host-verified monitoring agent tamper",
+      "groupTitle": "Sandbox monitor tampering",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -542,8 +542,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
-      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "benignContext": "Legitimate software does not modify, stop, or damage the programs, services, or data of the sandbox monitor.",
+      "maliciousContext": "Malware may break the sandbox monitor so that its later activity is not recorded.",
       "coversHostSignal": [
         "EtwSessionStopped",
         "HostEtwWatchdogTamper"
@@ -558,10 +558,10 @@
     },
     {
       "id": "SV.Host.Agent.SilentArtifactMismatch",
-      "title": "Host-verified offline disk artifacts missing from live telemetry",
-      "description": "Offline VHDX disk diff discovered dropped executables, scripts, or persistence files that were never reported by live guest telemetry.",
+      "title": "Unreported program, script, or startup file on disk",
+      "description": "New executables, scripts, or startup files are on the disk, but nothing recorded their creation while the sandbox was running. A program may be avoiding monitoring.",
       "group": "SV.Host.Agent.Tamper",
-      "groupTitle": "Host-verified monitoring agent tamper",
+      "groupTitle": "Sandbox monitor tampering",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -592,8 +592,8 @@
       "hardCeiling": 30,
       "isRedline": true,
       "isLowConfidenceNoise": false,
-      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
-      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "benignContext": "Legitimate software does not modify, stop, or damage the programs, services, or data of the sandbox monitor.",
+      "maliciousContext": "Malware may break the sandbox monitor so that its later activity is not recorded.",
       "coversHostSignal": [
         "SilentArtifactMismatchTampering"
       ],
@@ -604,10 +604,10 @@
     },
     {
       "id": "SV.Host.Memory.UnmappedPePayload",
-      "title": "Host-verified unmapped PE image extracted from guest memory",
-      "description": "Host memory capture extracted a reflective or unbacked PE executable from guest process memory.",
+      "title": "Program in memory with no matching file on disk",
+      "description": "A process holds an executable program (PE) in its memory that has no matching file on disk. This is common in malware that runs only in memory.",
       "group": "SV.Host.Memory.Payload",
-      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "groupTitle": "Hidden programs and malicious code in memory",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -632,7 +632,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
-      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "maliciousContext": "Malware may run only in memory, or replace the content of a normal process, to avoid leaving files on disk.",
       "coversHostSignal": [
         "HostUnmappedPeDetected",
         "PeMemoryUnmapperMaliciousPayload",
@@ -649,10 +649,10 @@
     },
     {
       "id": "SV.Host.Memory.Tier2DirectSyscallOrPeb",
-      "title": "Host static disassembly confirmed direct syscall or PEB walk in memory payload",
-      "description": "Host Tier-2 disassembly of a memory-captured payload detected direct syscall stubs or PEB loader walking instructions.",
+      "title": "In-memory payload makes direct syscalls or looks up modules",
+      "description": "Suspicious code in memory makes system calls directly instead of through system DLLs, or walks the PEB to find loaded system modules on its own.",
       "group": "SV.Host.Memory.Payload",
-      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "groupTitle": "Hidden programs and malicious code in memory",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -677,7 +677,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
-      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "maliciousContext": "Malware may run only in memory, or replace the content of a normal process, to avoid leaving files on disk.",
       "coversHostSignal": [
         "ShellcodeStaticPrimitives"
       ],
@@ -696,10 +696,10 @@
     },
     {
       "id": "SV.Host.Memory.Tier2ApiHashOrXorLoop",
-      "title": "Host static disassembly confirmed API-hash or XOR decryption loop in memory payload",
-      "description": "Host Tier-2 disassembly identified classic shellcode API-hashing, non-zero XOR decode loops, or stack strings in a memory capture.",
+      "title": "In-memory payload hides the functions it uses or its own content",
+      "description": "Suspicious code in memory replaces function names with hashes (API hashing), decodes itself with XOR, or builds strings piece by piece to avoid being recognized.",
       "group": "SV.Host.Memory.Payload",
-      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "groupTitle": "Hidden programs and malicious code in memory",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -724,7 +724,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
-      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "maliciousContext": "Malware may run only in memory, or replace the content of a normal process, to avoid leaving files on disk.",
       "coversHostSignal": [
         "ShellcodeStaticPrimitives"
       ],
@@ -744,10 +744,10 @@
     },
     {
       "id": "SV.Host.Memory.HollowedImageMismatch",
-      "title": "Host-verified hollowed process image section mismatch",
-      "description": "Host memory inspection verified that a running process image in memory diverged from its on-disk PE section contents.",
+      "title": "Running program differs from its file on disk (hollowing)",
+      "description": "The code a process runs in memory does not match its program file on disk, so its original content may have been replaced.",
       "group": "SV.Host.Memory.Payload",
-      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "groupTitle": "Hidden programs and malicious code in memory",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -771,7 +771,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
-      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "maliciousContext": "Malware may run only in memory, or replace the content of a normal process, to avoid leaving files on disk.",
       "coversHostSignal": [
         "HostImageSectionMismatch",
         "ProcessHollowingVerified"
@@ -786,10 +786,10 @@
     },
     {
       "id": "SV.Host.Memory.AmsiOrEtwBypassScript",
-      "title": "Host static inspection confirmed AMSI or ETW bypass payload in captured script",
-      "description": "Host static analysis of a captured AMSI or memory script buffer confirmed explicit AMSI/ETW neutralization logic.",
+      "title": "Script in memory contains AMSI or ETW bypass code",
+      "description": "A script held in memory contains code that turns off or bypasses AMSI or ETW to avoid security checks and activity logging.",
       "group": "SV.Host.Memory.Payload",
-      "groupTitle": "Host-verified unmapped memory payload and static primitives",
+      "groupTitle": "Hidden programs and malicious code in memory",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -822,7 +822,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard compiled applications execute from file-backed signed images rather than unmapped executable PE regions containing syscall or API-hashing stubs.",
-      "maliciousContext": "Host-side inspection confirmed reflective PE payloads, hollowed images, or shellcode with high-specificity evasion primitives in guest memory.",
+      "maliciousContext": "Malware may run only in memory, or replace the content of a normal process, to avoid leaving files on disk.",
       "coversHostSignal": [
         "MemoryAmsiScriptAnalysis"
       ],
@@ -837,10 +837,10 @@
     },
     {
       "id": "SV.Host.Disk.HighEntropyBurst",
-      "title": "Host-verified offline disk diff detected high-entropy user file burst",
-      "description": "Offline VHDX diff detected at least ten modified or created non-compressed user files with Shannon entropy >= 7.5.",
+      "title": "Many user files appear to have been encrypted",
+      "description": "At least ten user files that are not in a compressed format now look like random data (entropy of 7.5 or higher), which matches encryption by ransomware.",
       "group": "SV.Host.Disk.Ransomware",
-      "groupTitle": "Host-verified offline disk ransomware diff",
+      "groupTitle": "User files encrypted, damaged, or deleted in bulk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -864,7 +864,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
-      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "maliciousContext": "Ransomware encrypts, damages, or deletes user files in bulk and leaves ransom notes.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -917,10 +917,10 @@
     },
     {
       "id": "SV.Host.Disk.DocumentHeaderLostBurst",
-      "title": "Host-verified offline disk diff detected five destroyed document headers",
-      "description": "Offline VHDX diff confirmed five or more modified user documents lost their original magic file headers.",
+      "title": "File headers of several user documents destroyed",
+      "description": "At least five user documents lost their original file header after being modified and may no longer open.",
       "group": "SV.Host.Disk.Ransomware",
-      "groupTitle": "Host-verified offline disk ransomware diff",
+      "groupTitle": "User files encrypted, damaged, or deleted in bulk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -944,7 +944,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
-      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "maliciousContext": "Ransomware encrypts, damages, or deletes user files in bulk and leaves ransom notes.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -979,10 +979,10 @@
     },
     {
       "id": "SV.Host.Disk.MassDocDeletionDiff",
-      "title": "Host-verified offline disk diff confirmed mass user document deletion",
-      "description": "Offline VHDX diff confirmed at least twenty distinct user documents were deleted from user profile directories.",
+      "title": "Many user documents deleted",
+      "description": "At least twenty documents were deleted from user folders.",
       "group": "SV.Host.Disk.Ransomware",
-      "groupTitle": "Host-verified offline disk ransomware diff",
+      "groupTitle": "User files encrypted, damaged, or deleted in bulk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1007,7 +1007,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
-      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "maliciousContext": "Ransomware encrypts, damages, or deletes user files in bulk and leaves ransom notes.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -1039,10 +1039,10 @@
     },
     {
       "id": "SV.Host.Disk.RansomNoteOfflineDiff",
-      "title": "Host-verified offline disk diff found ransom notes across multiple folders",
-      "description": "Offline VHDX diff found recovery or decryption instruction files dropped across three or more distinct user directories.",
+      "title": "Ransom notes in several folders",
+      "description": "Files that look like ransom notes, which usually explain how to decrypt files or pay, appeared in at least three user folders.",
       "group": "SV.Host.Disk.Ransomware",
-      "groupTitle": "Host-verified offline disk ransomware diff",
+      "groupTitle": "User files encrypted, damaged, or deleted in bulk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1066,7 +1066,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Routine document editing does not simultaneously destroy file headers, maximize entropy across many user documents, or scatter ransom notes.",
-      "maliciousContext": "Offline VHDX comparison outside the guest verified bulk encryption, header destruction, mass deletion, or ransom note drops that cannot be forged by guest malware.",
+      "maliciousContext": "Ransomware encrypts, damages, or deletes user files in bulk and leaves ransom notes.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -1115,10 +1115,10 @@
     },
     {
       "id": "SV.Host.Disk.SystemBinaryTamper",
-      "title": "Host-verified offline disk diff detected Windows system binary tampering",
-      "description": "Offline VHDX diff found an unsigned or invalidly signed executable or DLL written under System32 or SysWOW64.",
+      "title": "Program file added or changed in a Windows system folder",
+      "description": "An executable, DLL, or driver without a valid Microsoft signature was added or changed in System32 or SysWOW64, or an accessibility program such as sethc.exe was replaced.",
       "group": "SV.Host.Disk.SystemTamper",
-      "groupTitle": "Host-verified offline system binary and disguised PE diff",
+      "groupTitle": "System file tampering and disguised program files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1143,7 +1143,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Windows updates replace system binaries with valid Microsoft signatures and newer versions; benign data files do not conceal MZ/PE headers.",
-      "maliciousContext": "Offline VHDX inspection detected unsigned System32 tampering, security-patch version downgrades, or PE executables disguised with document/image extensions.",
+      "maliciousContext": "Malware may replace system files, bring back older vulnerable versions, or disguise programs as documents and images.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -1246,10 +1246,10 @@
     },
     {
       "id": "SV.Host.Disk.SystemVersionDowngrade",
-      "title": "Host-verified offline disk diff detected System32 file version downgrade",
-      "description": "Offline VHDX diff found a Windows system binary replaced with an older FileVersion, consistent with downgrade attacks.",
+      "title": "Windows system file replaced with an older version",
+      "description": "A system file in System32 or SysWOW64 was replaced with an older version. Attackers do this to bring back vulnerabilities that were already fixed.",
       "group": "SV.Host.Disk.SystemTamper",
-      "groupTitle": "Host-verified offline system binary and disguised PE diff",
+      "groupTitle": "System file tampering and disguised program files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1282,7 +1282,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Windows updates replace system binaries with valid Microsoft signatures and newer versions; benign data files do not conceal MZ/PE headers.",
-      "maliciousContext": "Offline VHDX inspection detected unsigned System32 tampering, security-patch version downgrades, or PE executables disguised with document/image extensions.",
+      "maliciousContext": "Malware may replace system files, bring back older vulnerable versions, or disguise programs as documents and images.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -1309,10 +1309,10 @@
     },
     {
       "id": "SV.Host.Disk.DisguisedPeHeader",
-      "title": "Host-verified offline disk diff found PE executable disguised as non-executable file",
-      "description": "Offline VHDX scan confirmed a newly created or modified file with a document, image, or text extension actually contains a valid MZ/PE executable header.",
+      "title": "Program file disguised as a document, image, media, or text file",
+      "description": "A new or changed file has a document, image, media, or text extension, but its content is actually an executable program (PE).",
       "group": "SV.Host.Disk.SystemTamper",
-      "groupTitle": "Host-verified offline system binary and disguised PE diff",
+      "groupTitle": "System file tampering and disguised program files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1336,7 +1336,7 @@
       "isRedline": true,
       "isLowConfidenceNoise": false,
       "benignContext": "Windows updates replace system binaries with valid Microsoft signatures and newer versions; benign data files do not conceal MZ/PE headers.",
-      "maliciousContext": "Offline VHDX inspection detected unsigned System32 tampering, security-patch version downgrades, or PE executables disguised with document/image extensions.",
+      "maliciousContext": "Malware may replace system files, bring back older vulnerable versions, or disguise programs as documents and images.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -1368,10 +1368,10 @@
     },
     {
       "id": "SV.Host.Disk.PersistenceRegistryHijack",
-      "title": "Host-verified offline registry diff uncovered high-risk persistence hijack",
-      "description": "Offline Windows registry hive comparison uncovered high-risk IFEO, Winlogon, LSA, AppInit_DLLs, or SafeBoot persistence changes.",
+      "title": "High-risk autostart registry keys changed",
+      "description": "Registry keys for IFEO, Winlogon, LSA, AppInit_DLLs, or Safe Mode were changed. They can make a program run automatically with Windows or with other programs.",
       "group": "SV.Host.Disk.Persistence",
-      "groupTitle": "Host-verified offline persistence artifacts",
+      "groupTitle": "Autostart entries and drivers planted on disk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1396,7 +1396,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
-      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "maliciousContext": "Malware may use startup entries, services, tasks, or drivers to keep running after a restart.",
       "event": "disk.registry",
       "where": {
         "all": [
@@ -1467,10 +1467,10 @@
     },
     {
       "id": "SV.Host.Disk.UnsignedDriverDrop",
-      "title": "Host-verified offline disk diff found unsigned kernel driver drop",
-      "description": "Offline VHDX diff found a new unsigned .sys kernel driver staged under Windows\\System32\\drivers.",
+      "title": "Unsigned driver placed in the system drivers folder",
+      "description": "A kernel driver (.sys) without a valid signature was added or changed in Windows\\System32\\drivers.",
       "group": "SV.Host.Disk.Persistence",
-      "groupTitle": "Host-verified offline persistence artifacts",
+      "groupTitle": "Autostart entries and drivers planted on disk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1503,7 +1503,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
-      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "maliciousContext": "Malware may use startup entries, services, tasks, or drivers to keep running after a restart.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -1535,10 +1535,10 @@
     },
     {
       "id": "SV.Host.Disk.TaskOrStartupImplant",
-      "title": "Host-verified offline disk diff found Startup script or Task Scheduler implant",
-      "description": "Offline VHDX diff found an unsigned executable or script placed in a Startup folder or new Task Scheduler store entry.",
+      "title": "Suspicious item added to Startup or scheduled tasks",
+      "description": "An unsigned program or script appeared in a Startup folder, or a scheduled task was added or changed. These run automatically at startup, at sign-in, or at a set time.",
       "group": "SV.Host.Disk.Persistence",
-      "groupTitle": "Host-verified offline persistence artifacts",
+      "groupTitle": "Autostart entries and drivers planted on disk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1563,7 +1563,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
-      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "maliciousContext": "Malware may use startup entries, services, tasks, or drivers to keep running after a restart.",
       "event": "disk.file",
       "where": {
         "all": [
@@ -1652,10 +1652,10 @@
     },
     {
       "id": "SV.Host.Disk.OfflinePersistenceMismatch",
-      "title": "Host-verified offline registry persistence missing from live telemetry",
-      "description": "Offline Windows registry hive comparison uncovered persistence changes that were never observed by live guest ETW monitoring.",
+      "title": "Unreported change to autostart settings",
+      "description": "Autostart settings in the registry changed, but nothing recorded the change while the sandbox was running. A program may be avoiding monitoring.",
       "group": "SV.Host.Disk.Persistence",
-      "groupTitle": "Host-verified offline persistence artifacts",
+      "groupTitle": "Autostart entries and drivers planted on disk",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1679,7 +1679,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
-      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "maliciousContext": "Malware may use startup entries, services, tasks, or drivers to keep running after a restart.",
       "coversHostSignal": [
         "OfflinePersistenceMismatch"
       ],
@@ -1690,10 +1690,10 @@
     },
     {
       "id": "SV.Host.Signature.InvalidOrTampered",
-      "title": "Host-verified Authenticode signature hash mismatch or tampering",
-      "description": "Independent host Authenticode verification detected a running binary whose PE digest failed its embedded digital signature.",
+      "title": "Running program does not match its digital signature",
+      "description": "The file of a running program does not match its digital signature, which means it was changed after it was signed.",
       "group": "SV.Host.Signature.Anomaly",
-      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "groupTitle": "Program signature problems or replaced files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1717,7 +1717,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
-      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "maliciousContext": "Malware may modify signed files, replace files after launch, or use spoofed or revoked certificates.",
       "coversHostSignal": [
         "AuthenticodeHashMismatch",
         "SignatureTampered"
@@ -1732,10 +1732,10 @@
     },
     {
       "id": "SV.Host.Signature.LiveToctouSwap",
-      "title": "Host-verified live TOCTOU binary swap after launch",
-      "description": "Host verification detected that an executable image hash changed between initial execution and verification (TOCTOU replacement).",
+      "title": "Program file replaced after launch",
+      "description": "The file of a program was swapped for different content after the program started, so that the file being checked is not the one that is running.",
       "group": "SV.Host.Signature.Anomaly",
-      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "groupTitle": "Program signature problems or replaced files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1760,7 +1760,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
-      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "maliciousContext": "Malware may modify signed files, replace files after launch, or use spoofed or revoked certificates.",
       "coversHostSignal": [
         "ImageHashToctouMismatch",
         "LiveToctouBinarySwap"
@@ -1775,10 +1775,10 @@
     },
     {
       "id": "SV.Host.Signature.UntrustedRootSpoof",
-      "title": "Host-verified untrusted or self-signed certificate spoofing",
-      "description": "Host Authenticode verification flagged a binary signed by an untrusted root or self-signed spoofed publisher certificate.",
+      "title": "Program signed with an untrusted or spoofed certificate",
+      "description": "The program was signed with a certificate from an untrusted issuer, or with a self-signed certificate that imitates a known publisher.",
       "group": "SV.Host.Signature.Anomaly",
-      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "groupTitle": "Program signature problems or replaced files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1803,7 +1803,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
-      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "maliciousContext": "Malware may modify signed files, replace files after launch, or use spoofed or revoked certificates.",
       "coversHostSignal": [
         "SelfSignedSystemSpoof",
         "UntrustedRootSignature"
@@ -1818,10 +1818,10 @@
     },
     {
       "id": "SV.Host.Signature.CertificateRevoked",
-      "title": "Host-verified revoked code-signing certificate",
-      "description": "Host Authenticode verification confirmed a binary signed with a revoked or explicitly distrusted certificate.",
+      "title": "Program signed with a revoked certificate",
+      "description": "The code-signing certificate of the program was revoked or is explicitly distrusted.",
       "group": "SV.Host.Signature.Anomaly",
-      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "groupTitle": "Program signature problems or replaced files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1845,7 +1845,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
-      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "maliciousContext": "Malware may modify signed files, replace files after launch, or use spoofed or revoked certificates.",
       "coversHostSignal": [
         "CertificateRevoked",
         "SignatureRevoked"
@@ -1860,10 +1860,10 @@
     },
     {
       "id": "SV.Host.Signature.OfflineInvalidPe",
-      "title": "Host-verified offline disk diff found PE with invalid Authenticode signature",
-      "description": "Offline VHDX Authenticode scan identified a dropped or modified PE file carrying a corrupted or tampered Authenticode signature.",
+      "title": "New or changed program file has an invalid signature",
+      "description": "A new or changed program file carries a digital signature that is damaged, revoked, untrusted, or does not match the file.",
       "group": "SV.Host.Signature.Anomaly",
-      "groupTitle": "Host-verified Authenticode and TOCTOU signature anomalies",
+      "groupTitle": "Program signature problems or replaced files",
       "severity": "malicious",
       "enabled": true,
       "role": "observation",
@@ -1887,7 +1887,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legitimate signed software maintains an intact Authenticode digest from launch through execution and chains to a trusted certificate authority.",
-      "maliciousContext": "Host-side independent Authenticode verification detected tampered signatures, live TOCTOU binary swapping, untrusted root spoofing, or revoked certificates.",
+      "maliciousContext": "Malware may modify signed files, replace files after launch, or use spoofed or revoked certificates.",
       "event": "disk.file",
       "where": {
         "all": [

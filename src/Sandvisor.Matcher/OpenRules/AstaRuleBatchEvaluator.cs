@@ -298,7 +298,7 @@ public sealed class AstaRuleBatchEvaluator
             totalChecksUsed += Math.Max(0, before - Math.Max(0, remainingBudget));
         }
 
-        // Lane 4a: Benign Workload Profiles (always runs with its guaranteed reserved slice so heavy
+        // Lane 4a: Software Profiles (always runs with its guaranteed reserved slice so heavy
         // installers never shed their own benign profiles, plus any unused main budget when un-shed).
         if (guestEvents.Count > 0 && _benignProfileSlots.Length > 0)
         {
