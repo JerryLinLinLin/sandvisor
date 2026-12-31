@@ -2467,6 +2467,88 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public void RegistryChangesAndScriptsAreReportedForProcessesThatHaveJustEnded()
+    {
+        const int ToolPid = 900_941;
+        const ulong FirstKey = 0x0001_0000_0000_0210ul;
+        const ulong SecondKey = FirstKey + 8ul;
+        const ushort CreateKey = 1;
+        const ushort DeleteKey = 3;
+        const ushort SetValue = 5;
+        const ushort DeleteValue = 6;
+        const string RunKey = @"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        const string ToolKey = @"\REGISTRY\MACHINE\SOFTWARE\Contoso\Tool";
+        const string AgentKey = @"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\SysDispBroker112233";
+
+        foreach (bool isIdReusedByTrackedProcess in new[] { false, true })
+        {
+            using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+            collector.SetTelemetryEnabled(true);
+            collector.ConfigureReverseMonitoringIdentity(
+                serviceName: "SysDispBroker112233",
+                railTrackerPipeName: "nt.broker.1122334455",
+                agentDirectory: @"C:\ProgramData\Contoso\Agent",
+                guestVpnDirectory: null,
+                winFspInstallDirectory: null);
+            DateTimeOffset beforeStart = DateTimeOffset.UtcNow;
+
+            // A tool that ends at once: all it did is read after its stop, some of it after its ID went to another one.
+            Start(FirstKey, @"C:\Windows\System32\reg.exe", isTracked: true);
+            collector.RecordProcessStop(ToolPid, exitCode: 0, processStartKey: FirstKey);
+            Report(SetValue, FirstKey, EtwTestPayloads.SetValueKey(RunKey, "Updater", type: 1u, sizeBytes: 64u));
+            collector.HandlePowerShellScriptBlockEvent(
+                isCore: false,
+                eventId: 4104,
+                ToolPid,
+                FirstKey,
+                EtwTestPayloads.ScriptBlock("Get-Item example", "script-1"),
+                DateTimeOffset.UtcNow.ToFileTime());
+            Start(SecondKey, @"C:\Tools\other.exe", isIdReusedByTrackedProcess);
+            Report(CreateKey, FirstKey, EtwTestPayloads.OpenKey(ToolKey));
+            Report(DeleteValue, FirstKey, EtwTestPayloads.DeleteValueKey(RunKey, "Old"));
+            Report(DeleteKey, FirstKey, EtwTestPayloads.ChangeKey(ToolKey));
+            Report(SetValue, FirstKey, EtwTestPayloads.SetValueKey(AgentKey, "Start"));
+            Report(SetValue, SecondKey, EtwTestPayloads.SetValueKey(ToolKey, "Other"));
+
+            GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
+            Assert.Equal(
+                [("SetValue", "Updater"), ("CreateKey", null), ("DeleteValue", "Old"), ("DeleteKey", null), ("SetValue", "Start")],
+                batch.Registry.Where(static change => change.ProcessStartKey == FirstKey && change.ProcessName == "reg.exe")
+                    .Select(static change => (change.Action, change.ValueName)));
+            Assert.Equal(isIdReusedByTrackedProcess ? 6 : 5, batch.Registry.Count);
+            TelemetryScriptBlobEvent script = Assert.Single(batch.ScriptBlobs ?? []);
+            Assert.Equal((FirstKey, "reg.exe"), (script.ProcessStartKey, script.ProcessName));
+            TelemetrySecuritySignal signal = Assert.Single(
+                batch.SecuritySignals ?? [], static s => s.SignalCode == "AgentOrEtwRegistryTamperProbe");
+            Assert.Equal((FirstKey, "reg.exe"), (signal.ProcessStartKey, signal.ProcessName));
+            Assert.Null(batch.CategoryDropDelta);
+
+            // A change that cannot be told to be from either of them is counted as lost.
+            collector.RecordProcessStop(ToolPid, exitCode: 0, processStartKey: SecondKey);
+            Report(SetValue, 0ul, EtwTestPayloads.SetValueKey(ToolKey, "Lost"), beforeStart);
+            Assert.Equal(1L, collector.DrainOrGetSince(0).CategoryDropDelta?.RegistryDropped);
+
+            void Start(ulong startKey, string imagePath, bool isTracked)
+            {
+                if (isTracked)
+                {
+                    collector.RegisterTrackedRootProcess(ToolPid, imagePath, Path.GetFileName(imagePath));
+                }
+
+                collector.RecordProcessStart(
+                    ToolPid, parentProcessId: 0, imagePath, commandLine: null, processStartKey: startKey);
+            }
+
+            void Report(ushort eventId, ulong startKey, byte[] payload, DateTimeOffset? at = null)
+            {
+                Assert.True(collector.IsBulkEventWanted(ToolPid));
+                collector.HandleKernelRegistryEvent(
+                    eventId, ToolPid, startKey, pointerSize: 8, payload, (at ?? DateTimeOffset.UtcNow).ToFileTime());
+            }
+        }
+    }
+
+    [Fact]
     public void WrittenRegistryValuesAreReadBackOnlyWhereARuleLooksAtThem()
     {
         const int WriterPid = 900_945;

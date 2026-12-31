@@ -117,6 +117,16 @@ internal static class EtwTestPayloads
             writer.Write((ushort)0);
         });
 
+    // Microsoft-Windows-Kernel-Registry event 6 (DeleteValueKey): KeyObject, Status, KeyName, ValueName.
+    public static byte[] DeleteValueKey(string keyPath, string valueName) =>
+        Build(writer =>
+        {
+            writer.Write(0x1000ul);
+            writer.Write(0u);
+            WriteUnicodeZ(writer, keyPath);
+            WriteUnicodeZ(writer, valueName);
+        });
+
     // Microsoft-Windows-Kernel-Registry events 3 (DeleteKey) and 15 (SetSecurityKey): KeyObject, Status, KeyName.
     public static byte[] ChangeKey(string keyPath, uint status = 0u) =>
         Build(writer =>

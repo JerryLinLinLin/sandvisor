@@ -1306,11 +1306,7 @@ public sealed partial class KernelTelemetryCollector
 
         // Zero-allocation ~15 ns L1/L2 PID bitmap + excluded-PID pre-filter inside Bulk callback
         // rejects untracked OS chatter and excluded infra helpers (e.g. Defender PowerShell sync).
-        if (context.Kind == EtwSessionKind.Bulk
-            && (collector.IsExcludedProcessId(rawPidInt)
-                || (!collector._trackedPidBitmap.Contains(rawPidInt)
-                    && !(collector._endedProcesses.ContainsKey(rawPidInt)
-                        && record->EventHeader.ProviderId == s_kernelFileProviderId))))
+        if (context.Kind == EtwSessionKind.Bulk && !collector.IsBulkEventWanted(rawPidInt))
         {
             return;
         }
@@ -1793,7 +1789,7 @@ public sealed partial class KernelTelemetryCollector
                     CacheFilePath(_fileObjects, fileObject, rawFileName);
                 }
 
-                if (isNoisyPrefix || !MayBeTrackedFileSource(headerPid))
+                if (isNoisyPrefix || !MayBeTrackedBulkSource(headerPid))
                 {
                     return;
                 }
@@ -1868,7 +1864,7 @@ public sealed partial class KernelTelemetryCollector
             case 15: // Read
             case 16: // Write
             {
-                if (!MayBeTrackedFileSource(headerPid))
+                if (!MayBeTrackedBulkSource(headerPid))
                 {
                     return;
                 }
@@ -1922,7 +1918,7 @@ public sealed partial class KernelTelemetryCollector
                     }
                 }
 
-                if (eventId == 16 && IsTrackedFileSource(headerPid, processStartKey))
+                if (eventId == 16 && IsTrackedBulkSource(headerPid, processStartKey))
                 {
                     InspectTierAFileProbe(headerPid, processStartKey, resolvedPath, rawTimestamp, createOptions: 0u, eventId: eventId, isMutation: true);
                 }
@@ -1987,7 +1983,7 @@ public sealed partial class KernelTelemetryCollector
                     _fileKeys.Remove(fileKey);
                 }
 
-                if (!MayBeTrackedFileSource(headerPid))
+                if (!MayBeTrackedBulkSource(headerPid))
                 {
                     return;
                 }
@@ -2026,7 +2022,7 @@ public sealed partial class KernelTelemetryCollector
                     }
                 }
 
-                bool isAttributed = IsTrackedFileSource(headerPid, processStartKey);
+                bool isAttributed = IsTrackedBulkSource(headerPid, processStartKey);
                 if (isAttributed && !string.IsNullOrWhiteSpace(resolvedPath))
                 {
                     InspectTierAFileProbe(headerPid, processStartKey, resolvedPath, rawTimestamp, createOptions: 0u, eventId: eventId, isMutation: true);
@@ -2103,7 +2099,7 @@ public sealed partial class KernelTelemetryCollector
 
                 if (eventId == 1
                     && disposition == RegCreatedNewKeyDisposition
-                    && isTrackedPid
+                    && MayBeTrackedBulkSource(headerPid)
                     && !string.IsNullOrEmpty(fullKeyPath))
                 {
                     RecordRegistryEvent(
@@ -2127,10 +2123,10 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                bool isTrackedPid = headerPid > 0 && !IsExcludedProcessId(headerPid) && _trackedPidSet.ContainsKey(headerPid);
+                bool isAttributed = MayBeTrackedBulkSource(headerPid) && IsTrackedBulkSource(headerPid, processStartKey);
                 if (status != 0)
                 {
-                    if (isTrackedPid)
+                    if (isAttributed)
                     {
                         _ = reader.TryReadUnicodeString(out string failedKeyName);
                         string failedResolvedKey = ResolveRegistryKeyPath(keyObject, failedKeyName);
@@ -2143,7 +2139,7 @@ public sealed partial class KernelTelemetryCollector
                     return;
                 }
 
-                if (!isTrackedPid)
+                if (!MayBeTrackedBulkSource(headerPid))
                 {
                     _registryKeyObjects.Remove(keyObject);
                     return;
@@ -2155,7 +2151,11 @@ public sealed partial class KernelTelemetryCollector
 
                 if (!string.IsNullOrEmpty(resolvedKey))
                 {
-                    InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 3, isMutation: true);
+                    if (isAttributed)
+                    {
+                        InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 3, isMutation: true);
+                    }
+
                     RecordRegistryEvent(
                         "DeleteKey",
                         resolvedKey,
@@ -2171,11 +2171,12 @@ public sealed partial class KernelTelemetryCollector
 
             case 5: // SetValueKey
             {
-                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
+                if (!MayBeTrackedBulkSource(headerPid))
                 {
                     return;
                 }
 
+                bool isAttributed = IsTrackedBulkSource(headerPid, processStartKey);
                 if (!reader.TryReadPointer(pointerSize, out ulong keyObject)
                     || !reader.TryReadUInt32(out uint status))
                 {
@@ -2190,7 +2191,7 @@ public sealed partial class KernelTelemetryCollector
                         ? parsedFailedKey
                         : string.Empty;
                     string failedResolvedKey = ResolveRegistryKeyPath(keyObject, failedKeyName);
-                    if (!string.IsNullOrEmpty(failedResolvedKey))
+                    if (isAttributed && !string.IsNullOrEmpty(failedResolvedKey))
                     {
                         InspectTierARegistryProbe(headerPid, processStartKey, failedResolvedKey, status, rawTimestamp, eventId: 5, isMutation: true);
                     }
@@ -2210,10 +2211,16 @@ public sealed partial class KernelTelemetryCollector
                 string resolvedKey = ResolveRegistryKeyPath(keyObject, keyName);
                 if (!string.IsNullOrEmpty(resolvedKey))
                 {
-                    string? valueData = ShouldReadWrittenRegistryValue(resolvedKey, valueName)
-                        ? ReadWrittenRegistryValue(resolvedKey, valueName, valueType, dataSize)
-                        : null;
-                    InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 5, isMutation: true);
+                    string? valueData = null;
+                    if (isAttributed)
+                    {
+                        InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 5, isMutation: true);
+                        if (ShouldReadWrittenRegistryValue(resolvedKey, valueName))
+                        {
+                            valueData = ReadWrittenRegistryValue(resolvedKey, valueName, valueType, dataSize);
+                        }
+                    }
+
                     RecordRegistryEvent(
                         "SetValue",
                         resolvedKey,
@@ -2230,11 +2237,12 @@ public sealed partial class KernelTelemetryCollector
 
             case 6: // DeleteValueKey
             {
-                if (headerPid <= 0 || IsExcludedProcessId(headerPid) || !_trackedPidSet.ContainsKey(headerPid))
+                if (!MayBeTrackedBulkSource(headerPid))
                 {
                     return;
                 }
 
+                bool isAttributed = IsTrackedBulkSource(headerPid, processStartKey);
                 if (!reader.TryReadPointer(pointerSize, out ulong keyObject)
                     || !reader.TryReadUInt32(out uint status))
                 {
@@ -2245,7 +2253,7 @@ public sealed partial class KernelTelemetryCollector
                 {
                     _ = reader.TryReadUnicodeString(out string failedKeyName);
                     string failedResolvedKey = ResolveRegistryKeyPath(keyObject, failedKeyName);
-                    if (!string.IsNullOrEmpty(failedResolvedKey))
+                    if (isAttributed && !string.IsNullOrEmpty(failedResolvedKey))
                     {
                         InspectTierARegistryProbe(headerPid, processStartKey, failedResolvedKey, status, rawTimestamp, eventId: 6, isMutation: true);
                     }
@@ -2259,7 +2267,11 @@ public sealed partial class KernelTelemetryCollector
                 string resolvedKey = ResolveRegistryKeyPath(keyObject, keyName);
                 if (!string.IsNullOrEmpty(resolvedKey))
                 {
-                    InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 6, isMutation: true);
+                    if (isAttributed)
+                    {
+                        InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 6, isMutation: true);
+                    }
+
                     RecordRegistryEvent(
                         "DeleteValue",
                         resolvedKey,
@@ -2275,9 +2287,8 @@ public sealed partial class KernelTelemetryCollector
 
             case 15: // SetSecurityKey: KeyObject (ptr), Status (4), KeyName
             {
-                if (headerPid > 0
-                    && !IsExcludedProcessId(headerPid)
-                    && _trackedPidSet.ContainsKey(headerPid)
+                if (MayBeTrackedBulkSource(headerPid)
+                    && IsTrackedBulkSource(headerPid, processStartKey)
                     && reader.TryReadPointer(pointerSize, out ulong keyObject)
                     && reader.TryReadUInt32(out uint status))
                 {

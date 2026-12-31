@@ -3356,7 +3356,7 @@ public sealed partial class KernelTelemetryCollector
         if (eventId != 4104
             || headerPid <= 4
             || IsExcludedProcessId(headerPid)
-            || (!_trackedPidSet.ContainsKey(headerPid) && !_trackedPidBitmap.Contains(headerPid)))
+            || (!IsTrackedBulkSource(headerPid, headerStartKey) && !_trackedPidBitmap.Contains(headerPid)))
         {
             return;
         }
@@ -3544,7 +3544,7 @@ public sealed partial class KernelTelemetryCollector
         if (eventId != 1101
             || headerPid <= 4
             || IsExcludedProcessId(headerPid)
-            || (!_trackedPidSet.ContainsKey(headerPid) && !_trackedPidBitmap.Contains(headerPid)))
+            || (!IsTrackedBulkSource(headerPid, headerStartKey) && !_trackedPidBitmap.Contains(headerPid)))
         {
             return;
         }
@@ -4888,7 +4888,7 @@ public sealed partial class KernelTelemetryCollector
 
         ReadOnlySpan<char> rawSpan = rawFileName.AsSpan().Trim();
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
-        string? processName = ResolveFileSourceName(processId, processStartKey);
+        string? processName = ResolveBulkSourceName(processId, processStartKey);
 
         // 1. Direct probe against randomized GuestRailTrackerPipeName or GuestAgentDirectory.
         string railPipe = Volatile.Read(ref _railTrackerPipeName);
@@ -5126,7 +5126,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
-        string? processName = ResolveProcessName(processId);
+        string? processName = ResolveBulkSourceName(processId, processStartKey);
         string agentService = Volatile.Read(ref _agentServiceName);
 
         if (!isMutation && eventId == 2)

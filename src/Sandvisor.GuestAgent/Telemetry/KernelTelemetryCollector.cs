@@ -1256,7 +1256,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         bool coalesce = false,
         ulong headerStartKey = 0)
     {
-        if (!IsTelemetryEnabled || !MayBeTrackedFileSource(processId) || string.IsNullOrWhiteSpace(rawPath))
+        if (!IsTelemetryEnabled || !MayBeTrackedBulkSource(processId) || string.IsNullOrWhiteSpace(rawPath))
         {
             return;
         }
@@ -1289,27 +1289,17 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             && char.IsAsciiLetter(normalizedPath[0])
             && normalizedPath[1] == ':';
 
-        string? processName = IsTrackedFileSource(processId, headerStartKey)
-            ? ResolveFileSourceName(processId, headerStartKey)
+        string? processName = IsTrackedBulkSource(processId, headerStartKey)
+            ? ResolveBulkSourceName(processId, headerStartKey)
             : null;
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending = 0;
         lock (_stateLock)
         {
-            ulong processStartKey = headerStartKey;
-            if (!TryFindEndedProcess(processId, headerStartKey, out EndedProcess ended)
-                && (!_trackedPidSet.ContainsKey(processId)
-                    || !TryResolveEventStartKeyLocked(processId, headerStartKey, out processStartKey)))
+            if (!TryResolveBulkSourceLocked(processId, headerStartKey, timestamp, out ulong processStartKey, out bool mayBeLost))
             {
-                // Start keys only grow. A higher one is a later process with the same ID, which is not tracked, and
-                // where a key is missing, the time tells the same. Anything else may be a change made by a tracked
-                // process that is known no longer.
-                if (!isRead
-                    && ended.EndedTimestamp != 0L
-                    && (headerStartKey == 0ul || ended.ProcessStartKey == 0ul
-                        ? timestamp <= ended.EndedAtUtc
-                        : headerStartKey < ended.ProcessStartKey))
+                if (!isRead && mayBeLost)
                 {
                     _fileMutationDroppedTotal++;
                 }
@@ -1389,11 +1379,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         ulong headerStartKey = 0,
         long dataSizeBytes = 0)
     {
-        if (!IsTelemetryEnabled
-            || processId <= 0
-            || IsExcludedProcessId(processId)
-            || !_trackedPidSet.ContainsKey(processId)
-            || string.IsNullOrWhiteSpace(rawKeyPath))
+        if (!IsTelemetryEnabled || !MayBeTrackedBulkSource(processId) || string.IsNullOrWhiteSpace(rawKeyPath))
         {
             return;
         }
@@ -1405,14 +1391,21 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         bool isPersistence = IsPersistenceRegistryPath(normalizedKey);
-        string? processName = ResolveProcessName(processId);
+        string? processName = IsTrackedBulkSource(processId, headerStartKey)
+            ? ResolveBulkSourceName(processId, headerStartKey)
+            : null;
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending = 0;
         lock (_stateLock)
         {
-            if (!TryResolveEventStartKeyLocked(processId, headerStartKey, out ulong processStartKey))
+            if (!TryResolveBulkSourceLocked(processId, headerStartKey, timestamp, out ulong processStartKey, out bool mayBeLost))
             {
+                if (mayBeLost)
+                {
+                    _registryDroppedTotal++;
+                }
+
                 return;
             }
 
@@ -1622,7 +1615,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             return;
         }
 
-        string? resolvedName = processName ?? (processId > 4 ? ResolveProcessName(processId) : null);
+        string? resolvedName = processName ?? (processId > 4 ? ResolveBulkSourceName(processId, headerStartKey) : null);
         lock (_stateLock)
         {
             ulong effectiveStartKey = headerStartKey;

@@ -2741,10 +2741,19 @@ public sealed partial class KernelTelemetryCollector
     }
 
     /// <summary>
-    /// Whether a file event has to be looked at. Processes start and stop in another event session, so the stop of a
-    /// process is often read before the last files it wrote.
+    /// The first check on each file, registry, and script event. A process that is only just starting passes here
+    /// before it is known to be tracked.
     /// </summary>
-    private bool MayBeTrackedFileSource(int processId) =>
+    internal bool IsBulkEventWanted(int processId) =>
+        !IsExcludedProcessId(processId)
+        && (_trackedPidBitmap.Contains(processId) || _endedProcesses.ContainsKey(processId));
+
+    /// <summary>
+    /// Whether a file, registry, or script event has to be looked at. Processes start and stop in another event
+    /// session, so the stop of a process is often read before the last things it did. A tool such as reg.exe is gone
+    /// before any of them arrives.
+    /// </summary>
+    private bool MayBeTrackedBulkSource(int processId) =>
         processId > 0
         && !IsExcludedProcessId(processId)
         && (_trackedPidSet.ContainsKey(processId) || _endedProcesses.ContainsKey(processId));
@@ -2753,15 +2762,44 @@ public sealed partial class KernelTelemetryCollector
     /// Whether that process is tracked, or was until it ended. By then another one may have its ID, so only the start
     /// key counts.
     /// </summary>
-    private bool IsTrackedFileSource(int processId, ulong processStartKey) =>
+    private bool IsTrackedBulkSource(int processId, ulong processStartKey) =>
         _trackedPidSet.ContainsKey(processId) || TryFindEndedProcess(processId, processStartKey, out _);
+
+    /// <summary>
+    /// Finds the start key for a change that a process made. When there is none, <paramref name="mayBeLost"/> says
+    /// whether the change may be one of a tracked process that is known no longer.
+    /// </summary>
+    private bool TryResolveBulkSourceLocked(
+        int processId,
+        ulong headerStartKey,
+        DateTimeOffset timestamp,
+        out ulong processStartKey,
+        out bool mayBeLost)
+    {
+        mayBeLost = false;
+        processStartKey = headerStartKey;
+        if (TryFindEndedProcess(processId, headerStartKey, out EndedProcess ended)
+            || (_trackedPidSet.ContainsKey(processId)
+                && TryResolveEventStartKeyLocked(processId, headerStartKey, out processStartKey)))
+        {
+            return true;
+        }
+
+        // Start keys only grow. A higher one is a later process with the same ID, which is not tracked, and where a
+        // key is missing, the time tells the same.
+        mayBeLost = ended.EndedTimestamp != 0L
+            && (headerStartKey == 0ul || ended.ProcessStartKey == 0ul
+                ? timestamp <= ended.EndedAtUtc
+                : headerStartKey < ended.ProcessStartKey);
+        return false;
+    }
 
     private bool TryFindEndedProcess(int processId, ulong processStartKey, out EndedProcess ended) =>
         _endedProcesses.TryGetValue(processId, out ended)
         && processStartKey != 0ul
         && ended.ProcessStartKey == processStartKey;
 
-    private string? ResolveFileSourceName(int processId, ulong processStartKey) =>
+    private string? ResolveBulkSourceName(int processId, ulong processStartKey) =>
         TryFindEndedProcess(processId, processStartKey, out EndedProcess ended)
             ? ended.Name
             : ResolveProcessName(processId);
@@ -3016,6 +3054,7 @@ public sealed partial class KernelTelemetryCollector
             // Nobody will know now whether that one still had something to report.
             _ = _endedProcesses.TryRemove(_endedProcesses.MinBy(static entry => entry.Value.EndedTimestamp));
             _fileMutationDroppedTotal++;
+            _registryDroppedTotal++;
         }
 
         ulong instanceKey = _activeInstanceKeyByPid.GetValueOrDefault(processId, processStartKey);
