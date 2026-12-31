@@ -4586,7 +4586,7 @@ __declspec(noinline) bool SvHookIsSandboxDowngradeToken(_In_opt_ HANDLE token) {
 
 typedef struct SvTokenRights {
   LUID logon_id;
-  uint64_t members;     // Hash of the user, the groups with their state, and the integrity label
+  uint64_t members;     // Hash of the user and groups with their states, and the integrity label
   uint64_t privileges;  // One bit for each privilege, also when it is switched off
 } SvTokenRights;
 
@@ -4610,7 +4610,9 @@ __declspec(noinline) static bool ReadTokenRights(_In_ HANDLE token, _Out_ SvToke
   if (!NT_SUCCESS(NtQueryInformationToken(token, TokenUser, buf, (ULONG)sizeof(buf), &ret_len))) {
     return false;
   }
-  out->members = HashSid(((const TOKEN_USER*)buf)->User.Sid);
+  const SID_AND_ATTRIBUTES* user = &((const TOKEN_USER*)buf)->User;
+  const uint64_t user_member[2] = {HashSid(user->Sid), user->Attributes};
+  out->members = SvFnv1a64(user_member, sizeof(user_member));
 
   if (!NT_SUCCESS(NtQueryInformationToken(token, TokenGroups, buf, (ULONG)sizeof(buf), &ret_len))) {
     return false;

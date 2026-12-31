@@ -9,6 +9,7 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
@@ -2240,6 +2241,12 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
     [InlineData("x86")]
     public async Task HookMarksThreadTokensThatGiveNothingTheProcessLacks(string arch)
     {
+        // The hook has room for about 30 groups and marks nothing for an account with more.
+        using (var account = WindowsIdentity.GetCurrent())
+        {
+            Assert.SkipWhen(account.Groups?.Count > 25, "This account is in too many groups.");
+        }
+
         HandleProbeRun run = await RunHandleProbeAsync(arch, "thread-tokens", TestContext.Current.CancellationToken);
         const string SetToken = "SetThreadToken";
         const string Impersonate = "ImpersonateLoggedOnUser";
