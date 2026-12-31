@@ -2525,6 +2525,107 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task LongTextsOfAProgramNeverMakeABatchTooLargeToSend()
+    {
+        const int WriterPid = 900_946;
+        const ulong WriterKey = 0x0001_0000_0000_0241ul;
+        const int Values = 1_000;
+        const int Files = 200;
+        const int Children = 200;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        collector.RegisterTrackedRootProcess(WriterPid, @"C:\Tools\writer.exe", "writer.exe");
+        collector.RecordProcessStart(
+            WriterPid, parentProcessId: 0, @"C:\Tools\writer.exe", commandLine: null, processStartKey: WriterKey);
+
+        // Characters that take three bytes each and that do not compress.
+        var random = new Random(1);
+        string Text(int length) => string.Create(length, random, static (span, source) =>
+        {
+            foreach (ref char character in span)
+            {
+                character = (char)source.Next(0x4E00, 0x9FFF);
+            }
+        });
+        for (int i = 0; i < Values; i++)
+        {
+            collector.RecordRegistryEvent(
+                "SetValue", @"HKCU\Software\Policies\Example", $"v{i}", Text(4_096), WriterPid, headerStartKey: WriterKey);
+        }
+
+        for (int i = 0; i < Files; i++)
+        {
+            collector.RecordFileEvent("Create", $@"C:\Data\{Text(30_000)}", WriterPid, headerStartKey: WriterKey);
+        }
+
+        for (int i = 1; i <= Children; i++)
+        {
+            collector.RecordProcessStart(
+                WriterPid + i, WriterPid, @"C:\Tools\child.exe", commandLine: Text(30_000), processStartKey: WriterKey + (ulong)i);
+        }
+
+        // What has to reach the host in spite of all that.
+        const string Tampering = "AgentOrEtwRegistryTamperProbe";
+        collector.HandleKernelRegistryEvent(
+            5,
+            WriterPid,
+            WriterKey,
+            pointerSize: 8,
+            EtwTestPayloads.SetValueKey(@"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\WMI\Autologger\Example", "Start"),
+            DateTimeOffset.UtcNow.ToFileTime());
+
+        GuestTelemetryBatch polled = collector.DrainOrGetSince(0);
+        using (var wire = new MemoryStream())
+        {
+            await IpcFraming.SendAsync(
+                wire,
+                new GuestControlResponse("poll", Success: true, Telemetry: polled),
+                SandvisorIpcJsonContext.Default.GuestControlResponse,
+                ct);
+        }
+
+        List<TelemetryRegistryEvent> registry = [];
+        List<TelemetryFileEvent> files = [];
+        List<string> signals = [];
+        int processes = 0;
+        long eventSequence = 0;
+        long signalSequence = 0;
+        long? processRevision = null;
+        while (collector.TryBuildStreamBatch(
+            eventSequence,
+            signalSequence,
+            processRevision,
+            criticalOnly: false,
+            agentInstanceId: null,
+            maxEventsPerFrame: 1_000,
+            out GuestTelemetryBatch? batch,
+            out TelemetryStreamBatchFlags flags,
+            out eventSequence,
+            out signalSequence,
+            out processRevision,
+            out _))
+        {
+            using var wire = new MemoryStream();
+            await TelemetryStreamProtocol.WriteFrameAsync(
+                wire, new TelemetryStreamFrame(TelemetryStreamFrameKind.Batch, flags, Batch: batch), ct);
+            wire.Position = 0;
+            GuestTelemetryBatch received = (await TelemetryStreamProtocol.ReadFrameAsync(wire, ct))!.Batch!;
+            registry.AddRange(received.Registry);
+            files.AddRange(received.Files);
+            processes = Math.Max(processes, received.Processes.Count);
+            signals.AddRange(received.SecuritySignals?.Select(static signal => signal.SignalCode) ?? []);
+            collector.AcknowledgeStreamEvents(eventSequence, signalSequence);
+        }
+
+        Assert.Equal(Enumerable.Range(0, Values).Select(static i => $"v{i}"), registry.Take(Values).Select(static written => written.ValueName));
+        Assert.All(registry.Take(Values), static written => Assert.Equal(4_096, written.ValueData!.Length));
+        Assert.Equal(Files, files.Count);
+        Assert.Equal(Children + 1, processes);
+        Assert.Contains(Tampering, signals);
+    }
+
+    [Fact]
     public void EveryRegistryValueThatARuleLooksIntoIsReadBack()
     {
         int looks = 0;

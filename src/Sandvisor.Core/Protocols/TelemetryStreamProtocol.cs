@@ -92,6 +92,7 @@ public static class TelemetryStreamProtocol
     public const int MaxDecompressedFrameBytes = 24 * 1024 * 1024;
     public const int MaxStringsPerBatch = 65_536;
     public const int MaxStringUtf8Bytes = 64 * 1024;
+    private const int MaxStringTableUtf8Bytes = 6 * 1024 * 1024;
     public const int MaxProcessesPerBatch = 4_000;
     public const int MaxEventsPerCategoryPerBatch = 16_000;
     public const int MaxSignalsPerBatch = 4_000;
@@ -1083,20 +1084,30 @@ public static class TelemetryStreamProtocol
         }
 
         // Assemble final output: string table + body.
+        int maxStringBytes = GetMaxStringBytes(strings);
         WriteInt32(output, strings.Count);
         for (int i = 0; i < strings.Count; i++)
         {
-            int byteCount = Encoding.UTF8.GetByteCount(strings[i]);
-            WriteInt32(output, byteCount);
-            if (byteCount > 0)
-            {
-                Span<byte> dest = output.GetSpan(byteCount);
-                Encoding.UTF8.GetBytes(strings[i], dest);
-                output.Advance(byteCount);
-            }
+            WriteLengthPrefixedUtf8(output, strings[i], maxStringBytes);
         }
 
         WriteRawBytes(output, body.WrittenSpan);
+    }
+
+    /// <summary>
+    /// Returns the length at which to cut the texts of a frame. Programs choose many of them, such as paths and command
+    /// lines. A frame that exceeds a limit is lost as a whole and would be built again in the same way, so a program
+    /// could stop the telemetry with a few long texts.
+    /// </summary>
+    private static int GetMaxStringBytes(List<string> strings)
+    {
+        int maxBytes = MaxStringUtf8Bytes;
+        while (strings.Sum(value => (long)Math.Min(Encoding.UTF8.GetByteCount(value), maxBytes)) > MaxStringTableUtf8Bytes)
+        {
+            maxBytes /= 2;
+        }
+
+        return maxBytes;
     }
 
     private static (GuestTelemetryBatch Batch, TelemetryStreamBatchFlags Flags) DecodeBatchBinary(ReadOnlySpan<byte> data)

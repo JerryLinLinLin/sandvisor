@@ -1728,7 +1728,7 @@ public sealed partial class KernelTelemetryCollector
             }
 
             long pageWatermark = _sequence;
-            pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
+            pageWatermark = ComputeRegistryPageWatermarkLocked(afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(

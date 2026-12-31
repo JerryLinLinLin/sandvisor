@@ -213,6 +213,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private const int MaxEarlyBootBreakawayRecords = 256;
     private const int MaxPreviewChars = 512;
     private const int MaxRegistryValueChars = 4096;
+
+    // A program chooses these texts, and a frame that gets too long cannot be sent at all. At up to three bytes for
+    // each character, a page of registry events and a page of file events fit into one frame together.
+    private const int MaxPageTextChars = 1_000_000;
     private const long MaxValidFileTimeTicks = 2_650_467_743_999_999_999L;
 
     private static readonly TimeSpan s_exitedParentGracePeriod = TimeSpan.FromSeconds(10);
@@ -576,7 +580,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 : _cachedSortedProcesses;
 
             long pageWatermark = _sequence;
-            pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
+            pageWatermark = ComputeRegistryPageWatermarkLocked(afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterSequence, MaxDrainEventsPerCategory, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(
@@ -722,6 +726,31 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         return currentWatermark;
     }
 
+    private long ComputeRegistryPageWatermarkLocked(long afterSequence, int maxItems, long currentWatermark)
+    {
+        int startIdx = _registryEvents.UpperBoundBySequence(afterSequence, static e => e.Sequence);
+        int textChars = 0;
+        long lastIncludedSeq = afterSequence;
+        for (int i = startIdx; i < _registryEvents.Count; i++)
+        {
+            TelemetryRegistryEvent next = _registryEvents[i];
+            if (next.Sequence > currentWatermark)
+            {
+                break;
+            }
+
+            textChars += next.KeyPath.Length + (next.ValueName?.Length ?? 0) + (next.ValueData?.Length ?? 0);
+            if (i - startIdx == maxItems || (i > startIdx && textChars > MaxPageTextChars))
+            {
+                return lastIncludedSeq;
+            }
+
+            lastIncludedSeq = next.Sequence;
+        }
+
+        return currentWatermark;
+    }
+
     private static long ComputeCategoryPageWatermark<T>(
         RingDeque<T> ring,
         Func<T, long> getSequence,
@@ -830,6 +859,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         var files = new List<TelemetryFileEvent>(maxPossible);
+        int textChars = 0;
         while (changeIdx < _fileEvents.Count || readIdx < _fileReadEvents.Count)
         {
             bool hasChange = changeIdx < _fileEvents.Count;
@@ -842,13 +872,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 break;
             }
 
-            if (files.Count == limit)
+            textChars += next.Path.Length + (next.OldPath?.Length ?? 0);
+            if (files.Count == limit || (files.Count > 0 && textChars > MaxPageTextChars))
             {
-                if (files.Count > 0)
-                {
-                    pageWatermark = files[^1].Sequence;
-                }
-
+                pageWatermark = files[^1].Sequence;
                 break;
             }
 

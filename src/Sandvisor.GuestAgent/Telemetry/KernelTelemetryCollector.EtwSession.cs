@@ -2210,7 +2210,7 @@ public sealed partial class KernelTelemetryCollector
                 string resolvedKey = ResolveRegistryKeyPath(keyObject, keyName);
                 if (!string.IsNullOrEmpty(resolvedKey))
                 {
-                    string? valueData = IsInspectedRegistryValue(NormalizeRegistryPath(resolvedKey), valueName)
+                    string? valueData = ShouldReadWrittenRegistryValue(resolvedKey, valueName)
                         ? ReadWrittenRegistryValue(resolvedKey, valueName, valueType, dataSize)
                         : null;
                     InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 5, isMutation: true);

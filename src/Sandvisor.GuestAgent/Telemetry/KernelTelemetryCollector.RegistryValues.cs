@@ -11,6 +11,10 @@ public sealed partial class KernelTelemetryCollector
     // A value may hold a command line of up to 32,767 characters.
     private const uint MaxRegistryValueBytes = 65_536u;
 
+    // Reading a value takes several times as long as the rest of its event. A program that writes values faster than
+    // that must not make the shared queue drop the events of other programs, so their content is left out for a while.
+    private const double MaxQueueFillForReadBack = 0.25;
+
     /// <summary>
     /// The values whose content the detection rules look at, as part of a normalized key and the value names that
     /// matter there. No names stand for every value. Other content stays out of the telemetry, since keys such as
@@ -48,6 +52,10 @@ public sealed partial class KernelTelemetryCollector
             ]),
     ];
 
+    private bool ShouldReadWrittenRegistryValue(string kernelKeyPath, string valueName) =>
+        _bulkRing is not { FillRatio: > MaxQueueFillForReadBack }
+        && IsInspectedRegistryValue(NormalizeRegistryPath(kernelKeyPath), valueName);
+
     internal static bool IsInspectedRegistryValue(string normalizedKeyPath, string valueName) =>
         Array.Exists(
             s_inspectedRegistryValues,
@@ -56,8 +64,9 @@ public sealed partial class KernelTelemetryCollector
                     || inspected.ValueNames.Contains(valueName, StringComparer.OrdinalIgnoreCase)));
 
     /// <summary>
-    /// Returns the content of a value that was just written, or null when it is gone or no longer has the reported
-    /// type and size. A later write is reported on its own.
+    /// Returns the content that a written value has now, or null when it is gone or no longer has the reported type
+    /// and size. The event arrives up to about a second after the write, so a value that was written twice in that
+    /// time is reported with its last content for both writes.
     /// </summary>
     private static unsafe string? ReadWrittenRegistryValue(string kernelKeyPath, string valueName, uint type, uint sizeBytes)
     {
