@@ -2745,6 +2745,21 @@ internal sealed class DetectionEventAdapter
         && _findProcessTrust?.Invoke(api.ProcessId, api.ProcessStartKey)
             is { ForeignModuleCheck: ProcessTrustTable.ModuleCheck.Passed };
 
+    /// <summary>
+    /// Whether PowerShell itself made this call. It turns on the debug privilege at every start with administrator
+    /// rights, before it runs any script, so this says nothing about the script.
+    /// </summary>
+    private bool IsPowerShell(TelemetryApiEvent api) =>
+        _findProcessTrust?.Invoke(api.ProcessId, api.ProcessStartKey) is { IsInjectedByOther: false } process
+        && (IsShippedPowerShell(process.ImagePath)
+            || (process is { SignatureValid: true, TrustTier: ImageSignatureTrustTier.MicrosoftApp }
+                && "pwsh.exe".Equals(Path.GetFileName(process.ImagePath), StringComparison.OrdinalIgnoreCase)));
+
+    private static bool IsShippedPowerShell(string? imagePath) =>
+        TrustDampingPolicy.NormalizePath(imagePath) is { Length: > 2 } path
+        && path[2..] is @"\WINDOWS\SYSTEM32\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE"
+            or @"\WINDOWS\SYSWOW64\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE";
+
     private static bool IsSelfTargetedApiCall(TelemetryApiEvent api)
     {
         // Authoritative structured TargetProcessId takes precedence over text heuristics so
@@ -3596,11 +3611,17 @@ internal sealed class DetectionEventAdapter
                         // restore, keep the heavy tag.
                         uint privilegedCore = highValuePrivs & (TcbPrivilegeMask | LoadDriverPrivilegeMask);
                         bool isForWmi = highValuePrivs == HighValueAdministratorPrivilegeMask && IsWmiClientLibraryCall(api);
-                        fields["tag"] = isForWmi ? "debug_priv_mixed"
+                        string? tag = isForWmi ? "debug_priv_mixed"
                             : (highValuePrivs & ~(BackupPrivilegeMask | RestorePrivilegeMask)) == 0u ? "backup_priv"
                             : highValuePrivs != DebugPrivilegeMask ? "priv_enabled"
-                            : enabledPrivs == DebugPrivilegeMask ? "debug_priv_only"
-                            : "debug_priv_mixed";
+                            : enabledPrivs != DebugPrivilegeMask ? "debug_priv_mixed"
+                            : IsPowerShell(api) ? null
+                            : "debug_priv_only";
+                        if (tag is not null)
+                        {
+                            fields["tag"] = tag;
+                        }
+
                         int namedLuid = BitOperations.TrailingZeroCount(privilegedCore != 0u ? privilegedCore : highValuePrivs);
                         fields["privilegeName"] = NormalizePrivilegeLuidOrName(namedLuid.ToString(CultureInfo.InvariantCulture));
                     }

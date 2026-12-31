@@ -2978,17 +2978,26 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         const string BackupAndRestore = "disableAll=false, privCount=2, firstLuid=17, firstAttrs=0x00000002, enabledPrivs=0x00060000";
         const string FirstIsDebug = "disableAll=false, privCount=1, firstLuid=20, firstAttrs=0x00000002";
 
-        // Elevated PowerShell turns on SeDebugPrivilege at startup. Many consoles over an hour must not add up.
-        using var powerShell = new GuestSession(_tempRoot);
-        powerShell.Start(Pid, GuestSession.PowerShellPath, "powershell.exe");
-        for (int i = 0; i < 40; i++)
+        // Elevated PowerShell turns on SeDebugPrivilege by itself at startup, so this says nothing about a script.
+        // Another program gets a small finding for it, also one with the same name. Many of them must not add up.
+        foreach ((string program, string[] expected) in new (string, string[])[]
         {
-            powerShell.Api(Pid, "Process", "NtAdjustPrivilegesToken", $"{FirstIsDebug}, enabledPrivs=0x00100000");
-            powerShell.Flush(thenSeconds: 90);
-        }
+            (GuestSession.PowerShellPath, []),
+            (@"C:\Users\u\Downloads\powershell.exe", [Only]),
+            (@"C:\Program Files\Contoso\monitor.exe", [Only]),
+        })
+        {
+            using var elevated = new GuestSession(_tempRoot);
+            elevated.Start(Pid, program, Path.GetFileName(program));
+            for (int i = 0; i < 40; i++)
+            {
+                elevated.Api(Pid, "Process", "NtAdjustPrivilegesToken", $"{FirstIsDebug}, enabledPrivs=0x00100000");
+                elevated.Flush(thenSeconds: 90);
+            }
 
-        Assert.Equal([Only], powerShell.RuleIds.Where(static id => id.StartsWith("SV.Hook.", StringComparison.Ordinal)));
-        Assert.True(powerShell.Score >= JuliusScoringEngine.SafeThreshold, $"score {powerShell.Score}");
+            Assert.Equal(expected, elevated.RuleIds.Where(static id => id.StartsWith("SV.Hook.", StringComparison.Ordinal)));
+            Assert.True(elevated.Score >= JuliusScoringEngine.SafeThreshold, $"{program}: score {elevated.Score}");
+        }
 
         // The Windows library for WMI turns on everything an administrator has before each query. Another library with
         // its name gets no credit for that, and neither does any other caller or a selection of privileges.
@@ -3293,7 +3302,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             session.Start(Shell, GuestSession.PowerShellPath, hostile
                 ? "powershell -WindowStyle Hidden -EncodedCommand VwByAGkAdABlAC0ASABvAHMAdAAgAGgAaQA="
                 : @"powershell -NoProfile -File ""C:\Program Files\Contoso\check.ps1""", parentPid: Root);
-            session.Api(Shell, "Process", "NtAdjustPrivilegesToken", DebugOnly);
+            session.Api(Root, "Process", "NtAdjustPrivilegesToken", DebugOnly);
             session.Network(Shell, "192.168.1.20", 445);
             session.Flush();
 
