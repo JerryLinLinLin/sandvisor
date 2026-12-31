@@ -1,7 +1,7 @@
 {
   "version": 3,
   "packId": "threat-behaviors",
-  "name": "Threat Behavior Indicators",
+  "name": "Threat Behaviors",
   "description": "Ransomware encryption and recovery tampering, credential stores, crypto-miners, lateral worm spread, C2 exfiltration, Office macros, browser abuse, and unsigned drivers.",
   "lists": {
     "ransomDocs": [
@@ -413,7 +413,7 @@
     {
       "id": "SV.Ransomware.Rate.SlowDocOverwrite",
       "title": "Fast pre-existing user document overwrite burst (20 writes in 15 seconds)",
-      "description": "Sliding-window file rate monitor observed 20 pre-existing user document overwrites within 15 seconds.",
+      "description": "A single process overwrote 20 existing user documents within 15 seconds.",
       "group": "SV.Ransomware.FileRate.Burst",
       "groupTitle": "High-rate user document overwrite, rename, and delete bursts",
       "severity": "suspicious",
@@ -439,7 +439,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Bulk batch editors, sync clients, or photo managers can touch multiple files, though they rarely overwrite pre-existing documents in place or append unknown suffixes.",
-      "maliciousContext": "Sliding-window file-rate thresholds detect fast and slow-rate ransomware modifying, appending suffixes to, or deleting pre-existing user documents.",
+      "maliciousContext": "Ransomware overwrites, renames, or deletes many existing user documents in a short time.",
       "fileRate": {
         "activity": "write",
         "extensions": "ransomDocs",
@@ -454,7 +454,7 @@
     {
       "id": "SV.Ransomware.Rate.SustainedDocOverwrite",
       "title": "Sustained pre-existing user document overwrite burst (35 writes in 60 seconds)",
-      "description": "Sliding-window file rate monitor observed 35 pre-existing user document overwrites within 60 seconds.",
+      "description": "A single process overwrote 35 existing user documents within 60 seconds.",
       "group": "SV.Ransomware.FileRate.Burst",
       "groupTitle": "High-rate user document overwrite, rename, and delete bursts",
       "severity": "suspicious",
@@ -480,7 +480,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Bulk batch editors, sync clients, or photo managers can touch multiple files, though they rarely overwrite pre-existing documents in place or append unknown suffixes.",
-      "maliciousContext": "Sliding-window file-rate thresholds detect fast and slow-rate ransomware modifying, appending suffixes to, or deleting pre-existing user documents.",
+      "maliciousContext": "Ransomware overwrites, renames, or deletes many existing user documents in a short time.",
       "fileRate": {
         "activity": "write",
         "extensions": "ransomDocs",
@@ -495,7 +495,7 @@
     {
       "id": "SV.Ransomware.Rate.FastSuffixAppend",
       "title": "Rapid extension-appended user document renames (8 in 10 seconds)",
-      "description": "Sliding-window file rate monitor observed 8 user document renames appending a non-benign suffix within 10 seconds.",
+      "description": "A single process added an unusual extension to user documents 8 times within 10 seconds.",
       "group": "SV.Ransomware.FileRate.Burst",
       "groupTitle": "High-rate user document overwrite, rename, and delete bursts",
       "severity": "suspicious",
@@ -521,7 +521,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Bulk batch editors, sync clients, or photo managers can touch multiple files, though they rarely overwrite pre-existing documents in place or append unknown suffixes.",
-      "maliciousContext": "Sliding-window file-rate thresholds detect fast and slow-rate ransomware modifying, appending suffixes to, or deleting pre-existing user documents.",
+      "maliciousContext": "Ransomware overwrites, renames, or deletes many existing user documents in a short time.",
       "fileRate": {
         "activity": "suffixAppended",
         "extensions": "ransomDocs",
@@ -535,7 +535,7 @@
     {
       "id": "SV.Ransomware.Rate.SustainedSuffixAppend",
       "title": "Sustained extension-appended user document renames (20 in 60 seconds)",
-      "description": "Sliding-window file rate monitor observed 20 user document renames appending a non-benign suffix within 60 seconds.",
+      "description": "A single process added an unusual extension to user documents 20 times within 60 seconds.",
       "group": "SV.Ransomware.FileRate.Burst",
       "groupTitle": "High-rate user document overwrite, rename, and delete bursts",
       "severity": "suspicious",
@@ -561,7 +561,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Bulk batch editors, sync clients, or photo managers can touch multiple files, though they rarely overwrite pre-existing documents in place or append unknown suffixes.",
-      "maliciousContext": "Sliding-window file-rate thresholds detect fast and slow-rate ransomware modifying, appending suffixes to, or deleting pre-existing user documents.",
+      "maliciousContext": "Ransomware overwrites, renames, or deletes many existing user documents in a short time.",
       "fileRate": {
         "activity": "suffixAppended",
         "extensions": "ransomDocs",
@@ -575,7 +575,7 @@
     {
       "id": "SV.Ransomware.Rate.InnerExtWriteBurst",
       "title": "Rapid double-extension encrypted document writes (15 in 30 seconds)",
-      "description": "Sliding-window monitor observed 15 writes creating files with an inner document extension plus an outer extension (e.g., report.docx.locked).",
+      "description": "A process wrote at least 15 files within 30 seconds that carry an outer extension after a document extension (for example, report.docx.locked).",
       "group": "SV.Ransomware.FileRate.Burst",
       "groupTitle": "High-rate user document overwrite, rename, and delete bursts",
       "severity": "suspicious",
@@ -601,7 +601,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Bulk batch editors, sync clients, or photo managers can touch multiple files, though they rarely overwrite pre-existing documents in place or append unknown suffixes.",
-      "maliciousContext": "Sliding-window file-rate thresholds detect fast and slow-rate ransomware modifying, appending suffixes to, or deleting pre-existing user documents.",
+      "maliciousContext": "Ransomware overwrites, renames, or deletes many existing user documents in a short time.",
       "fileRate": {
         "activity": "innerExtension",
         "extensions": "ransomDocs",
@@ -642,7 +642,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Bulk batch editors, sync clients, or photo managers can touch multiple files, though they rarely overwrite pre-existing documents in place or append unknown suffixes.",
-      "maliciousContext": "Sliding-window file-rate thresholds detect fast and slow-rate ransomware modifying, appending suffixes to, or deleting pre-existing user documents.",
+      "maliciousContext": "Ransomware overwrites, renames, or deletes many existing user documents in a short time.",
       "event": "file.delete",
       "where": {
         "all": [
@@ -1667,8 +1667,8 @@
     },
     {
       "id": "SV.Creds.Lsass.EtwProcessAccess",
-      "title": "ETW observed suspicious process access targeting lsass.exe",
-      "description": "Kernel ETW recorded a non-system process requesting VM_READ or ALL_ACCESS rights on lsass.exe.",
+      "title": "LSASS process opened with access to read its memory",
+      "description": "A non-system process opened lsass.exe, the process that holds sign-in secrets, with memory-read or full access.",
       "group": "SV.Creds.Lsass.Dump",
       "groupTitle": "LSASS memory dump and SAM/NTDS hive extraction",
       "severity": "suspicious",
@@ -1736,8 +1736,8 @@
     },
     {
       "id": "SV.Creds.Lsass.EtwReadDenied",
-      "title": "Windows recorded a refused attempt to open LSASS memory",
-      "description": "The Windows kernel recorded a program asking to read the memory of LSASS, the process that holds sign-in secrets. The request was refused.",
+      "title": "Attempt to open LSASS memory was refused",
+      "description": "A program asked to read the memory of LSASS, the process that holds sign-in secrets. The request was refused.",
       "group": "SV.Creds.Lsass.Dump",
       "groupTitle": "LSASS memory dump and SAM/NTDS hive extraction",
       "severity": "suspicious",
@@ -2078,8 +2078,8 @@
     },
     {
       "id": "SV.Creds.Lsass.ListedByKernel",
-      "title": "Windows recorded a process list that included LSASS",
-      "description": "The Windows kernel recorded a program opening many processes for reading within a few seconds. LSASS was one of them, and it was refused.",
+      "title": "All processes listed, access to LSASS refused",
+      "description": "A program opened many processes for reading within a few seconds. LSASS was one of them, and access to it was refused.",
       "group": "SV.Creds.Lsass.ProcessList",
       "groupTitle": "LSASS opened while listing all processes",
       "severity": "suspicious",
@@ -2783,8 +2783,8 @@
     },
     {
       "id": "SV.Miner.Activity.ExtremeCpuSustained",
-      "title": "Prolonged extreme CPU utilization across six consecutive samples",
-      "description": "A single process sustained >= 85% CPU utilization across six sampling windows within two minutes.",
+      "title": "Process kept using at least 85% of the CPU",
+      "description": "A single process used 85% or more of the CPU for about two minutes.",
       "group": "SV.Miner.Activity.Strong",
       "groupTitle": "Cryptocurrency mining indicators",
       "severity": "suspicious",
@@ -2841,8 +2841,8 @@
     },
     {
       "id": "SV.Miner.Observe.GpuDllHook",
-      "title": "GPU compute library loaded via API hook",
-      "description": "A process loaded opencl.dll or nvcuda.dll via LoadLibrary/LdrLoadDll.",
+      "title": "GPU compute library loaded (OpenCL/CUDA)",
+      "description": "A program loaded opencl.dll or nvcuda.dll. Games, machine learning, and video software also use these libraries.",
       "group": "SV.Miner.Activity.Info",
       "groupTitle": "GPU compute and high-CPU observations (informational)",
       "severity": "info",
@@ -2857,7 +2857,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Games, ML frameworks, compilers, and media encoders routinely load OpenCL/CUDA libraries and sustain high CPU usage.",
-      "maliciousContext": "Zero-weight informational telemetry used to corroborate multi-stage mining kill chains without penalizing legitimate compute workloads.",
+      "maliciousContext": "Miners also use a lot of CPU or load GPU compute libraries. A connection to a mining pool makes this more suspicious.",
       "event": "api.call",
       "where": {
         "api": [
@@ -2872,8 +2872,8 @@
     },
     {
       "id": "SV.Miner.Observe.GpuModuleLoad",
-      "title": "GPU compute library loaded via module telemetry",
-      "description": "Module load telemetry recorded opencl.dll or nvcuda.dll loaded into a process.",
+      "title": "GPU compute library loaded (OpenCL/CUDA)",
+      "description": "A program loaded opencl.dll or nvcuda.dll. Games, machine learning, and video software also use these libraries.",
       "group": "SV.Miner.Activity.Info",
       "groupTitle": "GPU compute and high-CPU observations (informational)",
       "severity": "info",
@@ -2888,7 +2888,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Games, ML frameworks, compilers, and media encoders routinely load OpenCL/CUDA libraries and sustain high CPU usage.",
-      "maliciousContext": "Zero-weight informational telemetry used to corroborate multi-stage mining kill chains without penalizing legitimate compute workloads.",
+      "maliciousContext": "Miners also use a lot of CPU or load GPU compute libraries. A connection to a mining pool makes this more suspicious.",
       "event": "module.load",
       "where": {
         "fileName": [
@@ -2899,8 +2899,8 @@
     },
     {
       "id": "SV.Miner.Observe.SustainedHighCpu",
-      "title": "Sustained high CPU utilization observed across three samples",
-      "description": "A process sustained >= 70% CPU utilization across three sampling intervals.",
+      "title": "Process kept using at least 70% of the CPU",
+      "description": "A single process used 70% or more of the CPU for about one minute.",
       "group": "SV.Miner.Activity.Info",
       "groupTitle": "GPU compute and high-CPU observations (informational)",
       "severity": "info",
@@ -2915,7 +2915,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Games, ML frameworks, compilers, and media encoders routinely load OpenCL/CUDA libraries and sustain high CPU usage.",
-      "maliciousContext": "Zero-weight informational telemetry used to corroborate multi-stage mining kill chains without penalizing legitimate compute workloads.",
+      "maliciousContext": "Miners also use a lot of CPU or load GPU compute libraries. A connection to a mining pool makes this more suspicious.",
       "event": "process.cpu",
       "where": {
         "cpuPercent|gte": "70"
@@ -2941,7 +2941,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Games, ML frameworks, compilers, and media encoders routinely load OpenCL/CUDA libraries and sustain high CPU usage.",
-      "maliciousContext": "Zero-weight informational telemetry used to corroborate multi-stage mining kill chains without penalizing legitimate compute workloads.",
+      "maliciousContext": "Miners also use a lot of CPU or load GPU compute libraries. A connection to a mining pool makes this more suspicious.",
       "event": "network.observe",
       "where": {
         "port": [
@@ -2971,7 +2971,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Games, ML frameworks, compilers, and media encoders routinely load OpenCL/CUDA libraries and sustain high CPU usage.",
-      "maliciousContext": "Zero-weight informational telemetry used to corroborate multi-stage mining kill chains without penalizing legitimate compute workloads.",
+      "maliciousContext": "Miners also use a lot of CPU or load GPU compute libraries. A connection to a mining pool makes this more suspicious.",
       "event": "file.create",
       "where": {
         "all": [
@@ -3817,8 +3817,8 @@
     },
     {
       "id": "SV.Worm.Lateral.NamedPipeObject",
-      "title": "Suspicious C2 or lateral-movement named pipe observed via kernel object telemetry",
-      "description": "Object telemetry recorded creation of a named pipe matching known lateral or C2 framework patterns.",
+      "title": "Named pipe typical of remote-control or lateral-movement tools",
+      "description": "A program created a named pipe whose name matches common remote-control or lateral-movement tools.",
       "group": "SV.Worm.Lateral.Exec",
       "groupTitle": "Remote service, WinRM, RDP, SSH, and named-pipe lateral movement",
       "severity": "suspicious",
@@ -4879,7 +4879,7 @@
     {
       "id": "SV.C2.Exfil.LargeNonBrowserSend",
       "title": "Large outbound network transmission (>= 10 MB) from non-browser process",
-      "description": "A non-browser process transmitted 10 MB or more to an external IP address in a single observed connection.",
+      "description": "A non-browser process transmitted 10 MB or more to an external IP address in a single connection.",
       "group": "SV.C2.Exfil.Transfer",
       "groupTitle": "Data staging, cloud sync, FTP/CLI upload, and host-share reads",
       "severity": "suspicious",
@@ -5060,8 +5060,8 @@
     },
     {
       "id": "SV.C2.Exfil.BitsRemoteTransfer",
-      "title": "BITS transfer job targeting user-writable Temp or AppData path",
-      "description": "BITS ETW observed a remote HTTP/HTTPS transfer saving directly to Temp, AppData, or Public.",
+      "title": "BITS transfer saved a remote file to a user-writable folder",
+      "description": "A program used BITS to download a file from an external address straight into a user-writable folder.",
       "group": "SV.C2.Exfil.Transfer",
       "groupTitle": "Data staging, cloud sync, FTP/CLI upload, and host-share reads",
       "severity": "suspicious",
@@ -5120,8 +5120,8 @@
     },
     {
       "id": "SV.C2.Exfil.Plan9ShareBulkRead",
-      "title": "Rapid bulk reads across shared host folder (Live share share)",
-      "description": "A single process read 25 or more distinct files from a mounted Live share host share within 30 seconds.",
+      "title": "Many files read quickly from a shared host folder (Live share)",
+      "description": "A single process read 25 or more different files from a Live share folder within 30 seconds.",
       "group": "SV.C2.Exfil.Transfer",
       "groupTitle": "Data staging, cloud sync, FTP/CLI upload, and host-share reads",
       "severity": "suspicious",
@@ -7010,7 +7010,7 @@
     {
       "id": "SV.Driver.Byovd.KnownVulnLoad",
       "title": "Known vulnerable BYOVD kernel driver loaded",
-      "description": "Module telemetry observed loading of a driver matching known Bring-Your-Own-Vulnerable-Driver (BYOVD) filenames.",
+      "description": "The loaded kernel driver has the same name as a driver with known vulnerabilities. Attackers use such drivers to turn off security software or gain kernel access.",
       "group": "SV.Driver.Byovd.Abuse",
       "groupTitle": "BYOVD vulnerable and unsigned kernel driver abuse",
       "severity": "suspicious",
@@ -7100,7 +7100,7 @@
     {
       "id": "SV.Driver.Byovd.UnsignedKernelLoad",
       "title": "Unsigned or invalidly signed .sys kernel driver loaded",
-      "description": "Kernel module telemetry observed loading of a .sys driver without a valid digital signature.",
+      "description": "A kernel driver (.sys) without a valid digital signature was loaded.",
       "group": "SV.Driver.Byovd.Abuse",
       "groupTitle": "BYOVD vulnerable and unsigned kernel driver abuse",
       "severity": "suspicious",
@@ -7137,7 +7137,7 @@
     {
       "id": "SV.Driver.Byovd.TempPathService",
       "title": "Kernel driver service registered from Temp, AppData, or Public",
-      "description": "Service ETW or sc.exe registered a kernel driver service pointing to a .sys file in user-writable folders.",
+      "description": "A kernel driver service was registered to load a .sys file from a user-writable folder.",
       "group": "SV.Driver.Byovd.Abuse",
       "groupTitle": "BYOVD vulnerable and unsigned kernel driver abuse",
       "severity": "suspicious",
@@ -7516,8 +7516,8 @@
     },
     {
       "id": "SV.Driver.Module.SystemDllDowngrade",
-      "title": "System DLL loaded with older downgraded FileVersion",
-      "description": "Module telemetry flagged a system DLL load whose file version was older than the baseline OS image.",
+      "title": "Unsigned DLL loaded from a system folder",
+      "description": "A program loaded an unsigned DLL from System32 or SysWOW64. It may be a replaced system file or a file that was placed there later.",
       "group": "SV.Driver.Module.Anomaly",
       "groupTitle": "Unsigned DLL sideloading and suspicious module loads",
       "severity": "suspicious",
@@ -7610,8 +7610,8 @@
     },
     {
       "id": "SV.Host.Network.WfpBlockedBurst",
-      "title": "Host-verified burst of WFP-blocked outbound connections",
-      "description": "Host WFP firewall intercepted a sustained burst of blocked outbound connection attempts across multiple endpoints.",
+      "title": "Many blocked addresses contacted in a short time",
+      "description": "A program tried to connect to at least five different addresses within sixty seconds, and all of these connections were blocked.",
       "group": "SV.C2.Channel.Abuse",
       "groupTitle": "Covert C2 web services, webhooks, DDNS, Tor, and raw-IP traffic",
       "severity": "suspicious",
@@ -7645,8 +7645,8 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": true,
-      "benignContext": "Legitimate sandboxed applications do not bypass sandbox telemetry attribution, probe cloud metadata endpoints, or trigger host firewall breach thresholds.",
-      "maliciousContext": "Confirms from outside the sandbox that network traffic violated WFP/VPN isolation, probed internal subnets or cloud metadata, or hid from sandbox telemetry.",
+      "benignContext": "Legitimate programs do not hide their network connections, contact cloud metadata addresses, or keep connecting to blocked addresses.",
+      "maliciousContext": "Malware may try to bypass network isolation, probe the local network, or hide its connections.",
       "event": "network.observe",
       "where": {
         "all": [

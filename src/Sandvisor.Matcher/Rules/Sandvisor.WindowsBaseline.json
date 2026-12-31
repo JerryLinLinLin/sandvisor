@@ -1,7 +1,7 @@
 {
   "version": 3,
   "packId": "windows-baseline",
-  "name": "Windows Behavior Baseline",
+  "name": "Windows Security Baseline",
   "description": "Persistence, service and scheduled task control, LOLBins, scripting, WMI, discovery bursts, security tampering, and DLL hijacking.",
   "lists": {
     "windowsToolWithUserFile": [
@@ -1126,8 +1126,8 @@
     },
     {
       "id": "SV.Persist.Service.EtwSuspiciousCreate",
-      "title": "ETW observed suspicious Windows service installation",
-      "description": "Service Control Manager ETW recorded a service installed with a user-writable or script command path.",
+      "title": "Windows service installed or changed to use a suspicious path",
+      "description": "A Windows service was installed or changed to start a program in a user-writable folder, cmd.exe, or PowerShell.",
       "group": "SV.Persist.Service.Suspicious",
       "groupTitle": "Suspicious Windows service creation or modification",
       "severity": "suspicious",
@@ -1448,8 +1448,8 @@
     },
     {
       "id": "SV.Persist.Task.EtwSuspiciousRegister",
-      "title": "ETW observed suspicious scheduled task registration",
-      "description": "Task Scheduler ETW logged a registered task invoking scripts or user-writable executables.",
+      "title": "Scheduled task registered or changed to run a suspicious program",
+      "description": "A scheduled task was registered or changed to run a script, a command shell, or a program in a user-writable folder.",
       "group": "SV.Persist.Task.Suspicious",
       "groupTitle": "Suspicious scheduled task registration",
       "severity": "suspicious",
@@ -3936,8 +3936,8 @@
     },
     {
       "id": "SV.Script.Ps.AmsiBypassContent",
-      "title": "PowerShell script block attempted AMSI bypass",
-      "description": "Script block telemetry captured classic AmsiUtils/amsiInitFailed or AmsiScanBuffer bypass expressions.",
+      "title": "PowerShell script block contains AMSI bypass code",
+      "description": "The script refers to AmsiUtils, amsiInitFailed, or AmsiScanBuffer, which are used to bypass AMSI checks.",
       "group": "SV.Script.PowerShell.Malicious",
       "groupTitle": "Malicious PowerShell script block content",
       "severity": "suspicious",
@@ -3963,7 +3963,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Security researchers and red-team test scripts may reference reflection APIs, whereas normal IT scripts do not patch AMSI/ETW or reflectively load payloads.",
-      "maliciousContext": "Script block inspection detected explicit AMSI/ETW bypass code, reflective assembly loading, download cradles, credential dumping, or heavy obfuscation.",
+      "maliciousContext": "Malicious scripts often bypass AMSI or ETW, load programs in memory, download and run code, dump credentials, or hide their content with obfuscation.",
       "event": "script.observe",
       "where": {
         "content|contains": [
@@ -4011,7 +4011,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Security researchers and red-team test scripts may reference reflection APIs, whereas normal IT scripts do not patch AMSI/ETW or reflectively load payloads.",
-      "maliciousContext": "Script block inspection detected explicit AMSI/ETW bypass code, reflective assembly loading, download cradles, credential dumping, or heavy obfuscation.",
+      "maliciousContext": "Malicious scripts often bypass AMSI or ETW, load programs in memory, download and run code, dump credentials, or hide their content with obfuscation.",
       "event": "script.observe",
       "where": {
         "any": [
@@ -4070,7 +4070,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Security researchers and red-team test scripts may reference reflection APIs, whereas normal IT scripts do not patch AMSI/ETW or reflectively load payloads.",
-      "maliciousContext": "Script block inspection detected explicit AMSI/ETW bypass code, reflective assembly loading, download cradles, credential dumping, or heavy obfuscation.",
+      "maliciousContext": "Malicious scripts often bypass AMSI or ETW, load programs in memory, download and run code, dump credentials, or hide their content with obfuscation.",
       "event": "script.observe",
       "where": {
         "content|contains": [
@@ -4083,8 +4083,8 @@
     },
     {
       "id": "SV.Script.Ps.DownloadExecuteCradle",
-      "title": "Script block contained remote web download and dynamic execution",
-      "description": "Observed script content downloaded remote code via Net.WebClient/Invoke-WebRequest and evaluated it dynamically.",
+      "title": "Script block downloads remote code and runs it",
+      "description": "The script downloads remote code, for example with Net.WebClient or Invoke-WebRequest, and runs it directly, for example with Invoke-Expression.",
       "group": "SV.Script.PowerShell.Malicious",
       "groupTitle": "Malicious PowerShell script block content",
       "severity": "suspicious",
@@ -4111,7 +4111,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Security researchers and red-team test scripts may reference reflection APIs, whereas normal IT scripts do not patch AMSI/ETW or reflectively load payloads.",
-      "maliciousContext": "Script block inspection detected explicit AMSI/ETW bypass code, reflective assembly loading, download cradles, credential dumping, or heavy obfuscation.",
+      "maliciousContext": "Malicious scripts often bypass AMSI or ETW, load programs in memory, download and run code, dump credentials, or hide their content with obfuscation.",
       "event": "script.observe",
       "where": {
         "all": [
@@ -4146,8 +4146,8 @@
     },
     {
       "id": "SV.Script.Ps.HeavyObfuscation",
-      "title": "Heavily obfuscated or compressed script block observed",
-      "description": "Observed script block combined MemoryStream/GZip/DeflateStream decompression with Base64 decoding.",
+      "title": "Heavily obfuscated or compressed script block",
+      "description": "The script combines Base64 or XOR decoding with decompression in memory to hide what it really runs.",
       "group": "SV.Script.PowerShell.Malicious",
       "groupTitle": "Malicious PowerShell script block content",
       "severity": "suspicious",
@@ -4173,7 +4173,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Security researchers and red-team test scripts may reference reflection APIs, whereas normal IT scripts do not patch AMSI/ETW or reflectively load payloads.",
-      "maliciousContext": "Script block inspection detected explicit AMSI/ETW bypass code, reflective assembly loading, download cradles, credential dumping, or heavy obfuscation.",
+      "maliciousContext": "Malicious scripts often bypass AMSI or ETW, load programs in memory, download and run code, dump credentials, or hide their content with obfuscation.",
       "event": "script.observe",
       "where": {
         "all": [
@@ -4199,8 +4199,8 @@
     },
     {
       "id": "SV.Script.Ps.CredentialDumpScript",
-      "title": "PowerShell script contained credential dumping or Kerberoasting keywords",
-      "description": "Observed script block referenced Invoke-Mimikatz, MiniDumpWriteDump, sekurlsa, or Kerberoast ticket requests.",
+      "title": "Script block contains credential dumping or ticket theft code",
+      "description": "The script contains commands or keywords used to steal credentials, such as Invoke-Mimikatz, MiniDumpWriteDump, sekurlsa, or Invoke-Kerberoast.",
       "group": "SV.Script.PowerShell.Malicious",
       "groupTitle": "Malicious PowerShell script block content",
       "severity": "suspicious",
@@ -4226,7 +4226,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Security researchers and red-team test scripts may reference reflection APIs, whereas normal IT scripts do not patch AMSI/ETW or reflectively load payloads.",
-      "maliciousContext": "Script block inspection detected explicit AMSI/ETW bypass code, reflective assembly loading, download cradles, credential dumping, or heavy obfuscation.",
+      "maliciousContext": "Malicious scripts often bypass AMSI or ETW, load programs in memory, download and run code, dump credentials, or hide their content with obfuscation.",
       "event": "script.observe",
       "where": {
         "content|contains": [
@@ -4241,8 +4241,8 @@
     },
     {
       "id": "SV.Script.Engine.AmsiHighRiskTags",
-      "title": "AMSI script telemetry carried high-risk content tags",
-      "description": "Script observation telemetry reported contentTags indicating bypass, shellcode allocation, or download cradles.",
+      "title": "Script with high-risk or detection-bypass content was run",
+      "description": "The script contains code that bypasses AMSI or ETW, loads programs in memory, downloads and runs code, allocates shellcode memory, or steals credentials.",
       "group": "SV.Script.Engine.Suspicious",
       "groupTitle": "Suspicious AMSI, VBScript, JScript, HTA, and batch content",
       "severity": "suspicious",
@@ -4268,7 +4268,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legacy administrative scripts occasionally use WScript.Shell or batch logic without obfuscation or Defender tampering.",
-      "maliciousContext": "AMSI content inspection and script telemetry detected malicious script tags, obfuscated batch carets, ActiveX droppers, HTA loaders, or Defender disable scripts.",
+      "maliciousContext": "Malicious scripts often use obfuscated batch commands, ActiveX downloaders, or HTA files, and may turn off Defender.",
       "event": "script.observe",
       "where": {
         "contentTags|contains": [
@@ -4284,7 +4284,7 @@
     {
       "id": "SV.Script.Engine.VbsShellExec",
       "title": "VBScript or WSH script executed hidden shell or XMLHTTP download",
-      "description": "Observed script content combined CreateObject WScript.Shell/Shell.Application with MSXML2.XMLHTTP or ADODB.Stream.",
+      "description": "The script combines WScript.Shell or Shell.Application with MSXML2.XMLHTTP or ADODB.Stream to download and run files.",
       "group": "SV.Script.Engine.Suspicious",
       "groupTitle": "Suspicious AMSI, VBScript, JScript, HTA, and batch content",
       "severity": "suspicious",
@@ -4310,7 +4310,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legacy administrative scripts occasionally use WScript.Shell or batch logic without obfuscation or Defender tampering.",
-      "maliciousContext": "AMSI content inspection and script telemetry detected malicious script tags, obfuscated batch carets, ActiveX droppers, HTA loaders, or Defender disable scripts.",
+      "maliciousContext": "Malicious scripts often use obfuscated batch commands, ActiveX downloaders, or HTA files, and may turn off Defender.",
       "event": "script.observe",
       "where": {
         "all": [
@@ -4336,8 +4336,8 @@
     },
     {
       "id": "SV.Script.Engine.JsActiveXDropper",
-      "title": "JScript ActiveXObject dropper pattern observed",
-      "description": "Observed script used ActiveXObject to invoke WScript.Shell, FileSystemObject, or XMLHTTP for payload staging.",
+      "title": "JScript uses ActiveXObject to download, save, and run files",
+      "description": "The script uses WScript.Shell, FileSystemObject, ADODB.Stream, or XMLHTTP through ActiveXObject, a combination often used to download, save, and run malicious files.",
       "group": "SV.Script.Engine.Suspicious",
       "groupTitle": "Suspicious AMSI, VBScript, JScript, HTA, and batch content",
       "severity": "suspicious",
@@ -4363,7 +4363,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legacy administrative scripts occasionally use WScript.Shell or batch logic without obfuscation or Defender tampering.",
-      "maliciousContext": "AMSI content inspection and script telemetry detected malicious script tags, obfuscated batch carets, ActiveX droppers, HTA loaders, or Defender disable scripts.",
+      "maliciousContext": "Malicious scripts often use obfuscated batch commands, ActiveX downloaders, or HTA files, and may turn off Defender.",
       "event": "script.observe",
       "where": {
         "all": [
@@ -4387,8 +4387,8 @@
     },
     {
       "id": "SV.Script.Engine.HtaInlineScript",
-      "title": "HTA application script invoked shell or PowerShell execution",
-      "description": "Observed HTA script content executed PowerShell, cmd.exe, or hidden ActiveX commands.",
+      "title": "HTA script contains hidden command or PowerShell code",
+      "description": "A script inside an HTA application or web page contains code that starts PowerShell, cmd.exe, or WScript.Shell.",
       "group": "SV.Script.Engine.Suspicious",
       "groupTitle": "Suspicious AMSI, VBScript, JScript, HTA, and batch content",
       "severity": "suspicious",
@@ -4414,7 +4414,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legacy administrative scripts occasionally use WScript.Shell or batch logic without obfuscation or Defender tampering.",
-      "maliciousContext": "AMSI content inspection and script telemetry detected malicious script tags, obfuscated batch carets, ActiveX droppers, HTA loaders, or Defender disable scripts.",
+      "maliciousContext": "Malicious scripts often use obfuscated batch commands, ActiveX downloaders, or HTA files, and may turn off Defender.",
       "event": "script.observe",
       "where": {
         "all": [
@@ -4468,7 +4468,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legacy administrative scripts occasionally use WScript.Shell or batch logic without obfuscation or Defender tampering.",
-      "maliciousContext": "AMSI content inspection and script telemetry detected malicious script tags, obfuscated batch carets, ActiveX droppers, HTA loaders, or Defender disable scripts.",
+      "maliciousContext": "Malicious scripts often use obfuscated batch commands, ActiveX downloaders, or HTA files, and may turn off Defender.",
       "event": "process.start",
       "where": {
         "process": "cmd.exe",
@@ -4484,7 +4484,7 @@
     {
       "id": "SV.Script.Engine.ScriptDisableDefender",
       "title": "Script block modified Defender exclusions or disabled protection",
-      "description": "Observed script content invoked Set-MpPreference or Add-MpPreference to disable scanning or exclude user folders.",
+      "description": "The script uses Set-MpPreference or Add-MpPreference to turn off scanning or exclude user folders.",
       "group": "SV.Script.Engine.Suspicious",
       "groupTitle": "Suspicious AMSI, VBScript, JScript, HTA, and batch content",
       "severity": "suspicious",
@@ -4518,7 +4518,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Legacy administrative scripts occasionally use WScript.Shell or batch logic without obfuscation or Defender tampering.",
-      "maliciousContext": "AMSI content inspection and script telemetry detected malicious script tags, obfuscated batch carets, ActiveX droppers, HTA loaders, or Defender disable scripts.",
+      "maliciousContext": "Malicious scripts often use obfuscated batch commands, ActiveX downloaders, or HTA files, and may turn off Defender.",
       "event": "script.observe",
       "where": {
         "content|contains": [
@@ -4532,8 +4532,8 @@
     },
     {
       "id": "SV.Wmi.Exec.Win32ProcessCreate",
-      "title": "WMI Win32_Process Create method invoked",
-      "description": "WMI ETW observed Win32_Process.Create used to launch a command or script via WMI.",
+      "title": "Process created through WMI (Win32_Process.Create)",
+      "description": "A program used the WMI method Win32_Process.Create to start a command, a script, or another program.",
       "group": "SV.Wmi.Exec.Suspicious",
       "groupTitle": "Suspicious WMI execution and security queries",
       "severity": "suspicious",
@@ -4576,8 +4576,8 @@
     },
     {
       "id": "SV.Wmi.Exec.ShadowCopyDelete",
-      "title": "WMI Win32_ShadowCopy deletion invoked",
-      "description": "WMI ETW observed a query or delete method targeting Win32_ShadowCopy.",
+      "title": "Shadow copies deleted through WMI (Win32_ShadowCopy)",
+      "description": "A program queried or deleted shadow copies through WMI (Win32_ShadowCopy). Ransomware often does this to remove restore points.",
       "group": "SV.Wmi.Exec.Suspicious",
       "groupTitle": "Suspicious WMI execution and security queries",
       "severity": "suspicious",
@@ -4612,7 +4612,7 @@
     {
       "id": "SV.Wmi.Exec.RemoteNodeExec",
       "title": "Remote WMI command execution targeting another host",
-      "description": "Wmic.exe or WMI ETW targeted a remote hostname/IP via /node: or remote WMI namespace.",
+      "description": "A program ran a WMI operation on a remote computer through wmic.exe with /node: or through a remote WMI namespace.",
       "group": "SV.Wmi.Exec.Suspicious",
       "groupTitle": "Suspicious WMI execution and security queries",
       "severity": "suspicious",
@@ -4768,7 +4768,7 @@
     {
       "id": "SV.Wmi.Persist.EventFilter",
       "title": "WMI permanent __EventFilter created",
-      "description": "WMI subscription ETW observed creation of a permanent __EventFilter trigger.",
+      "description": "A program created a permanent WMI event filter (__EventFilter), which can trigger an action when a condition is met. Malware uses it to stay active without leaving a file.",
       "group": "SV.Wmi.Persist.Subscription",
       "groupTitle": "WMI permanent event subscription persistence",
       "severity": "suspicious",
@@ -4806,7 +4806,7 @@
     {
       "id": "SV.Wmi.Persist.CommandLineConsumer",
       "title": "WMI CommandLineEventConsumer persistence created",
-      "description": "WMI subscription ETW observed registration of a CommandLineEventConsumer to execute arbitrary commands as SYSTEM.",
+      "description": "A program registered a CommandLineEventConsumer, which can run commands as SYSTEM when a WMI event fires.",
       "group": "SV.Wmi.Persist.Subscription",
       "groupTitle": "WMI permanent event subscription persistence",
       "severity": "suspicious",
@@ -4841,7 +4841,7 @@
     {
       "id": "SV.Wmi.Persist.ActiveScriptConsumer",
       "title": "WMI ActiveScriptEventConsumer persistence created",
-      "description": "WMI subscription ETW observed registration of an ActiveScriptEventConsumer executing embedded VBScript/JScript.",
+      "description": "A program registered an ActiveScriptEventConsumer, which can run an embedded VBScript or JScript as SYSTEM when a WMI event fires.",
       "group": "SV.Wmi.Persist.Subscription",
       "groupTitle": "WMI permanent event subscription persistence",
       "severity": "suspicious",
@@ -4876,7 +4876,7 @@
     {
       "id": "SV.Wmi.Persist.FilterToConsumerBinding",
       "title": "WMI __FilterToConsumerBinding registered",
-      "description": "WMI subscription ETW observed binding of an event filter to an execution consumer for permanent persistence.",
+      "description": "A program linked a WMI event filter to an action (__FilterToConsumerBinding). From then on, the action runs automatically whenever the condition is met.",
       "group": "SV.Wmi.Persist.Subscription",
       "groupTitle": "WMI permanent event subscription persistence",
       "severity": "suspicious",
@@ -7213,7 +7213,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Many legitimate desktop utilities, sync clients, and installers write Run keys, Startup shortcuts, tasks, or local hosts entries.",
-      "maliciousContext": "Standalone informational observations carry zero risk weight alone, but provide forensic context when reviewed alongside suspicious findings.",
+      "maliciousContext": "Malware also uses these locations to start automatically, but such a change alone does not indicate malicious intent.",
       "event": "registry.set",
       "where": {
         "key|endsWith": [
@@ -7240,7 +7240,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Many legitimate desktop utilities, sync clients, and installers write Run keys, Startup shortcuts, tasks, or local hosts entries.",
-      "maliciousContext": "Standalone informational observations carry zero risk weight alone, but provide forensic context when reviewed alongside suspicious findings.",
+      "maliciousContext": "Malware also uses these locations to start automatically, but such a change alone does not indicate malicious intent.",
       "event": "file.create",
       "where": {
         "field": "path",
@@ -7266,7 +7266,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Many legitimate desktop utilities, sync clients, and installers write Run keys, Startup shortcuts, tasks, or local hosts entries.",
-      "maliciousContext": "Standalone informational observations carry zero risk weight alone, but provide forensic context when reviewed alongside suspicious findings.",
+      "maliciousContext": "Malware also uses these locations to start automatically, but such a change alone does not indicate malicious intent.",
       "event": "file.write",
       "where": {
         "path|windowsPath": [
@@ -7293,7 +7293,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Many legitimate desktop utilities, sync clients, and installers write Run keys, Startup shortcuts, tasks, or local hosts entries.",
-      "maliciousContext": "Standalone informational observations carry zero risk weight alone, but provide forensic context when reviewed alongside suspicious findings.",
+      "maliciousContext": "Malware also uses these locations to start automatically, but such a change alone does not indicate malicious intent.",
       "event": "file.write",
       "where": {
         "path|windowsPath": "?:\\Windows\\System32\\drivers\\etc\\hosts"
@@ -7317,7 +7317,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
+      "maliciousContext": "Malware also uses these commands to learn about the system, but they alone do not indicate malicious intent.",
       "event": "process.start",
       "where": {
         "process": "whoami.exe"
@@ -7341,7 +7341,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
+      "maliciousContext": "Malware also uses these commands to learn about the system, but they alone do not indicate malicious intent.",
       "event": "process.start",
       "where": {
         "process": [
@@ -7371,7 +7371,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
+      "maliciousContext": "Malware also uses these commands to learn about the system, but they alone do not indicate malicious intent.",
       "event": "process.start",
       "where": {
         "process": [
@@ -7399,7 +7399,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, installers, and developer shells occasionally run whoami, ipconfig, systeminfo, or pass URLs on command lines.",
-      "maliciousContext": "Zero-weight informational telemetry retained for timeline visibility without lowering safety scores on benign workloads.",
+      "maliciousContext": "Malware also uses these commands to learn about the system, but they alone do not indicate malicious intent.",
       "event": "process.start",
       "where": {
         "commandLine|contains": [
@@ -7419,8 +7419,8 @@
     },
     {
       "id": "SV.Observe.System.RootCertWrite",
-      "title": "Trusted Root Certification Authorities store modified",
-      "description": "A process wrote a certificate entry under SystemCertificates\\Root (kept neutral with zero benign discount).",
+      "title": "Certificate written to the trusted root store",
+      "description": "A program wrote a certificate to the Windows trusted root certificate store (SystemCertificates\\Root).",
       "group": "SV.Observe.System.Info",
       "groupTitle": "Routine system configuration observations (informational)",
       "severity": "info",
@@ -7435,7 +7435,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise tools, VPNs, local dev proxies, and OS updaters occasionally write root certificates, RDP settings, BITS jobs, or invoke WMI hosts.",
-      "maliciousContext": "Zero-weight informational telemetry retained for auditability; never grants benign discounts (for example, root CA writes remain neutral).",
+      "maliciousContext": "Malware may also change certificates and Remote Desktop settings, or use BITS and WMI, but this alone does not indicate malicious intent.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\SystemCertificates\\Root\\Certificates\\"
@@ -7459,7 +7459,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise tools, VPNs, local dev proxies, and OS updaters occasionally write root certificates, RDP settings, BITS jobs, or invoke WMI hosts.",
-      "maliciousContext": "Zero-weight informational telemetry retained for auditability; never grants benign discounts (for example, root CA writes remain neutral).",
+      "maliciousContext": "Malware may also change certificates and Remote Desktop settings, or use BITS and WMI, but this alone does not indicate malicious intent.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\CurrentControlSet\\Control\\Terminal Server",
@@ -7472,8 +7472,8 @@
     },
     {
       "id": "SV.Observe.System.BitsJobObserve",
-      "title": "Background Intelligent Transfer Service (BITS) job observed",
-      "description": "BITS ETW recorded a background file transfer job.",
+      "title": "File transferred in the background with BITS",
+      "description": "A program transferred a file with the Windows Background Intelligent Transfer Service (BITS). System updates and many apps also use it.",
       "group": "SV.Observe.System.Info",
       "groupTitle": "Routine system configuration observations (informational)",
       "severity": "info",
@@ -7488,7 +7488,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise tools, VPNs, local dev proxies, and OS updaters occasionally write root certificates, RDP settings, BITS jobs, or invoke WMI hosts.",
-      "maliciousContext": "Zero-weight informational telemetry retained for auditability; never grants benign discounts (for example, root CA writes remain neutral).",
+      "maliciousContext": "Malware may also change certificates and Remote Desktop settings, or use BITS and WMI, but this alone does not indicate malicious intent.",
       "event": "bits.event",
       "where": {
         "field": "action",
@@ -7513,7 +7513,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise tools, VPNs, local dev proxies, and OS updaters occasionally write root certificates, RDP settings, BITS jobs, or invoke WMI hosts.",
-      "maliciousContext": "Zero-weight informational telemetry retained for auditability; never grants benign discounts (for example, root CA writes remain neutral).",
+      "maliciousContext": "Malware may also change certificates and Remote Desktop settings, or use BITS and WMI, but this alone does not indicate malicious intent.",
       "event": "process.start",
       "where": {
         "process": [

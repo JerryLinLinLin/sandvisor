@@ -2105,7 +2105,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
 
         // 6. Regrouped rules maintain domain-consistent localized dual-perspective context & ja-JP has zero guest jargon.
         LocalizedRuleText wfpBurstZh = RuleLocalizationCatalog.GetRuleText("SV.Host.Network.WfpBlockedBurst", "zh-CN");
-        Assert.Contains("WFP", wfpBurstZh.MaliciousContext, StringComparison.Ordinal);
+        Assert.Contains("网络隔离", wfpBurstZh.MaliciousContext, StringComparison.Ordinal);
         LocalizedRuleText etwHijackZh = RuleLocalizationCatalog.GetRuleText("SV.Chain.Inject.EtwThreadContextHijack", "zh-CN");
         Assert.Contains("注入", etwHijackZh.BenignContext, StringComparison.Ordinal);
         Assert.Contains("跨进程内存写入", etwHijackZh.MaliciousContext, StringComparison.Ordinal);

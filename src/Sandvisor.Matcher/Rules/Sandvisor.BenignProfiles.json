@@ -1,7 +1,7 @@
 {
   "version": 3,
   "packId": "benign-profiles",
-  "name": "Benign Workload Profiles",
+  "name": "Software Profiles",
   "description": "Informational profiles identifying legitimate installer, updater, browser, developer, utility, and office activity.",
   "lists": {
     "programFilesRoots": [

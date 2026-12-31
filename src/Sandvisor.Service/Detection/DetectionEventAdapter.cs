@@ -2838,8 +2838,8 @@ internal sealed class DetectionEventAdapter
                 EmitCoincidenceIfNew(
                     "HookCoincidence.RemoteInjectionPair",
                     "HookCoincidence.Injection",
-                    "Cross-batch remote memory write paired with remote execution primitive",
-                    "Process wrote remote memory and triggered remote thread/APC execution on the same target PID within 500 ms.",
+                    "Code run in another process right after writing to its memory",
+                    "A program wrote to another process's memory and, within 500 ms, ran code there through a remote thread, an APC, or a thread context.",
                     TelemetrySignalSeverity.High,
                     current,
                     ["T1055"],
