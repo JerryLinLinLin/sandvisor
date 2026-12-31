@@ -3619,6 +3619,52 @@ public sealed class DetectionV4IntegrationTests : IDisposable
     }
 
     [Fact]
+    public void ThreadsThatTakeTheirOwnProgramsTokenDoNotCountAsImpersonation()
+    {
+        const int Pid = 5850;
+        const string Impersonate = "SV.Hook.PrivEsc.TokenImpersonation";
+        const string OtherProcess = "SV.Hook.PrivEsc.OtherProcessToken";
+        const string SpawnChain = "SV.Chain.PrivEsc.TokenImpersonateSpawn";
+        const string Marked = ", sameLogon=true";
+
+        // An elevated backup script. .NET and the Windows management library put a copy of its own token on a thread
+        // to switch on privileges. The mark counts only where the hook puts it, not in the name of a library.
+        foreach ((string mark, string? library, bool isOwn) in ((string, string?, bool)[])
+            [(Marked, null, true), (string.Empty, null, false), (string.Empty, "sameLogon=true", false)])
+        {
+            using var backup = new GuestSession(_tempRoot);
+            backup.Start(Pid, GuestSession.PowerShellPath, @"powershell -File C:\Users\u\Desktop\backup.ps1");
+            for (int call = 0; call < 4; call++)
+            {
+                backup.Api(
+                    Pid, "Process", "SetThreadToken", $"target=pid={Pid} (0xFFFFFFFFFFFFFFFE), tid=5851, token=0xB38{mark}",
+                    callerTier: 1u, status: "0x00000001", detail: library, callerModule: "<clrjit>");
+                backup.Flush(thenSeconds: 5);
+            }
+
+            Assert.Equal(!isOwn, backup.RuleIds.Contains(Impersonate));
+            Assert.True(!isOwn || backup.Score >= JuliusScoringEngine.SafeThreshold, $"score {backup.Score}");
+        }
+
+        // A token from another process counts when it gives the thread something new. Starting a program with a token
+        // is reported either way.
+        foreach (string mark in (string[])[Marked, string.Empty])
+        {
+            using var borrower = new GuestSession(_tempRoot);
+            borrower.Start(Pid, @"C:\Users\u\Downloads\tool.exe", "tool.exe");
+            borrower.Api(Pid, "Process", "OpenProcessToken", "target=pid=640 (0x1C8), access=0xE", callerTier: 1u);
+            borrower.Api(Pid, "Service", "ImpersonateLoggedOnUser", $"token=0x210{mark}", callerTier: 1u, status: "0x00000001");
+            borrower.Flush();
+            Assert.Equal(mark.Length == 0, borrower.RuleIds.Contains(Impersonate));
+            Assert.Equal(mark.Length == 0, borrower.RuleIds.Contains(OtherProcess));
+
+            borrower.Api(Pid, "Process", "CreateProcessWithTokenW", "app=cmd.exe", callerTier: 1u, status: "0x00000001");
+            borrower.Flush();
+            Assert.Contains(SpawnChain, borrower.RuleIds);
+        }
+    }
+
+    [Fact]
     public void PowerShellDownloadsAreCappedOnlyForEncodedOrInMemoryCommands()
     {
         const int Pid = 5900;

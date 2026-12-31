@@ -2238,6 +2238,48 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
     [Theory]
     [InlineData("x64")]
     [InlineData("x86")]
+    public async Task HookMarksThreadTokensThatGiveNothingTheProcessLacks(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "thread-tokens", TestContext.Current.CancellationToken);
+        const string SetToken = "SetThreadToken";
+        const string Impersonate = "ImpersonateLoggedOnUser";
+        (string Case, string Api, bool IsMarked)[] cases =
+        [
+            ("plainCopy", SetToken, true),
+            ("switchedOn", SetToken, true),
+            ("identifyOnly", SetToken, true),
+            ("ownThread", SetToken, true),
+            ("childThread", SetToken, false),
+            ("noQuery", SetToken, false),
+            ("refused", SetToken, false),
+            ("otherLogon", SetToken, false),
+            ("linkedLogon", SetToken, false),
+            ("otherGroups", SetToken, false),
+            ("impersonateOwn", Impersonate, true),
+            ("impersonateOther", Impersonate, false),
+            ("impersonateRefused", Impersonate, false),
+            ("impersonateLowered", Impersonate, false),
+            ("morePrivileges", SetToken, false),
+            ("moreIntegrity", SetToken, false),
+            ("impersonateLimited", Impersonate, false),
+        ];
+
+        // An account without elevation has no second logon.
+        (string Case, string Api, bool IsMarked)[] expected = [.. cases.Where(item => run.Report[item.Case] != 0u)];
+        Assert.Equal(run.Report["linkedLogon"] != 0u ? cases.Length : cases.Length - 1, expected.Length);
+        Assert.Equal(
+            expected.Select(item => (item.Api, run.Report[item.Case], item.IsMarked ? "true" : null)),
+            run.Events
+                .Where(static ev => ev.ApiName is SetToken or Impersonate)
+                .Select(static ev => (
+                    ev.ApiName,
+                    ReadUIntArgument(ev, "token=")!.Value,
+                    ev.ArgumentsSummary!.Split(", sameLogon=") is [_, string mark] ? mark : null)));
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
     public async Task HookMarksNamesWithNulAsCutOff(string arch)
     {
         HandleProbeRun run = await RunHandleProbeAsync(arch, "key-names", TestContext.Current.CancellationToken);

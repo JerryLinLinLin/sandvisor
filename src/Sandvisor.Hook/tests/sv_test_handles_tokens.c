@@ -19,6 +19,9 @@
 //   object-types       Type queries for an event, a debug object and all types, and one for the
 //                      event by code without a backing module.
 //   privileges  NtAdjustPrivilegesToken on a copy of the own token; each list has its own length.
+//   thread-tokens      Threads take copies of the own token, and tokens that differ from it in the
+//                      logon, a group, a privilege or the integrity level. The report has the
+//                      handle value of each token, and 0 for one that this account does not have.
 //
 // Each of these posts to an I/O completion port, the last step of a thread-pool injection. The
 // handle that is used comes from a copy of a benign child's port:
@@ -1184,6 +1187,160 @@ static int RunPrivileges(void) {
   return 0;
 }
 
+static HANDLE CopyToken(HANDLE token, SECURITY_IMPERSONATION_LEVEL level, DWORD access) {
+  HANDLE copy = NULL;
+  return DuplicateTokenEx(token, access, NULL, level, TokenImpersonation, &copy) ? copy : NULL;
+}
+
+static bool SetPrivilege(HANDLE token, DWORD low, DWORD attributes) {
+  TOKEN_PRIVILEGES change = {1u, {Privilege(low, 0, attributes)}};
+  return AdjustTokenPrivileges(token, FALSE, &change, 0u, NULL, NULL) &&
+         GetLastError() == ERROR_SUCCESS;
+}
+
+static DWORD ReadIntegrity(HANDLE token) {
+  uint64_t buffer[16] = {0};
+  DWORD length = 0u;
+  if (!GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &length)) {
+    return 0u;
+  }
+  return *GetSidSubAuthority(((TOKEN_MANDATORY_LABEL*)buffer)->Label.Sid, 0u);
+}
+
+static bool LowerIntegrity(HANDLE token, DWORD level) {
+  SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+  SID sid = {SID_REVISION, 1u, {0}, {level}};
+  sid.IdentifierAuthority = authority;
+  TOKEN_MANDATORY_LABEL label = {{&sid, SE_GROUP_INTEGRITY}};
+  return SetTokenInformation(token, TokenIntegrityLevel, &label, sizeof(label) + sizeof(sid)) !=
+         FALSE;
+}
+
+// Lets a thread take the token, and takes it away again. The calling thread is meant when `thread`
+// is NULL.
+static bool TakeToken(const char* name, HANDLE thread, HANDLE token) {
+  Report(name, (uint32_t)(uintptr_t)token);
+  PHANDLE target = (thread != NULL) ? &thread : NULL;
+  return SetThreadToken(target, token) && SetThreadToken(target, NULL);
+}
+
+static bool Impersonate(const char* name, HANDLE token) {
+  Report(name, (uint32_t)(uintptr_t)token);
+  return ImpersonateLoggedOnUser(token) && RevertToSelf();
+}
+
+static int RunThreadTokens(void) {
+  enum {
+    kIncreaseWorkingSet = 33u,  // Every account has these two privileges.
+    kTimeZone = 34u
+  };
+  HANDLE own = NULL;
+  HANDLE own_later = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own) ||
+      !DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &own_later, 0u, FALSE,
+                       DUPLICATE_SAME_ACCESS)) {
+    return 90;
+  }
+
+  // The same token with a privilege switched on, which is why most programs do this.
+  const HANDLE plain = CopyToken(own, SecurityImpersonation, TOKEN_ALL_ACCESS);
+  const HANDLE switched = CopyToken(own, SecurityImpersonation, TOKEN_ALL_ACCESS);
+  if (!SetPrivilege(switched, kIncreaseWorkingSet, SE_PRIVILEGE_ENABLED) ||
+      !TakeToken("plainCopy", NULL, plain) || !TakeToken("switchedOn", NULL, switched)) {
+    return 91;
+  }
+
+  // A thread that holds this one cannot open the token of its own process.
+  if (!TakeToken("identifyOnly", NULL, CopyToken(own, SecurityIdentification, TOKEN_ALL_ACCESS))) {
+    return 92;
+  }
+
+  // Another thread, first of this process and then of a child.
+  const HANDLE worker = CreateThread(NULL, 0u, FloodWorkerProc, NULL, CREATE_SUSPENDED, NULL);
+  SourceProcess child;
+  if (worker == NULL || !StartSource(L"tokens", &child) ||
+      !TakeToken("ownThread", worker, CopyToken(own, SecurityImpersonation, TOKEN_ALL_ACCESS)) ||
+      !TakeToken("childThread", child.thread,
+                 CopyToken(own, SecurityImpersonation, TOKEN_ALL_ACCESS))) {
+    return 93;
+  }
+  StopSource(&child);
+
+  // Nothing can be read from this handle, and the next call is refused.
+  if (!TakeToken("noQuery", NULL, CopyToken(own, SecurityImpersonation, TOKEN_IMPERSONATE)) ||
+      TakeToken("refused", NULL, own)) {
+    return 94;
+  }
+
+  // The same user in another logon session. Windows does not check this name and password before
+  // they are used on the network.
+  HANDLE other_logon = NULL;
+  if (!LogonUserW(L"nobody", L"example", L"none", LOGON32_LOGON_NEW_CREDENTIALS,
+                  LOGON32_PROVIDER_WINNT50, &other_logon) ||
+      !TakeToken("otherLogon", NULL,
+                 CopyToken(other_logon, SecurityImpersonation, TOKEN_ALL_ACCESS))) {
+    return 95;
+  }
+
+  // The elevated or the limited half of the same person, where Windows splits the logon.
+  TOKEN_LINKED_TOKEN linked = {0};
+  DWORD length = 0u;
+  if (!GetTokenInformation(own, TokenLinkedToken, &linked, sizeof(linked), &length)) {
+    Report("linkedLogon", 0u);
+  } else if (!TakeToken("linkedLogon", NULL, linked.LinkedToken)) {
+    return 96;
+  }
+
+  // One group in another state.
+  uint64_t group[SECURITY_MAX_SID_SIZE / sizeof(uint64_t) + 1u] = {0};
+  DWORD group_size = (DWORD)sizeof(group);
+  SID_AND_ATTRIBUTES changed = {group, 0u};
+  HANDLE regrouped = NULL;
+  if (!CreateWellKnownSid(WinAuthenticatedUserSid, NULL, group, &group_size) ||
+      !CreateRestrictedToken(own, 0u, 1u, &changed, 0u, NULL, 0u, NULL, &regrouped) ||
+      !TakeToken("otherGroups", NULL,
+                 CopyToken(regrouped, SecurityImpersonation, TOKEN_ALL_ACCESS))) {
+    return 97;
+  }
+
+  // The third call is refused, because the token cannot be copied through that handle.
+  HANDLE no_copy = NULL;
+  if (!Impersonate("impersonateOwn", own) || !Impersonate("impersonateOther", other_logon) ||
+      !DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &no_copy, TOKEN_QUERY, FALSE,
+                       0u) ||
+      Impersonate("impersonateRefused", no_copy)) {
+    return 98;
+  }
+
+  // Nothing but the integrity level of this copy differs.
+  const HANDLE lowered = CopyToken(own, SecurityImpersonation, TOKEN_ALL_ACCESS);
+  if (!LowerIntegrity(lowered, SECURITY_MANDATORY_LOW_RID) ||
+      !Impersonate("impersonateLowered", lowered)) {
+    return 102;
+  }
+
+  // From here on the process gives up rights that the copies from before still have.
+  const HANDLE more_privileges = CopyToken(own, SecurityImpersonation, TOKEN_ALL_ACCESS);
+  if (!SetPrivilege(own, kTimeZone, SE_PRIVILEGE_REMOVED) ||
+      !TakeToken("morePrivileges", NULL, more_privileges)) {
+    return 99;
+  }
+  const HANDLE more_integrity = CopyToken(own, SecurityImpersonation, TOKEN_ALL_ACCESS);
+  if (!LowerIntegrity(own, ReadIntegrity(own) > SECURITY_MANDATORY_MEDIUM_RID
+                               ? SECURITY_MANDATORY_MEDIUM_RID
+                               : SECURITY_MANDATORY_LOW_RID) ||
+      !TakeToken("moreIntegrity", NULL, more_integrity)) {
+    return 100;
+  }
+
+  // A process as limited as a sandbox takes its own token.
+  if (!LowerIntegrity(own, SECURITY_MANDATORY_LOW_RID) ||
+      !Impersonate("impersonateLimited", own_later)) {
+    return 101;
+  }
+  return 0;
+}
+
 typedef BOOL(WINAPI* TestMiniDumpWriteDumpFn)(HANDLE process, DWORD process_id, HANDLE file,
                                               MINIDUMP_TYPE dump_type,
                                               PMINIDUMP_EXCEPTION_INFORMATION exc_param,
@@ -1515,6 +1672,8 @@ int wmain(int argc, wchar_t** argv) {
     result = RunObjectTypes();
   } else if (wcscmp(argv[1], L"privileges") == 0) {
     result = RunPrivileges();
+  } else if (wcscmp(argv[1], L"thread-tokens") == 0) {
+    result = RunThreadTokens();
   } else if (wcscmp(argv[1], L"key-names") == 0) {
     result = RunKeyNames(argv[2]);
   } else if (wcsncmp(argv[1], L"dump-", 5u) == 0) {

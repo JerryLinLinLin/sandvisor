@@ -4584,6 +4584,73 @@ __declspec(noinline) bool SvHookIsSandboxDowngradeToken(_In_opt_ HANDLE token) {
   return false;
 }
 
+typedef struct SvTokenRights {
+  LUID logon_id;
+  uint64_t members;     // Hash of the user, the groups with their state, and the integrity label
+  uint64_t privileges;  // One bit for each privilege, also when it is switched off
+} SvTokenRights;
+
+static uint64_t HashSid(_In_ PSID sid) {
+  const size_t sub_count = ((const SID*)sid)->SubAuthorityCount;
+  return SvFnv1a64(sid, offsetof(SID, SubAuthority) + sub_count * sizeof(DWORD));
+}
+
+__declspec(noinline) static bool ReadTokenRights(_In_ HANDLE token, _Out_ SvTokenRights* out) {
+  memset(out, 0, sizeof(*out));
+  ULONG ret_len = 0u;
+  TOKEN_STATISTICS statistics = {0};
+  if (!NT_SUCCESS(NtQueryInformationToken(token, TokenStatistics, &statistics, sizeof(statistics),
+                                          &ret_len))) {
+    return false;
+  }
+  out->logon_id = statistics.AuthenticationId;
+
+  // Room for about 30 groups. A token with more fails the query.
+  uint64_t buf[128] = {0};
+  if (!NT_SUCCESS(NtQueryInformationToken(token, TokenUser, buf, (ULONG)sizeof(buf), &ret_len))) {
+    return false;
+  }
+  out->members = HashSid(((const TOKEN_USER*)buf)->User.Sid);
+
+  if (!NT_SUCCESS(NtQueryInformationToken(token, TokenGroups, buf, (ULONG)sizeof(buf), &ret_len))) {
+    return false;
+  }
+  const TOKEN_GROUPS* groups = (const TOKEN_GROUPS*)buf;
+  for (DWORD i = 0u; i < groups->GroupCount; ++i) {
+    const uint64_t member[3] = {out->members, HashSid(groups->Groups[i].Sid),
+                                groups->Groups[i].Attributes};
+    out->members = SvFnv1a64(member, sizeof(member));
+  }
+
+  if (!NT_SUCCESS(
+          NtQueryInformationToken(token, TokenPrivileges, buf, (ULONG)sizeof(buf), &ret_len))) {
+    return false;
+  }
+  const TOKEN_PRIVILEGES* privileges = (const TOKEN_PRIVILEGES*)buf;
+  for (DWORD i = 0u; i < privileges->PrivilegeCount; ++i) {
+    const LUID privilege = privileges->Privileges[i].Luid;
+    if (privilege.HighPart != 0 || privilege.LowPart >= 64u) {
+      return false;
+    }
+    out->privileges |= 1ULL << privilege.LowPart;
+  }
+  return true;
+}
+
+__declspec(noinline) bool SvHookIsOwnLogonToken(_In_ HANDLE token) {
+  // This pseudo handle is the token of the process, whatever the calling thread impersonates.
+  const HANDLE process_token = GetCurrentProcessToken();
+  SvTokenRights given;
+  SvTokenRights own;
+  // The logon and the user are not enough. Every SYSTEM process shares them, and what sets
+  // TrustedInstaller apart is one of its groups. What holds a sandboxed process back is not in
+  // SvTokenRights at all, so such a process is left out.
+  return !SvHookIsSandboxDowngradeToken(process_token) && ReadTokenRights(token, &given) &&
+         ReadTokenRights(process_token, &own) && given.logon_id.LowPart == own.logon_id.LowPart &&
+         given.logon_id.HighPart == own.logon_id.HighPart && given.members == own.members &&
+         (given.privileges & ~own.privileges) == 0u;
+}
+
 __declspec(noinline) static bool ReadObjAttrImpersonationLevel(
     _In_opt_ const OBJECT_ATTRIBUTES* oa_ptr, _Out_ uint32_t* out_level,
     _Inout_ uint16_t* io_flags) {
@@ -4701,6 +4768,9 @@ static BOOL WINAPI HookSetThreadToken(_In_opt_ PHANDLE thread, _In_opt_ HANDLE t
       (void)SvTlvAddHandlePid(&tlv, 0u, thread_handle, target_pid);
       (void)SvTlvAddU32(&tlv, 1u, target_tid);
       (void)SvTlvAddPtr(&tlv, 2u, token);
+      if (ok && target_pid == SvGetCurrentProcessId() && SvHookIsOwnLogonToken(token)) {
+        (void)SvTlvAddU32(&tlv, 3u, 1u);
+      }
       SvHookPublishTlvWithCaller(kSvApiSetThreadToken, kSvApiCatProcess, ev_flags, ok ? 1 : 0,
                                  &caller, (uint64_t)(uintptr_t)token, &tlv);
     }

@@ -177,7 +177,8 @@
       "module": "advapi32.dll",
       "category": "Service",
       "params": [
-        { "slot": 0, "label": "token", "wire_type": "Ptr" }
+        { "slot": 0, "label": "token", "wire_type": "Ptr" },
+        { "slot": 1, "label": "sameLogon", "wire_type": "U32", "format": "bool" }
       ]
     },
     {

@@ -3793,7 +3793,14 @@ internal sealed class DetectionEventAdapter
         else if (apiToken is "SetThreadToken" or "ImpersonateLoggedOnUser")
         {
             fields["operation"] = apiToken == "SetThreadToken" ? "set_thread_token" : "impersonate_logged_on_user";
-            fields["tag"] = "token_impersonate";
+
+            // .NET and the Windows management library put a copy of the program's own token on a thread to switch on
+            // privileges for a moment. The hook marks a token that gives the thread nothing the process lacks. The mark
+            // only counts in the arguments, because the detail can hold the name of a library.
+            if (ExtractNamedArgValue(summary, "sameLogon=") != "true")
+            {
+                fields["tag"] = "token_impersonate";
+            }
         }
         else if (apiToken == "CreateProcessWithTokenW")
         {

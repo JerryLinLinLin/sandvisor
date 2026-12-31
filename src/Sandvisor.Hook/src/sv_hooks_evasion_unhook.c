@@ -1966,6 +1966,9 @@ static BOOL WINAPI HookImpersonateLoggedOnUser(_In_ HANDLE token) {
       SvTlvBuilder tlv;
       SvTlvInit(&tlv);
       (void)SvTlvAddPtr(&tlv, 0u, token);
+      if (ok && SvHookIsOwnLogonToken(token)) {
+        (void)SvTlvAddU32(&tlv, 1u, 1u);
+      }
       SvHookPublishTlvWithCaller(kSvApiImpersonateLoggedOnUser, kSvApiCatService, 0u, ok ? 1 : 0,
                                  &caller, 0u, &tlv);
     }

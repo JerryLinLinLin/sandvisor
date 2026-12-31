@@ -201,6 +201,12 @@ void SvHookQueryPidTidFromThreadHandle(_In_opt_ HANDLE thread_handle, _Out_ uint
 // (CreateRestrictedToken / Chromium renderer sandbox), or below Medium integrity.
 bool SvHookIsSandboxDowngradeToken(_In_opt_ HANDLE token);
 
+// Returns true when a thread that takes token stays who the process is: the same user in the same
+// logon session, with the same groups and integrity level, and with no privilege that the process
+// token lacks. Whether a privilege is switched on does not matter. Returns false when a query
+// fails, such as for a handle without TOKEN_QUERY.
+bool SvHookIsOwnLogonToken(_In_ HANDLE token);
+
 // Publishes an API event with caller provenance (defaults detail to caller_module if NULL)
 // and periodically triggers throttled hook & ETW integrity verification.
 void SvHookPublishWithCaller(
