@@ -45,7 +45,7 @@
         <img src="docs/images/feature-native-windows-light.png" alt="沙盒應用程式以帶彩色隔離邊框的原生視窗直接執行於 Windows 11 主機桌面，與本機軟體並排共存">
       </picture>
       <p><strong>原生桌面視窗與應用程式多開</strong></p>
-      <p>沙盒內的應用程式直接以原生視窗執行於主機桌面上，與本機軟體並排使用。在多個獨立沙盒中同時執行同一款軟體，即可實現應用程式多開與多帳號並行，資料互不干擾。當外部 AI Agent 在背景操控沙盒內的應用介面時，你可以繼續在本機前景正常辦公而不被搶占焦點或鍵鼠，同時即時看到沙盒視窗中的每一步操作。</p>
+      <p>沙盒內的應用程式直接以原生視窗執行於主機桌面上，與本機軟體並排使用。在多個獨立沙盒中同時執行同一款軟體，即可實現應用程式多開與多帳號並行，資料互不干擾。AI Agent 可以在背景操作沙盒內的應用程式，你可以繼續正常工作。它不會占用你的鍵盤、滑鼠與目前的視窗，每一步操作你都能即時看到。</p>
     </td>
   </tr>
   <tr>
@@ -60,10 +60,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-behavior-monitor-dark.png">
-        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor 即時行為監視介面：處理程序階層、活動表格與互動式關聯圖">
+        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor 即時分析頁面：執行中沙盒的安全評分、行為畫像、評分曲線與 MITRE ATT&amp;CK 技術">
       </picture>
-      <p><strong>即時行為監視與衍生物提取</strong></p>
-      <p>即時追蹤不信任軟體在執行期間的全部操作。透過可篩選表格與互動式關聯圖，直觀檢視處理程序階層、檔案異動、登錄檔修改、網路連線，以及可選開啟的深度 API 追蹤（明文預覽、記憶體擷取與安全訊號連動）；沙盒關閉後可複查磁碟變更，安全提取衍生物回本機。</p>
+      <p><strong>即時威脅偵測與行為監視</strong></p>
+      <p>即時追蹤不信任軟體在執行期間的操作。內建偵測規則將行為對應到 MITRE ATT&amp;CK，並持續給出安全評分與結論。除非你接入自己的 AI 模型，全程離線完成。每項偵測結果都可以在表格或關聯圖中查到相關的處理程序、檔案異動、登錄檔修改與網路連線。視需要開啟深度 API 追蹤後，還能檢視解密後的內容與記憶體中的程式。沙盒關閉後可閱讀分析報告、複查磁碟變更，並安全提取衍生物回本機。</p>
     </td>
   </tr>
   <tr>
@@ -81,7 +81,7 @@
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor 可重複使用的軟體範本與快照管理">
       </picture>
       <p><strong>可自訂範本、內建軟體商店與應用程式啟動台</strong></p>
-      <p>匯入一次 Windows 11 ISO 即可共用同一基礎磁碟建立可重複使用的軟體範本，透過內建軟體商店以 WinGet 一鍵安裝、檢視與更新應用程式，並從應用程式頁或帶有 Sandvisor 標誌的桌面與開始功能表捷徑一鍵以暫時或永久沙盒啟動，同時隨時保存快照或休眠狀態。</p>
+      <p>只需匯入一次 Windows 11 ISO，即可建立多個可重複使用的軟體範本，它們共用同一個基礎磁碟。內建軟體商店透過 WinGet 一鍵安裝與更新應用程式。你可以從應用程式頁啟動這些應用程式，也可以使用帶有 Sandvisor 標誌的桌面與開始功能表捷徑。每次啟動可以選擇暫時或永久沙盒，並可隨時保存快照或休眠。</p>
     </td>
   </tr>
 </table>
@@ -98,7 +98,7 @@
 | 右鍵選單與拖曳一鍵啟動 | ✅ | ❌ | ✅ | ❌ |
 | 帶隔離邊框的原生桌面視窗 | ✅ | ❌ | ✅ | ⚠️⁶ |
 | 隔離 GPU 硬體加速與多顯示卡選擇 | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
-| 即時行為監視與互動式關聯圖 | ✅ | ❌ | ❌ | ❌ |
+| 即時行為監視、威脅偵測與安全評分 | ✅ | ❌ | ❌ | ❌ |
 | 關機磁碟變更複查與安全衍生物提取 | ✅ | ❌ | ⚠️⁹ | ❌ |
 | 斷網 / 僅外網 / 區域網路橋接 / 自訂網路 | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
 | 指定本機 VPN 網路卡轉發與斷線封鎖 | ✅ | ❌ | ⚠️¹² | ❌ |
@@ -149,7 +149,7 @@ winget install JerryLinLinLin.Sandvisor
 
 ## 命令列與 AI Agent Skills
 
-`sandvisor` 提供 Native AOT 命令列工具，涵蓋沙盒、範本應用程式啟動（`app`）、無介面命令執行（`exec`、`sandbox job`）、雙向檔案複製（`cp`）、多沙盒圖形介面與沙盒內 UAC 自動化（`gui`、`gui uac`）、快照、網路隔離、行為遙測、範本、基礎映像檔、設定與診斷匯出。所有命令皆支援結構化 `--json` 輸出、標準結束代碼與 Windows UAC 權限對齊，也可以直接在桌面應用程式的 **設定 → 整合** 一鍵安裝內建 AI Agent 技能：
+`sandvisor` 是供指令碼與 AI Agent 使用的命令列工具，可以管理沙盒、快照、範本、基礎映像檔、網路與設定。它可以啟動範本中的應用程式（`app`），不開啟視窗直接執行命令（`exec`、`sandbox job`），並雙向複製檔案（`cp`）。它還可以操作沙盒內的應用程式視窗與 UAC 提示（`gui`、`gui uac`），讀取行為記錄，並匯出診斷資訊。所有命令都支援 `--json` 輸出與固定的結束代碼，需要系統管理員權限時會請求 UAC 授權。內建的 AI Agent 技能可以在 **設定 → 整合** 中一鍵安裝：
 
 ```powershell
 # 檢視服務狀態與執行中的沙盒
@@ -173,7 +173,7 @@ sandvisor skill install --detected
 
 ## 相關文件
 
-- 系統架構規格：[簡體中文](docs/architecture/README.zh-CN.md) | [English](docs/architecture/README.md)，多章節工程架構文件，涵蓋虛擬化隔離、磁碟分層、視窗顯示、選用深度 API 追蹤與零信任鑑識。
+- 系統架構規格：[簡體中文](docs/architecture/README.zh-CN.md) | [English](docs/architecture/README.md)，多章節工程架構文件，涵蓋虛擬化隔離、磁碟分層、視窗顯示、選用深度 API 追蹤、零信任鑑識與行為偵測。
 - 完整功能清單：[簡體中文](docs/feature-list.zh-CN.md) | [English](docs/feature-list.md)，收錄所有產品功能與常見使用情境。
 - 開發與建置指南：[簡體中文](DEVELOPMENT.zh-CN.md) | [English](DEVELOPMENT.md)，說明本機開發環境、從原始碼建置、執行測試、封裝安裝程式與新增介面語言。
 

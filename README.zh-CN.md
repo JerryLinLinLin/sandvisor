@@ -45,7 +45,7 @@
         <img src="docs/images/feature-native-windows-light.png" alt="沙盒应用以带彩色隔离边框的原生窗口直接运行在 Windows 11 本机桌面，与本机应用并排共存">
       </picture>
       <p><strong>原生桌面窗口与应用多开</strong></p>
-      <p>沙盒内的应用直接以原生窗口运行在本机桌面上，与本机软件并排使用。在多个独立沙盒中同时运行同一款软件，即可实现应用多开与多账号并行，数据互不干扰。当外部 AI Agent 在后台操控沙盒内的应用界面时，你可以继续在本机前台正常办公而不被抢占焦点或键鼠，同时实时看到沙盒窗口中的每一步操作。</p>
+      <p>沙盒内的应用直接以原生窗口运行在本机桌面上，与本机软件并排使用。在多个独立沙盒中同时运行同一款软件，即可实现应用多开与多账号并行，数据互不干扰。AI Agent 可以在后台操作沙盒内的应用，你可以继续正常工作。它不会占用你的键盘、鼠标和当前窗口，每一步操作你都能实时看到。</p>
     </td>
   </tr>
   <tr>
@@ -60,10 +60,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-behavior-monitor-dark.png">
-        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor 实时行为监视界面：进程层级树、事件表格与交互式关系图谱">
+        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor 实时分析页面：运行中沙盒的安全评分、行为画像、评分曲线与 MITRE ATT&amp;CK 技术">
       </picture>
-      <p><strong>实时行为监视与衍生物提取</strong></p>
-      <p>实时追踪不可信软件在运行期间的全部操作。通过可筛选表格与交互式关系图谱，直观查看进程层级、文件改动、注册表修改、网络连接，以及按需开启的深度 API 追踪（明文预览、内存载荷捕获与安全信号联动）；沙盒关闭后可复查磁盘变更，安全提取衍生物回本机。</p>
+      <p><strong>实时威胁检测与行为监视</strong></p>
+      <p>实时追踪不可信软件在运行期间的操作。内置检测规则将行为对应到 MITRE ATT&amp;CK，并持续给出安全评分与结论。除非你接入自己的 AI 模型，全程离线完成。每条检测结果都可以在表格或关系图中查到相关的进程、文件改动、注册表修改与网络连接。按需开启深度 API 追踪后，还能查看解密后的内容和内存中的程序。沙盒关闭后可阅读分析报告、复查磁盘变更，并安全提取衍生物回本机。</p>
     </td>
   </tr>
   <tr>
@@ -73,7 +73,7 @@
         <img src="docs/images/feature-network-isolation-light.png" alt="Sandvisor 单沙盒五种网络隔离模式与连接本机 VPN 网卡的 VPN 隧道设置">
       </picture>
       <p><strong>灵活的网络、VPN 与数据隔离</strong></p>
-      <p>为每个沙盒独立配置断网、仅外网、VPN 隧道、局域网桥接或自定义 NAT。支持指定本机 VPN 虚拟网卡转发全量流量，运行中实时切换，断线自动阻断；共享目录与临时挂载支持运行中即时卸载，剪贴板与监视策略均按沙盒独立生效。</p>
+      <p>为每个沙盒独立配置断网、仅外网、VPN 隧道、局域网桥接或自定义 NAT。可以让全部流量只经过指定的本机 VPN 网卡，运行中可以更换，VPN 断开时沙盒自动断网。共享文件夹可以在运行中随时断开，剪贴板与行为监视也按沙盒分别设置。</p>
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -81,7 +81,7 @@
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor 可复用软件模板与快照管理">
       </picture>
       <p><strong>可定制模板、内置软件商店与应用启动台</strong></p>
-      <p>导入一次 Windows 11 ISO 即可基于同一基础磁盘构建可复用软件模板，通过内置软件商店借助 WinGet 一键安装、查看和更新应用，并在应用页或带 Sandvisor 角标的桌面与开始菜单快捷方式中一键以临时或永久沙盒启动，同时随时保存快照或休眠状态。</p>
+      <p>只需导入一次 Windows 11 ISO，即可制作多个可重复使用的软件模板，它们共用同一个基础磁盘。内置软件商店通过 WinGet 一键安装和更新应用。你可以从应用页启动这些应用，也可以使用带 Sandvisor 标志的桌面与开始菜单快捷方式。每次启动可以选择临时或持久化沙盒，并可随时保存快照或休眠。</p>
     </td>
   </tr>
 </table>
@@ -98,7 +98,7 @@
 | 右键菜单与拖放一键启动 | ✅ | ❌ | ✅ | ❌ |
 | 带隔离边框的原生桌面窗口 | ✅ | ❌ | ✅ | ⚠️⁶ |
 | 隔离 GPU 硬件加速与多显卡选择 | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
-| 实时行为监视与交互式关系图谱 | ✅ | ❌ | ❌ | ❌ |
+| 实时行为监视、威胁检测与安全评分 | ✅ | ❌ | ❌ | ❌ |
 | 关机磁盘变更核验与安全衍生物提取 | ✅ | ❌ | ⚠️⁹ | ❌ |
 | 断网 / 仅外网 / 局域网桥接 / 自定义网络 | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
 | 指定本机 VPN 网卡转发与断线阻断 | ✅ | ❌ | ⚠️¹² | ❌ |
@@ -149,7 +149,7 @@ winget install JerryLinLinLin.Sandvisor
 
 ## 命令行与 AI Agent Skills
 
-`sandvisor` 提供面向脚本与 AI Agent 的 Native AOT 命令行工具，覆盖沙盒、模板应用启动（`app`）、无界面命令执行（`exec`、`sandbox job`）、双向文件传输（`cp`）、多沙盒图形界面与客机 UAC 自动化（`gui`、`gui uac`）、快照、网络策略、行为遥测、模板、基础镜像、系统设置与诊断导出。全部命令支持结构化 `--json` 输出、标准退出码与 Windows UAC 权限对齐，也可以直接在桌面端 **设置 → 集成** 一键安装内置 AI Agent 技能：
+`sandvisor` 是供脚本与 AI Agent 使用的命令行工具，可以管理沙盒、快照、模板、基础镜像、网络与设置。它可以启动模板中的应用（`app`），不打开窗口直接执行命令（`exec`、`sandbox job`），并双向复制文件（`cp`）。它还可以操作沙盒内的应用窗口与 UAC 提示（`gui`、`gui uac`），读取行为记录，并导出诊断信息。所有命令都支持 `--json` 输出与固定的退出码，需要管理员权限时会请求 UAC 授权。内置的 AI Agent 技能可以在 **设置 → 集成** 中一键安装：
 
 ```powershell
 # 查看服务状态与运行中的沙盒
@@ -158,7 +158,7 @@ sandvisor status --json
 # 在自动清理的临时沙盒中无界面直接执行命令（无需 GUI/RDP）
 sandvisor exec --ephemeral --network air-gapped --json -- whoami /groups
 
-# 在后台静默启动沙盒并自动化操作图形界面应用（原生无缝窗口实时可见，不抢占本机焦点与鼠标）
+# 在后台启动沙盒并操作其中的应用窗口（过程实时可见，不占用本机的当前窗口与鼠标）
 sandvisor sandbox start Dev-Box --background --json
 sandvisor gui snapshot Dev-Box --annotate --screenshot .\ui.png --overwrite --json
 sandvisor gui click Dev-Box --ref e12 --snapshot-id snap-1 --json
@@ -173,7 +173,7 @@ sandvisor skill install --detected
 
 ## 相关文档
 
-- [技术架构说明](docs/architecture/README.zh-CN.md)：多章节工程架构文档，涵盖虚拟化隔离、磁盘分层、窗口显示、可选深度 API 追踪与零信任取证。
+- [技术架构说明](docs/architecture/README.zh-CN.md)：多章节工程架构文档，涵盖虚拟化隔离、磁盘分层、窗口显示、可选深度 API 追踪、零信任取证与行为检测。
 - [功能全景清单](docs/feature-list.zh-CN.md)：查看全部功能列表与典型使用场景。
 - [开发与构建指南](DEVELOPMENT.zh-CN.md)：了解本地环境配置、从源码构建、运行测试、打包安装包及新增界面语言。
 

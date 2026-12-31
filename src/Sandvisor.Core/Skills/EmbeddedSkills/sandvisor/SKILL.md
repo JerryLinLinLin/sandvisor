@@ -123,9 +123,17 @@ sandvisor network vpn-adapters --up-only --json
 sandvisor run --mode ephemeral --network vpn-tunnel --vpn-adapter "WireGuard" --json "C:\Downloads\client.exe"
 ```
 
+### Launch an App Installed in a Software Template
+```powershell
+sandvisor app list --json
+sandvisor app run "Firefox" --mode ephemeral --json
+```
+
 ### Inspect Behavior Telemetry & Extract Artifacts
 ```powershell
 sandvisor telemetry summary <sandbox-id> --json
+# Safety score, verdict, and findings; add a written report with: telemetry report <sandbox-id> --generate
+sandvisor telemetry analysis <sandbox-id> --json
 sandvisor telemetry query <sandbox-id> --tab processes --page 1 --page-size 50 --json
 sandvisor telemetry query <sandbox-id> --tab registry --filter persistence:eq:true --json
 sandvisor telemetry query <sandbox-id> --tab network --filter status:eq:blocked --json

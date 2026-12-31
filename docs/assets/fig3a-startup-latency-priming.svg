@@ -35,96 +35,96 @@
   </defs>
 
   <rect width="1080" height="572" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Tier 3 Hidden-Desktop RAIL Session Pre-Warming and Dekker Adopter Barrier</text>
+  <text x="40" y="38" class="f h1">Advance Sign-In on a Hidden Desktop</text>
 
   <!-- Left Zone: Host Privileged Service & Isolated Hidden Desktop -->
   <rect x="40" y="58" width="424" height="484" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="56" y="80" class="f zone">HOST PRIVILEGED SERVICE &amp; ISOLATED HIDDEN DESKTOP</text>
+  <text x="56" y="80" class="f zone">HOST: BACKGROUND SERVICE, HIDDEN DESKTOP</text>
 
   <!-- Stage 1: Warm Standby Pool -->
   <rect x="56" y="96" width="392" height="108" rx="8" fill="#1D1D1F"/>
   <circle cx="78" cy="122" r="10" fill="#0071E3"/><text x="78" y="122" class="f num">1</text>
   <use href="#i-server" x="96" y="113" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="120" y="126" class="f node-inv-md">Warm Standby Pool (&gt;= 12 GiB Host RAM)</text>
-  <text x="72" y="152" class="f meta-inv">Checks User Defaults &amp; Single-User SID Ownership</text>
+  <text x="120" y="126" class="f node-inv-md">Standby Sandbox (&gt;= 12 GiB Host RAM)</text>
+  <text x="72" y="152" class="f meta-inv">Records the active user of the host</text>
 
   <rect x="70" y="164" width="364" height="28" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-lock" x="80" y="171" width="14" height="14" class="ic" stroke="#0071E3"/>
-  <text x="102" y="182" class="f node-inv-xs">Dekker StoreLoad Adopter Barrier Before RDP Tunnel</text>
+  <text x="102" y="182" class="f node-inv-xs">Checks for a launch before RDP connects</text>
 
   <!-- Arrow 1 -> 2 -->
   <line x1="252" y1="204" x2="252" y2="234" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="346" y="223" class="f edge">Kill-on-Close Job (Suspended)</text>
+  <text x="346" y="223" class="f edge">Starts P1 suspended</text>
 
   <!-- Stage 2: Coordinator P1 -->
   <rect x="56" y="238" width="392" height="94" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="78" cy="264" r="10" fill="#1D1D1F"/><text x="78" y="264" class="f num">2</text>
   <use href="#i-monitor" x="96" y="255" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="120" y="268" class="f node">Coordinator P1 (winsta0\default)</text>
-  <text x="72" y="294" class="f meta">Captures Real Monitor Geometry &amp; Per-Monitor DPI</text>
-  <text x="72" y="314" class="f meta">CreateDesktop Omitting DESKTOP_SWITCHDESKTOP</text>
+  <text x="120" y="268" class="f node">Coordinator P1, Normal Desktop</text>
+  <text x="72" y="294" class="f meta">Reads monitor size and scaling</text>
+  <text x="72" y="314" class="f meta">Creates a desktop that is never shown</text>
 
   <!-- Arrow 2 -> Hidden Desktop -->
   <line x1="252" y1="332" x2="252" y2="362" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="344" y="351" class="f edge">Spawn Suspended on Desktop</text>
+  <text x="344" y="351" class="f edge">Creates P2 suspended</text>
 
   <!-- Subtle Inner Box: Hidden Desktop -->
   <rect x="52" y="366" width="400" height="160" rx="8" fill="#FFFFFF" stroke="#D2D2D7" stroke-dasharray="4 3"/>
-  <text x="66" y="385" class="f subzone">HIDDEN DESKTOP (ZERO POPUPS / ZERO FOCUS STEAL)</text>
+  <text x="66" y="385" class="f subzone">HIDDEN DESKTOP (USER IS NOT DISTURBED)</text>
 
   <!-- Stage 3: Hidden-Desktop Worker P2 -->
   <rect x="64" y="396" width="376" height="118" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
   <circle cx="86" cy="420" r="10" fill="#0071E3"/><text x="86" y="420" class="f num">3</text>
   <use href="#i-shield" x="104" y="411" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="128" y="424" class="f node">Hidden-Desktop Worker P2</text>
-  <text x="80" y="448" class="f meta">Runs Headless Logon Without Stealing User Focus</text>
+  <text x="128" y="424" class="f node">Worker P2</text>
+  <text x="80" y="448" class="f meta">Signs in to the guest over RDP</text>
 
   <rect x="78" y="460" width="348" height="42" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="88" y="477" class="f node-xs">Independent Service Peer Verification</text>
-  <text x="88" y="493" class="f meta-sm">Job, Parent PID, SID, Elevation, Image Path, Pinned EPROCESS</text>
+  <text x="88" y="477" class="f node-xs">Eight checks by the service</text>
+  <text x="88" y="493" class="f meta-sm">Including Job Object, parent, user, rights, and file path</text>
 
   <!-- Right Zone: Warm Standby Virtual Machine -->
   <rect x="616" y="58" width="424" height="484" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="630" y="80" class="f zone">WARM STANDBY VIRTUAL MACHINE (PAUSED AT 0% CPU / 0 VRAM)</text>
+  <text x="630" y="80" class="f zone">STANDBY SANDBOX (VIRTUAL MACHINE)</text>
 
   <!-- Stage 6: Instant Single-User Claim & Live Attach -->
   <rect x="632" y="96" width="392" height="114" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.8"/>
   <circle cx="654" cy="122" r="10" fill="#0071E3"/><text x="654" y="122" class="f num">6</text>
   <use href="#i-window" x="672" y="113" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="696" y="126" class="f node">Instant Single-User Claim &amp; Live Attach</text>
-  <text x="648" y="152" class="f meta">Matching-SID Launch Resumes or Adopts In-Flight</text>
-  <text x="648" y="171" class="f meta">Recycles rdpclip.exe Only on Clipboard Policy Change</text>
-  <text x="648" y="190" class="f meta">Attaches Pure-Win32 RAIL Worker for Live Windows</text>
+  <text x="696" y="126" class="f node">Launch by the Same User</text>
+  <text x="648" y="152" class="f meta">Takes over the paused or starting VM</text>
+  <text x="648" y="171" class="f meta">Restarts rdpclip.exe if clipboard policy changed</text>
+  <text x="648" y="190" class="f meta">Connects the window process to session 1</text>
 
   <!-- Arrow 5 -> 6 -->
   <line x1="828" y1="246" x2="828" y2="214" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="912" y="234" class="f edge">Resume on SID Match</text>
+  <text x="912" y="234" class="f edge">Resume at launch</text>
 
   <!-- Stage 5: Zero-CPU / Zero-VRAM Pause & Fail-Closed Guard -->
   <rect x="632" y="246" width="392" height="112" rx="8" fill="#1D1D1F"/>
   <circle cx="654" cy="272" r="10" fill="#0071E3"/><text x="654" y="272" class="f num">5</text>
   <use href="#i-power" x="672" y="263" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="696" y="276" class="f node-inv-md">Zero-CPU / Zero-VRAM Pause &amp; Fail-Closed Guard</text>
-  <text x="648" y="302" class="f meta-inv">LUN 1 GPU Drivers Mounted (vGPU Hot-Plug Deferred)</text>
+  <text x="696" y="276" class="f node-inv-md">Paused, No CPU or Video Memory Used</text>
+  <text x="648" y="302" class="f meta-inv">LUN 1 connected, GPU follows at launch</text>
 
   <rect x="646" y="314" width="364" height="30" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-shield" x="656" y="322" width="14" height="14" class="ic" stroke="#A1A1A6"/>
-  <text x="677" y="333" class="f node-inv-xs">Fail-Closed: Post-Exposure Failure Discards Tainted VM</text>
+  <text x="677" y="333" class="f node-inv-xs">Failure after opening: the VM is deleted</text>
 
   <!-- Arrow 4 -> 5 -->
   <line x1="828" y1="394" x2="828" y2="362" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="914" y="382" class="f edge">WTSDisconnected Pause</text>
+  <text x="914" y="382" class="f edge">Disconnect and pause</text>
 
   <!-- Stage 4: RDP Listener Probe & RAIL Session 1 -->
   <rect x="632" y="394" width="392" height="124" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="654" cy="420" r="10" fill="#1D1D1F"/><text x="654" y="420" class="f num">4</text>
   <use href="#i-layers" x="672" y="411" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="696" y="424" class="f node">RDP Listener Probe &amp; RAIL Session 1</text>
-  <text x="648" y="449" class="f meta">GetExtendedTcpTable Port 3389 + Setup Done</text>
-  <text x="648" y="468" class="f meta">Hidden Logon Warms userinit → rdpinit → rdpshell</text>
+  <text x="696" y="424" class="f node">Sign-In to Session 1</text>
+  <text x="648" y="449" class="f meta">Waits for port 3389 and Windows Setup</text>
+  <text x="648" y="468" class="f meta">Starts userinit → rdpinit → rdpshell</text>
 
   <rect x="646" y="480" width="364" height="26" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="658" y="497" class="f meta-sm">Cleanly Disconnects Session 1 (WTSDisconnected) Before Pause</text>
+  <text x="658" y="497" class="f meta-sm">Session then stays in the WTSDisconnected state</text>
 
   <!-- Center Hardware & Privilege Boundary -->
   <line x1="540" y1="58" x2="540" y2="542" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
@@ -132,17 +132,17 @@
   <!-- Top Dashed Connector: Stage 1 Dekker Barrier -> Stage 6 Claim/Adopt -->
   <line x1="448" y1="150" x2="628" y2="150" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
   <rect x="473" y="108" width="134" height="32" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <text x="540" y="121" class="f edge">Dekker Barrier</text>
-  <text x="540" y="134" class="f edge">Claim or Adopt</text>
+  <text x="540" y="121" class="f edge">User check</text>
+  <text x="540" y="134" class="f edge">at launch</text>
 
   <!-- Center Boundary Label Box -->
   <rect x="468" y="276" width="144" height="46" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
-  <text x="540" y="295" class="f edge" fill="#1D1D1F">Peer-Verified Loopback</text>
+  <text x="540" y="295" class="f edge" fill="#1D1D1F">Checked loopback</text>
   <text x="540" y="311" class="f edge">&amp; SVA1 HvSocket</text>
 
   <!-- Bottom Active Priming Connector: Stage 3 P2 -> Service Allowlist -> Stage 4 Guest Session 1 -->
   <line x1="440" y1="456" x2="628" y2="456" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
   <rect x="472" y="412" width="136" height="34" rx="8" fill="#0071E3"/>
-  <text x="540" y="423" class="f num-sm">Service Allowlist</text>
-  <text x="540" y="436" class="f num-sm">SVA1 Tunnel (VMBus)</text>
+  <text x="540" y="423" class="f num-sm">Only P2 allowed</text>
+  <text x="540" y="436" class="f num-sm">SVA1 over VMBus</text>
 </svg>

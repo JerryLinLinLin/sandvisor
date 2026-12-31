@@ -1,305 +1,278 @@
 **English** | [简体中文](03-rail-latency-standby-and-gpupv.zh-CN.md) | [Architecture Index](README.md)
 
-# Chapter 3: Seamless RAIL windows, startup latency optimization, standby, and GPU-PV
+# Chapter 3: RAIL display, startup latency, and GPU-PV
 
-## 1. Network-independent RAIL display, protocol hardening, and DWM borders
+## 1. Displaying app windows without a network
 
-### Why nested desktops and network-bound RDP fail everyday isolation
+### Limits of nested desktops and ordinary remote desktop connections
 
-Traditional desktop virtual machines render an entire secondary Windows desktop inside one bounded viewport. That viewport carries its own taskbar, Start menu, wallpaper, and window switcher. Moving between a host browser and a sandboxed document forces repeated focus switching across two desktops. That split breaks multi-monitor layouts and standard Alt+Tab workflows.
+A traditional desktop virtual machine shows a second, complete Windows desktop in a single window. This desktop has its own taskbar, Start menu, wallpaper, and window switcher. A user who works with a browser on the PC and a document in the virtual machine has to switch between two desktops again and again. This also disrupts window layouts on several monitors and switching with Alt+Tab.
 
-Microsoft's Remote Applications Integrated Locally (RAIL)[^rail] extension to the Remote Desktop Protocol (RDP)[^rdp] removes the nested desktop frame. Paired with the Remote Desktop Protocol Graphics Pipeline Extension (RDPEGFX)[^rdpegfx], RAIL tracks each top-level guest window individually. It then materializes a matching native window on the host Windows 11 desktop. Sandboxed windows move freely across monitors, join host Alt+Tab switching, and group on the host taskbar.
+The Remote Desktop Protocol (RDP)[^rdp] of Microsoft has an extension called RAIL[^rail] that shows single app windows without the desktop around them. RAIL works together with RDPEGFX[^rdpegfx], the graphics extension of RDP. It follows every main window in the guest, the Windows system inside the virtual machine. For each one, it creates a native window on the desktop of the host, the PC that runs Sandvisor. Sandbox windows can move across monitors, appear in Alt+Tab, and form groups on the host taskbar.
 
-Conventional RDP relies on TCP/IP over a virtual network adapter. That dependency fails in offline sandboxes and in adapter-free VPN tunnel sandboxes. Both modes omit the virtual network card to eliminate Layer 2 and Layer 3 exposure. Display streaming must therefore operate without a virtual network adapter.
+An ordinary RDP connection uses TCP/IP over a virtual network adapter. Two kinds of sandboxes have no such adapter: those without network access and those that use the VPN tunnel. The adapter is left out so that the sandbox cannot reach the network through it. The images of the windows therefore need a path that works without a network adapter.
 
-### Dual-loopback `SVA1` HvSocket RAIL tunnel
+### A local connection through HvSocket
 
-Hyper-V exposes Hyper-V Socket (HvSocket)[^hvsocket] over VMBus[^vmbus]. That interface creates a byte stream across the virtualization boundary without a network card or virtual switch. Inside the guest, the Windows Remote Desktop service listens on guest loopback (`127.0.0.1:3389`). That listener stays active without a virtual network adapter and protects credentials and graphics frames with Transport Layer Security (TLS)[^tls].
+Hyper-V offers such a path with HvSocket[^hvsocket], which runs over VMBus[^vmbus]. It carries data directly between the host and the virtual machine, without a network adapter or virtual switch. In the guest, the Remote Desktop service of Windows waits for connections at the loopback address `127.0.0.1:3389`. A loopback address can be reached only from the same system, and it works without a network adapter. TLS[^tls] encrypts the sign-in data and the images there.
 
-Sandvisor connects host and guest through a dual-loopback bridge. Inside the VM, the guest agent binds its HvSocket listener to the parent host partition and rejects guest loopback peers. Each incoming display stream completes the `SVA1` one-round-trip mutual HMAC-SHA256[^hmac] handshake using the VM's per-boot 256-bit session key. Only after mutual authentication succeeds does the agent forward bytes to `127.0.0.1:3389`.
+Sandvisor joins a local connection in the guest and a local connection on the host through HvSocket. The guest agent is the Sandvisor service inside the guest. It accepts HvSocket connections only from the host and rejects connections from inside the guest. Every display connection begins with `SVA1`, the mutual authentication of Sandvisor. Host and guest prove to each other with HMAC-SHA256[^hmac] that they know the same key, and this takes only one exchange of messages. The key has 256 bits and is created anew for each start of the virtual machine. After both sides are verified, the guest agent passes the data on to `127.0.0.1:3389`.
 
-On the host, the privileged background service opens an ephemeral `127.0.0.1` loopback listener per running sandbox and pairs it with that HvSocket channel. Because any local host process can dial `127.0.0.1`, the bridge authenticates every connecting socket before relaying bytes. It queries the kernel TCP connection table via `GetExtendedTcpTable` to resolve the client process identifier (PID). It also checks the process creation timestamp to block PID recycling races. On every connection, the bridge confirms an exact Security Identifier (SID)[^sid] match with the sandbox owner. Official signed builds also enforce Authenticode[^authenticode] signature matching so only that sandbox's dedicated host RAIL worker can cross the bridge.
+On the host, the background service is the only Sandvisor program with system rights. It opens a temporary loopback address at `127.0.0.1` for each running sandbox and links it to the HvSocket connection. Any program on the host could connect to this address, so the service checks every connection before it passes on data. Windows keeps a table of TCP connections, from which the service reads the process ID (PID) of the connecting program. It also checks when that process was created, because Windows can give the PID of an ended process to a new one. The Security Identifier (SID)[^sid] of the user must match the owner of the sandbox. Official releases also check the Authenticode[^authenticode] signature. Only the window process of that sandbox can therefore use the connection.
 
-### Pure-Win32 zero-Avalonia headless RAIL workers
+### One window process for each sandbox
 
-Each running sandbox receives an isolated RAIL worker process in host user space, separate from the tray host and management window. These headless seamless workers load no cross-platform UI frameworks and no Skia graphics libraries. Inside each worker, Sandvisor hosts the Windows Remote Desktop ActiveX control (`mstscax.dll`)[^mstscax] in an unshown native Win32 popup window handle (HWND)[^hwnd]. Desktop Window Manager (DWM)[^dwm] cloaking keeps that native container invisible. Anchoring the hidden container at primary monitor origin `(0, 0)` without activation lets `mstscax.dll` read monitor geometry and scaling while keeping container chrome off screen.
+Each running sandbox has its own window process on the host, separate from the tray program and the management interface. It is compiled with Native AOT[^aot]. When it shows single app windows, it loads neither a user interface framework nor the Skia graphics library. The process uses `mstscax.dll`[^mstscax], the Remote Desktop component of Windows. This component needs a window of its own, which Windows identifies by a window handle (HWND)[^hwnd]. Users never see this window, because the Desktop Window Manager (DWM)[^dwm] hides it. It lies at position `(0, 0)` of the primary monitor and never becomes the active window. From there, the component can read the size and scaling of the monitors.
 
-Hosting `mstscax.dll` requires a Win32 Single-Threaded Apartment (STA)[^sta] message pump because Component Object Model (COM)[^com] callbacks and ActiveX events have single-thread affinity. Sandvisor runs each worker on a dedicated message-only (`HWND_MESSAGE`) STA dispatcher. Cross-thread posts merge wake messages through an atomic flag so high-frequency events cannot overflow the Win32 message queue. Synchronous COM calls inside `mstscax.dll` can pump nested modal message loops that swallow wake notifications early. The dispatcher therefore loops until its work queue is empty so no queued task gets stranded. Shutdown requests defer pre-quit cleanup until re-entrant drain depth reaches zero before posting `PostQuitMessage`. Deferring teardown avoids destroying ActiveX controls inside an active COM callback or WinEvent window-tracking hook.
+The Remote Desktop component is based on the Component Object Model (COM)[^com] and may be used only from one thread. Windows calls this rule Single-Threaded Apartment (STA)[^sta]. Each window process therefore has a dedicated thread that receives messages and handles them one after another. When many events arrive at once, one wake-up message stands for all of them, so the message queue of Windows cannot overflow. While the component is busy, it can take such a wake-up message out of the queue too early. The thread therefore keeps working until no task is left. On exit, it first waits until all calls of the component have returned. Removing the component during a call would not be safe.
 
-### Critical Windows 11 RDP protocol engineering
+### Five adjustments to Remote Desktop on Windows 11
 
-Driving `mstscax.dll` reliably over an offline HvSocket bridge on Windows 11 requires five protocol controls.
+Five adjustments make Remote Desktop on Windows 11 work reliably over HvSocket.
 
-First, Sandvisor enforces TCP-only transport on both sides. Windows 11 Remote Desktop clients try to negotiate the UDP transport extension (RDPEUDP)[^rdpeudp] alongside TCP. Over a TCP-only HvSocket tunnel, UDP probing causes avoidable connection stalls. A hostile guest could also send unsolicited `MULTITRANSPORT_REQUEST` Protocol Data Units (PDUs)[^pdu] to make `mstscax.dll` emit UDP packets over host loopback. Software templates therefore lock guest Remote Desktop policy to TCP-only transport. On the host, the worker disables both multi-transport negotiation and UDP transport on `mstscax.dll`. It verifies both settings by property readback and refuses to connect if property readback does not confirm both settings.
+First, both sides use only TCP. The Remote Desktop client of Windows 11 normally also tries UDP through the RDPEUDP[^rdpeudp] extension. HvSocket carries only the TCP connection, so these attempts cause unnecessary waiting. A hostile guest could also send an unexpected protocol message (PDU)[^pdu] that requests UDP. The component would then send UDP packets to the loopback address of the host. Every software template therefore limits the Remote Desktop service to TCP. On the host, the window process turns off the two UDP settings of the component. It reads both settings back and refuses to connect if either one is not confirmed.
 
-Second, Sandvisor disables unused peripherals one by one while keeping the base device-redirection channel loader active. Enabling the global `DisableRdpdr` flag on Windows 11 skips internal registration of the device-redirection configuration object and leaves an internal pointer null. The dynamic virtual channel loader then aborts with a null-pointer error before loading `RDPEGFX` and `RAIL`, which breaks seamless windows. Keeping the base loader intact, Sandvisor disables drives, smart cards, Plug and Play (PnP)[^pnp] devices, and Point-of-Service (POS) devices individually. It also disables dynamic devices, dynamic drives, and location redirection. The worker turns off server redirection PDU processing and confirms the disabled state by readback fail-closed. That safeguard stops a compromised guest from steering the client off loopback onto host network interfaces.
+Second, Sandvisor turns off unused devices one by one. RDP can make devices of the host available in the guest. Windows 11 has a single setting that turns all of this off, but using it causes an error inside the component. RDPEGFX and RAIL are then not loaded, and app windows cannot be shown. Sandvisor therefore keeps the general function active and turns off each kind of device separately. This covers drives, smart cards, Plug and Play (PnP)[^pnp] devices, and point-of-service (POS) devices. It also covers devices and drives that are added later, and the location of the PC. A Remote Desktop server can also ask the client to connect to a different server. The window process turns this function off, reads the setting back, and refuses to connect if it is not confirmed. A compromised guest therefore cannot redirect the connection to a network adapter of the host.
 
-Third, Sandvisor pairs continuous and discrete High-DPI scale factors and blocks server-generated mouse warps. Under the RDP core protocol specification, a Windows server ignores continuous desktop scaling without a paired discrete device scale factor (`100`, `140`, or `180`). At connect time and across monitor changes, the worker reads the monitor Dots Per Inch (DPI)[^dpi] and sends both continuous and mapped discrete factors. The worker also instructs `mstscax.dll` to drop incoming server-generated pointer updates. Programmatic mouse calls or GUI automation inside a sandbox can therefore never move the user's physical host cursor.
+Third, Sandvisor sends two scaling values and ignores mouse positions from the guest. The RDP specification has one value for the exact scaling of the desktop and one for the device, which can only be `100`, `140`, or `180`. Windows ignores the first value if the second is missing. When it connects, the window process reads the DPI[^dpi] of the monitor and sends both values. The interactive desktop, which shows the whole desktop of the guest in one window, sends them again when the scaling changes. The window process also tells the component to discard mouse positions that the guest sends. Programs and automation in the sandbox therefore cannot move the mouse of the host.
 
-Fourth, Sandvisor prevents first-open RDP white screens during session reconnection. Sending a synchronous display mode-set PDU as login completes on a reconnected session can crash the guest Remote Desktop Indirect Display Driver (`RdpIdd.dll`)[^rdpidd]. That crash leaves seamless windows stuck on a blank white frame. The worker records active desktop dimensions and scale on connect, skips redundant updates when geometry matches, and debounces resize and DPI updates by 250 milliseconds. Hidden session priming also connects at matching host virtual-desktop geometry and DPI so reconnection renders without an immediate mode switch.
+Fourth, Sandvisor avoids white windows after a reconnection. The screen size must not change at the moment when the sign-in to an existing session is completed. Such a change can crash `RdpIdd.dll`[^rdpidd], the display driver of Remote Desktop in the guest, and the windows then stay white. The interactive desktop therefore remembers the size and scaling of its connection and sends an update only when they have really changed. It waits until 250 milliseconds have passed without another change. The advance sign-in described in section 2 also uses the screen size and scaling of the host. A later connection can therefore show windows without changing the screen size first.
 
-Fifth, Sandvisor enforces one-way clipboard transfer from both sides under Native AOT[^aot]. In host-to-sandbox clipboard mode, guest Remote Desktop policy blocks guest-to-host transfer inside the VM. On the host, the RAIL worker enables manual clipboard synchronization on `mstscax.dll` and confirms that setting by property readback. If readback fails or the required COM interface is absent, the worker fails closed and turns off clipboard redirection.
+Fifth, both sides enforce a clipboard that works in only one direction. If the user allows copying only from the host to the sandbox, the Remote Desktop policy of the guest blocks the opposite direction. On the host, the window process switches the component to manual clipboard synchronization and reads the setting back. If the setting is not confirmed or a required interface is missing, the process turns off the shared clipboard.
 
-### Hardened DWM security borders and UAC projection
+### Colored window frames and UAC prompts
 
-Every visible sandboxed window carries a color-coded security border and sandbox label so users distinguish isolated apps from host software at a glance. Standard Win32 window rectangles include invisible Windows 11 drop-shadow margins. The border manager queries DWM extended frame bounds so each border aligns with the visible window edge with no transparent gap.
+Every visible sandbox window has a colored frame and a label with the name of the sandbox. Users can therefore tell sandbox apps from host programs at a glance. The window size that Windows normally reports includes an invisible margin for the shadow. Sandvisor asks DWM for the visible edges instead, so the frame touches the window without a gap.
 
-Window stacking follows Win32 Z-order bands. Windows separates top-level windows into a normal band and an elevated always-on-top band. A static always-on-top border floats above unrelated host foreground windows. A static normal border sinks behind always-on-top guest dialogs and popups. Sandvisor monitors foreground switches and desktop reorder events to track band transitions accurately. Each border stays right above its target sandbox window inside the matching band.
+The frame must also be at the right level among the other windows. Windows sorts windows into a normal level and a level that always stays on top. A frame that is always on top would cover unrelated host windows. A frame on the normal level would disappear behind sandbox dialogs that are always on top. Sandvisor watches for changes of the active window and of the window order. Each frame stays directly above its sandbox window and on the same level.
 
-Visual borders also enforce anti-spoofing rules and host handle limits. A hostile guest application can create untitled, borderless, or off-screen-origin windows to imitate a host dialog. Sandvisor frames every visible RAIL window measuring at least 24 by 24 Device-Independent Pixels (DIP)[^dip], regardless of title or style. Only small non-activatable tooltips (at most 48 by 48 DIP) and invisible, protocol-authenticated shell icon HWNDs are exempt. The border manager evicts each shell-icon exemption on window destruction so recycled HWND values cannot inherit stale trust. Windows caps each host process at 10,000 USER handles by default, so thousands of hidden guest windows could exhaust that quota. To prevent exhaustion, the border manager allocates overlay HWNDs lazily when a tracked window becomes visible. It destroys each overlay on hide or minimize and caps each session at 512 tracked windows and 128 active overlays.
+The frames also protect against deception. A hostile program in the guest can open a window without a title or border, or outside the visible screen, to imitate a dialog of the host. Sandvisor therefore draws a frame around every visible sandbox window of at least 24x24 device-independent pixels (DIP)[^dip], whatever its title or style. There are two exceptions. The first covers small tooltips of at most 48x48 DIP that cannot become active. The second covers invisible windows that only hold an icon and are identified as such by the RAIL protocol. This second exception ends as soon as the window is closed, because Windows may give the same handle to a new window.
 
-By default, Windows User Account Control (UAC)[^uac] switches to a separate secure desktop that blanks or disconnects RAIL sessions. Template provisioning configures guest UAC for the interactive desktop so `consent.exe` renders on the host desktop inside the sandbox's color-coded border. When the user approves elevation, the guest agent attaches the elevated process and its descendants to its privileged Windows Job Object[^jobobject]. Ephemeral exit tracking therefore covers both standard and elevated process trees.
+A guest must not be able to use up the resources of the host either. By default, Windows allows each process 10,000 window objects, called USER handles. Thousands of hidden guest windows could reach this limit. Sandvisor therefore creates a frame only when a window becomes visible and deletes it when the window is hidden or minimized. Each session is limited to 512 monitored windows and 128 visible frames.
 
-![Figure 1 Network-independent authenticated HvSocket tunnel and RAIL pipeline](../assets/fig3-rail-hvsocket-pipeline.svg)
+By default, User Account Control (UAC)[^uac] shows its prompt on a separate secure desktop. A RAIL connection then turns black or disconnects. The software template therefore sets the guest to show UAC prompts on the normal desktop. The prompt, which comes from the Windows program `consent.exe`, appears on the host desktop with the colored frame of the sandbox. If the user approves, the guest agent adds the elevated process and its child processes to a second, privileged Job Object[^jobobject]. Sandvisor can therefore tell when all programs of a temporary sandbox have ended, with or without administrator rights.
 
-Figure 1 traces display rendering, elevation prompts, and user input across the hardware isolation boundary:
+### Windows that stay in the background
 
-1. Sandboxed apps and elevation prompts draw via Windows graphics APIs. Opt-in GPU Paravirtualization (GPU-PV)[^gpupv] uses the host GPU; otherwise, Windows uses the WARP[^warp] CPU software rasterizer.
-2. The guest Remote Desktop service runs in RAIL and RDPEGFX mode. It captures top-level windows and interactive UAC prompts, applies guest clipboard policy, and listens on `127.0.0.1:3389` with TLS.
-3. The guest agent accepts HvSocket connections from the parent host partition, rejects guest loopback peers, and completes `SVA1` mutual HMAC-SHA256 authentication before forwarding to port 3389.
-4. The host service opens an ephemeral `127.0.0.1` loopback bridge paired with HvSocket. Before relaying traffic, it checks client PID (`GetExtendedTcpTable`), creation time, user SID, and Authenticode signature.
-5. The pure-Win32 RAIL worker hosts `mstscax.dll` in a cloaked HWND on its STA loop. It signs in using Windows Data Protection API (DPAPI)[^dpapi] credentials, locks TCP transport, sends paired High-DPI scales, and drops server mouse warps.
-6. Native windows and projected `consent.exe` UAC dialogs render on Windows 11 with DWM-aligned Z-order borders. Keyboard and mouse input return over the same authenticated channel.
+A program that opens a window normally receives keyboard focus. This is helpful when a person starts the program and disruptive when a script does so while the person types in another window. Sandvisor therefore separates the two cases. During GUI automation, new sandbox windows open behind the window in use, and existing ones may not move to the front on their own. The restriction is temporary: each automation command renews it for about a minute, and it ends soon after the last command. A click on the window or its taskbar button still brings it forward at once, because that action shows clear intent. Users who prefer this behavior at all times can turn on the setting that keeps sandbox windows in the background.
 
-Table 1: Baseline guest software template policies
+![Figure 1 Displaying app windows over an authenticated HvSocket connection](../assets/fig3-rail-hvsocket-pipeline.svg)
 
-| Policy area | Configured behavior | Architectural purpose |
+Figure 1 follows window images, UAC prompts, and user input between the guest and the host:
+
+1. Sandbox apps and UAC prompts draw their windows through the graphics interfaces of Windows. If GPU Paravirtualization (GPU-PV)[^gpupv] is turned on, the GPU of the host does the drawing. Otherwise, the WARP[^warp] software of Windows draws on the processor.
+2. The Remote Desktop service in the guest uses RAIL and RDPEGFX to capture main windows and UAC prompts. It applies the clipboard policy of the guest and waits for connections at `127.0.0.1:3389`, protected by TLS.
+3. The guest agent accepts HvSocket connections only from the host and rejects those from inside the guest. After the mutual `SVA1` authentication with HMAC-SHA256, it passes the data on to port 3389.
+4. The background service opens a temporary loopback address at `127.0.0.1` and links it to HvSocket. Before it passes on data, it checks the PID, the creation time, the user, and the Authenticode signature of the connecting process.
+5. The window process runs `mstscax.dll` in a hidden window on its STA thread. It signs in with credentials protected by DPAPI[^dpapi], uses only TCP, sends both scaling values, and discards mouse positions from the guest.
+6. App windows and UAC prompts appear on the Windows 11 desktop with frames that match their edges and level. Keyboard and mouse input returns over the same authenticated connection.
+
+Table 1: Guest settings in every software template
+
+| Area | Setting | Purpose |
 | :--- | :--- | :--- |
-| Remote Desktop listener | Enabled on guest loopback (`127.0.0.1:3389`) | Enables TLS-encrypted RAIL display streaming without a virtual network card |
-| Transport protocol | Guest TCP-only policy (`SelectTransport = 1`) paired with host UDP disablement | Eliminates RDPEUDP stalls over HvSocket and blocks loopback UDP emission |
-| Dynamic RemoteApp launch | Arbitrary unlisted programs allowed | Launches executables, installers, documents, and folders without static allowlists |
-| Hardware graphics and video | Hardware adapter preferred, full-chroma H.264 AVC 444[^avc444] | Uses GPU-PV when enabled and keeps desktop text sharp over RAIL |
-| Elevation prompt desktop | Interactive desktop UAC prompts | Projects `consent.exe` onto the host desktop inside the sandbox's color border |
-| Empty-session retention | 1-hour empty-session and RemoteApp logoff policies | Preserves pre-warmed `WTSDisconnected` Session 1 across idle Warm Standby pauses |
-| Guest clipboard policy | Native guest clipboard direction policy applied | Pairs with host manual clipboard sync readback to stop guest-to-host leaks |
-| Guest paging and cleanliness | Dedicated paging range, guest hibernation off, Windows and Edge auto-updates disabled | Prevents commit exhaustion under memory overcommit and reduces background noise |
+| Remote Desktop address | Turned on at the loopback address of the guest (`127.0.0.1:3389`) | Displays app windows with TLS encryption and without a virtual network adapter |
+| Transport protocol | Only TCP in the guest, UDP turned off on the host | Avoids waiting times over HvSocket and prevents UDP packets on the loopback address of the host |
+| Starting programs | Any program may start, even if it is not on a list | Opens programs, installers, documents, and folders without a list of approved apps |
+| Graphics and video | Hardware graphics preferred, H.264 video in full color (AVC 444)[^avc444] | Uses the GPU when GPU-PV is turned on and keeps desktop text sharp |
+| UAC prompts | Shown on the normal desktop | Shows `consent.exe` on the host desktop with the colored frame of the sandbox |
+| Sessions without windows | Kept for 1 hour before Windows signs out | Preserves the prepared session while the standby sandbox waits |
+| Clipboard | Windows policy for the allowed direction | Works together with the check on the host, so data cannot leave the sandbox against the setting |
+| Memory and background activity | Fixed size range for the paging file, no hibernation in the guest, no automatic updates of Windows and Edge | Prevents a shortage of virtual memory when more memory is promised than is physically available, and reduces background activity |
 
-## 2. Three-tier first-screen startup latency optimization and hidden-desktop priming
+## 2. Shorter startup and advance sign-in
 
-Even with a booted background VM, launching the first graphical app incurs three startup delays on Windows 11. First, starting a cross-platform UI host on the workstation adds framework startup and graphics context setup before RDP connects. Second, waiting for the guest RDP listener and building a first-time user profile (`UsrClass.dat`, Active Setup, AppReadiness, and inbox AppX[^appx] registration) takes several seconds. Third, an interactive Windows Terminal Services (WTS)[^wts] logon initializes `userinit.exe`, `rdpinit.exe`, and `rdpshell.exe` sequentially before the first RemoteApp window paints.
+Three things delay the first app window on Windows 11, even if a virtual machine is already running in the background. First, a program with a large user interface framework needs time to load before it can begin the RDP connection. Second, the Remote Desktop service of the guest must become available, and Windows must create the profile of a new user. This takes several seconds. Windows creates the user registry file `UsrClass.dat`, runs its first-use tasks (Active Setup and AppReadiness), and registers the included AppX[^appx] apps. Third, a new session in Windows Terminal Services (WTS)[^wts] starts the programs `userinit.exe`, `rdpinit.exe`, and `rdpshell.exe` one after another. Only then can the first window appear.
 
-### Tier 1: Host worker, transport, and parallel launch preparation
+Sandvisor shortens these delays with three measures. The last one relies on the standby sandbox. This is a virtual machine that Sandvisor starts in advance and then pauses until the next launch of a temporary sandbox.
 
-Tier 1 removes avoidable host serialization and UI framework startup from the launch path. Headless seamless workers run pure Win32 code without Avalonia or Skia and reach RDP connection setup in milliseconds. Locking TCP-only transport on both sides removes UDP fallback timeouts over HvSocket.
+### Measure 1: Start faster on the host
 
-The host service also overlaps independent launch tasks. Isolated file transfers run concurrently with guest VPN startup, and guest VPN binaries deploy in parallel over HvSocket. If Warm Standby is already booting a matching configuration when a launch arrives, lock-free adoption claims that in-flight VM. Claiming an in-flight VM avoids an unnecessary pause-and-resume round-trip.
+The first measure removes unnecessary waiting on the host. For app windows, the window process uses only Win32 code and loads neither the Avalonia framework nor Skia. It therefore begins the RDP connection within milliseconds. Because both sides use only TCP, no time is lost on failed UDP attempts.
 
-The same tier trims smaller micro-stalls. Pre-applying clipboard policy during standby avoids redundant guest control requests at launch. GPU readiness polling checks every 50 milliseconds to detect driver startup promptly. A 15-second cooldown armed at claim or launch time delays standby replenishment until the new app finishes first paint. Delaying replenishment keeps a new background VM boot from competing for SSD bandwidth and CPU cores.
+The background service also runs independent tasks at the same time. While the VPN starts in the guest, files are already being copied into the sandbox. The VPN programs are sent to the guest in parallel as well. A launch may also arrive while a standby sandbox with matching settings is still starting. In this case, the launch takes over that virtual machine directly, which saves a pause and a resume.
 
-### Tier 2: Socket-free RDP probing, template first-logon baking, and guest background hardening
+Several short delays are reduced too. The clipboard policy is set while the standby sandbox is prepared, so a launch needs fewer requests to the guest. After the GPU is connected, Sandvisor checks every 50 milliseconds whether it is ready. After a launch, Sandvisor waits 15 seconds before it prepares the next standby sandbox. The new app can then show its first window without competing with another virtual machine for the SSD and the processor.
 
-Tier 2 cuts guest startup wait time and background contention before interactive sign-in begins. Opening probe TCP connections to port 3389 triggers noisy TLS handshakes inside the guest Remote Desktop service. The guest agent avoids probe sockets by reading the guest kernel TCP listener table through `GetExtendedTcpTable`. It confirms an active IPv4 (`0.0.0.0` or `127.0.0.1`) or dual-stack IPv6 wildcard listener on port 3389. Readiness also waits until Windows Setup and the Out-of-Box Experience (OOBE)[^oobe] report completion in the Windows setup registry state. Waiting prevents premature sign-in while system registry hives are still initializing.
+### Measure 2: Do less work in the guest
 
-First-logon profile creation moves out of daily launches into one-time template building. Before sealing a new Tier 1 software template, Sandvisor runs a best-effort hidden full-desktop logon inside the template VM. Windows 11 builds `UsrClass.dat`, runs Active Setup, completes AppReadiness, and registers inbox AppX packages once into the template disk. Every sandbox later spawned from that read-only template starts with a ready user profile.
+The second measure shortens the time before the sign-in. Sandvisor has to know when the Remote Desktop service is ready. Test connections to port 3389 would each start an unnecessary TLS exchange in this service. The guest agent therefore reads the list of open TCP ports from the Windows kernel. It looks for port 3389 at the IPv4 addresses `0.0.0.0` or `127.0.0.1`, or at a general IPv6 address that also accepts IPv4. The agent also waits until Windows records in the registry that Windows Setup and the first-boot setup (OOBE)[^oobe] are complete. This prevents a sign-in while Windows is still setting up parts of the registry.
 
-Sandvisor also keeps CPU and disk bandwidth free during startup by applying the two-phase guest background hardening and Smart App Control policy described in [Chapter 2](02-storage-templates-and-software-store.md). By default, templates suppress Windows and Microsoft Edge update noise, background scheduled tasks, Smart App Control evaluation checks, and transient logon console flashes, while new sandboxes disable in-guest SmartScreen and Windows Defender real-time scanning dynamically unless re-enabled in Default Sandbox Settings.
+The user profile is created once, when the template is made, and no longer at every launch. Before a new software template becomes read-only, Sandvisor tries to sign in to the full desktop of its virtual machine in a hidden window. If this attempt fails, the template is still completed. During the sign-in, Windows 11 creates `UsrClass.dat`, runs Active Setup, completes AppReadiness, and registers the included AppX apps. The results remain in the template. Every sandbox based on it starts with a finished user profile.
 
-### Tier 3: Hidden-desktop `WTSDisconnected` RAIL Session 1 pre-warming
+Less background activity also keeps the processor and the disk free during startup. [Chapter 2](02-storage-templates-and-software-store.md) describes the settings for this. By default, templates turn off automatic updates of Windows and Microsoft Edge, scheduled background tasks, and the evaluation mode of Smart App Control. They also prevent command windows from flashing at sign-in. New sandboxes turn off SmartScreen and the real-time protection of Microsoft Defender in the guest during startup. Users can turn both on again in Default Sandbox Settings.
 
-With host startup and user-profile baking solved, the largest remaining delay on a standby VM is interactive RDP session creation (`userinit.exe`, `rdpinit.exe`, and `rdpshell.exe`). On hosts with at least 12 GiB of RAM, Tier 3 moves that logon into idle Warm Standby preparation. Before pausing the standby VM, the service pre-warms an authenticated RAIL Session 1 inside the guest. Once the RemoteApp shell settles, the client disconnects so Windows leaves Session 1 in the `WTSDisconnected` state. Configured 1-hour empty-session and RemoteApp logoff policies keep Windows from tearing down that idle session. Pausing the VM then holds it with no CPU or video memory consumption until launch.
+### Measure 3: Sign in to the standby sandbox in advance
 
-Running a background RDP client on the host requires two guarantees: no visual intrusion on the user's screen and multi-user isolation. Sandvisor satisfies both with a two-process hidden-desktop design.
+After the first two measures, the sign-in itself is the longest remaining delay. If the host has at least 12 GiB of memory, Sandvisor completes the sign-in while it prepares the standby sandbox. The background service opens a RAIL connection that signs in to session 1 of the guest. When the RAIL programs in the guest are ready, the connection closes. Windows then keeps the session in the `WTSDisconnected` state, which means that the user stays signed in without a connection. The template settings keep such a session for 1 hour, so Windows does not end it too early. The virtual machine is then paused. It uses no processor time and no video memory until a launch.
 
-Windows groups interactive user sessions inside a Window Station (`WinSta0`), which can host multiple isolated Desktop objects with independent window trees. Only the active desktop appears on the physical monitor. The service first spawns Coordinator P1 suspended inside a kill-on-close Job Object on the default interactive desktop (`winsta0\default`). P1 queries real virtual-desktop geometry and monitor DPI so the primed session matches future RAIL clients without a mode reset. P1 then calls `CreateDesktop` on `WinSta0` to allocate a private hidden desktop without the `DESKTOP_SWITCHDESKTOP` access right. Because priming processes cannot switch the active desktop, the user's screen never shows popups or loses input focus.
+The advance sign-in needs an RDP client that runs in the background on the PC of the user. It must not disturb the screen, and it must keep users apart. Sandvisor meets both requirements with two processes and a hidden desktop.
 
-Next, P1 spawns Worker P2 suspended onto that hidden desktop inside its own kill-on-close Job Object. P1 reports P2's process ID and creation timestamp to the service over an authenticated pipe. Before opening the loopback RDP tunnel, the service validates P2 across eight kernel checks. It confirms active process status, membership in P1's Job Object, creation timestamp, and parent PID equal to P1. It also verifies matching interactive WTS session ID, user SID, token elevation level, and canonical `Sandvisor.App.exe` image path. The service holds P2's open process handle across tunnel registration so the kernel blocks PID recycling and authorizes only P2.
+A Windows session can contain several desktops, each with its own windows. The monitor shows only the active one. The service first starts a coordinator process, called P1, on the normal desktop. P1 is created suspended, so none of its code runs yet. It belongs to a Job Object that ends the process as soon as the service closes the object. Once it runs, P1 reads the screen size and the scaling of the monitors. The prepared session therefore matches later connections, and the screen size does not have to change. P1 then creates a private, hidden desktop without the right to switch the monitor to it. The user therefore sees no unexpected windows and does not lose keyboard focus.
 
-Multi-user hosts and concurrent launches require clear session ownership. Session 1 authenticates with host user credentials during priming, so a primed VM binds permanently to that user's SID. A race can occur when a foreground launch for User B adopts an in-flight VM as background priming starts preparing it for User A. Without synchronization, User B could inherit a session primed with User A's credentials. Sandvisor closes this race with a two-sided Dekker memory-barrier protocol[^dekker]. Before touching the RDP tunnel (Side A), priming writes the target user SID, executes a StoreLoad fence, and checks for an existing adopter. On the foreground path (Side B), an adopter claims the slot via atomic compare-and-swap and re-reads the priming SID. If priming for a different user has already started, the adopter aborts at once.
+P1 then creates a worker process, called P2, on the hidden desktop. P2 is also suspended at first and has a Job Object of the same kind. P1 reports the PID and the creation time of P2 to the service through an authenticated pipe. Before the service opens the RDP connection, it checks P2 in eight ways. P2 must still exist, belong to the Job Object of P1, have the reported creation time, and be a child process of P1. It must also belong to the same WTS session, the same user, and the same privilege level, and it must run from the correct `Sandvisor.App.exe` file. While P2 is being approved, the service keeps a handle to it open. A handle is a reference to a process, and Windows does not reuse the PID while one is open. Only P2 may use the connection.
 
-Once the service allowlists and resumes P2, it latches the VM as exposed to that user SID. If priming fails, times out, or disconnects early, the service destroys that tainted VM fail-closed. Exposed instances never return to the shared unprimed standby pool.
+A PC can have several users, and launches can overlap. Session 1 is prepared on behalf of one host user, so the virtual machine belongs to that user permanently from then on. A conflict could arise if user B starts an app while Sandvisor begins to prepare the same virtual machine for user A. Without protection, user B could receive a session that was prepared for user A. Sandvisor prevents this with the Dekker protocol[^dekker]. Each side first announces what it is doing and then checks what the other side has announced. The preparation records its user and then checks whether a launch has taken over the virtual machine. It does this before it opens the RDP connection. The launch first takes over the virtual machine and then checks for which user it is being prepared. A memory barrier makes the processor keep this order, so the two sides cannot both miss each other. If the preparation has already begun for a different user, the launch gives up this virtual machine immediately.
 
-Elevated template operations enforce an additional token boundary. Under Windows UAC, an administrator logon has two linked tokens: a filtered Medium Integrity Level (IL)[^il] token and a full High-IL token. Querying the session with `WTSQueryUserToken` returns only the filtered Medium-IL token. Spawning a template priming helper at Medium IL would let unprivileged processes in the same desktop session tamper with it. For elevated template provisioning or maintenance priming, the service resolves the linked full token via `TokenLinkedToken` and runs P1 and P2 at High IL.
+As soon as the service lets P2 connect, it records that the virtual machine has been opened for this user. If the preparation then fails, takes too long, or is interrupted, the service deletes the virtual machine. A virtual machine that was opened for one user is never offered to others again.
 
-Two runtime refinements keep primed sessions transparent to settings changes. Session 1 launches `rdpclip.exe` during priming under the default clipboard policy. If a launch changes guest clipboard policy while `rdpclip.exe` runs, the guest agent stops it and relaunches verified `%SystemRoot%\System32\rdpclip.exe` under the standard guest user token. Second, Warm Standby tracks the active interactive desktop user (excluding system service accounts), including across Windows Fast User Switching. Whenever that user's effective template, network, GPU, CPU, memory, or clipboard settings change, Warm Standby reconciles standby VMs automatically.
+Work on templates with administrator rights needs one more safeguard. When an administrator signs in, Windows creates two linked access tokens. An access token is the record of the rights that a process has. One token is limited and has a Medium Integrity Level (IL)[^il]. The other has full rights and a High IL. A normal query returns only the limited token. If the helper processes ran with it, any ordinary program on the same desktop could tamper with them. When the service prepares or maintains a template with administrator rights, it therefore uses the full token and runs P1 and P2 at High IL.
 
-![Figure 2 Tier 3 hidden-desktop RAIL session pre-warming and Dekker adopter barrier](../assets/fig3a-startup-latency-priming.svg)
+Settings may change after a session has been prepared. The program `rdpclip.exe` handles the clipboard in the guest and starts during the preparation with the default setting. If a launch needs a different clipboard policy, the guest agent ends this program. It then starts the verified file `%SystemRoot%\System32\rdpclip.exe` again with standard user rights. Sandvisor also keeps track of the user who is working at the PC, even after Fast User Switching. System service accounts do not count. When this user changes the template, network, GPU, processor, memory, or clipboard settings, Sandvisor updates the standby sandbox automatically.
 
-Figure 2 walks through the six stages of Tier 3 hidden-desktop RAIL pre-warming:
+![Figure 2 Advance sign-in on a hidden desktop](../assets/fig3a-startup-latency-priming.svg)
 
-1. On hosts with at least 12 GiB of RAM, Warm Standby publishes the active user SID and passes the Dekker Side A barrier.
-2. The service spawns P1 on `winsta0\default` (at High IL for elevated templates) to read display geometry and create a non-switchable hidden desktop.
-3. P1 spawns P2 on the hidden desktop while the service verifies eight kernel checks, pins P2's handle, and allowlists P2 on loopback.
-4. Resuming P2 latches exposure as P2 signs into guest RAIL over `SVA1`, finishing Session 1 initialization with no visible host screen activity.
-5. Once Session 1 settles, P2 disconnects into `WTSDisconnected` and Warm Standby pauses the VM; any post-exposure failure destroys the VM.
-6. A matching launch claims the slot via Dekker Side B, recycles `rdpclip.exe` only on clipboard change, and reconnects into Session 1.
+Figure 2 shows the advance sign-in in six stages:
 
-## 3. Zero-offline-mount hybrid LUN 1 GPU-PV acceleration
+1. On hosts with at least 12 GiB of memory, Sandvisor records the active user. It then checks whether a launch has already taken over the virtual machine.
+2. The service starts P1 on the normal desktop, at High IL for templates that need administrator rights. P1 reads the screen size and scaling and creates a hidden desktop that cannot be brought to the monitor.
+3. P1 creates P2 on the hidden desktop. The service checks P2 in eight ways, keeps a handle to it open, and lets only P2 use the loopback connection.
+4. When P2 begins to run, the virtual machine counts as opened for this user. P2 signs in to the guest over a connection with `SVA1` authentication and completes session 1. Nothing appears on the screen of the host.
+5. When session 1 is ready, P2 disconnects. The session enters the `WTSDisconnected` state, and Sandvisor pauses the virtual machine. If anything fails after the virtual machine was opened for the user, it is deleted.
+6. A matching launch by the same user takes over the virtual machine and checks the recorded user once more. `rdpclip.exe` restarts only if the clipboard policy has changed. The window process then connects to session 1.
 
-### Three Windows platform obstacles for desktop GPU-PV
+## 3. GPU sharing with a separate driver disk
 
-CPU software rasterization through WARP handles office apps, terminals, and ordinary web pages reliably. Three-dimensional CAD viewers, GPU-accelerated browsers, and high-resolution video playback benefit substantially from physical graphics hardware. Windows exposes GPU-PV for this purpose, presenting a Virtual Render Device (VRD)[^vrd] (`vrd.inf`) inside the guest. That virtual adapter forwards Direct3D rendering and hardware video encoding over VMBus to a physical NVIDIA, AMD, or Intel host GPU.
+### Three obstacles on Windows
 
-Running GPU-PV dependably on Windows 11 workstations requires solving three platform constraints.
+Office apps, terminals, and ordinary websites run reliably when WARP draws them on the processor. Programs for 3D design, browsers with GPU acceleration, and high-resolution video benefit greatly from a physical GPU. Windows offers GPU-PV for this purpose. The guest receives a virtual graphics adapter called Virtual Render Device (VRD)[^vrd]. This adapter sends Direct3D graphics and video encoding over VMBus to the NVIDIA, AMD, or Intel GPU of the host.
 
-First, a GPU-PV guest cannot use a generic display driver. The guest graphics runtime needs the exact host DriverStore packages and companion `CopyToVm*` system libraries. Copying gigabytes of host drivers offline into each sandbox OS VHDX[^vhdx] slows startup and violates parent disk immutability. Sharing host DriverStore folders over Plan 9[^plan9] adds user-mode filesystem latency and causes Plug and Play timing failures before shares finish mounting.
+Reliable use of GPU-PV on Windows 11 PCs is made difficult by three limits of Windows.
 
-Second, the Windows virtual disk driver takes exclusive locks on leaf VHDX files. Attaching one read-only cache VHDX to two concurrent virtual machines triggers a sharing conflict.
+First, a guest with GPU-PV cannot use a general display driver. It needs exactly the same driver packages as the host. Windows keeps them in a folder called DriverStore. The guest also needs additional system files, which the driver lists under names that begin with `CopyToVm`. Copying several gigabytes of drivers into the VHDX[^vhdx] disk of every sandbox would slow down startup. The disk would also have to be opened on the host, and shared parent disks must never change. Sharing the DriverStore folder through Plan 9[^plan9] would make file access slower. Windows might also look for the driver before the folder is available, and starting the device would then fail.
 
-Third, assigning GPU-PV at VM creation via the Host Compute System (HCS)[^hcs] default mode creates two operational bugs. Default mode enumerates the virtual GPU before guest drivers mount. It also silently skips non-boot (non-POST) secondary GPUs whenever virtual displays or host RDP sessions clear the primary display reference. Attaching a virtual GPU at boot also holds host video memory on idle Warm Standby VMs.
+Second, the virtual disk driver of Windows locks the top disk file of a chain for one virtual machine. If two virtual machines connect the same driver disk at the same time, a sharing conflict occurs, even if the disk is read-only.
 
-### Content-hashed LUN 1 cache, per-VM leaves, and deferred `List`-mode hot-plug
+Third, two problems arise if the GPU is assigned in the default mode of the Host Compute System (HCS)[^hcs] when a virtual machine is created. HCS is the Windows interface for virtual machines. In this mode, the virtual GPU appears before the driver is available in the guest. If a virtual display or a Remote Desktop session is used on the host, HCS also skips additional GPUs that are not used to start the PC. It gives no error message. In addition, a GPU connected at startup occupies video memory of the host, even while the standby sandbox is waiting.
 
-Sharing host GPU driver stacks slightly enlarges the host kernel driver attack surface. GPU-PV is therefore opt-in and defaults to OFF across Quick Launch, Settings, and new sandboxes. When enabled, Sandvisor solves all three platform constraints with a zero-offline-mount hybrid design.
+### Driver disk on LUN 1 and later connection of the GPU
 
-Driver preparation runs once per host graphics driver version. Host GPU discovery enumerates partitionable adapters and normalizes the `GPUPARAV` path segment to uppercase for case-sensitive HCS matching. Discovery then resolves the adapter's complete DriverStore closure: primary INF[^inf], extension INFs, included INFs, and vendor component packages (OpenGL, Vulkan, and OpenCL). It also collects `CopyToVm*` entries while excluding protected Visual C++ runtime libraries.
+Sharing the graphics driver gives attackers slightly more ways to reach the kernel drivers of the host. GPU-PV is therefore off by default in Quick Launch, in Settings, and for new sandboxes. When it is on, Sandvisor overcomes all three limits with a separate driver disk. The Windows disk of the sandbox is never opened on the host for this.
 
-Hashing that sorted dependency list with SHA-256[^sha256] names an immutable read-only NTFS cache VHDX built under the serialized host attachment gate. During creation, Sandvisor sets the GUID Partition Table (GPT)[^gpt] no-drive-letter attribute (`NO_DRIVE_LETTER`) so File Explorer never flashes an unexpected drive letter. It grants read-and-execute Access Control Lists (ACLs)[^acl] to standard users alongside AppContainer (`S-1-15-2-1`) and Low Privilege AppContainer (`S-1-15-2-2`)[^appcontainer] identities. Those permissions let Chromium and Edge GPU sandbox processes load graphics libraries without errors. Once finalized, the GPT partition locks with no-drive-letter and read-only partition attributes, while the host VHDX file locks with the NTFS read-only file attribute. Service startup prunes stale caches left by previous host driver versions automatically.
+The driver files are collected once for each version of the host graphics driver. Sandvisor first finds the GPUs that can be shared. It writes the device path in the capital letters that HCS expects, because HCS distinguishes between capital and small letters. It then finds every file that belongs to the driver. These files are named in the main driver description (INF)[^inf], in its extensions, and in other INF files that it includes. The packages for OpenGL, Vulkan, and OpenCL belong to them as well. Sandvisor also collects the `CopyToVm` files, but it leaves out the protected Visual C++ runtime libraries.
 
-To eliminate leaf lock contention across concurrent sandboxes, Sandvisor never attaches the cache parent to a VM. Each GPU-enabled sandbox gets a thin ephemeral Copy-on-Write[^cow] differencing leaf over that cache parent, attached read-only on virtual SCSI[^scsi] Logical Unit Number (LUN)[^lun] 1. Concurrent virtual machines share 100 percent of cache blocks without lock conflicts, and each leaf is deleted on exit.
+Sandvisor sorts the file list and calculates its SHA-256[^sha256] checksum, which becomes the name of the driver disk. This read-only VHDX disk uses the NTFS file system. It is created under the mount lock, which lets the host connect only one virtual disk at a time. An entry in the partition table (GPT)[^gpt] tells Windows not to assign a drive letter, so no unexpected drive appears in File Explorer. Access Control Lists (ACLs)[^acl] allow standard users to read and run the files. The same rights are given to AppContainer and Low Privilege AppContainer[^appcontainer], the restricted identities that the GPU processes of Chromium and Edge use. These browsers can therefore load the graphics libraries without errors. When the disk is complete, the partition and the disk file on the host are both marked read-only. Driver disks of older driver versions are deleted when the background service starts.
 
-Inside the guest, the guest agent locates the LUN 1 volume and binds it to `C:\Windows\System32\HostDriverStore\` via `SetVolumeMountPointW`. That mount runs natively in the Windows kernel NTFS driver without Plan 9 or WinFsp[^winfsp] overhead and survives guest agent restarts. The agent then copies `CopyToVm*` binaries incrementally into `System32` and the 32-bit system folder (`SysWOW64`) as normal writable files. It skips protected Visual C++ runtime libraries.
+The shared driver disk is never connected to a virtual machine directly. Each sandbox with GPU acceleration receives its own small, temporary differencing disk above it, which uses Copy-on-Write[^cow]. This disk is connected read-only to the virtual SCSI[^scsi] controller as Logical Unit Number (LUN)[^lun] 1. All virtual machines read the same driver data without lock conflicts. Each differencing disk is deleted when its virtual machine exits.
 
-Hardware attachment waits until guest drivers are verified on disk. Warm Standby attaches LUN 1 and mounts drivers before pausing and defers GPU hot-plug until launch. Paused standby VMs therefore hold no host video memory and no virtual GPU partitions. At launch, the host service issues a `List`-mode HCS GPU hot-plug with the canonical uppercase `GPUPARAV` path to bypass default-mode bugs. Inside the guest, the agent polls `vrd.inf` PnP status every 50 milliseconds for up to 6 seconds. If Windows reports transient Problem Code 43 or Code 10, the agent runs one automatic PnP disable-and-enable recovery cycle. If hardware startup still fails, the session falls back to WARP software rendering and logs an activity warning.
+In the guest, the guest agent finds the volume on LUN 1 and connects it to the folder `C:\Windows\System32\HostDriverStore\`. The NTFS driver in the Windows kernel reads this folder directly, so neither Plan 9 nor WinFsp[^winfsp] slows it down. The connection also remains when the guest agent restarts. The agent then copies new or changed `CopyToVm` files to `System32` and to `SysWOW64`, the system folder for 32-bit programs. These copies are normal writable files. The protected Visual C++ runtime libraries are skipped.
 
-![Figure 3 Zero-offline-mount hybrid GPU-PV architecture and per-VM LUN 1 cache](../assets/fig3b-gpupv-architecture.svg)
+The GPU is connected only after the drivers are in the guest. For a standby sandbox, Sandvisor connects LUN 1 and prepares the drivers before the pause. It connects the GPU at launch. A paused standby sandbox therefore uses no video memory of the host and no share of the GPU. At launch, the service tells HCS exactly which GPU to connect and so avoids the problems of the default mode. The guest agent then checks the virtual graphics adapter every 50 milliseconds for up to 6 seconds. If Windows reports device error 43 or 10, which can be temporary, the agent turns the device off and on again once. If the GPU still does not start, the session uses WARP, and Sandvisor adds a warning to the activity records.
 
-Figure 3 walks through the six stages of Sandvisor's hybrid GPU-PV pipeline:
+![Figure 3 GPU sharing with a separate driver disk for each virtual machine](../assets/fig3b-gpupv-architecture.svg)
 
-1. Host discovery enumerates partitionable GPUs, normalizes `GPUPARAV` paths to uppercase, and resolves the full DriverStore closure and `CopyToVm*` files.
-2. Under the serialized host attachment gate, Sandvisor builds a SHA-256 cache VHDX with AppContainer read-execute ACLs. Its GPT partition locks with no-drive-letter and read-only attributes, and the host file locks read-only.
-3. Each GPU-enabled VM mounts its own thin ephemeral differencing leaf read-only on SCSI LUN 1 to avoid multi-VM lock conflicts.
-4. Inside the guest, the agent binds LUN 1 to `HostDriverStore` natively via `SetVolumeMountPointW` and syncs `CopyToVm*` files without WinFsp.
-5. Warm Standby pauses here with no VRAM held; launch triggers `List`-mode HCS hot-plug with 50-millisecond `vrd.inf` polling and Code 43/10 recovery.
-6. Direct3D and H.264 AVC 444 encoding run on the host GPU. Failures fall back to WARP, and an attached GPU blocks `.vmrs` hibernation.
+Figure 3 shows the six stages of GPU sharing:
 
-## 4. Power-aware Warm Standby, DPAPI-protected `.vmrs` hibernation, and lifecycle state machine
+1. Sandvisor finds the GPUs of the host that can be shared and collects all files of the driver, including the `CopyToVm` files.
+2. Under the mount lock, it creates a VHDX driver disk that is named after a SHA-256 checksum. The restricted GPU processes of browsers may read and run its files. The partition has no drive letter, and both the partition and the disk file are read-only.
+3. Each virtual machine with GPU acceleration connects its own temporary differencing disk read-only as LUN 1, which avoids lock conflicts.
+4. In the guest, the agent connects LUN 1 to the `HostDriverStore` folder without WinFsp. It then copies new or changed `CopyToVm` files.
+5. The standby sandbox pauses at this point and uses no video memory. At launch, the service connects the selected GPU. The agent checks the device every 50 milliseconds and restarts it once after device error 43 or 10.
+6. Direct3D graphics and H.264 AVC 444 encoding run on the GPU of the host. If the GPU fails, WARP takes over. While a GPU is connected, the sandbox cannot hibernate to a `.vmrs` file.
 
-### Power-aware Warm Standby and bounded recovery
+## 4. Standby sandbox, hibernation, and lifecycle
 
-Background standby must speed up ephemeral launches without draining laptop batteries, writing to the SSD during sleep, or looping under low memory. Sandvisor replaces periodic health timers with asynchronous HCS exit event waiting so paused standby VMs use no polling CPU.
+### Saving power and handling errors in standby
 
-On Windows 11 laptops, the service tracks Windows Modern Standby[^modernstandby] suspend and resume events. When the system enters sleep, Warm Standby cancels pending retries and defers in-flight preparation to avoid disk writes. After wake, a brief settle delay lets host networking and storage stabilize before standby reconciliation resumes.
+The standby sandbox makes temporary sandboxes start faster. It must not use up the battery of a laptop, write to the SSD during sleep, or try again endlessly when memory is low. HCS tells the background service when a virtual machine has ended, so the service does not have to check at regular intervals. A paused standby sandbox therefore causes no processor work for such checks.
 
-If standby preparation fails under memory or disk pressure, the pool cleans up partial artifacts and retries up to three times. Retries follow exponential backoff intervals of 5 seconds, 15 seconds, and 45 seconds. After three failed attempts, the pool halts retries and shows an amber indicator in the top bar. Automatic recovery triggers as soon as an active sandbox exits and frees host resources.
+On Windows 11 laptops, the service is notified when Modern Standby[^modernstandby] begins and ends. When the PC goes to sleep, the service cancels planned retries and postpones a preparation that has already begun. This avoids writing to the disk during sleep. After the PC wakes up, the service waits briefly until the network and the disks of the host are stable. It then checks and prepares the standby sandbox again.
 
-### DPAPI-protected `.vmrs` hibernation for persistent sandboxes
+The preparation can fail when memory or disk space is short. In this case, the service deletes the incomplete files and retries up to three times, after 5 seconds, 15 seconds, and 45 seconds. If all three retries fail, it stops and shows an amber status in the top bar. As soon as a running sandbox closes and frees resources of the host, the service tries again automatically.
 
-For persistent sandboxes, saving live guest memory into a Hyper-V saved-state file (`.vmrs`) speeds up reopening a workspace. HCS cannot serialize live GPU-PV partitions or live Plan 9 and Virtual Plan 9 shares. Sandvisor therefore enables hibernation only for persistent sandboxes with GPU-PV off, no live Plan 9 shares attached, and no pending hardware edits.
+### Encrypted hibernation of persistent sandboxes
 
-Saving state follows an ordered sequence to protect filesystem consistency and session keys. The service cancels active headless command scopes, stops watchers and VPN bridges, shuts down guest GUI helpers, flushes guest NTFS volumes, and closes the RDP tunnel. After removing any stale saved-state pair, HCS writes guest memory to `.vmrs`. Because `SVA1` authentication depends on the VM's volatile 256-bit per-boot session key in guest RAM, the host encrypts that key before shutdown. It protects the key with machine-scoped DPAPI with UI prompts suppressed and writes it atomically to `.vmrs.key` inside the admin-only sandbox folder.
+A persistent sandbox can save the running memory of its guest to a Hyper-V file with the extension `.vmrs`. The user can then return to the workspace faster. HCS cannot save the memory while a GPU or a shared folder is connected to the virtual machine. This applies to GPU-PV, to Plan 9, and to Virtual Plan 9, the read-only file sharing of Sandvisor. Hibernation is therefore possible only for persistent sandboxes without these connections and without hardware changes that still have to take effect.
 
-On resume, the service restores guest memory from `.vmrs`, decrypts `.vmrs.key` to resume `SVA1` channels, and deletes both files. Saved memory states require an unchanged virtualization platform. Any Sandvisor upgrade, snapshot, offline compaction, hardware edit, or Windows-update incompatibility deletes stale `.vmrs` and `.vmrs.key` files automatically. The sandbox then falls back to a cold boot from the intact persistent VHDX without losing workspace files.
+Saving follows a fixed order that protects the files and the session key. The service first cancels running commands. It then stops monitoring and the VPN connection and closes the programs for interface automation in the guest. Next, the guest writes all pending data to its NTFS volumes, and the service closes the RDP connection. After it has deleted older hibernation files, HCS writes the memory to the `.vmrs` file. The restored guest will continue with the same 256-bit key for `SVA1` authentication, which is created at each start and exists only in memory. The host therefore encrypts this key before the virtual machine is turned off. It uses DPAPI with a key that belongs to this PC, and no prompt appears. The encrypted key is written as `.vmrs.key` in a single step that cannot leave a partial file. The folder of the sandbox is open only to administrators.
+
+When the sandbox resumes, the service restores the memory from `.vmrs`. It decrypts `.vmrs.key`, continues the `SVA1` connections, and deletes both files. A saved state can be used only if the virtualization environment has not changed. A Sandvisor upgrade, a snapshot, an offline compaction, or a hardware change therefore deletes both files automatically. The same happens if a Windows update makes them incompatible. The sandbox then starts normally from its undamaged persistent disk, and no workspace files are lost.
+
+### Restarting Windows inside a sandbox
+
+Some installers finish their work only after Windows restarts. On a physical computer the machine simply starts again. A virtual machine created through HCS ends instead, and Hyper-V reports to the host why it ended. When the reason is a restart requested from inside, Sandvisor completes the restart on behalf of the guest. It releases the old virtual machine and starts a new one from the same disk, with a new network endpoint and a new session key. It then connects shared folders and monitoring again.
+
+As with any restart, files survive and the contents of memory do not. This also holds for temporary sandboxes, whose disk is kept until the sandbox really closes. Sandvisor does not start the original program a second time, because an installer that needs to continue has registered itself with Windows for that purpose.
+
+The host declines the restart in two situations. A sandbox that shows signs of tampering is preserved for investigation. A sandbox that restarts too often within a few minutes is closed, so that a fault or a hostile program cannot trap the host in an endless cycle.
 
 ```mermaid
 %%{init: {'theme': 'neutral'}}%%
 stateDiagram-v2
-    [*] --> TemplateReady : 1. Base image and templates verified
-    TemplateReady --> StandbyPaused : 2. Power-aware standby paused (0% CPU, 0 VRAM)
-    TemplateReady --> StandbyFailed : 3-retry backoff (5s, 15s, 45s) exhausted
-    StandbyFailed --> StandbyPaused : Auto-recover after sandbox exit
-    TemplateReady --> FullStartup : 2. Cold start for persistent or custom template
-    StandbyPaused --> Running : 3. Claim standby, hot-plug GPU-PV if enabled
-    FullStartup --> Running : Boot, bootstrap SVA1 key, attach RAIL or headless
-    Running --> ShuttingDown : 4. All windows, Job Objects, and exec jobs exit
-    Running --> Hibernated : 4. Explicit save state and NTFS flush (.vmrs + DPAPI .vmrs.key)
-    Hibernated --> Running : 2. Rapid resume with restored SVA1 session key
-    Hibernated --> FullStartup : 2. Cold-boot fallback on upgrade, snapshot, GPU-PV, Plan 9, or edits
-    ShuttingDown --> Destroyed : 5. Ephemeral exit, delete LUN 0 and LUN 1
-    ShuttingDown --> Persisted : 5. Persistent exit, delete LUN 1, keep LUN 0
-    Persisted --> FullStartup : Remount persistent VHDX on next start
+    [*] --> TemplateReady : 1. Base image and templates checked
+    TemplateReady --> StandbyPaused : 2. Standby sandbox prepared and paused (no CPU, no video memory)
+    TemplateReady --> StandbyFailed : Three retries failed (5s, 15s, 45s)
+    StandbyFailed --> StandbyPaused : New attempt after a sandbox closes
+    TemplateReady --> FullStartup : 2. Normal start for a persistent sandbox or custom template
+    StandbyPaused --> Running : 3. Launch takes over the standby sandbox, GPU connected if turned on
+    FullStartup --> Running : Windows starts, SVA1 key sent, windows or commands connected
+    Running --> Restarting : 3. Windows inside the sandbox restarts
+    Restarting --> Running : 3. Same disk, new virtual machine and session key
+    Running --> ShuttingDown : 4. All windows, processes, and commands have ended
+    Running --> Hibernated : 4. State saved on request (.vmrs and encrypted .vmrs.key)
+    Hibernated --> Running : 2. Memory and SVA1 key restored
+    Hibernated --> FullStartup : 2. Normal start after an upgrade, snapshot, GPU-PV, Plan 9, or other changes
+    ShuttingDown --> Destroyed : 5. Temporary sandbox, disks on LUN 0 and LUN 1 deleted
+    ShuttingDown --> Persisted : 5. Persistent sandbox, LUN 1 deleted, LUN 0 kept
+    Persisted --> FullStartup : Next start from the persistent disk
     Destroyed --> [*]
 ```
 
-Figure 4 summarizes the sandbox lifecycle state machine from verified templates to terminal cleanup:
+Figure 4 shows the lifecycle of a sandbox, from the checked template to the final cleanup:
 
-1. Template Ready confirms that the Tier 0 base image and Tier 1 software templates pass compatibility, read-only lock, and parent-chain validation.
-2. Preparation chooses one of three entry paths. Ephemeral default launches claim a paused standby VM (with 5-second, 15-second, and 45-second failure backoff and post-exit recovery). Persistent or custom-template launches cold-boot, while eligible hibernated persistent sandboxes resume from `.vmrs` and `.vmrs.key` with cold-boot fallback.
-3. Running hosts seamless RAIL windows (reconnecting to a primed Session 1 when available), deferred GPU-PV rendering, live setting updates, headless commands, and GUI automation.
-4. Automatic shutdown starts once all tracked user windows, standard and privileged Job Objects, and headless jobs exit. Separately, explicit persistent hibernation flushes guest NTFS volumes and saves `.vmrs` and DPAPI-protected `.vmrs.key` when GPU-PV and Plan 9 are inactive.
-5. Terminal cleanup deletes both LUN 0 and LUN 1 on ephemeral exit and triggers standby auto-recovery if prior retries were exhausted. On persistent exit, it deletes any ephemeral LUN 1 GPU leaf while keeping the LUN 0 disk and telemetry database intact.
+1. In the state TemplateReady, the base image and the software templates have passed three checks. They are compatible, they are read-only, and their disk chain is complete.
+2. A sandbox can start in one of three ways. A temporary sandbox with default settings takes over the paused standby sandbox. If preparing it fails, the service retries after 5, 15, and 45 seconds, and again when another sandbox closes. A persistent sandbox or a sandbox with a custom template starts Windows normally. A hibernated persistent sandbox resumes from `.vmrs` and `.vmrs.key`, or starts normally if the files are no longer valid.
+3. A running sandbox shows app windows and connects to the prepared session 1 if there is one. The GPU can be connected at this stage, and settings can change while the sandbox runs. Commands without windows and GUI automation are also possible. A restart requested inside the guest leads through Restarting back to Running on the same disk.
+4. The sandbox shuts down automatically when all monitored windows, all processes in the standard and privileged Job Objects, and all commands have ended. A persistent sandbox can also hibernate, but only on request and only without GPU-PV and Plan 9. The guest first writes pending data to its NTFS volumes. The service then saves `.vmrs` and the key file `.vmrs.key`, which DPAPI protects.
+5. For a temporary sandbox, cleanup deletes the disks on LUN 0 and LUN 1. It also starts a new attempt to prepare the standby sandbox if all earlier retries failed. For a persistent sandbox, cleanup deletes only the temporary graphics driver disk on LUN 1. The disk on LUN 0 and the database with behavior records remain.
 
-Previous: [Chapter 2: Virtual storage, immutable templates, and headless software management](02-storage-templates-and-software-store.md) | Index: [Architecture Index](README.md) | Next: [Chapter 4: Network isolation, VPN tunneling, and file exchange](04-networking-vpn-and-file-exchange.md)
+Previous: [Chapter 2: Storage hierarchy, templates, and Software Store](02-storage-templates-and-software-store.md) | Index: [Architecture Index](README.md) | Next: [Chapter 4: Network isolation, VPN tunneling, and file exchange](04-networking-vpn-and-file-exchange.md)
 
 ## Terminology notes
 
-[^rdp]: RDP (Remote Desktop Protocol) is Microsoft's protocol for streaming display surfaces, keyboard and mouse input, clipboard data, audio, and device redirection across Windows sessions.
-
-[^gpupv]: GPU-PV (GPU Paravirtualization) is a Windows display driver capability allowing the host and isolated virtual machines to share a physical GPU for Direct3D rendering and hardware video encoding.
-
-[^rail]: RAIL (Remote Applications Integrated Locally) is an RDP extension that projects individual guest top-level application windows onto the host desktop without a nested desktop viewport.
-
-[^rdpegfx]: RDPEGFX (Remote Desktop Protocol Graphics Pipeline Extension) is the modern RDP graphics pipeline supporting per-window composition and full-chroma H.264 AVC 444 encoding.
-
-[^hvsocket]: HvSocket (Hyper-V Socket) is a Hyper-V address family providing stream sockets between host and guest partitions over VMBus without virtual network cards.
-
-[^vmbus]: VMBus is the high-speed synthetic inter-partition communication bus provided by the Windows Hypervisor between the host partition and guest virtual machines.
-
-[^tls]: TLS (Transport Layer Security) is the cryptographic transport protocol encrypting RDP credentials, session negotiation, and display traffic inside the guest loopback listener.
-
-[^hmac]: HMAC-SHA256 is a keyed cryptographic message authentication code used in Sandvisor's `SVA1` one-round-trip mutual handshake to authenticate every Control, VPN, RDP/RAIL, and Virtual Plan 9 HvSocket stream.
-
-[^sid]: SID (Security Identifier) is a unique kernel-verified identifier assigned by Windows to every user account, group, and logon session for ownership and access enforcement.
-
-[^authenticode]: Authenticode is Microsoft's digital code-signing format for verifying the publisher identity and file integrity of Windows executables and libraries.
-
-[^mstscax]: `mstscax.dll` is Microsoft's built-in Remote Desktop ActiveX client library hosted inside each isolated Sandvisor RAIL worker.
-
-[^hwnd]: HWND (Window Handle) is the native Win32 handle representing a desktop or message-only window.
-
-[^dwm]: DWM (Desktop Window Manager) is the Windows desktop compositor responsible for window frames, drop shadows, cloaking, and extended frame bounds.
-
-[^sta]: STA (Single-Threaded Apartment) is a Windows COM threading model requiring objects such as ActiveX controls to run and receive callbacks on one dedicated thread pumping a Win32 message loop.
-
-[^com]: COM (Component Object Model) is Microsoft's binary interface standard used to configure and control `mstscax.dll` in Native AOT code.
-
-[^rdpeudp]: RDPEUDP (Remote Desktop Protocol UDP Transport Extension) is an optional UDP transport layer for RDP that Sandvisor disables on both host and guest over TCP-only HvSocket.
-
-[^pdu]: PDU (Protocol Data Unit) is a structured protocol message exchanged between an RDP client and server, such as multi-transport, display mode-set, or server redirection requests.
-
-[^pnp]: PnP (Plug and Play) is the Windows kernel device management subsystem that enumerates hardware and virtual devices, loads drivers, and tracks device health codes.
-
-[^dpi]: DPI (Dots Per Inch) measures display pixel density and determines Windows monitor scaling percentages (such as 100%, 150%, or 200%).
-
-[^rdpidd]: `RdpIdd.dll` is the Windows Remote Desktop Indirect Display Driver inside the guest responsible for rendering virtual display outputs for RDP and RAIL sessions.
-
-[^aot]: Native AOT (Ahead-of-Time compilation) compiles .NET 10 binaries into standalone native machine code with no runtime JIT compiler or preinstalled .NET runtime.
-
-[^dip]: DIP (Device-Independent Pixel) is a DPI-normalized logical pixel unit equal to one physical pixel at 96 DPI (100% scaling).
-
-[^uac]: UAC (User Account Control) is the Windows elevation mechanism displaying `consent.exe` approval dialogs before granting administrative privileges.
-
-[^jobobject]: A Windows Job Object is a kernel container grouping processes and their descendants so Sandvisor can track process tree lifetimes and terminate helper trees deterministically.
-
-[^warp]: WARP (Windows Advanced Rasterization Platform) is Microsoft's built-in CPU-based Direct3D software rasterizer used whenever hardware GPU-PV acceleration is disabled or unavailable.
-
-[^dpapi]: DPAPI (Data Protection API) is the built-in Windows encryption service used with local-machine scope to protect credentials and `.vmrs.key` session keys.
-
-[^avc444]: H.264 AVC 444 is a full-chroma 4:4:4 video encoding mode in RDPEGFX that preserves color precision at single-pixel text edges.
-
-[^appx]: AppX is the modern packaged application format used by built-in Windows 11 inbox applications that register during a user's first interactive logon.
-
-[^wts]: WTS (Windows Terminal Services) is the Windows session management subsystem tracking interactive console, Remote Desktop, active, and `WTSDisconnected` user sessions.
-
-[^oobe]: OOBE (Out-of-Box Experience) is the Windows first-boot specialization phase that finalizes system hives, local accounts, and initial OS configuration.
-
-[^dekker]: A Dekker memory-barrier protocol is a lock-free two-sided synchronization pattern using atomic writes, full StoreLoad memory barriers, and cross-reads so two concurrent actors cannot both miss each other's state transition.
-
-[^il]: Integrity Level (IL) is the Windows Mandatory Integrity Control tier assigned to process tokens (such as Medium IL for standard desktop apps and High IL for elevated administrator processes) to block lower-privilege tampering.
-
-[^vrd]: VRD (Virtual Render Device, installed via `vrd.inf`) is the paravirtualized graphics adapter presented inside a GPU-PV guest to forward Direct3D and video work to the host GPU.
-
-[^vhdx]: VHDX (Virtual Hard Disk v2) is Microsoft's native virtual disk format supporting dynamic expansion and Copy-on-Write differencing chains.
-
-[^plan9]: Plan 9 (9P) is the virtual filesystem protocol exposed by HCS over HvSocket for sharing host directories into virtual machines without network ports.
-
-[^hcs]: HCS (Host Compute System) is Microsoft's declarative Windows virtualization API used to create, pause, resume, hot-plug, and save virtual machines.
-
-[^inf]: INF (Setup Information File) is the standard Windows driver manifest describing driver binaries, extension packages, and system copy rules inside the Windows DriverStore.
-
-[^sha256]: SHA-256 is a cryptographic hash algorithm used to name immutable GPU driver caches by content and verify binary integrity.
-
-[^gpt]: GPT (GUID Partition Table) is the modern UEFI partition table format supporting per-partition no-drive-letter (`NO_DRIVE_LETTER`) and read-only attributes.
-
-[^acl]: ACL (Access Control List) is an ordered rule set defining which user accounts, system services, or sandbox identities may read, execute, or write a filesystem or kernel object.
-
-[^appcontainer]: AppContainer (`S-1-15-2-1`) and Low Privilege AppContainer (`S-1-15-2-2`) are restricted Windows sandbox identities used by modern browser GPU processes when loading display driver libraries.
-
-[^cow]: Copy-on-Write (CoW) is a virtual storage mechanism in which a thin child disk reads shared blocks from a read-only parent disk and stores only new writes locally.
-
-[^scsi]: SCSI (Small Computer System Interface) is the virtual storage controller interface used by Generation 2 Hyper-V and HCS virtual machines.
-
-[^lun]: LUN (Logical Unit Number) identifies a disk slot on a virtual SCSI controller; Sandvisor attaches the OS disk on LUN 0 and optional GPU driver leaves on LUN 1.
-
-[^winfsp]: WinFsp (Windows File System Proxy) is a user-mode filesystem framework required for guest Plan 9 mounts, avoided by Sandvisor's native kernel NTFS LUN 1 GPU driver mount.
-
-[^modernstandby]: Modern Standby is the connected low-power sleep model on modern Windows 11 laptops that sends suspend and resume power events to background system services.
+[^rdp]: RDP (Remote Desktop Protocol) is the Microsoft protocol that carries screen images, keyboard, mouse, and sound.
+[^gpupv]: GPU-PV (GPU Paravirtualization) lets several virtual machines share one physical GPU with the host.
+[^rail]: RAIL (Remote Applications Integrated Locally) is an extension of RDP that shows single app windows without the rest of the remote desktop.
+[^rdpegfx]: RDPEGFX (Remote Desktop Protocol Graphics Pipeline Extension) is the extension of RDP that carries images. It supports single windows and video with full color.
+[^hvsocket]: HvSocket (Hyper-V Socket) is a direct connection between the host and a virtual machine. It needs no network adapter or IP address.
+[^vmbus]: VMBus is the internal bus of Hyper-V. It moves data between the host and virtual machines at high speed.
+[^tls]: TLS (Transport Layer Security) is the usual encryption protocol for network connections. HTTPS is built on it.
+[^hmac]: HMAC-SHA256 is a verification method that uses a secret key. It proves that a message comes from someone who knows the key and that the message was not changed.
+[^sid]: SID (Security Identifier) is the unique number that Windows assigns to each user and group.
+[^authenticode]: Authenticode is the digital signature format of Microsoft. It shows who published a program and whether the program was changed afterwards.
+[^mstscax]: `mstscax.dll` is the Remote Desktop client that comes with Windows. Other programs can use it as a component.
+[^hwnd]: An HWND (window handle) is the number by which Windows identifies a window.
+[^dwm]: DWM (Desktop Window Manager) is the part of Windows that draws windows, shadows, and animations.
+[^sta]: STA (Single-Threaded Apartment) is a mode of COM in which all calls to a component run on the same thread.
+[^com]: COM (Component Object Model) is the Microsoft standard through which programs use components of Windows.
+[^rdpeudp]: RDPEUDP is the extension of RDP that sends data over UDP. Sandvisor turns it off on the host and in the guest.
+[^pdu]: A PDU (Protocol Data Unit) is a single message of a protocol. The RDP client and server exchange such messages.
+[^pnp]: PnP (Plug and Play) is the part of Windows that detects devices, loads their drivers, and reports device errors.
+[^dpi]: DPI (Dots Per Inch) states how many pixels a monitor has per inch. Windows uses it to choose a scaling such as 100%, 150%, or 200%.
+[^rdpidd]: `RdpIdd.dll` is the Windows driver that provides a virtual monitor for Remote Desktop sessions.
+[^aot]: Native AOT (Ahead-of-Time compilation) turns a .NET program into machine code when it is published, so it runs without a separate .NET installation.
+[^dip]: A DIP (Device-Independent Pixel) is a unit of length that does not depend on the monitor. At 100% scaling (96 DPI), it equals one pixel.
+[^uac]: UAC (User Account Control) is the Windows permission prompt. Windows asks the user before a program receives administrator rights.
+[^jobobject]: A Job Object is a Windows feature that manages a group of processes as one unit. It can limit their resources or end them together.
+[^warp]: WARP (Windows Advanced Rasterization Platform) is the part of Windows that draws Direct3D graphics on the processor when no GPU is available.
+[^dpapi]: DPAPI (Data Protection API) is the encryption feature of Windows that protects keys and passwords stored on the PC.
+[^avc444]: AVC 444 is a form of H.264 video that keeps the full color of every pixel. Edges of small text therefore stay sharp.
+[^appx]: AppX is the older app package format of Windows. Many apps that come with Windows still use it and are registered at the first sign-in of a user.
+[^wts]: WTS (Windows Terminal Services) is the part of Windows that manages user sessions. It separates background services from signed-in users.
+[^oobe]: OOBE (Out-of-Box Experience) is the setup that Windows runs at its first start. It sets the computer name, the region, and the user accounts.
+[^dekker]: The Dekker protocol is a method by which two tasks avoid a conflict without a lock. Each task announces its action first and then checks the action of the other.
+[^il]: An IL (Integrity Level) is a level of trust that Windows gives to each process. A process with a lower level cannot change one with a higher level.
+[^vrd]: The VRD (Virtual Render Device) is the virtual graphics adapter that a guest sees with GPU-PV. Windows installs it with the driver file `vrd.inf`.
+[^vhdx]: VHDX is the virtual disk file format of Windows. It supports differencing disks, which store only what differs from a parent disk.
+[^plan9]: Plan 9 (9P) is a file sharing protocol. Windows uses it to offer host folders to a virtual machine without opening a network port.
+[^hcs]: HCS (Host Compute System) is the Windows interface for creating and managing virtual machines and containers.
+[^inf]: An INF file (Setup Information File) is a text file that tells Windows which files belong to a driver and where to copy them.
+[^sha256]: SHA-256 is a method that calculates a checksum of 256 bits from data. If the data changes, the checksum changes as well.
+[^gpt]: GPT (GUID Partition Table) is the list of partitions on a modern disk. It can mark a partition as read-only or as having no drive letter.
+[^acl]: An ACL (Access Control List) is a set of rules that states who may access a file, a network address, or another resource.
+[^appcontainer]: AppContainer (`S-1-15-2-1`) and Low Privilege AppContainer (`S-1-15-2-2`) are restricted Windows identities. Browsers use them to run risky work with few rights.
+[^cow]: Copy-on-Write is a storage method that saves space. Virtual machines read the same data, and only changed parts are written to their own disks.
+[^scsi]: SCSI (Small Computer System Interface) is a standard for connecting disks. Hyper-V offers virtual machines a virtual SCSI controller.
+[^lun]: A LUN (Logical Unit Number) is the number of a disk on a SCSI controller. Sandvisor uses LUN 0 for Windows and LUN 1 for graphics drivers.
+[^winfsp]: WinFsp is a signed open source component that lets a normal program provide a folder or drive to Windows. Sandboxes use it to show shared folders.
+[^modernstandby]: Modern Standby is the sleep mode of many Windows 11 laptops. The PC uses little power but can stay connected to the network.

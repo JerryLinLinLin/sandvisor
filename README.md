@@ -45,7 +45,7 @@
         <img src="docs/images/feature-native-windows-light.png" alt="Sandboxed apps running side by side with a host desktop window on Windows 11 with color-coded isolation borders">
       </picture>
       <p><strong>Native Desktop Windows &amp; Multi-Instance Apps</strong></p>
-      <p>Sandboxed apps open directly as native windows alongside your regular desktop software. Launch the same program in separate sandboxes to run multiple instances or accounts side by side with isolated data. When an external AI agent automates a sandboxed app in the background, your foreground work and cursor stay uninterrupted while you watch every UI action happen live.</p>
+      <p>Sandboxed apps open directly as native windows alongside your regular desktop software. Launch the same program in separate sandboxes to run multiple instances or accounts side by side with isolated data. An AI agent can operate a sandboxed app in the background while you keep working. It does not take your keyboard, mouse, or active window, and you can watch every step live.</p>
     </td>
   </tr>
   <tr>
@@ -60,10 +60,10 @@
     <td width="50%" valign="top">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/feature-behavior-monitor-dark.png">
-        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor real-time behavior monitor showing process tree, activity tables, and interactive relationship graph">
+        <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor Live Analysis page showing the safety score, behavior profile, score timeline, and MITRE ATT&amp;CK techniques of a running sandbox">
       </picture>
-      <p><strong>Real-Time Behavior Monitoring &amp; Artifact Extraction</strong></p>
-      <p>Watch what untrusted software does as it runs. Inspect live process hierarchies, file changes, registry edits, network connections, and optional deep API traces with decrypted previews, in-memory payload captures, and security signals across searchable tables and an interactive relationship graph. After shutdown, review disk changes and safely extract generated artifacts back to your PC.</p>
+      <p><strong>Real-Time Threat Detection &amp; Behavior Monitoring</strong></p>
+      <p>Watch what untrusted software does as it runs. Built-in detection rules map its behavior to MITRE ATT&amp;CK and keep a live safety score and verdict. Everything stays offline unless you connect your own AI models. For each finding, you can look up the related processes, file changes, registry edits, and network connections in searchable tables or a relationship graph. Optional deep API tracing adds decrypted content and programs found in memory. After shutdown, read the analysis report, review disk changes, and safely extract generated artifacts back to your PC.</p>
     </td>
   </tr>
   <tr>
@@ -81,7 +81,7 @@
         <img src="docs/images/feature-templates-light.png" alt="Sandvisor reusable software templates and snapshot management">
       </picture>
       <p><strong>Customizable Templates, Software Store &amp; Apps Launcher</strong></p>
-      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Use the built-in Software Store to install, track, and update apps via WinGet, then launch them in one click from the Apps page or badged Windows Desktop and Start Menu shortcuts in temporary or persistent sandboxes. Save snapshots or hibernation states anytime.</p>
+      <p>Import a Windows 11 ISO once to build reusable software templates sharing one base disk. Use the built-in Software Store to install and update apps via WinGet. Launch them with one click from the Apps page, or from Desktop and Start menu shortcuts that carry a Sandvisor mark. Each launch can use a temporary or persistent sandbox. You can save a snapshot or hibernate a sandbox at any time.</p>
     </td>
   </tr>
 </table>
@@ -98,7 +98,7 @@
 | One-click right-click & drag-and-drop launch | ✅ | ❌ | ✅ | ❌ |
 | Native desktop windows with isolation borders | ✅ | ❌ | ✅ | ⚠️⁶ |
 | Isolated GPU acceleration & multi-GPU selection | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
-| Real-time behavior monitoring & interactive trace graph | ✅ | ❌ | ❌ | ❌ |
+| Real-time behavior monitoring, threat detection & safety score | ✅ | ❌ | ❌ | ❌ |
 | Post-shutdown disk change review & safe artifact extraction | ✅ | ❌ | ⚠️⁹ | ❌ |
 | Offline / Internet-only / Bridge / Custom networks | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
 | Host VPN adapter routing & automatic kill switch | ✅ | ❌ | ⚠️¹² | ❌ |
@@ -149,7 +149,7 @@ Upgrade anytime with `winget upgrade JerryLinLinLin.Sandvisor`, or keep Sandviso
 
 ## CLI & AI Agent Skills
 
-`sandvisor` provides scriptable Native AOT control over sandboxes, template apps (`app`), headless execution (`exec`, `sandbox job`), bidirectional file copy (`cp`), multi-sandbox GUI and guest UAC automation (`gui`, `gui uac`), snapshots, networking, telemetry, templates, base images, settings, and diagnostics. Every command supports structured `--json` output, deterministic exit codes, and Windows UAC privilege alignment, and you can also install the built-in AI agent skill in one click from **Settings → Integrations**:
+`sandvisor` is a command-line tool for scripts and AI agents. It manages sandboxes, snapshots, templates, base images, networking, and settings. It can launch template apps (`app`), run commands without a window (`exec`, `sandbox job`), and copy files in both directions (`cp`). It can also operate app windows and UAC prompts inside sandboxes (`gui`, `gui uac`), read behavior records, and export diagnostics. Every command supports `--json` output and fixed exit codes, and asks for UAC approval when it needs administrator rights. To install the built-in AI agent skill with one click, open **Settings → Integrations**:
 
 ```powershell
 # Inspect service health and running sandboxes
@@ -173,7 +173,7 @@ sandvisor skill install --detected
 
 ## Documentation
 
-- [Architecture Specification](docs/architecture/README.md): Multi-chapter engineering reference covering virtualization isolation, storage layering, display streaming, opt-in deep API tracing, and zero-trust forensics.
+- [Architecture Specification](docs/architecture/README.md): Multi-chapter engineering reference covering virtualization isolation, storage layering, display streaming, opt-in deep API tracing, zero-trust forensics, and behavior detection.
 - [Feature Overview](docs/feature-list.md): Complete feature catalog and end-to-end user workflows.
 - [Development & Build Guide](DEVELOPMENT.md): Local setup, building from source, running tests, packaging installers, and adding UI languages.
 

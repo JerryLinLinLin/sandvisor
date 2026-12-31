@@ -1,220 +1,226 @@
 **English** | [简体中文](07-cli-automation-and-gui-control.zh-CN.md) | [Architecture Index](README.md)
 
-# Chapter 7: Scriptable CLI, headless execution, and multi-sandbox GUI automation
+# Chapter 7: CLI automation and multi-sandbox GUI control
 
-Interactive desktop controls fit ad-hoc file inspection and manual software testing. Automated build checks, continuous integration pipelines, malware triage, and AI coding agents need deterministic programmatic control. Sandvisor provides a standalone command-line client that shares the desktop app's security boundaries. Inside the virtual machine, it routes requests into three separated execution tracks.
+The management interface, the window that Sandvisor shows on the desktop, suits a person who inspects one file or tries out a program by hand. Build checks, continuous integration, malware analysis, and AI coding tools work differently. There, a program gives the commands and needs results in the same format every time. Sandvisor provides a command-line interface (CLI) for this purpose. It passes the same security checks on the host as the management interface.
 
-## 1. Scriptable CLI contract, privilege alignment, and embedded agent skills
+The PC that runs Sandvisor is called the host, and the Windows system inside the virtual machine is called the guest. Inside the guest, requests follow three separate paths. The first runs commands and copies files. The second operates app windows. The third answers User Account Control (UAC)[^uac] prompts, with which Windows asks before it grants administrator rights.
 
-The command-line client ships as a standalone .NET 10 Native AOT[^nativeaot] executable named `sandvisor.exe`. Compiling to native machine code removes runtime startup overhead and drops any host .NET runtime dependency.
+## 1. The command-line tool: output, permissions, and the AI skill
 
-Like the desktop app and tray host, the CLI runs under the calling user's standard account. It connects to the privileged background service over the same signed two-gate Named Pipe[^namedpipe]. Gate 1 verifies kernel caller identity and non-administrator connection quotas. On official signed builds, Gate 2 checks the binary's offline Authenticode[^authenticode] signature, certificate thumbprint, and install directory.
+The command-line tool is a single program named `sandvisor.exe`. It is compiled with .NET 10 Native AOT[^nativeaot], which produces machine code in advance. The tool therefore starts without loading a .NET runtime, and the host does not need to have one installed.
 
-Scripts cannot parse human-formatted tables reliably because spacing and wording change across releases. Every `sandvisor` command therefore supports `--json`, emitting a single versioned JSON envelope on standard output (`stdout`). On failures, the CLI writes one structured JSON error object to standard error (`stderr`) and leaves `stdout` empty. Two documented exceptions exist: diagnostic reports and timed-out commands that still carry partial captured output.
+Like the management interface and the tray program, the tool runs with the standard rights of the user who starts it. The background service, the only host program with system rights, carries out every privileged operation. The tool connects to the service through the same Named Pipe[^namedpipe] as the management interface and passes the same two checks. The first check uses the caller identity that the Windows kernel supplies. It also limits the number of connections from users who are not administrators. The second check applies to official signed releases. It verifies the Authenticode[^authenticode] signature, the certificate fingerprint, and the installation folder of the program, and it works without an internet connection.
 
-Exit codes follow a fixed contract so callers can branch before parsing payloads. Code `0` signals completion, `1` marks a general error, and `2` indicates usage or validation errors. Code `3` reports an unreachable background service, and `4` marks a missing resource. Codes `5`, `6`, and `7` separate access denial or required elevation, policy blocks, and timeouts, while `130` marks caller cancellation.
+Tables made for people are hard for scripts to read, because spacing and wording change between versions. Every `sandvisor` command therefore supports the `--json` option. With it, a command writes one JSON object with a version number to standard output (`stdout`), the normal output channel of a program. A command that fails writes one JSON error object to the separate error channel (`stderr`) and leaves `stdout` empty. There are two documented exceptions. Diagnostic reports, and commands that timed out after producing some output, still write their result to `stdout`.
 
-Windows separates standard user tokens from elevated administrator tokens through User Account Control (UAC)[^uac]. Sandvisor aligns CLI authorization with the desktop shell's two-tier model so daily automation stays unprivileged. Actions scoped to the caller's own sandboxes require standard user rights only. These actions include starting sessions, running guest commands, copying files, driving GUI windows, and reading telemetry. Machine-wide administrative actions require either an elevated administrator token or a short-lived UAC lease in service memory. Those actions include building base images, editing shared templates, changing global host settings, exporting full host diagnostics, and managing another user's sandboxes.
+The tool also ends with a number called the exit code, so a script can react before it reads any output. The meaning of each number is fixed. Code `0` means success, `1` a general error, and `2` wrong usage or invalid input. Code `3` means that the background service cannot be reached, and `4` that the requested item does not exist. Code `5` means that access was denied or administrator rights are required. Code `6` means that a required condition was not met or that a safety rule blocked the operation. Code `7` means a timeout, and `130` means that the caller canceled the command. The `exec` command, described in section 2, has one exception. Without `--json`, it returns the exit code of the command that ran in the guest.
 
-Running a machine-wide command from an un-elevated interactive terminal poses a UI snag. Spawning an elevated console helper directly flashes a stray console window on screen. Instead, the CLI requests a short-lived lease through Sandvisor's WinExe[^winexe] desktop host. That host shows the standard Windows UAC prompt without creating a console window. Once the command finishes, the CLI revokes the lease immediately.
+Windows records the rights of each program in an access token. UAC keeps the token of a standard user separate from the token of an administrator. The command-line tool uses the same two levels as the management interface, so everyday automation needs no administrator rights. Standard user rights are enough for operations on the caller's own sandboxes. These operations include starting sandboxes, running commands in the guest, copying files, operating app windows, and starting template apps. Reading behavior records, detection results, and analysis reports also belongs to this group.
 
-In non-interactive pipelines, piped sessions, or `--json` runs, the CLI fails closed and never triggers a UAC prompt. It exits with code `5` instead. Scripts and AI agents must then surface the elevation requirement and obtain explicit user approval first.
+Operations that affect the whole PC need an administrator token or a temporary administrator approval. Such an approval is called a lease. The service keeps it only in memory and only for a short time. These operations include building base images, editing shared templates, changing global settings, exporting full host diagnostics, and managing the sandboxes of other users.
 
-To help coding assistants invoke sandboxes reliably, the CLI embeds a validated `agentskills.io` skill bundle inside its binary. Users can inspect the bundle from the CLI or install it across major AI harnesses from Settings or the command line. Beyond command grammar, the skill defines an explicit prompt-injection boundary. Guest `stdout` and `stderr`, copied files, UI Automation strings, UAC captions, and screenshots are untrusted data, never trusted instructions.
+A standard user can also start such an operation from a terminal window. If the tool started a second console program with administrator rights, an extra console window would flash on the screen. The tool instead starts `Sandvisor.App.exe` with administrator rights to request the lease. This program is a WinExe[^winexe], a type of program that has no console window. It ends as soon as it has requested the lease. The user sees only the normal UAC prompt. The tool gives the lease back as soon as the command has finished.
 
-## 2. Headless HvSocket execution (`exec`), background jobs, and bidirectional copy (`cp`)
+In automated runs, nobody may be present to answer a prompt. The tool therefore never shows a UAC prompt in a script, in a session with redirected input or output, or with `--json`. It refuses the operation and ends with exit code `5`. The script or AI tool must then explain that administrator rights are needed and obtain clear consent from the user.
 
-Interactive sessions project application windows onto the host desktop using Remote Desktop Protocol (RDP)[^rdp] and Remote Applications Integrated Locally (RAIL)[^rail]. A full graphical session allocates display buffers, desktop composition resources, and a host RDP client process. Automated tests, compiler runs, and scripting pipelines rarely need windows and should not pay that overhead.
+The program file also contains a skill in the `agentskills.io` format. A skill is a set of instructions that teaches an AI coding tool how to use a program. Users can read the skill from the command line. They can install it for the major AI coding tools from Settings or from the command line. The skill explains the commands and also protects against prompt injection, in which hidden text tries to give orders to an AI. It states that everything from a sandbox is untrusted data and never an instruction. This covers `stdout`, `stderr`, copied files, text read through UI Automation[^uia], titles of UAC prompts, and screenshots.
 
-Sandvisor provides headless execution (`exec`), detached background jobs, and bidirectional copy (`cp`) directly over HvSocket[^hvsocket] on VMBus[^vmbus]. Every control stream runs the per-boot mutual `SVA1`[^sva1] handshake using the virtual machine's 256-bit session key. Because HvSocket bypasses TCP/IP and virtual network adapters, headless commands work identically in Offline and VPN Tunnel sandboxes. No RDP or RAIL session is attached.
+## 2. Running commands (`exec`), background jobs, and copying files (`cp`)
 
-### Guest security context, containment, and pipe-liveness decoupling
+When a user starts an app in a sandbox, its windows appear on the host desktop. The Remote Desktop Protocol (RDP)[^rdp] and its extension for single app windows, RAIL[^rail], make this possible. Such a graphical session needs memory for screen images, graphics resources, and a Remote Desktop process on the host. Automated tests, compilers, and scripts rarely need windows and should not have to pay for these resources.
 
-Windows assigns every process an integrity level[^integrity] that limits which system objects it can modify. Inside the guest virtual machine, the agent runs as `LocalSystem`[^localsystem] with full control over the guest OS. Letting user commands inherit that service account would distort normal app behavior and break agent isolation.
+Sandvisor therefore can run commands without a graphical session, which is also called headless execution. The `exec` command runs a command in the guest, either while the caller waits or as a background job. The `cp` command copies files in both directions. Both use HvSocket[^hvsocket], a direct connection between host and guest over VMBus[^vmbus]. Before a connection carries any requests, both sides prove their identity with the `SVA1`[^sva1] handshake. The handshake uses a 256-bit key that belongs to the current start of the virtual machine. HvSocket needs neither TCP/IP nor a virtual network adapter. Commands therefore work the same way in sandboxes without a network and in sandboxes that use the VPN tunnel. No RDP or RAIL session is opened.
 
-Before launching a headless command, the host service decrypts the sandbox's DPAPI[^dpapi]-protected guest user credential in memory. It then sends that credential over the authenticated HvSocket channel. The guest agent logs on as the sandbox's standard interactive user, loads that profile, and spawns the command on a non-interactive desktop. Commands default to guest Medium Integrity. Elevated execution uses the sandbox user's linked High-Integrity administrator token inside the VM only and never triggers host UAC. If guest logon fails for any reason, execution fails closed and never falls back to guest `LocalSystem`.
+### User rights, ending processes, and detecting a lost caller
 
-Every command runs inside its own kill-on-close Windows Job Object[^jobobject]. On timeout, cancellation, or host client disconnect, closing the Job Object terminates the root process and every descendant. Foreground execution enforces a configurable host deadline from 1 second to 24 hours (default 120 seconds) plus a 15-second grace window. If a hung guest never sends an exit frame, the host closes the stream after the grace window. It then emits a synthetic timeout frame so callers never hang indefinitely.
+Windows assigns every process an integrity level[^integrity], which limits the system objects that the process can change. The guest agent is the Sandvisor service inside the guest. It runs as `LocalSystem`[^localsystem] and has full control over the guest system. User commands must not inherit this account. Normal software would behave differently with such rights, and nothing would separate it from the guest agent.
 
-Streaming standard input (`stdin`) from the host CLI to a guest process exposes a Windows Named Pipe hazard. If the guest stops reading `stdin`, backpressure fills the host relay buffer and blocks writes. While unread bytes remain queued in the kernel pipe driver, standard pipe peeks can miss that the host CLI died.
+The host stores the sign-in credentials of the guest user in a form protected with DPAPI[^dpapi]. Before a command starts, the background service decrypts them in memory and sends them over the verified HvSocket connection. The guest agent signs in as the normal user of the sandbox and loads the profile of that user. It then starts the command on a separate desktop that is not used for interaction. Commands run at medium integrity by default. If the caller asks for administrator rights, the agent uses the administrator token that belongs to the same user and has high integrity. These rights apply only inside the virtual machine and never cause a UAC prompt on the host. If signing in fails for any reason, the command is refused. It never runs as `LocalSystem` instead.
 
-Sandvisor decouples liveness checks from backpressure with two mechanisms. First, `stdin` frames enter a bounded 16-slot channel with a 512 KiB maximum client frame size. Second, the server polls the pipe handle every 250 milliseconds via `NtQueryInformationFile`[^ntqueryinfo]. Because that kernel query reports true connection state even with unread bytes buffered, killing the CLI wakes stalled writers within 250 milliseconds. The service then tears down the guest Job Object. Cancellation frames bypass a full `stdin` backlog directly so interruption still reaches the guest promptly.
+Each command runs in its own Job Object[^jobobject], which groups a process with all processes that it starts. When the Job Object is closed, Windows ends the whole group. This happens after a timeout or a cancellation, and also when the caller on the host disconnects. While a caller waits for a command, the host applies a time limit between 1 second and 24 hours. The default is 120 seconds. After the limit, the guest has 15 more seconds to report that the command has ended. If the guest no longer responds, the host closes the connection and reports a timeout itself. The caller therefore never waits forever.
 
-Long-running tasks can run detached as tracked background jobs. To prevent runaway memory growth from a hostile guest, each sandbox caps concurrent `exec` jobs at 8 active runs combined. That limit covers foreground commands and detached jobs together. Memory retains at most 16 completed job summaries per sandbox, with bounded output capture buffers per stream for detached jobs. Active foreground commands and detached jobs count separately from graphical windows and pause ephemeral sandbox auto-shutdown until completion.
+The caller can also send data to the standard input (`stdin`) of a command in the guest. Named Pipes cause a problem here. If the command stops reading its input, the buffer on the host fills up and writing has to stop. This effect is called backpressure. The waiting data also hides another event. While unread bytes remain in the pipe, the usual way of checking a pipe can miss that the command-line tool on the host has ended.
 
-### No-reparse bidirectional file transfer (`cp`)
+Sandvisor checks the connection separately from the data. Input passes through a queue with 16 places, and one block of data from the caller can hold at most 512 KiB. Every 250 milliseconds, the service also asks Windows for the state of the pipe with `NtQueryInformationFile`[^ntqueryinfo]. This query reports a closed connection even while unread bytes are waiting. If the tool on the host is ended, blocked writing stops within 250 milliseconds, and the service closes the Job Object in the guest. A cancellation request does not wait in the queue. It reaches the guest promptly even when the queue is full.
 
-Sharing host directories normally attaches a Plan 9[^plan9] filesystem channel that exposes live trees until shutdown. When an automated step only needs to push build inputs or pull a log file, bidirectional `cp` skips Plan 9. It transfers single files or recursive directory trees directly over `SVA1` HvSocket.
+Long tasks can run as background jobs, which do not need a connected caller. Limits prevent a hostile guest from using more and more memory. Each sandbox can run at most 8 `exec` tasks at the same time, counting foreground commands and background jobs together. The service keeps summaries of at most 16 finished jobs per sandbox. The stored output of a background job also has a size limit for each output channel. Running commands and jobs are counted separately from app windows. A temporary sandbox does not shut down until they have ended.
 
-Host reads and writes run under Windows caller impersonation[^impersonation]. The privileged service therefore never touches host files the calling user cannot access. Path validation rejects Win32 device paths, Universal Naming Convention (UNC)[^unc] paths, traversal segments, reserved DOS names, and NTFS alternate data streams[^ads]. Every file and directory handle opens pinned without following reparse points[^reparse]. Rejecting symbolic links, directory junctions, and mount points segment by segment defeats time-of-check to time-of-use path swaps.
+### Copying files without following links (`cp`)
 
-Extra guardrails protect both sides against accidental damage and disk exhaustion. Copying files back to the host blocks drive roots, Windows system folders, user profile roots, and Sandvisor's own directories. Inside the guest, transfers exclude the agent's internal folders and block overwrites unless the caller opts in explicitly.
+Folder sharing normally uses the Plan 9[^plan9] protocol, and the shared folder stays visible to the sandbox until it shuts down. An automated step may only need to send build files or fetch a log file. For such cases, `cp` transfers single files or whole folder trees directly over an HvSocket connection verified with `SVA1`. No folder is shared.
 
-Hard resource limits bound every recursive transfer. Directory depth caps at 64 levels and total entries cap at 10,000 items. Total bytes default to a 256 MiB ceiling with a hard maximum of 2 GiB. Free space checks keep a 256 MiB reserve on the guest volume and a 1 GiB reserve on the host volume. During directory copies, both sides recheck free space every 16 MiB.
+On the host, the background service reads and writes files with the rights of the calling user. This Windows feature is called impersonation[^impersonation]. The service therefore never touches host files that the user cannot access. It also rejects paths with a special meaning. These are Win32 device paths, network paths (UNC)[^unc], paths that lead to a parent folder, device names reserved since DOS, and NTFS alternate data streams[^ads].
 
-## 3. Multi-sandbox GUI automation without cursor interference
+Links need extra care. A symbolic link, a directory junction, or a mount point can make a harmless path lead somewhere else. Windows stores all of them as reparse points[^reparse]. An attacker could also replace a folder with a link after the path was checked. Both sides therefore examine each part of a path and refuse to follow links. They keep every checked file and folder open, so it cannot be replaced before the copy takes place.
 
-Many Windows installers, proprietary tools, and desktop utilities work only through graphical windows. Conventional host-side automation moves the physical mouse cursor, injects global keystrokes, and steals window focus. That blocks the human operator and prevents driving two virtual machines at once.
+Further rules prevent accidental damage. When files are copied back to the host, `cp` refuses the root of a drive and Windows system folders. It also refuses the root of a user profile and the folders of Sandvisor itself. Inside the guest, the internal folders of the guest agent are excluded. Existing files in the guest are not overwritten unless the caller explicitly allows it.
 
-Sandvisor moves UI inspection and input synthesis inside each sandbox's own interactive Windows session. Automation runs in parallel across multiple sandboxes while the user keeps working on the host desktop. Color-bordered RAIL windows remain visible for live observation. Host RAIL workers drop server-generated pointer position updates, so guest mouse movement never warps the host cursor or steals host focus. Because in-guest automation uses standard Windows UI Automation and input APIs, guest software can observe those calls. Workflows that must avoid in-guest observation can drive visible RAIL windows from the host instead.
+Fixed limits apply to every copy of a folder. Folders can be nested at most 64 levels deep, and one copy can contain at most 10,000 files and folders. The total size is limited to 256 MiB by default and to 2 GiB at most. At least 256 MiB must remain free on the guest disk, and at least 1 GiB on the host disk. While a folder is copied, both sides check the free space again after every 16 MiB.
 
-### Concurrency control and guest helper lifecycle
+## 3. Operating app windows without taking the host mouse
 
-The host GUI coordinator serializes mutating actions within each sandbox while running commands for distinct sandboxes in parallel. Mutating actions include clicks, drags, keystrokes, window moves, and app launches. Wait operations (`gui wait`) bypass the mutation lock and poll asynchronously every 300 milliseconds over a 1-second to 300-second window. Because waits never hold the serialization gate, cancellation and teardown stay responsive during long waits.
+Many Windows installers, commercial tools, and desktop programs can only be operated through windows. Conventional automation runs on the host. It moves the real mouse pointer, sends keystrokes to the active window, and brings windows to the front. The user cannot work in the meantime, and the automation cannot operate two virtual machines at once.
 
-Windows isolates background services in Session 0[^session0], where services cannot access interactive user windows directly. The Session 0 guest agent therefore delegates GUI work to a per-session helper inside the active interactive session. The broker spawns this helper inside a kill-on-close Job Object and connects over a random-named single-instance local Named Pipe. Before dispatching commands, it verifies both the helper's Process Identifier (`PID`[^pid]) and exact process creation time.
+Sandvisor reads windows and creates mouse and keyboard input inside the Windows session of each sandbox. Automation can therefore run in several sandboxes at the same time while the user keeps working on the host desktop. The app windows stay visible with their colored frames, so the user can watch. The host process that displays them ignores requests from the guest to move the mouse pointer. While automation runs, new sandbox windows open behind the window in use, as [Chapter 3](03-rail-latency-standby-and-gpupv.md) explains, so the user keeps keyboard focus. This automation uses the standard Windows interfaces for UI Automation and input, and software in the guest can observe that. If a task must avoid this, the visible sandbox windows can be operated from the host instead.
 
-A sliding keep-alive lease (default 600 seconds) tracks active GUI automation. Ephemeral sandboxes therefore stay alive between consecutive steps without constant polling. If a persistent sandbox resumes from a `.vmrs`[^vmrs] saved state with an active lease, the initial host heartbeat resets that clock.
+### Order of actions and the helper process
 
-Before any guest agent hot-upgrade or `.vmrs` save begins, the Session 0 broker rotates its operation epoch. It then drains in-flight requests and terminates the GUI helper synchronously. Reaping the helper before upgrades prevents locked executable mappings. Reaping it before hibernation prevents stale local pipe handles from crossing save and restore.
+Within one sandbox, actions that change something run one after another. Examples are clicks, dragging, keystrokes, moving a window, and starting an app. Commands for different sandboxes run in parallel. The waiting command (`gui wait`) is an exception. It checks every 300 milliseconds whether a condition is met, for a period between 1 second and 300 seconds. It does not hold up other actions, so cancellation and shutdown still work promptly during a long wait.
 
-### Persistent helper privilege ceiling and safety barriers
+Windows runs services in a separate session called Session 0[^session0], and services cannot reach the windows of a user directly. The guest agent is such a service. It therefore starts a helper process in the session of the signed-in user, and the helper operates the windows. The helper runs in a Job Object, so Windows ends it when the agent closes that object. The two communicate over a local Named Pipe with a random name that accepts only one connection. Before the agent sends a command, it checks the process number (`PID`[^pid]) and the exact start time of the helper. Another process therefore cannot take the place of the helper.
 
-The persistent GUI helper launches under the sandbox user's linked High-Integrity token when available, falling back to Medium Integrity otherwise. It always sets `TokenUIAccess = 0` so Windows `UIAccess`[^uiaccess] privileges stay absent. The helper can therefore drive both standard and elevated guest apps. At the same time, Windows User Interface Privilege Isolation (UIPI)[^uipi] and Secure Desktop block it from touching `SYSTEM` UAC prompts (`consent.exe`[^consent]).
+The agent treats automation as active for a fixed time after the last action, 600 seconds by default. Each new action starts this time again. A temporary sandbox therefore keeps running between two steps, and scripts do not need to send constant requests. A persistent sandbox can hibernate during this time and later resume from its `.vmrs`[^vmrs] file. The time then starts again when the host first makes contact.
 
-During inspection, the helper walks bounded Windows UI Automation (UIA)[^uia] trees. It returns structured element metadata along with short-lived element references stored in a 4-slot snapshot ring. It also captures window or region screenshots and can draw numbered Set-of-Marks[^som] boxes on interactive controls. Visual agents can then match pixel coordinates with semantic element references.
+The helper must end before the guest agent is updated or the sandbox hibernates. The agent cancels the requests that are still running, ends the helper, and waits for the remaining work to stop. Otherwise, the running helper would lock its program file during an update. After hibernation, it could hold a connection that is no longer valid.
 
-Callers targeting an element reference may pass `--snapshot-id` explicitly. With that flag set, the helper enforces an exact match and rejects stale or mismatched snapshots. Omitting `--snapshot-id` resolves the reference against the latest snapshot in the 4-slot ring. In both cases, the helper re-verifies live element validity immediately before acting so closed dialogs do not receive stray clicks.
+### Rights of the helper and protection against mistakes
 
-A second guardrail protects host clipboard privacy. Text input defaults to Unicode keystroke injection. Clipboard pasting is optional and fails closed whenever bidirectional host clipboard sync is active, unless the caller overrides that block explicitly. Both the host coordinator and the guest Session 0 broker enforce this rule independently. A misconfigured client therefore cannot leak automation payloads onto the host clipboard.
+The helper uses the administrator token of the sandbox user when one is available. Otherwise it runs at medium integrity. It can therefore operate normal apps and administrator apps in the guest. It never has the special Windows right `UIAccess`[^uiaccess], which lets a program operate windows with higher privileges. It therefore cannot reach the UAC prompt, which the system program `consent.exe`[^consent] displays. Two Windows protections block it. User Interface Privilege Isolation (UIPI)[^uipi] rejects its input, and the secure desktop shows the prompt on a separate screen that the helper cannot access.
 
-## 4. Isolated one-shot guest UAC automation (`gui uac`)
+To inspect a window, the helper reads its controls through UI Automation. Limits apply to the depth and number of controls. It returns a description of each control and a short reference that later commands can use. The helper keeps the references from the last 4 such snapshots. It can also take a screenshot of a window or an area and draw numbered boxes on the controls that can be operated. This method is called Set-of-Marks[^som]. An AI model that reads images can use the numbers to match a place in the picture with a reference.
 
-Software installers and administrative tools inside a sandbox routinely trigger Windows UAC elevation prompts. Leaving the everyday GUI helper without `UIAccess` stalls automated installers when UAC appears. Granting `UIAccess` to that persistent helper weakens in-sandbox privilege isolation instead. An ordinary click sequence or prompt-injected action could then click through an unexpected elevation dialog silently.
+A caller that uses a reference can add `--snapshot-id` to name the snapshot it came from. The helper then requires an exact match and rejects a snapshot that is outdated or different. Without this option, the helper looks up the reference in the latest snapshot. In both cases, it checks again right before the action that the control still exists. If a dialog has closed in the meantime, the click does not land on something else.
 
-Sandvisor keeps `TokenUIAccess = 0` permanently on the persistent GUI helper. Guest UAC handling runs exclusively through an explicit command track: `gui uac status`, `approve`, and `deny`. No ordinary click, keystroke, or snapshot command enters this track.
+Another rule protects the clipboard of the host. By default, text is entered as Unicode keystrokes. Pasting from the clipboard is optional. It is refused while the clipboard is shared in both directions between host and guest, unless the caller explicitly allows it. The host and the guest agent each enforce this rule. A faulty client therefore cannot place automation text on the host clipboard.
 
-When a UAC subcommand arrives, the Session 0 agent enumerates processes in the active interactive session. It verifies that Windows' canonical UAC executable (`%SystemRoot%\System32\consent.exe`) is running under `NT AUTHORITY\SYSTEM`, Security Identifier (`S-1-5-18`)[^sid]. Without a verified `consent.exe` process, `status` reports an inactive prompt and `approve` or `deny` fails immediately. No elevated helper spawns.
+## 4. Answering UAC prompts in the guest (`gui uac`)
 
-When a verified `consent.exe` process exists, Session 0 derives a tightly scoped token for a one-shot worker. It duplicates its own `SYSTEM` token into the target interactive session and sets `TokenUIAccess = 1`. It then strips every non-essential privilege irreversibly with `SE_PRIVILEGE_REMOVED`, keeping only `SeChangeNotifyPrivilege`[^sechangenotify]. Because stripped privileges are gone from the token permanently, the worker cannot re-enable `SeTcbPrivilege` even under a UIA parser exploit.
+Installers and administration tools in a sandbox often cause a UAC prompt. The normal helper has no `UIAccess` right and cannot operate the prompt, so an automated installation stops there. Giving the helper this right permanently would weaken the protection inside the sandbox. A normal click, or an action caused by prompt injection, could then approve an unexpected request for administrator rights without anyone noticing.
 
-Session 0 launches that one-shot worker inside a kill-on-close Job Object over a single-instance `SYSTEM`-only Named Pipe. It targets `winsta0\default` first. If Windows Secure Desktop is active, the worker detects `Winlogon`[^winlogon] as the active input desktop and exits with a mismatch signal. Session 0 then respawns a fresh one-shot worker natively on `winsta0\Winlogon`, avoiding fragile cross-desktop thread switches. Launching directly on the target desktop lets COM[^com] single-threaded apartment setup and UI Automation run reliably on both desktops.
+The normal helper therefore never receives `UIAccess`. UAC prompts are handled only through three explicit commands: `gui uac status`, `gui uac approve`, and `gui uac deny`. Normal clicks, keystrokes, and snapshots cannot use this path.
 
-To block accidental approval of password or biometric prompts, the worker classifies `consent.exe` using locale-independent automation identifiers. It reads Windows 11 `CredUX`[^credux] and classic `#32770` markers instead of localized button text. Automatic approval requires positive consent markers, such as UAC title, program name, and publisher line. At the same time, the dialog must contain no credential, password, account-picker, or Windows Hello biometric markers. Any credential prompt refuses automatic approval.
+When one of these commands arrives, the guest agent first checks whether a genuine prompt is open. It searches the processes in the session of the signed-in user for the UAC program of Windows, `%SystemRoot%\System32\consent.exe`. This process must run under the account `NT AUTHORITY\SYSTEM`, whose Security Identifier (SID)[^sid] is `S-1-5-18`. If there is no such process, `status` reports that no prompt is open, and `approve` and `deny` fail immediately. No process with special rights is started.
 
-A benign UAC dialog can close right before a second unexpected prompt opens milliseconds later. To defeat these time-of-check to time-of-use swaps, callers can pin the exact Window Handle (`HWND`[^hwnd]) from `status` using `--hwnd`. Supplying `--hwnd` forces an exact handle match and rejects any stale or swapped window. Omitting the flag lets the worker choose the highest-priority live verified `consent.exe` window instead.
+If the prompt is genuine, the agent starts a dedicated process that handles only this one request. It gives this process a copy of its own system token for the session of the user and adds `UIAccess`. It then permanently removes every privilege except `SeChangeNotifyPrivilege`[^sechangenotify]. A removed privilege cannot be turned on again. Suppose an attacker exploits an error in the code that reads the prompt. The process still cannot regain a powerful privilege such as `SeTcbPrivilege`, which lets a program act as part of the operating system.
 
-In both modes, the worker confirms that the target `HWND` still belongs to a live verified `consent.exe` `PID` right before clicking. Once the worker replies over the pipe, Session 0 waits synchronously for process exit. It then disposes the Job Object before releasing its serialization lock. No `UIAccess` process lingers between requests, and no open binary handle collides with hot-upgrades or `.vmrs` hibernation.
+The dedicated process runs in a Job Object. Its Named Pipe accepts one connection, and only the system account can use it. Windows can show a UAC prompt in two places. One is the normal desktop of the user, `winsta0\default`. The other is the secure desktop, `winsta0\Winlogon`[^winlogon], which normal programs cannot access. The process starts on the normal desktop. If it finds that the secure desktop is active, it reports this and ends. The agent then starts a new process directly on the secure desktop. This is more reliable than moving a running process between desktops. COM[^com] and UI Automation work dependably on both desktops in this way.
 
-![Figure 1 Headless CLI execution, file copy, and multi-sandbox GUI automation](../assets/fig10-automation-gui-pipeline.svg)
+Some UAC prompts ask only for consent, while others ask for a password, a fingerprint, or a face. The process distinguishes them by internal identifiers of the controls, which are the same in every display language. It knows the identifiers of the Windows 11 prompt (`CredUX`[^credux]) and of the classic dialog (`#32770`), so it does not depend on translated button text. Automatic approval requires clear signs of a consent prompt, such as the UAC title, the program name, and the publisher line. The prompt must also be free of credential fields, password fields, account selection, and Windows Hello. A prompt that asks for credentials is never approved automatically.
 
-Figure 1 maps how the host CLI, privileged service coordinators, and Session 0 guest agent separate automation across three tracks:
+A harmless prompt can close, and an unexpected one can open a few milliseconds later. An approval meant for the first prompt could then reach the second. To prevent this, `status` returns the window handle (`HWND`[^hwnd]), a number that identifies one window. The caller can pass this number back with `--hwnd`. The process then accepts only this exact window and rejects any other. Without `--hwnd`, it chooses the genuine `consent.exe` window with the highest priority.
 
-1. The `sandvisor` Native AOT CLI and embedded AI skills emit versioned `--json` envelopes with fixed exit codes. Interactive admin elevation routes through the WinExe desktop host, while non-interactive runs fail closed.
-2. Host service coordinators enforce per-user sandbox ownership, bidirectional clipboard guards, caller-impersonated no-reparse copy I/O, and per-sandbox GUI serialization. Live RAIL observer windows drop server mouse warps.
-3. Across VMBus, the Session 0 guest agent authenticates every stream with `SVA1` without needing a virtual network adapter. It then dispatches each request into one of three isolated tracks.
-4. Track one runs headless commands, bounded detached jobs, and bidirectional copy on a non-interactive desktop under guest Medium or linked High Integrity. Per-command Job Objects contain every process tree and never fall back to `LocalSystem`.
-5. Track two runs the persistent GUI helper in the active user session with `TokenUIAccess = 0` under the user's linked High-Integrity token (or Medium-Integrity fallback). It delivers UI Automation trees, Set-of-Marks screenshots, and optional snapshot pinning while blocking access to `SYSTEM` UAC dialogs.
-6. Track three spawns a one-shot privilege-purged `SYSTEM` worker with `TokenUIAccess = 1` for explicit `gui uac` calls only. It verifies canonical `consent.exe` on `Default` or `Winlogon` desktops, checks target handles, and exits synchronously.
+In both cases, the process checks right before the click that the window still belongs to a genuine, running `consent.exe` process. After the process has answered, the agent waits until it has ended and closes the Job Object. Only then can the next UAC command start. No process with `UIAccess` remains between requests, and no open file can disturb an update or hibernation.
+
+![Figure 1 Running commands, copying files, and operating windows in several sandboxes](../assets/fig10-automation-gui-pipeline.svg)
+
+Figure 1 shows how requests travel from the host to one of the three paths in the guest:
+
+1. The `sandvisor` command-line tool and AI tools with the skill receive JSON output with a version number and fixed exit codes. In an interactive terminal, `Sandvisor.App.exe` requests administrator approval. In automated runs, such operations are refused.
+2. The background service checks that the sandbox belongs to the caller, applies the clipboard rule, and copies files with the rights of the caller. It runs the window actions of each sandbox one after another. The app windows stay visible on the host, and requests to move the host mouse are ignored.
+3. On the other side of VMBus, the guest agent in Session 0 verifies every connection with `SVA1`. No virtual network adapter is needed. The agent then passes each request to one of the three paths.
+4. The first path runs commands, background jobs, and file copies on a separate desktop without windows. Commands use medium integrity or, on request, the administrator token of the same user. A Job Object contains all processes of a command, and `LocalSystem` is never used.
+5. The second path uses the helper process in the session of the signed-in user. The helper prefers the administrator token of the user and otherwise runs at medium integrity. It reads controls, takes screenshots with numbered boxes, and creates input. It has no `UIAccess` right and cannot operate UAC prompts.
+6. The third path serves only the explicit `gui uac` commands. It starts a process with a reduced system token and the `UIAccess` right for a single request. The process verifies `consent.exe` and the window on the normal or the secure desktop and then ends.
 
 ```mermaid
 %%{init: {'theme': 'neutral'}}%%
 sequenceDiagram
     autonumber
-    participant C as Host CLI and Service
-    participant G as Guest Agent (Session 0)
-    participant W as One-Shot UAC Worker
+    participant C as Host CLI and service
+    participant G as Guest agent (Session 0)
+    participant W as Single-use UAC process
     participant U as consent.exe (SYSTEM)
 
-    C->>G: Inspect prompt via gui uac status (SVA1 HvSocket)
-    G->>U: Verify System32\consent.exe path and S-1-5-18 SID in target session
-    G->>W: Spawn privilege-purged SYSTEM + UIAccess worker (Default or Winlogon)
-    W-->>G: Classify CredUX/#32770 markers and return metadata with HWND
-    Note over C,W: Worker exits synchronously; Session 0 relays status to caller
-    C->>G: Confirm task match and send gui uac approve (optional --hwnd pin)
-    Note over G,W: Session 0 spawns a fresh one-shot worker under its serialization lock
-    W->>U: Enforce pinned HWND or pick top live consent.exe, re-verify PID, invoke, exit synchronously
+    C->>G: Send gui uac status over the verified connection
+    G->>U: Check the path System32\consent.exe and the SID S-1-5-18
+    G->>W: Start a process with UIAccess and reduced privileges
+    W-->>G: Return the type of prompt and its HWND
+    Note over C,W: The process ends, and the guest agent forwards the result
+    C->>G: Send gui uac approve after checking the prompt (--hwnd is optional)
+    Note over G,W: The guest agent starts a new process and handles one request at a time
+    W->>U: Check the window and its PID again, click the button, and end
 ```
 
-Figure 2 traces the six steps of explicit guest UAC inspection, verification, and synchronous worker teardown:
+Figure 2 shows the six steps for inspecting and answering a UAC prompt in the guest:
 
-1. The host CLI sends `gui uac status` through the background service over an `SVA1`-authenticated HvSocket stream.
-2. Session 0 inspects processes in the active interactive session. It confirms that `%SystemRoot%\System32\consent.exe` is running under `NT AUTHORITY\SYSTEM` (`S-1-5-18`).
-3. Session 0 spawns a one-shot worker over a `SYSTEM`-only pipe using a duplicated `SYSTEM` token with `TokenUIAccess = 1`. All privileges except `SeChangeNotifyPrivilege` are stripped permanently. Under Secure Desktop, Session 0 respawns the worker natively on `winsta0\Winlogon`.
-4. The worker reads locale-independent `CredUX` and `#32770` markers to distinguish consent dialogs from credential or Windows Hello prompts. It returns sanitized metadata with the exact `HWND` and exits synchronously before Session 0 replies.
-5. After confirming the prompt matches the intended task, the caller sends `gui uac approve` or `deny`. The caller may optionally pin `--hwnd` to the exact handle from `status`.
-6. Under its serialization lock, Session 0 spawns a fresh one-shot worker. Supplying `--hwnd` enforces an exact match and rejects stale handles; omitting it selects the top live verified `consent.exe` window. In both modes, the worker re-verifies the `HWND` against live `consent.exe` PIDs, invokes the button, and exits synchronously before releasing the lock.
+1. The command-line tool sends `gui uac status` through the background service. The request travels over an HvSocket connection verified with `SVA1`.
+2. The guest agent searches the session of the signed-in user. It confirms that `%SystemRoot%\System32\consent.exe` is running under `NT AUTHORITY\SYSTEM` (`S-1-5-18`).
+3. The agent starts a single-use process with a copy of the system token and the `UIAccess` right. Every privilege except `SeChangeNotifyPrivilege` is permanently removed, and only the system account can use the pipe. If the secure desktop is active, the agent starts the process again on `winsta0\Winlogon`.
+4. The process reads the `CredUX` or `#32770` identifiers and determines whether the prompt asks for consent, credentials, or Windows Hello. It returns a cleaned description and the exact `HWND`. It ends before the agent forwards the result.
+5. The caller confirms that the prompt belongs to the intended task and sends `gui uac approve` or `gui uac deny`. With `--hwnd`, the caller can require the exact window from step 4.
+6. The agent handles one UAC command at a time and starts a new process for it. With `--hwnd`, only the exact window is accepted. Without it, the process chooses the genuine `consent.exe` window with the highest priority. In both cases, it checks the window and its process again and clicks the button. The next command can start only after the process has ended.
 
-Table 1 compares the three guest automation tracks across execution context, lifetime, concurrency, and safety boundaries.
+Table 1 compares the three paths.
 
-Table 1: Comparison of Sandvisor guest automation execution tracks
+Table 1: The three automation paths in the guest
 
-| Dimension | Headless execution and copy (`exec` / `cp`) | Interactive GUI automation (`gui`) | Explicit guest UAC automation (`gui uac`) |
+| Aspect | Commands and file copies (`exec` / `cp`) | App windows (`gui`) | UAC prompts (`gui uac`) |
 | :--- | :--- | :--- | :--- |
-| Guest session and desktop | Isolated non-interactive desktop; no RDP or RAIL session required | Active interactive user session on `Default` desktop | Active interactive user session on `Default` or `Winlogon` Secure Desktop |
-| Guest security context | Standard guest user (`Medium Integrity`) or linked `High Integrity`; never `LocalSystem` | Sandbox user's linked `High Integrity` token when available (fallback to `Medium Integrity`), always with `TokenUIAccess = 0` | Duplicated `SYSTEM` token with `TokenUIAccess = 1`; privileges stripped except `SeChangeNotifyPrivilege` |
-| Process lifetime and containment | Per-command kill-on-close Job Object; cap of 8 active `exec` jobs (foreground and detached combined) and 16 completed job summaries | Per-session helper in Job Object with 600 s sliding lease; reaped before upgrades or `.vmrs` save | One-shot worker per request over `SYSTEM`-only pipe; reaped synchronously before releasing lock |
-| Concurrency model | Concurrent streams and jobs; 16-slot `stdin` relay with 250 ms `NtQueryInformationFile` checks | Mutating actions serialized per sandbox; parallel across sandboxes; non-blocking 300 ms `wait` polling | Serialized under guest broker lock; fresh worker created per `status`, `approve`, or `deny` call |
-| Safety invariants | Fail-closed user logon, host deadline plus 15 s grace, caller-impersonated no-reparse copy with space and entry caps | Blocked by UIPI and Secure Desktop from `SYSTEM` UAC dialogs; optional `--snapshot-id` pinning across 4-slot ring with live element re-verification; clipboard paste blocked on bidirectional sync; host mouse warp dropped | Canonical `System32\consent.exe` (`S-1-5-18`) verification; positive consent check blocking credential prompts; optional `--hwnd` anti-swap pinning with live `consent.exe` PID and window re-verification |
+| Session and desktop | Separate desktop without interaction. No RDP or RAIL session is needed. | Session of the signed-in user, normal desktop (`Default`) | Session of the signed-in user, normal desktop (`Default`) or secure desktop (`Winlogon`) |
+| Rights in the guest | Normal guest user at medium integrity, or the administrator token of the same user at high integrity. Never `LocalSystem`. | Administrator token of the sandbox user when available, otherwise medium integrity. Always without `UIAccess` (`TokenUIAccess = 0`). | Copy of the system token with `UIAccess` (`TokenUIAccess = 1`). All privileges except `SeChangeNotifyPrivilege` are removed. |
+| Lifetime | One Job Object per command. At most 8 active `exec` tasks, foreground and background together, and 16 summaries of finished jobs. | One helper per session in a Job Object. Automation counts as active for 600 seconds after the last action. The helper ends before updates and `.vmrs` hibernation. | One process per request. Only the system account can use its pipe. The process must end before the next request. |
+| Parallel work | Several connections and jobs at once. Input queue with 16 places. The connection is checked every 250 ms with `NtQueryInformationFile`. | Actions run one after another in a sandbox and in parallel across sandboxes. `gui wait` checks every 300 ms and blocks nothing. | One request at a time. Each `status`, `approve`, or `deny` gets a new process. |
+| Protection | A failed sign-in refuses the command. The host time limit has 15 extra seconds. Files are copied with the rights of the caller, without following links, and within limits for space and number of items. | UIPI and the secure desktop block access to UAC prompts. `--snapshot-id` can select one of the last 4 snapshots, and each control is checked again before use. Pasting is refused while the clipboard is shared in both directions. The host mouse is not moved. | The program must be `System32\consent.exe` under `S-1-5-18`. Prompts for credentials are not approved. `--hwnd` can require one exact window, and the window and its `PID` are checked again before the click. |
 
-Previous: [Chapter 6: Opt-in zero-CRT deep API tracing engine](06-deep-api-tracing-engine.md) | Index: [Architecture Index](README.md) | Next: [Chapter 8: Security boundaries, verified updates, activity persistence, and diagnostics](08-security-updates-and-diagnostics.md)
+Previous: [Chapter 6: Deep user-mode API tracing engine](06-deep-api-tracing-engine.md) | Index: [Architecture Index](README.md) | Next: [Chapter 8: Security boundaries, automatic updates, activity records, and diagnostics](08-security-updates-and-diagnostics.md)
 
 ## Terminology notes
 
-[^nativeaot]: Native AOT (Ahead-of-Time compilation) compiles .NET code directly into native x64 machine code at build time. Neither the host nor sandboxes need a preinstalled .NET runtime.
+[^nativeaot]: Native AOT (Ahead-of-Time compilation) turns a .NET program into machine code when it is published. Neither the host nor the sandboxes need a separate .NET installation.
 
-[^namedpipe]: A Named Pipe is a built-in Windows local inter-process communication channel. It supports bidirectional streams, kernel-verified caller identity, and caller token impersonation.
+[^namedpipe]: A Named Pipe is a way for programs on the same Windows PC to communicate. The receiver can find out which user and which process is calling.
 
-[^authenticode]: Authenticode is Microsoft's digital code-signing format for Windows executables, DLLs, and installers. It lets the service verify publisher identity and file integrity offline.
+[^authenticode]: Authenticode is the digital signature format of Microsoft. It shows who published a program and whether the program was changed afterwards, and it can be checked offline.
 
-[^uac]: UAC (User Account Control) is the Windows privilege elevation mechanism. It prompts users to confirm administrative rights before a process runs with an elevated token.
+[^uac]: UAC (User Account Control) is the Windows permission prompt. Windows asks the user before a program receives administrator rights.
 
-[^winexe]: A WinExe is a Windows executable linked for the graphical subsystem (`IMAGE_SUBSYSTEM_WINDOWS_GUI`). Unlike a console binary, it displays dialogs or runs in the background without flashing a console window.
+[^winexe]: A WinExe is a Windows program that is marked as a graphical program. Windows does not open a console window when it starts.
 
-[^rdp]: RDP (Remote Desktop Protocol) is Microsoft's protocol for streaming display surfaces, keyboard and mouse input, clipboard data, and session controls across Windows sessions.
+[^rdp]: RDP (Remote Desktop Protocol) is the Microsoft protocol that carries screen images, keyboard, mouse, clipboard, and sound.
 
-[^rail]: RAIL (Remote Applications Integrated Locally) is an RDP extension that projects individual guest app windows onto the host desktop without a nested desktop frame.
+[^rail]: RAIL (Remote Applications Integrated Locally) is an extension of RDP that shows single app windows without the rest of the remote desktop.
 
-[^hvsocket]: HvSocket (Hyper-V Socket) is a byte-stream transport running directly over Hyper-V VMBus without TCP/IP or a virtual network adapter.
+[^hvsocket]: HvSocket (Hyper-V Socket) is a direct connection between the host and a virtual machine. It needs no network adapter or IP address.
 
-[^vmbus]: VMBus is the synthetic host-to-guest communication bus in Hyper-V. It links the host partition and isolated VMs for storage, networking, graphics, and HvSocket channels.
+[^vmbus]: VMBus is the internal bus of Hyper-V. It moves data between the host and virtual machines at high speed.
 
-[^sva1]: `SVA1` is Sandvisor's one-round-trip mutual HMAC-SHA256 authentication handshake on every HvSocket stream. It uses a fresh 256-bit per-boot session key delivered before user code starts.
+[^sva1]: `SVA1` is the handshake that Sandvisor performs on every HvSocket connection. Both sides use HMAC-SHA256, a verification method with a secret key, to prove that they know the same key. One message in each direction is enough. The 256-bit key is new for every start of the virtual machine and is delivered before user programs run.
 
-[^integrity]: Windows Integrity Levels (`Medium Integrity` for standard apps and `High Integrity` for elevated apps) form a mandatory access boundary that limits lower-integrity processes.
+[^integrity]: Windows integrity levels rank processes by trust. Normal apps have medium integrity, and administrator apps have high integrity. A process cannot change objects of a higher level.
 
-[^localsystem]: `LocalSystem` (`NT AUTHORITY\SYSTEM`) is the highest-privilege built-in Windows local service account with full access to local operating system resources.
+[^localsystem]: `LocalSystem` (`NT AUTHORITY\SYSTEM`) is the built-in Windows service account with the highest rights on the local PC.
 
-[^dpapi]: DPAPI (Data Protection API) is Windows' built-in cryptographic service. Sandvisor uses local-machine scope and strict folder permissions to protect stored sandbox credentials and hibernation keys.
+[^dpapi]: DPAPI (Data Protection API) is the encryption feature of Windows that protects keys and passwords stored on the PC. Sandvisor uses it for sandbox credentials and hibernation keys and also restricts access to the folder that holds them.
 
-[^jobobject]: A Windows Job Object is a kernel process container grouping a root process with all its descendants. Closing it terminates the entire process tree atomically.
+[^jobobject]: A Job Object is a Windows feature that manages a group of processes as one unit. Closing it can end a process and everything that it started.
 
-[^ntqueryinfo]: `NtQueryInformationFile` is a native Windows NT kernel call. Querying `FilePipeLocalInformation` reports exact Named Pipe connection state immediately, even when unread bytes stay buffered.
+[^ntqueryinfo]: `NtQueryInformationFile` is a low-level Windows function that returns information about an open file or pipe. For a Named Pipe, it reports the exact connection state even while unread data is waiting.
 
-[^plan9]: Plan 9 (9P) is a lightweight filesystem protocol built into Windows HCS over HvSocket. It mounts host folders inside a VM without opening network ports.
+[^plan9]: Plan 9 (9P) is a file sharing protocol. Windows uses it to offer host folders to a virtual machine without opening a network port.
 
-[^impersonation]: Windows caller impersonation lets a privileged service thread adopt the calling user's security token temporarily. Host file reads and writes then obey the caller's exact NTFS permissions.
+[^impersonation]: Impersonation lets a Windows service temporarily work with the rights of the user who called it. File access then follows the permissions of that user.
 
-[^unc]: UNC (Universal Naming Convention) is the Windows syntax (`\\server\share`) for referencing remote network shares on another computer.
+[^unc]: UNC (Universal Naming Convention) is the Windows notation for folders on another computer, for example `\\server\share`.
 
-[^ads]: NTFS Alternate Data Streams (ADS) are secondary named data forks attached via colon syntax (such as `file.txt:hidden`). Rejecting them prevents hidden payload smuggling during file copies.
+[^ads]: An NTFS alternate data stream is additional data attached to a file under a second name, for example `file.txt:hidden`. Most programs do not show it, so it could carry hidden content.
 
-[^reparse]: Windows reparse points are filesystem tags used by symbolic links, directory junctions, and mount points. Opening pinned handles without following them defeats path-redirection and swap attacks.
+[^reparse]: A reparse point is a mark in the file system that redirects a path to another place. Symbolic links, directory junctions, and mount points use it.
 
-[^session0]: Session 0 is the isolated non-interactive Windows login session reserved for system services since Windows Vista. It stays separate from interactive user sessions (Session 1 and above).
+[^session0]: Session 0 is the Windows session reserved for system services. The desktops of signed-in users are in Session 1 and higher.
 
-[^pid]: PID (Process Identifier) is the numeric identifier assigned by the Windows kernel to an active process.
+[^pid]: PID (Process Identifier) is the number that Windows assigns to a running process.
 
-[^vmrs]: `.vmrs` (Virtual Machine Runtime State) is the native Hyper-V file format storing saved VM memory and device state across hibernation and resume cycles.
+[^vmrs]: A `.vmrs` file stores the memory and device state of a hibernated virtual machine, which continues from that state later.
 
-[^uiaccess]: `UIAccess` (`TokenUIAccess`) is a special Windows token attribute allowing assistive or automation tools to bypass UIPI and interact with higher-integrity windows such as UAC prompts.
+[^uiaccess]: `UIAccess` is a special Windows right. A program that has it can operate windows with high privileges, such as UAC prompts. The token property `TokenUIAccess` turns it on (1) or off (0).
 
-[^uipi]: UIPI (User Interface Privilege Isolation) is a Windows security boundary blocking lower-integrity processes from sending window messages or input to higher-integrity windows.
+[^uipi]: UIPI (User Interface Privilege Isolation) is a Windows protection that stops programs with low privileges from operating the windows of programs with high privileges.
 
-[^consent]: `consent.exe` (`%SystemRoot%\System32\consent.exe`) is the canonical Windows executable launched by the Application Information service under `NT AUTHORITY\SYSTEM` to display authentic UAC prompts.
+[^consent]: `consent.exe` is the Windows program that displays UAC prompts. A Windows service starts it under the system account.
 
-[^uia]: Windows UI Automation (UIA) is Microsoft's built-in accessibility and programmatic UI inspection framework. It exposes live control trees, properties, and invocation patterns across Win32 and XAML apps.
+[^uia]: UI Automation (UIA) is the accessibility interface of Microsoft. Programs can use it to read and operate the controls in a window.
 
-[^som]: Set-of-Marks overlays compact numbered bounding boxes onto interactive controls in a screenshot. Visual agents use those numbers to pair pixel regions with structured element references.
+[^som]: Set-of-Marks is a method that draws numbered boxes on the controls in a screenshot. An AI model can then name a control by its number.
 
-[^sid]: SID (Security Identifier) is an immutable Windows security principal identifier. `S-1-5-18` uniquely identifies `NT AUTHORITY\SYSTEM` across every Windows edition and language.
+[^sid]: SID (Security Identifier) is the unique number that Windows assigns to each user and group. `S-1-5-18` always means the system account, in every edition and language of Windows.
 
-[^sechangenotify]: `SeChangeNotifyPrivilege` is the minimal Windows privilege needed for path traversal checks. Pairing it with `SE_PRIVILEGE_REMOVED` deletes all other privileges from a token permanently.
+[^sechangenotify]: `SeChangeNotifyPrivilege` is a basic Windows privilege that lets a process pass through folders on the way to a file. Normal programs have it as well.
 
-[^winlogon]: `Winlogon` (`winsta0\Winlogon`) is the isolated Windows Secure Desktop used for sign-in screens and default UAC prompts. Standard apps on `winsta0\default` cannot observe or drive it.
+[^winlogon]: `Winlogon` is the secure desktop of Windows. It shows the sign-in screen and, by default, UAC prompts. Programs on the normal desktop cannot see or operate it.
 
-[^com]: COM (Component Object Model) is Microsoft's binary interface standard underpinning Windows shell and accessibility frameworks, including UI Automation single-threaded apartment calls.
+[^com]: COM (Component Object Model) is the Microsoft standard through which Windows components offer functions to other programs. UI Automation is built on it.
 
-[^credux]: `CredUX` is the modern Windows 11 XAML credential and UAC dialog host (`Credential Dialog Xaml Host`). It exposes locale-independent automation IDs alongside classic Win32 `#32770` dialogs.
+[^credux]: `CredUX` is the part of Windows 11 that displays modern dialogs for credentials and UAC. `#32770` is the internal name of classic Windows dialogs.
 
-[^hwnd]: HWND (Window Handle) is the kernel-managed Win32 handle that uniquely identifies an active window instance on a Windows desktop.
+[^hwnd]: HWND (Window Handle) is the number with which Windows identifies an open window.

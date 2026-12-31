@@ -2,273 +2,279 @@
 
 # Sandvisor feature catalog and user stories
 
-Version: 1.6
+Version: 1.8
 Architecture reference: [docs/architecture/README.md](architecture/README.md)
 
 ## 1. Product experience principles
 
-Most people open a desktop sandbox with a clear goal. They want to run an untrusted program, installer, kernel driver, archive, or folder inside a real Windows environment. They watch what it does, then decide whether to discard everything on close or keep the workspace for later. Traditional virtualization tools bury daily tasks under virtual switches, virtual disk wizards, and nested desktop windows.
+Most people open a desktop sandbox with a clear goal. They want to run an untrusted program, installer, kernel driver, archive, or folder in a real Windows environment. Once they have seen what it does, they decide whether to erase everything or keep it for later use. Traditional virtual machines ask users to set up virtual switches and virtual disks first, and then to work inside a second full desktop.
 
-Sandvisor opens directly into a side-by-side Quick Launch screen built around user intent. A recessed drop zone sits on the left. Compact option rows sit on the right for launch target, file handling, post-close cleanup, network isolation, and software template. Quick per-launch switches below control clipboard direction, behavior monitoring, and opt-in GPU acceleration.
+Sandvisor opens directly on the Quick Launch page. The drop area is on the left. The options on the right cover where to run, how files are delivered, what happens after closing, network isolation, and the software template. The switches below apply only to the current launch. They control clipboard direction, behavior monitoring, and GPU acceleration.
 
-Users can drop a file or folder and launch in seconds. They can also open Launch Options to choose copy, read-only mapping, or read-write sharing per item. Deeper tools live in the collapsible Mica[^mica] left navigation rail across three groups: Workspace (Home, Apps, Sandboxes), Environment (Templates with the built-in Software Store, Base Images), and Records (Behavior Inspector, Activity Log), plus searchable Settings. Closing the window exits the graphical UI process into a quiet Win32 tray host while open sandbox windows keep running.
+Users can drop a file or folder and start within seconds. They can also open Launch Options and choose isolated copy, read-only sharing, or read-write sharing for each item. Other features are in a collapsible Mica[^mica] sidebar with three groups. Workspace contains Home, Sandboxes, and Apps. Environment contains Templates, which includes the Software Store, and Base Images. Records contains Inspector and Activity. This document calls the Inspector page the Behavior Inspector. A searchable Settings page is at the bottom of the sidebar. When the main window closes, the graphical process exits and only a small tray program remains. Sandbox windows that are already open keep running.
 
-## 2. Complete feature catalog
+## 2. Feature catalog
 
-Table 1 organizes all 60 user-facing capabilities across ten functional areas.
+Table 1 lists all 64 user-facing features of Sandvisor in ten areas.
 
 Table 1: Sandvisor feature catalog
 
-| ID | Area | Capability | User benefit |
+| ID | Area | Feature | Description |
 | :--- | :--- | :--- | :--- |
-| F-01 | Quick launch and file delivery | Side-by-side drop zone and clipboard paste | Drop single or multiple apps, installers, documents, and folders, use pickers, or press `Ctrl+V` to launch |
-| F-02 | Quick launch and file delivery | Isolated copy with live cancellable progress | Copies files and folders into private sandbox storage over authenticated HvSocket[^hvsocket] while streaming live cancellable progress |
-| F-03 | Quick launch and file delivery | Single and multi-file read-only mapping | Maps selected files read-only via Virtual Plan 9[^plan9] without copying data or exposing sibling files in the parent folder |
-| F-04 | Quick launch and file delivery | Read-only and confirmation-gated read-write folder sharing | Shares folders read-only by default or read-write after explicit confirmation, with sensitive system path protection |
-| F-05 | Quick launch and file delivery | Launch Options modal and quick overrides | Customizes per-item file delivery with native Explorer icons, plus quick Home toggles for clipboard, behavior monitoring, and opt-in GPU acceleration |
-| F-06 | Quick launch and file delivery | Universal file type and shell verb launch | Opens archives, MSIX[^msix] packages, office documents, scripts, and folders through Windows associations with full tracking |
-| F-07 | Quick launch and file delivery | Direct drop onto recent and active sandboxes | Drop files onto any Home row to open additional items inside an existing sandbox or jump straight into inspection |
-| F-08 | Quick launch and file delivery | Guidance for host-installed software | Detects executables dropped from the host's installed programs folder and guides users toward running the original setup installer |
-| F-09 | Quick launch and file delivery | Three-tier startup acceleration and idle Warm Standby | Combines pure-Win32 headless RAIL[^rail] workers, template first-logon baking, and hidden-desktop pre-warming without startup popups; syncs per-user Warm Standby defaults while idling at 0% CPU and 0 VRAM across Modern Standby |
-| F-10 | Context menu integration | Selection-aware Windows 11 File Explorer menu | Integrates into the top-level Windows 11 right-click menu via an isolated `ShellExt\` sparse package, adapting to single, multi-file, folder, and mixed selections |
-| F-11 | Context menu integration | Real-time menu language sync and lock-free upgrades | Updates Explorer menu text immediately when UI language changes and uses Restart Manager[^restartmgr] to release only `dllhost.exe` during upgrades |
-| F-12 | Context menu integration | Background launch with native Win11 progress notifications | Runs right-click launches in the background with in-place WinRT[^winrt] progress bars, cancellation, and automatic dismissal when the app window appears |
-| F-13 | Seamless windows and UAC[^uac] | Isolated native windows and multi-instance apps | Projects guest apps as independent desktop windows using RDP[^rdp] RAIL, letting users run multiple isolated instances or accounts of the same app side by side |
-| F-14 | Seamless windows and UAC | Network-independent display streaming | Streams encrypted window surfaces and input over HvSocket so completely offline sandboxes render smoothly |
-| F-15 | Seamless windows and UAC | Paired High-DPI[^dpi] scaling and mouse-warp protection | Keeps text crisp across mixed-DPI monitors and blocks server-generated mouse warps so guest automation never hijacks the host cursor |
-| F-16 | Seamless windows and UAC | Color-coded DWM[^dwm] security borders and title prefixes | Draws tight color-coded isolation frames around tracked apps and sized tool windows alongside sandbox title prefixes |
-| F-17 | Seamless windows and UAC | Projected UAC prompts and shared-folder elevation | Displays sandbox elevation prompts on the host desktop with matching borders and mounts Plan 9 shares via Mount Manager[^mountmgr] so shared installers elevate properly |
-| F-18 | Core virtualization and lifecycle | Full Windows 11 OS for apps and kernel drivers | Runs a complete isolated Windows 11 kernel per sandbox, supporting desktop apps, services, and kernel-mode drivers with no custom host drivers |
-| F-19 | Core virtualization and lifecycle | Three-signal exit detection and auto-cleanup | Tracks standard Job Objects[^jobobject], privileged Job Objects, and user windows together (plus active headless execs) to remove ephemeral disks reliably |
-| F-20 | Core virtualization and lifecycle | Persistent workspaces, snapshots, and compaction | Preserves long-lived workspaces across restarts, creates read-only snapshots for fast rollback, and compacts powered-off disks offline |
-| F-21 | Core virtualization and lifecycle | Saved memory resume with automatic cold-boot fallback | Resumes eligible persistent sandboxes rapidly from `.vmrs`[^vmrs] memory states and falls back automatically to cold boot if upgrades or edits invalidate saved state |
-| F-22 | Core virtualization and lifecycle | Live configuration and temporary session mounts | Updates border color, monitoring, compatible NAT[^nat] rules, VPN adapter, Offline/VPN mode, and temporary mounts with instant unmount without restarting |
-| F-23 | Core virtualization and lifecycle | Inline renaming and guest performance controls | Supports direct inline renaming of sandboxes, templates, and base images, lets templates toggle background service trimming and Smart App Control disablement, and disables SmartScreen and Windows Defender inside new sandboxes by default with a per-sandbox toggle |
-| F-24 | Core virtualization and lifecycle | Guest paging headroom and agent recovery | Sets a dedicated guest paging floor under memory overcommit, reconnects automatically if the guest agent restarts, and surfaces one-click recovery controls |
-| F-25 | Behavior inspection | Four-session ETW, host auditing, and opt-in C17 deep API tracing | Four kernel-filtered ETW[^etw] sessions, host WFP[^wfp]/HCN[^hcn]/VPN cross-auditing, guest VPN/WinFsp[^winfsp]/Hyper-V probe reverse monitoring, tamper checks, and forensic hold; opt-in x64/x86 C17 tracing (off by default) uses randomized per-sandbox staging and in-process anti-tamper self-defense to capture TLS[^tls]/HTTP/QUIC[^quic] plaintext, AMSI[^amsi]/.NET/Go, x64 direct/indirect syscalls, in-memory PE[^pe] unmapping, and MITRE ATT&CK[^mitre] signals across Graph, Tree, Artifacts, and API views |
-| F-26 | Behavior inspection | Cross-process attribution badges | Uses 64-bit process start keys to avoid process ID reuse mix-ups and flags remote threads, spoofed parents, WMI[^wmi], services, scheduled tasks, and shell launches |
-| F-27 | Behavior inspection | Interactive Behavior Graph canvas | Visualizes relationships across processes, files, registry keys, and domains with collision-avoidance layout, smooth zoom, and drag-vs-click protection |
-| F-28 | Behavior inspection | Borderless Inspector overview, history retention, and collapsible Process Tree | Opens on a borderless sandbox overview displaying real Explorer launch icons, tamper health status, retained histories from stopped ephemeral or deleted sandboxes with a configurable retention cap, and multi-select edit mode (batch delete, Artifact extraction, inline rename, and HTML/JSON/ZIP report export), drilling into a collapsible Process Tree with hierarchy connectors, native executable icons, descendant counts, and a synchronized forensic detail drawer |
-| F-29 | Behavior inspection | Column filters and global AND/OR query builder | Filters any inspector view by column or multi-condition AND/OR rules with presets and removable chips backed by parameterized SQLite[^sqlite] queries |
-| F-30 | Behavior inspection | Offline VHDX[^vhdx] and Registry hive diff, Artifact export, and memory dumps | Runs sequential offline VHDX file diffing with SHA-256[^sha256] hashing and pure user-mode offline Windows Registry hive diffing with dirty transaction log replay, alongside bounded ZIP Artifact export and process memory dumps |
-| F-31 | Images, templates, and Software Store | Pure immutable Windows 11 base images | Builds a read-only Windows 11 OS base once from an official ISO and keeps it reusable across major upgrades without re-importing |
-| F-32 | Images, templates, and Software Store | Randomized software templates and compatibility lockout | Provisions templates offline with randomized guest layouts and bundled WinFsp and VPN runtimes, locking only outdated templates delete-only on breaking upgrades |
-| F-33 | Images, templates, and Software Store | Template edit path choice, Software Store, WinGet[^winget] details, and MSIX updates | Presents Software Store and Interactive Desktop as equal template edit paths; browses 250+ curated apps across 10 standard categories, searches the Microsoft-signed WinGet index, opens SHA-256-verified WinGet package details on the host without booting a VM, and queues installs, uninstalls, and MSIX updates |
-| F-34 | Images, templates, and Software Store | Installed software inventory and three-tier real icons | Scans template software versions automatically, handles installer reboots, auto-seals read-only, and renders real icons across store, template, and learned caches |
-| F-35 | Graphics, networking, and peripherals | Opt-in hybrid GPU-PV[^gpupv] hardware acceleration | Stages host GPU drivers via a shared read-only cache disk and per-VM leaves mounted natively in Windows, defaults OFF, adapts to multi-GPU PCs, and falls back to software rendering automatically |
-| F-36 | Graphics, networking, and peripherals | Offline and crash-surviving Internet Only modes | Supports adapter-free Offline sandboxes or default Internet Only blocking the host, private LAN, CGNAT[^cgnat], IPv6 private and translation ranges (ULA and NAT64), and peer sandboxes even across service crashes |
-| F-37 | Graphics, networking, and peripherals | Host VPN virtual adapter tunnel with kill-switch | Routes all sandbox traffic through any host VPN TUN[^tun] adapter with validated DNS forwarding, IPv6 leak blocking, live adapter switching, and automatic disconnect cutoff |
-| F-38 | Graphics, networking, and peripherals | Local Network Bridge and Custom NAT allowlists | Offers Layer 2 bridge mode with explicit warnings for lab testing, or Custom NAT allowlists for specific host proxy ports and internal endpoints |
-| F-39 | Graphics, networking, and peripherals | Per-sandbox compute, audio, devices, and clipboard | Customizes CPU, RAM, audio, mic, printers, COM ports, and clipboard mode per sandbox with native guest host-to-sandbox clipboard enforcement |
-| F-40 | Security, setup, and updates | Signed releases, neutral guest signing, and offline checks | Signs host binaries, shell package, and installer with Authenticode[^authenticode] and RFC 3161[^rfc3161]; signs guest runtimes neutrally on host, strips signatures in memory on VM injection, and patches opt-in hook DLL PE export names in memory |
-| F-41 | Security, setup, and updates | Per-user isolation, on-demand UAC leases, and impersonated I/O | Isolates standard users on shared PCs without elevating daily UI, uses process-bound UAC leases for machine actions, and runs host file I/O under caller permissions |
-| F-42 | Security, setup, and updates | Per-boot mutual HvSocket authentication and resource limits | Authenticates every Control, VPN, RDP, and Virtual Plan 9 HvSocket stream with per-boot cryptographic handshakes and enforces PNG, transfer, mux, and offline scan caps |
-| F-43 | Security, setup, and updates | Non-blocking Win11 Home/Pro install and guided setup | Installs smoothly even before Virtual Machine Platform is enabled, provides one-click in-app setup and Windows 11 ISO links, and exits clearly on Windows 10 |
-| F-44 | Security, setup, and updates | Dual-channel auto-updates and first-run onboarding check | Checks Stable and Pre-release feeds during first-run onboarding and periodically using SemVer[^semver] 2.0.0 and ETags, pauses on metered links, and verifies signatures over locked handles |
-| F-45 | Security, setup, and updates | Rollback-safe compact upgrades and synchronous silent uninstall | Backs up binaries with automatic rollback, respects per-user auto-start and shortcut opt-outs, and runs synchronous silent uninstalls for Store and WinGet compliance |
-| F-46 | Desktop shell and diagnostics | Modular `Sandvisor.UI` Fluent[^fluent] shell, progressive-disclosure Settings, and host network proxy | Preserves native Windows 11 DWM window animations and rounded frames across custom-chrome windows, paired with Lucide outline icons, toggleable Mica sidebar, orbit-ring status icons, progressive-disclosure Settings rows with tooltips, sticky `Ctrl+F` search, and per-user host network proxy routing (System, Custom, or Direct) for app updates, the Software Store and WinGet index, and external AI models |
-| F-47 | Desktop shell and diagnostics | Adaptive top-bar status and update popover | Surfaces standby readiness, background tasks, and ready updates from a quiet chrome button without crowding the workspace |
-| F-48 | Desktop shell and diagnostics | Thin Win32 tray host, pre-hydrated cold start, and status flyout | Exits the graphical UI on close into a ~10 MB, 0 VRAM Win32 tray host with a dwell-guarded status flyout to control running sandboxes directly, and applies cached theme, language, window bounds, and workspace state before the first UI frame on reopen |
-| F-49 | Desktop shell and diagnostics | Multi-component rolling logs and Windows Event Logs | Separates machine and per-user rolling logs with live Standard/Debug switching, 1 MiB guest snapshots, and bounded 7-channel 48-hour Event Log capture |
-| F-50 | Desktop shell and diagnostics | Ephemeral HMAC[^hmac]-redacted online and offline diagnostics | Exports support ZIP archives replacing usernames, hostnames, emails, and Windows security IDs (SIDs[^sid]) with consistent ephemeral pseudonyms, with automatic offline fallback |
-| F-51 | Desktop shell and diagnostics | Four UI languages and in-app Third-Party Licenses | Provides 100 percent localized `en-US`, `zh-CN`, `zh-TW`, and `ja-JP` catalogs with BCP-47[^bcp47] fallback plus an in-app open-source licenses viewer |
-| F-52 | Desktop shell and diagnostics | Persistent SQLite Activity Log with retention cap and lazy loading | Stores sandbox, template, and system activity in a local SQLite database across restarts and upgrades, with a configurable storage retention cap, lazy pagination, and CLI query support |
-| F-53 | Automation and AI integration | Full `sandvisor` CLI with JSON contract and UAC alignment | Provides scriptable Native AOT[^nativeaot] control (`sandvisor`) with versioned `--json` envelopes, deterministic exit codes, and windowless UAC leases |
-| F-54 | Automation and AI integration | Built-in `agentskills.io` skill and Settings Integrations | Ships embedded AI agent skill docs (`sandvisor skill show`) with one-click installation from Settings Integrations or CLI across 14 major AI coding harnesses |
-| F-55 | Automation and AI integration | Headless command execution (`exec`) and background jobs | Runs foreground or detached background commands over HvSocket with no GUI or RDP required, guest Medium/High Integrity control, and per-command Job Objects |
-| F-56 | Automation and AI integration | Bidirectional host and sandbox file copy (`cp`) | Copies single files or recursive directories between host and running sandboxes over HvSocket with caller-impersonated no-reparse path protection |
-| F-57 | Automation and AI integration | Multi-sandbox GUI inspection and background automation (`gui`) | Captures UI Automation[^uia] trees and numbered Set-of-Marks annotated screenshots, launches apps, waits for conditions, and drives mouse/keyboard concurrently across sandboxes while keeping seamless sandbox windows in the background so host foreground focus stays untouched (with optional `--background` silent launch and per-user preference) |
-| F-58 | Automation and AI integration | Explicit guest UAC automation (`gui uac`) | Inspects and explicitly approves or denies in-sandbox Windows UAC prompts through a one-shot, tightly scoped elevated worker verifying genuine system UAC dialogs and target window handles |
-| F-59 | Automation and AI integration | Multi-channel official distribution | Publishes signed releases automatically across GitHub Releases, GitHub Pages feeds, Cloudflare R2 direct mirror, WinGet, and Microsoft Store, skipping Store resubmission automatically when a prior review is pending |
-| F-60 | Quick launch and file delivery | Apps Launcher, host badged shortcuts, and `sandvisor app` CLI | Lists desktop apps installed in sealed templates with real icons and live running-instance count badges, launches lightweight sessions (behavior monitoring off by default) in temporary or persistent sandboxes with remembered launch and re-click choices, adds new apps through a three-step Software Store wizard, creates collision-safe Windows Desktop and Start Menu shortcuts carrying the app's icon with a Sandvisor corner badge, and exposes `sandvisor app list` and `sandvisor app run` |
+| F-01 | Quick launch and file delivery | Drop or paste to launch | Drop one or more apps, installers, documents, or folders to start. File pickers and `Ctrl+V` also work |
+| F-02 | Quick launch and file delivery | Isolated copy | Copies files and folders to the sandbox's own disk over HvSocket[^hvsocket]. The window shows live progress, and the copy can be cancelled at any time |
+| F-03 | Quick launch and file delivery | Read-only sharing of one or more files | Shares only the selected files through Virtual Plan 9[^plan9], without copying them. The sandbox cannot see other files in the same folder |
+| F-04 | Quick launch and file delivery | Folder sharing | Shares folders read-only by default. Read-write sharing needs a second confirmation, and sensitive system folders are protected |
+| F-05 | Quick launch and file delivery | Launch Options and one-time switches | Sets the delivery method for each item. Switches on Home change clipboard, behavior monitoring, and GPU acceleration for one launch |
+| F-06 | Quick launch and file delivery | Support for all file types | Opens archives, MSIX[^msix] packages, office documents, scripts, and folders through Windows file associations, and tracks the programs that start as a result |
+| F-07 | Quick launch and file delivery | Drop onto an existing sandbox | Drop a file on a sandbox row on Home to open it in that sandbox. The same row also leads to the Behavior Inspector |
+| F-08 | Quick launch and file delivery | Guidance for software installed on the host | When a user drops a program that is installed on the host, explains that it depends on other host files and suggests the original installer |
+| F-09 | Quick launch and file delivery | Fast startup and standby sandbox | Starts one sandbox in advance, signs in, and pauses it, so a dropped file opens within seconds. The paused sandbox uses no processor time and no video memory. Templates complete the first Windows sign-in while they are built, which shortens the wait further |
+| F-10 | Context menu | Windows 11 context menu | Works from the top level of the File Explorer right-click menu. The entries adapt to a single file, several files, a folder, or a mixed selection |
+| F-11 | Context menu | Menu language and smooth upgrades | Updates the menu text as soon as the interface language changes. During an upgrade, Restart Manager[^restartmgr] closes only the `dllhost.exe` process that holds the files, so File Explorer does not restart |
+| F-12 | Context menu | Background launch with progress | Starts from the context menu without opening the main window. A Windows 11 notification (WinRT[^winrt]) shows progress, offers Cancel, and closes when the app window appears |
+| F-13 | Native windows and UAC[^uac] | Native windows and multiple instances | Shows sandboxed programs as separate windows on the host desktop through the RAIL[^rail] feature of RDP[^rdp]. The same app can run in several sandboxes at once, each with its own accounts and data |
+| F-14 | Native windows and UAC | Display without a network | Sends encrypted window images and input over HvSocket. Windows keep working when the sandbox is completely offline |
+| F-15 | Native windows and UAC | High-DPI[^dpi] display and mouse protection | Keeps text sharp on monitors with different scaling. Programs in the sandbox cannot move the host mouse pointer |
+| F-16 | Native windows and UAC | Colored frames and title prefixes | Gets exact window positions from DWM[^dwm], draws a colored frame around each sandbox window, and puts the sandbox name before the title |
+| F-17 | Native windows and UAC | Sandbox UAC prompts on the host desktop | Shows administrator prompts from the sandbox on the host desktop with the same colored frame. Shared folders receive a standard volume path from Mount Manager[^mountmgr], so installers inside them can also request administrator rights |
+| F-18 | Virtualization and lifecycle | Complete Windows 11 system | Runs a separate Windows 11 kernel in every sandbox, with support for desktop apps, services, and kernel drivers. The host needs no additional drivers |
+| F-19 | Virtualization and lifecycle | Reliable exit detection and cleanup | Uses Job Objects[^jobobject] to track normal and administrator processes. Deletes a temporary disk only after all processes, windows, and running commands have ended |
+| F-20 | Virtualization and lifecycle | Persistent sandboxes, snapshots, and disk compaction | Keeps software and files in persistent sandboxes. Read-only snapshots restore an earlier state within seconds. Disk files can be compacted after shutdown to free space |
+| F-21 | Virtualization and lifecycle | Hibernation and resume | Saves the memory of an eligible persistent sandbox to a `.vmrs`[^vmrs] file and resumes it quickly later. If an upgrade or hardware setting makes the file unusable, the sandbox starts normally instead |
+| F-22 | Virtualization and lifecycle | Changes while running | Changes the frame color, monitoring, NAT[^nat] rules, and VPN adapter without a restart. Also switches between Offline and VPN, and disconnects temporary shared folders at any time |
+| F-23 | Virtualization and lifecycle | Renaming and performance options | Renames sandboxes, templates, and images directly in the list. Templates can reduce background services and turn off Smart App Control. New sandboxes turn off SmartScreen and Windows Defender by default, and each sandbox can turn them back on |
+| F-24 | Virtualization and lifecycle | Memory reserve and agent recovery | Gives the sandbox a large enough page file, so programs keep running when host memory is scarce. Reconnects automatically when the in-sandbox agent restarts, and offers one-click recovery when it fails |
+| F-25 | Behavior inspection | Behavior records, host checks, and deep API tracing | Records process, file, registry, network, and script activity in four ETW[^etw] sessions. Compares these records with data from the host firewall (WFP[^wfp]), the virtual network (HCN[^hcn]), and the VPN. Detects programs that look for VPN, WinFsp[^winfsp], or Hyper-V components, and keeps the evidence when monitoring has been tampered with. Optional deep API tracing is off by default. It adds decrypted TLS[^tls], HTTP, and QUIC[^quic] content, AMSI[^amsi] scripts, .NET and Go activity, direct and indirect system calls, and PE[^pe] programs that exist only in memory. Results carry MITRE ATT&CK[^mitre] techniques and link to the processes and API calls behind them |
+| F-26 | Behavior inspection | Where a process really came from | Uses 64-bit process start keys to tell apart processes that reuse the same number. Marks programs started through remote threads, false parent processes, WMI[^wmi], services, scheduled tasks, or the desktop shell |
+| F-27 | Behavior inspection | Behavior Graph | Draws the relationships among processes, files, registry keys, and domains. Users can zoom, pan, and drag |
+| F-28 | Behavior inspection | Sandbox overview, history, and process tree | Lists each sandbox with its app icon, safety score, and verdict. Records of deleted sandboxes remain up to a configurable limit. Users can select several entries to delete, extract Artifacts from, or export to HTML, JSON, or ZIP. They can also rename a saved record. Each sandbox opens into detections, live analysis, the report, and raw records. The process tree can be collapsed, and selecting a process shows its details |
+| F-29 | Behavior inspection | Filters and combined queries | Filters by column or combines several conditions with AND and OR. Common conditions are ready to pick, and SQLite[^sqlite] runs the queries |
+| F-30 | Behavior inspection | Disk comparison after shutdown, Artifact export, and memory dumps | Compares the VHDX[^vhdx] disk read-only after shutdown and calculates SHA-256[^sha256] values for files. Also compares registry files, including changes that are still in the registry logs. Exports selected Artifacts as a ZIP with a size limit, and saves the memory of a process |
+| F-31 | Images, templates, and Software Store | Read-only Windows 11 base image | Needs one import of an official ISO. The image stays usable after major Sandvisor upgrades |
+| F-32 | Images, templates, and Software Store | Software templates and compatibility protection | Gives Sandvisor's in-sandbox components different random names in each template, and includes the WinFsp and VPN components. After an incompatible upgrade, only templates that are too old are locked, and they can then only be deleted |
+| F-33 | Images, templates, and Software Store | Software Store and WinGet[^winget] | Edits a template through the Software Store or an interactive desktop. The store offers more than 250 selected apps in 10 categories and searches the full WinGet catalog. Viewing app details does not start a virtual machine. Installs, removals, and MSIX updates can be queued |
+| F-34 | Images, templates, and Software Store | Installed software list | Lists the version and icon of each program in a template. Handles installers that require a restart, then makes the template read-only again |
+| F-35 | Graphics, networking, and peripherals | GPU-PV[^gpupv] graphics acceleration | Lets a sandbox use the host GPU. This feature is off by default. The host GPU drivers are stored on a shared read-only disk, and each sandbox uses them through its own differencing disk. Users with several GPUs can choose one, and software rendering takes over when the GPU is unavailable |
+| F-36 | Graphics, networking, and peripherals | Offline and Internet Only | Offline provides no virtual network adapter. Internet Only, the default, blocks access to the host, the local network, CGNAT[^cgnat] addresses, IPv6 private and translation addresses (ULA and NAT64), and other sandboxes. The limits remain in force even if the background service crashes |
+| F-37 | Graphics, networking, and peripherals | Use of a host VPN | Sends all sandbox traffic through one chosen host VPN adapter (TUN[^tun]). DNS queries are checked, and IPv6 traffic cannot leak. The adapter can be changed while the sandbox runs, and traffic stops at once when the VPN disconnects |
+| F-38 | Graphics, networking, and peripherals | Local Network Bridge and Custom NAT | Bridge mode connects the sandbox directly to the local network for testing and shows a warning first. Custom NAT allows only the listed host ports and internal addresses |
+| F-39 | Graphics, networking, and peripherals | Separate resources and devices per sandbox | Sets processor, memory, audio, microphone, printer, serial port, and clipboard options for each sandbox. With a one-way clipboard, Windows inside the sandbox blocks copying back to the host |
+| F-40 | Security, setup, and updates | Digital signatures | Signs the host programs, the context menu component, and the installer with Authenticode[^authenticode] and RFC 3161[^rfc3161] time stamps. Signatures on in-sandbox components are removed in memory before the components enter a sandbox, and the internal name of the optional tracing component is replaced |
+| F-41 | Security, setup, and updates | Separate users and administrator approval | Hides each user's sandboxes from other users of the same PC. Daily use needs no administrator rights, and only changes to the whole machine ask for UAC approval. The background service reads and writes files with the rights of the user who asked |
+| F-42 | Security, setup, and updates | HvSocket mutual authentication and resource limits | After every sandbox start, the host and the sandbox verify each other before they open control, VPN, RDP, or Virtual Plan 9 connections. Icon parsing, file transfer, network connections, and disk scans have resource limits |
+| F-43 | Security, setup, and updates | Guided setup on Home and Pro | Installs even when Virtual Machine Platform is still off, and turns it on later with one click in the app. The app links to the official ISO. On Windows 10, it shows a message and exits |
+| F-44 | Security, setup, and updates | Automatic updates | Checks the Stable or Pre-release channel at first run and at regular intervals, and compares versions by the SemVer[^semver] rules. Downloads pause on metered networks. The installer stays locked while its signature is checked, so it cannot be replaced |
+| F-45 | Security, setup, and updates | Recovery from failed upgrades | Backs up program files before an upgrade and restores them if it fails. Keeps the user's choices for startup and shortcuts. A silent uninstall ends only after cleanup is complete, as the Microsoft Store and WinGet require |
+| F-46 | Desktop app and diagnostics | Fluent[^fluent] interface, Settings search, and network proxy | Uses the native window frames and animations of Windows 11, with a sidebar whose Mica effect can be turned off. `Ctrl+F` searches Settings. Each user can follow the system proxy, set a custom proxy, or connect directly. This choice applies to app updates, the Software Store and WinGet catalog, and external AI models |
+| F-47 | Desktop app and diagnostics | Status in the top bar | Opens a small panel from the top bar that shows the standby sandbox, running tasks, and available updates |
+| F-48 | Desktop app and diagnostics | Small tray program | Exits the graphical interface when the main window closes and leaves a tray program of about 10 MB that uses no video memory. A tray panel controls running sandboxes. When the window opens again, its theme, language, position, and content return at once |
+| F-49 | Desktop app and diagnostics | Logs | Keeps machine logs and user logs apart and can switch to detailed logging while running. Diagnostics can collect up to 1 MiB of logs from a sandbox and the last 48 hours of seven Windows event log channels |
+| F-50 | Desktop app and diagnostics | Diagnostics without personal names | Exports a ZIP in which HMAC[^hmac] replaces user names, host names, email addresses, and Windows security identifiers (SIDs[^sid]) with substitute names. One name always has the same substitute within one export. The export also works when the background service is unavailable |
+| F-51 | Desktop app and diagnostics | Four interface languages | Supports `en-US`, `zh-CN`, `zh-TW`, and `ja-JP`, and matches the system language by the BCP-47[^bcp47] rules. Settings shows the third-party open-source licenses |
+| F-52 | Desktop app and diagnostics | Activity records | Stores sandbox, template, and system activity in a local SQLite database that survives restarts and upgrades. An administrator can set a size limit, and users can query the records from the command line |
+| F-53 | Automation and AI | `sandvisor` command line | A command-line tool for scripts, compiled with Native AOT[^nativeaot], so it needs no .NET installation. It offers `--json` output in a fixed format and documented exit codes. When administrator rights are needed, a UAC prompt appears without an extra console window |
+| F-54 | Automation and AI | Built-in AI skill | Includes instructions in the `agentskills.io` format that AI coding tools can read (`sandvisor skill show`). The Integrations page in Settings or the command line installs them into 14 tools |
+| F-55 | Automation and AI | Commands inside a sandbox (`exec`) | Runs commands in the foreground or background with no window and no remote desktop. Commands use normal or administrator rights inside the sandbox, and each command can be stopped together with everything it started |
+| F-56 | Automation and AI | File copy in both directions (`cp`) | Copies files or whole folders between the host and a running sandbox. Host files are accessed with the rights of the current user, and links that point elsewhere are not followed |
+| F-57 | Automation and AI | Interface automation for several sandboxes (`gui`) | Reads interface controls through UI Automation[^uia], takes screenshots with numbered marks, starts apps, and sends mouse and keyboard input. It can work in several sandboxes at the same time. Their windows stay in the background and do not disturb the window the user is working in |
+| F-58 | Automation and AI | Handling UAC prompts inside a sandbox (`gui uac`) | Reads a UAC prompt inside the sandbox and lets the caller explicitly allow or deny it. A dedicated process runs once for this task. It first confirms that the prompt comes from Windows and that the window has not changed |
+| F-59 | Automation and AI | Several official download channels | Publishes signed releases automatically to GitHub Releases, the GitHub Pages update feed, a Cloudflare R2 mirror, WinGet, and the Microsoft Store. Skips the Store submission while an earlier one is still under review |
+| F-60 | Quick launch and file delivery | Apps page, shortcuts, and the `sandvisor app` command | Lists the software installed in templates with icons and the number of running copies. Apps start in a temporary or persistent sandbox, and the user's choice can be remembered. Behavior monitoring is off by default for these launches. A three-step wizard adds software from the Software Store. Desktop and Start menu shortcuts keep the app icon, add a Sandvisor mark in the corner, and never overwrite existing files. The commands are `sandvisor app list` and `sandvisor app run` |
+| F-61 | Behavior inspection | Built-in detection rules | Checks behavior in real time against built-in rule packs. The packs cover everyday software, misuse of Windows features, threat behaviors, deep API tracing, multi-step attacks, and host integrity. Findings are ordered by severity and include their evidence. Administrators can turn packs on or off and import packs in JSON format |
+| F-62 | Behavior inspection | Safety score and behavior profile | Starts the score at 100 and lowers it as suspicious behavior adds up, with 0 as the minimum. The verdict is Safe, Suspicious, or Malicious. A chart shows why the score changed. The behavior profile compares the session with six kinds of everyday software and six kinds of malware |
+| F-63 | Behavior inspection | Analysis report | Writes a report with a summary, main findings, and recommended actions after a monitored sandbox stops. An interim report is available while it runs. The built-in offline report needs no AI model |
+| F-64 | Behavior inspection | Connection to the user's own AI models | Connects cloud or local AI models for live scoring and report writing. This feature is off by default. Host identity information is removed before anything is sent, and strict mode also removes paths, commands, and network destinations from inside the sandbox. API keys are stored encrypted. Offline analysis takes over when a model is unavailable |
 
-## 3. End-to-end user stories
+## 3. Everyday user stories
 
-Ten everyday scenarios show how the capabilities in Table 1 work together in practice. Figure 1 outlines the primary desktop launch flow.
+Ten everyday scenarios show how the features in Table 1 work together. Figure 1 shows the basic launch flow on the desktop.
 
 ```mermaid
 %%{init: {'theme': 'neutral'}}%%
 flowchart LR
-    U["1. Receive file, installer, or folder"] --> E1["2. Drop on Home or press Ctrl+V"]
+    U["1. Receive a file, installer, or folder"] --> E1["2. Drop on Home or press Ctrl+V"]
     U --> E2["2. Right-click in File Explorer"]
-    U --> E3["2. Drop on a recent sandbox row"]
-    E1 --> C["3. Keep defaults or pick Launch Options"]
+    U --> E3["2. Drop on an existing sandbox"]
+    E1 --> C["3. Keep defaults or open Launch Options"]
     E2 --> C
-    E3 --> R["4. Work in bordered native windows or Inspector"]
+    E3 --> R["4. Use the framed windows or the Behavior Inspector"]
     C --> R
-    R --> D1["5. Close windows to auto-clean ephemeral disk"]
-    R --> D2["5. Close windows to save persistent workspace"]
+    R --> D1["5. Close all windows to erase the temporary disk"]
+    R --> D2["5. Close all windows and keep the persistent sandbox"]
 ```
 
-Figure 1 outlines the five-step desktop workflow:
+Figure 1 shows five steps:
 
-1. A user receives an archive, installer, document, or folder, or wants to open an isolated persistent workspace.
-2. The user starts from the fastest entry point: Quick Launch drag-and-drop, the Windows 11 File Explorer right-click menu, or an existing sandbox row.
-3. Safe defaults apply automatically: auto-clean on close, Internet Only isolation, isolated file copy, read-only folder sharing, and GPU acceleration off. Quick toggles or Launch Options adjust any rule per item.
-4. Sandboxed apps and elevation dialogs open directly on the desktop inside color-coded security borders. Users can adjust live settings, open Behavior Inspector, or close the main window while sandbox windows stay open.
-5. Closing the last application window triggers automatic cleanup for ephemeral sandboxes or saves state for persistent workspaces.
+1. The user receives an archive, installer, document, or folder, or wants to use a persistent sandbox.
+2. The user picks the most convenient way to start. This can be a drop on Home, the Windows 11 File Explorer context menu, or a drop on an existing sandbox.
+3. The default settings favor safety: cleanup after closing, Internet Only, isolated file copy, read-only folder sharing, and GPU acceleration off. Quick switches or Launch Options change them.
+4. Sandboxed apps and permission prompts appear on the desktop in windows with colored frames. The user can change settings, open the Behavior Inspector, or close the main window.
+5. After the last app window closes, a temporary sandbox is cleaned up and a persistent sandbox keeps its content.
 
-### Story 1: Try an unverified utility once and leave no trace
+### Story 1: Try an unknown utility once and leave no trace
 
-Lin downloads a free unsigned PDF renaming utility in a ZIP archive. He wants to run it once without leaving background installers or registry debris on his main PC. He opens Sandvisor, checks that the top bar shows Warm Standby ready, and drops the ZIP onto Quick Launch with defaults intact.
+Lin downloads a free, unsigned PDF renaming tool in a ZIP archive. He wants to run it once without leaving background programs or registry entries on his PC. He opens Sandvisor and sees in the top bar that the standby sandbox is ready. He keeps the defaults and drops the archive onto Quick Launch.
 
-Within seconds, the pre-warmed sandbox copies the archive into private storage with live progress. It then opens natively inside a blue-bordered window without startup popups. Lin extracts the tool and mounts a temporary writable output folder from the sandbox's details view to save his renamed PDFs. After he closes the app and Sandvisor, three-signal tracking confirms all processes and windows exited. Sandvisor shuts down the VM, deletes the temporary disk, and leaves only the quiet Win32 tray host idle in the background.
+A few seconds later, the standby sandbox has copied the archive to its own disk and shown the progress. The archive opens in a window with a blue frame. Lin extracts the tool and temporarily shares a writable folder from the sandbox details, where he saves the renamed PDFs. After he closes the tool and the main window, Sandvisor confirms that all processes and windows have ended. It then shuts the sandbox down and deletes the temporary disk. Only the small tray program remains.
 
-### Story 2: Audit an unfamiliar code repository safely
+### Story 2: Review an unfamiliar code repository safely
 
-Zhou regularly reviews third-party pull requests whose post-install scripts could inspect host SSH keys, cloud credentials, or Tailscale corporate routes. He right-clicks the repository folder in Windows 11 File Explorer and opens it in an ephemeral sandbox using his Developer Tools template.
+Zhou often reviews code submitted by third parties. Its install scripts might read SSH keys or cloud credentials on the host, or reach the company's Tailscale network. He right-clicks the repository folder in File Explorer, picks his Developer Tools template, and opens the folder in a temporary sandbox.
 
-Even with Sandvisor closed, the launch runs in the background with a cancellable Windows 11 progress notification. That notification clears once the editor window appears. Sandvisor shares the folder read-only over Plan 9 under Zhou's Windows permissions. When a script probes local ports or Tailscale CGNAT addresses, built-in virtual switch and static kernel firewall rules drop the traffic automatically. Midway through debugging, Zhou adds one Custom NAT allowlist entry for an internal staging port without restarting. Closing the editor discards all temporary dependencies automatically.
+The launch runs in the background even though the main window is closed. A Windows 11 notification shows progress and offers Cancel. It closes when the editor window appears. Sandvisor shares the folder read-only with Zhou's own Windows permissions. When a script tries to reach host ports or Tailscale CGNAT addresses, the virtual switch and kernel firewall rules drop the traffic. During debugging, Zhou needs an internal test port. He adds one Custom NAT rule, and the sandbox does not need to restart. When he closes the editor, all temporary dependencies are erased.
 
-### Story 3: Run persistent commercial clients and update smoothly
+### Story 3: Use business software for years and upgrade smoothly
 
-Chen must run corporate banking tools and a legacy tax client that installs kernel-mode security drivers. She switches Quick Launch to Keep data, names a persistent sandbox Finance and Banking, and installs each client in turn. Because each sandbox runs a complete Windows 11 kernel, both user-mode apps and kernel drivers install without touching her host kernel. Elevation prompts appear on her desktop inside the matching color border.
+Chen must run corporate banking tools and an old tax program that installs a kernel security driver. She selects Keep data in Quick Launch, creates a persistent sandbox named Finance and Banking, and installs the programs one by one. Each sandbox has its own Windows 11 kernel, so normal programs and kernel drivers both install without changing the host kernel. Permission prompts appear on her desktop with the same colored frame.
 
-After setup, Chen saves a read-only snapshot. Months later, a broken tax plugin update breaks the app, so she rolls back to that snapshot in seconds. When a signed Sandvisor release arrives, the top-bar icon turns into a blue update-ready indicator. She clicks Restart to update and approves one UAC prompt. The atomic upgrade finishes while keeping her base image, templates, persistent workspace, snapshots, and persistent activity history intact.
+After setup, Chen saves a read-only snapshot. Months later, a faulty plugin update breaks the tax program, and she returns to the snapshot within seconds. When a new version of Sandvisor is available, the icon in the top bar turns blue. She clicks Restart to update and approves one UAC prompt. After the upgrade, her base image, templates, persistent sandbox, snapshots, and activity records are unchanged.
 
-### Story 4: Inspect suspicious email attachments completely offline
+### Story 4: Check suspicious email attachments offline
 
-Wu reviews external contract spreadsheets containing macros and wants no outbound data leaks or clipboard exfiltration. On Quick Launch, he sets Network to Offline and Clipboard to Host to sandbox only. He then drops the spreadsheet onto the drop well.
+Wu reviews contract spreadsheets from outside the company that contain macros. He wants to prevent data from leaving through the network or the clipboard. In Quick Launch, he sets Network to Offline and Clipboard to Host to sandbox only, and then drops the spreadsheet.
 
-Sandvisor boots an adapter-free VM with no IP networking and streams the native office window over authenticated HvSocket. A color-coded security border frames the window to mark its offline isolation boundary. Native guest clipboard enforcement blocks the sandbox from sending anything back to his host clipboard. Closing the spreadsheet destroys the temporary disk and any macro payload.
+Sandvisor starts a virtual machine without a network adapter and shows the office window over authenticated HvSocket. The colored frame reminds him that the window belongs to a sandbox. Windows inside the sandbox blocks copying anything back to the host clipboard. When he closes the spreadsheet, the temporary disk is deleted together with any files the macros left.
 
-### Story 5: Reuse one base image across templates and opt into GPU acceleration
+### Story 5: Share one image across templates and turn on GPU acceleration
 
-Su switches between reviewing 3D CAD models and testing everyday utilities on a single laptop SSD. During guided onboarding on her Windows 11 Home PC, Sandvisor enables Virtual Machine Platform in one click. She imports an official Windows 11 Pro ISO once to create a read-only base image, then builds two templates sharing that base disk.
+Su previews 3D CAD models and tests everyday tools on one laptop that runs Windows 11 Home. During the first-run guide, she turns on Virtual Machine Platform with one click. She imports an official Windows 11 Pro ISO once to create a read-only base image, and then builds two templates from it.
 
-For her Graphics Toolkit sandbox, she turns on GPU acceleration in Compute settings. Sandvisor attaches a per-VM GPU driver cache leaf natively inside the guest and hot-plugs GPU-PV so 3D previews run on her physical GPU. When a colleague sends an extra asset file, she drops it onto the running sandbox row on Home. A second bordered window opens inside the same session across her dual monitors.
+For her Graphics Toolkit sandbox, she turns on GPU acceleration in the Compute settings. Sandvisor connects a disk that holds the GPU drivers and then connects the host GPU through GPU-PV, so the 3D previews run on the real GPU. When a colleague sends another file, she drops it on the running sandbox on Home. A second window opens in the same sandbox across her two monitors, with the same frame color.
 
-### Story 6: Clear guidance when dropping a host-installed program
+### Story 6: Guidance after dropping an installed program
 
-Wang tries Sandvisor for the first time and drags an executable from his host's installed programs folder into Quick Launch. Sandvisor recognizes that path and explains why installed software relies on host registry keys and shared libraries missing inside a clean VM. It offers a direct choice to drop the original installer instead or proceed anyway.
+Wang uses Sandvisor for the first time and drops a program file from the host's installed programs folder. Sandvisor recognizes the location. It explains that installed software depends on host registry entries and shared libraries that a new sandbox does not have. It offers two choices: use the original installer, or try to run the program anyway.
 
-Wang drops the setup installer into a persistent sandbox and uses inline renaming to label it clearly. He then opens Settings and uses the `Ctrl+F` search bar to explore tooltip-guided preferences, adjust his activity history storage cap, and view Third-Party Licenses.
+Wang drops the original installer into a persistent sandbox and renames the sandbox directly in the list. He then opens Settings, uses `Ctrl+F` to find options, changes the size limit for activity records, and views the third-party licenses.
 
-### Story 7: Investigate a suspicious installer with deep tracing and redacted diagnostics
+### Story 7: Analyze a suspicious installer and export diagnostics
 
-Zhao evaluates unknown installers and needs visibility into spawned processes, dropped Artifacts, registry persistence, and outbound traffic. He enables Behavior monitoring, turns on opt-in deep API tracing for that sandbox, picks an alert border color, and drops the sample.
+Zhao evaluates installers from unknown sources. He needs to know which processes they start, which files they write, whether they set themselves to start automatically, and which addresses they contact. He turns on behavior monitoring and the optional deep API tracing for the sandbox, picks a frame color that stands out, and drops the sample.
 
-Opening Behavior Inspector starts on a borderless sandbox overview showing real Explorer launch icons and tamper health status. Four kernel-filtered ETW sessions track OS activity inside the VM. Meanwhile, host WFP, HCN, and VPN cross-auditing verifies isolation integrity and triggers forensic hold if tampering occurs. The opt-in C17 tracing engine captures decrypted TLS, HTTP, and QUIC previews, AMSI scripts, x64 direct or indirect syscalls, and unmapped in-memory PE payloads. Correlated MITRE ATT&CK signals link across the Graph, Process Tree, Artifacts, and API views.
+He opens the Behavior Inspector, and the overview shows the app icon and safety score of each sandbox. Inside the sandbox, four ETW sessions record system activity. The host compares WFP, HCN, and VPN data to confirm that isolation works, and it keeps all evidence if the monitoring has been tampered with. Deep API tracing records parts of decrypted TLS, HTTP, and QUIC traffic, and the scripts that AMSI sees. It also finds direct and indirect system calls and restores programs that exist only in memory. Each finding on the Detections tab names the matching rule and its MITRE ATT&CK techniques, and it opens the related process and records.
 
-The Process Tree anchors every process with 64-bit start keys, native icons, and Scheduled Task provenance badges. The Behavior Graph maps those relationships without opening the detail drawer while dragging nodes. Zhao captures a bounded process memory dump and stops the sandbox. He then runs sequential offline VHDX file diffing and pure user-mode offline Registry hive diffing with dirty log replay to verify dropped Artifacts and persistence keys. After exporting two samples as a ZIP archive, he clicks Export Diagnostics to save an HMAC-redacted support archive with usernames and hostnames replaced by consistent pseudonyms.
+The Live Analysis page shows the safety score falling as evidence adds up. Zhao selects a point on the chart to see which findings lowered the score. His company forbids sending data to outside services, so he connects no AI model and relies on the built-in offline scoring.
 
-### Story 8: Route a sandbox exclusively through a host VPN adapter
+The process tree uses 64-bit process start keys to tell every process apart, and it marks programs that were started by scheduled tasks. The Behavior Graph shows how they are related. Zhao saves the memory of one process and stops the sandbox. He first reads the summary and recommended actions in the analysis report. He then compares the VHDX disk and the registry after shutdown to confirm the Artifacts and automatic start entries that the program created. He exports two samples as a ZIP. Finally, he exports diagnostics in which user names and host names have been replaced.
 
-Gao tests regional clients over a WireGuard or Clash TUN VPN running on his PC. Every packet and DNS lookup must exit through that VPN with instant cutoff if it drops. He selects VPN Tunnel, picks his WireGuard adapter, and launches.
+### Story 8: Let a sandbox use only a host VPN
 
-Sandvisor starts an adapter-free VM and routes all guest TCP, UDP, and validated DNS traffic through an authenticated HvSocket tunnel. That tunnel binds directly to the WireGuard interface index while blocking host LAN, CGNAT, and non-VPN IPv6 traffic. Midway through testing, Gao switches live to another host VPN adapter without restarting. When his VPN disconnects briefly, the automatic kill-switch cuts all sandbox traffic immediately with no fallback to his physical Wi-Fi.
+Gao tests clients for different regions through a WireGuard or Clash TUN VPN on his PC. All data and DNS queries must go through the VPN, and traffic must stop if the VPN disconnects. He selects VPN Tunnel in the network settings, picks the WireGuard adapter, and starts the sandbox.
 
-### Story 9: Pre-install and update a toolchain with the built-in Software Store
+Sandvisor starts a virtual machine without a network adapter and forwards TCP, UDP, and DNS traffic through an authenticated HvSocket tunnel. The tunnel uses only the WireGuard adapter he picked. It blocks access to the host's local network, CGNAT addresses, and IPv6 networks outside the VPN. During the test, he switches to another VPN adapter without restarting the sandbox. When the VPN disconnects briefly, sandbox traffic stops at once and does not move to Wi-Fi.
 
-Mei maintains a shared Developer Tools template containing Git, Python, VS Code, and 7-Zip. She wants to keep those tools updated without opening manual maintenance desktops every month. She opens Templates, clicks Edit, and picks Software Store from the dialog offering Software Store or Interactive Desktop equally. Inside the modal, she browses the 10 standard categories and searches the full WinGet index on the host without booting a VM. Before queuing an app, she opens the SHA-256-verified WinGet package detail drawer to review publisher and installer metadata.
+### Story 9: Install and update template tools with the Software Store
 
-She queues four apps and clicks Apply. Sandvisor starts a headless maintenance session, primes an interactive guest session for GUI-sensitive installers, and handles an installer reboot automatically. It then scans exact installed versions and native icons before sealing the template read-only, even after Mei closes the window to the tray. The completed maintenance run stays recorded in the persistent SQLite Activity Log across restarts. Weeks later, installed inventory badges flag two available updates (including an MSIX package) from the host WinGet index, and Mei updates both in one click.
+Mei maintains a Developer Tools template with Git, Python, VS Code, and 7-Zip. She does not want to open a virtual machine desktop every month to update each tool. On the Templates page, she clicks Edit and picks Software Store. She can browse 10 categories or search the full WinGet catalog, and none of this starts a virtual machine. Before she queues an app, she opens its details and checks the publisher and installer information, which has been verified with SHA-256.
 
-### Story 10: Let an AI coding agent run headless tests and automate multi-sandbox GUI apps
+She selects four tools and clicks Apply. Sandvisor starts the template in the background, prepares a signed-in session for installers that need a user interface, and handles restarts during installation. When the work is done, it records the version and icon of each program and makes the template read-only again. The task continues even after she closes the window, and it is saved in the activity records. Weeks later, the template shows two available updates, one of them an MSIX package, and Mei installs both with one click.
 
-Devon uses an AI coding assistant to verify an untrusted Windows installer and reproduce a UI regression across two browser environments at once. He opens Settings Integrations and installs Sandvisor's built-in `agentskills.io` skill into his AI assistant in one click.
+### Story 10: Let an AI coding assistant run tests and operate several sandboxes
 
-First, the AI runs `sandvisor exec --ephemeral --network air-gapped --json` to execute a build script headlessly without any GUI. It then retrieves the generated report using `sandvisor cp`. Next, the AI launches and drives two interactive sandboxes silently in the background (`--background`) using `sandvisor gui snapshot --annotate` and `sandvisor gui click --ref`. Devon sees both apps respond live in color-bordered seamless windows while typing uninterrupted in his editor. Background focus protection and mouse-warp blocking keep both his active window focus and physical cursor untouched, and clicking any sandbox window brings it to the front naturally.
+Devon uses an AI coding assistant to check an untrusted Windows installer and to reproduce an interface problem in two browser environments. On the Integrations page in Settings, he installs the built-in `agentskills.io` skill into the assistant with one click.
 
-When an installer inside one sandbox triggers a Windows UAC dialog, the AI inspects it with `sandvisor gui uac status --json`. It confirms the expected publisher with Devon first. After he approves, the AI answers the prompt by window handle using `sandvisor gui uac approve --hwnd` inside that isolated sandbox alone.
+First, the assistant runs a build script in an offline temporary sandbox with `sandvisor exec --ephemeral --network air-gapped --json`. No window opens. It then copies the report back to the host with `sandvisor cp`. Next, it starts two sandboxes in the background with `--background`. It takes screenshots with numbered marks through `sandvisor gui snapshot --annotate`, and it operates both sandboxes at the same time through `sandvisor gui click --ref`. Devon can watch both apps change while he keeps typing in his editor. His active window and mouse are not affected. When he wants to step in, he clicks a sandbox window and it comes to the front.
 
-Table 2 maps each user story to the feature IDs in Table 1.
+One of the sandboxes then shows a Windows UAC prompt. The assistant reads it with `sandvisor gui uac status --json` and asks Devon to confirm the publisher. After he agrees, the assistant allows the prompt with `sandvisor gui uac approve --hwnd`. The approval is valid only inside that sandbox.
 
-Table 2: User stories and feature coverage
+Table 2 lists the features used in each story.
 
-| User story | Representative persona | Covered feature IDs |
+Table 2: User stories and features
+
+| User story | Typical user | Related feature IDs |
 | :--- | :--- | :--- |
-| Story 1: Try an unverified utility once | Everyday desktop user | F-01, F-02, F-05, F-06, F-09, F-13, F-16, F-19, F-22, F-47, F-48 |
-| Story 2: Audit an unfamiliar code repository | Software developer | F-04, F-10, F-11, F-12, F-17, F-19, F-22, F-32, F-36, F-38, F-41 |
-| Story 3: Persistent banking clients and updates | Finance and office user | F-05, F-07, F-13, F-17, F-18, F-20, F-21, F-40, F-44, F-45, F-47, F-52, F-59 |
-| Story 4: Inspect suspicious attachments offline | Legal and compliance reviewer | F-01, F-02, F-03, F-05, F-06, F-14, F-16, F-19, F-36, F-39, F-42 |
-| Story 5: Multi-template reuse and opt-in GPU-PV | Designer and multitasker | F-07, F-13, F-15, F-24, F-31, F-32, F-35, F-41, F-43 |
-| Story 6: Guidance for host-installed software | First-time sandbox user | F-01, F-08, F-20, F-23, F-43, F-46, F-51, F-52 |
-| Story 7: Behavior inspection and redacted diagnostics | Security analyst | F-05, F-19, F-22, F-24, F-25, F-26, F-27, F-28, F-29, F-30, F-42, F-49, F-50 |
-| Story 8: Route a sandbox through a host VPN | Remote tester and privacy user | F-05, F-14, F-18, F-22, F-31, F-37, F-42, F-49 |
-| Story 9: Pre-install and update with Software Store | Developer and power user | F-23, F-31, F-32, F-33, F-34, F-40, F-47, F-48, F-52 |
-| Story 10: AI agent headless execution and GUI/UAC control | AI-assisted engineer | F-15, F-19, F-42, F-53, F-54, F-55, F-56, F-57, F-58 |
+| Story 1: Try an unknown utility once | Everyday desktop user | F-01, F-02, F-05, F-06, F-09, F-13, F-16, F-19, F-22, F-47, F-48 |
+| Story 2: Review an unfamiliar code repository | Software developer | F-04, F-10, F-11, F-12, F-17, F-19, F-22, F-32, F-36, F-38, F-41 |
+| Story 3: Business software and upgrades | Finance and office user | F-05, F-07, F-13, F-17, F-18, F-20, F-21, F-40, F-44, F-45, F-47, F-52, F-59 |
+| Story 4: Check suspicious attachments offline | Legal and compliance reviewer | F-01, F-02, F-03, F-05, F-06, F-14, F-16, F-19, F-36, F-39, F-42 |
+| Story 5: One image for several templates, and GPU acceleration | Designer and multitasker | F-07, F-13, F-15, F-24, F-31, F-32, F-35, F-41, F-43 |
+| Story 6: Guidance after dropping an installed program | First-time sandbox user | F-01, F-08, F-20, F-23, F-43, F-46, F-51, F-52 |
+| Story 7: Behavior analysis and diagnostics export | Security analyst | F-05, F-19, F-22, F-24, F-25, F-26, F-27, F-28, F-29, F-30, F-42, F-49, F-50, F-61, F-62, F-63 |
+| Story 8: Let a sandbox use only a host VPN | Remote tester and privacy user | F-05, F-14, F-18, F-22, F-31, F-37, F-42, F-49 |
+| Story 9: Install and update tools with the Software Store | Developer and power user | F-23, F-31, F-32, F-33, F-34, F-40, F-47, F-48, F-52 |
+| Story 10: AI assistant runs tests and operates interfaces | Engineer who uses AI | F-15, F-19, F-42, F-53, F-54, F-55, F-56, F-57, F-58 |
 
 ## Terminology notes
 
-[^mica]: Mica is a Windows 11 dynamic backdrop material that softly tints the navigation rail with the desktop wallpaper at low graphics overhead.
+[^mica]: Mica is a Windows 11 background material that lightly tints a window with the colors of the desktop wallpaper. It uses very little graphics power.
 
-[^hvsocket]: HvSocket (Hyper-V Socket) is a stream channel running directly over Hyper-V VMBus without TCP/IP or a virtual network card. It carries display, control, file, VPN, exec, and telemetry data.
+[^hvsocket]: HvSocket (Hyper-V Socket) is a private channel between the host and a virtual machine. Hyper-V provides it directly, so it needs no network adapter or TCP/IP. Sandvisor uses it for display, control commands, files, VPN traffic, and behavior records.
 
-[^plan9]: Plan 9 (9P) is a lightweight filesystem protocol built into Windows HCS over HvSocket. It shares host files and folders into sandboxes while honoring the caller's Windows permissions.
+[^plan9]: Plan 9 (9P) is a lightweight file-sharing protocol that is built into the Windows virtualization platform. Sandvisor uses it over HvSocket to share host files with a sandbox, and it follows the file permissions of the current user.
 
-[^msix]: MSIX is Microsoft's modern Windows packaging format supporting sparse packages for registering native Windows 11 top-level File Explorer context menus.
+[^msix]: MSIX is Microsoft's modern app package format. Apps must register in this format to appear in the top level of the Windows 11 context menu.
 
-[^rail]: RAIL (Remote Applications Integrated Locally) is a Microsoft Remote Desktop extension rendering individual sandboxed apps and UAC prompts as native windows on the host desktop.
+[^rail]: RAIL (Remote Applications Integrated Locally) is an extension of Microsoft Remote Desktop. It shows a single app from a remote system as a separate window on the local desktop.
 
-[^restartmgr]: Windows Restart Manager is a built-in OS service identifying processes locking files slated for update, letting upgrades release `dllhost.exe` without restarting File Explorer.
+[^restartmgr]: Restart Manager is a service built into Windows. It finds the processes that hold files waiting to be updated and closes only those processes.
 
-[^winrt]: WinRT (Windows Runtime) is Microsoft's modern COM-based Windows API platform used via Native AOT bindings to show native Windows 11 progress toast notifications.
+[^winrt]: WinRT (Windows Runtime) is Microsoft's modern Windows app interface. Sandvisor uses it to show native Windows 11 notifications.
 
 [^uac]: UAC (User Account Control) is the Windows elevation mechanism that prompts users to approve administrative permissions before a program runs elevated.
 
-[^rdp]: RDP (Remote Desktop Protocol) is Microsoft's protocol for streaming window surfaces, keyboard and mouse input, audio, and controlled clipboard or device channels across sessions.
+[^rdp]: RDP (Remote Desktop Protocol) is Microsoft's standard remote desktop protocol. It carries images, keyboard and mouse input, sound, and controlled clipboard and device access.
 
-[^dpi]: DPI (Dots Per Inch) measures display pixel density; paired High-DPI scaling keeps text and interfaces sharp across monitors with different scale factors.
+[^dpi]: DPI (Dots Per Inch) describes the pixel density of a screen. Windows uses it to decide how much to scale text and controls.
 
-[^dwm]: DWM (Desktop Window Manager) is the Windows compositor responsible for window frames, rounded menus, and exact visible window bounds.
+[^dwm]: DWM (Desktop Window Manager) is the Windows component that combines and displays all windows.
 
-[^mountmgr]: Windows Mount Manager is the kernel subsystem assigning persistent canonical volume paths so installers inside Plan 9 shared folders pass UAC signature verification.
+[^mountmgr]: Mount Manager is the Windows component that assigns fixed paths to disk volumes. UAC needs such a path to verify an installer in a shared folder.
 
-[^jobobject]: A Job Object is a Windows kernel process container tracking a launched program and all its descendants for reliable exit detection and whole-tree termination.
+[^jobobject]: A Job Object is the Windows mechanism for managing a group of processes. Child processes join the same group automatically, so the whole group can be tracked and stopped together.
 
-[^vmrs]: `.vmrs` (Virtual Machine Runtime State) is the native Hyper-V file format storing saved virtual machine memory and device state across hibernation and resume cycles.
+[^vmrs]: `.vmrs` (Virtual Machine Runtime State) is the Hyper-V file that stores the memory and device state of a virtual machine so it can resume later.
 
-[^nat]: NAT (Network Address Translation) translates private sandbox IP addresses through a host virtual switch so isolated VMs can reach allowed destinations without sharing the host LAN.
+[^nat]: NAT (Network Address Translation) gives a virtual machine a private address and lets it reach the network through the host. The virtual machine does not appear on the local network itself.
 
-[^etw]: ETW (Event Tracing for Windows) is the built-in Windows tracing framework used inside the sandbox to filter and capture process, file, registry, and network events in the kernel.
+[^etw]: ETW (Event Tracing for Windows) is the event recording system built into Windows. It reports process, file, registry, and network activity.
 
-[^wfp]: WFP (Windows Filtering Platform) is the Windows kernel packet-filtering framework used to enforce outbound isolation rules and audit host-side network traffic.
+[^wfp]: WFP (Windows Filtering Platform) is the network filtering system in the Windows kernel. Sandvisor uses it to limit what a sandbox can reach and to check traffic on the host side.
 
-[^hcn]: HCN (Host Compute Network) is the Windows virtual networking service that manages Hyper-V virtual switches, NAT compartments, and endpoint policies for sandboxes.
+[^hcn]: HCN (Host Compute Network) is the Windows virtual network service. It manages virtual switches, NAT, and the network rules of each sandbox.
 
-[^winfsp]: WinFsp (Windows File System Proxy) is a signed open-source user-mode filesystem framework bundled with Sandvisor to mount Plan 9 shared folders inside sandboxes.
+[^winfsp]: WinFsp is a signed open-source component that lets ordinary programs provide a file system. Sandvisor uses it to show shared folders inside a sandbox.
 
-[^tls]: TLS (Transport Layer Security) encrypts network connections such as HTTPS. Opt-in API tracing reads plaintext buffers at user-mode library boundaries before encryption or after decryption.
+[^tls]: TLS (Transport Layer Security) encrypts network connections such as HTTPS. Deep API tracing reads the content before a program encrypts it or after it decrypts it.
 
-[^quic]: QUIC is a UDP-based encrypted transport protocol used by HTTP/3 and modern clients, inspected at user-mode API boundaries when opt-in deep API tracing is enabled.
+[^quic]: QUIC is the encrypted transport protocol of HTTP/3. It is built on UDP.
 
-[^amsi]: AMSI (Antimalware Scan Interface) is a Windows interface allowing scripting hosts such as PowerShell to pass decoded scripts to security monitors before execution.
+[^amsi]: AMSI (Antimalware Scan Interface) is a Windows security interface. Programs such as PowerShell use it to hand a script to security software before running it.
 
-[^pe]: PE (Portable Executable) is the standard Windows binary format for executables and DLLs. PE unmapping rebuilds an analyzable file image from mapped process memory.
+[^pe]: PE (Portable Executable) is the standard file format of Windows programs and DLLs. Its layout changes when it is loaded into memory, and Sandvisor can turn it back into a file that is easy to analyze.
 
-[^mitre]: MITRE ATT&CK is an industry-standard knowledge base of adversary tactics and techniques used to classify suspicious sandbox behaviors consistently.
+[^mitre]: MITRE ATT&CK is a widely used knowledge base of attack techniques. It gives each technique a common name and number.
 
 [^wmi]: WMI (Windows Management Instrumentation) is the Windows system management interface that programs sometimes use to spawn indirect child processes.
 
-[^sqlite]: SQLite is an embedded relational database engine storing each sandbox's behavior telemetry and persistent activity history locally across restarts and shutdowns.
+[^sqlite]: SQLite is an embedded database that keeps its data in a local file and needs no separate database server.
 
-[^vhdx]: VHDX (Hyper-V Virtual Hard Disk v2) is the native Windows virtual disk format supporting Copy-on-Write differencing chains, snapshots, offline compaction, and offline disk diffing.
+[^vhdx]: VHDX is the virtual disk file format of Windows. A differencing disk stores only what differs from its parent disk, so many sandboxes can share one system.
 
 [^sha256]: SHA-256 is a cryptographic hash algorithm verifying file integrity for installers, Software Store icons, bundled runtimes, GPU driver caches, and extracted Artifacts.
 
 [^winget]: WinGet (Windows Package Manager) is Microsoft's official package manager for discovering, installing, and updating Windows software from the community repository.
 
-[^gpupv]: GPU-PV (GPU Paravirtualization) is a Windows display driver capability allowing VMs to share the host's physical GPU for Direct3D rendering and video encoding on an opt-in basis.
+[^gpupv]: GPU-PV (GPU Paravirtualization) is a Windows feature that lets virtual machines share the physical GPU of the host for rendering and video encoding.
 
-[^cgnat]: CGNAT (Carrier-Grade NAT, `100.64.0.0/10`) is a shared private IPv4 address block used by ISPs and mesh VPN overlays such as Tailscale, blocked in Internet Only mode.
+[^cgnat]: CGNAT (Carrier-Grade NAT, `100.64.0.0/10`) is a shared private IPv4 address range. Internet providers and VPN services such as Tailscale use it. Internet Only mode blocks it.
 
-[^tun]: TUN (Network Tunnel) is a Layer 3 virtual network interface handling raw IP packets without Ethernet framing, used by VPN clients such as WireGuard, Clash/Mihomo, Tailscale, and OpenVPN.
+[^tun]: A TUN (Network Tunnel) adapter is a virtual network adapter that carries IP packets. VPN clients such as WireGuard, Clash/Mihomo, Tailscale, and OpenVPN use it.
 
 [^authenticode]: Authenticode is Microsoft's digital signature format for Windows binaries and packages. It enables offline verification of publisher identity and binary integrity.
 
-[^rfc3161]: RFC 3161 is the internet standard for trusted cryptographic timestamping. It keeps digital signatures verifiable after certificate expiration or renewal.
+[^rfc3161]: RFC 3161 is the standard for trusted time stamps. With a time stamp, a signature can still be verified after the certificate expires.
 
-[^semver]: SemVer (Semantic Versioning 2.0.0) is a structured versioning standard used by Sandvisor's Stable and Pre-release update channels to compare versions unambiguously and prevent downgrades.
+[^semver]: SemVer (Semantic Versioning 2.0.0) is a common set of rules for version numbers. It decides which of two versions is newer.
 
-[^fluent]: Fluent Design System is Microsoft's Windows 11 desktop design language emphasizing visual clarity, adaptive Light and Dark themes, and responsive controls.
+[^fluent]: Fluent is Microsoft's design language for Windows 11 interfaces.
 
-[^hmac]: HMAC (Hash-based Message Authentication Code) is a keyed cryptographic function used with a one-time random key to turn personal names into consistent pseudonyms during diagnostic exports.
+[^hmac]: HMAC (Hash-based Message Authentication Code) is a calculation that uses a secret key. Sandvisor uses a new random key for every export and turns names into substitutes that cannot be reversed.
 
-[^sid]: SID (Security Identifier) is a unique binary identifier assigned by Windows to every user account, security group, and logon session for ownership and access control.
+[^sid]: A SID (Security Identifier) is the unique number Windows gives to each user, group, and sign-in session. Windows uses it to decide access rights.
 
-[^bcp47]: BCP-47 is the IETF standard for language and region tags (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) used to match operating system locales and apply predictable fallback.
+[^bcp47]: BCP-47 is the international standard for language and region codes such as `en-US` and `zh-CN`.
 
-[^nativeaot]: Native AOT (Ahead-of-Time compilation) compiles .NET programs directly into standalone native executables with no preinstalled .NET runtime required.
+[^nativeaot]: Native AOT (Ahead-of-Time compilation) turns a .NET program into a standalone executable that needs no .NET installation.
 
-[^uia]: UI Automation (UIA) is Microsoft's accessibility and programmatic UI inspection framework used inside sandboxes to inspect window trees and interact with standard controls reliably.
+[^uia]: UI Automation (UIA) is Microsoft's accessibility interface. Programs use it to read and operate the controls in a window.

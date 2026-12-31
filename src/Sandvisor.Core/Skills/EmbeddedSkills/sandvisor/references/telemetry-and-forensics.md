@@ -5,7 +5,7 @@
 ## Page-Size Limits & Compact Output Defaults
 
 - `processes`: `--page-size` max **500** (default `50`).
-- `artifacts`, `files`, `registry`, `network`, `api`: `--page-size` max **200** (default `50`).
+- `artifacts`, `files`, `registry`, `network`, `api`, `signals`: `--page-size` max **200** (default `50`).
 - `ProcessIconsBase64` is stripped by default on `summary`, `query`, and `events` to avoid large base64 PNG blobs. Pass `--include-icons` only if needed.
 - `telemetry summary` omits `Graph*` arrays by default; pass `--include-graph` when graph edges/nodes are needed.
 - Passing `--sort` on `--tab processes` switches from hierarchical parent-child tree order (`processDepths`) to flat SQL sort order.
@@ -26,7 +26,8 @@ Repeatable; combine with `--logic and` (default) or `--logic or`. Split strictly
 | `files` | `seq`, `sequence`, `action`, `path`, `process`, `pid`, `size`, `extractable` | `seq` (`sequence`), `timestamp` (`timestamputc`), `action`, `path`, `process`, `size` (`sizebytes`) |
 | `registry` | `seq`, `sequence`, `action`, `key`, `keypath`, `valuename`, `valuedata`, `process`, `pid`, `persistence` (`true`/`false`) | `seq` (`sequence`), `timestamp` (`timestamputc`), `action`, `key` (`keypath`), `process` |
 | `network` | `seq`, `sequence`, `protocol`, `destination`, `endpoint`, `port`, `process`, `pid`, `status` (`blocked`/`allowed`) | `seq` (`sequence`), `timestamp` (`timestamputc`), `protocol`, `destination`, `process`, `status` (`isblocked`) |
-| `api` | `seq`, `sequence`, `category` (`Process`/`Memory`/`File`/`Registry`/`Network`/`Crypto`/`Script`/`System`), `api`, `module`, `args`, `result`, `process`, `pid`, `caller`, `trust`, `flagged` (`true`/`false`), `source` | `seq` (`sequence`), `timestamp` (`timestamputc`), `process`, `category`, `api` (`apiname`), `args`, `result` |
+| `api` | `seq`, `sequence`, `category` (`Process`/`Memory`/`File`/`Registry`/`Network`/`Crypto`/`Script`/`System`), `api` (`apiname`), `module`, `arguments`, `result`, `process`, `pid`, `caller`, `callertier`, `flagged` (`true`/`false`), `source` | `seq` (`sequence`), `timestamp` (`timestamputc`), `process`, `category`, `api` (`apiname`), `module`, `arguments`, `result`, `callertier` |
+| `signals` | `seq`, `sequence`, `code` (`signalcode`), `category`, `severity`, `trust` (`host`/`guest`), `score`, `summary`, `process`, `pid`, `source` | `seq` (`sequence`), `timestamp` (`timestamputc`), `severity`, `score`, `code` (`signalcode`), `category`, `process` |
 
 ## Standard Malware / Installer Triage Workflow
 
@@ -37,7 +38,8 @@ Repeatable; combine with `--logic and` (default) or `--logic or`. Split strictly
 2. Query live summary, spawned process hierarchy, security signals, API traces, persistence registry keys, and blocked network probes:
    ```powershell
    sandvisor telemetry summary <id> --json
-   sandvisor telemetry signals <id> --json
+   sandvisor telemetry analysis <id> --json
+   sandvisor telemetry signals <id> --min-severity high --json
    sandvisor telemetry api <id> --flagged --json
    sandvisor telemetry query <id> --tab processes --page-size 200 --json
    sandvisor telemetry query <id> --tab registry --filter persistence:eq:true --json
@@ -53,11 +55,12 @@ Repeatable; combine with `--logic and` (default) or `--logic or`. Split strictly
    sandvisor telemetry scan <id> --json
    sandvisor telemetry query <id> --tab artifacts --filter extractable:eq:true --json
    sandvisor telemetry extract <id> -o "C:\Temp\artifacts.zip" --json
+   sandvisor telemetry report <id> --generate --json
    ```
 5. Inspect, export, rename, or clean up archived ephemeral/deleted sandbox histories (ephemeral traces and host-verified memory captures remain queryable after VM teardown within the `max-ephemeral-history` cap; persistent sandboxes also retain history when deleted with `sandbox delete --keep-telemetry`):
    ```powershell
-   sandvisor telemetry list --archived-only --json
+   sandvisor telemetry list --archived --json
    sandvisor telemetry export <id> --format html -o "C:\Temp\report.html" --json
-   sandvisor telemetry rename <id> --name "Invoice Macro Trace" --json
+   sandvisor telemetry rename <id> "Invoice Macro Trace" --json
    sandvisor telemetry delete <id> --yes --json
    ```
