@@ -554,7 +554,7 @@ public sealed partial class WarmStandbyPool
         Guid runtimeVmId = Guid.Empty;
         string? gpuDriverDiffVhdxPath = null;
 
-        _configStore.EnsureDirectoryStructure();
+        _configStore.EnsureDirectoriesExist();
         string seedDirectory = Path.Combine(_configStore.CacheDirectory, SeedDirectoryName);
         Directory.CreateDirectory(seedDirectory);
 

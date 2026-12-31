@@ -26,7 +26,9 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
     private const int PreBindRetryAttempts = 10;
     private const int PreBindRetryDelayMs = 150;
 
-    private static readonly TimeSpan s_rejectedClientReadTimeout = TimeSpan.FromMilliseconds(500);
+
+    // Each for reading the request of a refused client and for answering it. Such a client holds a connection meanwhile.
+    private static readonly TimeSpan s_rejectedClientStepTimeout = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan s_busyClientResponseTimeout = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan s_initialFrameFirstByteTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan s_pooledIdleFirstByteTimeout = TimeSpan.FromSeconds(90);
@@ -716,7 +718,7 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
         try
         {
             using var readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            readCts.CancelAfter(s_rejectedClientReadTimeout);
+            readCts.CancelAfter(s_rejectedClientStepTimeout);
 
             IpcRequest? request = await IpcFraming.ReceiveAsync(
                 pipe,
@@ -740,11 +742,13 @@ public sealed partial class NamedPipeIpcServer : IAsyncDisposable
                 ErrorMessage: SandvisorLocalizer.Get("ServiceErr.UnauthorizedClient"),
                 ErrorCode: IpcErrorCodes.UnauthorizedClient);
 
+            using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            writeCts.CancelAfter(s_rejectedClientStepTimeout);
             await IpcFraming.SendAsync(
                 pipe,
                 rejectedResponse,
                 SandvisorIpcJsonContext.Default.IpcResponse,
-                readCts.Token).ConfigureAwait(false);
+                writeCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

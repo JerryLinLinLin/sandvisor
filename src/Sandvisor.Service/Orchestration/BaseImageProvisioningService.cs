@@ -453,7 +453,7 @@ internal sealed partial class BaseImageProvisioningService : IAsyncDisposable
 
         try
         {
-            _configStore.EnsureDirectoryStructure();
+            _configStore.EnsureDirectoriesExist();
 
             BaseImageRecord baseImage = await _baseImageBuilder.BuildBaseImageAsync(
                 buildRequest,

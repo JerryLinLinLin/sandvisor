@@ -1453,6 +1453,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             bool removed = false;
             bool teardownStarted = false;
+            bool isVmLeftOver = false;
             string saveStateFilePath = Path.Combine(_configStore.SandboxesDirectory, profile.Id, "saved-state.vmrs");
 
             await session.SessionLock.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -1529,6 +1530,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                 HostEnvironmentService.SaveProtectedSavedStateKeyBestEffort(saveStateFilePath, savedSessionKey, _logger);
                 _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
 
+                // Ending the machine can take a while, and without this the next save would delete the state.
+                SandboxProfile updatedProfile = await _configStore.UpdateSandboxAsync(
+                    profile.Id,
+                    p => p with
+                    {
+                        SavedStateFilePath = saveStateFilePath,
+                        LastUsedAtUtc = DateTimeOffset.UtcNow,
+                    },
+                    CancellationToken.None).ConfigureAwait(false);
+
                 // HcsSaveComputeSystem(ToFile) persists the .vmrs file while leaving the compute
                 // system alive in Paused state, holding exclusive locks on active.vhdx and
                 // active.vmgs. Terminate it explicitly before closing the handle so subsequent
@@ -1539,14 +1550,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                         .TerminateVmAsync(session.SystemHandle, session.ComputeSystemId, CancellationToken.None)
                         .ConfigureAwait(false);
                 }
-                catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
-                    or ComputeCore.HcsErrorTerminated
-                    or ComputeCore.HcsErrorSystemNotFound)
+                catch (HcsOperationException ex)
                 {
-                    // Compute system already stopped.
+                    // The state is saved, so this is no reason to fail and delete it.
+                    isVmLeftOver = true;
+                    LogVmDidNotEnd(_logger, session.ComputeSystemId, session.SandboxId, ex);
                 }
 
-                session.SystemHandle.Dispose();
+                await CloseVmHandleAsync(session).ConfigureAwait(false);
 
                 if (session.NetworkEndpoint is not null)
                 {
@@ -1554,17 +1565,12 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
 
                 session.State = SandboxInstanceState.SavedState;
-                removed = _runningSessions.TryRemove(trimmedId, out _);
-                ReleaseVmAdmission(trimmedId);
+                if (isVmLeftOver)
+                {
+                    FollowLeftoverVm(session);
+                }
 
-                SandboxProfile updatedProfile = await _configStore.UpdateSandboxAsync(
-                    profile.Id,
-                    p => p with
-                    {
-                        SavedStateFilePath = saveStateFilePath,
-                        LastUsedAtUtc = DateTimeOffset.UtcNow,
-                    },
-                    cancellationToken).ConfigureAwait(false);
+                removed = _runningSessions.TryRemove(trimmedId, out _);
 
                 SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 return new IpcResponse(
@@ -1593,11 +1599,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                             session.RuntimeVmId,
                             gracefulGuestShutdown: false).ConfigureAwait(false);
                     }
+                    catch (HcsOperationException terminateException)
+                    {
+                        isVmLeftOver = true;
+                        LogVmDidNotEnd(_logger, session.ComputeSystemId, session.SandboxId, terminateException);
+                        FollowLeftoverVm(session);
+                    }
                     finally
                     {
-                        ReleaseVmAdmission(session.SandboxId);
                         _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
-                        session.SystemHandle.Dispose();
+                        await CloseVmHandleAsync(session).ConfigureAwait(false);
 
                         if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
                         {
@@ -1625,7 +1636,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.SessionLock.Release();
                 if (removed)
                 {
-                    ReleaseVmAdmission(trimmedId);
+                    if (!isVmLeftOver)
+                    {
+                        ReleaseVmAdmission(trimmedId);
+                    }
+
                     session.CancelExecLifetime();
                     session.DisposePlan9AuthorizerTokens();
                     session.WatcherCts.Dispose();
@@ -2974,6 +2989,9 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (restoringSavedState)
                 {
+                    // A state that cannot be restored is deleted below. A disk in use says nothing about the state.
+                    await EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
+
                     string staleSavedStatePath = profile.SavedStateFilePath!;
                     try
                     {
