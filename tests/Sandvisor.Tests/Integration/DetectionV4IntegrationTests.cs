@@ -3370,6 +3370,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             @"C:\Program Files\MSBuild Agent\agent.exe --log C:\ProgramData\Contoso\agent.log",
             @"""C:\Program Files\Contoso\agent.exe"" --tools ""C:\BuildTools\MSBuild.exe"" --work C:\ProgramData\Contoso\work",
             @"C:\Windows\System32\conhost.exe --headless ""C:\Program Files\Contoso\svc.exe"" --data C:\ProgramData\Contoso",
+            @"C:\Windows\System32\conhost.exe --headless C:\Contoso\svc.exe C:\ProgramData\Contoso\svc.ini",
             @"C:\Windows\System32\rundll32.exe ""C:\Program Files\Contoso\svc.dll"",Run ""C:\ProgramData\Contoso\settings.ini""",
         ];
         using var quiet = new GuestSession(_tempRoot);
@@ -3438,6 +3439,12 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             @"msiexec /i C:\Users\Public\x.msi /qn",
             @"regsvr32 /s /n /u /i:C:\ProgramData\Contoso\x.dat scrobj.dll",
             @"rundll32.exe shell32.dll,ShellExec_RunDLL C:\ProgramData\Contoso\x.dat",
+            @"rundll32.exe shell32.dll ShellExec_RunDLL %PROGRAMDATA%\Contoso\x.dat",
+            @"rundll32.exe ""C:\Windows\System32\advpack.dll"",LaunchINFSection C:\ProgramData\Contoso\x.inf,DefaultInstall",
+            @"regsvr32.exe /s /n /u /i:""C:\ProgramData\Contoso\x.dat"" scrobj.dll",
+            @"C:\Windows\System32\conhost.exe --headless ""C:\Windows\System32\rundll32.exe"" C:\ProgramData\Contoso\x.dat,Run",
+            @"MSBuild.exe ""/p:Mode=a b"" C:\ProgramData\Contoso\x.xml",
+            @"C:\Program Files\Contoso Tools\MSBuild.exe C:\ProgramData\Contoso\x.xml",
             @"python -u ""C:\Users\Public\x.txt""",
             @"java -jar C:\Users\Public\x.jar",
         ];
