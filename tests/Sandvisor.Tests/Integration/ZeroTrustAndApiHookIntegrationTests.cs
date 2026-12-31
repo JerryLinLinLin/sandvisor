@@ -5340,8 +5340,12 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         const string Services = @"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\";
         const string AgentKey = Services + AgentService;
         const string AgentName = @"SYSTEM\CurrentControlSet\Services\" + AgentService;
-        const string Autologger = @"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\WMI\Autologger";
-        const string AutologgerKey = Autologger + @"\EventLog-System";
+        const string AutologgerInControlSet = @"\Control\WMI\Autologger";
+        string activeControlSet = string.Create(
+            CultureInfo.InvariantCulture,
+            $"ControlSet{Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\Select", "Current", 1):D3}");
+        string autologger = @"\REGISTRY\MACHINE\SYSTEM\" + activeControlSet + AutologgerInControlSet;
+        string autologgerKey = autologger + @"\EventLog-System";
         const uint NotFound = 0xC0000034u;
         const uint Denied = 0xC0000022u;
         const uint KeyRead = 0x2_0019u;
@@ -5364,28 +5368,28 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             (AgentKey + @"\Linkage", NotFound, "Linkage", 0xF003Fu, AgentRead),
             (AgentKey + @"\Performance", NotFound, AgentName + @"\Performance", KeyRead, PerfCounter),
             (AgentKey + @"\Performance", Denied, AgentName + @"\Performance", KeyRead, PerfCounter),
-            (Autologger, 0u, @"SYSTEM\CurrentControlSet\Control\WMI\Autologger", KeyRead, AutologgerRead),
-            (AutologgerKey, 0u, "EventLog-System", KeyRead, AutologgerRead),
+            (autologger, 0u, @"SYSTEM\CurrentControlSet\Control\WMI\Autologger", KeyRead, AutologgerRead),
+            (autologgerKey, 0u, "EventLog-System", KeyRead, AutologgerRead),
 
             (AgentKey + @"\RuntimeState", Denied, "RuntimeState", KeyRead, AgentRead),
-            (AutologgerKey, Denied, "EventLog-System", KeyRead, AutologgerRead),
-            (AutologgerKey + @"\{9a7d7195} ", 0u, "{9a7d7195} ", KeyRead, AutologgerRead),
+            (autologgerKey, Denied, "EventLog-System", KeyRead, AutologgerRead),
+            (autologgerKey + @"\{9a7d7195} ", 0u, "{9a7d7195} ", KeyRead, AutologgerRead),
 
             (AgentKey, Denied, AgentName, 0x2_001Fu, Tamper),
-            (AutologgerKey, Denied, "EventLog-System", 0xF003Fu, Tamper),
+            (autologgerKey, Denied, "EventLog-System", 0xF003Fu, Tamper),
             (AgentKey + @"\PerformanceTamper", Denied, "PerformanceTamper", 0xF003Fu, Tamper),
             (AgentKey + @"\RuntimeState", Denied, "Linkage", KeyRead, Tamper),
             (AgentKey, 0u, AgentName, 0x2_001Fu, Tamper),
             (AgentKey, 0u, string.Empty, 0x2_001Fu, Tamper),
             (AgentKey, 0u, "Linkage", KeyRead, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x0002u, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x0004u, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x0001_0000u, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x0004_0000u, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x0008_0000u, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x0200_0000u, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x1000_0000u, Tamper),
-            (AutologgerKey, 0u, "EventLog-System", 0x4000_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0002u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0004u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0001_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0004_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0008_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0200_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x1000_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x4000_0000u, Tamper),
         ];
         foreach ((string key, uint status, string name, uint access, string expected) in opens)
         {
@@ -5413,13 +5417,13 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         (string Key, ushort EventId, byte[] Payload)[] changes =
         [
             (AgentKey, CreateKey, EtwTestPayloads.OpenKey(AgentKey + @"\Performance")),
-            (AutologgerKey, CreateKey, EtwTestPayloads.OpenKey(AutologgerKey, disposition: 2u)),
-            (Autologger, SetSecurity, EtwTestPayloads.ChangeKey(Autologger)),
+            (autologgerKey, CreateKey, EtwTestPayloads.OpenKey(autologgerKey, disposition: 2u)),
+            (autologger, SetSecurity, EtwTestPayloads.ChangeKey(autologger)),
             (AgentKey, SetValue, EtwTestPayloads.SetValueKey(AgentKey, "Start")),
-            (AutologgerKey, SetValue, EtwTestPayloads.SetValueKey(AutologgerKey, "Start")),
+            (autologgerKey, SetValue, EtwTestPayloads.SetValueKey(autologgerKey, "Start")),
             (AgentKey, DeleteKey, EtwTestPayloads.ChangeKey(AgentKey, Denied)),
             (AgentKey, SetSecurity, EtwTestPayloads.ChangeKey(AgentKey)),
-            (AutologgerKey, SetSecurity, EtwTestPayloads.ChangeKey(AutologgerKey)),
+            (autologgerKey, SetSecurity, EtwTestPayloads.ChangeKey(autologgerKey)),
             (AgentKey, SetSecurity, EtwTestPayloads.ChangeKey(AgentKey, Denied)),
         ];
         foreach ((string key, ushort eventId, byte[] payload) in changes)
@@ -5430,18 +5434,33 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         }
 
         // Setup programs add event sources of their own to the list, and take them out again.
-        const string AddedKey = AutologgerKey + @"\{5c2a1f0e}";
+        string addedKey = autologgerKey + @"\{5c2a1f0e}";
         AgentVisitor registrar = CreateVisitor();
         registrar.Hook!.OpenKey(registrar.Tick(), @"SYSTEM\CurrentControlSet\Control\WMI\Autologger", 0xF003Fu);
         registrar.WaitUntilRead();
-        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(Autologger), registrar.Now);
-        Kernel(registrar, CreateKey, EtwTestPayloads.OpenKey(AddedKey), registrar.Now);
-        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(AddedKey, "Enabled"), registrar.Now);
-        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(AddedKey), registrar.Now);
-        Kernel(registrar, DeleteKey, EtwTestPayloads.ChangeKey(AddedKey), registrar.Now);
+        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(autologger), registrar.Now);
+        Kernel(registrar, CreateKey, EtwTestPayloads.OpenKey(addedKey), registrar.Now);
+        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(addedKey, "Enabled"), registrar.Now);
+        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(addedKey), registrar.Now);
+        Kernel(registrar, DeleteKey, EtwTestPayloads.ChangeKey(addedKey), registrar.Now);
         Assert.Equal([AutologgerRead], Read(registrar));
-        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(AutologgerKey, "Start"), registrar.Now);
+        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(autologgerKey, "Start"), registrar.Now);
         Assert.Equal([AutologgerRead, Tamper], Read(registrar));
+
+        // A new key of the same name elsewhere, or one that changes how a listed source works, adds nothing to the
+        // list. If it counted as added, the real key could be changed unnoticed after it.
+        string[] decoys =
+        [
+            @"\REGISTRY\USER\S-1-5-21-1-2-3-1001\Software\WMI\Autologger\EventLog-Application",
+            @"\REGISTRY\MACHINE\SYSTEM\ControlSet099" + AutologgerInControlSet + @"\EventLog-Application",
+            autologger + @"\EventLog-Application\{7d1f0a22}\Filters",
+        ];
+        foreach (string decoy in decoys)
+        {
+            AgentVisitor attacker = CreateVisitor();
+            Kernel(attacker, CreateKey, EtwTestPayloads.OpenKey(decoy), attacker.Tick());
+            Assert.Equal([$"{decoy}: {Tamper}"], Read(attacker).Select(code => $"{decoy}: {code}"));
+        }
 
         // Other keys may be secured and opened at will.
         AgentVisitor installer = CreateVisitor();
@@ -5478,7 +5497,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         }
 
         // The end of a long name is missing in the record, so it does not show which key it is about.
-        foreach (string target in new[] { AgentKey, AutologgerKey })
+        foreach (string target in new[] { AgentKey, autologgerKey })
         {
             string last = target[(target.LastIndexOf('\\') + 1)..];
             string cutOff = $@"{new string('p', 180 - last.Length - 1)}\{last}";
@@ -5493,7 +5512,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
 
         // A search through the registry opens many other keys before the kernel events of the first ones arrive.
         AgentVisitor searcher = CreateVisitor();
-        string[] found = [AgentKey, .. Enumerable.Range(0, 300).Select(static i => $@"{Autologger}\Session{i}")];
+        string[] found = [AgentKey, .. Enumerable.Range(0, 300).Select(i => $@"{autologger}\Session{i}")];
         for (int i = 0; i < found.Length; i++)
         {
             searcher.Hook!.OpenKey(

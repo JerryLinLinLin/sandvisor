@@ -737,6 +737,12 @@ public sealed partial class KernelTelemetryCollector
             else if (liveStartKey != 0ul)
             {
                 targetKey = liveStartKey;
+                if (_keysKnownBeforeStart.Count >= MaxTrackedProcesses)
+                {
+                    _keysKnownBeforeStart.Clear();
+                }
+
+                _keysKnownBeforeStart.Add(liveStartKey);
             }
 
             int knownParentPid = overrideParentPid > 0
@@ -1422,6 +1428,11 @@ public sealed partial class KernelTelemetryCollector
             }
 
             _newestProcessStartKey = Math.Max(_newestProcessStartKey, processStartKey);
+            if (_keysKnownBeforeStart.Remove(processStartKey))
+            {
+                _ = _enqueuedImageSigKeys.Remove(processStartKey);
+            }
+
             if (processStartKey != 0ul
                 && TryFindEndedProcess(processId, processStartKey, out _)
                 && _processesByInstanceKey.TryGetValue(processStartKey, out TelemetryProcessRecord? endedRecord))

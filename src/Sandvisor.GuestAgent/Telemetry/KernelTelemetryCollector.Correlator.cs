@@ -738,6 +738,10 @@ public sealed partial class KernelTelemetryCollector
     private readonly Lock _cpuSamplerLock = new();
     private readonly Lock _imageSigWorkerLock = new();
     private readonly HashSet<ulong> _enqueuedImageSigKeys = [];
+
+    // Programs that the agent knew before the event about their start. They are checked a second time when it arrives,
+    // because a program that hides in another one replaces the image only after creating it.
+    private readonly HashSet<ulong> _keysKnownBeforeStart = [];
     private GuestImageSignatureWorker? _imageSignatureWorker;
     private int _imageSigSubscribed;
 
@@ -891,6 +895,7 @@ public sealed partial class KernelTelemetryCollector
             _untrackedStartedServices.Clear();
             _untrackedStartedTasks.Clear();
             _enqueuedImageSigKeys.Clear();
+            _keysKnownBeforeStart.Clear();
             _enqueuedModuleSigKeys.Clear();
             // Defer clearing the 5 Correlator-thread-owned dictionaries/caches to the Correlator loop
             // via generation counter so concurrent reset calls never race with Correlator reads/iteration.
@@ -5142,12 +5147,13 @@ public sealed partial class KernelTelemetryCollector
         bool touchesAutologger = rawKeyPath.Contains(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase);
         if (touchesAutologger && !touchesAgentService)
         {
+            string? entry = GetActiveAutologgerEntry(rawKeyPath);
             if (isNewKey)
             {
-                RememberAddedAutologger(rawKeyPath);
+                RememberAddedAutologger(entry);
             }
 
-            if (OnlyAddsToAutologgers(rawKeyPath, isMutation))
+            if (OnlyAddsToAutologgers(entry, isMutation))
             {
                 if (eventId == 2)
                 {

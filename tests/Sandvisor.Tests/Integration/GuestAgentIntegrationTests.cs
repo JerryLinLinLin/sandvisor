@@ -6489,6 +6489,44 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ImageReplacedBeforeTheStartEventIsFoundByASecondCheck()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string imagePath = Path.Combine(Environment.SystemDirectory, "sort.exe");
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        using Process program = StartWaitingSort(imagePath);
+        try
+        {
+            ulong startKey = ApiHookInjector.TryQueryProcessStartKey(program.Handle);
+
+            // The agent registers a program that it starts at once. The kernel event about the start comes later.
+            collector.RegisterTrackedRootProcess(program.Id, imagePath, "sort.exe", suppressLateAttach: true);
+            Assert.Equal(GuestImageHeaderMatchState.LiveHeaderMatched, WaitForCheck());
+
+            OverwriteLiveTimeDateStamp(program, 0x01020304u);
+            collector.RecordProcessStart(program.Id, Environment.ProcessId, imagePath, commandLine: null, processStartKey: startKey);
+            Assert.Equal(GuestImageHeaderMatchState.ToctouMismatch, WaitForCheck());
+
+            // The start can be reported by more than one source. It is checked again only once.
+            collector.RecordProcessStart(program.Id, Environment.ProcessId, imagePath, commandLine: null, processStartKey: startKey);
+            Assert.False(SpinWait.SpinUntil(
+                () => collector.ImageSignatureWorker!.PendingCompletedCount > 0, TimeSpan.FromMilliseconds(700)));
+        }
+        finally
+        {
+            await StopAsync(program, ct);
+        }
+
+        GuestImageHeaderMatchState WaitForCheck()
+        {
+            Assert.True(SpinWait.SpinUntil(
+                () => collector.ImageSignatureWorker is { PendingCompletedCount: > 0 }, TimeSpan.FromSeconds(20)));
+            return Assert.Single(collector.ImageSignatureWorker!.DrainCompletedBatch(maxCount: 10, maxRawCertBytes: 400_000)!).LiveHeaderState;
+        }
+    }
+
+    [Fact]
     public async Task HeaderMismatchThatASecondReadDoesNotConfirmIsNotReported()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

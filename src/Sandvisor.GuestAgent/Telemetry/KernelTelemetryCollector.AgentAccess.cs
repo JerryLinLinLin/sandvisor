@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using Microsoft.Win32;
 using Sandvisor.Core.Models;
 using Sandvisor.GuestAgent.Hooks;
 
@@ -271,7 +272,7 @@ public sealed partial class KernelTelemetryCollector
             && name?.Contains(agentService, StringComparison.OrdinalIgnoreCase) == true;
         if (isAgentService
             || (name?.Contains(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase) == true
-                && !OnlyAddsToAutologgers(name, isMutation: false)))
+                && !OnlyAddsToAutologgers(GetAutologgerEntry(name), isMutation: false)))
         {
             ReportAgentTamper(
                 caller,
@@ -289,6 +290,16 @@ public sealed partial class KernelTelemetryCollector
     private const string AutologgerKeyPart = @"WMI\Autologger";
     private const int MaxAddedAutologgerKeys = 1024;
 
+    // A session, and an event source of a session. What lies below them changes how a source works.
+    private const int MaxAutologgerEntryDepth = 2;
+
+    // The list that Windows reads at its start, as kernel events name it.
+    private static readonly Lazy<string[]> s_autologgerLists = new(static () =>
+    [
+        .. new[] { "CurrentControlSet", ReadActiveControlSetName() }
+            .Select(static name => string.Concat(@"\REGISTRY\MACHINE\SYSTEM\", name, @"\Control\", AutologgerKeyPart)),
+    ]);
+
     // The keys that were added to the list of event tracing sessions while the agent runs, without the path of the list.
     private readonly ConcurrentDictionary<string, byte> _addedAutologgerKeys = new(StringComparer.OrdinalIgnoreCase);
 
@@ -297,9 +308,15 @@ public sealed partial class KernelTelemetryCollector
     /// Setup programs add an event source of their own there through wevtutil.exe, which switches off nothing that was
     /// recorded before. That takes a key that did not exist, and opening the list itself with the right to add to it.
     /// </summary>
-    private bool OnlyAddsToAutologgers(string keyPath, bool isMutation)
+    /// <param name="entry">The key below the list, empty for the list itself, or null for a key elsewhere.</param>
+    /// <param name="isMutation">Whether the key was changed, and not only opened.</param>
+    private bool OnlyAddsToAutologgers(string? entry, bool isMutation)
     {
-        string entry = GetAutologgerEntry(keyPath);
+        if (entry is null)
+        {
+            return false;
+        }
+
         if (entry.Length == 0)
         {
             return !isMutation;
@@ -316,16 +333,44 @@ public sealed partial class KernelTelemetryCollector
         return false;
     }
 
-    private void RememberAddedAutologger(string keyPath)
+    private void RememberAddedAutologger(string? entry)
     {
-        if (_addedAutologgerKeys.Count < MaxAddedAutologgerKeys)
+        if (entry is { Length: > 0 }
+            && entry.AsSpan().Count('\\') < MaxAutologgerEntryDepth
+            && _addedAutologgerKeys.Count < MaxAddedAutologgerKeys)
         {
-            _ = _addedAutologgerKeys.TryAdd(GetAutologgerEntry(keyPath), 0);
+            _ = _addedAutologgerKeys.TryAdd(entry, 0);
         }
     }
 
-    private static string GetAutologgerEntry(string keyPath) =>
-        keyPath[(keyPath.IndexOf(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase) + AutologgerKeyPart.Length)..].Trim('\\');
+    /// <summary>
+    /// The key below the list of event tracing sessions that a kernel event names, or null when it lies elsewhere. A
+    /// program can create the same names in its own part of the registry, or in a control set that is not in use, and
+    /// that must not excuse a change to the real ones.
+    /// </summary>
+    private static string? GetActiveAutologgerEntry(string kernelKeyPath)
+    {
+        foreach (string list in s_autologgerLists.Value)
+        {
+            if (kernelKeyPath.StartsWith(list, StringComparison.OrdinalIgnoreCase)
+                && (kernelKeyPath.Length == list.Length || kernelKeyPath[list.Length] == '\\'))
+            {
+                return kernelKeyPath[list.Length..].Trim('\\');
+            }
+        }
+
+        return null;
+    }
+
+    private static string ReadActiveControlSetName()
+    {
+        using RegistryKey? select = Registry.LocalMachine.OpenSubKey(@"SYSTEM\Select");
+        int number = select?.GetValue("Current") is int current ? current : 1;
+        return string.Create(CultureInfo.InvariantCulture, $"ControlSet{number:D3}");
+    }
+
+    private static string GetAutologgerEntry(string name) =>
+        name[(name.IndexOf(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase) + AutologgerKeyPart.Length)..].Trim('\\');
 
     private void SettleAgentKeyOpen(in AgentOpenRequest request, string keyPath)
     {
