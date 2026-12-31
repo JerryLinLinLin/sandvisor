@@ -2426,8 +2426,17 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Assert.Equal((FirstKey, "writer.exe"), (signal.ProcessStartKey, signal.ProcessName));
             Assert.Null(batch.CategoryDropDelta);
 
-            // A change that cannot be told to be from either of them is counted as lost.
+            // Both have ended, and still each change is known to be from one of them, or from a process before them that
+            // is not tracked.
             collector.RecordProcessStop(WriterPid, exitCode: 0, processStartKey: SecondKey);
+            Report(CreateNewFile, FirstKey, EtwTestPayloads.CreateNewFile(0x48ul, @"C:\Temp\last.txt"));
+            Report(CreateNewFile, FirstKey - 8ul, EtwTestPayloads.CreateNewFile(0x49ul, @"C:\Temp\before.txt"), beforeStart);
+            GuestTelemetryBatch afterBoth = collector.DrainOrGetSince(0);
+            Assert.Equal(("Created", @"C:\Temp\last.txt", "writer.exe"), Files(FirstKey).Last());
+            Assert.Equal(batch.Files.Count + 1, afterBoth.Files.Count);
+            Assert.Null(afterBoth.CategoryDropDelta);
+
+            // A change that cannot be told to be from either of them is counted as lost.
             Report(CreateNewFile, 0ul, EtwTestPayloads.CreateNewFile(0x50ul, @"C:\Windows\System32\lost.exe"), beforeStart);
             Assert.Equal(1L, collector.DrainOrGetSince(0).CategoryDropDelta?.FileMutationDropped);
 

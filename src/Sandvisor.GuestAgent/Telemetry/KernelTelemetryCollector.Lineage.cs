@@ -2743,7 +2743,7 @@ public sealed partial class KernelTelemetryCollector
     {
         foreach (KeyValuePair<int, EndedProcess> entry in _endedProcesses)
         {
-            if (Stopwatch.GetElapsedTime(entry.Value.EndedTimestamp) >= s_exitedParentGracePeriod)
+            if (KeepRecentlyEnded(entry.Value) is null)
             {
                 _ = _endedProcesses.TryRemove(entry);
             }
@@ -2837,29 +2837,50 @@ public sealed partial class KernelTelemetryCollector
     {
         mayBeLost = false;
         processStartKey = headerStartKey;
-        if (TryFindEndedProcess(processId, headerStartKey, out EndedProcess ended)
+        if (TryFindEndedProcess(processId, headerStartKey, out _)
             || (_trackedPidSet.ContainsKey(processId)
                 && TryResolveEventStartKeyLocked(processId, headerStartKey, out processStartKey)))
         {
             return true;
         }
 
-        // Start keys only grow. A higher one is a later process with the same ID, which is not tracked, and where a
-        // key is missing, the time tells the same.
-        mayBeLost = ended.EndedTimestamp != 0L
-            && (headerStartKey == 0ul || ended.ProcessStartKey == 0ul
-                ? timestamp <= ended.EndedAtUtc
-                : headerStartKey < ended.ProcessStartKey);
+        // Another start key belongs to a process with the same ID that is not tracked. Only where a key is missing, the
+        // time has to tell.
+        for (EndedProcess? ended = _endedProcesses.GetValueOrDefault(processId);
+            ended is not null && !mayBeLost;
+            ended = ended.Earlier)
+        {
+            mayBeLost = (headerStartKey == 0ul || ended.ProcessStartKey == 0ul) && timestamp <= ended.EndedAtUtc;
+        }
+
         return false;
     }
 
-    private bool TryFindEndedProcess(int processId, ulong processStartKey, out EndedProcess ended) =>
-        _endedProcesses.TryGetValue(processId, out ended)
-        && processStartKey != 0ul
-        && ended.ProcessStartKey == processStartKey;
+    private bool TryFindEndedProcess(int processId, ulong processStartKey, [NotNullWhen(true)] out EndedProcess? ended)
+    {
+        ended = processStartKey != 0ul ? _endedProcesses.GetValueOrDefault(processId) : null;
+        while (ended is not null && ended.ProcessStartKey != processStartKey)
+        {
+            ended = ended.Earlier;
+        }
+
+        return ended is not null;
+    }
+
+    private static EndedProcess? KeepRecentlyEnded(EndedProcess? ended, ulong exceptStartKey = 0ul)
+    {
+        // The earlier ones ended before, so none of them is recent either.
+        if (ended is null || Stopwatch.GetElapsedTime(ended.EndedTimestamp) >= s_exitedParentGracePeriod)
+        {
+            return null;
+        }
+
+        EndedProcess? earlier = KeepRecentlyEnded(ended.Earlier, exceptStartKey);
+        return exceptStartKey != 0ul && ended.ProcessStartKey == exceptStartKey ? earlier : ended with { Earlier = earlier };
+    }
 
     private string? ResolveBulkSourceName(int processId, ulong processStartKey) =>
-        TryFindEndedProcess(processId, processStartKey, out EndedProcess ended)
+        TryFindEndedProcess(processId, processStartKey, out EndedProcess? ended)
             ? ended.Name
             : ResolveProcessName(processId);
 
@@ -3122,7 +3143,8 @@ public sealed partial class KernelTelemetryCollector
             processStartKey,
             _processesByInstanceKey.GetValueOrDefault(instanceKey)?.ImageName,
             endedAtUtc,
-            nowStamp);
+            nowStamp,
+            KeepRecentlyEnded(_endedProcesses.GetValueOrDefault(processId), exceptStartKey: processStartKey));
 
         if (_recentlyExitedTrackedPids.Count >= MaxTrackedProcesses)
         {

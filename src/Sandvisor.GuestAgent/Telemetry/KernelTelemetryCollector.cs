@@ -45,11 +45,13 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         ulong ProcessStartKey,
         long ExitedTimestamp);
 
-    private readonly record struct EndedProcess(
+    // Earlier is the tracked process that had the same ID before, as long as it can still have something to report.
+    private sealed record EndedProcess(
         ulong ProcessStartKey,
         string? Name,
         DateTimeOffset EndedAtUtc,
-        long EndedTimestamp);
+        long EndedTimestamp,
+        EndedProcess? Earlier);
 
     private readonly record struct ServiceClientAttribution(
         int ClientProcessId,
