@@ -18,6 +18,9 @@ internal sealed partial class ProcessTrustTable
     /// <summary>A full list counts as a failed check, because nothing more can be remembered about the process.</summary>
     private const int MaxForeignModulesPerProcess = 32;
 
+    /// <summary>The Windows library through which .NET programs and PowerShell use WMI.</summary>
+    internal const string WmiClientLibraryName = "WMINet_Utils.dll";
+
     internal enum ModuleCheck : byte
     {
         Pending,
@@ -35,12 +38,14 @@ internal sealed partial class ProcessTrustTable
     }
 
     /// <summary>
-    /// Only the system folders of Windows are left out. Users can write to some of the others, such as Temp.
+    /// Only the system folders of Windows are left out. Users can write to some of the others, such as Temp. A library
+    /// named like the one that Windows has for WMI is checked in a program folder too, because calls are judged by it.
     /// </summary>
     private static bool IsForeignModulePath(string normalizedPath) =>
         normalizedPath.Length > 0
         && !TrustDampingPolicy.IsProtectedWindowsSystemDirectory(normalizedPath)
-        && !TrustDampingPolicy.IsInProgramFiles(normalizedPath);
+        && (!TrustDampingPolicy.IsInProgramFiles(normalizedPath)
+            || normalizedPath.EndsWith(@"\" + WmiClientLibraryName, StringComparison.OrdinalIgnoreCase));
 
     private ForeignModule? RecordForeignModuleLocked(ProcessTrustRecord process, string normalizedPath)
     {

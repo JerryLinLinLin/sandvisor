@@ -89,9 +89,6 @@ internal sealed class DetectionEventAdapter
         LoadDriverPrivilegeMask | BackupPrivilegeMask | RestorePrivilegeMask | DebugPrivilegeMask;
     private const uint HighValuePrivilegeMask = TcbPrivilegeMask | HighValueAdministratorPrivilegeMask;
 
-    /// <summary>The Windows library through which .NET programs and PowerShell use WMI.</summary>
-    private const string WmiClientLibraryName = "WMINet_Utils.dll";
-
     private const uint ApiEventFlagHwbpContext = 0x0800u;
     private const double HostNetworkAttributionWindowMs = 3_000.0;
     private static readonly TimeSpan s_hookCoincidenceWindow = TimeSpan.FromMilliseconds(500);
@@ -2737,28 +2734,30 @@ internal sealed class DetectionEventAdapter
 
     /// <summary>
     /// Whether the Windows library for WMI made this call. It turns on every privilege that an administrator has
-    /// before each query. Any library can have its name, so a process that loaded one from outside the folders of
-    /// Windows and installed programs is not believed until that one is checked.
+    /// before each query. Any library can have its name, so a process that loaded one from outside the system folders
+    /// of Windows is not believed until that one is checked.
     /// </summary>
     private bool IsWmiClientLibraryCall(TelemetryApiEvent api) =>
-        api.CallerModule?.StartsWith(WmiClientLibraryName + "+", StringComparison.OrdinalIgnoreCase) == true
+        api.CallerModule?.StartsWith(ProcessTrustTable.WmiClientLibraryName + "+", StringComparison.OrdinalIgnoreCase) == true
         && _findProcessTrust?.Invoke(api.ProcessId, api.ProcessStartKey)
             is { ForeignModuleCheck: ProcessTrustTable.ModuleCheck.Passed };
 
     /// <summary>
     /// Whether PowerShell itself made this call. It turns on the debug privilege at every start with administrator
-    /// rights, before it runs any script, so this says nothing about the script.
+    /// rights, before it runs any script, so this says nothing about the script. PowerShell 7 can be installed in any
+    /// folder, and its program names pwsh.dll as its original file.
     /// </summary>
     private bool IsPowerShell(TelemetryApiEvent api) =>
         _findProcessTrust?.Invoke(api.ProcessId, api.ProcessStartKey) is { IsInjectedByOther: false } process
         && (IsShippedPowerShell(process.ImagePath)
             || (process is { SignatureValid: true, TrustTier: ImageSignatureTrustTier.MicrosoftApp }
+                && "pwsh.dll".Equals(process.OriginalFileName, StringComparison.OrdinalIgnoreCase)
                 && "pwsh.exe".Equals(Path.GetFileName(process.ImagePath), StringComparison.OrdinalIgnoreCase)));
 
     private static bool IsShippedPowerShell(string? imagePath) =>
-        TrustDampingPolicy.NormalizePath(imagePath) is { Length: > 2 } path
-        && path[2..] is @"\WINDOWS\SYSTEM32\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE"
-            or @"\WINDOWS\SYSWOW64\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE";
+        TrustDampingPolicy.NormalizePath(imagePath)
+            is @"C:\WINDOWS\SYSTEM32\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE"
+            or @"C:\WINDOWS\SYSWOW64\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE";
 
     private static bool IsSelfTargetedApiCall(TelemetryApiEvent api)
     {

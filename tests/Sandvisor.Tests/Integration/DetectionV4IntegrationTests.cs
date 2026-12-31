@@ -2980,15 +2980,25 @@ public sealed class DetectionV4IntegrationTests : IDisposable
 
         // Elevated PowerShell turns on SeDebugPrivilege by itself at startup, so this says nothing about a script.
         // Another program gets a small finding for it, also one with the same name. Many of them must not add up.
-        foreach ((string program, string[] expected) in new (string, string[])[]
+        foreach ((string program, string? originalName, string[] expected) in new (string, string?, string[])[]
         {
-            (GuestSession.PowerShellPath, []),
-            (@"C:\Users\u\Downloads\powershell.exe", [Only]),
-            (@"C:\Program Files\Contoso\monitor.exe", [Only]),
+            (GuestSession.PowerShellPath, null, []),
+            (@"D:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", null, [Only]),
+            (@"C:\Users\u\Downloads\powershell.exe", null, [Only]),
+            (@"C:\Program Files\PowerShell\7\pwsh.exe", "pwsh.dll", []),
+            (@"C:\Program Files\Contoso\pwsh.exe", "procdump", [Only]),
+            (@"C:\Program Files\Contoso\pwsh.exe", null, [Only]),
+            (@"C:\Program Files\Contoso\monitor.exe", null, [Only]),
         })
         {
-            using var elevated = new GuestSession(_tempRoot);
+            var trust = new ProcessTrustTable();
+            using var elevated = new GuestSession(_tempRoot, trust);
             elevated.Start(Pid, program, Path.GetFileName(program));
+            if (originalName is not null)
+            {
+                Verify(trust, Pid, program, "Microsoft Corporation", originalFileName: originalName, tier: ImageSignatureTrustTier.MicrosoftApp);
+            }
+
             for (int i = 0; i < 40; i++)
             {
                 elevated.Api(Pid, "Process", "NtAdjustPrivilegesToken", $"{FirstIsDebug}, enabledPrivs=0x00100000");
@@ -3005,7 +3015,9 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         (string Caller, string Arguments, string? Library, string Expected)[] requests =
         [
             ("WMINet_Utils.dll+0x4547", AllAtOnce, null, Mixed),
+            ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WMINet_Utils.dll", Mixed),
             ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Users\u\Downloads\WMINet_Utils.dll", Heavy),
+            ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Program Files\Contoso\WMINet_Utils.dll", Heavy),
             ("WMINet_Utils.dll+0x4547", $"{FirstIsDebug}, enabledPrivs=0x00100400", null, Heavy),
             ("tool.exe+0x4547", AllAtOnce, null, Heavy),
         ];
@@ -4773,7 +4785,9 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         int pid,
         string path,
         string? signerOrg,
-        PeInstallerRuntimeMarker marker = PeInstallerRuntimeMarker.None)
+        PeInstallerRuntimeMarker marker = PeInstallerRuntimeMarker.None,
+        string? originalFileName = null,
+        ImageSignatureTrustTier tier = ImageSignatureTrustTier.TrustedVendor)
     {
         string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path)));
         _ = trust.RecordGuestImageSignature(
@@ -4796,7 +4810,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                 OriginalFileName: null,
                 ObservedAtUtc: DateTimeOffset.UtcNow),
             new HostAuthenticodeVerificationResult(
-                signerOrg is null ? ImageSignatureTrustTier.Unsigned : ImageSignatureTrustTier.TrustedVendor,
+                signerOrg is null ? ImageSignatureTrustTier.Unsigned : tier,
                 SignatureValid: signerOrg is not null,
                 HasValidTimestamp: signerOrg is not null,
                 TimestampUtc: null,
@@ -4809,7 +4823,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                 DigestAlgorithmOid: null,
                 OmahaTagExempted: false,
                 HostAuthenticodeAnomalies.None,
-                Marker: marker));
+                Marker: marker,
+                VersionOriginalFileName: originalFileName));
     }
 
     [Fact]
