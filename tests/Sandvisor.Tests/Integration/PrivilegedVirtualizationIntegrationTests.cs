@@ -2173,7 +2173,7 @@ public sealed class PrivilegedVirtualizationIntegrationTests : IAsyncDisposable
                 {
                     try
                     {
-                        await hcsManager.TerminateVmAsync(activeVm, cancellationToken: ct);
+                        await hcsManager.TerminateVmAsync(activeVm, activeVmId, ct);
                     }
                     catch (HcsOperationException)
                     {

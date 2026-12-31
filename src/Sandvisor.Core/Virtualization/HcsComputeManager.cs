@@ -67,8 +67,10 @@ public sealed class HcsComputeManager
     private const uint DefaultVideoVerticalResolution = 1080;
 
     // Windows usually needs about a second to end a virtual machine, and needed half a minute on a busy PC. Now and
-    // then it never answers.
-    private static readonly TimeSpan s_terminateTimeout = TimeSpan.FromSeconds(45);
+    // then it never does. A stop has to answer before the 60 seconds are over that the command line waits.
+    private static readonly TimeSpan s_terminateTimeout = TimeSpan.FromSeconds(35);
+    private static readonly TimeSpan s_leftoverVmFirstRetryDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_leftoverVmMaxRetryDelay = TimeSpan.FromMinutes(10);
 
     private static readonly SchemaVersion s_hcsSchemaVersion = new(2, 5);
     private static readonly string[] s_defaultPropertyTypes = ["Memory"];
@@ -76,6 +78,7 @@ public sealed class HcsComputeManager
 
     private readonly ConcurrentDictionary<string, VmDeviceAttachmentState> _vmStates =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Task> _leftoverVms = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _ownerName;
     private readonly IDiagnosticSink? _diagnosticSink;
 
@@ -496,21 +499,54 @@ public sealed class HcsComputeManager
         }
     }
 
+    /// <summary>
+    /// Ends a virtual machine. When Windows does not do it in time, this throws and keeps trying in the background:
+    /// the caller usually forgets the machine then, and it would use its memory until the service starts again.
+    /// </summary>
     public async Task TerminateVmAsync(
         SafeHcsSystemHandle computeSystem,
-        string? computeSystemId = null,
+        string computeSystemId,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(computeSystem);
+        ArgumentException.ThrowIfNullOrWhiteSpace(computeSystemId);
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(s_terminateTimeout);
         try
         {
-            await ComputeCore.TerminateComputeSystemAsync(
-                computeSystem,
-                optionsJson: null,
-                timeoutCts.Token).ConfigureAwait(false);
+            await TerminateVmOnceAsync(computeSystem, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HcsOperationException or OperationCanceledException)
+        {
+            _ = _leftoverVms.GetOrAdd(
+                computeSystemId,
+                static (id, manager) => Task.Run(() => manager.EndLeftoverVmAsync(id)),
+                this);
+            throw;
+        }
+        finally
+        {
+            _vmStates.TryRemove(computeSystemId, out _);
+        }
+    }
+
+    /// <summary>
+    /// Completes when a virtual machine that <see cref="TerminateVmAsync"/> could not end has ended.
+    /// </summary>
+    public Task WaitForLeftoverVmAsync(string computeSystemId)
+    {
+        return _leftoverVms.TryGetValue(computeSystemId, out Task? ending) ? ending : Task.CompletedTask;
+    }
+
+    private static async Task TerminateVmOnceAsync(SafeHcsSystemHandle computeSystem, CancellationToken cancellationToken)
+    {
+        try
+        {
+            // The limit has to cover the native call as well, which could block before there is anything to wait for.
+            await Task.Run(
+                    () => ComputeCore.TerminateComputeSystemAsync(computeSystem, optionsJson: null, CancellationToken.None),
+                    CancellationToken.None)
+                .WaitAsync(s_terminateTimeout, cancellationToken)
+                .ConfigureAwait(false);
         }
         catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
             or ComputeCore.HcsErrorTerminated
@@ -518,20 +554,46 @@ public sealed class HcsComputeManager
         {
             // Compute system already terminated.
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (TimeoutException)
         {
             throw new HcsOperationException(
                 nameof(ComputeCore.TerminateComputeSystemAsync),
                 ComputeCore.HcsErrorOperationTimeout,
                 resultDocument: null);
         }
-        finally
+    }
+
+    private async Task EndLeftoverVmAsync(string computeSystemId)
+    {
+        for (TimeSpan delay = s_leftoverVmFirstRetryDelay; ; delay = delay < s_leftoverVmMaxRetryDelay ? delay * 2 : delay)
         {
-            if (!string.IsNullOrWhiteSpace(computeSystemId))
+            await Task.Delay(delay).ConfigureAwait(false);
+            try
             {
-                _vmStates.TryRemove(computeSystemId, out _);
+                SafeHcsSystemHandle handle = OpenVm(computeSystemId);
+                try
+                {
+                    await TerminateVmOnceAsync(handle, CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _ = Task.Run(handle.Dispose);
+                }
+
+                break;
+            }
+            catch (HcsOperationException ex) when (ex.HResult == ComputeCore.HcsErrorSystemNotFound)
+            {
+                break;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _diagnosticSink?.LogWarning("HcsComputeManager", $"VM '{computeSystemId}' still did not end.", ex);
             }
         }
+
+        _leftoverVms.TryRemove(computeSystemId, out _);
+        _diagnosticSink?.LogWarning("HcsComputeManager", $"VM '{computeSystemId}' ended late.");
     }
 
     [SuppressMessage(

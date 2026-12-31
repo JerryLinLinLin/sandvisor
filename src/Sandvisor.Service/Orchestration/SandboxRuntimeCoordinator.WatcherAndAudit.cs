@@ -522,16 +522,18 @@ internal sealed partial class SandboxRuntimeCoordinator
             ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
     }
 
-    private void RecordSandboxStopFailedActivity(ActiveSandboxSession session, string message)
+    private void RecordSandboxStopFailedActivity(ActiveSandboxSession session)
     {
         _activityLog?.Record(
             session.IsTemplateMaintenance ? ActivityCategory.Template : ActivityCategory.Sandbox,
             ActivitySeverity.Error,
             SandvisorLocalizer.Format("Activity.SandboxStopFailed", session.Name),
-            message,
+            SandvisorLocalizer.Format("ServiceErr.SandboxStillUsesMemory", session.Name),
             session.SandboxId,
             titleKey: "Activity.SandboxStopFailed",
             titleArgs: [session.Name],
+            detailKey: "ServiceErr.SandboxStillUsesMemory",
+            detailArgs: [session.Name],
             diagnosticTrace: $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}",
             ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
     }
@@ -1422,11 +1424,18 @@ internal sealed partial class SandboxRuntimeCoordinator
             deferFinalReport: true,
             clearRuntimeState: true).ConfigureAwait(false);
 
-        if (!preserveEphemeralArtifacts)
+        if (preserveEphemeralArtifacts)
         {
-            return;
+            await PreserveForensicHoldArtifactsBestEffortAsync(session, existingHoldDir, emergencyVmrsPath)
+                .ConfigureAwait(false);
         }
+    }
 
+    private async Task PreserveForensicHoldArtifactsBestEffortAsync(
+        ActiveSandboxSession session,
+        string? existingHoldDir,
+        string? emergencyVmrsPath)
+    {
         try
         {
             string holdDir = !string.IsNullOrWhiteSpace(existingHoldDir) && Directory.Exists(existingHoldDir)
@@ -2196,7 +2205,7 @@ internal sealed partial class SandboxRuntimeCoordinator
     [LoggerMessage(
         EventId = 2069,
         Level = LogLevel.Error,
-        Message = "VM {ComputeSystemId} of sandbox {SandboxId} did not end and still uses memory; trying again later.")]
+        Message = "VM {ComputeSystemId} of sandbox {SandboxId} did not end and still uses memory; trying again in the background.")]
     private static partial void LogVmDidNotEnd(
         ILogger logger,
         string computeSystemId,

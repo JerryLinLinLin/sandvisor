@@ -2401,6 +2401,23 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
 
             Orchestrator.RuntimeCoordinator.ReleaseVmAdmission("eph-mem-1");
             Assert.Equal(0, Orchestrator.RuntimeCoordinator.ActiveVmAdmissionCount);
+
+            // While the last virtual machine of a sandbox still runs, it cannot start again, and its memory counts.
+            bool TryReserve(string sandboxId, out string? error) => Orchestrator.RuntimeCoordinator.TryReserveVmAdmission(
+                sandboxId,
+                currentSid,
+                isAdminCaller: true,
+                isTemplateMaintenance: false,
+                new ResourceQuotaSettings(ProcessorCount: 2, MemoryLimitMb: 4096, AllowMemoryOvercommit: false),
+                out error);
+            Assert.True(TryReserve("sbx-leftover", out _));
+            Orchestrator.RuntimeCoordinator.HoldVmAdmissionForLeftoverVm("sbx-leftover", "Contoso");
+            Assert.False(TryReserve("sbx-leftover", out string? leftoverError));
+            Assert.Contains("Contoso", leftoverError, StringComparison.Ordinal);
+            Assert.False(TryReserve("sbx-other", out _));
+            Orchestrator.RuntimeCoordinator.ReleaseVmAdmission("sbx-leftover");
+            Assert.True(TryReserve("sbx-leftover", out _));
+            Orchestrator.RuntimeCoordinator.ReleaseVmAdmission("sbx-leftover");
         }
         finally
         {
