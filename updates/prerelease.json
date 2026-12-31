@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
   "channel": "prerelease",
-  "version": "1.8.0-rc.2",
-  "publishedAtUtc": "2026-12-29T18:32:06Z",
+  "version": "1.8.0-rc.3",
+  "publishedAtUtc": "2026-12-31T20:52:51Z",
   "minWindowsBuild": 22000,
   "minimumSupportedBaseImageFormatVersion": 2,
   "minimumSupportedTemplateEnvironmentVersion": 2,
   "asset": {
-    "fileName": "Sandvisor-Setup-1.8.0-rc.2-win-x64.exe",
-    "sizeBytes": 88086464,
-    "sha256": "1a5902e4336ba44908aa26ea29f10a5db6df621611f44ae95160d96a2aac4833"
+    "fileName": "Sandvisor-Setup-1.8.0-rc.3-win-x64.exe",
+    "sizeBytes": 41123264,
+    "sha256": "1e08848dbab8df8b5bc47b842807cffcfcd903745733e43c845967d99ea3eb89"
   },
-  "releaseNotes": "### Added\n\n- Added right-click context menus across Home, Sandboxes, Snapshots, Templates, Base Images, Activity, and Behavior Inspector, unified with consistent icons and Light and Dark theme styling (#141).\n\n### Changed\n\n- Redesigned the sandbox Status tab with live CPU, memory, network, and disk sparklines for running sandboxes and a storage breakdown bar when stopped or hibernated (#140).\n- Updated the Apps page header with a concise subtitle and compact `+ Add app` button matching the layout of Templates and Base Images (#139).\n\n### Performance\n\n- Reduced Behavior Inspector Overview loading and switching times by up to 5× when listing many sandboxes (#143).\n\n### Fixed\n\n- Fixed phantom full-width sandbox borders and floating Windows 11 Snap or Drag Tray overlays when dragging seamless windows while preserving native edge snapping and `Win+Arrow` shortcuts (#138).\n- Fixed white flashes and stutter during page transitions across Home, Apps, Sandboxes, and Behavior Inspector, and ensured the initial Overview loading skeleton displays reliably (#143).\n\n**Full Changelog**: https://github.com/JerryLinLinLin/sandvisor/compare/v1.8.0-rc.1...v1.8.0-rc.2"
+  "releaseNotes": "## What's Changed\n* feat(app,ui): replace premature Add App clone banner with Proposal B template blocking dialog by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/144\n* perf(app,ui): eliminate Behavior Inspector and raw-data list scroll, resize, and report tab lag by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/145\n* feat(app,ui): simplify Inspector overview cards, add status/score filters, and reset detail tab per sandbox by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/146\n* feat(detection,hook,service,core): overhaul behavioral detection, independent AOT Authenticode trust, multi-axis scoring, and balanced AI reports by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/147\n* feat(detection): Detection v4 next-gen pipeline (ETW/hooks, 544-rule 4-locale engine, Native AOT static analyzer, Julius v4 & Dual-Zone AI) by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/148\n* perf(setup,sfx,ci): reduce standalone installer size via Native AOT flags and solid LZMA2 SFX by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/149\n* docs(readme): add localized WinGet download badges and Installation section by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/150\n* feat(networking): add unified per-user host network proxy support by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/151\n* feat(detection,inspector): unify detections, fix FPs, add LLM live decisions, and refactor Inspector overlay UX by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/152\n* feat(inspector): rename and move Behavior Detections tab to first position by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/153\n* feat(detection): reduce false alarms and weigh signatures without losing detection by @JerryLinLinLin in https://github.com/JerryLinLinLin/sandvisor/pull/154\n\n\n**Full Changelog**: https://github.com/JerryLinLinLin/sandvisor/compare/v1.8.0-rc.2...v1.8.0-rc.3"
 }
