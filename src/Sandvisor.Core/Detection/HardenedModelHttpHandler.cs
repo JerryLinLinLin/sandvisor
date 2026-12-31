@@ -5,6 +5,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text.RegularExpressions;
+using Sandvisor.Core.Networking;
 
 namespace Sandvisor.Core.Detection;
 
@@ -156,80 +157,20 @@ public static partial class HardenedModelHttpHandler
         normalizedUri = parsed;
     }
 
-    public static Uri? ValidateProxyUri(string? proxyUrl, bool allowPrivateLanGateway)
-    {
-        if (string.IsNullOrWhiteSpace(proxyUrl))
-        {
-            return null;
-        }
-
-        string trimmed = proxyUrl.Trim();
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? parsed))
-        {
-            throw new ArgumentException("Model proxy URL must be a valid absolute URI.", nameof(proxyUrl));
-        }
-
-        if (!string.IsNullOrEmpty(parsed.UserInfo))
-        {
-            throw new ArgumentException("Model proxy URL must not embed credentials.", nameof(proxyUrl));
-        }
-
-        if (!string.IsNullOrEmpty(parsed.Query) || !string.IsNullOrEmpty(parsed.Fragment))
-        {
-            throw new ArgumentException("Model proxy URL must not contain query parameters or fragments.", nameof(proxyUrl));
-        }
-
-        string scheme = parsed.Scheme.ToLowerInvariant();
-        if (scheme is not ("http" or "https" or "socks5" or "socks5h"))
-        {
-            throw new ArgumentException(
-                "Model proxy URL must use http, https, socks5, or socks5h.",
-                nameof(proxyUrl));
-        }
-
-        string host = parsed.DnsSafeHost;
-        if (string.IsNullOrWhiteSpace(host))
-        {
-            throw new ArgumentException("Model proxy URL is missing a valid host.", nameof(proxyUrl));
-        }
-
-        if (IPAddress.TryParse(host, out IPAddress? literalAddress))
-        {
-            if (IsAlwaysForbiddenIp(literalAddress))
-            {
-                throw new InvalidOperationException($"Model proxy IP address '{literalAddress}' is not permitted.");
-            }
-
-            IPAddress unwrapped = UnwrapAddress(literalAddress);
-            if (IsAlwaysForbiddenIp(unwrapped))
-            {
-                throw new InvalidOperationException($"Model proxy IP address '{unwrapped}' is not permitted.");
-            }
-
-            bool isAllowedProxyIp = IPAddress.IsLoopback(unwrapped)
-                || IsPublicUnicastIp(unwrapped)
-                || (allowPrivateLanGateway && IsPrivateLanIp(unwrapped));
-            if (!isAllowedProxyIp)
-            {
-                if (IsPrivateLanIp(unwrapped) && !allowPrivateLanGateway)
-                {
-                    throw new InvalidOperationException(
-                        "Non-loopback private LAN proxy endpoints require administrator authorization.");
-                }
-
-                throw new InvalidOperationException($"Model proxy IP address '{unwrapped}' is outside permitted ranges.");
-            }
-        }
-
-        return parsed;
-    }
+    public static Uri? ValidateProxyUri(string? proxyUrl, bool allowPrivateLanGateway) =>
+        HostProxyPolicy.ValidateCustomProxyUri(proxyUrl, allowPrivateLanGateway);
 
     public static SocketsHttpHandler CreateHandler(HardenedModelHttpOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
 
+        // Strictly restrict proxy routing to HTTPS CloudPublic model endpoints so LoopbackLocal,
+        // PrivateLanGateway, and any plaintext HTTP endpoint always connect direct (preventing
+        // plaintext DPAPI API-key exfiltration or LAN SSRF via user-writable HKCU proxies).
+        bool isTargetHttps = string.Equals(options.BaseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         bool useProxy = options.ExplicitProxyUri is not null
-            && options.EndpointClass != ModelEndpointClass.LoopbackLocal;
+            && options.EndpointClass == ModelEndpointClass.CloudPublic
+            && isTargetHttps;
 
         var handler = new SocketsHttpHandler
         {
@@ -321,7 +262,8 @@ public static partial class HardenedModelHttpHandler
         ModelEndpointClass endpointClass,
         bool isProxyConnection,
         bool allowPrivateLanGateway,
-        bool isHttps = true)
+        bool isHttps = true,
+        bool allowBenchmarkingFakeIp = false)
     {
         ArgumentNullException.ThrowIfNull(rawAddresses);
 
@@ -330,18 +272,41 @@ public static partial class HardenedModelHttpHandler
             throw new InvalidOperationException("DNS resolution returned no IP addresses for model endpoint.");
         }
 
+        bool canAcceptBenchmarkingFakeIp = allowBenchmarkingFakeIp
+            && !isProxyConnection
+            && endpointClass == ModelEndpointClass.CloudPublic
+            && isHttps;
+
+        bool hasIpv4BenchmarkingFakeIp = false;
+        if (canAcceptBenchmarkingFakeIp)
+        {
+            for (int i = 0; i < rawAddresses.Length; i++)
+            {
+                IPAddress candidate = rawAddresses[i];
+                if (!candidate.IsIPv4MappedToIPv6 && IsBenchmarkingFakeIp(candidate))
+                {
+                    hasIpv4BenchmarkingFakeIp = true;
+                    break;
+                }
+            }
+        }
+
         var validated = new List<IPAddress>(rawAddresses.Length);
         for (int i = 0; i < rawAddresses.Length; i++)
         {
             IPAddress raw = rawAddresses[i];
-            if (IsAlwaysForbiddenIp(raw))
+            bool isAllowedFakeIp = canAcceptBenchmarkingFakeIp
+                && !raw.IsIPv4MappedToIPv6
+                && IsBenchmarkingFakeIp(raw);
+
+            if (!isAllowedFakeIp && IsAlwaysForbiddenIp(raw))
             {
                 throw new InvalidOperationException(
                     $"Blocked model connection to forbidden IP address '{raw}'.");
             }
 
             IPAddress unwrapped = UnwrapAddress(raw);
-            if (IsAlwaysForbiddenIp(unwrapped))
+            if (!isAllowedFakeIp && IsAlwaysForbiddenIp(unwrapped))
             {
                 throw new InvalidOperationException(
                     $"Blocked model connection to forbidden IP address '{unwrapped}'.");
@@ -372,8 +337,26 @@ public static partial class HardenedModelHttpHandler
                         break;
 
                     case ModelEndpointClass.CloudPublic:
+                        if (isAllowedFakeIp)
+                        {
+                            // Host TUN/Fake-IP proxy (e.g., Clash/Mihomo/sing-box 198.18.0.0/15)
+                            // on a domain-based HTTPS endpoint protected by strict TLS cert validation.
+                            break;
+                        }
+
                         if (!IsPublicUnicastIp(unwrapped))
                         {
+                            // Dual-stack TUN/Fake-IP configurations often return an IPv4 198.18.x.x A record
+                            // alongside a companion IPv6 ULA (fc00::/7) Fake-IP AAAA record. Skip the IPv6 ULA
+                            // record cleanly when a validated IPv4 Fake-IP is present, while continuing to block
+                            // all private IPv4 and standalone ULA addresses.
+                            if (hasIpv4BenchmarkingFakeIp
+                                && unwrapped.AddressFamily == AddressFamily.InterNetworkV6
+                                && IsPrivateLanIp(unwrapped))
+                            {
+                                continue;
+                            }
+
                             throw new InvalidOperationException(
                                 $"Blocked cloud model connection to non-public address '{unwrapped}'.");
                         }
@@ -399,7 +382,25 @@ public static partial class HardenedModelHttpHandler
             validated.Add(unwrapped);
         }
 
+        if (validated.Count == 0)
+        {
+            throw new InvalidOperationException("DNS resolution returned no permitted IP addresses for model endpoint.");
+        }
+
         return validated.ToArray();
+    }
+
+    public static bool IsBenchmarkingFakeIp(IPAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+
+        if (address.IsIPv4MappedToIPv6 || address.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        Span<byte> b = stackalloc byte[4];
+        return address.TryWriteBytes(b, out _) && b[0] == 198 && (b[1] & 0xFE) == 18;
     }
 
     public static IPAddress UnwrapAddress(IPAddress address)
@@ -655,28 +656,21 @@ public static partial class HardenedModelHttpHandler
     {
         string connectHost = context.DnsEndPoint.Host;
         int connectPort = context.DnsEndPoint.Port;
+        bool isTargetHttps = string.Equals(options.BaseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         bool useProxy = options.ExplicitProxyUri is not null
-            && options.EndpointClass != ModelEndpointClass.LoopbackLocal;
+            && options.EndpointClass == ModelEndpointClass.CloudPublic
+            && isTargetHttps;
         bool isProxyConnection = useProxy && MatchesProxyEndPoint(context.DnsEndPoint, options.ExplicitProxyUri!);
 
-        bool isTargetHttps = string.Equals(options.BaseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
-
-        // When dialing through an explicit proxy, strictly resolve and validate the target model host
-        // BEFORE opening any socket to the proxy so a proxy cannot be used as an SSRF pivot.
-        if (isProxyConnection)
-        {
-            string modelTargetHost = options.BaseUri.DnsSafeHost;
-            IPAddress[] targetRawAddresses = await ResolveHostAddressesAsync(
-                modelTargetHost,
-                options.DnsResolverOverride,
-                cancellationToken).ConfigureAwait(false);
-            _ = ValidateResolvedAddresses(
-                targetRawAddresses,
-                options.EndpointClass,
-                isProxyConnection: false,
-                allowPrivateLanGateway: options.AllowPrivateLanGateway,
-                isHttps: isTargetHttps);
-        }
+        // When dialing an HTTPS CloudPublic domain through an HTTP CONNECT or SOCKS5 proxy,
+        // delegate target domain DNS resolution to the proxy (essential in DNS-poisoned, Fake-IP,
+        // or proxy-only networks). Literal forbidden/private/loopback target IPs and non-HTTPS
+        // schemes were already rejected in ValidateAndClassifyBaseUrl, TLS certificate validation
+        // protects the upstream server identity, and the proxy host IP itself is validated below.
+        bool allowBenchmarkingFakeIp = !isProxyConnection
+            && options.EndpointClass == ModelEndpointClass.CloudPublic
+            && isTargetHttps
+            && !IPAddress.TryParse(connectHost.Trim('[', ']'), out _);
 
         IPAddress[] rawAddresses = await ResolveHostAddressesAsync(
             connectHost,
@@ -688,7 +682,8 @@ public static partial class HardenedModelHttpHandler
             options.EndpointClass,
             isProxyConnection,
             isProxyConnection ? options.AllowPrivateLanProxy : options.AllowPrivateLanGateway,
-            isHttps: isProxyConnection || isTargetHttps);
+            isHttps: isProxyConnection || isTargetHttps,
+            allowBenchmarkingFakeIp: allowBenchmarkingFakeIp);
 
         Exception? lastConnectException = null;
         for (int i = 0; i < validatedAddresses.Length; i++)

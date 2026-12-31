@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 
 namespace Sandvisor.Core.Software;
@@ -47,11 +48,13 @@ public sealed class CatalogFeedClient
     private readonly string _catalogBaseUrl;
     private readonly string _cacheDirectory;
     private readonly bool _allowInsecureLoopbackForTesting;
+    private readonly Func<HostProxySettingsSnapshot>? _proxySettingsProvider;
 
     public CatalogFeedClient(
         string? catalogBaseUrl = null,
         string? cacheDirectory = null,
-        bool allowInsecureLoopbackForTesting = false)
+        bool allowInsecureLoopbackForTesting = false,
+        Func<HostProxySettingsSnapshot>? proxySettingsProvider = null)
     {
         _catalogBaseUrl = EnsureTrailingSlash(
             string.IsNullOrWhiteSpace(catalogBaseUrl) ? DefaultCatalogBaseUrl : catalogBaseUrl.Trim());
@@ -59,6 +62,7 @@ public sealed class CatalogFeedClient
             ? GetDefaultUserCacheDirectory()
             : Path.GetFullPath(cacheDirectory);
         _allowInsecureLoopbackForTesting = allowInsecureLoopbackForTesting;
+        _proxySettingsProvider = proxySettingsProvider;
     }
 
     public string CacheDirectory => _cacheDirectory;
@@ -610,17 +614,17 @@ public sealed class CatalogFeedClient
         VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
     };
 
-    private static HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
+    private HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
     {
         var handler = new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
-            UseProxy = true,
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             },
         };
+        SandvisorHostWebProxy.ConfigureUserProxy(handler, _proxySettingsProvider);
 
         var client = new HttpClient(handler, disposeHandler: true)
         {

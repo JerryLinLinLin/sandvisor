@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Skills;
 
@@ -48,7 +49,9 @@ internal sealed class CliRuntimeEnvironment
         Stream? rawStdout = null,
         Stream? rawStderr = null,
         bool? isInputRedirectedOverride = null,
-        string? appDataDirectory = null)
+        string? appDataDirectory = null,
+        Func<HostProxySettingsSnapshot>? getHostProxySettings = null,
+        Action<HostProxySettingsSnapshot>? writeHostProxySettings = null)
     {
         bool hasInjectedWriters = stdout is not null || stderr is not null || stdin is not null
             || rawStdout is not null || rawStderr is not null || rawStdin is not null;
@@ -86,6 +89,21 @@ internal sealed class CliRuntimeEnvironment
         WriteShellUiLanguage = writeShellUiLanguage ?? (static lang => ShellLanguageRegistryHelper.WriteConfiguredLanguage(lang));
         UpdaterLocalCacheDirectory = updaterLocalCacheDirectory;
         IsSignedBuildOverride = isSignedBuildOverride;
+        string? isolatedProxyMirrorPath = hasCustomUserProfile
+            ? Path.Combine(UserProfileDirectory, "AppData", "Local", "Sandvisor", HostProxyLocalStore.FileName)
+            : null;
+        GetHostProxySettings = getHostProxySettings
+            ?? (isolatedProxyMirrorPath is not null
+                ? () => HostProxyLocalStore.ReadFromPath(isolatedProxyMirrorPath)
+                : hasInjectedWriters
+                    ? static () => HostProxySettingsSnapshot.SystemDefault
+                    : HostProxyLocalStore.ReadCurrent);
+        WriteHostProxySettings = writeHostProxySettings
+            ?? (isolatedProxyMirrorPath is not null
+                ? snapshot => HostProxyLocalStore.WriteToPath(isolatedProxyMirrorPath, snapshot)
+                : hasInjectedWriters
+                    ? static _ => { }
+                    : HostProxyLocalStore.WriteCurrent);
     }
 
     public string PipeName { get; }
@@ -129,6 +147,10 @@ internal sealed class CliRuntimeEnvironment
     public CliDesktopActivator? DesktopActivator { get; }
 
     public Action<string> WriteShellUiLanguage { get; }
+
+    public Func<HostProxySettingsSnapshot> GetHostProxySettings { get; }
+
+    public Action<HostProxySettingsSnapshot> WriteHostProxySettings { get; }
 
     public string? UpdaterLocalCacheDirectory { get; }
 

@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Sandvisor.App.Localization;
@@ -101,6 +102,17 @@ public sealed partial class SettingsView : UserControl
             {
                 vm.DataRootPath = localPath;
             }
+        }
+    }
+
+    private void OnNetworkProxyUrlKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter
+            && DataContext is SettingsViewModel vm
+            && vm.CanSaveCustomHostProxy)
+        {
+            vm.SaveCustomHostProxyCommand.Execute(null);
+            e.Handled = true;
         }
     }
 }

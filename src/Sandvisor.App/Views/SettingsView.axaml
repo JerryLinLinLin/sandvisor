@@ -259,6 +259,70 @@
                                   IsChecked="{Binding KeepSandboxWindowsInBackground}" />
                   </Grid>
                 </Border>
+
+                <!-- Network Proxy (Per-user, Default System) -->
+                <Border x:Name="NetworkProxySettingsRow"
+                        Classes="PropRow"
+                        IsVisible="{Binding Search.ShowNetworkProxy}">
+                  <StackPanel Spacing="10">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,12,0">
+                        <TextBlock Classes="PropKey"
+                                   Text="{Binding SettingsNetworkProxyLabel, Source={x:Static loc:Loc.Instance}}"
+                                   VerticalAlignment="Center" />
+                        <controls:InfoTip x:Name="NetworkProxyInfoTip"
+                                          Tip="{Binding TipSettingsNetworkProxy, Source={x:Static loc:Loc.Instance}}" />
+                      </StackPanel>
+                      <Border Grid.Column="1" Classes="SegTrack" VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" Spacing="2">
+                          <Button x:Name="NetworkProxySystemButton"
+                                  Classes="SegBtn"
+                                  Classes.Active="{Binding IsHostProxySystem}"
+                                  Command="{Binding SetHostProxySystemCommand}"
+                                  Content="{Binding SettingsNetworkProxySystem, Source={x:Static loc:Loc.Instance}}" />
+                          <Button x:Name="NetworkProxyCustomButton"
+                                  Classes="SegBtn"
+                                  Classes.Active="{Binding IsHostProxyCustom}"
+                                  Command="{Binding SetHostProxyCustomCommand}"
+                                  Content="{Binding SettingsNetworkProxyCustom, Source={x:Static loc:Loc.Instance}}" />
+                          <Button x:Name="NetworkProxyDirectButton"
+                                  Classes="SegBtn"
+                                  Classes.Active="{Binding IsHostProxyDirect}"
+                                  Command="{Binding SetHostProxyDirectCommand}"
+                                  Content="{Binding SettingsNetworkProxyDirect, Source={x:Static loc:Loc.Instance}}" />
+                        </StackPanel>
+                      </Border>
+                    </Grid>
+
+                    <!-- Inline Custom Proxy Address Input (visible only when Custom is selected) -->
+                    <StackPanel x:Name="NetworkProxyCustomInputPanel"
+                                IsVisible="{Binding IsHostProxyCustom}"
+                                Spacing="5">
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <TextBox x:Name="NetworkProxyUrlTextBox"
+                                 Grid.Column="0"
+                                 Classes="Field"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 PlaceholderText="{Binding SettingsNetworkProxyUrlPlaceholder, Source={x:Static loc:Loc.Instance}}"
+                                 Text="{Binding HostCustomProxyUrl}"
+                                 KeyDown="OnNetworkProxyUrlKeyDown" />
+                        <Button x:Name="NetworkProxySaveButton"
+                                Grid.Column="1"
+                                Classes="BtnSecondary Compact"
+                                Height="29"
+                                IsEnabled="{Binding CanSaveCustomHostProxy}"
+                                Command="{Binding SaveCustomHostProxyCommand}"
+                                Content="{Binding SettingsNetworkProxySaveButton, Source={x:Static loc:Loc.Instance}}" />
+                      </Grid>
+                      <TextBlock x:Name="NetworkProxyErrorText"
+                                 IsVisible="{Binding HasHostProxyError}"
+                                 Text="{Binding HostProxyErrorMessage}"
+                                 FontSize="11.5"
+                                 Foreground="{DynamicResource DangerBrush}"
+                                 TextWrapping="Wrap" />
+                    </StackPanel>
+                  </StackPanel>
+                </Border>
               </StackPanel>
             </Border>
 

@@ -11,6 +11,7 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Updates;
@@ -224,6 +225,7 @@ internal sealed partial class TrayDaemonHost
         bool hostEnvironmentReady = true,
         IReadOnlyList<HostGpuDeviceInfo>? hostGpus = null)
     {
+        bool shouldSyncProxyMirror = false;
         lock (_flyoutStateLock)
         {
             _hasServiceSnapshot = true;
@@ -234,6 +236,7 @@ internal sealed partial class TrayDaemonHost
                 if (state is not null)
                 {
                     _lastKnownState = state;
+                    shouldSyncProxyMirror = true;
                 }
 
                 _lastKnownRunningSandboxes = running ?? [];
@@ -247,6 +250,37 @@ internal sealed partial class TrayDaemonHost
             {
                 _lastKnownRunningSandboxes = [];
                 _lastKnownStandbyStatus = null;
+            }
+        }
+
+        if (shouldSyncProxyMirror)
+        {
+            SyncLatestHostProxyMirrorSerialized();
+        }
+    }
+
+    private void SyncLatestHostProxyMirrorSerialized()
+    {
+        lock (_proxyMirrorWriteLock)
+        {
+            HostProxySettingsSnapshot? desired;
+            lock (_flyoutStateLock)
+            {
+                desired = _lastKnownState is { } state
+                    ? new HostProxySettingsSnapshot(
+                        state.Settings.HostProxyMode,
+                        state.Settings.HostCustomProxyUrl)
+                    : null;
+            }
+
+            if (desired is null || _lastMirroredHostProxy == desired)
+            {
+                return;
+            }
+
+            if (HostProxyLocalStore.TryWriteCurrent(desired))
+            {
+                _lastMirroredHostProxy = desired;
             }
         }
     }

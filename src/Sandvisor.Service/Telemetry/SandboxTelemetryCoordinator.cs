@@ -15,6 +15,7 @@ using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Service.Detection;
+using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -164,7 +165,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         RulePackManager? rulePackManager = null,
         ModelVaultStore? modelVaultStore = null,
         ModelProtocolClients? modelProtocolClients = null,
-        NeroReportEngine? neroReportEngine = null)
+        NeroReportEngine? neroReportEngine = null,
+        ServiceHostProxyResolver? hostProxyResolver = null)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(guestControlClient);
@@ -178,8 +180,9 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         _logger = logger ?? NullLogger.Instance;
         _openOfflineVolumeAsync = openOfflineVolumeAsync ?? AttachVhdxReadOnlyAsync;
         _isEffectiveAdmin = isEffectiveAdmin;
+        _hostProxyResolver = hostProxyResolver;
         _modelProtocolClients = modelProtocolClients ?? new ModelProtocolClients();
-        _modelVaultStore = modelVaultStore ?? new ModelVaultStore(configStore.DataRootPath, _modelProtocolClients, _logger);
+        _modelVaultStore = modelVaultStore ?? new ModelVaultStore(configStore.DataRootPath, _modelProtocolClients, _logger, hostProxyResolver: hostProxyResolver);
         _rulePackManager = rulePackManager ?? new RulePackManager(configStore.DataRootPath, _logger);
         _neroReportEngine = neroReportEngine ?? new NeroReportEngine(_modelProtocolClients);
         _idleEvictionTimer = new Timer(

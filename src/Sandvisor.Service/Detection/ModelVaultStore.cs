@@ -14,7 +14,9 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Service.Networking;
 using Sandvisor.Service.Orchestration;
 
 namespace Sandvisor.Service.Detection;
@@ -56,6 +58,7 @@ internal sealed partial class ModelVaultStore
     private readonly string _dataRootPath;
     private readonly string _credentialsDirectory;
     private readonly ModelProtocolClients _protocolClients;
+    private readonly ServiceHostProxyResolver? _hostProxyResolver;
     private readonly ILogger _logger;
     private readonly Func<long> _timestampProvider;
     private readonly ConcurrentDictionary<string, Lock> _sidLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -66,13 +69,15 @@ internal sealed partial class ModelVaultStore
         string dataRootPath,
         ModelProtocolClients? protocolClients = null,
         ILogger? logger = null,
-        Func<long>? timestampProvider = null)
+        Func<long>? timestampProvider = null,
+        ServiceHostProxyResolver? hostProxyResolver = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataRootPath);
 
         _dataRootPath = Path.GetFullPath(dataRootPath);
         _credentialsDirectory = Path.Combine(_dataRootPath, CredentialsDirectoryName);
         _protocolClients = protocolClients ?? new ModelProtocolClients();
+        _hostProxyResolver = hostProxyResolver;
         _logger = logger ?? NullLogger.Instance;
         _timestampProvider = timestampProvider ?? Stopwatch.GetTimestamp;
     }
@@ -422,36 +427,6 @@ internal sealed partial class ModelVaultStore
         {
             ModelCredentialVaultDocument doc = LoadVaultDocumentLocked(normalizedSid);
 
-            string? normalizedProxyUrl = null;
-            bool allowPrivateLanProxy = false;
-            if (!string.IsNullOrWhiteSpace(request.ModelProxyUrl))
-            {
-                // Preserve an already-authorized private-LAN proxy across unrelated preference
-                // updates (e.g., switching active models or toggling StrictRedaction) once the
-                // admin lease has expired, while strictly requiring admin for any new/changed proxy.
-                bool proxyUnchanged = !string.IsNullOrWhiteSpace(doc.Preferences.ModelProxyUrl)
-                    && AreSameProxyUrl(doc.Preferences.ModelProxyUrl, request.ModelProxyUrl);
-                bool canUsePrivateLanProxy = isAdmin
-                    || (proxyUnchanged && doc.Preferences.AllowPrivateLanProxy);
-
-                if (!TryValidateProxyForPrivilege(
-                    request.ModelProxyUrl,
-                    canUsePrivateLanProxy,
-                    out Uri? parsedProxy,
-                    out string? proxyErrorCode,
-                    out string? proxyErrorMessage))
-                {
-                    return new IpcResponse(
-                        requestId,
-                        Success: false,
-                        ErrorMessage: proxyErrorMessage ?? "Invalid proxy URL.",
-                        ErrorCode: proxyErrorCode ?? IpcErrorCodes.InvalidArgument);
-                }
-
-                normalizedProxyUrl = parsedProxy?.AbsoluteUri.TrimEnd('/');
-                allowPrivateLanProxy = ShouldGrantPrivateLanProxyFlag(parsedProxy, canUsePrivateLanProxy);
-            }
-
             string? decisionId = NormalizeOptionalId(request.ActiveDecisionModelProfileId);
             if (string.IsNullOrEmpty(decisionId)
                 || string.Equals(decisionId, BuiltInOfflineProfileId, StringComparison.OrdinalIgnoreCase))
@@ -494,12 +469,14 @@ internal sealed partial class ModelVaultStore
                 analysisId = analysisProfile.ProfileId;
             }
 
+            // Preserve any unmigrated legacy proxy fields when called directly outside SandboxOrchestrator
+            // (in production SandboxOrchestrator runs legacy migration first and clears them).
             savedPreferences = new UserAiPreferences(
                 ActiveDecisionModelProfileId: decisionId,
                 ActiveAnalysisModelProfileId: analysisId,
                 StrictRedaction: request.StrictRedaction,
-                ModelProxyUrl: normalizedProxyUrl,
-                AllowPrivateLanProxy: allowPrivateLanProxy);
+                ModelProxyUrl: doc.Preferences.ModelProxyUrl,
+                AllowPrivateLanProxy: doc.Preferences.AllowPrivateLanProxy);
 
             SaveVaultDocumentLocked(
                 normalizedSid,
@@ -598,7 +575,7 @@ internal sealed partial class ModelVaultStore
                     && !string.IsNullOrWhiteSpace(stored.ApiKey);
 
                 // Prevent using TestModelConnection as a stored DPAPI key exfiltration oracle:
-                // require an explicit API key whenever overriding the origin or proxy on a stored profile.
+                // require an explicit API key whenever overriding the origin on a stored profile.
                 if (usingStoredApiKey)
                 {
                     if (!Uri.TryCreate(stored.BaseUrl, UriKind.Absolute, out Uri? storedUri)
@@ -609,16 +586,6 @@ internal sealed partial class ModelVaultStore
                             requestId,
                             Success: false,
                             ErrorMessage: "An explicit API key is required when testing a saved profile against a different endpoint origin.",
-                            ErrorCode: IpcErrorCodes.InvalidArgument);
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(request.ProxyUrlOverride)
-                        && !AreSameProxyUrl(userPrefs.ModelProxyUrl, request.ProxyUrlOverride))
-                    {
-                        return new IpcResponse(
-                            requestId,
-                            Success: false,
-                            ErrorMessage: "An explicit API key is required when overriding the proxy URL for a saved profile.",
                             ErrorCode: IpcErrorCodes.InvalidArgument);
                     }
                 }
@@ -726,34 +693,34 @@ internal sealed partial class ModelVaultStore
                 ErrorCode: IpcErrorCodes.InvalidArgument);
         }
 
-        bool hasProxyOverride = !string.IsNullOrWhiteSpace(request.ProxyUrlOverride);
-        string? rawProxy = hasProxyOverride
-            ? request.ProxyUrlOverride!.Trim()
-            : userPrefs.ModelProxyUrl;
-        bool canUsePrivateLanProxy = hasProxyOverride
-            ? isAdmin
-            : (isAdmin || userPrefs.AllowPrivateLanProxy);
-        string? effectiveProxy = null;
-        bool effectiveAllowPrivateLanProxy = false;
-        if (!string.IsNullOrWhiteSpace(rawProxy))
+        ServiceResolvedHostProxy resolvedProxy = ServiceResolvedHostProxy.Direct;
+        if (_hostProxyResolver is not null)
         {
-            if (!TryValidateProxyForPrivilege(
-                rawProxy,
-                canUsePrivateLanProxy,
-                out Uri? parsedProxy,
-                out string? proxyErrorCode,
-                out string? proxyErrorMessage))
+            try
             {
-                return new IpcResponse(
-                    requestId,
-                    Success: false,
-                    ErrorMessage: proxyErrorMessage ?? "Invalid model proxy URL.",
-                    ErrorCode: proxyErrorCode ?? IpcErrorCodes.InvalidArgument);
+                resolvedProxy = await _hostProxyResolver
+                    .ResolveForModelProfileAsync(normalizedSid, resolvedProfile, cancellationToken)
+                    .ConfigureAwait(false);
             }
-
-            effectiveProxy = parsedProxy?.AbsoluteUri.TrimEnd('/');
-            effectiveAllowPrivateLanProxy = ShouldGrantPrivateLanProxyFlag(parsedProxy, canUsePrivateLanProxy);
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                var failedProxyResult = new TestModelConnectionResponse(
+                    Success: false,
+                    LatencyMs: 0,
+                    DiagnosticMessage: DiagnosticRedactor.SanitizeModelErrorMessage(ex.Message),
+                    HttpStatusCode: null,
+                    ResolvedEndpoint: resolvedProfile.BaseUrl);
+                return new IpcResponse(
+                    RequestId: requestId,
+                    Success: true,
+                    ModelConnectionTest: failedProxyResult);
+            }
         }
+
+        string? effectiveProxy = resolvedProxy.ProxyUri is null
+            ? null
+            : HostProxyPolicy.NormalizeForStorage(resolvedProxy.ProxyUri);
+        bool effectiveAllowPrivateLanProxy = resolvedProxy.AllowPrivateLanProxy;
 
         SidTestRateLimitState rateState = _testRateLimits.GetOrAdd(normalizedSid, static _ => new SidTestRateLimitState());
         if (!rateState.ConcurrencyGate.Wait(0, cancellationToken))
@@ -793,6 +760,80 @@ internal sealed partial class ModelVaultStore
         finally
         {
             rateState.ConcurrencyGate.Release();
+        }
+    }
+
+    internal bool TryPeekLegacyProxy(
+        string normalizedSid,
+        out bool vaultExists,
+        out string? legacyProxyUrl,
+        out bool legacyAllowPrivateLan)
+    {
+        vaultExists = false;
+        legacyProxyUrl = null;
+        legacyAllowPrivateLan = false;
+
+        Lock sidLock = GetSidLock(normalizedSid);
+        lock (sidLock)
+        {
+            try
+            {
+                string vaultPath = ResolveVaultPath(normalizedSid);
+                if (!File.Exists(vaultPath))
+                {
+                    return true;
+                }
+
+                vaultExists = true;
+                ModelCredentialVaultDocument doc = LoadVaultDocumentLocked(normalizedSid);
+                if (!string.IsNullOrWhiteSpace(doc.Preferences.ModelProxyUrl))
+                {
+                    legacyProxyUrl = doc.Preferences.ModelProxyUrl.Trim();
+                    legacyAllowPrivateLan = doc.Preferences.AllowPrivateLanProxy;
+                }
+
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+            {
+                return false;
+            }
+        }
+    }
+
+    internal bool TryClearLegacyProxy(string normalizedSid)
+    {
+        Lock sidLock = GetSidLock(normalizedSid);
+        lock (sidLock)
+        {
+            try
+            {
+                string vaultPath = ResolveVaultPath(normalizedSid);
+                if (!File.Exists(vaultPath))
+                {
+                    return true;
+                }
+
+                ModelCredentialVaultDocument doc = LoadVaultDocumentLocked(normalizedSid);
+                if (doc.Preferences.ModelProxyUrl is null && !doc.Preferences.AllowPrivateLanProxy)
+                {
+                    return true;
+                }
+
+                UserAiPreferences cleared = doc.Preferences with
+                {
+                    ModelProxyUrl = null,
+                    AllowPrivateLanProxy = false,
+                };
+                SaveVaultDocumentLocked(
+                    normalizedSid,
+                    new ModelCredentialVaultDocument(CurrentVaultSchemaVersion, cleared, doc.Profiles));
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+            {
+                return false;
+            }
         }
     }
 
@@ -1349,51 +1390,6 @@ internal sealed partial class ModelVaultStore
         return true;
     }
 
-    private static bool TryValidateProxyForPrivilege(
-        string rawProxyUrl,
-        bool isAdmin,
-        out Uri? parsedProxy,
-        out string? errorCode,
-        out string? errorMessage)
-    {
-        parsedProxy = null;
-        errorCode = null;
-        errorMessage = null;
-
-        try
-        {
-            parsedProxy = HardenedModelHttpHandler.ValidateProxyUri(rawProxyUrl, allowPrivateLanGateway: isAdmin);
-            return true;
-        }
-        catch (InvalidOperationException ex)
-        {
-            if (!isAdmin)
-            {
-                try
-                {
-                    _ = HardenedModelHttpHandler.ValidateProxyUri(rawProxyUrl, allowPrivateLanGateway: true);
-                    errorCode = IpcErrorCodes.ElevationRequired;
-                    errorMessage = SandvisorLocalizer.Get("ServiceErr.ElevationRequired");
-                    return false;
-                }
-                catch (Exception)
-                {
-                    // Fall through to InvalidArgument below.
-                }
-            }
-
-            errorCode = IpcErrorCodes.InvalidArgument;
-            errorMessage = DiagnosticRedactor.SanitizeModelErrorMessage(ex.Message);
-            return false;
-        }
-        catch (ArgumentException ex)
-        {
-            errorCode = IpcErrorCodes.InvalidArgument;
-            errorMessage = DiagnosticRedactor.SanitizeModelErrorMessage(ex.Message);
-            return false;
-        }
-    }
-
     private static bool IsPrivateLanEndpointWithoutFlag(string? baseUrl)
     {
         if (string.IsNullOrWhiteSpace(baseUrl))
@@ -1457,43 +1453,6 @@ internal sealed partial class ModelVaultStore
 
     private static bool AreSameOrigin(Uri a, Uri b) =>
         Uri.Compare(a, b, UriComponents.SchemeAndServer, UriFormat.Unescaped, StringComparison.OrdinalIgnoreCase) == 0;
-
-    private static bool AreSameProxyUrl(string? storedProxyUrl, string overrideProxyUrl)
-    {
-        if (string.IsNullOrWhiteSpace(storedProxyUrl))
-        {
-            return false;
-        }
-
-        if (!Uri.TryCreate(storedProxyUrl.Trim(), UriKind.Absolute, out Uri? storedUri)
-            || !Uri.TryCreate(overrideProxyUrl.Trim(), UriKind.Absolute, out Uri? overrideUri))
-        {
-            return false;
-        }
-
-        return string.Equals(
-            storedUri.AbsoluteUri.TrimEnd('/'),
-            overrideUri.AbsoluteUri.TrimEnd('/'),
-            StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool ShouldGrantPrivateLanProxyFlag(Uri? parsedProxy, bool canAuthorizePrivateLan)
-    {
-        if (!canAuthorizePrivateLan || parsedProxy is null)
-        {
-            return false;
-        }
-
-        string host = parsedProxy.DnsSafeHost;
-        if (IPAddress.TryParse(host, out IPAddress? literal))
-        {
-            return HardenedModelHttpHandler.IsPrivateLanIp(literal);
-        }
-
-        bool isLoopbackHost = string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
-            || host.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase);
-        return !isLoopbackHost;
-    }
 
     private static ModelCredentialVaultDocument DefaultVaultDocument() =>
         new(CurrentVaultSchemaVersion, DefaultPreferences(), []);

@@ -57,7 +57,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
     ];
 
     public UserAiPreferencesDto UserAiPreferences { get; set; } =
-        new(null, null, StrictRedaction: false, ModelProxyUrl: null);
+        new(null, null, StrictRedaction: false);
 
     public event Action<bool>? ConnectionStateChanged;
 
@@ -2103,8 +2103,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             UserAiPreferences = new UserAiPreferencesDto(
                 req.ActiveDecisionModelProfileId,
                 req.ActiveAnalysisModelProfileId,
-                req.StrictRedaction,
-                req.ModelProxyUrl);
+                req.StrictRedaction);
         }
 
         return new IpcResponse(

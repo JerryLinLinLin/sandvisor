@@ -1,13 +1,20 @@
 using System.Globalization;
+using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
+using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -42,6 +49,15 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private const int ProvisioningMaxProcessors = 4;
     private const int ProvisioningPrimeTimeoutMs = 45_000;
     private const int ProvisioningPrimePostLoginSettleMs = 5_000;
+    private const long MaxWinFspInstallerBytes = 32L * 1024 * 1024;
+    private const int MaxWinFspRedirects = 5;
+
+    private static readonly string[] s_allowedWinFspDownloadHosts =
+    [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ];
 
     private static readonly TimeSpan s_specializationTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan s_provisioningRdpReadyTimeout = TimeSpan.FromSeconds(25);
@@ -50,7 +66,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private static readonly TimeSpan s_provisioningVmShutdownTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan s_provisioningPrimedShutdownTimeout = TimeSpan.FromSeconds(120);
     private static readonly TimeSpan s_cancelDrainTimeout = TimeSpan.FromSeconds(15);
-    private static readonly HttpClient s_httpClient = CreateHttpClient();
+    private static readonly TimeSpan s_winFspDownloadTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan s_winFspConnectTimeout = TimeSpan.FromSeconds(15);
 
     private readonly SandvisorConfigStore _configStore;
     private readonly VhdxManager _vhdxManager;
@@ -62,6 +79,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     private readonly ActivityLogStore? _activityLog;
     private readonly TemplateProvisioningHook? _provisioningHook;
     private readonly Action<SoftwareTemplateRecord>? _onTemplateSealed;
+    private readonly ServiceHostProxyResolver? _hostProxyResolver;
     private readonly Lock _buildStateLock = new();
     private readonly HashSet<string> _deletingBaseImageIds = new(StringComparer.OrdinalIgnoreCase);
 
@@ -86,7 +104,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         CancellationToken orchestratorToken,
         ActivityLogStore? activityLog = null,
         TemplateProvisioningHook? provisioningHook = null,
-        Action<SoftwareTemplateRecord>? onTemplateSealed = null)
+        Action<SoftwareTemplateRecord>? onTemplateSealed = null,
+        ServiceHostProxyResolver? hostProxyResolver = null)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(vhdxManager);
@@ -105,6 +124,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         _activityLog = activityLog;
         _provisioningHook = provisioningHook;
         _onTemplateSealed = onTemplateSealed;
+        _hostProxyResolver = hostProxyResolver;
     }
 
     public bool IsBuildRunning
@@ -251,7 +271,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
     public async Task<string?> EnsureWinFspInstallerCachedAsync(
         string? requestedPath,
         Action? onDownloading,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? callerSid = null)
     {
         string siblingMsi = Path.Combine(AppContext.BaseDirectory, SandvisorConstants.WinFspInstallerFileName);
         string cachedPath = Path.Combine(_configStore.CacheDirectory, SandvisorConstants.WinFspInstallerFileName);
@@ -316,29 +337,12 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
 
         try
         {
-            using HttpResponseMessage response = await s_httpClient
-                .GetAsync(
-                    SandvisorConstants.WinFspDownloadUrl,
-                    HttpCompletionOption.ResponseHeadersRead,
-                    cancellationToken)
-                .ConfigureAwait(false);
-
-            response.EnsureSuccessStatusCode();
-
-            await using (Stream remoteStream = await response.Content
-                .ReadAsStreamAsync(cancellationToken)
-                .ConfigureAwait(false))
-            await using (var localFile = new FileStream(
+            var initialUri = new Uri(SandvisorConstants.WinFspDownloadUrl, UriKind.Absolute);
+            await DownloadWinFspWithHardenedRedirectsAsync(
+                initialUri,
                 tempPath,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                FileOptions.Asynchronous))
-            {
-                await remoteStream.CopyToAsync(localFile, cancellationToken).ConfigureAwait(false);
-                await localFile.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
+                callerSid,
+                cancellationToken).ConfigureAwait(false);
 
             (bool downloadValid, string? actualDownloadSha) = await VerifyWinFspSha256Async(tempPath, cancellationToken)
                 .ConfigureAwait(false);
@@ -359,6 +363,12 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
             return null;
         }
         catch (TaskCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            LogWinFspDownloadFailed(_logger, SandvisorConstants.WinFspDownloadUrl, ex);
+            HostEnvironmentService.TryDeleteFileBestEffort(tempPath, _logger);
+            return null;
+        }
+        catch (InvalidOperationException ex)
         {
             LogWinFspDownloadFailed(_logger, SandvisorConstants.WinFspDownloadUrl, ex);
             HostEnvironmentService.TryDeleteFileBestEffort(tempPath, _logger);
@@ -844,7 +854,8 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
                 string? winFspPath = await EnsureWinFspInstallerCachedAsync(
                     requestedPath: null,
                     onDownloading: () => ReportProgress("TemplateStep.PreparingWinFsp", 18),
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    callerSid: caller?.Sid).ConfigureAwait(false);
 
                 ReportProgress("TemplateStep.StagingGuest", 28);
                 staged = await _baseImageBuilder.StageTemplateGuestEnvironmentAsync(
@@ -1512,15 +1523,262 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         }
     }
 
-    private static HttpClient CreateHttpClient()
+    internal async Task DownloadWinFspWithHardenedRedirectsAsync(
+        Uri initialUri,
+        string destinationTempPath,
+        string? callerSid,
+        CancellationToken cancellationToken,
+        bool allowLoopbackForTesting = false)
     {
-        var client = new HttpClient
+        Uri currentUri = initialUri;
+        HttpClient? activeClient = null;
+        HttpResponseMessage? activeResponse = null;
+
+        try
         {
-            Timeout = TimeSpan.FromMinutes(2),
+            for (int hop = 0; hop <= MaxWinFspRedirects; hop++)
+            {
+                ValidateWinFspDownloadUri(currentUri, allowLoopbackForTesting);
+
+                ServiceResolvedHostProxy resolvedProxy = _hostProxyResolver is not null
+                    ? await _hostProxyResolver.ResolveForUserAsync(callerSid, currentUri, cancellationToken).ConfigureAwait(false)
+                    : ServiceResolvedHostProxy.Direct;
+
+                // Create a hop-scoped HttpClient with fixed proxy state so ConnectCallback
+                // unambiguously knows whether each connection is via proxy or direct.
+                activeClient = CreateHardenedWinFspHttpClient(resolvedProxy, allowLoopbackForTesting);
+                using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
+                activeResponse = await activeClient.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (IsRedirectStatusCode(activeResponse.StatusCode)
+                    && activeResponse.Headers.Location is Uri location)
+                {
+                    Uri nextUri = location.IsAbsoluteUri
+                        ? location
+                        : new Uri(currentUri, location);
+
+                    activeResponse.Dispose();
+                    activeResponse = null;
+                    activeClient.Dispose();
+                    activeClient = null;
+
+                    if (hop == MaxWinFspRedirects)
+                    {
+                        throw new HttpRequestException("Too many HTTP redirects while downloading WinFsp.");
+                    }
+
+                    ValidateWinFspDownloadUri(nextUri, allowLoopbackForTesting);
+                    currentUri = nextUri;
+                    continue;
+                }
+
+                break;
+            }
+
+            if (activeResponse is null)
+            {
+                throw new HttpRequestException("WinFsp download terminated without a final HTTP response.");
+            }
+
+            activeResponse.EnsureSuccessStatusCode();
+
+            if (activeResponse.Content.Headers.ContentLength is long declaredLength
+                && (declaredLength <= 0 || declaredLength > MaxWinFspInstallerBytes))
+            {
+                throw new InvalidDataException(
+                    $"WinFsp download Content-Length ({declaredLength} bytes) is outside permitted bounds.");
+            }
+
+            await using Stream remoteStream = await activeResponse.Content
+                .ReadAsStreamAsync(cancellationToken)
+                .ConfigureAwait(false);
+            await using var localFile = new FileStream(
+                destinationTempPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 81920,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            byte[] buffer = new byte[81920];
+            long totalRead = 0;
+            while (true)
+            {
+                int read = await remoteStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                totalRead += read;
+                if (totalRead > MaxWinFspInstallerBytes)
+                {
+                    throw new InvalidDataException(
+                        $"WinFsp download exceeded hard size limit ({MaxWinFspInstallerBytes} bytes).");
+                }
+
+                await localFile.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            }
+
+            await localFile.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            activeResponse?.Dispose();
+            activeClient?.Dispose();
+        }
+    }
+
+    internal static void ValidateWinFspDownloadUri(Uri uri, bool allowLoopbackForTesting = false)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            throw new InvalidOperationException("WinFsp download URI must not embed credentials.");
+        }
+
+        if (allowLoopbackForTesting && HostProxyPolicy.IsLoopbackTarget(uri) && uri.Scheme is "http" or "https")
+        {
+            return;
+        }
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"WinFsp download URI '{uri}' must use HTTPS.");
+        }
+
+        if (!uri.IsDefaultPort)
+        {
+            throw new InvalidOperationException($"WinFsp download URI '{uri}' must use the default HTTPS port.");
+        }
+
+        for (int i = 0; i < s_allowedWinFspDownloadHosts.Length; i++)
+        {
+            if (string.Equals(uri.Host, s_allowedWinFspDownloadHosts[i], StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)
+                    && !uri.AbsolutePath.StartsWith("/winfsp/winfsp/releases/download/", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"GitHub WinFsp download URI '{uri}' is outside the allowed repository path.");
+                }
+
+                return;
+            }
+        }
+
+        throw new InvalidOperationException($"WinFsp download host '{uri.Host}' is not in the allowed host list.");
+    }
+
+    private static HttpClient CreateHardenedWinFspHttpClient(
+        ServiceResolvedHostProxy resolvedProxy,
+        bool allowLoopbackForTesting)
+    {
+        bool useProxy = resolvedProxy.ProxyUri is not null;
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            Credentials = null,
+            DefaultProxyCredentials = null,
+            PreAuthenticate = false,
+            UseProxy = useProxy,
+            Proxy = useProxy
+                ? new WebProxy(resolvedProxy.ProxyUri!) { UseDefaultCredentials = false }
+                : null,
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            ConnectTimeout = s_winFspConnectTimeout,
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+            },
+            ConnectCallback = (context, ct) => ConnectValidatedWinFspAsync(
+                context,
+                resolvedProxy,
+                allowLoopbackForTesting,
+                ct),
+        };
+
+        var client = new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = s_winFspDownloadTimeout,
         };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Sandvisor", "1.0"));
         return client;
     }
+
+    private static async ValueTask<Stream> ConnectValidatedWinFspAsync(
+        SocketsHttpConnectionContext context,
+        ServiceResolvedHostProxy resolvedProxy,
+        bool allowLoopbackForTesting,
+        CancellationToken cancellationToken)
+    {
+        string connectHost = context.DnsEndPoint.Host;
+        int connectPort = context.DnsEndPoint.Port;
+        bool isProxyConnection = resolvedProxy.ProxyUri is not null;
+
+        IPAddress[] rawAddresses = IPAddress.TryParse(connectHost.Trim('[', ']'), out IPAddress? literal)
+            ? [literal]
+            : await Dns.GetHostAddressesAsync(connectHost, cancellationToken).ConfigureAwait(false);
+
+        ModelEndpointClass endpointClass = !isProxyConnection
+            && allowLoopbackForTesting
+            && HostProxyPolicy.IsLoopbackHost(connectHost)
+            ? ModelEndpointClass.LoopbackLocal
+            : ModelEndpointClass.CloudPublic;
+
+        bool allowBenchmarkingFakeIp = !isProxyConnection
+            && endpointClass == ModelEndpointClass.CloudPublic
+            && !IPAddress.TryParse(connectHost.Trim('[', ']'), out _);
+
+        IPAddress[] validatedAddresses = HardenedModelHttpHandler.ValidateResolvedAddresses(
+            rawAddresses,
+            endpointClass,
+            isProxyConnection,
+            allowPrivateLanGateway: isProxyConnection && resolvedProxy.AllowPrivateLanProxy,
+            isHttps: true,
+            allowBenchmarkingFakeIp: allowBenchmarkingFakeIp);
+
+        Exception? lastException = null;
+        for (int i = 0; i < validatedAddresses.Length; i++)
+        {
+            IPAddress ip = validatedAddresses[i];
+            var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+            {
+                NoDelay = true,
+            };
+
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(ip, connectPort), cancellationToken).ConfigureAwait(false);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+            {
+                socket.Dispose();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+
+                lastException = ex;
+            }
+        }
+
+        throw new HttpRequestException(
+            $"Unable to connect to validated WinFsp download endpoint '{connectHost}:{connectPort}'.",
+            lastException);
+    }
+
+    private static bool IsRedirectStatusCode(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.MovedPermanently
+            or HttpStatusCode.Found
+            or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
 
     [LoggerMessage(
         EventId = 2401,

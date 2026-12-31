@@ -468,7 +468,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             Assert.True(searchHeader.IsEffectivelyVisible);
             Assert.False(emptyState.IsEffectivelyVisible);
             Assert.False(viewModel.Settings.HasSearchQuery);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -513,16 +513,17 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
                 PumpUi(window);
             }
 
-            // Cross-language search ("network" in Chinese UI matches Default Network and Template Network).
+            // Cross-language search ("network" in Chinese UI matches Network Proxy, Default Network, and Template Network).
             viewModel.Settings.SearchQuery = "network";
             PumpUi(window);
             Assert.True(viewModel.Settings.HasSearchQuery);
+            Assert.True(viewModel.Settings.Search.ShowSectionGeneral);
+            Assert.True(viewModel.Settings.Search.ShowNetworkProxy);
             Assert.True(viewModel.Settings.Search.ShowSectionSandboxDefaults);
             Assert.True(viewModel.Settings.Search.ShowDefaultNetwork);
             Assert.True(viewModel.Settings.Search.ShowSectionTemplateDefaults);
             Assert.True(viewModel.Settings.Search.ShowTemplateNetwork);
-            Assert.False(viewModel.Settings.Search.ShowSectionGeneral);
-            Assert.True(viewModel.Settings.Search.IsSandboxDefaultsFirstVisible);
+            Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
             Assert.Equal(0.0, settingsScroll.Offset.Y, precision: 1);
 
             // Cross-language search ("GPU" in Chinese UI matches Default GPU).
@@ -574,7 +575,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(viewModel.Settings.HasSearchQuery);
             Assert.False(emptyState.IsEffectivelyVisible);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
             Assert.True(viewModel.Settings.Search.IsGeneralFirstVisible);
 
             // Ctrl+F focuses the search input cleanly.
@@ -770,7 +771,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
 
             // 3. Privacy Policy button opens exact Policy 10.5.1 repository PRIVACY.md URL.
             string? openedUrl = null;
@@ -1386,7 +1387,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
 
             // 3. Direct "Update all (1)" updates outdated Antigravity in place and shows a properly formatted Status Toast.
             await viewModel.Settings.UpdateAllAgentSkillsCommand.ExecuteAsync(null);
@@ -1922,7 +1923,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
             {
@@ -2244,7 +2245,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
 
             // 4. Non-admin edits to Template Defaults optimization toggles hit ElevationRequired and revert cleanly,
             //    while keeping the user's DefaultDisableWindowsSecurity preference intact.
@@ -2303,8 +2304,8 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
 
-            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 43.
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            // 1. All 4 S2 Behavior Analysis rows render cleanly and total Settings search row count is 44.
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
             Border detectionRulesRow = Assert.IsType<Border>(settingsView.FindControl<Border>("DetectionRulesSettingsRow"));
             Border liveDecisionRow = Assert.IsType<Border>(settingsView.FindControl<Border>("LiveDecisionModelSettingsRow"));
             Border analysisModelRow = Assert.IsType<Border>(settingsView.FindControl<Border>("AnalysisModelSettingsRow"));
@@ -2349,7 +2350,7 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
 
             // 3. Open RulePacksModalView via Manage button, inspect JSON preview, toggle a pack, and close.
             Button manageRulesBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ManageDetectionRulesButton"));
@@ -2531,7 +2532,255 @@ public sealed class SettingsAndActivityUiTests : AvaloniaUiTestBase
 
             viewModel.Settings.ClearSearchCommand.Execute(null);
             PumpUi(window);
-            Assert.Equal(43, viewModel.Settings.Search.MatchCount);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task SettingsNetworkProxyFlowPersistsGuardsPollingAndRemovesAiModalDuplicate()
+    {
+        string? captureDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+        global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.EnglishLanguageCode);
+        var backend = new RecordingBackendClient(seed) { HasAdminAccess = false };
+        var mirroredSnapshots = new List<Sandvisor.Core.Networking.HostProxySettingsSnapshot>();
+        using var rail = new RecordingRailSessionController();
+        using var viewModel = new MainViewModel(
+            backend,
+            rail,
+            syncHostProxyMirror: snapshot => mirroredSnapshots.Add(snapshot));
+        var window = new MainWindow(viewModel, ownsViewModel: false, enableBackgroundPolling: false)
+        {
+            Width = 1160,
+            Height = 700,
+        };
+
+        try
+        {
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            viewModel.NavigateSettingsCommand.Execute(null);
+            PumpUi(window);
+
+            SettingsView settingsView = FindSingleDescendant<SettingsView>(window);
+            Border proxyRow = Assert.IsType<Border>(settingsView.FindControl<Border>("NetworkProxySettingsRow"));
+            InfoTip proxyTip = Assert.IsType<InfoTip>(settingsView.FindControl<InfoTip>("NetworkProxyInfoTip"));
+            StackPanel customInputPanel = Assert.IsType<StackPanel>(settingsView.FindControl<StackPanel>("NetworkProxyCustomInputPanel"));
+            TextBox proxyUrlBox = Assert.IsType<TextBox>(settingsView.FindControl<TextBox>("NetworkProxyUrlTextBox"));
+            Button proxySaveBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("NetworkProxySaveButton"));
+
+            // 1. Default System mode: Tier-1 PropRow (title + InfoTip, zero PropSub), custom input collapsed.
+            Assert.True(proxyRow.IsEffectivelyVisible);
+            Assert.DoesNotContain(proxyRow.GetVisualDescendants().OfType<TextBlock>(), static tb => tb.Classes.Contains("PropSub"));
+            Assert.Equal(Loc.Instance.TipSettingsNetworkProxy, proxyTip.Tip);
+            Assert.True(viewModel.Settings.IsHostProxySystem);
+            Assert.False(customInputPanel.IsVisible);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-network-proxy-system-en-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-network-proxy-system-en-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            // 2. Switching to Custom with empty URL stays a local draft (does not send invalid empty IPC)
+            //    and survives both unrelated auto-saves AND 4-second state polls!
+            viewModel.Settings.SetHostProxyCustomCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsHostProxyCustom);
+            Assert.True(customInputPanel.IsVisible);
+            Assert.False(proxySaveBtn.IsEnabled);
+            Assert.Equal(HostProxyMode.System, backend.CurrentState.Settings.HostProxyMode);
+
+            proxyUrlBox.Text = "127.0.0.1:7890";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.CanSaveCustomHostProxy);
+
+            // Simulate unrelated setting toggle + state poll while editing custom proxy draft.
+            viewModel.Settings.EnableAnimations = false;
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsHostProxyCustom);
+            Assert.Equal("127.0.0.1:7890", viewModel.Settings.HostCustomProxyUrl);
+            Assert.Equal(HostProxyMode.System, backend.CurrentState.Settings.HostProxyMode);
+
+            // 3. Invalid URL shows inline error without touching backend; valid URL normalizes and persists!
+            viewModel.Settings.HostCustomProxyUrl = "http://user:pass@127.0.0.1:7890";
+            PumpUi(window);
+            viewModel.Settings.SaveCustomHostProxyCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Settings.HasHostProxyError);
+            Assert.Equal(HostProxyMode.System, backend.CurrentState.Settings.HostProxyMode);
+
+            viewModel.Settings.HostCustomProxyUrl = "127.0.0.1:7890";
+            PumpUi(window);
+            viewModel.Settings.SaveCustomHostProxyCommand.Execute(null);
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            PumpUi(window);
+
+            Assert.False(viewModel.Settings.HasHostProxyError);
+            Assert.Equal(HostProxyMode.Custom, backend.CurrentState.Settings.HostProxyMode);
+            Assert.Equal("http://127.0.0.1:7890", backend.CurrentState.Settings.HostCustomProxyUrl);
+            Assert.Equal("http://127.0.0.1:7890", viewModel.Settings.HostCustomProxyUrl);
+            Assert.False(viewModel.Settings.CanSaveCustomHostProxy);
+            Assert.NotEmpty(mirroredSnapshots);
+            Assert.Equal(HostProxyMode.Custom, mirroredSnapshots[^1].Mode);
+            Assert.Equal("http://127.0.0.1:7890", mirroredSnapshots[^1].CustomProxyUrl);
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-network-proxy-custom-en-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-network-proxy-custom-en-dark.png");
+
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-network-proxy-custom-zh-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-network-proxy-custom-zh-dark.png");
+
+                window.Width = 820;
+                window.Height = 560;
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "settings-network-proxy-custom-zh-compact-light.png", minWidth: 800, minHeight: 540);
+
+                window.Width = 1160;
+                window.Height = 700;
+                SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+                PumpUi(window);
+            }
+
+            // 3b. External proxy update (e.g. via CLI) MUST sync cleanly when Custom UI is NOT dirty,
+            //     instead of getting stuck on the old Custom URL.
+            await backend.SendAsync(
+                new IpcRequest(
+                    "ext-cli-proxy-1",
+                    IpcCommands.UpdateSettings,
+                    Settings: backend.CurrentState.Settings with
+                    {
+                        HostProxyMode = HostProxyMode.Custom,
+                        HostCustomProxyUrl = "http://127.0.0.1:7897",
+                    }));
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsHostProxyCustom);
+            Assert.Equal("http://127.0.0.1:7897", viewModel.Settings.HostCustomProxyUrl);
+            Assert.False(viewModel.Settings.IsCustomProxyDirty);
+
+            await backend.SendAsync(
+                new IpcRequest(
+                    "ext-cli-proxy-2",
+                    IpcCommands.UpdateSettings,
+                    Settings: backend.CurrentState.Settings with
+                    {
+                        HostProxyMode = HostProxyMode.System,
+                        HostCustomProxyUrl = "http://127.0.0.1:7890",
+                    }));
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Settings.IsHostProxySystem);
+            Assert.Equal("http://127.0.0.1:7890", viewModel.Settings.HostCustomProxyUrl);
+
+            // 4. Rapid Apply(newUrl) -> Direct while first UpdateSettings IPC is still in flight MUST NOT
+            //    clobber the newly applied HostCustomProxyUrl with the stale pre-save URL!
+            TaskCompletionSource firstSaveGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource firstSaveReached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            int gatedSaveSeen = 0;
+            backend.CustomHandler = async (req, ct) =>
+            {
+                if (req.Command == IpcCommands.UpdateSettings
+                    && req.Settings?.HostCustomProxyUrl == "http://127.0.0.1:8080"
+                    && Interlocked.CompareExchange(ref gatedSaveSeen, 1, 0) == 0)
+                {
+                    firstSaveReached.TrySetResult();
+                    await firstSaveGate.Task.WaitAsync(ct);
+                }
+
+                return null;
+            };
+
+            viewModel.Settings.SetHostProxyCustomCommand.Execute(null);
+            viewModel.Settings.HostCustomProxyUrl = "127.0.0.1:8080";
+            PumpUi(window);
+            viewModel.Settings.SaveCustomHostProxyCommand.Execute(null);
+            await firstSaveReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Click Direct BEFORE the first save IPC finishes!
+            viewModel.Settings.SetHostProxyDirectCommand.Execute(null);
+            firstSaveGate.TrySetResult();
+            await viewModel.Settings.WaitForPendingSaveAsync();
+            backend.CustomHandler = null;
+            PumpUi(window);
+
+            Assert.True(viewModel.Settings.IsHostProxyDirect);
+            Assert.Equal(HostProxyMode.Direct, backend.CurrentState.Settings.HostProxyMode);
+            Assert.Equal("http://127.0.0.1:8080", backend.CurrentState.Settings.HostCustomProxyUrl);
+            Assert.Equal("http://127.0.0.1:8080", viewModel.Settings.HostCustomProxyUrl);
+            Assert.False(customInputPanel.IsVisible);
+
+            // 5. Cross-language Settings search finds Network Proxy row cleanly.
+            viewModel.Settings.SearchQuery = "socks5";
+            PumpUi(window);
+            Assert.Equal(1, viewModel.Settings.Search.MatchCount);
+            Assert.True(viewModel.Settings.Search.ShowNetworkProxy);
+            Assert.True(viewModel.Settings.Search.ShowSectionGeneral);
+
+            viewModel.Settings.SearchQuery = "代理";
+            PumpUi(window);
+            Assert.True(viewModel.Settings.Search.ShowNetworkProxy);
+            Assert.False(viewModel.Settings.Search.ShowAiModels);
+
+            viewModel.Settings.ClearSearchCommand.Execute(null);
+            PumpUi(window);
+            Assert.Equal(44, viewModel.Settings.Search.MatchCount);
+
+            // 6. AI Models modal Privacy disclosure no longer contains a duplicate proxy input box.
+            await viewModel.Settings.RefreshDetectionConfigSummaryAsync();
+            Button configureModelsBtn = Assert.IsType<Button>(settingsView.FindControl<Button>("ConfigureAiModelsButton"));
+            configureModelsBtn.Command!.Execute(configureModelsBtn.CommandParameter);
+            await viewModel.AiModelsModal.OpenAsync();
+            viewModel.AiModelsModal.ToggleNetworkPrivacySectionCommand.Execute(null);
+            PumpUi(window);
+
+            AiModelsModalView aiModelsView = FindSingleDescendant<AiModelsModalView>(window);
+            Assert.Null(aiModelsView.FindControl<TextBox>("AiModelsProxyUrlTextBox"));
+            Assert.NotNull(aiModelsView.FindControl<ToggleButton>("AiModelsStrictRedactionToggle"));
+
+            if (!string.IsNullOrWhiteSpace(captureDir))
+            {
+                viewModel.Notifications.Clear();
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ai-models-privacy-en-light.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+                PumpUi(window);
+                CaptureIfRequested(window, captureDir, "ai-models-privacy-en-dark.png");
+                global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+                PumpUi(window);
+            }
+
+            viewModel.AiModelsModal.CloseCommand.Execute(null);
+            PumpUi(window);
         }
         finally
         {

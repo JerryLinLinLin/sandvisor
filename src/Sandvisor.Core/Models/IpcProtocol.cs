@@ -892,6 +892,7 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(IReadOnlyList<HostVpnAdapterInfo>))]
 [JsonSerializable(typeof(StageUpdatePackageRequest))]
 [JsonSerializable(typeof(FileDeliveryMode))]
+[JsonSerializable(typeof(HostProxyMode))]
 [JsonSerializable(typeof(TargetDeliveryEntry))]
 [JsonSerializable(typeof(IReadOnlyList<TargetDeliveryEntry>))]
 [JsonSerializable(typeof(SessionMountInfo))]

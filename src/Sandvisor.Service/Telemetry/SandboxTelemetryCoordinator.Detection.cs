@@ -10,6 +10,7 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Detection;
+using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -118,6 +119,7 @@ internal sealed partial class SandboxTelemetryCoordinator
     private readonly ModelVaultStore _modelVaultStore;
     private readonly ModelProtocolClients _modelProtocolClients;
     private readonly NeroReportEngine _neroReportEngine;
+    private readonly ServiceHostProxyResolver? _hostProxyResolver;
     private readonly CancellationTokenSource _detectionCts = new();
     private readonly ConcurrentDictionary<string, Lock> _ingestLocks =
         new(StringComparer.OrdinalIgnoreCase);
@@ -356,7 +358,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                     _neroReportEngine,
                     _logger,
                     processTrustTable: GetOrCreateProcessTrustTable(id),
-                    authenticodeVerifier: _authenticodeVerifier);
+                    authenticodeVerifier: _authenticodeVerifier,
+                    hostProxyResolver: _hostProxyResolver);
             });
 
         pipeline.UpdateMetadata(sandboxName, ownerSid);
@@ -397,7 +400,8 @@ internal sealed partial class SandboxTelemetryCoordinator
             _neroReportEngine,
             _logger,
             processTrustTable: resolvedTrust,
-            authenticodeVerifier: _authenticodeVerifier);
+            authenticodeVerifier: _authenticodeVerifier,
+            hostProxyResolver: _hostProxyResolver);
     }
 
     /// <summary>

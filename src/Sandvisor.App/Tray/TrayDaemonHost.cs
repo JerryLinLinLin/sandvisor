@@ -14,6 +14,7 @@ using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Updates;
@@ -75,7 +76,9 @@ internal sealed partial class TrayDaemonHost : IDisposable
     private bool _uiProcessClosing;
     private bool _pendingUiForegroundActivation;
     private TrayUiWindowState? _savedWindowState;
+    private readonly Lock _proxyMirrorWriteLock = new();
     private SandvisorStateDocument? _lastKnownState;
+    private HostProxySettingsSnapshot? _lastMirroredHostProxy;
     private IReadOnlyList<RunningSandboxInfo> _lastKnownRunningSandboxes = [];
     private IReadOnlyList<HostGpuDeviceInfo> _lastKnownHostGpus = [];
     private WarmStandbyStatus? _lastKnownStandbyStatus;

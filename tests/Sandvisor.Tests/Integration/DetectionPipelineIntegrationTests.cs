@@ -1931,23 +1931,6 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.False(testOriginSwap.Success);
         Assert.Equal(IpcErrorCodes.InvalidArgument, testOriginSwap.ErrorCode);
 
-        // TestConnection with omitted ApiKey + non-matching ProxyUrlOverride MUST fail with InvalidArgument.
-        IpcResponse testProxySwap = await vault.HandleTestModelConnectionAsync(
-            "req-test-proxy-swap",
-            new TestModelConnectionRequest(
-                ProfileId: "prof-oracle",
-                Role: ModelRoleKind.AnalysisLlm,
-                Protocol: ModelProtocolKind.OpenAiChat,
-                BaseUrl: "https://api.openai.com/v1",
-                ModelId: "gpt-4o-mini",
-                ApiKey: null,
-                ProxyUrlOverride: "http://127.0.0.1:19998"),
-            caller,
-            isAdmin: false,
-            ct);
-        Assert.False(testProxySwap.Success);
-        Assert.Equal(IpcErrorCodes.InvalidArgument, testProxySwap.ErrorCode);
-
         // TestConnection with control characters or oversized ApiKey MUST fail with InvalidArgument.
         IpcResponse testCtrlKey = await vault.HandleTestModelConnectionAsync(
             "req-test-ctrl-key",
@@ -2013,34 +1996,20 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.True(saveClearOrigin.Success, saveClearOrigin.ErrorMessage);
         Assert.False(saveClearOrigin.ModelProfile!.HasApiKey);
 
-        // 2. Split AllowPrivateLanProxy authorization on UserAiPreferences.
-        IpcResponse adminLanProxyResp = vault.HandleSaveUserAiPreferences(
-            "req-admin-lan-proxy",
+        // 2. Per-SID UserAiPreferences save persists StrictRedaction cleanly without proxy coupling.
+        IpcResponse savePrefsResp = vault.HandleSaveUserAiPreferences(
+            "req-save-ai-prefs",
             new SaveUserAiPreferencesRequest(
                 ActiveDecisionModelProfileId: ModelVaultStore.BuiltInOfflineProfileId,
                 ActiveAnalysisModelProfileId: null,
-                StrictRedaction: true,
-                ModelProxyUrl: "http://192.168.10.5:3128"),
-            caller,
-            isAdmin: true);
-        Assert.True(adminLanProxyResp.Success, adminLanProxyResp.ErrorMessage);
-        Assert.True(vault.GetUserAiPreferences(Sid).AllowPrivateLanProxy);
-
-        // Any non-admin save resets AllowPrivateLanProxy to false.
-        IpcResponse userProxyResp = vault.HandleSaveUserAiPreferences(
-            "req-user-proxy-reset",
-            new SaveUserAiPreferencesRequest(
-                ActiveDecisionModelProfileId: ModelVaultStore.BuiltInOfflineProfileId,
-                ActiveAnalysisModelProfileId: null,
-                StrictRedaction: true,
-                ModelProxyUrl: "http://127.0.0.1:7890"),
+                StrictRedaction: true),
             caller,
             isAdmin: false);
-        Assert.True(userProxyResp.Success, userProxyResp.ErrorMessage);
-        Assert.False(vault.GetUserAiPreferences(Sid).AllowPrivateLanProxy);
+        Assert.True(savePrefsResp.Success, savePrefsResp.ErrorMessage);
+        Assert.True(vault.GetUserAiPreferences(Sid).StrictRedaction);
 
         // 3. HardenedModelHttpHandler: extended CIDR blocks, positive proxy IP allowlist, socks4 rejection,
-        //    loopback bypasses proxy, and proxy target DNS validation BEFORE dialing proxy.
+        //    loopback bypasses proxy, and direct/proxy DNS validation.
         string[] forbiddenCidrs =
         [
             "198.18.0.1",
@@ -2089,27 +2058,44 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Single(loopbackTarget.Requests);
         Assert.Empty(proxyTrap.Requests);
 
-        // CloudPublic target resolving to IMDS through a loopback proxy MUST fail BEFORE dialing the proxy!
+        // Direct CloudPublic target resolving to IMDS MUST fail, and proxy host resolving to IMDS MUST fail BEFORE dialing!
         var rebindingClients = new ModelProtocolClients(
             dnsResolverOverride: (host, _) => Task.FromResult<IPAddress[]>(
                 string.Equals(host, "rebind-target.invalid", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(host, "rebind-proxy.invalid", StringComparison.OrdinalIgnoreCase)
                     ? [IPAddress.Parse("169.254.169.254")]
                     : [IPAddress.Loopback]));
-        HttpRequestException rebindEx = await Assert.ThrowsAsync<HttpRequestException>(() => rebindingClients.QueryDecisionAsync(
+        HttpRequestException directRebindEx = await Assert.ThrowsAsync<HttpRequestException>(() => rebindingClients.QueryDecisionAsync(
             new ModelProfileRecord(
-                "cloud-rebind",
-                "Cloud Rebind",
+                "cloud-rebind-direct",
+                "Cloud Rebind Direct",
                 ModelRoleKind.LiveDecision,
                 ModelProtocolKind.OpenAiDecisions,
                 "https://rebind-target.invalid/v1",
                 "cloud-dec-1",
                 StoredSecretKey),
             "SANDBOX_BEHAVIOR_STATE_V1",
-            proxyUrl: proxyTrap.BaseUrl,
+            proxyUrl: null,
             allowPrivateLanProxy: false,
             cancellationToken: ct));
-        Assert.IsType<InvalidOperationException>(rebindEx.InnerException);
-        Assert.Contains("169.254.169.254", rebindEx.Message, StringComparison.Ordinal);
+        Assert.IsType<InvalidOperationException>(directRebindEx.InnerException);
+        Assert.Contains("169.254.169.254", directRebindEx.Message, StringComparison.Ordinal);
+
+        HttpRequestException proxyHostRebindEx = await Assert.ThrowsAsync<HttpRequestException>(() => rebindingClients.QueryDecisionAsync(
+            new ModelProfileRecord(
+                "cloud-rebind-proxy",
+                "Cloud Rebind Proxy",
+                ModelRoleKind.LiveDecision,
+                ModelProtocolKind.OpenAiDecisions,
+                "https://api.openai.com/v1",
+                "cloud-dec-1",
+                StoredSecretKey),
+            "SANDBOX_BEHAVIOR_STATE_V1",
+            proxyUrl: "http://rebind-proxy.invalid:8080",
+            allowPrivateLanProxy: true,
+            cancellationToken: ct));
+        Assert.IsType<InvalidOperationException>(proxyHostRebindEx.InnerException);
+        Assert.Contains("169.254.169.254", proxyHostRebindEx.Message, StringComparison.Ordinal);
         Assert.Empty(proxyTrap.Requests);
 
         // 4. Active API key literal scrubbing in HTTP error responses + SOCKS URL credential redaction.
@@ -2634,10 +2620,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         string prompt = JuliusScoringEngine.BuildDecisionInputV2(evalResult.State, sliceInput);
         Assert.Contains("active_sec=5.0 ", prompt, StringComparison.Ordinal);
 
-        // 3. ModelVaultStore: non-admin unrelated preference updates must preserve an existing
-        //    admin-authorized private-LAN proxy (both IP literal and hostname), while still
-        //    rejecting non-admin attempts to change to a different private-LAN IP.
-        string vaultRoot = Path.Combine(_tempRoot, "vault-r5-lan-proxy");
+        // 3. ModelVaultStore: non-admin StrictRedaction toggles succeed independently of host proxy settings.
+        string vaultRoot = Path.Combine(_tempRoot, "vault-r5-strict-toggle");
         Directory.CreateDirectory(vaultRoot);
         var vault = new ModelVaultStore(vaultRoot);
         var caller = new CallerIdentityInfo(
@@ -2645,29 +2629,21 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             Sid: "S-1-5-21-1000000000-2000000000-3000000000-1001",
             IsElevatedAdmin: false);
 
-        IpcResponse adminSetIpProxy = vault.HandleSaveUserAiPreferences(
+        IpcResponse setStrictOn = vault.HandleSaveUserAiPreferences(
             "r5-1",
-            new SaveUserAiPreferencesRequest("builtin-offline", null, StrictRedaction: true, ModelProxyUrl: "http://192.168.10.5:3128"),
+            new SaveUserAiPreferencesRequest("builtin-offline", null, StrictRedaction: true),
             caller,
-            isAdmin: true);
-        Assert.True(adminSetIpProxy.Success);
+            isAdmin: false);
+        Assert.True(setStrictOn.Success);
+        Assert.True(setStrictOn.UserAiPreferences?.StrictRedaction);
 
-        IpcResponse nonAdminToggleStrict = vault.HandleSaveUserAiPreferences(
+        IpcResponse setStrictOff = vault.HandleSaveUserAiPreferences(
             "r5-2",
-            new SaveUserAiPreferencesRequest("builtin-offline", null, StrictRedaction: false, ModelProxyUrl: "http://192.168.10.5:3128"),
+            new SaveUserAiPreferencesRequest("builtin-offline", null, StrictRedaction: false),
             caller,
             isAdmin: false);
-        Assert.True(nonAdminToggleStrict.Success, nonAdminToggleStrict.ErrorMessage);
-        Assert.Equal("http://192.168.10.5:3128", nonAdminToggleStrict.UserAiPreferences?.ModelProxyUrl);
-        Assert.False(nonAdminToggleStrict.UserAiPreferences?.StrictRedaction);
-
-        IpcResponse nonAdminChangeIp = vault.HandleSaveUserAiPreferences(
-            "r5-3",
-            new SaveUserAiPreferencesRequest("builtin-offline", null, StrictRedaction: false, ModelProxyUrl: "http://192.168.10.6:3128"),
-            caller,
-            isAdmin: false);
-        Assert.False(nonAdminChangeIp.Success);
-        Assert.Equal(IpcErrorCodes.ElevationRequired, nonAdminChangeIp.ErrorCode);
+        Assert.True(setStrictOff.Success, setStrictOff.ErrorMessage);
+        Assert.False(setStrictOff.UserAiPreferences?.StrictRedaction);
 
         // 4. DetectionEventAdapter: ExecutionTreeGroup preserves payload -> cmd -> child chain,
         //    api.signal omits unsupported 'source', lsass_target/amsi_patch tags emit, and
