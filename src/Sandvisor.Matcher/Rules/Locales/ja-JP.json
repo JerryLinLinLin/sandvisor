@@ -2796,7 +2796,7 @@
     },
     "SV.Chain.Persist.ServiceTempProgram": {
       "title": "サービスがコマンドシェル、または一時フォルダーや個人フォルダーのプログラムを起動",
-      "description": "サービスが、コマンドシェル、Temp、AppData、パブリックフォルダー、ProgramData 直下のプログラム、またはユーザーフォルダーや ProgramData のファイルを実行する Windows ツールを起動するように設定されました。"
+      "description": "サービスが、コマンドシェル、Temp、AppData、パブリックフォルダー、ProgramData 直下のプログラム、またはユーザーフォルダーや ProgramData のファイルを実行する別のプログラムを起動するように設定されました。"
     },
     "SV.Chain.Persist.ServiceUserLibrary": {
       "title": "共有 Windows サービスがユーザーフォルダーのライブラリを読み込み",

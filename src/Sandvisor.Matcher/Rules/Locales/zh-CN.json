@@ -2796,7 +2796,7 @@
     },
     "SV.Chain.Persist.ServiceTempProgram": {
       "title": "服务启动命令行外壳，或临时文件夹、个人文件夹中的程序",
-      "description": "某个服务被设为启动命令行外壳，启动位于 Temp、AppData、公用文件夹或直接位于 ProgramData 下的程序，或启动会运行用户文件夹或 ProgramData 中文件的 Windows 工具。"
+      "description": "某个服务被设为启动命令行外壳，启动位于 Temp、AppData、公用文件夹或直接位于 ProgramData 下的程序，或启动会运行用户文件夹或 ProgramData 中文件的其他程序。"
     },
     "SV.Chain.Persist.ServiceUserLibrary": {
       "title": "共享的 Windows 服务从用户文件夹加载库文件",

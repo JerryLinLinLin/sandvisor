@@ -2796,7 +2796,7 @@
     },
     "SV.Chain.Persist.ServiceTempProgram": {
       "title": "服務啟動命令列殼層，或暫存資料夾、個人資料夾中的程式",
-      "description": "某個服務被設為啟動命令列殼層，啟動位於 Temp、AppData、公用資料夾或直接位於 ProgramData 下的程式，或啟動會執行使用者資料夾或 ProgramData 中檔案的 Windows 工具。"
+      "description": "某個服務被設為啟動命令列殼層，啟動位於 Temp、AppData、公用資料夾或直接位於 ProgramData 下的程式，或啟動會執行使用者資料夾或 ProgramData 中檔案的其他程式。"
     },
     "SV.Chain.Persist.ServiceUserLibrary": {
       "title": "共用的 Windows 服務從使用者資料夾載入程式庫",

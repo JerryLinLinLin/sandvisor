@@ -6017,7 +6017,7 @@
     {
       "id": "SV.Chain.Persist.ServiceTempProgram",
       "title": "Service starts a command shell or a program from a temporary or personal folder",
-      "description": "A service was set to start a command shell, a program in Temp, AppData, the Public folder, or directly in ProgramData, or a Windows tool that runs a file from a user folder or ProgramData.",
+      "description": "A service was set to start a command shell, a program in Temp, AppData, the Public folder, or directly in ProgramData, or another program that runs a file from a user folder or ProgramData.",
       "group": "SV.Chain.Persist.ServiceCode",
       "groupTitle": "Windows service set to run code from a temporary or user folder",
       "severity": "suspicious",
