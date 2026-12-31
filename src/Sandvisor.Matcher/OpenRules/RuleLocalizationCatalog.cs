@@ -612,9 +612,9 @@ public static class RuleLocalizationCatalog
         }
 
         var coincidence = new LocalizedRuleText(
-            Title: "Cross-batch remote memory write paired with remote execution primitive",
-            GroupTitle: "Remote process injection pair",
-            Description: "A process wrote into another process's virtual memory and triggered remote thread, APC, or context execution on the same target PID within 500 ms.",
+            Title: "Memory written and code run in another process within 500 ms",
+            GroupTitle: "Code written into and run in another process",
+            Description: "Within 500 ms, a program both wrote to another process's memory and ran code there through a remote thread, an APC, or a thread context.",
             BenignContext: "Rarely seen in legitimate debuggers, crash-reporting injection agents, or anti-cheat/accessibility instrumentation that attach to another running process.",
             MaliciousContext: "Classic cross-process code injection used by loaders, stealers, and C2 implants to execute shellcode or reflective payloads inside trusted host processes.");
 

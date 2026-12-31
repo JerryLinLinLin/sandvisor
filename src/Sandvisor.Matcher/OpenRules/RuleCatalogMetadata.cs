@@ -493,7 +493,7 @@ public static class RuleCatalogMetadata
                     80,
                     IsPrimary: true,
                     IsStrong: true,
-                    "Cross-batch remote memory write paired with remote execution primitive on the same target PID within 500 ms"),
+                    "Memory written and code run in another process within 500 ms"),
             ],
             Role: RuleRole.Observation,
             RequiredTrust: EventTrustLevel.GuestReported,
