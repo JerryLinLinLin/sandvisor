@@ -23,7 +23,7 @@
   &nbsp;
   <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/zh-cn%20light.svg"><img src="https://get.microsoft.com/images/zh-cn%20dark.svg" height="48" alt="从 Microsoft Store 下载"></picture></a>
   &nbsp;
-  <a href="#安装"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-zh-cn-light.svg"><img src="docs/images/download-winget-zh-cn-dark.svg" height="48" alt="通过 WinGet（Windows 程序包管理器）安装"></picture></a>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/wiki/%E5%AE%89%E8%A3%85%E4%B8%8E%E9%A6%96%E6%AC%A1%E8%AE%BE%E7%BD%AE#%E5%AE%89%E8%A3%85-sandvisor"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-zh-cn-light.svg"><img src="docs/images/download-winget-zh-cn-dark.svg" height="48" alt="通过 WinGet（Windows 程序包管理器）安装"></picture></a>
 </p>
 
 </div>
@@ -137,16 +137,6 @@
 | 内存 | 最低 8 GB（推荐 16 GB 及以上） |
 | 存储空间 | 固态硬盘，至少预留 20 GB 可用空间 |
 | Windows 11 ISO | 微软官方 Windows 11 多版本 x64 ISO（内含专业版、企业版或教育版），仅首次初始化需要。即使当前电脑为 Windows 11 家庭版，也请使用含专业版的官方多版本 ISO（家庭版镜像不包含桌面窗口串流所需组件） |
-
-## 安装
-
-使用 [WinGet](https://learn.microsoft.com/windows/package-manager/winget/) 一键安装 Sandvisor，或从 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) / [Microsoft Store](https://apps.microsoft.com/detail/xp8bgk9l2r99vn) 下载独立安装包：
-
-```powershell
-winget install JerryLinLinLin.Sandvisor
-```
-
-后续可通过 `winget upgrade JerryLinLinLin.Sandvisor` 升级，或使用应用内置自动更新保持最新版。
 
 ## 命令行与 AI Agent Skills
 

@@ -23,7 +23,7 @@
   &nbsp;
   <a href="https://apps.microsoft.com/detail/xp8bgk9l2r99vn"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/zh-tw%20light.svg"><img src="https://get.microsoft.com/images/zh-tw%20dark.svg" height="48" alt="從 Microsoft Store 下載"></picture></a>
   &nbsp;
-  <a href="#安裝"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-zh-tw-light.svg"><img src="docs/images/download-winget-zh-tw-dark.svg" height="48" alt="透過 WinGet（Windows 套件管理員）安裝"></picture></a>
+  <a href="https://github.com/JerryLinLinLin/sandvisor/wiki/Getting-Started#install-sandvisor"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/download-winget-zh-tw-light.svg"><img src="docs/images/download-winget-zh-tw-dark.svg" height="48" alt="透過 WinGet（Windows 套件管理員）安裝"></picture></a>
 </p>
 
 </div>
@@ -137,16 +137,6 @@
 | 記憶體 | 最低 8 GB（建議 16 GB 以上） |
 | 儲存空間 | 固態硬碟，至少保留 20 GB 可用空間 |
 | Windows 11 ISO | 微軟官方 Windows 11 多版本 x64 ISO（內含專業版、企業版或教育版），僅初次設定需要。即使目前電腦為 Windows 11 家用版，也請使用含專業版的官方多版本 ISO（家用版映像檔缺少桌面視窗串流所需元件） |
-
-## 安裝
-
-透過 [WinGet](https://learn.microsoft.com/windows/package-manager/winget/) 一鍵安裝 Sandvisor，或從 [GitHub Releases](https://github.com/JerryLinLinLin/sandvisor/releases/latest) / [Microsoft Store](https://apps.microsoft.com/detail/xp8bgk9l2r99vn) 下載獨立安裝程式：
-
-```powershell
-winget install JerryLinLinLin.Sandvisor
-```
-
-後續可執行 `winget upgrade JerryLinLinLin.Sandvisor` 升級，或透過應用程式內建自動更新維持最新版本。
 
 ## 命令列與 AI Agent Skills
 
