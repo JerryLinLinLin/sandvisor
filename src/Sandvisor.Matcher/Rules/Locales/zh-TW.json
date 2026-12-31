@@ -424,7 +424,7 @@
     },
     "SV.Hook.PrivEsc.TokenUse": {
       "groupTitle": "程式切換或複製了存取權杖",
-      "benignContext": "PowerShell 在執行管理查詢時會這樣做，許多安裝程式也會藉此以目前登入使用者的身分執行某一步。",
+      "benignContext": "許多安裝程式會藉此以目前登入使用者的身分執行某一步。",
       "maliciousContext": "攻擊工具會用竊取的權杖做同樣的事。從其他程序取得權杖，或用它啟動程式，會另行回報且權重更高。"
     },
     "SV.Hook.Creds.Collection": {

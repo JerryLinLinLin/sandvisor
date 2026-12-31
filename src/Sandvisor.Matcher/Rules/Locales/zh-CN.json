@@ -424,7 +424,7 @@
     },
     "SV.Hook.PrivEsc.TokenUse": {
       "groupTitle": "程序切换或复制了访问令牌",
-      "benignContext": "PowerShell 在执行管理查询时会这样做，许多安装程序也会借此以当前登录用户的身份执行某一步。",
+      "benignContext": "许多安装程序会借此以当前登录用户的身份执行某一步。",
       "maliciousContext": "攻击工具会用窃取的令牌做同样的事。从其他进程获取令牌，或用它启动程序，会另行报告且权重更高。"
     },
     "SV.Hook.Creds.Collection": {

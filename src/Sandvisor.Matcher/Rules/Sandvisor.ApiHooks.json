@@ -1859,7 +1859,7 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": true,
-      "benignContext": "PowerShell does this for management queries, and many installers do it to run a step as the signed-in user.",
+      "benignContext": "Many installers do this to run a step as the signed-in user.",
       "maliciousContext": "Attack tools do the same with a stolen token. Taking a token from another process, or starting a program with it, is reported separately and weighs more.",
       "event": "api.call",
       "where": {
@@ -1902,7 +1902,7 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": true,
-      "benignContext": "PowerShell does this for management queries, and many installers do it to run a step as the signed-in user.",
+      "benignContext": "Many installers do this to run a step as the signed-in user.",
       "maliciousContext": "Attack tools do the same with a stolen token. Taking a token from another process, or starting a program with it, is reported separately and weighs more.",
       "event": "api.call",
       "where": {
