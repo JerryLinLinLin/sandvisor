@@ -2235,7 +2235,7 @@
     },
     "SV.Hook.PrivEsc.DebugPrivilegeMixed": {
       "title": "デバッグ権限を一般的な権限と同時に有効化",
-      "description": "管理者として動くプログラムが 1 回の要求で SeDebugPrivilege と一般的な権限を有効にしました。ドライバー、バックアップ、OS を制御できる権限は含まれていません。"
+      "description": "管理者として動くプログラムが 1 回の要求で SeDebugPrivilege と一般的な権限を有効にしました。ドライバー、バックアップ、OS を制御できる権限は含まれていません。または、Windows の WMI コンポーネントがクエリの前に毎回行うように、すべての権限を一度に有効にしました。"
     },
     "SV.Hook.PrivEsc.BackupPrivilege": {
       "title": "バックアップまたは復元の権限を有効化",

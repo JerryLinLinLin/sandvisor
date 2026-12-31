@@ -114,7 +114,7 @@ internal sealed partial class ProcessTrustTable
         List<InjectionSource>? sources = onlyIfControlled
             ? process.InjectionSources?.FindAll(static source => source.TakesControl)
             : process.InjectionSources;
-        if (sources is not { Count: > 0 } || process.NormalizedImagePath is null)
+        if (sources is not { Count: > 0 } || process.NormalizedImagePath is null || IsStartPendingLocked(process))
         {
             return false;
         }

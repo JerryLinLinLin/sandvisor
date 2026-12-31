@@ -106,7 +106,7 @@ internal sealed partial class SandboxDetectionPipeline
             return ActorStanding.Rejected;
         }
 
-        if (TryGetStartedTarget(trigger) is not { } target)
+        if (TryGetStartedTarget(trigger) is not { IsStartPending: false } target)
         {
             return ActorStanding.Pending;
         }
@@ -186,8 +186,8 @@ internal sealed partial class SandboxDetectionPipeline
     }
 
     /// <summary>
-    /// The process that the event acts on, or null while its start has not been reported. An older process can have
-    /// had the same ID.
+    /// The process that the event acts on, or null while nothing has been reported about it. An older process can
+    /// have had the same ID.
     /// </summary>
     private ProcessTrustSnapshot? TryGetStartedTarget(OpenEvent trigger) =>
         trigger.TargetProcessId > 4
@@ -224,7 +224,7 @@ internal sealed partial class SandboxDetectionPipeline
             return ActorStanding.Rejected;
         }
 
-        if (trust.IsVerdictPending)
+        if (trust.IsVerdictPending || trust.IsStartPending)
         {
             return ActorStanding.Pending;
         }
@@ -291,7 +291,7 @@ internal sealed partial class SandboxDetectionPipeline
                 && _processTrustTable.TryGetProcessTrust(pid, startKey) is { } ancestor
                 && seen.Add((ancestor.ProcessId, ancestor.ProcessStartKey)))
             {
-                isCheckRunning |= ancestor.IsVerdictPending;
+                isCheckRunning |= ancestor.IsVerdictPending || ancestor.IsStartPending;
                 remaining.Enqueue(ancestor);
             }
         }

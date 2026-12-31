@@ -5696,16 +5696,20 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         public LabProgram Start(int pid, string imagePath, LabProgram? parent = null, int reuse = 0)
         {
             var program = new LabProgram(pid, ((ulong)pid * 10ul) + (ulong)reuse, imagePath);
-            _ = Observe(processes:
+            _ = StartLate(program, parent);
+            return program;
+        }
+
+        /// <summary>Reports the start of a program that other reports may have named already.</summary>
+        public DetectionBatchOutput StartLate(LabProgram program, LabProgram? parent) =>
+            Observe(processes:
             [
-                Process(pid, program.StartKey, imagePath) with
+                Process(program.Pid, program.StartKey, program.ImagePath) with
                 {
                     ParentProcessId = parent?.Pid ?? 0,
                     ParentProcessStartKey = parent?.StartKey ?? 0ul,
                 },
             ]);
-            return program;
-        }
 
         public LabProgram StartSigned(int pid, string imagePath, string signerOrg, LabProgram? parent = null)
         {
@@ -6646,6 +6650,69 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         {
             Assert.True(output.Findings.Any(IsExplained) == isExcused, name);
             Assert.True(output.Findings.Any(static f => !IsExplained(f)) != isExcused, name);
+        }
+    }
+
+    [Fact]
+    public void SignatureThatArrivesBeforeTheStartRecordDecidesNothing()
+    {
+        // The guest sends signatures and process records through different queues, so either can come first.
+        // Without the start record nobody knows which program created the process.
+        const string password = @"C:\Users\admin\AppData\Roaming\Mozilla\Firefox\Profiles\ab12.default-release\key4.db";
+        const string dropper = @"C:\Users\admin\AppData\Local\Temp\setup.exe";
+        foreach (bool isOwnChild in new[] { true, false })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram launcher = lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", lab.Start(1000, ExplorerPath));
+            LabProgram other = lab.StartSigned(3580, FirefoxPath, "Mozilla Corporation", lab.Start(1004, ExplorerPath));
+            var child = new LabProgram(3604, 36_040ul, FirefoxPath);
+            lab.Verify(child, "Mozilla Corporation");
+            Assert.Empty(PrepareProcess(lab, launcher, child.Pid).Findings);
+            Assert.DoesNotContain(
+                lab.Observe(apis: [lab.Open(child.Pid, child.StartKey, password, "firefox.exe")]).Findings,
+                static f => f.RuleId == StoreOpenApiRuleId);
+
+            lab.Advance(TimeSpan.FromMilliseconds(4));
+            DetectionFindingDto[] findings =
+            [
+                .. lab.StartLate(child, isOwnChild ? launcher : other).Findings,
+                .. lab.Observe().Findings,
+                .. lab.Pipeline.FinalizeSessionEvaluation(lab.Now).Findings,
+            ];
+            Assert.Equal(isOwnChild, findings.Any(IsExplained));
+            Assert.Equal(!isOwnChild, findings.Any(static f => f.RuleId == HollowingRuleId));
+            Assert.Equal(!isOwnChild, findings.Any(static f => f.RuleId == StoreOpenApiRuleId));
+        }
+
+        // The program that acts can be the one whose start record is late, and it may come from an unsigned program.
+        foreach (bool hasUnsignedParent in new[] { false, true })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram parent = hasUnsignedParent
+                ? lab.Start(3000, dropper, lab.Start(1000, ExplorerPath))
+                : lab.Start(1000, ExplorerPath);
+            if (hasUnsignedParent)
+            {
+                lab.Verify(parent, signerOrg: null);
+            }
+
+            var browser = new LabProgram(3600, 36_000ul, FirefoxPath);
+            lab.Verify(browser, "Mozilla Corporation");
+            Assert.Empty(ChangeOwnSystemCode(lab, browser).Findings);
+            lab.Advance(TimeSpan.FromMilliseconds(4));
+            DetectionFindingDto[] findings = [.. lab.StartLate(browser, parent).Findings, .. lab.Observe().Findings];
+            Assert.Equal(!hasUnsignedParent, findings.Any(IsExplained));
+            Assert.Equal(hasUnsignedParent, findings.Any(static f => f.RuleId == "SV.Hook.Evasion.UnhookProtectText"));
+        }
+
+        // A start record that never comes must not hide the finding.
+        using (var lab = new PipelineLab(_tempRoot))
+        {
+            LabProgram launcher = lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", lab.Start(1000, ExplorerPath));
+            lab.Verify(new LabProgram(3604, 36_040ul, FirefoxPath), "Mozilla Corporation");
+            Assert.Empty(PrepareProcess(lab, launcher, 3604).Findings);
+            lab.Advance(ProcessTrustTable.VerdictWaitLimit);
+            Assert.Contains(lab.Observe().Findings, static f => f.RuleId == HollowingRuleId);
         }
     }
 

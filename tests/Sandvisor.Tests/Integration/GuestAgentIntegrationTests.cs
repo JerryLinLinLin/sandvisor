@@ -2395,6 +2395,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 agentDirectory: @"C:\ProgramData\Contoso\Agent",
                 guestVpnDirectory: null,
                 winFspInstallDirectory: null);
+            DateTimeOffset beforeStart = DateTimeOffset.UtcNow;
             Start(FirstKey, @"C:\Tools\writer.exe", isTracked: true);
 
             // The new name is reported, and the file keeps the one it was opened with.
@@ -2426,8 +2427,21 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
 
             // A change that cannot be told to be from either of them is counted as lost.
             collector.RecordProcessStop(WriterPid, exitCode: 0, processStartKey: SecondKey);
-            Report(CreateNewFile, 0ul, EtwTestPayloads.CreateNewFile(0x50ul, @"C:\Windows\System32\lost.exe"));
+            Report(CreateNewFile, 0ul, EtwTestPayloads.CreateNewFile(0x50ul, @"C:\Windows\System32\lost.exe"), beforeStart);
             Assert.Equal(1L, collector.DrainOrGetSince(0).CategoryDropDelta?.FileMutationDropped);
+
+            // A process that ends at once is known without a start key. The next one with its ID is not tracked, so
+            // nothing is lost when that one changes files.
+            const int ProbePid = WriterPid + 4;
+            const ulong NextKey = SecondKey + 8ul;
+            collector.RegisterTrackedRootProcess(ProbePid, @"C:\Windows\System32\cmd.exe", "cmd.exe");
+            collector.RecordProcessStop(ProbePid, exitCode: 0);
+            collector.RecordProcessStart(
+                ProbePid, parentProcessId: 0, @"C:\Tools\next.exe", commandLine: null, processStartKey: NextKey);
+            Report(CreateNewFile, NextKey, EtwTestPayloads.CreateNewFile(0x60ul, @"C:\Temp\next.txt"), pid: ProbePid);
+            Assert.Equal(1L, collector.DrainOrGetSince(0).CategoryDropDelta?.FileMutationDropped);
+            Report(CreateNewFile, NextKey - 1ul, EtwTestPayloads.CreateNewFile(0x70ul, @"C:\Temp\cmd.txt"), beforeStart, ProbePid);
+            Assert.Equal(2L, collector.DrainOrGetSince(0).CategoryDropDelta?.FileMutationDropped);
 
             void Start(ulong startKey, string imagePath, bool isTracked)
             {
@@ -2440,9 +2454,9 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                     WriterPid, parentProcessId: 0, imagePath, commandLine: null, processStartKey: startKey);
             }
 
-            void Report(ushort eventId, ulong startKey, byte[] payload) =>
+            void Report(ushort eventId, ulong startKey, byte[] payload, DateTimeOffset? at = null, int pid = WriterPid) =>
                 collector.HandleKernelFileEvent(
-                    eventId, version: 1, WriterPid, startKey, pointerSize: 8, payload, DateTime.UtcNow.ToFileTimeUtc());
+                    eventId, version: 1, pid, startKey, pointerSize: 8, payload, (at ?? DateTimeOffset.UtcNow).ToFileTime());
 
             IEnumerable<(string Action, string Path, string? ProcessName)> Files(ulong startKey) =>
                 collector.DrainOrGetSince(0).Files

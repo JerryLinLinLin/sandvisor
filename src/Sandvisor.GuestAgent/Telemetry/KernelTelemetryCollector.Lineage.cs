@@ -915,7 +915,10 @@ public sealed partial class KernelTelemetryCollector
                     || (knownParentPid > 4 && (_headlessExecTrackedPids.Contains(knownParentPid) || _recentlyExitedHeadlessExecPids.Contains(knownParentPid)))
                     || (effectiveCreatorPid > 4 && (_headlessExecTrackedPids.Contains(effectiveCreatorPid) || _recentlyExitedHeadlessExecPids.Contains(effectiveCreatorPid)));
 
-                RecordRecentlyExitedTrackedParentLocked(processId, effectiveStartKey);
+                RecordRecentlyExitedTrackedParentLocked(
+                    processId,
+                    effectiveStartKey,
+                    endedAtUtc: _processesByInstanceKey.GetValueOrDefault(targetKey)?.ExitedAtUtc ?? now);
                 _aliveTrackedPids.Remove(processId);
                 _headlessExecTrackedPids.Remove(processId);
                 _trackedPids.Remove(processId);
@@ -1199,7 +1202,7 @@ public sealed partial class KernelTelemetryCollector
                 if (wasTracked)
                 {
                     ulong recordedStartKey = processStartKey != 0 ? processStartKey : activeStartKey;
-                    RecordRecentlyExitedTrackedParentLocked(processId, recordedStartKey);
+                    RecordRecentlyExitedTrackedParentLocked(processId, recordedStartKey, endedAtUtc: timestamp);
                     if (wasHeadlessExec)
                     {
                         _recentlyExitedHeadlessExecPids.Add(processId);
@@ -1460,7 +1463,7 @@ public sealed partial class KernelTelemetryCollector
 
                     if (_trackedPids.Remove(processId))
                     {
-                        RecordRecentlyExitedTrackedParentLocked(processId, prevStartKey);
+                        RecordRecentlyExitedTrackedParentLocked(processId, prevStartKey, endedAtUtc: timestamp);
                     }
 
                     _ = _aliveTrackedPids.Remove(processId);
@@ -2662,7 +2665,8 @@ public sealed partial class KernelTelemetryCollector
                 }
                 else
                 {
-                    RecordRecentlyExitedTrackedParentLocked(childPid, childStartKey);
+                    RecordRecentlyExitedTrackedParentLocked(
+                        childPid, childStartKey, endedAtUtc: snapshot?.ExitedAtUtc ?? now);
                     if (_headlessExecTrackedPids.Contains(parentPid) || _recentlyExitedHeadlessExecPids.Contains(parentPid))
                     {
                         _recentlyExitedHeadlessExecPids.Add(childPid);
@@ -3004,7 +3008,7 @@ public sealed partial class KernelTelemetryCollector
     /// <summary>
     /// Must run before the process is taken off the tracked ones, so that no event falls in between.
     /// </summary>
-    private void RecordRecentlyExitedTrackedParentLocked(int processId, ulong processStartKey)
+    private void RecordRecentlyExitedTrackedParentLocked(int processId, ulong processStartKey, DateTimeOffset endedAtUtc)
     {
         long nowStamp = Stopwatch.GetTimestamp();
         if (_endedProcesses.Count >= MaxTrackedProcesses && !_endedProcesses.ContainsKey(processId))
@@ -3018,6 +3022,7 @@ public sealed partial class KernelTelemetryCollector
         _endedProcesses[processId] = new EndedProcess(
             processStartKey,
             _processesByInstanceKey.GetValueOrDefault(instanceKey)?.ImageName,
+            endedAtUtc,
             nowStamp);
 
         if (_recentlyExitedTrackedPids.Count >= MaxTrackedProcesses)

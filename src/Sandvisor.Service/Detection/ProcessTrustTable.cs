@@ -85,7 +85,8 @@ internal sealed record ProcessTrustSnapshot(
     bool IsVerdictMissing = false,
     bool IsInjectedByOther = false,
     bool IsControlledByOther = false,
-    ProcessTrustTable.ModuleCheck ForeignModuleCheck = ProcessTrustTable.ModuleCheck.Passed)
+    ProcessTrustTable.ModuleCheck ForeignModuleCheck = ProcessTrustTable.ModuleCheck.Passed,
+    bool IsStartPending = false)
 {
     /// <summary>
     /// Whether findings of this process count as those of an untrusted program. A Windows program that could not
@@ -857,6 +858,12 @@ internal sealed partial class ProcessTrustTable
         /// <summary>The guest has reported on this image, with or without a usable result.</summary>
         public bool HasGuestVerdict;
 
+        /// <summary>
+        /// The start of this process has been reported, so its parent is known. A signature or an injection can be
+        /// reported before that.
+        /// </summary>
+        public bool HasStartRecord;
+
         [JsonIgnore]
         public long FirstSeenTimestamp;
         public List<DroppedModule>? DroppedSystemModules;
@@ -1304,6 +1311,7 @@ internal sealed partial class ProcessTrustTable
         lock (_lock)
         {
             ProcessTrustRecord rec = GetOrCreateRecordLocked(processId, processStartKey);
+            rec.HasStartRecord = true;
             if (parentProcessId > 0)
             {
                 // The creator can become known after the declared parent; its start key belongs to that parent only.

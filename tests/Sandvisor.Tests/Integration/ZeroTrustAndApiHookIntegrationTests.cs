@@ -5318,9 +5318,14 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             (Autologger, 0u, @"SYSTEM\CurrentControlSet\Control\WMI\Autologger", KeyRead, AutologgerRead),
             (AutologgerKey, 0u, "EventLog-System", KeyRead, AutologgerRead),
 
-            (AgentKey, Denied, AgentName, KeyRead, Tamper),
-            (AutologgerKey, Denied, "EventLog-System", KeyRead, Tamper),
-            (AgentKey + @"\PerformanceTamper", Denied, "PerformanceTamper", KeyRead, Tamper),
+            (AgentKey + @"\RuntimeState", Denied, "RuntimeState", KeyRead, AgentRead),
+            (AutologgerKey, Denied, "EventLog-System", KeyRead, AutologgerRead),
+            (AutologgerKey + @"\{9a7d7195} ", 0u, "{9a7d7195} ", KeyRead, AutologgerRead),
+
+            (AgentKey, Denied, AgentName, 0x2_001Fu, Tamper),
+            (AutologgerKey, Denied, "EventLog-System", 0xF003Fu, Tamper),
+            (AgentKey + @"\PerformanceTamper", Denied, "PerformanceTamper", 0xF003Fu, Tamper),
+            (AgentKey + @"\RuntimeState", Denied, "Linkage", KeyRead, Tamper),
             (AgentKey, 0u, AgentName, 0x2_001Fu, Tamper),
             (AgentKey, 0u, string.Empty, 0x2_001Fu, Tamper),
             (AgentKey, 0u, "Linkage", KeyRead, Tamper),
@@ -5390,19 +5395,22 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
 
         // The harmless open of a key with the same last part explains itself and no other one.
         const string OwnKey = @"\REGISTRY\USER\S-1-5-21-1-2-3-1001\Software\Contoso\" + AgentService;
-        foreach (bool isAgentKeyRecorded in new[] { false, true })
+        foreach (uint status in new[] { 0u, Denied })
         {
-            AgentVisitor decoy = CreateVisitor();
-            decoy.Hook!.OpenKey(decoy.Tick(), @"Software\Contoso\" + AgentService, KeyRead);
-            if (isAgentKeyRecorded)
+            foreach (bool isAgentKeyRecorded in new[] { false, true })
             {
-                decoy.Hook.OpenKey(decoy.Now, AgentName, KeyRead);
-            }
+                AgentVisitor decoy = CreateVisitor();
+                decoy.Hook!.OpenKey(decoy.Tick(), @"Software\Contoso\" + AgentService, KeyRead, status);
+                if (isAgentKeyRecorded)
+                {
+                    decoy.Hook.OpenKey(decoy.Now, AgentName, KeyRead, status);
+                }
 
-            decoy.WaitUntilRead();
-            Kernel(decoy, OpenKey, EtwTestPayloads.OpenKey(AgentKey), decoy.Now);
-            Kernel(decoy, OpenKey, EtwTestPayloads.OpenKey(OwnKey), decoy.Now);
-            Assert.Equal([isAgentKeyRecorded ? AgentRead : Tamper], Read(decoy));
+                decoy.WaitUntilRead();
+                Kernel(decoy, OpenKey, EtwTestPayloads.OpenKey(AgentKey, status), decoy.Now);
+                Kernel(decoy, OpenKey, EtwTestPayloads.OpenKey(OwnKey, status), decoy.Now);
+                Assert.Equal([isAgentKeyRecorded ? AgentRead : Tamper], Read(decoy));
+            }
         }
 
         // The end of a long name is missing in the record, so it does not show which key it is about.
@@ -5456,9 +5464,12 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             Assert.Equal(isHooked ? [Enumeration, Tamper] : [Enumeration], Read(lister));
         }
 
-        AgentVisitor unhooked = CreateVisitor(isHooked: false);
-        Kernel(unhooked, OpenKey, EtwTestPayloads.OpenKey(AgentKey), unhooked.Tick());
-        Assert.Equal([Tamper], Read(unhooked));
+        foreach (uint status in new[] { 0u, Denied })
+        {
+            AgentVisitor unhooked = CreateVisitor(isHooked: false);
+            Kernel(unhooked, OpenKey, EtwTestPayloads.OpenKey(AgentKey, status), unhooked.Tick());
+            Assert.Equal([Tamper], Read(unhooked));
+        }
 
         AgentVisitor CreateVisitor(bool isHooked = true)
         {

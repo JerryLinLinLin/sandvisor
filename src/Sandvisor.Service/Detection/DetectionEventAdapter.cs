@@ -85,8 +85,12 @@ internal sealed class DetectionEventAdapter
     private const uint BackupPrivilegeMask = 1u << 17;
     private const uint RestorePrivilegeMask = 1u << 18;
     private const uint DebugPrivilegeMask = 1u << 20;
-    private const uint HighValuePrivilegeMask =
-        TcbPrivilegeMask | LoadDriverPrivilegeMask | BackupPrivilegeMask | RestorePrivilegeMask | DebugPrivilegeMask;
+    private const uint HighValueAdministratorPrivilegeMask =
+        LoadDriverPrivilegeMask | BackupPrivilegeMask | RestorePrivilegeMask | DebugPrivilegeMask;
+    private const uint HighValuePrivilegeMask = TcbPrivilegeMask | HighValueAdministratorPrivilegeMask;
+
+    /// <summary>The Windows library through which .NET programs and PowerShell use WMI.</summary>
+    private const string WmiClientLibraryName = "WMINet_Utils.dll";
 
     private const uint ApiEventFlagHwbpContext = 0x0800u;
     private const double HostNetworkAttributionWindowMs = 3_000.0;
@@ -2731,6 +2735,16 @@ internal sealed class DetectionEventAdapter
         }
     }
 
+    /// <summary>
+    /// Whether the Windows library for WMI made this call. It turns on every privilege that an administrator has
+    /// before each query. Any library can have its name, so a process that loaded one from outside the folders of
+    /// Windows and installed programs is not believed until that one is checked.
+    /// </summary>
+    private bool IsWmiClientLibraryCall(TelemetryApiEvent api) =>
+        api.CallerModule?.StartsWith(WmiClientLibraryName + "+", StringComparison.OrdinalIgnoreCase) == true
+        && _findProcessTrust?.Invoke(api.ProcessId, api.ProcessStartKey)
+            is { ForeignModuleCheck: ProcessTrustTable.ModuleCheck.Passed };
+
     private static bool IsSelfTargetedApiCall(TelemetryApiEvent api)
     {
         // Authoritative structured TargetProcessId takes precedence over text heuristics so
@@ -3581,7 +3595,9 @@ internal sealed class DetectionEventAdapter
                         // weak tag. The driver and operating system privileges, or debug together with backup or
                         // restore, keep the heavy tag.
                         uint privilegedCore = highValuePrivs & (TcbPrivilegeMask | LoadDriverPrivilegeMask);
-                        fields["tag"] = (highValuePrivs & ~(BackupPrivilegeMask | RestorePrivilegeMask)) == 0u ? "backup_priv"
+                        bool isForWmi = highValuePrivs == HighValueAdministratorPrivilegeMask && IsWmiClientLibraryCall(api);
+                        fields["tag"] = isForWmi ? "debug_priv_mixed"
+                            : (highValuePrivs & ~(BackupPrivilegeMask | RestorePrivilegeMask)) == 0u ? "backup_priv"
                             : highValuePrivs != DebugPrivilegeMask ? "priv_enabled"
                             : enabledPrivs == DebugPrivilegeMask ? "debug_priv_only"
                             : "debug_priv_mixed";

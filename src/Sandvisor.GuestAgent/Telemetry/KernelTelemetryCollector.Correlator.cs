@@ -5142,25 +5142,28 @@ public sealed partial class KernelTelemetryCollector
 
         if (touchesAgentService || touchesAutologger)
         {
-            // Changing anything here is tampering, and so is an open that was refused, because the caller may have
-            // asked for write access. The event does not show the rights, so an open that succeeded waits for the
-            // API hook to say that it was only for reading. One that found no key gives the caller nothing. Windows
-            // looks for a \Performance subkey below every service when a program lists performance counters.
+            // Changing anything here is tampering, and so is asking for the right to. The event does not show the
+            // rights, so an open waits for the API hook to say that it was only for reading, also when it was
+            // refused: a list of all services runs into the agent's protected subkeys. One that found no key gives
+            // the caller nothing. Windows looks for a \Performance subkey below every service when a program lists
+            // performance counters.
             bool isPerformanceKey = touchesAgentService
                 && !touchesAutologger
                 && MatchesRegistrySubkeySegment(rawKeyPath, string.Concat(@"\Services\", agentService, @"\Performance"));
             var caller = new AgentCaller(processId, processStartKey, processName, timestamp, TelemetrySource.LiveKernel);
-            if (isMutation || eventId != 2 || (ntStatus == StatusAccessDeniedNt && !isPerformanceKey))
+            if (isMutation || eventId != 2)
             {
                 ReportAgentKeyTamper(caller, touchesAgentService, isMutation, rawKeyPath, ntStatus);
                 return;
             }
 
+            bool isRefused = ntStatus == StatusAccessDeniedNt;
             string observedCategory = isPerformanceKey ? "PerfCounter"
                 : touchesAutologger ? AutologgerReadCategory
                 : IsCallerDoingBulkServiceKeySweep(processId, timestamp.UtcTicks) ? "Enumeration"
                 : AgentAccessCategory;
-            if (ntStatus == 0u && observedCategory is AutologgerReadCategory or AgentAccessCategory)
+            if ((ntStatus == 0u && observedCategory is AutologgerReadCategory or AgentAccessCategory)
+                || (isRefused && !isPerformanceKey))
             {
                 HoldAgentOpen(
                     new AgentOpenRequest(caller, TargetPid: 0, TargetThreadId: null, DesiredAccess: 0u, ntStatus)
@@ -5175,7 +5178,7 @@ public sealed partial class KernelTelemetryCollector
             ReportAgentKeyObserved(caller, observedCategory, rawKeyPath, ntStatus);
         }
 
-        if (!isMutation && eventId == 2 && ntStatus == 0u)
+        if (!isMutation && eventId == 2 && ntStatus is 0u or StatusAccessDeniedNt)
         {
             // Uses up the hook record of this open, so that it cannot explain another key with the same last part.
             _ = Volatile.Read(ref _hookEvidence)?.TryConfirmKeyRead(processId, processStartKey, rawKeyPath, timestamp);
@@ -5640,7 +5643,7 @@ public sealed partial class KernelTelemetryCollector
                 }
 
                 ulong startKey = _activeStartKeyByPid.GetValueOrDefault(pid);
-                RecordRecentlyExitedTrackedParentLocked(pid, startKey);
+                RecordRecentlyExitedTrackedParentLocked(pid, startKey, endedAtUtc: now);
                 bool wasHeadless = _headlessExecTrackedPids.Remove(pid);
                 _ = _trackedPids.Remove(pid);
                 RemoveTrackedPid(pid);

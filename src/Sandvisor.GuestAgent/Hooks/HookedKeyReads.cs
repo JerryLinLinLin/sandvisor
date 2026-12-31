@@ -127,7 +127,8 @@ internal sealed class HookedKeyReads
 
     private static int HashLastPart(string path)
     {
-        ReadOnlySpan<char> trimmed = path.AsSpan().TrimEnd('\\');
+        // The names in kernel events are trimmed when they are read, and some keys of Windows end with a space.
+        ReadOnlySpan<char> trimmed = path.AsSpan().Trim().TrimEnd('\\');
         return string.GetHashCode(trimmed[(trimmed.LastIndexOf('\\') + 1)..], StringComparison.OrdinalIgnoreCase);
     }
 }

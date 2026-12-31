@@ -480,6 +480,14 @@ internal sealed partial class ProcessTrustTable
         HasNoVerdictLocked(rec)
         && Stopwatch.GetElapsedTime(rec.FirstSeenTimestamp, _timestampProvider()) < VerdictWaitLimit;
 
+    /// <summary>
+    /// Whether the parent of a process is unknown only because its start is still being reported. A start that is
+    /// never reported stops counting as late after the time that a signature check may take.
+    /// </summary>
+    private bool IsStartPendingLocked(ProcessTrustRecord rec) =>
+        !rec.HasStartRecord
+        && Stopwatch.GetElapsedTime(rec.FirstSeenTimestamp, _timestampProvider()) < VerdictWaitLimit;
+
     private bool HasNoVerdictLocked(ProcessTrustRecord rec) =>
         !rec.HasGuestVerdict
         && rec.TrustTier == ImageSignatureTrustTier.Unknown
@@ -527,6 +535,7 @@ internal sealed partial class ProcessTrustTable
                 && (!IsInShippedProgramFolder(rec.NormalizedImagePath) || IsWrittenSystemFileLocked(rec.NormalizedImagePath!)),
             IsInjectedByOther: IsInjectedByOtherLocked(rec, onlyIfControlled: false, writerResults),
             IsControlledByOther: IsInjectedByOtherLocked(rec, onlyIfControlled: true, writerResults),
-            ForeignModuleCheck: GetForeignModuleCheckLocked(rec));
+            ForeignModuleCheck: GetForeignModuleCheckLocked(rec),
+            IsStartPending: IsStartPendingLocked(rec));
     }
 }

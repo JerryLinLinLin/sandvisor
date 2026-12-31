@@ -2235,7 +2235,7 @@
     },
     "SV.Hook.PrivEsc.DebugPrivilegeMixed": {
       "title": "同时启用了调试权限和普通权限",
-      "description": "某个以管理员身份运行的程序在一次请求中启用了 SeDebugPrivilege 和一些普通权限，其中没有可控制驱动程序、备份或操作系统的权限。"
+      "description": "某个以管理员身份运行的程序在一次请求中启用了 SeDebugPrivilege 和一些普通权限，其中没有可控制驱动程序、备份或操作系统的权限；或者是 Windows 的 WMI 组件一次启用了全部权限，它在每次查询前都会这样做。"
     },
     "SV.Hook.PrivEsc.BackupPrivilege": {
       "title": "启用了备份或还原权限",

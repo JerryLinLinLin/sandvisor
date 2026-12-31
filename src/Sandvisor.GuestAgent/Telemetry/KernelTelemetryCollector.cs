@@ -45,7 +45,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         ulong ProcessStartKey,
         long ExitedTimestamp);
 
-    private readonly record struct EndedProcess(ulong ProcessStartKey, string? Name, long EndedTimestamp);
+    private readonly record struct EndedProcess(
+        ulong ProcessStartKey,
+        string? Name,
+        DateTimeOffset EndedAtUtc,
+        long EndedTimestamp);
 
     private readonly record struct ServiceClientAttribution(
         int ClientProcessId,
@@ -1270,11 +1274,14 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 && (!_trackedPidSet.ContainsKey(processId)
                     || !TryResolveEventStartKeyLocked(processId, headerStartKey, out processStartKey)))
             {
-                // Start keys only grow. A higher one is a later process with the same ID, which is not tracked.
-                // Anything else may be a change made by a tracked process that is known no longer.
+                // Start keys only grow. A higher one is a later process with the same ID, which is not tracked, and
+                // where a key is missing, the time tells the same. Anything else may be a change made by a tracked
+                // process that is known no longer.
                 if (!isRead
                     && ended.EndedTimestamp != 0L
-                    && (headerStartKey == 0ul || ended.ProcessStartKey == 0ul || headerStartKey < ended.ProcessStartKey))
+                    && (headerStartKey == 0ul || ended.ProcessStartKey == 0ul
+                        ? timestamp <= ended.EndedAtUtc
+                        : headerStartKey < ended.ProcessStartKey))
                 {
                     _fileMutationDroppedTotal++;
                 }
@@ -1282,7 +1289,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 return;
             }
 
-            if (coalesce && !ShouldEmitFileActionLocked(                new FileActionThrottleKey(processId, processStartKey, action, normalizedPath, sizeBytes > 0),
+            if (coalesce && !ShouldEmitFileActionLocked(
+                new FileActionThrottleKey(processId, processStartKey, action, normalizedPath, sizeBytes > 0),
                 timestamp.UtcTicks))
             {
                 return;

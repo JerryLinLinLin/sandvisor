@@ -1746,7 +1746,7 @@
     {
       "id": "SV.Hook.PrivEsc.DebugPrivilegeMixed",
       "title": "Debug privilege turned on together with ordinary privileges",
-      "description": "An elevated program turned on SeDebugPrivilege along with ordinary privileges in one request. None of the others gives control over drivers, backups, or the operating system.",
+      "description": "An elevated program turned on SeDebugPrivilege along with ordinary privileges in one request. None of the others gives control over drivers, backups, or the operating system, or the Windows library for WMI turned on all of them at once, as it does before every query.",
       "group": "SV.Hook.PrivEsc.RoutinePrivilege",
       "groupTitle": "Powerful privilege turned on by an elevated program",
       "severity": "suspicious",

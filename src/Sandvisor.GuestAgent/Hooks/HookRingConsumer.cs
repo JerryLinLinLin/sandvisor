@@ -967,8 +967,9 @@ internal sealed unsafe class HookRingConsumer : IHookEvidenceSource, IDisposable
             InspectProcessOpen(rec, caller);
         }
         else if (rec.ApiId is (uint)SvApiId.NtOpenKey or (uint)SvApiId.NtOpenKeyEx
-            && rec.NtStatusOrRet >= 0
-            && _telemetryCollector.InspectHookedKeyOpen(caller, argsSummary, unchecked((uint)rec.AuxValue))
+            && rec.NtStatusOrRet is >= 0 or HookNative.StatusAccessDenied
+            && _telemetryCollector.InspectHookedKeyOpen(
+                caller, argsSummary, unchecked((uint)rec.AuxValue), isRefused: rec.NtStatusOrRet < 0)
             && argsSummary is not null
             && (rec.EventFlags & HookAbiConstants.EventFlagTruncated) == 0)
         {

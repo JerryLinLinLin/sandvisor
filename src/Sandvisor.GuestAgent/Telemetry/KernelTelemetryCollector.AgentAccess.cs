@@ -247,16 +247,22 @@ public sealed partial class KernelTelemetryCollector
             caller.Source);
 
     /// <summary>
-    /// A hooked process got a handle to a registry key. An open that can change a key of the agent or of an event
-    /// tracing session counts at once, also as part of a list of all services: renaming a key gives no event later.
-    /// Returns whether the handle can only read. Even then the key may be the agent's, because the name can be
-    /// relative to a key that was open already.
+    /// A hooked process opened a registry key, or was refused. A handle that can change a key of the agent or of an
+    /// event tracing session counts at once, also as part of a list of all services: renaming a key gives no event
+    /// later. Returns whether the process asked for nothing but reading. Even then the key may be the agent's,
+    /// because the name can be relative to a key that was open already.
     /// </summary>
-    internal bool InspectHookedKeyOpen(in AgentCaller caller, string? name, uint desiredAccess)
+    internal bool InspectHookedKeyOpen(in AgentCaller caller, string? name, uint desiredAccess, bool isRefused)
     {
         if ((desiredAccess & KeyChangeAccessMask) == 0u)
         {
             return (desiredAccess & MaximumAllowed) == 0u;
+        }
+
+        if (isRefused)
+        {
+            // The kernel event of this open is reported, because nothing explains it.
+            return false;
         }
 
         string agentService = Volatile.Read(ref _agentServiceName);

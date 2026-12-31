@@ -2990,6 +2990,37 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         Assert.Equal([Only], powerShell.RuleIds.Where(static id => id.StartsWith("SV.Hook.", StringComparison.Ordinal)));
         Assert.True(powerShell.Score >= JuliusScoringEngine.SafeThreshold, $"score {powerShell.Score}");
 
+        // The Windows library for WMI turns on everything an administrator has before each query. Another library with
+        // its name gets no credit for that, and neither does any other caller or a selection of privileges.
+        const string AllAtOnce = "disableAll=false, privCount=24, firstLuid=9, firstAttrs=0x00000002, enabledPrivs=0x73DEFF20";
+        (string Caller, string Arguments, string? Library, string Expected)[] requests =
+        [
+            ("WMINet_Utils.dll+0x4547", AllAtOnce, null, Mixed),
+            ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Users\u\Downloads\WMINet_Utils.dll", Heavy),
+            ("WMINet_Utils.dll+0x4547", $"{FirstIsDebug}, enabledPrivs=0x00100400", null, Heavy),
+            ("tool.exe+0x4547", AllAtOnce, null, Heavy),
+        ];
+        foreach ((string caller, string arguments, string? library, string expected) in requests)
+        {
+            using var inventory = new GuestSession(_tempRoot);
+            inventory.Start(Pid, GuestSession.PowerShellPath, "powershell.exe");
+            if (library is not null)
+            {
+                inventory.Load(Pid, library);
+            }
+
+            for (int i = 0; i < 10; i++)
+            {
+                inventory.Api(Pid, "Process", "NtAdjustPrivilegesToken", arguments, callerTier: 1u, callerModule: caller);
+                inventory.Flush();
+            }
+
+            Assert.Equal([expected], inventory.RuleIds.Where(static id => id.StartsWith("SV.Hook.", StringComparison.Ordinal)));
+            Assert.True(
+                expected == Mixed ? inventory.Score >= JuliusScoringEngine.SafeThreshold : inventory.Score <= 45,
+                $"{caller}, {arguments}: score {inventory.Score}");
+        }
+
         // The Git for Windows shell turns on restore, backup, and debug one call at a time in every bash it starts.
         using var gitShells = new GuestSession(_tempRoot);
         gitShells.Start(Pid, @"C:\Users\u\Downloads\Git-setup.exe", "Git-setup.exe");
@@ -4153,6 +4184,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         {
             string stateDirectory = Path.Combine(root, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stateDirectory);
+            trust ??= new ProcessTrustTable(GetTimestamp);
+            _adapter.AttachProcessTrustLookup(trust.TryGetProcessTrust);
             _pipeline = new SandboxDetectionPipeline(
                 "sbx-accuracy",
                 "Accuracy Lab",
@@ -4162,7 +4195,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                 _clients,
                 new NeroReportEngine(_clients),
                 NullLogger.Instance,
-                timestampProvider: () => (long)((_now - Origin).TotalSeconds * Stopwatch.Frequency),
+                timestampProvider: GetTimestamp,
                 processTrustTable: trust);
         }
 
@@ -4193,10 +4226,16 @@ public sealed class DetectionV4IntegrationTests : IDisposable
 
         public void Api(
             int pid, string category, string api, string arguments, uint callerTier = 2u, string status = "0x00000000",
-            string? detail = null) =>
+            string? detail = null, string? callerModule = null) =>
             _apis.Add(new TelemetryApiEvent(
                 ++_sequence, Next(), 0x0100u, category, api, "ntdll.dll", arguments, status,
-                NameOf(pid), pid, pid + 1, KeyOf(pid), callerTier, Detail: detail));
+                NameOf(pid), pid, pid + 1, KeyOf(pid), callerTier, callerModule, Detail: detail));
+
+        /// <summary>Reports a library that the kernel found to be unsigned.</summary>
+        public void Load(int pid, string libraryPath) =>
+            _kernelEvents.Add(new TelemetryStructuredEtwEvent(
+                ++_sequence, Next(), TelemetryStructuredEtwKind.ModuleLoad, pid, KeyOf(pid), NameOf(pid), "ImageLoad",
+                libraryPath, Detail: null, SignatureLevel: 1));
 
         public void File(int pid, string action, string path, string? oldPath = null) =>
             _files.Add(new TelemetryFileEvent(
@@ -4248,6 +4287,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             _scripts.Clear();
             _kernelEvents.Clear();
 
+            // The pipeline records what it learns about each process before the second reading of the batch needs it.
+            DetectionBatchOutput output = _pipeline.EvaluateGuestBatch(batch);
             var adapted = new List<OpenEvent>();
             _adapter.AdaptGuestBatch(batch, adapted, new List<HookCoincidenceSignal>());
             foreach (OpenMatch match in _evaluator.EvaluateBatch(adapted).Matches)
@@ -4255,7 +4296,6 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                 RuleIds.Add(match.RuleId);
             }
 
-            DetectionBatchOutput output = _pipeline.EvaluateGuestBatch(batch);
             foreach (DetectionFindingDto finding in output.Findings)
             {
                 FindingIds.Add(finding.RuleId);
@@ -4276,6 +4316,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         public void Dispose() => _clients.Dispose();
 
         private static ulong KeyOf(int pid) => (ulong)pid * 10UL;
+
+        private long GetTimestamp() => (long)((_now - Origin).TotalSeconds * Stopwatch.Frequency);
 
         private string NameOf(int pid) => Path.GetFileName(_imagePaths[pid]);
 
