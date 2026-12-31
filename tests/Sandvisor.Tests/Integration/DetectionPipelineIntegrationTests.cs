@@ -7161,6 +7161,44 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     }
 
     [Fact]
+    public void ReconCommandsCountForTheProgramThatStartsThem()
+    {
+        const string Burst = "SV.Discovery.Burst.ReconCommands";
+        string[] four = ["whoami.exe", "ipconfig.exe", "systeminfo.exe", "tasklist.exe"];
+        Assert.Equal(1, CountBursts(four, isSameParent: true, TimeSpan.FromSeconds(2)));
+        Assert.Equal(1, CountBursts([.. four, "netstat.exe", "nltest.exe"], isSameParent: true, TimeSpan.FromSeconds(2)));
+
+        // Neither the same command again and again, nor three of them, nor four in a minute, nor one each by four programs.
+        Assert.Equal(0, CountBursts([.. Enumerable.Repeat("ipconfig.exe", 8)], isSameParent: true, TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, CountBursts([.. four[..3], "notepad.exe"], isSameParent: true, TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, CountBursts(four, isSameParent: true, TimeSpan.FromSeconds(15)));
+        Assert.Equal(0, CountBursts(four, isSameParent: false, TimeSpan.FromSeconds(2)));
+
+        int CountBursts(string[] commands, bool isSameParent, TimeSpan between)
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram explorer = lab.Start(1000, ExplorerPath);
+            LabProgram[] shells = [.. Enumerable.Range(0, commands.Length).Select(i => lab.Start(2000 + (i * 4), @"C:\Windows\System32\cmd.exe", explorer))];
+            var outputs = new List<DetectionBatchOutput>();
+            for (int i = 0; i < commands.Length; i++)
+            {
+                lab.Advance(between);
+                LabProgram parent = shells[isSameParent ? 0 : i];
+                outputs.Add(lab.Observe(processes:
+                [
+                    lab.Process(5000 + (i * 4), 50_000ul + (ulong)i, @"C:\Windows\System32\" + commands[i]) with
+                    {
+                        ParentProcessId = parent.Pid,
+                        ParentProcessStartKey = parent.StartKey,
+                    },
+                ]));
+            }
+
+            return outputs.Sum(static output => output.Findings.Where(static f => f.RuleId == Burst).Sum(static f => f.Occurrences));
+        }
+    }
+
+    [Fact]
     public void OnlyWhatWasWrittenBeforeAStartLedToIt()
     {
         // An installer runs a library and unpacks another one a moment later. Older records arrive together with that write.

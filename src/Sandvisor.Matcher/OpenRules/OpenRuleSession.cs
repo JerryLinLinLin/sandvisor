@@ -955,11 +955,17 @@ public sealed class OpenRuleSession
             }
         }
 
-        var key = new WindowKey(
-            rule.Index,
-            hostAudit ? 0 : item.ProcessId,
-            hostAudit ? 0UL : item.ProcessStartKey,
-            hostAudit);
+        // Every start is a process of its own, so starts are counted for the program that made them.
+        (int pid, ulong startKey) = item.Event == "process.start" && rule.After is null
+            ? (item.ParentProcessId, item.ParentProcessStartKey)
+            : (item.ProcessId, item.ProcessStartKey);
+        if (!hostAudit && (pid == 0 || startKey == 0))
+        {
+            _missingFields = true;
+            return false;
+        }
+
+        var key = new WindowKey(rule.Index, hostAudit ? 0 : pid, hostAudit ? 0UL : startKey, hostAudit);
         long now = item.TimestampUtc.UtcTicks;
         long length = rule.WithinSeconds * TimeSpan.TicksPerSecond;
         if (!hostAudit && now < _windowCleanupTicks - MaxBoundedClockSkewTicks)

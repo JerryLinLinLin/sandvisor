@@ -641,14 +641,33 @@ static NTSTATUS NTAPI HookNtCreateKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK
   return status;
 }
 
+// Whether the key is named like the event tracing sessions of the event log. The caller has the list
+// of sessions open already, so the name starts with this.
+static bool IsEventLogSessionName(_In_opt_ const OBJECT_ATTRIBUTES* object_attributes) {
+  static const char kPrefix[] = "EventLog-";
+  enum { kPrefixChars = sizeof(kPrefix) - 1u };
+  OBJECT_ATTRIBUTES attributes = {0};
+  UNICODE_STRING name = {0};
+  uint16_t start[kPrefixChars] = {0};
+  return object_attributes != NULL &&
+         SvSafeCopyBytes(&attributes, object_attributes, sizeof(attributes)) &&
+         attributes.ObjectName != NULL &&
+         SvSafeCopyBytes(&name, attributes.ObjectName, sizeof(name)) && name.Buffer != NULL &&
+         name.Length >= sizeof(start) && SvSafeCopyBytes(start, name.Buffer, sizeof(start)) &&
+         SvWideStartsWithAsciiIgnoreCase(start, kPrefixChars, kPrefix, kPrefixChars);
+}
+
 // Windows DLLs read the registry all the time, and nothing follows from it. The reads of the
 // program itself are needed, also when the program is a part of Windows, like reg.exe: only they
 // tell the guest that an open of the agent's key, which the kernel reports without the access, was
-// harmless.
-static bool IsKeyOpenPublished(_In_ const SvCallerInfo* caller, _In_ ACCESS_MASK desired_access) {
+// harmless. The same goes for the sessions of the event log, which a Windows DLL reads when
+// wevtutil.exe removes an event source.
+static bool IsKeyOpenPublished(_In_ const SvCallerInfo* caller, _In_ ACCESS_MASK desired_access,
+                               _In_opt_ const OBJECT_ATTRIBUTES* object_attributes) {
   return (desired_access & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY)) != 0u ||
          caller->trust_tier >= kSvCallerTrustApp ||
-         caller->module_base == (uintptr_t)SvGetMainImageBase();
+         caller->module_base == (uintptr_t)SvGetMainImageBase() ||
+         IsEventLogSessionName(object_attributes);
 }
 
 static NTSTATUS NTAPI HookNtOpenKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK desired_access,
@@ -664,7 +683,7 @@ static NTSTATUS NTAPI HookNtOpenKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK d
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  if (IsKeyOpenPublished(&caller, desired_access)) {
+  if (IsKeyOpenPublished(&caller, desired_access, object_attributes)) {
     uint16_t flags = 0u;
     char key_path[256] = {0};
     const uint16_t len =
@@ -691,7 +710,7 @@ static NTSTATUS NTAPI HookNtOpenKeyEx(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  if (IsKeyOpenPublished(&caller, desired_access)) {
+  if (IsKeyOpenPublished(&caller, desired_access, object_attributes)) {
     uint16_t flags = 0u;
     char key_path[256] = {0};
     const uint16_t len =

@@ -36,6 +36,39 @@ namespace Sandvisor.Tests.Integration;
 public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestratorTestBase
 {
     [Fact]
+    public async Task ParentDisksStayReadableForSandboxesWhileOthersStart()
+    {
+        // A sandbox gets access to its parent disks and starts a moment later. Another one that prepares its folders or
+        // saves settings in between must not take that access away. The folder is only secured in an elevated process.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string root = Path.Combine(Path.GetTempPath(), $"sandvisor-parent-access-{Guid.NewGuid():N}");
+        var virtualMachines = new SecurityIdentifier("S-1-5-83-0");
+        try
+        {
+            using var store = new SandvisorConfigStore(root);
+            SandvisorGlobalSettings settings = (await store.GetStateAsync(ct)).Settings;
+            var parentDisk = new FileInfo(Path.Combine(store.BaseImagesDirectory, "parent.vhdx"));
+            await File.WriteAllBytesAsync(parentDisk.FullName, [], ct);
+            FileSecurity security = parentDisk.GetAccessControl();
+            security.AddAccessRule(new FileSystemAccessRule(virtualMachines, FileSystemRights.Read, AccessControlType.Allow));
+            parentDisk.SetAccessControl(security);
+            Directory.Delete(store.CacheDirectory);
+
+            store.EnsureDirectoriesExist();
+            Assert.True(Directory.Exists(store.CacheDirectory));
+            await store.UpdateSettingsAsync(settings with { EnableWarmStandby = !settings.EnableWarmStandby }, ct);
+
+            Assert.Contains(
+                parentDisk.GetAccessControl().GetAccessRules(true, false, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>(),
+                rule => rule.IdentityReference == virtualMachines);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task GetStatusAndUpdateSettingsPersistAcrossNamedPipeCalls()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

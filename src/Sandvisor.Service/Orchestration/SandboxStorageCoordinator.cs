@@ -751,7 +751,7 @@ internal sealed partial class SandboxStorageCoordinator
             string clonedName = normalizedRequestedName
                 ?? SandvisorLocalizer.Format("Templates.CloneNameFormat", sourceTemplate.Name);
 
-            _configStore.EnsureDirectoryStructure();
+            _configStore.EnsureDirectoriesExist();
 
             string clonedTemplateId = $"tpl-{Guid.NewGuid().ToString("N")[..12]}";
             string clonedVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{clonedTemplateId}.vhdx");

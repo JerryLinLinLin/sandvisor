@@ -2313,6 +2313,10 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
 
         // An ordinary string ends at its NUL, so nothing was cut off.
         Assert.Equal([(@"SvNoSuchFolder\SvPlain", false)], NamesOf("DeleteFileW"));
+
+        // What Windows itself reads is only recorded for the sessions of the event log: SvUnreported is not listed above.
+        Assert.Single(run.Events, static ev => ev.ApiName == "NtOpenKey"
+            && ev.ArgumentsSummary?.Contains("EventLog-SvSession", StringComparison.Ordinal) == true);
     }
 
     [Theory]

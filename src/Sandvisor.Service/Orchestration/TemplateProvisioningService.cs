@@ -814,7 +814,7 @@ internal sealed partial class TemplateProvisioningService : IAsyncDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            _configStore.EnsureDirectoryStructure();
+            _configStore.EnsureDirectoriesExist();
 
             // Step 1: Create differencing VHDX backed by the read-only pure BaseImage VHDX.
             ReportProgress("TemplateStep.CreatingDisk", 8);
