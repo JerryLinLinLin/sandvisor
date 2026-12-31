@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAtUtc": "2026-12-30T04:10:43.031767Z",
+  "updatedAtUtc": "2026-12-31T04:11:17.098447Z",
   "entries": [
     {
       "wingetId": "Google.Chrome",
@@ -614,7 +614,7 @@
         "rar",
         "archive"
       ],
-      "latestVersion": "26.06",
+      "latestVersion": "26.07",
       "iconSha256": "c7aec35e3fbbdd567b7bcda3f53f95f1e9f482bf9aec39139415066e7c62e099",
       "needsLightBackdrop": false
     },
