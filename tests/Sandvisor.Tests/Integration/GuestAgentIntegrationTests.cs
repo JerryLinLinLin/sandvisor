@@ -6549,6 +6549,50 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StartEventNamesTheCreatorAlsoOfAProgramThatHasEnded(bool hasEnded)
+    {
+        // A tracked program names another process as the parent of the one it creates. That one can be over before the
+        // kernel event about its start is read.
+        const int creatorPid = 900_800;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string imagePath = Path.Combine(Environment.SystemDirectory, "sort.exe");
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        collector.RegisterTrackedRootProcess(creatorPid, @"C:\Tools\root.exe", "root.exe", suppressLateAttach: true);
+        using Process program = StartWaitingSort(imagePath);
+        try
+        {
+            ulong startKey = ApiHookInjector.TryQueryProcessStartKey(program.Handle);
+            collector.RegisterTrackedRootProcess(program.Id, imagePath, "sort.exe", suppressLateAttach: true);
+            if (hasEnded)
+            {
+                await StopAsync(program, ct);
+                TelemetryProcessRecord early = ReadRecord();
+                Assert.Equal((false, true), (early.IsAlive, early.IsStartPending));
+            }
+
+            collector.RecordProcessStart(
+                program.Id, Environment.ProcessId, imagePath, processStartKey: startKey, creatorProcessId: creatorPid);
+            TelemetryProcessRecord confirmed = ReadRecord();
+            Assert.Equal((!hasEnded, false), (confirmed.IsAlive, confirmed.IsStartPending));
+            Assert.Equal((Environment.ProcessId, creatorPid), (confirmed.ParentProcessId, confirmed.CreatorProcessId));
+            Assert.Equal("PpidSpoofed", confirmed.CreationMethod);
+        }
+        finally
+        {
+            if (!hasEnded)
+            {
+                await StopAsync(program, ct);
+            }
+        }
+
+        TelemetryProcessRecord ReadRecord() =>
+            Assert.Single(collector.DrainOrGetSince(0).Processes, record => record.ProcessId == program.Id);
+    }
+
     [Fact]
     public async Task HeaderMismatchThatASecondReadDoesNotConfirmIsNotReported()
     {

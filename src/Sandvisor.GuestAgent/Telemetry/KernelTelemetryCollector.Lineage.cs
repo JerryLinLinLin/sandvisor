@@ -1462,9 +1462,14 @@ public sealed partial class KernelTelemetryCollector
             {
                 // The agent waits for the programs it runs, so it knew of this end before the start was read. The ID
                 // has not gone to another process, so what is remembered for its children stays.
+                int parentPid = parentProcessId > 0 ? parentProcessId : endedRecord.ParentProcessId;
                 _processesByInstanceKey[processStartKey] = endedRecord with
                 {
-                    ParentProcessId = parentProcessId > 0 ? parentProcessId : endedRecord.ParentProcessId,
+                    CreatorProcessId = creatorProcessId > 0 ? creatorProcessId : endedRecord.CreatorProcessId,
+                    CreationMethod = creationMethod
+                        ?? endedRecord.CreationMethod
+                        ?? (HasForgedParentLocked(parentPid, creatorProcessId) ? "PpidSpoofed" : null),
+                    ParentProcessId = parentPid,
                     ParentProcessStartKey = parentProcessStartKey != 0ul ? parentProcessStartKey : endedRecord.ParentProcessStartKey,
                     CommandLine = commandLine ?? endedRecord.CommandLine,
                 };
@@ -1627,12 +1632,8 @@ public sealed partial class KernelTelemetryCollector
 
             // Also annotate PPID spoofing even when parentProcessId happened to be tracked if creator != parent.
             if (isTracked
-                && effectiveCreatorPid > 4
-                && !IsExcludedProcessId(effectiveCreatorPid)
-                && effectiveCreatorPid != parentProcessId
-                && IsTrackedParentLocked(effectiveCreatorPid, parentStartKey: 0)
                 && string.IsNullOrWhiteSpace(effectiveCreationMethod)
-                && !IsGuestAgentPid(effectiveCreatorPid))
+                && HasForgedParentLocked(parentProcessId, effectiveCreatorPid))
             {
                 effectiveCreationMethod = "PpidSpoofed";
             }
@@ -1791,6 +1792,14 @@ public sealed partial class KernelTelemetryCollector
 
         return true;
     }
+
+    /// <summary>Whether a tracked program created a process and gave it another one as its parent.</summary>
+    private bool HasForgedParentLocked(int parentPid, int creatorPid) =>
+        creatorPid > 4
+        && creatorPid != parentPid
+        && !IsExcludedProcessId(creatorPid)
+        && !IsGuestAgentPid(creatorPid)
+        && IsTrackedParentLocked(creatorPid, parentStartKey: 0);
 
     private void HandleRemoteThreadStart(int headerPid, int targetPid)
     {
