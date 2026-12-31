@@ -6038,8 +6038,15 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                     AuxPort: queryType),
             ]);
 
-        public DetectionBatchOutput Write(LabProgram program, string path) =>
-            Observe(files: [Read(program.Pid, program.StartKey, path, Path.GetFileName(program.ImagePath)) with { Action = "Modified" }]);
+        public DetectionBatchOutput Write(LabProgram program, string path, DateTimeOffset? at = null) =>
+            Observe(files:
+            [
+                Read(program.Pid, program.StartKey, path, Path.GetFileName(program.ImagePath)) with
+                {
+                    Action = "Modified",
+                    TimestampUtc = at ?? Now,
+                },
+            ]);
 
         /// <summary>A change to the memory of another process, as the hook in <paramref name="source"/> reports it.</summary>
         public TelemetryApiEvent Change(LabProgram source, int targetPid, string api = "NtMapViewOfSectionEx", uint callerTier = 1u) =>
@@ -6917,6 +6924,44 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             Assert.Empty(PrepareProcess(lab, launcher, 3604).Findings);
             lab.Advance(ProcessTrustTable.VerdictWaitLimit);
             Assert.Contains(lab.Observe().Findings, static f => f.RuleId == HollowingRuleId);
+        }
+    }
+
+    [Fact]
+    public void ProgramKnownBeforeItsFileWasReportedStillCountsAsDropped()
+    {
+        // The agent hears of a new program at once, but the kernel reports the write of its file up to a second later.
+        const string dropRule = "SV.Chain.Dropper.PowerShellDropAndExec";
+        foreach (string confirmation in new[] { "start event", "no start event", "session end" })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram shell = lab.Start(3000, @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", lab.Start(1000, ExplorerPath));
+            DateTimeOffset writtenAt = lab.Now;
+            lab.Advance(TimeSpan.FromMilliseconds(20));
+            var dropped = new LabProgram(3604, 36_040ul, @"C:\Users\admin\AppData\Local\Temp\gc\chrome.exe");
+            DetectionFindingDto[] early =
+            [
+                .. lab.StartLate(dropped, shell, isStartPending: true).Findings,
+                .. lab.Write(shell, dropped.ImagePath, writtenAt).Findings,
+            ];
+            Assert.DoesNotContain(early, static f => f.RuleId == dropRule);
+
+            DetectionBatchOutput? output;
+            switch (confirmation)
+            {
+                case "start event":
+                    output = lab.StartLate(dropped, shell);
+                    break;
+                case "no start event":
+                    lab.Advance(ProcessTrustTable.VerdictWaitLimit);
+                    Assert.True(lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out output));
+                    break;
+                default:
+                    output = lab.Pipeline.FinalizeSessionEvaluation(lab.Now);
+                    break;
+            }
+
+            Assert.True(output!.Findings.Count(static f => f.RuleId == dropRule) == 1, confirmation);
         }
     }
 

@@ -683,7 +683,7 @@ public sealed partial class KernelTelemetryCollector
 
         // A program that ends at once is gone before the event about its start arrives, and without the key nothing
         // that it did could be told from what the next process with its ID does.
-        ulong liveStartKey = isAliveNow ? TryQueryLiveProcessIdentity(processId).StartKey : 0ul;
+        (DateTimeOffset? liveCreationUtc, ulong liveStartKey) = isAliveNow ? TryQueryLiveProcessIdentity(processId) : default;
         (int Pid, ulong StartKey) liveParent = TryQueryLiveParent(processId, liveStartKey);
         string? liveCommandLine = string.IsNullOrWhiteSpace(commandLine) && isAliveNow
             ? GuestSystemNative.TryQueryProcessCommandLine(processId)
@@ -866,7 +866,7 @@ public sealed partial class KernelTelemetryCollector
             else
             {
                 EvictOldestProcessIfNeededLocked(targetKey);
-                DateTimeOffset startedAt = priorSnapshot?.StartedAtUtc ?? now;
+                DateTimeOffset startedAt = priorSnapshot?.StartedAtUtc ?? (isStartPending ? liveCreationUtc : null) ?? now;
                 DateTimeOffset? exitedAt = alive ? null : priorSnapshot?.ExitedAtUtc ?? now;
 
                 _processesByInstanceKey[targetKey] = new TelemetryProcessRecord(

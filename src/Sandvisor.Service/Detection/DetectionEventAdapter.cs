@@ -529,6 +529,10 @@ internal sealed class DetectionEventAdapter
     ];
 
     private readonly Func<long> _timestampProvider;
+
+    // Programs that the guest agent knows before the kernel reports their start. What came before the start, such as the
+    // write of the program file, is still on its way then, so rules that look at the order would miss it.
+    private readonly Dictionary<TrackedProcessNode, (TelemetryProcessRecord Record, long HeldSince)> _unconfirmedStarts = [];
     private readonly Dictionary<(int Pid, ulong Key), TrackedProcessNode> _processesByKey = [];
     private readonly Dictionary<int, TrackedProcessNode> _latestByPid = [];
     private readonly Dictionary<string, DroppedExecutableAttribution> _droppedExecTrees =
@@ -680,6 +684,7 @@ internal sealed class DetectionEventAdapter
         _wfpBlockedWindow.Clear();
         _guestNetworkAttributionRing.Clear();
         _pendingHostNetworkRing.Clear();
+        _unconfirmedStarts.Clear();
         _taintedContainers.Clear();
         _unbackedSpawnedChildClusters.Clear();
         _healthWatermarks.Clear();
@@ -959,6 +964,16 @@ internal sealed class DetectionEventAdapter
                     TrackLatestTimestamp(ref latestGuestTimestamp, proc.ExitedAtUtc.Value);
                 }
 
+                if (proc.IsStartPending)
+                {
+                    long heldSince = _unconfirmedStarts.TryGetValue(node, out (TelemetryProcessRecord, long HeldSince) held)
+                        ? held.HeldSince
+                        : _timestampProvider();
+                    _unconfirmedStarts[node] = (proc, heldSince);
+                    continue;
+                }
+
+                _ = _unconfirmedStarts.Remove(node);
                 OpenEvent? procEvent = BuildProcessStartEvent(proc, node);
                 if (procEvent is not null)
                 {
@@ -1334,6 +1349,24 @@ internal sealed class DetectionEventAdapter
                 {
                     outputEvents.Add(ev);
                 }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Adds the starts that the kernel did not confirm in time, so that a lost event does not hide a program.
+    /// </summary>
+    public void DrainUnconfirmedStarts(bool flushAll, List<OpenEvent> outputEvents)
+    {
+        ArgumentNullException.ThrowIfNull(outputEvents);
+        long now = _timestampProvider();
+        foreach ((TrackedProcessNode node, (TelemetryProcessRecord record, long heldSince)) in _unconfirmedStarts)
+        {
+            if ((flushAll || Stopwatch.GetElapsedTime(heldSince, now) >= ProcessTrustTable.VerdictWaitLimit)
+                && _unconfirmedStarts.Remove(node)
+                && BuildProcessStartEvent(record, node) is { } started)
+            {
+                outputEvents.Add(started);
             }
         }
     }

@@ -420,6 +420,8 @@ internal sealed partial class SandboxDetectionPipeline
             _ = _adapter.DrainExpiredPendingHostNetworkEvents(flushAll: false, expiredHostEvents);
         }
 
+        _adapter.DrainUnconfirmedStarts(flushAll: false, expiredHostEvents);
+
         if (expiredHostEvents.Count == 0 && !HasPendingSliceWork)
         {
             return false;
@@ -844,6 +846,8 @@ internal sealed partial class SandboxDetectionPipeline
         {
             _ = _adapter.DrainExpiredPendingHostNetworkEvents(flushAll: true, trailingEvents);
         }
+
+        _adapter.DrainUnconfirmedStarts(flushAll: true, trailingEvents);
 
         return EvaluateAdaptedEventsCore(
             events: trailingEvents,
