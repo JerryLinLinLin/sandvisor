@@ -2839,7 +2839,7 @@ internal sealed class DetectionEventAdapter
                     "HookCoincidence.RemoteInjectionPair",
                     "HookCoincidence.Injection",
                     "Memory written and code run in another process within 500 ms",
-                    "A program wrote to another process's memory and, within 500 ms, ran code there through a remote thread, an APC, or a thread context.",
+                    "Within 500 ms, a program both wrote to another process's memory and ran code there through a remote thread, an APC, or a thread context.",
                     TelemetrySignalSeverity.High,
                     current,
                     ["T1055"],
