@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -267,6 +268,72 @@ public sealed class AutoUpdateIntegrationTests : IDisposable
             {
                 Directory.Delete(tempRoot, recursive: true);
             }
+        }
+    }
+
+    [Fact]
+    public async Task ReleaseNotesSyncScriptChangesOnlyNotesOfMatchingManifestVersion()
+    {
+        const string PrereleaseManifest = """
+            {
+              "schemaVersion": 1,
+              "channel": "prerelease",
+              "version": "1.8.0-rc.1",
+              "publishedAtUtc": "2026-12-29T07:32:22Z",
+              "asset": {
+                "sizeBytes": 88086464
+              },
+              "releaseNotes": "### Added\n\n- Added `<name>` \"quotes\" and ⚠ speed (#1)."
+            }
+
+            """;
+        const string EditedNotes = "### Added\r\n\r\n- Added `<name>` \"quotes\" and ⚠\uFE0F speed (#1).\r\n";
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string prereleaseJson = PrereleaseManifest.ReplaceLineEndings("\n");
+        string stableJson = prereleaseJson.Replace("1.8.0-rc.1", "1.7.0", StringComparison.Ordinal);
+        string scriptPath = Path.Combine(TestFsHelpers.FindRepositoryRoot(), "scripts", "Sync-ReleaseNotesManifest.ps1");
+        string updatesDir = Path.Combine(Path.GetTempPath(), $"sandvisor-notes-sync-{Guid.NewGuid():N}");
+        string prereleasePath = Path.Combine(updatesDir, "prerelease.json");
+        string stablePath = Path.Combine(updatesDir, "stable.json");
+        Directory.CreateDirectory(updatesDir);
+        try
+        {
+            await File.WriteAllTextAsync(prereleasePath, prereleaseJson, ct);
+            await File.WriteAllTextAsync(stablePath, stableJson, ct);
+
+            var startInfo = new ProcessStartInfo("pwsh")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (string argument in (string[])
+                [
+                    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath,
+                    "-Version", "1.8.0-rc.1", "-ReleaseNotes", EditedNotes, "-UpdatesDir", updatesDir,
+                ])
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            using Process process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("Failed to start pwsh.");
+            Task<string> stdOut = process.StandardOutput.ReadToEndAsync(ct);
+            Task<string> stdErr = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct);
+            Assert.True(process.ExitCode == 0, $"stdout='{await stdOut}', stderr='{await stdErr}'.");
+
+            // Even an invisible edit is applied, and everything else keeps its exact text, including the
+            // ISO-8601 timestamp.
+            string expected = prereleaseJson.Replace("⚠", "⚠\uFE0F", StringComparison.Ordinal);
+            Assert.Equal(expected, await File.ReadAllTextAsync(prereleasePath, ct));
+            Assert.Equal(stableJson, await File.ReadAllTextAsync(stablePath, ct));
+        }
+        finally
+        {
+            TestFsHelpers.CleanupDirectory(updatesDir);
         }
     }
 

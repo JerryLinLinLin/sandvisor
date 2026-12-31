@@ -92,6 +92,7 @@ Every published GitHub Release (stable and pre-release) MUST follow this concise
   - Every bullet MUST end with its relevant PR reference(s) immediately before the trailing period, e.g., `(#55).` or `(#59, #61).`.
   - Group closely related PRs into one concise bullet when they deliver one cohesive user-facing change (such as consecutive notification fixes or README refreshes). Split distinct user-facing changes from a multi-part PR into separate bullets and repeat the `(#PR)` on each bullet.
   - Cross-check every commit in `git log <previous-tag>..v<version> --oneline` so every PR number is verified and no user-facing change is omitted.
+- **Publishing curated notes**: `release.yml` publishes auto-generated notes first. Replace them with `gh release edit v<version> --notes-file <file>`; `.github/workflows/sync-release-notes.yml` then copies the edited notes into the matching `updates/*.json` manifests on `gh-pages`. Confirm that run succeeded, and never edit the manifests by hand.
 - **Format example**:
   ```markdown
   ### Added
