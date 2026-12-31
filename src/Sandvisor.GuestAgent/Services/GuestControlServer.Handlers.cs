@@ -1004,6 +1004,7 @@ public sealed partial class GuestControlServer
                 request.HookStagedFileName);
 
             _pathInspector.AddExcludedInfrastructureDirectory(_apiHookManager.ActiveHookStagingDirectory);
+            _telemetryCollector.SetHookStagingDirectory(_apiHookManager.ActiveHookStagingDirectory);
 
             if (staged is null)
             {

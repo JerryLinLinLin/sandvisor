@@ -666,6 +666,185 @@
       }
     },
     {
+      "id": "SV.Hook.Integrity.AgentOpenThread",
+      "title": "Monitoring agent thread access attempt detected",
+      "description": "Kernel or user-mode sensor intercepted an invasive attempt to open a thread belonging to the sandbox monitoring agent.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentOpenThreadTamperAttempt",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.WatchdogEtwTamper",
+      "title": "Kernel ETW tracing session stopped or provider blinded",
+      "description": "Guest ETW watchdog detected that an active telemetry session was forcibly stopped or had a kernel provider disabled externally.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.006"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": [
+          "EtwSessionStoppedExternally",
+          "EtwProviderSilentlyBlinded"
+        ],
+        "category": "EtwTamper"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.AgentRegistryTamper",
+      "title": "Monitoring agent or ETW Autologger registry key tampered",
+      "description": "A tracked process accessed or modified the monitoring agent service registry key or an ETW WMI Autologger key.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentOrEtwRegistryTamperProbe",
+        "category": "AgentTamper"
+      }
+    },
+    {
+      "id": "SV.Hook.Integrity.TamperCommand",
+      "title": "Monitoring or telemetry tamper command executed",
+      "description": "A tracked process executed a command line attempting to stop, disable, or tamper with telemetry sessions or monitoring services.",
+      "group": "SV.Hook.Integrity.Critical",
+      "groupTitle": "Runtime tracing, AMSI, and monitoring integrity tamper",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "loader.defense_impairment"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.defense_impairment"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 45,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user applications never patch ntdll/amsi/ETW functions, corrupt hook rings, tamper with instrumentation callbacks, or target monitoring processes.",
+      "maliciousContext": "Direct adversarial defense evasion attempting to blind user-mode hooks, AMSI scanning, ETW logging, or the sandbox agent.",
+      "event": "api.signal",
+      "where": {
+        "api": "TamperCommandExecuted",
+        "category": "AgentTamper"
+      }
+    },
+    {
       "id": "SV.Hook.Evasion.UnhookProtectText",
       "title": "System DLL .text section protection made writable",
       "description": "User-mode hook observed a request to mark a loaded system DLL's executable code section writable, commonly preceding unhooking.",
@@ -1611,7 +1790,8 @@
           "other"
         ]
       },
-      "count": 50,
+      "count": 12,
+      "distinctBy": "operation",
       "withinSeconds": 10
     },
     {
@@ -1821,8 +2001,8 @@
           "where": {
             "api": [
               "AmsiTampered",
-              "EtwTampered",
-              "HardwareBreakpointTamper"
+              "EtwEventWritePatched",
+              "HookTamperedOrUnhooked"
             ]
           }
         }
@@ -2104,7 +2284,12 @@
         "api": [
           "ImpersonateLoggedOnUser",
           "NtDuplicateToken",
+          "DuplicateTokenEx",
           "SetThreadToken"
+        ],
+        "tag": [
+          "token_impersonate",
+          "token_duplicate_primary"
         ],
         "trust": [
           "app",
@@ -2160,7 +2345,6 @@
               "where": {
                 "api": [
                   "ImpersonateLoggedOnUser",
-                  "NtDuplicateToken",
                   "SetThreadToken"
                 ],
                 "trust": [
@@ -3234,6 +3418,43 @@
       "distinctBy": "path"
     },
     {
+      "id": "SV.Hook.Ransomware.RestartManagerSignal",
+      "title": "Restart Manager invoked to shut down file-locking processes",
+      "description": "User-mode hook observed a process calling RmShutdown via Windows Restart Manager to force-close applications holding open files.",
+      "group": "SV.Hook.Ransomware.Crypto",
+      "groupTitle": "Bulk encryption, Restart Manager, and destructive file hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Impact",
+      "attackIds": [
+        "T1489",
+        "T1486"
+      ],
+      "radarAxes": [
+        {
+          "axis": "ransomware",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "ransomware.restart_manager_shutdown"
+        }
+      ],
+      "baseWeight": 20.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Backup utilities, disk archivers, and installers occasionally encrypt data, invoke Restart Manager to close locked apps, or hide cache files.",
+      "maliciousContext": "Ransomware combines bulk symmetric encryption bursts, Restart Manager file unlocking, hidden/system attribute abuse, and rapid file deletions.",
+      "event": "api.signal",
+      "where": {
+        "api": "RansomwareRestartManager",
+        "category": "File"
+      }
+    },
+    {
       "id": "SV.Hook.Office.SuspiciousDllLoad",
       "title": "Office process dynamically loaded scripting, CLR, or network DLL",
       "description": "An Office application loaded a scripting engine, .NET CLR, or HTTP download DLL via LdrLoadDll or LoadLibrary.",
@@ -3763,6 +3984,33 @@
       "where": {
         "api": "ApiHookCircuitBreakerTripped",
         "category": "Integrity"
+      }
+    },
+    {
+      "id": "SV.Hook.Observe.ForeignVmProbed",
+      "title": "Foreign virtual machine artifact or registry key probed",
+      "description": "A tracked process queried known third-party VM driver files, named pipes, or registry keys typically checked during environment fingerprinting.",
+      "group": "SV.Hook.Observe.Info",
+      "groupTitle": "Informational runtime hook observations",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Modern runtimes, JIT compilers, browsers, and system tools regularly trigger memory transitions, section opens, certificate checks, or syscall observations.",
+      "maliciousContext": "Standalone informational hook observations do not prove malicious intent, but corroborate higher-stage kill chains when combined with suspicious actions.",
+      "event": "api.signal",
+      "where": {
+        "api": [
+          "ForeignVmArtifactProbed",
+          "ForeignVmRegistryProbed"
+        ]
       }
     }
   ]

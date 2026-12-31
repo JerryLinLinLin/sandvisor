@@ -66,9 +66,9 @@
     <Setter Property="FontWeight" Value="SemiBold" />
   </Style>
 
-  <!-- Inspector Graph Filter Chips (Restrained Neutral / Accent Only) -->
+  <!-- Inspector Graph & API Sub-Category Filter Chips (26px Secondary Tier) -->
   <Style Selector="Button.FilterChip">
-    <Setter Property="Height" Value="27" />
+    <Setter Property="Height" Value="26" />
     <Setter Property="Padding" Value="10,0" />
     <Setter Property="CornerRadius" Value="6" />
     <Setter Property="Background" Value="Transparent" />
@@ -77,6 +77,35 @@
     <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
     <Setter Property="FontSize" Value="12" />
     <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+
+  <!-- Uniform 29px Inspector Primary Toolbar Buttons (Scoped to Inspector, Never Mutates Global Sandvisor.UI) -->
+  <Style Selector="Button.InspectorToolbarBtn">
+    <Setter Property="Height" Value="29" />
+    <Setter Property="MinHeight" Value="29" />
+    <Setter Property="Padding" Value="11,0" />
+    <Setter Property="CornerRadius" Value="6.5" />
+    <Setter Property="FontSize" Value="12.5" />
+  </Style>
+  <Style Selector="Button.InspectorToolbarIconBtn">
+    <Setter Property="Width" Value="29" />
+    <Setter Property="Height" Value="29" />
+    <Setter Property="MinWidth" Value="29" />
+    <Setter Property="MinHeight" Value="29" />
+  </Style>
+
+  <!-- B+C Hybrid Workspace-Level Overlay Floating Rounded Sheet (Outer Shadow Border + Inner Clipped Border) -->
+  <Style Selector="Border.InspectorFloatingSheetOuter">
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BoxShadow" Value="0 10 34 -4 #360F172A, 0 2 8 -2 #1C0F172A" />
+  </Style>
+  <Style Selector="Border.InspectorFloatingSheetInner">
+    <Setter Property="CornerRadius" Value="11" />
+    <Setter Property="Background" Value="{DynamicResource MainBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource PopBorderBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="ClipToBounds" Value="True" />
   </Style>
   <Style Selector="Button.FilterChip:pointerover">
     <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
@@ -442,16 +471,6 @@
     <Setter Property="VerticalContentAlignment" Value="Stretch" />
   </Style>
 
-  <Style Selector="ListBox.InspectorGanttList ListBoxItem">
-    <Setter Property="Height" Value="30" />
-    <Setter Property="MinHeight" Value="30" />
-    <Setter Property="MaxHeight" Value="30" />
-    <Setter Property="Padding" Value="0" />
-    <Setter Property="Margin" Value="0" />
-    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-    <Setter Property="VerticalContentAlignment" Value="Stretch" />
-  </Style>
-
   <!-- Flat Row Button (Analysis ATT&CK, Drivers) -->
   <Style Selector="Button.FlatRowBtn">
     <Setter Property="HorizontalAlignment" Value="Stretch" />
@@ -644,6 +663,230 @@
     <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
     <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
   </Style>
+
+  <!-- Proposal C: Semantic Metadata Icons & Values (Signature Row) -->
+  <Style Selector="controls|SvgIcon.DetailFieldIcon">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="controls|SvgIcon.DetailFieldIcon.Accent">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="controls|SvgIcon.DetailFieldIcon.Danger">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="controls|SvgIcon.DetailFieldIcon.Warn">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="controls|SvgIcon.DetailFieldIcon.Muted">
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+
+  <Style Selector="SelectableTextBlock.DetailFieldVal">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="SelectableTextBlock.DetailFieldVal.Accent">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+  <Style Selector="SelectableTextBlock.DetailFieldVal.Danger">
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="SelectableTextBlock.DetailFieldVal.Warn">
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="SelectableTextBlock.DetailFieldVal.Muted">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+
+  <!-- Static Capabilities Icons (Calm Amber for Potential Static Primitives vs Red for Confirmed Runtime Threats) -->
+  <Style Selector="controls|SvgIcon.StaticCapIcon">
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+  </Style>
+  <Style Selector="controls|SvgIcon.StaticCapIcon.HighRisk">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+
+  <!-- Option B: Flattened Icon+Label Top Tabs, Smart Narrow Overflow & Contextual End Analysis -->
+  <Style Selector="Button.InspectorNavTab">
+    <Setter Property="Padding" Value="0,9,0,9" />
+    <Setter Property="CornerRadius" Value="0" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0,0,0,2" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource InkMutedBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab:pointerover">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab:pointerover TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab:pointerover controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab.Active">
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab.Active controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <Style Selector="Border.TabCountBadge">
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    <Setter Property="CornerRadius" Value="4" />
+    <Setter Property="Padding" Value="5,1" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style Selector="Border.TabCountBadge TextBlock">
+    <Setter Property="FontFamily" Value="{StaticResource MonoFontFamily}" />
+    <Setter Property="FontSize" Value="10.5" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab:pointerover Border.TabCountBadge TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab.Active Border.TabCountBadge TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Border.TabCountBadge.Warn">
+    <Setter Property="Background" Value="{DynamicResource WarnSoftBrush}" />
+  </Style>
+  <Style Selector="Border.TabCountBadge.Warn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab:pointerover Border.TabCountBadge.Warn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="Button.InspectorNavTab.Active Border.TabCountBadge.Warn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+
+  <Style Selector="Button.TabOverflowBtn">
+    <Setter Property="Height" Value="25" />
+    <Setter Property="Padding" Value="8,0,6,0" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="12" />
+    <Setter Property="FontWeight" Value="Medium" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.TabOverflowBtn:pointerover">
+    <Setter Property="Background" Value="{DynamicResource HoverBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+  </Style>
+  <Style Selector="Button.TabOverflowBtn.Active">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.TabOverflowBtn.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.TabOverflowBtn.Active controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <Style Selector="Button.TabOverflowItem">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Padding" Value="10,7" />
+    <Setter Property="CornerRadius" Value="6" />
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Foreground" Value="{DynamicResource InkBrush}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.TabOverflowItem:pointerover">
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+  </Style>
+  <Style Selector="Button.TabOverflowItem.Active">
+    <Setter Property="Background" Value="{DynamicResource ActiveBgBrush}" />
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.TabOverflowItem.Active TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.TabOverflowItem.Active Border.TabCountBadge TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Button.TabOverflowItem.Active Border.TabCountBadge.Warn TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DotWarnBrush}" />
+  </Style>
+  <Style Selector="Button.TabOverflowItem.Active controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+  </Style>
+
+  <Style Selector="Button.BtnEndAnalysis">
+    <Setter Property="Height" Value="29" />
+    <Setter Property="Padding" Value="11,0" />
+    <Setter Property="CornerRadius" Value="6.5" />
+    <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+    <Setter Property="Cursor" Value="Hand" />
+  </Style>
+  <Style Selector="Button.BtnEndAnalysis TextBlock">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="FontWeight" Value="SemiBold" />
+  </Style>
+  <Style Selector="Button.BtnEndAnalysis controls|SvgIcon">
+    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+  </Style>
+  <Style Selector="Button.BtnEndAnalysis:pointerover">
+    <Setter Property="Background" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource DangerBrush}" />
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button.BtnEndAnalysis:pointerover TextBlock">
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button.BtnEndAnalysis:pointerover controls|SvgIcon">
+    <Setter Property="Foreground" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button.BtnEndAnalysis:disabled">
+    <Setter Property="Opacity" Value="0.45" />
+  </Style>
+
+  <Style Selector="Button.BtnPrimaryActionBusy">
+    <Setter Property="Height" Value="29" />
+    <Setter Property="Padding" Value="11,0" />
+    <Setter Property="CornerRadius" Value="6.5" />
+    <Setter Property="Background" Value="{DynamicResource SubtleBgBrush}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource LineStrongBrush}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="Foreground" Value="{DynamicResource InkSecondaryBrush}" />
+    <Setter Property="FontSize" Value="12.5" />
+    <Setter Property="FontWeight" Value="Medium" />
+  </Style>
+
+  <!-- Keep CompactIconOnly after BtnEndAnalysis/BtnPrimaryActionBusy so Padding="0" wins on compact top bars. -->
   <Style Selector="Button.CompactIconOnly">
     <Setter Property="Width" Value="30" />
     <Setter Property="MinWidth" Value="30" />

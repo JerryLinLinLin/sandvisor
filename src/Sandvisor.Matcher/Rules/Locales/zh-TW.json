@@ -2687,6 +2687,38 @@
       "title": "主機離線磁碟掃描發現數位簽章無效或遭破壞的 PE",
       "description": "離線 VHDX 數位簽章掃描發現新增或修改的 PE 檔案攜帶已損毀或遭竄改的 Authenticode 簽章。"
     },
+    "SV.Hook.Integrity.AgentOpenThread": {
+      "title": "偵測到嘗試入侵存取監控代理執行緒",
+      "description": "核心或使用者模式感測器攔截到嘗試以高權限開啟沙盒監控代理執行緒的行為。"
+    },
+    "SV.Hook.Integrity.WatchdogEtwTamper": {
+      "title": "核心 ETW 追蹤工作階段遭外部停止或提供者被遮蔽",
+      "description": "沙盒內 ETW 看門狗偵測到活動遙測工作階段被強行停止，或核心事件提供者遭外部停用。"
+    },
+    "SV.Hook.Integrity.AgentRegistryTamper": {
+      "title": "監控代理服務或 ETW Autologger 登錄機碼遭存取或竄改",
+      "description": "受追蹤程序存取或修改了監控代理服務登錄機碼或 ETW WMI Autologger 登錄機碼。"
+    },
+    "SV.Hook.Integrity.TamperCommand": {
+      "title": "執行了針對監控或遙測服務的竄改指令",
+      "description": "受追蹤程序執行了企圖停止、停用或竄改遙測工作階段與監控服務的命令列。"
+    },
+    "SV.Hook.Ransomware.RestartManagerSignal": {
+      "title": "呼叫 Restart Manager 強制關閉鎖定檔案的程序",
+      "description": "使用者模式掛鉤觀測到程序呼叫 Windows Restart Manager 的 RmShutdown 以強制結束佔用檔案的應用程式。"
+    },
+    "SV.Hook.Observe.ForeignVmProbed": {
+      "title": "探測外部虛擬機器驅動、具名管線或登錄機碼特徵",
+      "description": "受追蹤程序查詢了常見的第三方虛擬機器驅動檔案、具名管線或登錄機碼，常見於環境指紋探測。"
+    },
+    "SV.Host.Agent.SilentArtifactMismatch": {
+      "title": "主機離線磁碟比對發現未上報的高價值落地檔案",
+      "description": "離線 VHDX 磁碟差異掃描發現了新增可執行檔、指令碼或持久化檔案，但即時沙盒遙測從未上報。"
+    },
+    "SV.Host.Disk.OfflinePersistenceMismatch": {
+      "title": "主機離線登錄檔比對發現未上報的持久化變更",
+      "description": "離線 Windows 登錄檔區段差異發現了即時核心 ETW 未觀測到的隱蔽持久化修改。"
+    },
     "HookCoincidence.RemoteInjectionPair": {
       "title": "跨批次遠端記憶體寫入與遠端執行原語配對",
       "description": "程序在 500 毫秒內向同一目標 PID 寫入遠端虛擬記憶體並觸發遠端執行緒、APC 或執行緒內容執行。"

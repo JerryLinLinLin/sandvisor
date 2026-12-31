@@ -618,10 +618,10 @@ public sealed class ContextMenuUiTests : AvaloniaUiTestBase
             runningOpt.IsRestarting = false;
             PumpUi(window);
 
-            // 2. Open Detail -> Events -> Processes row context menu -> copy & scope to files.
+            // 2. Open Detail -> Process Tree row context menu -> copy & scope to files.
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(runningOpt);
             await WaitForConditionAsync(() => viewModel.Inspector.IsDetailMode, window);
-            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
             await WaitForConditionAsync(() => viewModel.Inspector.PagedProcesses.Count > 0, window);
             PumpUi(window);
 
@@ -635,6 +635,7 @@ public sealed class ContextMenuUiTests : AvaloniaUiTestBase
                 static item => item.DataContext is InspectorProcessRow row && row.ProcessId == 2048);
 
             ContextMenu procMenu = RightClickAndFindOpenContextMenu(window, procRowContainer);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
             AssertNoLeadingTrailingOrConsecutiveSeparators(procMenu);
             List<MenuItem> procMenuItems = procMenu.GetVisualDescendants().OfType<MenuItem>().ToList();
             MenuItem viewFilesItem = Assert.Single(
@@ -644,12 +645,12 @@ public sealed class ContextMenuUiTests : AvaloniaUiTestBase
             HoverMenuItem(window, viewFilesItem);
             CaptureIfRequested(window, screenshotDir, "ctx-09-inspector-events-dark.png");
 
-            // Switching internal Events sub-tab while a row menu is open dismisses the menu via anchor ancestor hide.
-            viewModel.Inspector.SelectEventsSubFilesCommand.Execute(null);
+            // Switching top-level table tab while a row menu is open dismisses the menu via anchor ancestor hide.
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
             PumpUi(window);
             Assert.False(procMenu.IsOpen);
             Assert.Null(procMenu.ItemsSource);
-            viewModel.Inspector.SelectEventsSubProcessesCommand.Execute(null);
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
             await WaitForConditionAsync(() => viewModel.Inspector.PagedProcesses.Count > 0, window);
             PumpUi(window);
 
@@ -709,6 +710,7 @@ public sealed class ContextMenuUiTests : AvaloniaUiTestBase
             InspectorArtifactRow artifactRow = (InspectorArtifactRow)artifactContainer.DataContext!;
 
             ContextMenu artifactMenu = RightClickAndFindOpenContextMenu(window, artifactContainer);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
             AssertNoLeadingTrailingOrConsecutiveSeparators(artifactMenu);
             MenuItem copyShaItem = Assert.Single(
                 artifactMenu.GetVisualDescendants().OfType<MenuItem>(),

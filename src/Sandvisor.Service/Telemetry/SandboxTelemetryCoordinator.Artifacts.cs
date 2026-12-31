@@ -305,6 +305,117 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
     }
 
+    /// <summary>
+    /// Runs offline VHDX forensic diff on a freshly stopped running session BEFORE ephemeral disk deletion
+    /// and BEFORE stop/archive final report generation, so both Ephemeral and Persistent sandboxes receive
+    /// full offline disk artifacts and static profiles in their final report when ending analysis.
+    /// </summary>
+    public async Task RunOfflineDiskScanForTeardownSessionAsync(
+        ActiveSandboxSession session,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (string.IsNullOrWhiteSpace(session.VhdxPath)
+            || !ResourceIdValidator.IsPathWithinDirectory(session.VhdxPath, _configStore.DataRootPath)
+            || !File.Exists(session.VhdxPath))
+        {
+            return;
+        }
+
+        string? templateVhdxPath = session.Template?.VhdxPath;
+        if (!string.IsNullOrWhiteSpace(templateVhdxPath)
+            && !ResourceIdValidator.IsPathWithinDirectory(templateVhdxPath, _configStore.DataRootPath))
+        {
+            templateVhdxPath = null;
+        }
+
+        string? hookStagingDirectory = session.HookStagingDirectory;
+        if (string.IsNullOrWhiteSpace(hookStagingDirectory) && session.LifecycleMode == LifecycleMode.Persistent)
+        {
+            SandboxProfile? persistedProfile = await _configStore
+                .GetSandboxAsync(session.SandboxId, cancellationToken)
+                .ConfigureAwait(false);
+            hookStagingDirectory = persistedProfile?.HookStagingDirectory;
+        }
+
+        IReadOnlyList<string> exclusionPrefixes =
+            GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                session.Template,
+                session.BaseImage,
+                hookStagingDirectory);
+
+        Dictionary<string, CopiedInBaselineEntry>? copiedInBaseline = null;
+        if (TryExecuteWithDatabase(
+            session.SandboxId,
+            session.Name,
+            createIfMissing: false,
+            preOpenGuard: null,
+            db => db.GetCopiedInBaselineFiles(),
+            out Dictionary<string, CopiedInBaselineEntry> loadedCopiedBaseline,
+            ownerSid: session.OwnerSid)
+            && loadedCopiedBaseline.Count > 0)
+        {
+            copiedInBaseline = loadedCopiedBaseline;
+        }
+
+        OfflineDiffResult diff = await _offlineDiffer.ScanVhdxDiffAsync(
+            session.VhdxPath,
+            templateVhdxPath,
+            session.StartedAtUtc,
+            exclusionPrefixes,
+            copiedInBaselineFiles: copiedInBaseline,
+            includeRegistryDiff: true,
+            offlineSignatureInspector: InspectOfflineDiskFileSignature,
+            offlineStaticInspector: InspectOfflineDiskFileStaticCapabilities,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        DateTimeOffset scannedAtUtc = DateTimeOffset.UtcNow;
+        FlushHostFeedSynchronously(session.SandboxId);
+
+        SandboxDetectionPipeline pipeline = GetOrCreatePipeline(session.SandboxId, session.Name, session.OwnerSid);
+
+        lock (GetIngestLock(session.SandboxId))
+        {
+            _ = TryExecuteWithDatabase(
+                session.SandboxId,
+                session.Name,
+                createIfMissing: true,
+                preOpenGuard: null,
+                db =>
+                {
+                    db.MergeOfflineArtifacts(session.Name, diff, scannedAtUtc, session.OwnerSid);
+                    pipeline.EnsureHydrated(db);
+                    RecordOfflineStaticProfiles(pipeline, diff);
+                    DetectionBatchOutput detectionOutput = pipeline.EvaluateOfflineDiff(
+                        diff,
+                        scannedAtUtc,
+                        isFinalEvaluation: false);
+                    pipeline.PersistBatchOutput(db, detectionOutput);
+                    return true;
+                },
+                out _,
+                ownerSid: session.OwnerSid);
+        }
+
+        LogOfflineDiskScanCompleted(_logger, session.SandboxId, session.VhdxPath, diff.Files.Count);
+
+        _activityLog?.Record(
+            ActivityCategory.Sandbox,
+            ActivitySeverity.Success,
+            SandvisorLocalizer.Format("Activity.OfflineScanCompleted", session.Name),
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{diff.Files.Count} file artifacts"),
+            session.SandboxId,
+            titleKey: "Activity.OfflineScanCompleted",
+            titleArgs: [session.Name],
+            diagnosticTrace: string.Create(
+                CultureInfo.InvariantCulture,
+                $"sandboxId={session.SandboxId}\nvhdx={session.VhdxPath}\nfileArtifacts={diff.Files.Count}\ntrigger=EndSandboxAnalysis"),
+            ownerSid: session.OwnerSid);
+    }
+
     public async Task<IpcResponse> HandleExtractArtifactsAsync(
         string requestId,
         ExtractArtifactsRequest? extractRequest,

@@ -3163,6 +3163,10 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             ]);
 
         db.MergeGuestBatch("Canonical Filter Lab", batch);
+        db.UpsertProcessSignalRollups(
+        [
+            new ProcessSignalRollupRecord("k:9001", TelemetrySignalSeverity.Critical, 1, ["DirectSyscall"]),
+        ]);
 
         // 1. Canonical "Crypto" groups separator-normalized "Crypto/TLS" + GoRuntime(go:crypto/tls)
         TelemetryPageResponse cryptoPage = db.QueryPage(new TelemetryPageQueryRequest("sb-filter-canonical", TelemetryPageTab.Api, FilterKey: "Crypto"));

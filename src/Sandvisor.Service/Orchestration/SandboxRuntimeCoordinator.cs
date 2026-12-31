@@ -148,6 +148,8 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private Func<string, IReadOnlyList<TelemetryFileEvent>, int>? _countUnreportedOfflineFiles;
 
+    private Func<string, IReadOnlyList<OfflineRegistryDiffEntry>, int>? _countUnreportedOfflineRegistryPersistence;
+
     private Func<string, PersistentTelemetryWatchSeed?>? _tryGetPersistentWatchlistSeed;
 
     private Action<string>? _onSandboxTelemetryCleanup;
@@ -304,7 +306,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         Func<string, long, long> getLatestGuestKernelNetworkObservedCount,
         Func<string, Dictionary<string, CopiedInBaselineEntry>?> tryGetCopiedInBaselineFiles,
         Func<string, IReadOnlyList<TelemetryFileEvent>, int> countUnreportedOfflineFiles,
-        Func<string, PersistentTelemetryWatchSeed?>? tryGetPersistentWatchlistSeed = null)
+        Func<string, PersistentTelemetryWatchSeed?>? tryGetPersistentWatchlistSeed = null,
+        Func<string, IReadOnlyList<OfflineRegistryDiffEntry>, int>? countUnreportedOfflineRegistryPersistence = null)
     {
         ArgumentNullException.ThrowIfNull(getMaxGuestNetworkSequence);
         ArgumentNullException.ThrowIfNull(countGuestNetworkEventsAfterSequence);
@@ -319,6 +322,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         _tryGetCopiedInBaselineFiles = tryGetCopiedInBaselineFiles;
         _countUnreportedOfflineFiles = countUnreportedOfflineFiles;
         _tryGetPersistentWatchlistSeed = tryGetPersistentWatchlistSeed;
+        _countUnreportedOfflineRegistryPersistence = countUnreportedOfflineRegistryPersistence;
     }
 
     internal void AttachTelemetryCleanup(Action<string> cleanupSandboxTelemetry)
@@ -1637,7 +1641,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         CancellationToken cancellationToken,
         bool calledFromWatcher = false,
         bool reconcileWarmStandby = true,
-        bool sealMaintenanceTemplate = true)
+        bool sealMaintenanceTemplate = true,
+        Func<ActiveSandboxSession, CancellationToken, Task>? beforeStoppedTelemetryFinalizationAsync = null)
     {
         if (!_runningSessions.TryGetValue(sandboxId, out ActiveSandboxSession? session))
         {
@@ -1658,7 +1663,8 @@ internal sealed partial class SandboxRuntimeCoordinator
             reconcileWarmStandby: reconcileWarmStandby,
             sealMaintenanceTemplate: sealMaintenanceTemplate,
             notifyBackgroundDiskMutation: false,
-            lockWaitToken: cancellationToken).ConfigureAwait(false);
+            lockWaitToken: cancellationToken,
+            beforeStoppedTelemetryFinalizationAsync: beforeStoppedTelemetryFinalizationAsync).ConfigureAwait(false);
 
         if (shouldReconcileWarmStandby)
         {
@@ -1683,7 +1689,8 @@ internal sealed partial class SandboxRuntimeCoordinator
         bool reconcileWarmStandby,
         bool sealMaintenanceTemplate,
         bool notifyBackgroundDiskMutation,
-        CancellationToken lockWaitToken)
+        CancellationToken lockWaitToken,
+        Func<ActiveSandboxSession, CancellationToken, Task>? beforeStoppedTelemetryFinalizationAsync = null)
     {
         bool removed = false;
         await session.SessionLock.WaitAsync(lockWaitToken).ConfigureAwait(false);
@@ -1798,6 +1805,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 else
                 {
+                    if (beforeStoppedTelemetryFinalizationAsync is not null)
+                    {
+                        await beforeStoppedTelemetryFinalizationAsync(session, CancellationToken.None).ConfigureAwait(false);
+                    }
+
                     HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
                     HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
                     if (_onSandboxTelemetryArchive is not null)
@@ -1835,6 +1847,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
                 else
                 {
+                    if (beforeStoppedTelemetryFinalizationAsync is not null)
+                    {
+                        await beforeStoppedTelemetryFinalizationAsync(session, CancellationToken.None).ConfigureAwait(false);
+                    }
+
                     await InvokeTelemetrySandboxStoppedBestEffortAsync(session.SandboxId).ConfigureAwait(false);
                 }
 

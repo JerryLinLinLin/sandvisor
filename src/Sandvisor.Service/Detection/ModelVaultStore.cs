@@ -1418,7 +1418,11 @@ internal sealed partial class ModelVaultStore
         {
             ModelRoleKind.LiveDecision => protocol is ModelProtocolKind.GeminiDecisions
                 or ModelProtocolKind.OpenAiDecisions
-                or ModelProtocolKind.JevDecisions,
+                or ModelProtocolKind.JevDecisions
+                or ModelProtocolKind.OpenAiChat
+                or ModelProtocolKind.OpenAiResponses
+                or ModelProtocolKind.AnthropicMessages
+                or ModelProtocolKind.GeminiGenerate,
             ModelRoleKind.AnalysisLlm => protocol is ModelProtocolKind.OpenAiChat
                 or ModelProtocolKind.OpenAiResponses
                 or ModelProtocolKind.AnthropicMessages

@@ -1468,10 +1468,14 @@ public static class StaticCapabilityRuleCatalog
             static ev => ev.HasAllAnomalies(StaticStructuralAnomalies.PackedHighEntropy | StaticStructuralAnomalies.SparseImports));
 
         Add("cap.anti.tls_callback_early", "anti-analysis/anti-debugging",
-            "PE TLS callback executing before main entry point",
+            "PE TLS callback paired with packed or sparse binary structure",
             ["T1055"], ["B0001.028"], StaticCapabilityBits.DefenseEvasion,
             DetectionRadarAxes.Loader, null, false,
-            static ev => ev.HasAnomaly(StaticStructuralAnomalies.TlsCallbacks));
+            static ev => ev.HasAnomaly(StaticStructuralAnomalies.TlsCallbacks)
+                && (ev.HasAnomaly(StaticStructuralAnomalies.PackedHighEntropy)
+                    || ev.HasAnomaly(StaticStructuralAnomalies.RwxSection)
+                    || ev.HasAnomaly(StaticStructuralAnomalies.SuspiciousSectionName)
+                    || ev.HasAnomaly(StaticStructuralAnomalies.SparseImports)));
 
         Add("cap.anti.dotnet_obfuscated", "anti-analysis/obfuscation",
             ".NET metadata obfuscated type and method names",

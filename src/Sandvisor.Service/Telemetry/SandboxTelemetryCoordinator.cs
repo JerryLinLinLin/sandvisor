@@ -197,7 +197,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
             GetLatestGuestKernelNetworkObservedCount,
             TryGetCopiedInBaselineFiles,
             CountUnreportedOfflineFiles,
-            TryGetPersistentWatchlistSeed);
+            TryGetPersistentWatchlistSeed,
+            CountUnreportedOfflineRegistryPersistence);
         _runtime.OnHostHcnEgressSampled = RecordHostHcnEgressBytes;
         _runtime.AttachTelemetryStaticCapabilityProfileHook(RecordStaticCapabilityProfile);
         _runtime.AttachOfflineDiskStaticInspector(InspectOfflineDiskFileStaticCapabilities);
@@ -1399,6 +1400,48 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
         }
 
         return offlineFiles.Count;
+    }
+
+    internal int CountUnreportedOfflineRegistryPersistence(
+        string sandboxId,
+        IReadOnlyList<OfflineRegistryDiffEntry> offlineEntries)
+    {
+        ArgumentNullException.ThrowIfNull(offlineEntries);
+        if (offlineEntries.Count == 0)
+        {
+            return 0;
+        }
+
+        if (string.IsNullOrWhiteSpace(sandboxId) || Volatile.Read(ref _disposed) != 0)
+        {
+            return offlineEntries.Count;
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return offlineEntries.Count;
+        }
+
+        try
+        {
+            if (TryExecuteWithDatabase(
+                trimmedId,
+                fallbackName: null,
+                createIfMissing: false,
+                preOpenGuard: null,
+                db => db.CountUnreportedOfflineRegistryPersistence(offlineEntries),
+                out int unreported))
+            {
+                return unreported;
+            }
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // If live DB is unreadable/empty, treat offline persistence entries as unreported.
+        }
+
+        return offlineEntries.Count;
     }
 
     public void RecordHostNetworkEvent(string sandboxId, TelemetryNetworkEvent ev)

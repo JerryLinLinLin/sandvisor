@@ -25,21 +25,15 @@ public enum SandboxDetailTab
 public enum InspectorTab
 {
     Analysis = 0,
-    Graph = 1,
-    Timeline = 2,
+    Report = 1,
+    Graph = 2,
     Artifacts = 3,
-    Report = 4,
-    Events = 5,
-}
-
-public enum InspectorEventsSubTab
-{
-    Processes = 0,
-    Files = 1,
-    Registry = 2,
-    Network = 3,
-    Api = 4,
-    Signals = 5,
+    ProcessTree = 4,
+    Files = 5,
+    Registry = 6,
+    Network = 7,
+    Api = 8,
+    Signals = 9,
 }
 
 public enum HomeTargetMode

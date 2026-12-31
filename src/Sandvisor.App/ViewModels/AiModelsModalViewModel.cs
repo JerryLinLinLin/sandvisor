@@ -164,6 +164,10 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         new(ModelProtocolKind.GeminiDecisions),
         new(ModelProtocolKind.OpenAiDecisions),
         new(ModelProtocolKind.JevDecisions),
+        new(ModelProtocolKind.OpenAiChat),
+        new(ModelProtocolKind.OpenAiResponses),
+        new(ModelProtocolKind.AnthropicMessages),
+        new(ModelProtocolKind.GeminiGenerate),
     ];
 
     private static readonly ModelProtocolOptionItem[] s_analysisProtocols =

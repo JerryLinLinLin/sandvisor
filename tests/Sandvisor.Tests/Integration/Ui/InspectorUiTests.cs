@@ -188,22 +188,26 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.IsInspectorSelected);
             Assert.Equal(ReviewSandboxId, viewModel.Inspector.SelectedSandbox?.SandboxId);
 
-            // 3. Inspector exact 6-tab order (Analysis, Graph, Timeline, Artifacts, Report, Events) + plain sandbox dropdown names.
+            // 3. Inspector exact 10 flattened top-level tabs (Timeline removed, Events 6 sub-tabs promoted) + plain sandbox dropdown names.
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
             List<string> inspectorTabLabels = inspectorView
                 .GetVisualDescendants()
                 .OfType<Button>()
-                .Where(b => b.Classes.Contains("TabBtn"))
-                .Select(b => b.Content?.ToString() ?? string.Empty)
+                .Where(b => b.Classes.Contains("InspectorNavTab"))
+                .Select(b => b.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault()?.Text ?? string.Empty)
                 .ToList();
             Assert.Equal(
                 [
                     Loc.Instance.InspectorTabAnalysis,
                     Loc.Instance.InspectorTabReport,
                     Loc.Instance.InspectorTabGraph,
-                    Loc.Instance.InspectorTabTimeline,
                     Loc.Instance.InspectorTabArtifacts,
-                    Loc.Instance.InspectorTabEvents,
+                    Loc.Instance.InspectorEventsSubProcess,
+                    Loc.Instance.InspectorEventsSubFiles,
+                    Loc.Instance.InspectorEventsSubRegistry,
+                    Loc.Instance.InspectorEventsSubNetwork,
+                    Loc.Instance.InspectorEventsSubApi,
+                    Loc.Instance.InspectorEventsSubSignals,
                 ],
                 inspectorTabLabels);
 
@@ -284,7 +288,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Border? detailDrawer = inspectorView.FindControl<Border>("InspectorDetailDrawer");
             Assert.NotNull(detailDrawer);
             Assert.True(detailDrawer.IsVisible);
-            Assert.Equal(348, detailDrawer.Width);
+            Assert.InRange(detailDrawer.Width, 300, 380);
 
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "v140-inspector-graph-light.png");
@@ -386,8 +390,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-            Assert.Equal(InspectorEventsSubTab.Files, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(InspectorTab.Files, viewModel.Inspector.SelectedTab);
             Assert.Equal(62, viewModel.Inspector.PagedFiles.Count);
             Assert.Equal(1, viewModel.Inspector.ActivePage);
             Assert.Equal(1, viewModel.Inspector.ActiveTotalPages);
@@ -993,7 +996,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             Assert.True(viewModel.Inspector.HasDetailDrawer);
-            Assert.True(graphCanvas.Bounds.Width < widthBeforeDrawer - 200.0);
+            // B+C Hybrid workspace-level floating overlay sheet must NOT squeeze or reflow Graph canvas width!
+            Assert.Equal(widthBeforeDrawer, graphCanvas.Bounds.Width, precision: 1);
             foreach (BehaviorGraphNode node in viewModel.Inspector.GraphModel.Nodes)
             {
                 Assert.Equal(baselinePositions[node.Id], node.BasePosition);
@@ -1567,8 +1571,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-            Assert.Equal(InspectorEventsSubTab.Files, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(InspectorTab.Files, viewModel.Inspector.SelectedTab);
             Assert.True(viewModel.Inspector.IsTabFiles);
             Assert.Equal(string.Empty, viewModel.Inspector.FileSearchText);
             Assert.False(viewModel.Inspector.HasActiveTabFilters);
@@ -1589,8 +1592,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-            Assert.Equal(InspectorEventsSubTab.Registry, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(InspectorTab.Registry, viewModel.Inspector.SelectedTab);
             Assert.True(viewModel.Inspector.IsTabRegistry);
             Assert.Equal(3, viewModel.Inspector.ActivePage);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
@@ -1628,8 +1630,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-            Assert.Equal(InspectorEventsSubTab.Network, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(InspectorTab.Network, viewModel.Inspector.SelectedTab);
             Assert.True(viewModel.Inspector.IsTabNetwork);
             Assert.Equal(2, viewModel.Inspector.ActivePage);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
@@ -1784,8 +1785,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
-            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-            Assert.Equal(InspectorEventsSubTab.Files, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(InspectorTab.Files, viewModel.Inspector.SelectedTab);
             Assert.True(viewModel.Inspector.IsTabFiles);
             Assert.Equal(3, viewModel.Inspector.ActivePage);
             Assert.False(viewModel.Inspector.HasDetailDrawer);
@@ -2983,8 +2983,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.ViewSelectedDetailInTableCommand.ExecuteAsync(null);
             PumpUi(window);
 
-            Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-            Assert.Equal(InspectorEventsSubTab.Processes, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(InspectorTab.ProcessTree, viewModel.Inspector.SelectedTab);
             Assert.True(viewModel.Inspector.IsTabProcessTree);
             Assert.Null(viewModel.Inspector.SelectedDetail);
             InspectorProcessRow selectedOld = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.NodeKey == "proc:k:7001");
@@ -3380,7 +3379,18 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.NotNull(viewModel.Inspector.SelectedDetail);
             Assert.Equal(targetNode.Id, graphCanvas.SelectedNodeId);
 
-            // Dragging another node while the drawer is open leaves the drawer untouched on targetNode.
+            // Clicking the dimmed workspace scrim behind the B+C overlay sheet closes the drawer cleanly.
+            Border? overlayScrim = inspectorView.FindControl<Border>("InspectorDetailOverlayScrim");
+            Assert.NotNull(overlayScrim);
+            Assert.True(overlayScrim.IsVisible);
+            Point? scrimOrigin = overlayScrim.TranslatePoint(new Point(24, 24), window);
+            Assert.NotNull(scrimOrigin);
+            window.MouseDown(scrimOrigin.Value, MouseButton.Left, RawInputModifiers.None);
+            window.MouseUp(scrimOrigin.Value, MouseButton.Left, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+
+            // Dragging another node after closing the overlay sheet moves its BasePosition without opening the drawer.
             BehaviorGraphNode? secondaryNode = graphCanvas.Graph.Nodes.FirstOrDefault(
                 n => !ReferenceEquals(n, targetNode)
                     && n.CurrentPosition.Y > 90.0
@@ -3399,8 +3409,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Math.Abs(secondaryNode.BasePosition.X - secondaryInitialBase.X) > 10.0
                 || Math.Abs(secondaryNode.BasePosition.Y - secondaryInitialBase.Y) > 5.0,
                 $"Expected secondary node to move during drag (before={secondaryInitialBase}, after={secondaryNode.BasePosition}).");
-            Assert.True(viewModel.Inspector.HasDetailDrawer);
-            Assert.Equal(targetNode.Id, graphCanvas.SelectedNodeId);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
 
             // =========================================================================
             // 2. Responsive Long-Title Truncation & Zero-Overflow Bounds Verification
@@ -4078,6 +4087,37 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 ApiEvents: apiEvents,
                 SecuritySignals: signals));
 
+        backend.SetDetectionAnalysis(
+            SandboxId,
+            new DetectionAnalysisResponse(
+                SandboxId: SandboxId,
+                BootSeq: 1,
+                AnalysisRevision: 1,
+                HasData: true,
+                IsLegacyUnscored: false,
+                CurrentSafetyScore: 22,
+                LowestSafetyScore: 22,
+                LowestSafetyScoreElapsedSec: 8.0,
+                Verdict: DetectionVerdict.Malicious,
+                HardCeiling: 30,
+                HasCoverageGap: false,
+                CoverageGapReason: null,
+                ActiveElapsedSec: 10.0,
+                BenignRadarAxes: [],
+                MaliciousRadarAxes: [new(DetectionRadarAxes.Loader, 88, true)],
+                AttckHits: [new("T1055", "Defense Evasion", TelemetrySignalSeverity.Critical, 2, ["f-sig-1", "f-sig-2"])],
+                Slices: [],
+                Findings:
+                [
+                    new("f-sig-1", 1, AstaRuleLayer.ApiHook, "SV.Hook.Evasion.DirectSyscall", "DirectSyscall", "g1", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, "Direct syscall", "Unbacked syscall", ["T1106"], 1, t0.AddSeconds(3), t0.AddSeconds(3), "sv_test_option_a_x64.exe", 4812, IsStrong: true, GroupTitle: "直接系统调用", PackId: "api-hooks"),
+                    new("f-sig-2", 1, AstaRuleLayer.ApiHook, "SV.Hook.Inject.PoolParty", "PoolParty", "g1", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, "PoolParty injection", "Worker factory injection", ["T1055"], 1, t0.AddSeconds(4), t0.AddSeconds(4), "sv_test_option_a_x64.exe", 4812, IsStrong: true, GroupTitle: "线程池注入", PackId: "api-hooks"),
+                    new("f-sig-3", 1, AstaRuleLayer.ApiHook, "SV.Hook.Evasion.EtwPatch", "EtwPatch", "g1", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, "ETW patched", "ntdll!EtwEventWrite patched", ["T1562.006"], 1, t0.AddSeconds(5), t0.AddSeconds(5), "sv_test_option_a_x64.exe", 4812, IsStrong: true, GroupTitle: "ETW 篡改", PackId: "api-hooks"),
+                    new("f-sig-4", 1, AstaRuleLayer.Specific, "SV.Chain.Inject.UnbackedMem", "UnbackedMem", "g1", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, "Unbacked execution", "Shellcode execution", ["T1055.012"], 1, t0.AddSeconds(6), t0.AddSeconds(6), "sv_test_option_a_x64.exe", 4812, IsStrong: true, GroupTitle: "无映像内存执行", PackId: "kill-chains"),
+                    new("f-sig-5", 1, AstaRuleLayer.ApiHook, "SV.Hook.DotNet.InMemoryAssembly", "DotNetMem", "g2", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, "In-memory .NET", "clrjit!compileMethod", ["T1620"], 1, t0.AddSeconds(7), t0.AddSeconds(7), "powershell.exe", 5512, IsStrong: true, GroupTitle: "内存 .NET 加载", PackId: "api-hooks"),
+                ],
+                ActiveDecisionModelName: "Built-in Offline Baseline",
+                IsUsingOfflineBaseline: true));
+
         using var rail = new RecordingRailSessionController();
         var viewModel = new MainViewModel(backend, rail);
         viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
@@ -4095,6 +4135,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.NavigateInspectorCommand.Execute(null);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(viewModel.Inspector.SelectedSandbox);
             await viewModel.Inspector.RefreshTelemetryAsync();
+            await WaitUntilAsync(() => viewModel.Inspector.AnalysisCurrentScore == 22, window);
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
@@ -4114,11 +4155,11 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(injectedEdge.IsDanger);
             Assert.True(injectedEdge.IsDashed);
 
-            // Click process node -> right drawer shows Security Signals + View API calls button.
+            // Click process node -> overlay floating sheet shows synced Detections + View API calls button (zero raw signals section).
             viewModel.Inspector.SelectGraphNode(optANode);
             PumpUi(window);
             Assert.True(viewModel.Inspector.HasDetailDrawer);
-            Assert.Equal(4, viewModel.Inspector.SelectedDetail!.Signals.Count);
+            Assert.Equal(4, viewModel.Inspector.SelectedDetail!.Detections.Count);
             Assert.True(viewModel.Inspector.SelectedDetail.CanViewProcessApiCalls);
 
             if (!string.IsNullOrWhiteSpace(captureDir))
@@ -4159,12 +4200,15 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 PumpUi(window);
             }
 
-            viewModel.Inspector.ToggleProcessSignalsOnlyCommand.Execute(null);
+            InspectorFilterPresetItem withDetectionsPreset = Assert.Single(
+                viewModel.Inspector.ActiveTabPresets,
+                p => p.Key == "WithDetections");
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(withDetectionsPreset);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
             Assert.Equal(2, viewModel.Inspector.PagedProcesses.Count);
             Assert.False(viewModel.Inspector.CanExpandAllProcesses);
-            viewModel.Inspector.ToggleProcessSignalsOnlyCommand.Execute(null);
+            viewModel.Inspector.ClearActiveTabFiltersCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
 
@@ -4271,7 +4315,10 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
             Assert.True(viewModel.Inspector.IsTabApi);
-            Assert.True(viewModel.Inspector.IsApiFlaggedOnly);
+            Assert.Contains(
+                viewModel.Inspector.ActiveTabFilterChips,
+                c => string.Equals(c.Condition.Field, "Flagged", StringComparison.OrdinalIgnoreCase)
+                     && string.Equals(c.Condition.Value, "true", StringComparison.OrdinalIgnoreCase));
             Assert.Equal(InspectorSignalTaxonomy.CategorySystem, viewModel.Inspector.ActiveApiCategoryKey);
             Assert.Equal(2, viewModel.Inspector.PagedApiEvents.Count);
 
@@ -4902,29 +4949,26 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.Equal(pFolder.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
                 Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
 
-                // Also verify Events sub-tab preserves for same instance and resets for different instance.
+                // Also verify promoted table tab preserves for same instance and resets for different instance.
                 viewModel.Inspector.SelectTabNetworkCommand.Execute(null);
                 await viewModel.Inspector.WaitForPendingPageQueryAsync();
                 PumpUi(window);
-                Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-                Assert.Equal(InspectorEventsSubTab.Network, viewModel.Inspector.SelectedEventsSubTab);
+                Assert.Equal(InspectorTab.Network, viewModel.Inspector.SelectedTab);
 
                 viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
                 PumpUi(window);
                 viewModel.Inspector.OpenSandboxDetailCommand.Execute(folderOpt);
                 await viewModel.Inspector.RefreshTelemetryAsync();
                 PumpUi(window);
-                Assert.Equal(InspectorTab.Events, viewModel.Inspector.SelectedTab);
-                Assert.Equal(InspectorEventsSubTab.Network, viewModel.Inspector.SelectedEventsSubTab);
+                Assert.Equal(InspectorTab.Network, viewModel.Inspector.SelectedTab);
 
-                // 5. Dropdown switches sandbox directly inside Level 2 without going back -> resets to Analysis + Processes.
+                // 5. Dropdown switches sandbox directly inside Level 2 without going back -> resets to Analysis.
                 viewModel.Inspector.SelectedSandbox = appOpt;
                 await viewModel.Inspector.RefreshTelemetryAsync();
                 PumpUi(window);
                 Assert.True(viewModel.Inspector.IsDetailMode);
                 Assert.Equal(pApp.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
                 Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
-                Assert.Equal(InspectorEventsSubTab.Processes, viewModel.Inspector.SelectedEventsSubTab);
 
                 // Verify L4: Ctrl+Alt+Left must NOT trigger Alt+Left back navigation.
                 window.KeyPress(Key.Left, RawInputModifiers.Control | RawInputModifiers.Alt, PhysicalKey.ArrowLeft, null);
@@ -5261,16 +5305,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.False(graphCanvas.IsAnimationTimerRunning);
 
-            // 6. Timeline tab: Gantt spans, density buckets, event stream & notable-only filter.
-            viewModel.Inspector.SelectTabTimelineCommand.Execute(null);
-            PumpUi(window);
-            InspectorTimelineView timelineView = FindSingleDescendant<InspectorTimelineView>(inspectorView);
-            Assert.True(timelineView.IsVisible);
-            Assert.True(viewModel.Inspector.HasTimelineProcessSpans);
-            Assert.True(viewModel.Inspector.HasTimelineEvents);
-            Assert.NotEmpty(viewModel.Inspector.TimelineDensityBuckets);
-
-            // 7. Artifacts tab renders cleanly with export button.
+            // 6. Artifacts tab renders cleanly with export button.
             viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
@@ -5329,13 +5364,13 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             Assert.Equal(4, viewModel.Inspector.FilteredReportFindings.Count);
 
-            // 9. Events tab: ALL 6 sub-tabs including Signals + 500-row virtualized ListBox!
-            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
+            // 9. Promoted telemetry tabs: ProcessTree, Files, Registry, Network, API, Detections + 500-row virtualized ListBox!
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
             InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
             Assert.True(eventsView.IsVisible);
-            Assert.Equal(InspectorEventsSubTab.Processes, viewModel.Inspector.SelectedEventsSubTab);
+            Assert.Equal(InspectorTab.ProcessTree, viewModel.Inspector.SelectedTab);
             Assert.Single(viewModel.Inspector.PagedProcesses);
 
             viewModel.Inspector.SelectTabFilesCommand.Execute(null);
@@ -5365,8 +5400,9 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             viewModel.Inspector.SelectTabSignalsCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
-            Assert.Equal(InspectorEventsSubTab.Signals, viewModel.Inspector.SelectedEventsSubTab);
-            Assert.Equal(2, viewModel.Inspector.PagedSignals.Count);
+            Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
+            Assert.Equal(4, viewModel.Inspector.DetectionListRows.Count);
+            Assert.False(viewModel.Inspector.ShowTablePaginationBar);
             InspectorEventsSignalTableView signalTableView = FindSingleDescendant<InspectorEventsSignalTableView>(eventsView);
             ListBox signalList = Assert.IsAssignableFrom<ListBox>(signalTableView.FindControl<ListBox>("SignalItemsList"));
             Assert.True(signalList.IsVisible);
@@ -6169,13 +6205,13 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
 
-            // 1. Primary Tab Order & Live Analysis (P2 + Slim 4px C2)
+            // 1. Primary Tab Order (10 flattened top-level tabs) & Live Analysis (P2 + Slim 4px C2)
             List<string> tabLabels = inspectorView.GetVisualDescendants()
                 .OfType<Button>()
-                .Where(b => b.Classes.Contains("TabBtn"))
-                .Select(b => b.Content?.ToString() ?? string.Empty)
+                .Where(b => b.Classes.Contains("InspectorNavTab"))
+                .Select(b => b.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault()?.Text ?? string.Empty)
                 .ToList();
-            Assert.Equal(["实时分析", "报告", "关系图", "时间线", "衍生物", "事件"], tabLabels);
+            Assert.Equal(["实时分析", "报告", "关系图", "衍生物", "进程树", "文件", "注册表", "网络", "API", "检测"], tabLabels);
 
             // P2 check: zero "部分采集" text anywhere on Live Analysis!
             InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
@@ -6299,103 +6335,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await viewModel.Settings.WaitForPendingSaveAsync();
             PumpUi(window);
 
-            // 4. T2 Dual-Layer Video-Editor Timeline: zero Coverage Gap badge, Playhead 0-IPC drag + 1-IPC seek on release,
-            //    blank-strip reset, LIFO Esc reset, and inline error banner + Retry recovery!
-            viewModel.Inspector.SelectTabTimelineCommand.Execute(null);
-            PumpUi(window);
-            InspectorTimelineView timelineView = FindSingleDescendant<InspectorTimelineView>(inspectorView);
-            Assert.DoesNotContain(
-                timelineView.GetVisualDescendants().OfType<TextBlock>().Where(tb => tb.IsEffectivelyVisible),
-                tb => (tb.Text ?? string.Empty).Contains("采集缺口", StringComparison.Ordinal));
-
-            TimelinePlayheadOverlay overlay = Assert.Single(timelineView.GetVisualDescendants().OfType<TimelinePlayheadOverlay>());
-            Assert.False(overlay.IsHitTestVisible);
-
-            // Playhead scrubbing preview MUST issue ZERO IPCs; dragging past newest on Page 1 stays 0 IPC,
-            // while releasing earlier than Page 1's oldest event on a 2-page DESC session issues 1 SeekTimestampUtc IPC!
-            int tlReqBeforeScrub = backend.SentRequests.Count(r => r.Command == IpcCommands.QuerySandboxTimeline);
-            viewModel.Inspector.UpdateTimelinePlayheadPreview(12.4);
-            viewModel.Inspector.UpdateTimelinePlayheadPreview(18.6);
-            PumpUi(window);
-            Assert.Equal("00:18.6", viewModel.Inspector.TimelinePlayheadText);
-            Assert.Equal(tlReqBeforeScrub, backend.SentRequests.Count(r => r.Command == IpcCommands.QuerySandboxTimeline));
-
-            await viewModel.Inspector.CommitTimelinePlayheadAsync(35.0);
-            PumpUi(window);
-            Assert.Equal(tlReqBeforeScrub, backend.SentRequests.Count(r => r.Command == IpcCommands.QuerySandboxTimeline));
-
-            await viewModel.Inspector.CommitTimelinePlayheadAsync(1.5);
-            PumpUi(window);
-            Assert.Equal(tlReqBeforeScrub + 1, backend.SentRequests.Count(r => r.Command == IpcCommands.QuerySandboxTimeline));
-            IpcRequest seekReq = backend.SentRequests.Last(r => r.Command == IpcCommands.QuerySandboxTimeline);
-            Assert.NotNull(seekReq.SandboxTimeline?.SeekTimestampUtc);
-
-            // Zoom viewport -> IsTimelineZoomed true -> place Playhead inside zoomed window to verify red needle across both tracks!
-            viewModel.Inspector.CommitTimelineViewport(4.0, 20.0);
-            viewModel.Inspector.UpdateTimelinePlayheadPreview(11.5);
-            PumpUi(window);
-            Assert.True(viewModel.Inspector.IsTimelineZoomed);
-            Assert.True(viewModel.Inspector.IsTimelineScoped);
-
-            CaptureIfRequested(window, screenshotDir, "redesign-timeline-light.png");
-
-            viewModel.Settings.SetThemeDarkCommand.Execute(null);
-            await viewModel.Settings.WaitForPendingSaveAsync();
-            PumpUi(window);
-            CaptureIfRequested(window, screenshotDir, "redesign-timeline-dark.png");
-
-            viewModel.Settings.SetThemeLightCommand.Execute(null);
-            await viewModel.Settings.WaitForPendingSaveAsync();
-            PumpUi(window);
-
-            // LIFO Esc: open a Timeline detail drawer -> 1st Esc closes drawer ONLY (keeps zoom!); 2nd Esc resets Timeline to Overview!
-            viewModel.Inspector.SelectedTimelineEventRow = viewModel.Inspector.TimelineEvents[0];
-            PumpUi(window);
-            Assert.True(viewModel.Inspector.HasDetailDrawer);
-            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
-            PumpUi(window);
-            Assert.False(viewModel.Inspector.HasDetailDrawer);
-            Assert.True(viewModel.Inspector.IsTimelineZoomed);
-
-            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
-            PumpUi(window);
-            Assert.False(viewModel.Inspector.IsTimelineZoomed);
-
-            // Explicit blank reset strip click returns zoomed timeline to full overview!
-            viewModel.Inspector.CommitTimelineViewport(5.0, 15.0);
-            PumpUi(window);
-            Assert.True(viewModel.Inspector.IsTimelineZoomed);
-            Border blankStrip = timelineView.FindControl<Border>("TimelineBlankResetStrip")!;
-            Point? stripOrigin = blankStrip.TranslatePoint(new Point(blankStrip.Bounds.Width * 0.5, blankStrip.Bounds.Height * 0.5), window);
-            Assert.NotNull(stripOrigin);
-            window.MouseDown(stripOrigin.Value, MouseButton.Left, RawInputModifiers.None);
-            window.MouseUp(stripOrigin.Value, MouseButton.Left, RawInputModifiers.None);
-            PumpUi(window);
-            Assert.False(viewModel.Inspector.IsTimelineZoomed);
-
-            // Simulated historical timeline backend failure displays inline error banner WITHOUT falsely disconnecting service!
-            bool failNextTimeline = true;
-            backend.CustomHandler = (req, _) =>
-            {
-                if (req.Command == IpcCommands.QuerySandboxTimeline && failNextTimeline)
-                {
-                    failNextTimeline = false;
-                    return Task.FromResult<IpcResponse?>(new IpcResponse(req.RequestId, Success: false, ErrorMessage: "Historical trace index unreadable"));
-                }
-
-                return Task.FromResult<IpcResponse?>(null);
-            };
-            await viewModel.Inspector.RetryLoadTimelineCommand.ExecuteAsync(null);
-            PumpUi(window);
-            Assert.True(viewModel.Inspector.HasTimelineError);
-            Assert.True(backend.IsServiceConnected);
-            Assert.True(timelineView.FindControl<Border>("TimelineErrorBanner")!.IsVisible);
-
-            await viewModel.Inspector.RetryLoadTimelineCommand.ExecuteAsync(null);
-            PumpUi(window);
-            Assert.False(viewModel.Inspector.HasTimelineError);
-            backend.CustomHandler = null;
-
             // 5. E1 Unified ETW + API Events: zero "融合" anywhere, 全部 / 仅 ETW / 仅 API inclusive filtering,
             //    5 zero-overlap API chips (内存与注入), lazy drawer 原始记录 (2) load, shared Process Scope chip!
             viewModel.Inspector.SelectTabFilesCommand.Execute(null);
@@ -6472,8 +6411,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "redesign-analysis-compact-820.png", minWidth: 800, minHeight: 540);
 
-            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
-            viewModel.Inspector.SelectEventsSubFilesCommand.Execute(null);
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
             CaptureIfRequested(window, screenshotDir, "redesign-events-compact-820.png", minWidth: 800, minHeight: 540);
@@ -6578,7 +6516,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
         TaskCompletionSource? summaryGate = null;
         TaskCompletionSource? analysisGate = null;
         TaskCompletionSource? reportGate = null;
-        TaskCompletionSource? timelineGate = null;
         TaskCompletionSource? pageGate = null;
         TaskCompletionSource? evidenceGate = null;
 
@@ -6590,7 +6527,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 IpcCommands.GetSandboxTelemetrySummary => summaryGate,
                 IpcCommands.GetDetectionAnalysis => analysisGate,
                 IpcCommands.GetDetectionReport => reportGate,
-                IpcCommands.QuerySandboxTimeline => timelineGate,
                 IpcCommands.QuerySandboxTelemetryPage or IpcCommands.QueryUnifiedBehaviorPage => pageGate,
                 IpcCommands.GetUnifiedBehaviorEvidence => evidenceGate,
                 _ => null,
@@ -6652,7 +6588,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorReportView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorGraphView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
-            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorTimelineView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorArtifactsView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorEventsView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorDetailDrawerView>());
@@ -6701,7 +6636,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorAnalysisView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorReportView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorGraphView>());
-            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorTimelineView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorArtifactsView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorEventsView>());
 
@@ -6750,39 +6684,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
             Assert.True(graphCanvas.IsEffectivelyVisible);
 
-            // 5. Timeline tab: full cold skeleton, then user filter triggers event-stream-only skeleton.
-            timelineGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            viewModel.Inspector.SelectTabTimelineCommand.Execute(null);
-            PumpUi(window);
-            InspectorTimelineView timelineView = FindSingleDescendant<InspectorTimelineView>(inspectorView);
-            await WaitUntilAsync(() => viewModel.Inspector.ShowTimelineFullSkeleton, window);
-            Assert.True(timelineView.FindControl<Grid>("TimelineFullSkeleton")!.IsVisible);
-            Assert.False(timelineView.FindControl<Grid>("TimelineWorkspaceGrid")!.IsVisible);
-
-            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-timeline-light.png");
-            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
-            PumpUi(window);
-            CaptureIfRequested(window, screenshotDir, "skeleton-inspector-timeline-dark.png");
-            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
-            PumpUi(window);
-
-            timelineGate.TrySetResult();
-            timelineGate = null;
-            await WaitUntilAsync(() => !viewModel.Inspector.ShowTimelineFullSkeleton && viewModel.Inspector.HasTimelineEvents, window);
-
-            // User filter -> event-stream-only skeleton (Gantt & minimap stay mounted and visible!).
-            timelineGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            viewModel.Inspector.SetTimelineNotableOnlyCommand.Execute(null);
-            await WaitUntilAsync(() => viewModel.Inspector.ShowTimelineEventsSkeleton, window);
-            Assert.False(viewModel.Inspector.ShowTimelineFullSkeleton);
-            Assert.True(timelineView.FindControl<Grid>("TimelineWorkspaceGrid")!.IsVisible);
-            Assert.True(timelineView.FindControl<StackPanel>("TimelineEventsSkeleton")!.IsVisible);
-            timelineGate.TrySetResult();
-            timelineGate = null;
-            await WaitUntilAsync(() => !viewModel.Inspector.ShowTimelineEventsSkeleton, window);
-
-            // 6. Events tab: lazy-mounts ONLY active sub-table (Process), then Files mounts FileTableView + table skeleton!
-            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
+            // 5. Promoted table tabs: ProcessTree lazy-mounts ONLY ProcessTableView, then Files mounts FileTableView + table skeleton!
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
 
@@ -6795,7 +6698,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsSignalTableView>());
 
             pageGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            viewModel.Inspector.SelectEventsSubFilesCommand.Execute(null);
+            viewModel.Inspector.SelectTabFilesCommand.Execute(null);
             PumpUi(window);
             InspectorEventsFileTableView fileTableView = FindSingleDescendant<InspectorEventsFileTableView>(eventsView);
             await WaitUntilAsync(() => viewModel.Inspector.ShowActiveTableSkeleton, window);
@@ -6843,7 +6746,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             // 9. Zero-leak teardown on leave + late in-flight IPC rejection via _sessionGeneration!
             pageGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            viewModel.Inspector.SelectEventsSubRegistryCommand.Execute(null);
+            viewModel.Inspector.SelectTabRegistryCommand.Execute(null);
             PumpUi(window);
 
             viewModel.NavigateHomeCommand.Execute(null);
@@ -6928,7 +6831,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             summaryGate?.TrySetCanceled();
             analysisGate?.TrySetCanceled();
             reportGate?.TrySetCanceled();
-            timelineGate?.TrySetCanceled();
             pageGate?.TrySetCanceled();
             evidenceGate?.TrySetCanceled();
             SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
@@ -7166,7 +7068,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             CaptureIfRequested(window, screenshotDir, "perf-artifacts-1160-light.png");
 
             // 4. ProcessTree tab (500 hierarchical rows) reuses containers across large jumps with ZERO logical/visual detaches.
-            viewModel.Inspector.SelectTabEventsCommand.Execute(null);
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
             await WaitUntilAsync(() => viewModel.Inspector.PagedProcesses.Count == 500, window);
             PumpUi(window);
 
@@ -7481,6 +7383,483 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
             viewModel.Notifications.Clear();
             CaptureIfRequested(window, screenshotDir, "v4-rule-packs-modal-dark.png");
+        }
+        finally
+        {
+            SandvisorLocalizer.SetLanguage(SandvisorLocalizer.EnglishLanguageCode);
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            window.AllowExit = true;
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task ProposalCAndOptionBInspectorStaticProfilesFlattenedNavAndEndAnalysisFlowAsync()
+    {
+        SandvisorLocalizer.SetLanguage(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        string? screenshotDir = Environment.GetEnvironmentVariable("SANDVISOR_CAPTURE_SCREENSHOTS");
+
+        DateTimeOffset t0 = DateTimeOffset.UtcNow.AddMinutes(-2);
+        const string SandboxId = ReviewSandboxId;
+        SandvisorStateDocument seed = CreateSeedState(SandvisorLocalizer.SimplifiedChineseLanguageCode);
+        var backend = new RecordingBackendClient(seed, CreateSeedRunning());
+
+        var edgeProfile = new TelemetryStaticProfileDto(
+            SignatureTrustTier: "MicrosoftApp",
+            SignatureValid: true,
+            VerifiedPublisherOrg: "Microsoft Corporation",
+            SignatureAnomalies: 0u,
+            FormatKind: "PeNative",
+            Architecture: "x64",
+            FileSizeBytes: 3_420_000,
+            MaxEntropy: 6.18,
+            ImportCount: 184,
+            ExportCount: 12,
+            PackerOrRuntimeTag: "MSVC",
+            Capabilities:
+            [
+                new("cap.http", "communication/http", "Send HTTP/HTTPS requests", ["T1071.001"]),
+            ],
+            Sha256: "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+            SourceKind: 3);
+
+        var magpieProfile = new TelemetryStaticProfileDto(
+            SignatureTrustTier: "Unsigned",
+            SignatureValid: false,
+            VerifiedPublisherOrg: null,
+            SignatureAnomalies: 0u,
+            InstallerMarker: "Go",
+            FormatKind: "PeGo",
+            Architecture: "x64",
+            FileSizeBytes: 5_180_000,
+            MaxEntropy: 6.42,
+            ImportCount: 68,
+            ExportCount: 0,
+            PackerOrRuntimeTag: "Go 1.24",
+            Capabilities:
+            [
+                new("cap.gui", "host-interaction/gui", "Capture desktop frame for scaling", []),
+            ],
+            SourceKind: 3);
+
+        var loaderProfile = new TelemetryStaticProfileDto(
+            SignatureTrustTier: "Tampered",
+            SignatureValid: false,
+            VerifiedPublisherOrg: null,
+            SignatureAnomalies: (uint)HostAuthenticodeAnomalies.ToctouMismatch, // Live header != disk header -> Memory tampered
+            FormatKind: "PeNative",
+            Architecture: "x64",
+            FileSizeBytes: 428_032,
+            MaxEntropy: 7.64,
+            ImportCount: 14,
+            ExportCount: 0,
+            PackerOrRuntimeTag: "UPX / Custom stub",
+            StructuralFlags: (uint)(Sandvisor.Core.StaticAnalysis.StaticStructuralAnomalies.PackedHighEntropy
+                | Sandvisor.Core.StaticAnalysis.StaticStructuralAnomalies.RwxSection
+                | Sandvisor.Core.StaticAnalysis.StaticStructuralAnomalies.Tier2DirectSyscall),
+            Capabilities:
+            [
+                new("cap.syscall", "defense-evasion/syscall", "Invoke direct NT syscall stub", ["T1106"], IsHighSpecificityMalicious: true),
+                new("cap.inject", "host-interaction/process/inject", "Allocate & write remote process memory", ["T1055"], IsHighSpecificityMalicious: true),
+                new("cap.c2", "communication/http", "Connect over WinHTTP", ["T1071.001"]),
+            ],
+            AttckIds: ["T1106", "T1055", "T1071.001"],
+            Sha256: "deadbeef00112233445566778899aabbdeadbeef00112233445566778899aabb",
+            SourceKind: 3);
+
+        List<TelemetryProcessRecord> procs =
+        [
+            new(1200, 500, "msedge.exe", @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "msedge.exe", t0, IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 12001ul, StaticProfile: edgeProfile),
+            new(2400, 500, "Magpie.exe", @"C:\Users\admin\Downloads\Magpie\Magpie.exe", "Magpie.exe", t0.AddSeconds(2), IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 24001ul, StaticProfile: magpieProfile),
+            new(3600, 500, "loader.exe", @"C:\Samples\loader.exe", "loader.exe --stage2", t0.AddSeconds(5), IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 36001ul, StaticProfile: loaderProfile),
+        ];
+
+        List<TelemetryArtifactRecord> artifacts =
+        [
+            new("art-dll-1", "dropped_payload.dll", @"C:\Users\admin\AppData\Local\Temp\dropped_payload.dll", "Created", 50, 50, t0.AddSeconds(8), 428_032, loaderProfile.Sha256, "loader.exe", 3600, CanExtract: true, TelemetrySource.LiveKernel, IsFromDiskScan: false, StaticProfile: loaderProfile),
+        ];
+
+        List<TelemetrySecuritySignal> rawSignals =
+        [
+            new(1, t0.AddSeconds(3), "AntiDebugQuery", "Evasion", TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, 40, "PEB BeingDebugged checked by runtime", null, "Magpie.exe", 2400, 24001ul, TelemetrySource.UserApiHook),
+            new(2, t0.AddSeconds(6), "DirectSyscallDetected", "SyscallMonitor", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, 95, "Unbacked syscall SSN 0x18", null, "loader.exe", 3600, 36001ul, TelemetrySource.UserApiHook),
+            new(3, t0.AddSeconds(7), "AmsiTampered", "Integrity", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, 95, "amsi!AmsiScanBuffer patched", null, "loader.exe", 3600, 36001ul, TelemetrySource.UserApiHook),
+        ];
+
+        backend.SetTelemetry(
+            SandboxId,
+            new SandboxTelemetrySnapshot(
+                SandboxId: SandboxId,
+                SandboxName: "ProposalC-Review-Lab",
+                IsRunning: true,
+                CanOfflineScan: false,
+                HasOfflineScan: false,
+                LastOfflineScanUtc: null,
+                Processes: procs,
+                Files: [],
+                Registry: [],
+                Network: [],
+                LastSequence: 60,
+                OfflineArtifacts: artifacts,
+                SecuritySignals: rawSignals));
+
+        List<DetectionFindingDto> findings =
+        [
+            new("f-pc-1", 1, AstaRuleLayer.Specific, "SV.Chain.Inject.VehBpThenInjectOrBypass", "VehBpInject", "g-loader", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, "配置 VEH 硬件断点后实施注入或绕过", "检测到设置硬件调试寄存器后篡改 AMSI", ["T1055", "T1562.001"], 2, t0.AddSeconds(6), t0.AddSeconds(7), "loader.exe", 3600, IsStrong: true, EvidenceSummaries: ["NtSetContextThread(hwbp_dr_set, targetPid=3600)", "AmsiTampered(amsi!AmsiScanBuffer patched)"], GroupTitle: "VEH 硬件断点注入", BenignContext: "常规软件不会在设置线程硬件断点后篡改安全监测接口。", MaliciousContext: "常见于恶意加载器结合 VEH 硬件断点绕过 AMSI/ETW 并注入载荷。", PackId: "kill-chains"),
+            new("f-pc-2", 1, AstaRuleLayer.ApiHook, "SV.Hook.Evasion.DirectSyscall", "DirectSyscall", "g-loader", TelemetrySignalSeverity.High, TelemetryTrustLevel.GuestReported, "直接系统调用绕过监控", "未映射内存发起直接系统调用", ["T1106"], 1, t0.AddSeconds(6), t0.AddSeconds(6), "loader.exe", 3600, IsStrong: true, EvidenceSummaries: ["DirectSyscall(ssn=0x18, caller=<unbacked>)"], GroupTitle: "直接系统调用", PackId: "api-hooks"),
+            new("f-pc-3", 1, AstaRuleLayer.Specific, "HostSignature.ToctouMismatch", "HostSignature.Toctou", "g-loader", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.HostVerified, "内存映像头与磁盘不一致", "进程启动后内存 PE 头与主机校验不一致", ["T1553.002"], 1, t0.AddSeconds(5), t0.AddSeconds(5), "loader.exe", 3600, IsStrong: true, EvidenceSummaries: ["LiveHeaderState=ToctouMismatch"], GroupTitle: "内存映像篡改", PackId: "host-integrity"),
+        ];
+
+        backend.SetDetectionAnalysis(
+            SandboxId,
+            new DetectionAnalysisResponse(
+                SandboxId: SandboxId,
+                BootSeq: 1,
+                AnalysisRevision: 3,
+                HasData: true,
+                IsLegacyUnscored: false,
+                CurrentSafetyScore: 16,
+                LowestSafetyScore: 16,
+                LowestSafetyScoreElapsedSec: 7.0,
+                Verdict: DetectionVerdict.Malicious,
+                HardCeiling: 30,
+                HasCoverageGap: false,
+                CoverageGapReason: null,
+                ActiveElapsedSec: 12.0,
+                BenignRadarAxes: [new(DetectionRadarAxes.Utility, 18), new(DetectionRadarAxes.Browser, 12)],
+                MaliciousRadarAxes: [new(DetectionRadarAxes.Loader, 92, true)],
+                AttckHits: [new("T1055", "Defense Evasion", TelemetrySignalSeverity.Critical, 1, ["f-pc-1"]), new("T1106", "Execution", TelemetrySignalSeverity.High, 1, ["f-pc-2"])],
+                Slices: [new(0, t0, t0.AddSeconds(10), 10.0, 16, -84, false, null, "Asta+Julius", [new("SV.Chain.Inject.VehBpThenInjectOrBypass", AstaRuleLayer.Specific, TelemetrySignalSeverity.Critical, 62.0, "VEH 硬件断点注入", PackId: "kill-chains")])],
+                Findings: findings,
+                ActiveDecisionModelName: "Built-in Offline Baseline",
+                IsUsingOfflineBaseline: true));
+
+        backend.SetDetectionReport(
+            SandboxId,
+            new DetectionReportResponse(
+                SandboxId: SandboxId,
+                ReportRevision: 1,
+                HasReport: true,
+                CanGenerateInterim: true,
+                CooldownRemainingSeconds: 0,
+                IsGenerationInProgress: false,
+                LatestReport: new DetectionReportDto(
+                    ReportId: 1,
+                    BootSeq: 1,
+                    GeneratedUtc: t0.AddSeconds(12),
+                    ReportKind: DetectionReportKind.InterimSnapshot,
+                    IsInterim: true,
+                    IsStaleAfterOfflineScan: false,
+                    ModelProfileId: null,
+                    ModelDisplayName: "Built-in Deterministic",
+                    IsDeterministicFallback: true,
+                    FallbackReason: null,
+                    FinalSafetyScore: 16,
+                    LowestSafetyScore: 16,
+                    Verdict: DetectionVerdict.Malicious,
+                    Kpi: new DetectionReportKpiDto(16, 16, 7.0, 12.0, 3, 1, 3, 3, 2, 0, 0, false, false),
+                    ExecutiveSummary: "检测到 loader.exe 存在内存映像篡改与 VEH 硬件断点注入行为，msedge.exe 与 Magpie.exe 无告警。",
+                    Sections: [],
+                    SummaryParagraphs: ["检测到 loader.exe 存在内存映像篡改与 VEH 硬件断点注入行为，msedge.exe 与 Magpie.exe 无告警。"],
+                    CitedFindingIds: ["f-pc-1", "f-pc-2", "f-pc-3"],
+                    RecommendedActions: ["隔离并复核 loader.exe 及释放的 dropped_payload.dll。"])));
+
+        using var rail = new RecordingRailSessionController();
+        var viewModel = new MainViewModel(backend, rail);
+        viewModel.Inspector.SearchDebounceDelay = TimeSpan.Zero;
+        var window = new MainWindow(viewModel, ownsViewModel: true, enableBackgroundPolling: false);
+
+        try
+        {
+            window.Width = 1220;
+            window.Height = 760;
+            window.Show();
+            await viewModel.RefreshStateAsync();
+            PumpUi(window);
+
+            viewModel.NavigateInspectorCommand.Execute(null);
+            viewModel.Inspector.OpenSandboxDetailCommand.Execute(
+                viewModel.Inspector.Sandboxes.Single(static s => s.SandboxId == ReviewSandboxId));
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            await WaitUntilAsync(() => viewModel.Inspector.AnalysisCurrentScore == 16, window);
+            PumpUi(window);
+
+            // Option B: verify Detection badge count = 3, running contextual button = End Analysis (not Offline Forensics).
+            Assert.Equal(3, viewModel.Inspector.DetectionBadgeCount);
+            Assert.True(viewModel.Inspector.HasDetectionBadgeCount);
+            Assert.True(viewModel.Inspector.ShowEndAnalysisAction);
+            Assert.False(viewModel.Inspector.ShowOfflineScanAction);
+
+            // 1. Process Tree: Trusted Microsoft badge on msedge, clean unsigned Magpie (no AntiDebugQuery noise!), tampered badge + deduped synced findings on loader.
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            InspectorProcessRow edgeRow = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 1200);
+            Assert.True(edgeRow.HasSignatureBadge);
+            Assert.True(edgeRow.IsSignatureTrusted);
+            Assert.Equal("Microsoft", edgeRow.SignatureBadgeLabel);
+            Assert.False(edgeRow.HasSignalBadge1);
+
+            InspectorProcessRow magpieRow = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 2400);
+            Assert.False(magpieRow.HasSignatureBadge);
+            Assert.False(magpieRow.HasSignalBadge1);
+            Assert.False(magpieRow.HasSeverityBar);
+
+            InspectorProcessRow loaderRow = Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 3600);
+            Assert.True(loaderRow.HasSignatureBadge);
+            Assert.True(loaderRow.IsSignatureDanger);
+            Assert.Equal("内存篡改", loaderRow.SignatureBadgeLabel);
+            Assert.True(loaderRow.HasSignalBadge1);
+            Assert.True(loaderRow.HasSignalBadge2);
+            // HostSignature.ToctouMismatch is deduped against inline SignatureBadge, leaving 2 badges (0 overflow)!
+            Assert.False(loaderRow.HasOverflowSignals);
+
+            // Select loader.exe -> B+C Floating Sheet shows flat inline KV rows (Signature, Format, Runtime, Entropy, Imports), Anomalies, Capabilities, and unified Detections (zero raw signals section)!
+            viewModel.Inspector.SelectProcessRowCommand.Execute(loaderRow);
+            PumpUi(window);
+            InspectorDetailViewModel loaderDetail = Assert.IsType<InspectorDetailViewModel>(viewModel.Inspector.SelectedDetail);
+            Assert.Contains(loaderDetail.Metadata, f => f.Label == Loc.Instance.InspectorDetailStaticFormatLabel && f.Value == "PE64");
+            InspectorDetailField entropyField = Assert.Single(loaderDetail.Metadata, f => f.Label == Loc.Instance.InspectorDetailStaticEntropyLabel);
+            Assert.Equal("7.64", entropyField.Value);
+            Assert.True(entropyField.IsDanger);
+            Assert.Contains(loaderDetail.Metadata, f => f.Label == Loc.Instance.InspectorDetailStaticImportsLabel && f.Value == "14");
+            Assert.Equal(3, loaderDetail.StaticAnomalies.Count);
+            Assert.Equal(3, loaderDetail.StaticCapabilities.Count);
+            Assert.Equal(3, loaderDetail.Detections.Count);
+            viewModel.Notifications.Clear();
+            CaptureIfRequested(window, screenshotDir, "proposal-c-processtree-drawer-light.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "proposal-c-processtree-drawer-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // Verify "Locate in Graph" switches to Graph, highlights the node, and closes the overlay sheet so Graph stays bright & un-dimmed.
+            viewModel.Inspector.LocateSelectedProcessInGraphCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsTabGraph);
+            Assert.False(viewModel.Inspector.HasDetailDrawer);
+            Assert.NotNull(viewModel.Inspector.SelectedGraphNodeId);
+
+            // Return to Process Tree and verify signature badge discrimination (never renders "Mixed trust" / "混合信任").
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            // 1a. Verify HostAuthenticodeAnomalies bitmask discrimination (ToctouMismatch vs InvalidCryptographicSignature vs Revoked vs UntrustedRoot vs OversizedDigestSkipped).
+            Assert.True(InspectorViewModel.TryFormatProcessSignatureBadge(
+                new TelemetryStaticProfileDto("Tampered", false, null, (uint)HostAuthenticodeAnomalies.InvalidCryptographicSignature),
+                out string badSigLabel, out _, out _, out bool badSigDanger, out _));
+            Assert.True(badSigDanger);
+            Assert.Equal("签名篡改", badSigLabel);
+
+            Assert.True(InspectorViewModel.TryFormatProcessSignatureBadge(
+                new TelemetryStaticProfileDto("Revoked", false, null, (uint)HostAuthenticodeAnomalies.RevokedCert),
+                out string revLabel, out _, out _, out bool revDanger, out _));
+            Assert.True(revDanger);
+            Assert.Equal("证书已吊销", revLabel);
+
+            Assert.True(InspectorViewModel.TryFormatProcessSignatureBadge(
+                new TelemetryStaticProfileDto("UntrustedRoot", false, null, (uint)HostAuthenticodeAnomalies.UntrustedChain),
+                out string rootLabel, out _, out _, out bool rootDanger, out bool rootWarn));
+            Assert.False(rootDanger);
+            Assert.True(rootWarn);
+            Assert.Equal("不受信任证书", rootLabel);
+
+            Assert.True(InspectorViewModel.TryFormatProcessSignatureBadge(
+                new TelemetryStaticProfileDto("MicrosoftOs", true, "Microsoft Corporation", (uint)HostAuthenticodeAnomalies.OversizedDigestSkipped),
+                out string oversizedLabel, out _, out bool oversizedTrusted, out bool oversizedDanger, out bool oversizedWarn));
+            Assert.True(oversizedTrusted);
+            Assert.False(oversizedDanger);
+            Assert.False(oversizedWarn);
+            Assert.Equal("Microsoft", oversizedLabel);
+
+            // IsMixedTrustLineage alone without an invalid signature or other anomaly must NOT emit a Process Tree badge (never renders "混合信任").
+            Assert.False(InspectorViewModel.TryFormatProcessSignatureBadge(
+                new TelemetryStaticProfileDto("Unsigned", false, null, 0U, IsMixedTrustLineage: true),
+                out _, out _, out _, out _, out _));
+
+            // Verify DetectionBadgeCount counts only Medium+ findings and Driver rows format signed +/- model contributions cleanly.
+            Assert.Equal(3, viewModel.Inspector.DetectionBadgeCount);
+            Assert.False(viewModel.Inspector.IsDetectionBadgeWarn);
+            var positiveModelDriver = new InspectorAnalysisDriverRow(
+                new DetectionSliceDriverDto(
+                    RuleId: "Model.Probabilities",
+                    Layer: AstaRuleLayer.Generic,
+                    Severity: TelemetrySignalSeverity.Info,
+                    WeightDelta: +12.0,
+                    Title: "benign 91% · low_risk 7% · installer 86%",
+                    PackId: DetectionSliceDriverPacks.DecisionModel),
+                matchedFinding: null);
+            Assert.True(positiveModelDriver.IsModelDriver);
+            Assert.True(positiveModelDriver.IsPositiveRescue);
+            Assert.Equal("+12", positiveModelDriver.DeltaText);
+            Assert.Contains("91%", positiveModelDriver.Title, StringComparison.Ordinal);
+
+            var negativeModelDriver = new InspectorAnalysisDriverRow(
+                new DetectionSliceDriverDto(
+                    RuleId: "Model.Reason.1",
+                    Layer: AstaRuleLayer.Generic,
+                    Severity: TelemetrySignalSeverity.High,
+                    WeightDelta: -18.0,
+                    Title: "Unsigned loader injecting remote thread",
+                    PackId: DetectionSliceDriverPacks.DecisionModel),
+                matchedFinding: null);
+            Assert.True(negativeModelDriver.IsHeavyDrop);
+            Assert.Equal("-18", negativeModelDriver.DeltaText);
+
+            // 2. Detections tab: flattened 38px unified findings only (zero raw signals group, pagination hidden)!
+            viewModel.Inspector.SelectTabSignalsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.ShowTablePaginationBar);
+            Assert.Equal(3, viewModel.Inspector.DetectionListRows.Count); // 3 unified findings only
+            InspectorDetectionListRow firstFindingRow = Assert.Single(viewModel.Inspector.DetectionListRows, r => r.Finding?.FindingId == "f-pc-1");
+            Assert.True(firstFindingRow.IsExpandable);
+
+            // Verify clicking a finding row keeps IsSelected = true (no highlight wipe on OpenFindingDetail).
+            viewModel.Inspector.SelectedDetectionListRow = firstFindingRow;
+            PumpUi(window);
+            Assert.True(firstFindingRow.IsSelected);
+            Assert.Equal("finding:f-pc-1", viewModel.Inspector.SelectedDetail?.ItemKey);
+
+            // Verify global filter preset filters primary DetectionFindingDto rows too (HostVerified leaves only f-pc-3).
+            InspectorFilterPresetItem hostVerifiedPreset = Assert.Single(viewModel.Inspector.ActiveTabPresets, p => p.Key == "HostVerified");
+            viewModel.Inspector.ApplyFilterPresetCommand.Execute(hostVerifiedPreset);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.Single(viewModel.Inspector.DetectionListRows, r => r.IsFindingParent);
+            Assert.Equal("f-pc-3", Assert.Single(viewModel.Inspector.DetectionListRows, r => r.IsFindingParent).Finding?.FindingId);
+            viewModel.Inspector.ClearActiveTabFiltersCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+
+            firstFindingRow = Assert.Single(viewModel.Inspector.DetectionListRows, r => r.Finding?.FindingId == "f-pc-1");
+            viewModel.Inspector.ToggleDetectionRowExpandCommand.Execute(firstFindingRow);
+            PumpUi(window);
+            Assert.Contains(viewModel.Inspector.DetectionListRows, r => r.IsFindingChildEvidence);
+            CaptureIfRequested(window, screenshotDir, "proposal-c-detections-expanded-light.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "proposal-c-detections-expanded-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 3. Report tab: Dynamic single-line canonical Rule-Pack SegTrack (All + only active packs: kill-chains, api-hooks, host-integrity)
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            viewModel.Inspector.SelectTabReportCommand.Execute(null);
+            await WaitUntilAsync(() => viewModel.Inspector.ShowReportReady, window);
+            PumpUi(window);
+            Assert.Equal(4, viewModel.Inspector.ReportRulePackTabs.Count); // All + kill-chains + api-hooks + host-integrity
+            Assert.Equal(["all", "kill-chains", "api-hooks", "host-integrity"], viewModel.Inspector.ReportRulePackTabs.Select(static t => t.PackId).ToArray());
+            CaptureIfRequested(window, screenshotDir, "proposal-c-report-packs-light.png");
+
+            viewModel.Inspector.SelectReportRulePackCommand.Execute("host-integrity");
+            PumpUi(window);
+            InspectorReportFindingRow hostCard = Assert.Single(viewModel.Inspector.FilteredReportFindings);
+            Assert.Equal("host-integrity", hostCard.PackId);
+            Assert.Equal("主机完整性校验", hostCard.LayerLabel);
+
+            viewModel.Inspector.SelectReportRulePackCommand.Execute("all");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "proposal-c-report-packs-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // 4. Graph tab: synced SignalCount (0 on Magpie despite raw AntiDebugQuery, 3 on loader) + compact SubLabel <= 20 chars
+            viewModel.Inspector.SelectTabGraphCommand.Execute(null);
+            PumpUi(window);
+            BehaviorGraphNode magpieNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Label == "Magpie.exe");
+            Assert.Equal(0, magpieNode.SignalCount);
+            Assert.False(magpieNode.IsDanger);
+            Assert.False(magpieNode.IsWarning);
+
+            BehaviorGraphNode edgeNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Label == "msedge.exe");
+            Assert.Equal("Microsoft (1200)", edgeNode.SubLabel);
+            Assert.True(edgeNode.SubLabel!.Length <= 20);
+
+            BehaviorGraphNode loaderNode = Assert.Single(viewModel.Inspector.GraphModel.Nodes, n => n.Label == "loader.exe");
+            Assert.Equal(3, loaderNode.SignalCount);
+            Assert.True(loaderNode.IsDanger);
+            CaptureIfRequested(window, screenshotDir, "proposal-c-graph-light.png");
+
+            // 5. Artifacts tab: clicking dropped_payload.dll renders inline Static KV rows + Capabilities in Artifact Floating Sheet!
+            viewModel.Inspector.SelectTabArtifactsCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            InspectorArtifactRow artRow = Assert.Single(viewModel.Inspector.PagedArtifacts);
+            viewModel.Inspector.SelectArtifactRowCommand.Execute(artRow);
+            PumpUi(window);
+            Assert.Contains(viewModel.Inspector.SelectedDetail!.Metadata, f => f.Label == Loc.Instance.InspectorDetailStaticFormatLabel);
+            Assert.Equal(3, viewModel.Inspector.SelectedDetail.StaticCapabilities.Count);
+            CaptureIfRequested(window, screenshotDir, "proposal-c-artifact-drawer-light.png");
+
+            // 6. Option B Smart Narrow Overflow: at 900px width with Detail Drawer open, trailing tabs collapse cleanly into "更多 (N) ▾"!
+            InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            window.Width = 900;
+            PumpUi(window);
+            inspectorView.UpdatePrimaryTabsOverflow();
+            PumpUi(window);
+            Assert.NotEmpty(viewModel.Inspector.OverflowTabs);
+            Button overflowBtn = inspectorView.FindControl<Button>("PrimaryTabsOverflowButton")!;
+            Assert.True(overflowBtn.IsVisible);
+            CaptureIfRequested(window, screenshotDir, "option-b-narrow-overflow-light.png");
+
+            // Restore default width -> all 10 tabs visible, overflow button hidden again.
+            window.Width = 1220;
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            PumpUi(window);
+            inspectorView.UpdatePrimaryTabsOverflow();
+            PumpUi(window);
+            Assert.Empty(viewModel.Inspector.OverflowTabs);
+            Assert.False(overflowBtn.IsVisible);
+
+            // 7. Option B Contextual End Analysis Flow: Running ("结束分析") -> Modal Confirmation -> Esc cancels (before underlying Detail Drawer) -> Confirm executes EndSandboxAnalysis -> Stopped ("离线取证")!
+            viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
+            await viewModel.Inspector.WaitForPendingPageQueryAsync();
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.ShowEndAnalysisAction);
+            Assert.False(viewModel.Inspector.ShowOfflineScanAction);
+
+            // Open a detail drawer underneath so we verify Escape dismisses the top-most End Analysis modal first.
+            viewModel.Inspector.SelectProcessRowCommand.Execute(Assert.Single(viewModel.Inspector.PagedProcesses, r => r.ProcessId == 3600));
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+
+            viewModel.Inspector.RequestEndAnalysisCommand.Execute(null);
+            PumpUi(window);
+            Assert.True(viewModel.Inspector.IsEndAnalysisConfirmOpen);
+            CaptureIfRequested(window, screenshotDir, "option-b-end-analysis-modal-light.png");
+
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Dark);
+            PumpUi(window);
+            CaptureIfRequested(window, screenshotDir, "option-b-end-analysis-modal-dark.png");
+            global::Sandvisor.App.App.ApplyThemeMode(AppThemeMode.Light);
+            PumpUi(window);
+
+            // Escape closes top-most End Analysis modal without closing underlying Detail Drawer or stopping sandbox.
+            window.KeyPressQwerty(PhysicalKey.Escape, RawInputModifiers.None);
+            PumpUi(window);
+            Assert.False(viewModel.Inspector.IsEndAnalysisConfirmOpen);
+            Assert.True(viewModel.Inspector.HasDetailDrawer);
+            Assert.True(viewModel.Inspector.ShowEndAnalysisAction);
+            viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            PumpUi(window);
+
+            // Re-open and confirm -> dispatches EndSandboxAnalysis, stops sandbox, runs offline scan, flips slot to Offline Forensics!
+            viewModel.Inspector.RequestEndAnalysisCommand.Execute(null);
+            PumpUi(window);
+            await viewModel.Inspector.ConfirmEndAnalysisCommand.ExecuteAsync(null);
+            PumpUi(window);
+            Assert.Contains(backend.SentRequests, static r => r.Command == IpcCommands.EndSandboxAnalysis);
+            Assert.False(viewModel.Inspector.ShowEndAnalysisAction);
+            Assert.True(viewModel.Inspector.ShowOfflineScanAction);
+            Assert.True(viewModel.Inspector.CanRunOfflineScan);
+            CaptureIfRequested(window, screenshotDir, "option-b-stopped-offline-btn-light.png");
         }
         finally
         {

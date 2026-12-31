@@ -156,19 +156,206 @@ public sealed partial class KernelTelemetryCollector
         | HookAbiConstants.EventFlagChildCreatedSuspended
         | HookAbiConstants.EventFlagChildInjectTimedOut
         | HookAbiConstants.EventFlagTlsSecretCaptured
-        | HookAbiConstants.EventFlagMemoryPayloadExtracted;
+        | HookAbiConstants.EventFlagMemoryPayloadExtracted
+        | HookAbiConstants.EventFlagHwbpContext;
 
-    // Dangerous Process/Thread access masks for Microsoft-Windows-Kernel-Audit-API-Calls
-    private const uint ProcessDangerousAccessMask =
+    // Invasive / destructive Process access masks (never exempted for bulk process sweeps).
+    internal const uint ProcessInvasiveTamperAccessMask =
         0x0001u // PROCESS_TERMINATE
         | 0x0002u // PROCESS_CREATE_THREAD
+        | 0x0004u // PROCESS_SET_SESSIONID
         | 0x0008u // PROCESS_VM_OPERATION
-        | 0x0010u // PROCESS_VM_READ
         | 0x0020u // PROCESS_VM_WRITE
         | 0x0040u // PROCESS_DUP_HANDLE
+        | 0x0080u // PROCESS_CREATE_PROCESS
+        | 0x0100u // PROCESS_SET_QUOTA
+        | 0x0200u // PROCESS_SET_INFORMATION
         | 0x0800u // PROCESS_SUSPEND_RESUME
+        | 0x00010000u // DELETE
         | 0x00040000u // WRITE_DAC
-        | 0x00080000u; // WRITE_OWNER
+        | 0x00080000u // WRITE_OWNER
+        | 0x01000000u // ACCESS_SYSTEM_SECURITY
+        | 0x02000000u // MAXIMUM_ALLOWED
+        | 0x10000000u // GENERIC_ALL
+        | 0x40000000u; // GENERIC_WRITE
+
+    // Cross-process audit access mask (retains PROCESS_VM_READ for LSASS / credential dump tracking).
+    private const uint ProcessAuditRecordAccessMask =
+        ProcessInvasiveTamperAccessMask
+        | 0x0010u; // PROCESS_VM_READ
+
+    private const uint ProcessVmReadAccessBit = 0x0010u;
+    private const int BulkProcessSweepDistinctThreshold = 10;
+    private const int BulkServiceKeySweepDistinctThreshold = 15;
+    private const int MaxSweepTrackedCallers = 128;
+    private const int MaxSweepDistinctKeysPerCaller = 24;
+    private static readonly long s_sweepWindowTicks = TimeSpan.FromSeconds(10).Ticks;
+
+    private sealed class RollingDistinctSweepWindow
+    {
+        public long WindowStartTicks;
+        public readonly HashSet<long> Keys = [];
+    }
+
+    private readonly Lock _sweepTrackerLock = new();
+    private readonly Dictionary<int, RollingDistinctSweepWindow> _processOpenSweeps = [];
+    private readonly Dictionary<int, RollingDistinctSweepWindow> _serviceKeySweeps = [];
+
+    internal void RecordCallerProcessEnumTarget(int callerPid, int targetPid, long timestampTicks)
+    {
+        if (callerPid <= 4 || targetPid <= 4 || targetPid == callerPid || IsProtectedInfraPid(targetPid))
+        {
+            return;
+        }
+
+        RecordSweepKey(_processOpenSweeps, callerPid, targetPid, timestampTicks);
+    }
+
+    internal bool IsCallerDoingBulkProcessSweep(int callerPid, long nowTicks) =>
+        IsCallerOverSweepThreshold(_processOpenSweeps, callerPid, nowTicks, BulkProcessSweepDistinctThreshold);
+
+    private void RecordCallerServiceKeyEnum(int callerPid, string rawKeyPath, string? agentServiceName, long timestampTicks)
+    {
+        if (callerPid <= 4 || string.IsNullOrWhiteSpace(rawKeyPath))
+        {
+            return;
+        }
+
+        const string ServicesMarker = @"\Services\";
+        int idx = rawKeyPath.IndexOf(ServicesMarker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return;
+        }
+
+        ReadOnlySpan<char> tail = rawKeyPath.AsSpan(idx + ServicesMarker.Length);
+        int slash = tail.IndexOf('\\');
+        ReadOnlySpan<char> serviceSubKey = slash >= 0 ? tail[..slash] : tail;
+        if (serviceSubKey.IsEmpty)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(agentServiceName)
+            && serviceSubKey.Equals(agentServiceName.AsSpan(), StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        long hash = ComputeCaseInsensitiveKeyHash(serviceSubKey);
+        RecordSweepKey(_serviceKeySweeps, callerPid, hash, timestampTicks);
+    }
+
+    private bool IsCallerDoingBulkServiceKeySweep(int callerPid, long nowTicks) =>
+        IsCallerOverSweepThreshold(_serviceKeySweeps, callerPid, nowTicks, BulkServiceKeySweepDistinctThreshold);
+
+    private void EvictProcessSweepTrackers(int callerPid)
+    {
+        if (callerPid <= 4)
+        {
+            return;
+        }
+
+        lock (_sweepTrackerLock)
+        {
+            _ = _processOpenSweeps.Remove(callerPid);
+            _ = _serviceKeySweeps.Remove(callerPid);
+        }
+    }
+
+    private void RecordSweepKey(
+        Dictionary<int, RollingDistinctSweepWindow> map,
+        int callerPid,
+        long key,
+        long timestampTicks)
+    {
+        long now = timestampTicks > 0 ? timestampTicks : DateTimeOffset.UtcNow.UtcTicks;
+        lock (_sweepTrackerLock)
+        {
+            if (!map.TryGetValue(callerPid, out RollingDistinctSweepWindow? window))
+            {
+                if (map.Count >= MaxSweepTrackedCallers)
+                {
+                    map.Clear();
+                }
+
+                window = new RollingDistinctSweepWindow { WindowStartTicks = now };
+                map[callerPid] = window;
+            }
+            else if (now - window.WindowStartTicks > s_sweepWindowTicks)
+            {
+                window.WindowStartTicks = now;
+                window.Keys.Clear();
+            }
+            else if (now < window.WindowStartTicks)
+            {
+                // Cross-stream ETW (Critical/Bulk) vs HookRing timestamps routinely arrive slightly
+                // out of order by 10-200 ms. Keep the active window when within the rolling span;
+                // only reset on a genuine clock jump exceeding s_sweepWindowTicks.
+                if (window.WindowStartTicks - now > s_sweepWindowTicks)
+                {
+                    window.WindowStartTicks = now;
+                    window.Keys.Clear();
+                }
+                else
+                {
+                    window.WindowStartTicks = now;
+                }
+            }
+
+            if (window.Keys.Count < MaxSweepDistinctKeysPerCaller)
+            {
+                _ = window.Keys.Add(key);
+            }
+        }
+    }
+
+    private bool IsCallerOverSweepThreshold(
+        Dictionary<int, RollingDistinctSweepWindow> map,
+        int callerPid,
+        long nowTicks,
+        int threshold)
+    {
+        if (callerPid <= 4)
+        {
+            return false;
+        }
+
+        long now = nowTicks > 0 ? nowTicks : DateTimeOffset.UtcNow.UtcTicks;
+        lock (_sweepTrackerLock)
+        {
+            if (!map.TryGetValue(callerPid, out RollingDistinctSweepWindow? window))
+            {
+                return false;
+            }
+
+            if (now - window.WindowStartTicks > s_sweepWindowTicks)
+            {
+                window.Keys.Clear();
+                return false;
+            }
+
+            if (now < window.WindowStartTicks && window.WindowStartTicks - now > s_sweepWindowTicks)
+            {
+                return false;
+            }
+
+            return window.Keys.Count >= threshold;
+        }
+    }
+
+    private static long ComputeCaseInsensitiveKeyHash(ReadOnlySpan<char> text)
+    {
+        ulong hash = 14695981039346656037ul;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = char.ToUpperInvariant(text[i]);
+            hash ^= c;
+            hash *= 1099511628211ul;
+        }
+
+        return unchecked((long)hash);
+    }
 
     private const uint ThreadDangerousAccessMask =
         0x0001u // THREAD_TERMINATE
@@ -573,6 +760,8 @@ public sealed partial class KernelTelemetryCollector
     private string? _guestVpnDirectoryTail;
     private string? _winFspInstallDirectory;
     private string? _winFspInstallDirectoryTail;
+    private string? _hookStagingDirectory;
+    private string? _hookStagingDirectoryTail;
 
     private Thread? _correlatorThread;
     private int _correlatorStopRequested;
@@ -796,6 +985,30 @@ public sealed partial class KernelTelemetryCollector
         {
             SetMonitoredDirectory(winFspInstallDirectory, ref _winFspInstallDirectory, ref _winFspInstallDirectoryTail);
         }
+    }
+
+    public void SetHookStagingDirectory(string? hookStagingDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(hookStagingDirectory))
+        {
+            SetMonitoredDirectory(hookStagingDirectory, ref _hookStagingDirectory, ref _hookStagingDirectoryTail);
+        }
+    }
+
+    private bool IsUnderHookStagingDirectory(string normalizedPath)
+    {
+        string? hookDir = Volatile.Read(ref _hookStagingDirectory);
+        if (string.IsNullOrEmpty(hookDir) || normalizedPath.Length < hookDir.Length)
+        {
+            return false;
+        }
+
+        if (!normalizedPath.StartsWith(hookDir, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return normalizedPath.Length == hookDir.Length || normalizedPath[hookDir.Length] == '\\';
     }
 
     private void SetAgentDirectory(string rawDirectory)
@@ -2610,7 +2823,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string normalizedPath = NormalizeDevicePath(rawFileName);
-        if (string.IsNullOrWhiteSpace(normalizedPath))
+        if (string.IsNullOrWhiteSpace(normalizedPath) || IsUnderHookStagingDirectory(normalizedPath))
         {
             return;
         }
@@ -2876,14 +3089,23 @@ public sealed partial class KernelTelemetryCollector
 
                 int targetPid = unchecked((int)rawTargetPid);
                 bool targetsProtectedInfra = IsProtectedInfraPid(targetPid);
-                bool hasDangerousMask = (desiredAccess & ProcessDangerousAccessMask) != 0u;
+                bool hasInvasiveMask = (desiredAccess & ProcessInvasiveTamperAccessMask) != 0u;
+                bool hasAuditMask = (desiredAccess & ProcessAuditRecordAccessMask) != 0u;
+
+                if (!targetsProtectedInfra)
+                {
+                    RecordCallerProcessEnumTarget(callerPid, targetPid, timestamp.UtcTicks);
+                }
 
                 if (targetsProtectedInfra)
                 {
                     if (callerIsTracked
                         || (!IsNoisySystemProcess(callerName) && !IsImmutableWindowsShellAppProcess(callerPid)))
                     {
-                        if (hasDangerousMask || returnCode == StatusAccessDeniedNt)
+                        bool isReadOnlyVmOrDenied = !hasInvasiveMask
+                            && ((desiredAccess & ProcessVmReadAccessBit) != 0u || returnCode == StatusAccessDeniedNt);
+                        if (hasInvasiveMask
+                            || (isReadOnlyVmOrDenied && !IsCallerDoingBulkProcessSweep(callerPid, timestamp.UtcTicks)))
                         {
                             bool targetsGuestAgent = targetPid == _currentProcessId;
                             EmitTierASignal(
@@ -2908,7 +3130,7 @@ public sealed partial class KernelTelemetryCollector
 
                 // For tracked callers, lift IsProtectedInfraPid gate on cross-process dangerous OpenProcess masks
                 // (e.g., LSASS credential dumping, process hollowing/injection, security tool tampering).
-                if (callerIsTracked && callerPid != targetPid && targetPid > 4 && hasDangerousMask)
+                if (callerIsTracked && callerPid != targetPid && targetPid > 4 && hasAuditMask)
                 {
                     string? targetName = ResolveProcessName(targetPid);
                     string? targetTag = ClassifyProcessAccessTargetTag(targetPid, targetName);
@@ -2953,12 +3175,18 @@ public sealed partial class KernelTelemetryCollector
                 bool targetsProtectedInfra = IsProtectedInfraPid(targetPid);
                 bool hasDangerousMask = (desiredAccess & ThreadDangerousAccessMask) != 0u;
 
+                if (!targetsProtectedInfra)
+                {
+                    RecordCallerProcessEnumTarget(callerPid, targetPid, timestamp.UtcTicks);
+                }
+
                 if (targetsProtectedInfra)
                 {
                     if (callerIsTracked
                         || (!IsNoisySystemProcess(callerName) && !IsImmutableWindowsShellAppProcess(callerPid)))
                     {
-                        if (hasDangerousMask || returnCode == StatusAccessDeniedNt)
+                        if (hasDangerousMask
+                            || (returnCode == StatusAccessDeniedNt && !IsCallerDoingBulkProcessSweep(callerPid, timestamp.UtcTicks)))
                         {
                             bool targetsGuestAgent = targetPid == _currentProcessId;
                             EmitTierASignal(
@@ -4603,7 +4831,10 @@ public sealed partial class KernelTelemetryCollector
         int processId,
         ulong processStartKey,
         string rawFileName,
-        long rawTimestamp)
+        long rawTimestamp,
+        uint createOptions = 0u,
+        ushort eventId = 12,
+        bool isMutation = false)
     {
         if (string.IsNullOrWhiteSpace(rawFileName))
         {
@@ -4651,14 +4882,31 @@ public sealed partial class KernelTelemetryCollector
             if (mayMatchMonitoredDir)
             {
                 string normalizedCandidate = NormalizeDevicePath(rawFileName);
+                // Only pure FILE_OPEN (1) without FILE_DELETE_ON_CLOSE (0x1000) or FILE_DIRECTORY_FILE (0x0001)
+                // targeting an .exe binary during a bulk process sweep may be suppressed; FILE_SUPERSEDE (0),
+                // writes, deletes, renames, directory listings, and CreateNewFile ALWAYS fire unconditionally.
+                uint disposition = (createOptions >> 24) & 0xFFu;
+                bool isBenignExeMetadataSweep = !isMutation
+                    && eventId == 12
+                    && disposition == 1u
+                    && (createOptions & 0x00001001u) == 0u
+                    && normalizedCandidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    && IsCallerDoingBulkProcessSweep(processId, timestamp.UtcTicks);
+
                 if (!string.IsNullOrEmpty(agentDir) && IsSameOrUnderDirectory(normalizedCandidate, agentDir))
                 {
+                    if (isBenignExeMetadataSweep)
+                    {
+                        return;
+                    }
+
                     // When ShellExecuteExW launches a first-party MSIX App Execution Alias (such as
                     // Windows 11 Store Notepad) from RailProcessLauncher, Windows AppModel inspects
                     // the launching parent executable path itself. Suppress only that exact read by
                     // an immutable TrustedInstaller-owned WindowsApps\Microsoft.* process.
                     string? currentExePath = Environment.ProcessPath;
-                    if (!string.IsNullOrWhiteSpace(currentExePath)
+                    if (!isMutation
+                        && !string.IsNullOrWhiteSpace(currentExePath)
                         && string.Equals(normalizedCandidate, currentExePath, StringComparison.OrdinalIgnoreCase)
                         && IsImmutableMicrosoftWindowsAppProcess(processId))
                     {
@@ -4673,7 +4921,9 @@ public sealed partial class KernelTelemetryCollector
                         category: "AgentTamper",
                         severity: TelemetrySignalSeverity.Critical,
                         score: 95,
-                        summary: "Tracked process probed GuestAgent installation directory.",
+                        summary: isMutation
+                            ? "Tracked process attempted to modify or delete GuestAgent installation files."
+                            : "Tracked process probed GuestAgent installation directory.",
                         detail: normalizedCandidate,
                         timestamp,
                         isUrgent: true);
@@ -4682,6 +4932,11 @@ public sealed partial class KernelTelemetryCollector
 
                 if (!string.IsNullOrEmpty(guestVpnDir) && IsSameOrUnderDirectory(normalizedCandidate, guestVpnDir))
                 {
+                    if (isBenignExeMetadataSweep)
+                    {
+                        return;
+                    }
+
                     EmitTierASignal(
                         processId,
                         processStartKey,
@@ -4690,7 +4945,9 @@ public sealed partial class KernelTelemetryCollector
                         category: "AgentTamper",
                         severity: TelemetrySignalSeverity.Critical,
                         score: 95,
-                        summary: "Tracked process probed guest VPN tunnel runtime directory.",
+                        summary: isMutation
+                            ? "Tracked process attempted to modify or delete guest VPN tunnel files."
+                            : "Tracked process probed guest VPN tunnel runtime directory.",
                         detail: normalizedCandidate,
                         timestamp,
                         isUrgent: true);
@@ -4699,6 +4956,11 @@ public sealed partial class KernelTelemetryCollector
 
                 if (!string.IsNullOrEmpty(winFspDir) && IsSameOrUnderDirectory(normalizedCandidate, winFspDir))
                 {
+                    if (isBenignExeMetadataSweep)
+                    {
+                        return;
+                    }
+
                     EmitTierASignal(
                         processId,
                         processStartKey,
@@ -4707,13 +4969,20 @@ public sealed partial class KernelTelemetryCollector
                         category: "AgentTamper",
                         severity: TelemetrySignalSeverity.High,
                         score: 85,
-                        summary: "Tracked process probed WinFsp runtime installation directory.",
+                        summary: isMutation
+                            ? "Tracked process attempted to modify or delete WinFsp runtime files."
+                            : "Tracked process probed WinFsp runtime installation directory.",
                         detail: normalizedCandidate,
                         timestamp,
                         isUrgent: true);
                     return;
                 }
             }
+        }
+
+        if (isMutation)
+        {
+            return;
         }
 
         // 2. NamedPipe root enumeration (\Device\NamedPipe or \Device\NamedPipe\).
@@ -4802,7 +5071,9 @@ public sealed partial class KernelTelemetryCollector
         ulong processStartKey,
         string rawKeyPath,
         uint ntStatus,
-        long rawTimestamp)
+        long rawTimestamp,
+        ushort eventId = 2,
+        bool isMutation = false)
     {
         if (string.IsNullOrWhiteSpace(rawKeyPath))
         {
@@ -4813,6 +5084,11 @@ public sealed partial class KernelTelemetryCollector
         string? processName = ResolveProcessName(processId);
         string agentService = Volatile.Read(ref _agentServiceName);
 
+        if (!isMutation && eventId == 2)
+        {
+            RecordCallerServiceKeyEnum(processId, rawKeyPath, agentService, timestamp.UtcTicks);
+        }
+
         // 1. Access to GuestAgent service key or WMI\Autologger (ETW persistence/tamper target).
         bool touchesAgentService = !string.IsNullOrEmpty(agentService)
             && rawKeyPath.Contains(@"\Services\", StringComparison.OrdinalIgnoreCase)
@@ -4821,6 +5097,20 @@ public sealed partial class KernelTelemetryCollector
 
         if (touchesAgentService || touchesAutologger)
         {
+            // Never suppress WMI\Autologger, CreateKey/SetValue/Delete mutations, or ACCESS_DENIED
+            // (which could indicate an elevated KEY_WRITE/KEY_ALL_ACCESS tamper attempt). Suppress
+            // only successful OpenKey (eventId == 2, status == 0) during a bulk \Services\* sweep.
+            bool isBenignServiceEnumRead = touchesAgentService
+                && !touchesAutologger
+                && !isMutation
+                && eventId == 2
+                && ntStatus == 0u
+                && IsCallerDoingBulkServiceKeySweep(processId, timestamp.UtcTicks);
+            if (isBenignServiceEnumRead)
+            {
+                return;
+            }
+
             EmitTierASignal(
                 processId,
                 processStartKey,
@@ -4830,13 +5120,20 @@ public sealed partial class KernelTelemetryCollector
                 severity: TelemetrySignalSeverity.Critical,
                 score: 95,
                 summary: touchesAgentService
-                    ? "Tracked process accessed GuestAgent service registry key."
+                    ? (isMutation
+                        ? "Tracked process modified or deleted GuestAgent service registry key."
+                        : "Tracked process accessed GuestAgent service registry key.")
                     : "Tracked process accessed ETW WMI\\Autologger registry key.",
                 detail: string.Create(
                     CultureInfo.InvariantCulture,
                     $"Key={NormalizeRegistryPath(rawKeyPath)}, Status=0x{ntStatus:X8}"),
                 timestamp,
                 isUrgent: true);
+            return;
+        }
+
+        if (isMutation)
+        {
             return;
         }
 

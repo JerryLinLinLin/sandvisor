@@ -126,8 +126,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const double WalEscalateQuotaRatio = 0.15;
     private const long BackupFreeSpaceReserveBytes = 1024L * 1024L * 1024L;
 
-    internal const int CurrentSchemaVersionNumber = 7;
-    private const string CurrentSchemaVersion = "7";
+    internal const int CurrentSchemaVersionNumber = 8;
+    private const string CurrentSchemaVersion = "8";
     private const string MetaKeySchemaVersion = "schema_version";
     private const string MetaKeySandboxName = "sandbox_name";
     private const string MetaKeyLastRuntimeVmId = "last_runtime_vm_id";
@@ -333,6 +333,9 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 LoadedSchemaVersion = ValidateReadOnlySchemaVersionLocked(_readConnection);
                 HasUnifiedEventsTable = TableExistsOnConnection(_readConnection, "unified_events");
                 HasTimelineDensityTable = TableExistsOnConnection(_readConnection, "timeline_density_1s");
+                HasStaticProfilesTable = TableExistsOnConnection(_readConnection, "static_profiles");
+                HasFindingsPackIdColumn = TableExistsOnConnection(_readConnection, "detection_findings")
+                    && ColumnExistsOnConnection(_readConnection, "detection_findings", "pack_id");
                 LoadMetaReadOnlyLocked(_readConnection);
             }
             catch
@@ -371,6 +374,8 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             LoadedSchemaVersion = CurrentSchemaVersionNumber;
             HasUnifiedEventsTable = true;
             HasTimelineDensityTable = true;
+            HasStaticProfilesTable = true;
+            HasFindingsPackIdColumn = true;
             LoadOrInitializeMetaLocked();
             if (migratedFromLegacy)
             {
@@ -410,6 +415,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     public bool HasUnifiedEventsTable { get; }
 
     public bool HasTimelineDensityTable { get; }
+
+    public bool HasStaticProfilesTable { get; }
+
+    public bool HasFindingsPackIdColumn { get; }
 
     private void ThrowIfReadOnly()
     {
@@ -2038,6 +2047,123 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
         }
     }
 
+    internal int CountUnreportedOfflineRegistryPersistence(IReadOnlyList<OfflineRegistryDiffEntry> offlineEntries)
+    {
+        ArgumentNullException.ThrowIfNull(offlineEntries);
+        if (offlineEntries.Count == 0)
+        {
+            return 0;
+        }
+
+        lock (_readLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+
+            var reportedKeyValues = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var reportedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (SqliteCommand cmd = _readConnection.CreateCommand())
+            {
+                cmd.CommandText = "SELECT key_path, value_name FROM registry_events WHERE source != @diskDiff;";
+                cmd.Parameters.AddWithValue("@diskDiff", (int)TelemetrySource.DiskDiff);
+                using SqliteDataReader reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (reader.IsDBNull(0))
+                    {
+                        continue;
+                    }
+
+                    string canonicalKey = NormalizeRegistryKeyForOfflineComparison(reader.GetString(0));
+                    if (canonicalKey.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    reportedKeys.Add(canonicalKey);
+                    string valName = reader.IsDBNull(1) ? string.Empty : reader.GetString(1).Trim();
+                    reportedKeyValues.Add(string.Concat(canonicalKey, "\0", valName));
+                }
+            }
+
+            int unreported = 0;
+            for (int i = 0; i < offlineEntries.Count; i++)
+            {
+                OfflineRegistryDiffEntry entry = offlineEntries[i];
+                string canonicalKey = NormalizeRegistryKeyForOfflineComparison(entry.KeyPath);
+                if (canonicalKey.Length == 0)
+                {
+                    continue;
+                }
+
+                string valName = string.IsNullOrWhiteSpace(entry.ValueName) ? string.Empty : entry.ValueName.Trim();
+                bool matched = valName.Length > 0
+                    ? reportedKeyValues.Contains(string.Concat(canonicalKey, "\0", valName))
+                        || reportedKeyValues.Contains(string.Concat(canonicalKey, "\0"))
+                    : reportedKeys.Contains(canonicalKey);
+
+                if (!matched)
+                {
+                    unreported++;
+                }
+            }
+
+            return unreported;
+        }
+    }
+
+    private static string NormalizeRegistryKeyForOfflineComparison(string? rawKeyPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawKeyPath))
+        {
+            return string.Empty;
+        }
+
+        string s = rawKeyPath.Trim().Replace('/', '\\').Trim('\\');
+        if (s.StartsWith(@"REGISTRY\MACHINE\", StringComparison.OrdinalIgnoreCase))
+        {
+            s = string.Concat(@"HKLM\", s[@"REGISTRY\MACHINE\".Length..]);
+        }
+        else if (s.StartsWith(@"HKEY_LOCAL_MACHINE\", StringComparison.OrdinalIgnoreCase))
+        {
+            s = string.Concat(@"HKLM\", s[@"HKEY_LOCAL_MACHINE\".Length..]);
+        }
+        else if (s.StartsWith(@"REGISTRY\USER\", StringComparison.OrdinalIgnoreCase))
+        {
+            string rest = s[@"REGISTRY\USER\".Length..];
+            int slash = rest.IndexOf('\\');
+            s = slash >= 0 ? string.Concat(@"HKCU\", rest[(slash + 1)..]) : "HKCU";
+        }
+        else if (s.StartsWith(@"HKEY_USERS\", StringComparison.OrdinalIgnoreCase))
+        {
+            string rest = s[@"HKEY_USERS\".Length..];
+            int slash = rest.IndexOf('\\');
+            s = slash >= 0 ? string.Concat(@"HKCU\", rest[(slash + 1)..]) : "HKCU";
+        }
+        else if (s.StartsWith(@"HKU\", StringComparison.OrdinalIgnoreCase))
+        {
+            string rest = s[@"HKU\".Length..];
+            int slash = rest.IndexOf('\\');
+            s = slash >= 0 ? string.Concat(@"HKCU\", rest[(slash + 1)..]) : "HKCU";
+        }
+        else if (s.StartsWith(@"HKEY_CURRENT_USER\", StringComparison.OrdinalIgnoreCase))
+        {
+            s = string.Concat(@"HKCU\", s[@"HKEY_CURRENT_USER\".Length..]);
+        }
+
+        const string controlSetPrefix = @"HKLM\SYSTEM\ControlSet";
+        if (s.StartsWith(controlSetPrefix, StringComparison.OrdinalIgnoreCase)
+            && s.Length > controlSetPrefix.Length + 4
+            && char.IsAsciiDigit(s[controlSetPrefix.Length])
+            && char.IsAsciiDigit(s[controlSetPrefix.Length + 1])
+            && char.IsAsciiDigit(s[controlSetPrefix.Length + 2])
+            && s[controlSetPrefix.Length + 3] == '\\')
+        {
+            s = string.Concat(@"HKLM\SYSTEM\CurrentControlSet\", s[(controlSetPrefix.Length + 4)..]);
+        }
+
+        return s;
+    }
+
     public void InsertHostNetworkEvent(
         TelemetryNetworkEvent ev,
         long maxStorageBytes = DefaultMaxStorageBytes)
@@ -2779,7 +2905,10 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             && TableExistsLocked("detection_reports")
             && TableExistsLocked("unified_events")
             && TableExistsLocked("timeline_density_1s")
-            && IndexExistsLocked("idx_unified_domain_port_ticks"))
+            && TableExistsLocked("static_profiles")
+            && ColumnExistsOnConnection(_connection, "detection_findings", "pack_id")
+            && IndexExistsLocked("idx_unified_domain_port_ticks")
+            && IndexExistsLocked("idx_static_profiles_subject"))
         {
             return false;
         }
@@ -3025,6 +3154,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         lead_actor TEXT,
                         lead_pid INTEGER NOT NULL DEFAULT 0,
                         evidence_json TEXT,
+                        pack_id TEXT,
                         UNIQUE(boot_seq, layer, group_key, execution_tree_group)
                     );
 
@@ -3103,6 +3233,38 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         source_kind INTEGER NOT NULL,
                         PRIMARY KEY (unified_seq, source_table, source_seq)
                     );
+
+                    -- v8 table: persisted Host Authenticode + static analyzer profiles (processes & artifacts)
+                    CREATE TABLE IF NOT EXISTS static_profiles (
+                        profile_key TEXT PRIMARY KEY,
+                        subject_kind INTEGER NOT NULL,
+                        source_kind INTEGER NOT NULL DEFAULT 0,
+                        process_start_key INTEGER NOT NULL DEFAULT 0,
+                        normalized_path TEXT,
+                        signature_trust_tier INTEGER NOT NULL DEFAULT 0,
+                        signature_valid INTEGER NOT NULL DEFAULT 0,
+                        verified_publisher_org TEXT,
+                        signature_anomalies INTEGER NOT NULL DEFAULT 0,
+                        is_lolbin INTEGER NOT NULL DEFAULT 0,
+                        is_mixed_trust_lineage INTEGER NOT NULL DEFAULT 0,
+                        installer_marker INTEGER NOT NULL DEFAULT 0,
+                        format_kind INTEGER NOT NULL DEFAULT 0,
+                        architecture TEXT,
+                        file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                        max_entropy REAL NOT NULL DEFAULT 0,
+                        overlay_size_bytes INTEGER NOT NULL DEFAULT 0,
+                        overlay_entropy REAL,
+                        import_count INTEGER NOT NULL DEFAULT 0,
+                        export_count INTEGER NOT NULL DEFAULT 0,
+                        imphash_md5 TEXT,
+                        packer_or_runtime_tag TEXT,
+                        structural_flags INTEGER NOT NULL DEFAULT 0,
+                        capability_bits INTEGER NOT NULL DEFAULT 0,
+                        capabilities_json TEXT,
+                        attck_ids_json TEXT,
+                        sha256 TEXT,
+                        updated_utc TEXT NOT NULL
+                    );
                     """;
                 ddlCmd.ExecuteNonQuery();
             }
@@ -3116,6 +3278,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
             EnsureColumnExistsLocked(tx, "file_events", "process_start_key", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExistsLocked(tx, "registry_events", "process_start_key", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExistsLocked(tx, "network_events", "process_start_key", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExistsLocked(tx, "detection_findings", "pack_id", "TEXT");
 
             using (SqliteCommand idxAndTriggersCmd = _connection.CreateCommand())
             {
@@ -3166,6 +3329,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                     CREATE INDEX IF NOT EXISTS idx_unified_match_lookup ON unified_events(domain, process_start_key, match_key, timestamp_utc_ticks DESC);
                     CREATE INDEX IF NOT EXISTS idx_unified_domain_port_ticks ON unified_events(domain, remote_port, timestamp_utc_ticks DESC);
                     CREATE INDEX IF NOT EXISTS idx_unified_links_src ON unified_event_links(source_table, source_seq);
+                    CREATE INDEX IF NOT EXISTS idx_static_profiles_subject ON static_profiles(subject_kind, process_start_key, normalized_path);
 
                     CREATE TRIGGER IF NOT EXISTS trg_processes_ai AFTER INSERT ON processes
                     BEGIN
@@ -3173,10 +3337,12 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                         ON CONFLICT(metric) DO UPDATE SET value = value + 1;
                     END;
 
-                    CREATE TRIGGER IF NOT EXISTS trg_processes_ad AFTER DELETE ON processes
+                    DROP TRIGGER IF EXISTS trg_processes_ad;
+                    CREATE TRIGGER trg_processes_ad AFTER DELETE ON processes
                     BEGIN
                         UPDATE sandbox_counters SET value = MAX(0, value - 1) WHERE metric = 'processes';
                         DELETE FROM process_signal_rollups WHERE instance_key = OLD.instance_key;
+                        DELETE FROM static_profiles WHERE profile_key = 'proc:' || OLD.instance_key;
                     END;
 
                     CREATE TRIGGER IF NOT EXISTS trg_artifacts_ai AFTER INSERT ON artifacts
@@ -4849,6 +5015,63 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 UPDATE processes SET instance_key = @canonicalKey WHERE instance_key = @provKey;
                 UPDATE OR IGNORE process_signal_rollups SET instance_key = @canonicalKey WHERE instance_key = @provKey;
                 DELETE FROM process_signal_rollups WHERE instance_key = @provKey;
+                INSERT INTO static_profiles (
+                    profile_key, subject_kind, source_kind, process_start_key, normalized_path,
+                    signature_trust_tier, signature_valid, verified_publisher_org, signature_anomalies,
+                    is_lolbin, is_mixed_trust_lineage, installer_marker, format_kind, architecture,
+                    file_size_bytes, max_entropy, overlay_size_bytes, overlay_entropy, import_count,
+                    export_count, imphash_md5, packer_or_runtime_tag, structural_flags, capability_bits,
+                    capabilities_json, attck_ids_json, sha256, updated_utc)
+                SELECT
+                    'proc:' || @canonicalKey, subject_kind, source_kind, process_start_key, normalized_path,
+                    signature_trust_tier, signature_valid, verified_publisher_org, signature_anomalies,
+                    is_lolbin, is_mixed_trust_lineage, installer_marker, format_kind, architecture,
+                    file_size_bytes, max_entropy, overlay_size_bytes, overlay_entropy, import_count,
+                    export_count, imphash_md5, packer_or_runtime_tag, structural_flags, capability_bits,
+                    capabilities_json, attck_ids_json, sha256, updated_utc
+                FROM static_profiles
+                WHERE profile_key = 'proc:' || @provKey
+                ON CONFLICT(profile_key) DO UPDATE SET
+                    source_kind = MAX(static_profiles.source_kind, excluded.source_kind),
+                    signature_anomalies = (static_profiles.signature_anomalies | excluded.signature_anomalies),
+                    is_lolbin = (static_profiles.is_lolbin OR excluded.is_lolbin),
+                    is_mixed_trust_lineage = (static_profiles.is_mixed_trust_lineage OR excluded.is_mixed_trust_lineage),
+                    structural_flags = (static_profiles.structural_flags | excluded.structural_flags),
+                    capability_bits = (static_profiles.capability_bits | excluded.capability_bits),
+                    signature_trust_tier = CASE
+                        WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.signature_trust_tier
+                        WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.signature_trust_tier
+                        WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.signature_trust_tier
+                        ELSE static_profiles.signature_trust_tier
+                    END,
+                    signature_valid = CASE
+                        WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.signature_valid
+                        WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.signature_valid
+                        WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.signature_valid
+                        ELSE static_profiles.signature_valid
+                    END,
+                    verified_publisher_org = CASE
+                        WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.verified_publisher_org
+                        WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.verified_publisher_org
+                        WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.verified_publisher_org
+                        ELSE static_profiles.verified_publisher_org
+                    END,
+                    installer_marker = CASE WHEN excluded.installer_marker <> 0 THEN excluded.installer_marker ELSE static_profiles.installer_marker END,
+                    format_kind = CASE WHEN excluded.format_kind <> 0 AND (static_profiles.format_kind = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.format_kind ELSE static_profiles.format_kind END,
+                    architecture = CASE WHEN excluded.architecture IS NOT NULL AND (static_profiles.architecture IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.architecture ELSE static_profiles.architecture END,
+                    file_size_bytes = CASE WHEN excluded.file_size_bytes > 0 AND (static_profiles.file_size_bytes = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.file_size_bytes ELSE static_profiles.file_size_bytes END,
+                    max_entropy = CASE WHEN excluded.max_entropy > 0 AND (static_profiles.max_entropy = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.max_entropy ELSE static_profiles.max_entropy END,
+                    overlay_size_bytes = CASE WHEN excluded.overlay_size_bytes > 0 AND (static_profiles.overlay_size_bytes = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.overlay_size_bytes ELSE static_profiles.overlay_size_bytes END,
+                    overlay_entropy = CASE WHEN excluded.overlay_entropy IS NOT NULL AND (static_profiles.overlay_entropy IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.overlay_entropy ELSE static_profiles.overlay_entropy END,
+                    import_count = CASE WHEN excluded.import_count > 0 AND (static_profiles.import_count = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.import_count ELSE static_profiles.import_count END,
+                    export_count = CASE WHEN excluded.export_count > 0 AND (static_profiles.export_count = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.export_count ELSE static_profiles.export_count END,
+                    imphash_md5 = CASE WHEN excluded.imphash_md5 IS NOT NULL AND (static_profiles.imphash_md5 IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.imphash_md5 ELSE static_profiles.imphash_md5 END,
+                    packer_or_runtime_tag = CASE WHEN excluded.packer_or_runtime_tag IS NOT NULL AND (static_profiles.packer_or_runtime_tag IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.packer_or_runtime_tag ELSE static_profiles.packer_or_runtime_tag END,
+                    capabilities_json = CASE WHEN excluded.capabilities_json IS NOT NULL AND (static_profiles.capabilities_json IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.capabilities_json ELSE static_profiles.capabilities_json END,
+                    attck_ids_json = CASE WHEN excluded.attck_ids_json IS NOT NULL AND (static_profiles.attck_ids_json IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.attck_ids_json ELSE static_profiles.attck_ids_json END,
+                    sha256 = CASE WHEN excluded.sha256 IS NOT NULL AND (static_profiles.sha256 IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.sha256 ELSE static_profiles.sha256 END,
+                    updated_utc = excluded.updated_utc;
+                DELETE FROM static_profiles WHERE profile_key = 'proc:' || @provKey;
                 """;
             renameCmd.Parameters.AddWithValue("@canonicalKey", canonicalKey);
             renameCmd.Parameters.AddWithValue("@provKey", provKey);
@@ -4897,6 +5120,65 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
                 image_path = CASE WHEN (image_path IS NULL OR length(trim(image_path)) = 0) AND @provImagePath IS NOT NULL AND length(trim(@provImagePath)) > 0 THEN @provImagePath ELSE image_path END,
                 command_line = CASE WHEN (command_line IS NULL OR length(trim(command_line)) = 0) AND @provCommandLine IS NOT NULL AND length(trim(@provCommandLine)) > 0 THEN @provCommandLine ELSE command_line END
             WHERE instance_key = @canonicalKey;
+            UPDATE OR IGNORE process_signal_rollups SET instance_key = @canonicalKey WHERE instance_key = @provKey;
+            DELETE FROM process_signal_rollups WHERE instance_key = @provKey;
+            INSERT INTO static_profiles (
+                profile_key, subject_kind, source_kind, process_start_key, normalized_path,
+                signature_trust_tier, signature_valid, verified_publisher_org, signature_anomalies,
+                is_lolbin, is_mixed_trust_lineage, installer_marker, format_kind, architecture,
+                file_size_bytes, max_entropy, overlay_size_bytes, overlay_entropy, import_count,
+                export_count, imphash_md5, packer_or_runtime_tag, structural_flags, capability_bits,
+                capabilities_json, attck_ids_json, sha256, updated_utc)
+            SELECT
+                'proc:' || @canonicalKey, subject_kind, source_kind, process_start_key, normalized_path,
+                signature_trust_tier, signature_valid, verified_publisher_org, signature_anomalies,
+                is_lolbin, is_mixed_trust_lineage, installer_marker, format_kind, architecture,
+                file_size_bytes, max_entropy, overlay_size_bytes, overlay_entropy, import_count,
+                export_count, imphash_md5, packer_or_runtime_tag, structural_flags, capability_bits,
+                capabilities_json, attck_ids_json, sha256, updated_utc
+            FROM static_profiles
+            WHERE profile_key = 'proc:' || @provKey
+            ON CONFLICT(profile_key) DO UPDATE SET
+                source_kind = MAX(static_profiles.source_kind, excluded.source_kind),
+                signature_anomalies = (static_profiles.signature_anomalies | excluded.signature_anomalies),
+                is_lolbin = (static_profiles.is_lolbin OR excluded.is_lolbin),
+                is_mixed_trust_lineage = (static_profiles.is_mixed_trust_lineage OR excluded.is_mixed_trust_lineage),
+                structural_flags = (static_profiles.structural_flags | excluded.structural_flags),
+                capability_bits = (static_profiles.capability_bits | excluded.capability_bits),
+                signature_trust_tier = CASE
+                    WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.signature_trust_tier
+                    WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.signature_trust_tier
+                    WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.signature_trust_tier
+                    ELSE static_profiles.signature_trust_tier
+                END,
+                signature_valid = CASE
+                    WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.signature_valid
+                    WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.signature_valid
+                    WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.signature_valid
+                    ELSE static_profiles.signature_valid
+                END,
+                verified_publisher_org = CASE
+                    WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.verified_publisher_org
+                    WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.verified_publisher_org
+                    WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.verified_publisher_org
+                    ELSE static_profiles.verified_publisher_org
+                END,
+                installer_marker = CASE WHEN excluded.installer_marker <> 0 THEN excluded.installer_marker ELSE static_profiles.installer_marker END,
+                format_kind = CASE WHEN excluded.format_kind <> 0 AND (static_profiles.format_kind = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.format_kind ELSE static_profiles.format_kind END,
+                architecture = CASE WHEN excluded.architecture IS NOT NULL AND (static_profiles.architecture IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.architecture ELSE static_profiles.architecture END,
+                file_size_bytes = CASE WHEN excluded.file_size_bytes > 0 AND (static_profiles.file_size_bytes = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.file_size_bytes ELSE static_profiles.file_size_bytes END,
+                max_entropy = CASE WHEN excluded.max_entropy > 0 AND (static_profiles.max_entropy = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.max_entropy ELSE static_profiles.max_entropy END,
+                overlay_size_bytes = CASE WHEN excluded.overlay_size_bytes > 0 AND (static_profiles.overlay_size_bytes = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.overlay_size_bytes ELSE static_profiles.overlay_size_bytes END,
+                overlay_entropy = CASE WHEN excluded.overlay_entropy IS NOT NULL AND (static_profiles.overlay_entropy IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.overlay_entropy ELSE static_profiles.overlay_entropy END,
+                import_count = CASE WHEN excluded.import_count > 0 AND (static_profiles.import_count = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.import_count ELSE static_profiles.import_count END,
+                export_count = CASE WHEN excluded.export_count > 0 AND (static_profiles.export_count = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.export_count ELSE static_profiles.export_count END,
+                imphash_md5 = CASE WHEN excluded.imphash_md5 IS NOT NULL AND (static_profiles.imphash_md5 IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.imphash_md5 ELSE static_profiles.imphash_md5 END,
+                packer_or_runtime_tag = CASE WHEN excluded.packer_or_runtime_tag IS NOT NULL AND (static_profiles.packer_or_runtime_tag IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.packer_or_runtime_tag ELSE static_profiles.packer_or_runtime_tag END,
+                capabilities_json = CASE WHEN excluded.capabilities_json IS NOT NULL AND (static_profiles.capabilities_json IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.capabilities_json ELSE static_profiles.capabilities_json END,
+                attck_ids_json = CASE WHEN excluded.attck_ids_json IS NOT NULL AND (static_profiles.attck_ids_json IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.attck_ids_json ELSE static_profiles.attck_ids_json END,
+                sha256 = CASE WHEN excluded.sha256 IS NOT NULL AND (static_profiles.sha256 IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.sha256 ELSE static_profiles.sha256 END,
+                updated_utc = excluded.updated_utc;
+            DELETE FROM static_profiles WHERE profile_key = 'proc:' || @provKey;
             DELETE FROM processes WHERE instance_key = @provKey;
             """;
         mergeRootCmd.Parameters.AddWithValue("@canonicalKey", canonicalKey);

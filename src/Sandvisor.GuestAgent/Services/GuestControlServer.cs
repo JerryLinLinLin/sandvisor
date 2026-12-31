@@ -270,6 +270,7 @@ public sealed partial class GuestControlServer : IAsyncDisposable
             guestAgentExecutablePath: Environment.ProcessPath,
             guestVpnExecutablePath: _vpnExecutablePathForAcl);
         _pathInspector.AddExcludedInfrastructureDirectory(_apiHookManager.ActiveHookStagingDirectory);
+        _telemetryCollector.SetHookStagingDirectory(_apiHookManager.ActiveHookStagingDirectory);
         _processLifecycle = new GuestProcessLifecycleCoordinator(
             _telemetryCollector,
             _apiHookManager,

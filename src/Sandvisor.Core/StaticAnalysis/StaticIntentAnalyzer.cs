@@ -395,17 +395,28 @@ public sealed class StaticIntentAnalyzer
 
         StaticCapabilityEvaluation synthesized = StaticCapabilityRuleCatalog.SynthesizeFromBitsAndFlags(bits, flags);
 
+        string architecture = sig.ArchitectureCode switch
+        {
+            1 => "x64",
+            2 => "x86",
+            3 => "arm64",
+            _ => "unknown",
+        };
+        double maxEntropy = sig.MaxEntropyCenti > 0
+            ? Math.Round(Math.Clamp(sig.MaxEntropyCenti, (ushort)0, (ushort)800) / 100.0, 2, MidpointRounding.AwayFromZero)
+            : ((flags & StaticStructuralAnomalies.PackedHighEntropy) != 0 ? 7.5 : 0.0);
+
         return new StaticCapabilityProfile(
             Sha256Hex: sig.AuthentihashSha256Hex ?? string.Empty,
             GuestPathOrArtifactRef: sig.ImagePath ?? string.Empty,
             SourceKind: StaticArtifactSourceKind.GuestLaunchedPeHint,
             FormatKind: formatKind,
-            Architecture: "unknown",
+            Architecture: architecture,
             FileSizeBytes: Math.Max(0L, sig.FileSizeBytes),
-            MaxCodeOrContentEntropy: (flags & StaticStructuralAnomalies.PackedHighEntropy) != 0 ? 7.5 : 0.0,
+            MaxCodeOrContentEntropy: maxEntropy,
             OverlaySizeBytes: 0,
             OverlayEntropy: null,
-            ImportCount: 0,
+            ImportCount: sig.ImportCount,
             ExportCount: 0,
             ImphashMd5: null,
             PackerOrRuntimeTag: runtimeTag,
@@ -417,7 +428,7 @@ public sealed class StaticIntentAnalyzer
             MbcIds: synthesized.MbcIds,
             ScanDurationMs: 0,
             Tier2DisasmUsed: false,
-            ScanTruncated: false,
+            ScanTruncated: (sig.StaticMetricsFlags & 0x01) != 0,
             LinkedProcessId: sig.ProcessId > 0 ? sig.ProcessId : null,
             LinkedProcessStartKey: sig.ProcessStartKey);
     }

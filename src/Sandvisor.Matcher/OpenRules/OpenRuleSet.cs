@@ -805,7 +805,7 @@ public sealed class OpenRuleSet
         WmiExec => field is "process" or "wmiClass" or "wmiQuery" or "commandLine" or "action"
             or "target" or "detail" or "outcome" or "targetProcess" or "namespace",
         WmiSubscription => field is "process" or "wmiClass" or "wmiQuery" or "action" or "target"
-            or "detail" or "commandLine" or "name" or "namespace",
+            or "detail" or "commandLine" or "name" or "namespace" or "tag",
         ServiceEvent => field is "process" or "serviceName" or "driverName" or "action" or "path"
             or "imagePath" or "commandLine" or "startType" or "serviceType" or "outcome" or "detail" or "target",
         TaskEvent => field is "process" or "taskName" or "action" or "path" or "commandLine"

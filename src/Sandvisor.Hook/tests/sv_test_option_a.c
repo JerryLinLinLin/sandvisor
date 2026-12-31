@@ -659,6 +659,9 @@ static void ExerciseRansomwarePrecursorsAndFsctl(void) {
       OptRmRegisterResourcesFn fn_reg =
           (OptRmRegisterResourcesFn)(void*)GetProcAddress(rstrtmgr, "RmRegisterResources");
       OptRmGetListFn fn_get_list = (OptRmGetListFn)(void*)GetProcAddress(rstrtmgr, "RmGetList");
+      typedef DWORD(WINAPI* OptRmShutdownLocalFn)(DWORD, ULONG, PVOID);
+      OptRmShutdownLocalFn fn_shutdown =
+          (OptRmShutdownLocalFn)(void*)GetProcAddress(rstrtmgr, "RmShutdown");
       OptRmEndSessionFn fn_end = (OptRmEndSessionFn)(void*)GetProcAddress(rstrtmgr, "RmEndSession");
       if (fn_start != NULL && fn_reg != NULL && fn_get_list != NULL && fn_end != NULL) {
         DWORD session_handle = 0u;
@@ -670,6 +673,9 @@ static void ExerciseRansomwarePrecursorsAndFsctl(void) {
           UINT count = 0u;
           DWORD reboot_reasons = 0u;
           (void)fn_get_list(session_handle, &needed, &count, NULL, &reboot_reasons);
+          if (fn_shutdown != NULL && needed == 0u) {
+            (void)fn_shutdown(session_handle, 0u, NULL);
+          }
           (void)fn_end(session_handle);
         }
       }

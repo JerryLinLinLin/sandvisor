@@ -295,15 +295,30 @@
                       Orientation="Horizontal"
                       Spacing="6"
                       VerticalAlignment="Center">
-            <Button x:Name="OfflineScanButton"
-                    Classes="BtnSecondary"
+            <!-- SINGLE CONTEXTUAL PRIMARY SLOT: Running -> End Analysis (Soft Danger) | Busy -> Spinner | Stopped -> Offline Forensics -->
+            <Button x:Name="EndAnalysisButton"
+                    Classes="BtnEndAnalysis"
                     Classes.CompactIconOnly="{Binding IsCompactDetailTopBar}"
-                    IsEnabled="{Binding CanRunOfflineScan}"
-                    Command="{Binding OfflineScanCommand}"
-                    ToolTip.Tip="{Binding OfflineScanTooltip}"
+                    IsVisible="{Binding ShowEndAnalysisAction}"
+                    IsEnabled="{Binding CanExecuteEndAnalysis}"
+                    Command="{Binding RequestEndAnalysisCommand}"
+                    ToolTip.Tip="{Binding EndAnalysisTooltip}"
                     ToolTip.ShowOnDisabled="True">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <controls:SvgIcon Kind="Stop" IconSize="13" VerticalAlignment="Center" />
+                <TextBlock Text="{Binding InspectorEndAnalysisButton, Source={x:Static loc:Loc.Instance}}"
+                           IsVisible="{Binding ShowDetailTopBarActionLabels}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="PrimaryActionBusyButton"
+                    Classes="BtnPrimaryActionBusy"
+                    Classes.CompactIconOnly="{Binding IsCompactDetailTopBar}"
+                    IsVisible="{Binding ShowPrimaryActionBusy}"
+                    IsEnabled="False">
               <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                <Panel Width="14" Height="14" IsVisible="{Binding IsScanningOffline}" VerticalAlignment="Center">
+                <Panel Width="14" Height="14" VerticalAlignment="Center">
                   <Ellipse Width="14"
                            Height="14"
                            Stroke="{DynamicResource LineStrongBrush}"
@@ -317,9 +332,23 @@
                        StrokeThickness="1.8"
                        StrokeLineCap="Round" />
                 </Panel>
+                <TextBlock Text="{Binding PrimaryActionBusyLabel}"
+                           IsVisible="{Binding ShowDetailTopBarActionLabels}"
+                           VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
+
+            <Button x:Name="OfflineScanButton"
+                    Classes="BtnSecondary"
+                    Classes.CompactIconOnly="{Binding IsCompactDetailTopBar}"
+                    IsVisible="{Binding ShowOfflineScanAction}"
+                    IsEnabled="{Binding CanRunOfflineScan}"
+                    Command="{Binding OfflineScanCommand}"
+                    ToolTip.Tip="{Binding OfflineScanTooltip}"
+                    ToolTip.ShowOnDisabled="True">
+              <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                 <controls:SvgIcon Kind="Search"
                                   IconSize="14"
-                                  IsVisible="{Binding !IsScanningOffline}"
                                   VerticalAlignment="Center" />
                 <TextBlock Text="{Binding OfflineScanButtonLabel}"
                            IsVisible="{Binding ShowDetailTopBarActionLabels}"
@@ -489,183 +518,279 @@
         </Border>
       </StackPanel>
 
-      <!-- ROW 2: WORKSPACE + SHARED 348px RIGHT DETAIL DRAWER -->
+      <!-- ROW 2: FULL-WIDTH 10-TAB BAR + WORKSPACE STAGE WITH B+C HYBRID OVERLAY FLOATING SHEET -->
       <Grid x:Name="InspectorActiveWorkspace"
             Grid.Row="2"
-            ColumnDefinitions="*,Auto">
+            RowDefinitions="Auto,*">
 
-        <!-- LEFT: 6 LOCKED TABS + STAGE + SHARED PAGINATION BAR -->
-        <Grid Grid.Column="0" RowDefinitions="Auto,*,Auto">
-          <!-- 6 LOCKED UNDERLINE TABS: Live Analysis, Report, Graph, Timeline, Artifacts, Events -->
-          <Border Grid.Row="0"
-                  Padding="24,0,24,0"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="0,0,0,1">
-            <ScrollViewer HorizontalScrollBarVisibility="Auto"
-                          VerticalScrollBarVisibility="Disabled">
-              <StackPanel x:Name="InspectorPrimaryTabsPanel" Orientation="Horizontal" Spacing="20">
-                <Button x:Name="TabAnalysisButton"
-                        Classes="TabBtn"
-                        Classes.Active="{Binding IsTabAnalysis}"
-                        Command="{Binding SelectTabAnalysisCommand}"
-                        Content="{Binding InspectorTabAnalysis, Source={x:Static loc:Loc.Instance}}" />
-                <Button x:Name="TabReportButton"
-                        Classes="TabBtn"
-                        Classes.Active="{Binding IsTabReport}"
-                        Command="{Binding SelectTabReportCommand}"
-                        Content="{Binding InspectorTabReport, Source={x:Static loc:Loc.Instance}}" />
-                <Button x:Name="TabGraphButton"
-                        Classes="TabBtn"
-                        Classes.Active="{Binding IsTabGraph}"
-                        Command="{Binding SelectTabGraphCommand}"
-                        Content="{Binding InspectorTabGraph, Source={x:Static loc:Loc.Instance}}" />
-                <Button x:Name="TabTimelineButton"
-                        Classes="TabBtn"
-                        Classes.Active="{Binding IsTabTimeline}"
-                        Command="{Binding SelectTabTimelineCommand}"
-                        Content="{Binding InspectorTabTimeline, Source={x:Static loc:Loc.Instance}}" />
-                <Button x:Name="TabArtifactsButton"
-                        Classes="TabBtn"
-                        Classes.Active="{Binding IsTabArtifacts}"
-                        Command="{Binding SelectTabArtifactsCommand}"
-                        Content="{Binding InspectorTabArtifacts, Source={x:Static loc:Loc.Instance}}" />
-                <Button x:Name="TabEventsButton"
-                        Classes="TabBtn"
-                        Classes.Active="{Binding IsTabEvents}"
-                        Command="{Binding SelectTabEventsCommand}"
-                        Content="{Binding InspectorTabEvents, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
-            </ScrollViewer>
-          </Border>
-
-          <!-- WORKSPACE STAGE (6 LAZY-MOUNTED MODULAR VIEWS) -->
-          <Panel Grid.Row="1" ClipToBounds="True">
-            <!-- TAB 0: ANALYSIS -->
-            <ContentControl x:Name="AnalysisTabHost"
-                            IsVisible="{Binding IsTabAnalysis}"
-                            HorizontalContentAlignment="Stretch"
-                            VerticalContentAlignment="Stretch" />
-
-            <!-- TAB 1: BEHAVIOR GRAPH -->
-            <ContentControl x:Name="GraphTabHost"
-                            IsVisible="{Binding IsTabGraph}"
-                            HorizontalContentAlignment="Stretch"
-                            VerticalContentAlignment="Stretch" />
-
-            <!-- TAB 2: TIMELINE -->
-            <ContentControl x:Name="TimelineTabHost"
-                            IsVisible="{Binding IsTabTimeline}"
-                            HorizontalContentAlignment="Stretch"
-                            VerticalContentAlignment="Stretch" />
-
-            <!-- TAB 3: ARTIFACTS -->
-            <ContentControl x:Name="ArtifactsTabHost"
-                            IsVisible="{Binding IsTabArtifacts}"
-                            HorizontalContentAlignment="Stretch"
-                            VerticalContentAlignment="Stretch" />
-
-            <!-- TAB 4: REPORT -->
-            <ContentControl x:Name="ReportTabHost"
-                            IsVisible="{Binding IsTabReport}"
-                            HorizontalContentAlignment="Stretch"
-                            VerticalContentAlignment="Stretch" />
-
-            <!-- TAB 5: EVENTS (6 LAZY SUB-TABS) -->
-            <ContentControl x:Name="EventsTabHost"
-                            IsVisible="{Binding IsTabEvents}"
-                            HorizontalContentAlignment="Stretch"
-                            VerticalContentAlignment="Stretch" />
-          </Panel>
-
-          <!-- SHARED TABLE PAGINATION BAR (First / Prev / Next / Last + Page Jump + Sequence Jump) -->
-          <Border Grid.Row="2"
-                  IsVisible="{Binding IsTableTabActive}"
-                  BorderBrush="{DynamicResource LineBrush}"
-                  BorderThickness="0,1,0,0"
-                  Padding="24,9">
-            <Grid ColumnDefinitions="*,Auto">
-              <TextBlock Grid.Column="0"
-                         Text="{Binding ActivePageSummaryText}"
-                         FontSize="12.5"
-                         Foreground="{DynamicResource InkSecondaryBrush}"
-                         VerticalAlignment="Center" />
-
-              <StackPanel Grid.Column="1"
+        <!-- ROW 0: FULL-WIDTH 10-TAB BAR (Always Bright & Interactive Even When Detail Overlay Sheet Is Open) -->
+        <Border Grid.Row="0"
+                Padding="24,0,20,0"
+                BorderBrush="{DynamicResource LineBrush}"
+                BorderThickness="0,0,0,1">
+            <Grid x:Name="PrimaryTabsBarHost" ColumnDefinitions="*,Auto">
+              <StackPanel x:Name="InspectorPrimaryTabsPanel"
+                          Grid.Column="0"
                           Orientation="Horizontal"
-                          Spacing="6"
-                          VerticalAlignment="Center">
-                <TextBox x:Name="JumpSequenceTextBox"
-                         Classes="Field Compact"
-                         Width="88"
-                         IsVisible="{Binding IsSequenceIndexedTableActive}"
-                         PlaceholderText="{Binding InspectorJumpSequencePlaceholder, Source={x:Static loc:Loc.Instance}}"
-                         Text="{Binding JumpSequenceInputText}"
-                         KeyDown="OnJumpSequenceKeyDown" />
-                <TextBox x:Name="JumpPageTextBox"
-                         Classes="Field Compact"
-                         Width="74"
-                         PlaceholderText="{Binding InspectorJumpPagePlaceholder, Source={x:Static loc:Loc.Instance}}"
-                         Text="{Binding JumpPageInputText}"
-                         KeyDown="OnJumpPageKeyDown" />
-                <Button Classes="IconBtn Bordered"
-                        Width="28"
-                        Height="28"
-                        IsEnabled="{Binding CanGoFirstPage}"
-                        Command="{Binding FirstPageCommand}"
-                        ToolTip.Tip="{Binding InspectorFirstPageTooltip, Source={x:Static loc:Loc.Instance}}">
-                  <controls:SvgIcon Kind="ChevronsLeft" IconSize="14" />
+                          Spacing="13"
+                          ClipToBounds="True">
+                <Button x:Name="TabAnalysisButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabAnalysis}"
+                        Command="{Binding SelectTabAnalysisCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Activity" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorTabAnalysis, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
                 </Button>
-                <Button Classes="IconBtn Bordered"
-                        Width="28"
-                        Height="28"
-                        IsEnabled="{Binding CanGoPreviousPage}"
-                        Command="{Binding PreviousPageCommand}"
-                        ToolTip.Tip="{Binding InspectorPreviousPageTooltip, Source={x:Static loc:Loc.Instance}}">
-                  <controls:SvgIcon Kind="ChevronLeft" IconSize="14" />
+                <Button x:Name="TabReportButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabReport}"
+                        Command="{Binding SelectTabReportCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="FileText" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorTabReport, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
                 </Button>
-                <TextBlock Text="{Binding ActivePageIndicatorText}"
-                           FontFamily="{StaticResource MonoFontFamily}"
-                           FontSize="12"
-                           Foreground="{DynamicResource InkSecondaryBrush}"
-                           MinWidth="48"
-                           TextAlignment="Center"
-                           VerticalAlignment="Center" />
-                <Button Classes="IconBtn Bordered"
-                        Width="28"
-                        Height="28"
-                        IsEnabled="{Binding CanGoNextPage}"
-                        Command="{Binding NextPageCommand}"
-                        ToolTip.Tip="{Binding InspectorNextPageTooltip, Source={x:Static loc:Loc.Instance}}">
-                  <controls:SvgIcon Kind="ChevronRight" IconSize="14" />
+                <Button x:Name="TabGraphButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabGraph}"
+                        Command="{Binding SelectTabGraphCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Network" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorTabGraph, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
                 </Button>
-                <Button Classes="IconBtn Bordered"
-                        Width="28"
-                        Height="28"
-                        IsEnabled="{Binding CanGoLastPage}"
-                        Command="{Binding LastPageCommand}"
-                        ToolTip.Tip="{Binding InspectorLastPageTooltip, Source={x:Static loc:Loc.Instance}}">
-                  <controls:SvgIcon Kind="ChevronsRight" IconSize="14" />
+                <Button x:Name="TabArtifactsButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabArtifacts}"
+                        Command="{Binding SelectTabArtifactsCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Package" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorTabArtifacts, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+
+                <Border x:Name="PrimaryTabsGroupDivider"
+                        Width="1"
+                        Height="14"
+                        Margin="1,0"
+                        Background="{DynamicResource LineStrongBrush}"
+                        VerticalAlignment="Center" />
+
+                <Button x:Name="TabProcessTreeButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabProcessTree}"
+                        Command="{Binding SelectTabProcessTreeCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Cpu" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEventsSubProcess, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button x:Name="TabFilesButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabFiles}"
+                        Command="{Binding SelectTabFilesCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Folder" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEventsSubFiles, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button x:Name="TabRegistryButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabRegistry}"
+                        Command="{Binding SelectTabRegistryCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Layers" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEventsSubRegistry, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button x:Name="TabNetworkButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabNetwork}"
+                        Command="{Binding SelectTabNetworkCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Globe" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEventsSubNetwork, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button x:Name="TabApiButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabApi}"
+                        Command="{Binding SelectTabApiCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Code" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEventsSubApi, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                  </StackPanel>
+                </Button>
+                <Button x:Name="TabSignalsButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabSignals}"
+                        Command="{Binding SelectTabSignalsCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Shield" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEventsSubSignals, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                    <Border Classes="TabCountBadge"
+                            Classes.Warn="{Binding IsDetectionBadgeWarn}"
+                            IsVisible="{Binding HasDetectionBadgeCount}">
+                      <TextBlock Text="{Binding DetectionBadgeCountText}" />
+                    </Border>
+                  </StackPanel>
                 </Button>
               </StackPanel>
+
+              <Button x:Name="PrimaryTabsOverflowButton"
+                      Grid.Column="1"
+                      Classes="TabOverflowBtn"
+                      Margin="8,0,0,0"
+                      VerticalAlignment="Center"
+                      IsVisible="False"
+                      Click="OnPrimaryTabsOverflowClick">
+                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                  <TextBlock x:Name="PrimaryTabsOverflowLabel"
+                             Text="{Binding InspectorTabsMore, Source={x:Static loc:Loc.Instance}}"
+                             VerticalAlignment="Center" />
+                  <controls:SvgIcon Kind="ChevronDown" IconSize="12" VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
             </Grid>
           </Border>
-        </Grid>
 
-        <!-- RIGHT: SHARED 348px LAZY-MOUNTED DETAIL DRAWER -->
-        <Border x:Name="InspectorDetailDrawer"
-                Grid.Column="1"
-                Width="348"
-                Classes="ActivityDrawer"
-                IsVisible="{Binding HasDetailDrawer}"
-                Background="{DynamicResource MainBgBrush}"
-                BorderBrush="{DynamicResource LineBrush}"
-                BorderThickness="1,0,0,0"
-                BoxShadow="{DynamicResource DrawerShadow}"
-                VerticalAlignment="Stretch">
-          <ContentControl x:Name="DetailDrawerHost"
-                          HorizontalContentAlignment="Stretch"
-                          VerticalContentAlignment="Stretch" />
-        </Border>
+          <!-- ROW 1: WORKSPACE STAGE HOST (SUBPAGES + PAGINATION + Z=30 B+C HYBRID OVERLAY SHEET) -->
+          <Panel x:Name="WorkspaceStageHost"
+                 Grid.Row="1"
+                 ClipToBounds="True">
+            <Grid RowDefinitions="*,Auto">
+              <!-- WORKSPACE STAGE (LAZY-MOUNTED MODULAR VIEWS) -->
+              <Panel Grid.Row="0" ClipToBounds="True">
+                <!-- TAB 0: ANALYSIS -->
+                <ContentControl x:Name="AnalysisTabHost"
+                                IsVisible="{Binding IsTabAnalysis}"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+
+                <!-- TAB 1: REPORT -->
+                <ContentControl x:Name="ReportTabHost"
+                                IsVisible="{Binding IsTabReport}"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+
+                <!-- TAB 2: BEHAVIOR GRAPH -->
+                <ContentControl x:Name="GraphTabHost"
+                                IsVisible="{Binding IsTabGraph}"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+
+                <!-- TAB 3: ARTIFACTS -->
+                <ContentControl x:Name="ArtifactsTabHost"
+                                IsVisible="{Binding IsTabArtifacts}"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+
+                <!-- TABS 4-9: PROMOTED TABLE VIEWS (Process Tree, Files, Registry, Network, API, Detections) -->
+                <ContentControl x:Name="EventsTabHost"
+                                IsVisible="{Binding IsPromotedEventsTabActive}"
+                                HorizontalContentAlignment="Stretch"
+                                VerticalContentAlignment="Stretch" />
+              </Panel>
+
+              <!-- SHARED TABLE PAGINATION BAR (First / Prev / Next / Last + Page Jump + Sequence Jump) -->
+              <Border Grid.Row="1"
+                      IsVisible="{Binding ShowTablePaginationBar}"
+                      BorderBrush="{DynamicResource LineBrush}"
+                      BorderThickness="0,1,0,0"
+                      Padding="24,9">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding ActivePageSummaryText}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             VerticalAlignment="Center" />
+
+                  <StackPanel Grid.Column="1"
+                              Orientation="Horizontal"
+                              Spacing="6"
+                              VerticalAlignment="Center">
+                    <TextBox x:Name="JumpSequenceTextBox"
+                             Classes="Field Compact"
+                             Width="88"
+                             IsVisible="{Binding IsSequenceIndexedTableActive}"
+                             PlaceholderText="{Binding InspectorJumpSequencePlaceholder, Source={x:Static loc:Loc.Instance}}"
+                             Text="{Binding JumpSequenceInputText}"
+                             KeyDown="OnJumpSequenceKeyDown" />
+                    <TextBox x:Name="JumpPageTextBox"
+                             Classes="Field Compact"
+                             Width="74"
+                             PlaceholderText="{Binding InspectorJumpPagePlaceholder, Source={x:Static loc:Loc.Instance}}"
+                             Text="{Binding JumpPageInputText}"
+                             KeyDown="OnJumpPageKeyDown" />
+                    <Button Classes="IconBtn Bordered"
+                            Width="28"
+                            Height="28"
+                            IsEnabled="{Binding CanGoFirstPage}"
+                            Command="{Binding FirstPageCommand}"
+                            ToolTip.Tip="{Binding InspectorFirstPageTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="ChevronsLeft" IconSize="14" />
+                    </Button>
+                    <Button Classes="IconBtn Bordered"
+                            Width="28"
+                            Height="28"
+                            IsEnabled="{Binding CanGoPreviousPage}"
+                            Command="{Binding PreviousPageCommand}"
+                            ToolTip.Tip="{Binding InspectorPreviousPageTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="ChevronLeft" IconSize="14" />
+                    </Button>
+                    <TextBlock Text="{Binding ActivePageIndicatorText}"
+                               FontFamily="{StaticResource MonoFontFamily}"
+                               FontSize="12"
+                               Foreground="{DynamicResource InkSecondaryBrush}"
+                               MinWidth="48"
+                               TextAlignment="Center"
+                               VerticalAlignment="Center" />
+                    <Button Classes="IconBtn Bordered"
+                            Width="28"
+                            Height="28"
+                            IsEnabled="{Binding CanGoNextPage}"
+                            Command="{Binding NextPageCommand}"
+                            ToolTip.Tip="{Binding InspectorNextPageTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="ChevronRight" IconSize="14" />
+                    </Button>
+                    <Button Classes="IconBtn Bordered"
+                            Width="28"
+                            Height="28"
+                            IsEnabled="{Binding CanGoLastPage}"
+                            Command="{Binding LastPageCommand}"
+                            ToolTip.Tip="{Binding InspectorLastPageTooltip, Source={x:Static loc:Loc.Instance}}">
+                      <controls:SvgIcon Kind="ChevronsRight" IconSize="14" />
+                    </Button>
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </Grid>
+
+            <!-- B+C HYBRID WORKSPACE-LEVEL OVERLAY + FLOATING ROUNDED DETAIL SHEET (Dims Only Below 10-Tab Hairline) -->
+            <Grid x:Name="InspectorDetailOverlayHost"
+                  ZIndex="30"
+                  IsVisible="{Binding HasDetailDrawer}">
+              <Border x:Name="InspectorDetailOverlayScrim"
+                      Background="{DynamicResource MaskBgBrush}"
+                      Opacity="0.62"
+                      PointerPressed="OnDetailOverlayScrimPointerPressed" />
+              <Border x:Name="InspectorDetailDrawer"
+                      Classes="InspectorFloatingSheetOuter ActivityDrawer"
+                      IsVisible="{Binding HasDetailDrawer}"
+                      Width="380"
+                      Margin="10"
+                      HorizontalAlignment="Right"
+                      VerticalAlignment="Stretch">
+                <Border Classes="InspectorFloatingSheetInner">
+                  <ContentControl x:Name="DetailDrawerHost"
+                                  HorizontalContentAlignment="Stretch"
+                                  VerticalContentAlignment="Stretch" />
+                </Border>
+              </Border>
+            </Grid>
+          </Panel>
       </Grid>
     </Grid>
 
@@ -756,6 +881,48 @@
       </Border>
     </Popup>
 
+    <!-- PRIMARY TABS NARROW OVERFLOW POPUP (Option B: Collapses trailing tabs only when space is tight) -->
+    <Popup x:Name="PrimaryTabsOverflowPopup"
+           PlacementTarget="{Binding #PrimaryTabsOverflowButton}"
+           Placement="BottomEdgeAlignedRight"
+           VerticalOffset="4"
+           IsLightDismissEnabled="True">
+      <Border MinWidth="172"
+              CornerRadius="10"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 10 28 -6 #2E0F172A"
+              Padding="4">
+        <ItemsControl x:Name="PrimaryTabsOverflowItems"
+                      ItemsSource="{Binding OverflowTabs}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:InspectorOverflowTabItem">
+              <Button Classes="TabOverflowItem"
+                      Classes.Active="{Binding IsActive}"
+                      Click="OnOverflowTabItemClick">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                  <controls:SvgIcon Grid.Column="0"
+                                    Kind="{Binding Icon}"
+                                    IconSize="13.5"
+                                    VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding Label}"
+                             VerticalAlignment="Center" />
+                  <Border Grid.Column="2"
+                          Classes="TabCountBadge"
+                          Classes.Warn="{Binding IsBadgeWarn}"
+                          IsVisible="{Binding HasBadge}">
+                    <TextBlock Text="{Binding BadgeText}" />
+                  </Border>
+                </Grid>
+              </Button>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </Border>
+    </Popup>
+
     <!-- COMPACT GLOBAL MULTI-CONDITION FILTER DIALOG (Lazy-Mounted Only While Open) -->
     <Border x:Name="InspectorFilterDialogBackdrop"
             Classes="ModalBackdrop"
@@ -769,6 +936,116 @@
                       MaxWidth="544"
                       VerticalAlignment="Center"
                       HorizontalContentAlignment="Stretch" />
+    </Border>
+
+    <!-- END ANALYSIS & OFFLINE FORENSICS CONFIRMATION MODAL -->
+    <Border x:Name="EndAnalysisConfirmBackdrop"
+            Classes="ModalBackdrop"
+            IsVisible="{Binding IsEndAnalysisConfirmOpen}"
+            Background="{DynamicResource MaskBgBrush}"
+            Padding="20"
+            ZIndex="70"
+            PointerPressed="OnEndAnalysisBackdropPointerPressed">
+      <Border x:Name="EndAnalysisConfirmCard"
+              Classes="ModalCard"
+              MaxWidth="456"
+              HorizontalAlignment="Stretch"
+              VerticalAlignment="Center"
+              CornerRadius="12"
+              Background="{DynamicResource MainBgBrush}"
+              BorderBrush="{DynamicResource PopBorderBrush}"
+              BorderThickness="1"
+              BoxShadow="0 16 40 -8 #380F172A">
+        <Grid RowDefinitions="Auto,Auto">
+          <StackPanel Grid.Row="0" Margin="22,20,22,18" Spacing="13">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+              <Border Grid.Column="0"
+                      Width="34"
+                      Height="34"
+                      CornerRadius="17"
+                      Background="{DynamicResource DangerSoftBrush}"
+                      VerticalAlignment="Top">
+                <controls:SvgIcon Kind="Stop"
+                                  IconSize="16"
+                                  Foreground="{DynamicResource DangerBrush}"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center" />
+              </Border>
+              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="{Binding InspectorEndAnalysisModalTitle, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource InkBrush}"
+                           TextWrapping="Wrap" />
+                <TextBlock Text="{Binding InspectorEndAnalysisModalLead, Source={x:Static loc:Loc.Instance}}"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource InkSecondaryBrush}"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </Grid>
+
+            <Border Background="{DynamicResource SubtleBgBrush}"
+                    BorderBrush="{DynamicResource LineBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12,10">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
+                  <controls:SvgIcon Grid.Column="0"
+                                    Kind="Power"
+                                    IconSize="14"
+                                    Foreground="{DynamicResource InkSecondaryBrush}"
+                                    VerticalAlignment="Top"
+                                    Margin="0,2,0,0" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding InspectorEndAnalysisModalStepStop, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </Grid>
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="9">
+                  <controls:SvgIcon Grid.Column="0"
+                                    Kind="HardDrive"
+                                    IconSize="14"
+                                    Foreground="{DynamicResource InkSecondaryBrush}"
+                                    VerticalAlignment="Top"
+                                    Margin="0,2,0,0" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding InspectorEndAnalysisModalStepForensics, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12"
+                             Foreground="{DynamicResource InkSecondaryBrush}"
+                             TextWrapping="Wrap" />
+                </Grid>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+          <Border Grid.Row="1"
+                  Padding="22,12"
+                  CornerRadius="0,0,11,11"
+                  Background="{DynamicResource SubtleBgBrush}"
+                  BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="0,1,0,0">
+            <StackPanel Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        Spacing="8">
+              <Button x:Name="EndAnalysisCancelButton"
+                      Classes="BtnQuiet"
+                      Command="{Binding CancelEndAnalysisCommand}"
+                      Content="{Binding CommonCancel, Source={x:Static loc:Loc.Instance}}" />
+              <Button x:Name="EndAnalysisConfirmButton"
+                      Classes="BtnDanger"
+                      Command="{Binding ConfirmEndAnalysisCommand}">
+                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                  <controls:SvgIcon Kind="Stop" IconSize="13" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding InspectorEndAnalysisConfirmButton, Source={x:Static loc:Loc.Instance}}"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </Border>
     </Border>
   </Panel>
 </UserControl>

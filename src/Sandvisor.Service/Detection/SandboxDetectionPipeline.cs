@@ -27,7 +27,8 @@ internal sealed record DetectionBatchOutput(
     IReadOnlyList<ProcessSignalRollupRecord> ProcessRollups,
     bool HasCoverageGap,
     string? CoverageGapReason,
-    AsyncDecisionDispatchPlan? AsyncDecisionPlan);
+    AsyncDecisionDispatchPlan? AsyncDecisionPlan,
+    IReadOnlyList<StaticProfileDbRecord>? StaticProfiles = null);
 
 internal sealed record AsyncDecisionDispatchPlan(
     int BootSeq,
@@ -36,7 +37,14 @@ internal sealed record AsyncDecisionDispatchPlan(
     string ZeroGuestStringPrompt,
     string TriggerReason,
     bool IsFinalEvaluation = false,
-    bool TriggeredFirstCriticalBypass = false);
+    bool TriggeredFirstCriticalBypass = false,
+    int SessionFindingCount = 0,
+    int SessionProcessCount = 0,
+    int SessionFileMutationCount = 0,
+    int SessionRegistryPersistenceCount = 0,
+    int SessionNetworkExternalCount = 0,
+    int SessionApiSuspiciousCount = 0,
+    int SessionBlockedNetworkCount = 0);
 
 /// <summary>
 /// Per-sandbox real-time detection runtime orchestrator combining <see cref="AstaRuleBatchEvaluator"/>
@@ -158,6 +166,7 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly List<string> _zone2NotableFiles = [];
     private readonly List<string> _zone2PersistenceWrites = [];
     private readonly List<string> _zone2ScriptTokens = [];
+    private readonly List<string> _zone2SuspiciousApiCalls = [];
     private readonly Queue<(DateTimeOffset TimestampUtc, long Bytes)> _hcnEgressWindow = new();
     private readonly Dictionary<(int Pid, ulong StartKey), TrackedWorkloadLifetime> _trackedWorkloads = [];
     private readonly DiagnosticRedactor _contextRedactor = new();
@@ -190,6 +199,7 @@ internal sealed partial class SandboxDetectionPipeline
     private int _sessionApiSuspiciousCount;
     private int _sessionSignalHighCriticalCount;
     private int _pendingNewUntrustedOrLolBinProcesses;
+    private int _pendingNewUnsignedOnlyProcesses;
     private int _pendingNewNonBrowserProcesses;
     private int _pendingNewExecutableDrops;
     private int _pendingNewPersistenceWrites;
@@ -211,6 +221,21 @@ internal sealed partial class SandboxDetectionPipeline
     private int _decisionCallInFlight;
     private int _reportGenerationInFlight;
     private long _lastInterimReportTimestampUtcTicks;
+    private readonly Lock _decisionCallControlLock = new();
+    private CancellationTokenSource? _activeDecisionCallCts;
+    private JuliusDecisionCallTier _activeDecisionCallTier = JuliusDecisionCallTier.NormalEvent;
+    private int _consecutiveDecisionFailures;
+    private long _decisionCircuitOpenUntilTimestamp;
+    private int _lastModelSessionFindingCount;
+    private int _lastModelSessionProcessCount;
+    private int _lastModelSessionFileMutationCount;
+    private int _lastModelSessionPersistenceCount;
+    private int _lastModelSessionNetworkCount;
+    private int _lastModelSessionApiSuspiciousCount;
+    private int _lastModelSessionBlockedNetCount;
+
+    private const int DecisionCircuitBreakerFailureThreshold = 3;
+    private static readonly TimeSpan s_decisionCircuitBreakerCooldown = TimeSpan.FromSeconds(120);
 
     public SandboxDetectionPipeline(
         string sandboxId,
@@ -277,7 +302,32 @@ internal sealed partial class SandboxDetectionPipeline
             || HasPendingSemanticDeltaActivity()
             || _adapter.HasPendingHostNetworkAttribution);
 
-    internal void MarkFinalized() => _finalized = true;
+    internal void MarkFinalized()
+    {
+        _finalized = true;
+        CancelInFlightDecisionCall();
+    }
+
+    private void CancelInFlightDecisionCall()
+    {
+        lock (_decisionCallControlLock)
+        {
+            if (_activeDecisionCallCts is not null)
+            {
+                try
+                {
+                    _activeDecisionCallCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                _activeDecisionCallCts = null;
+            }
+
+            _decisionCallInFlight = 0;
+        }
+    }
 
     public void SetMappedHostPathPrefixes(IReadOnlyList<string>? prefixes) =>
         _mappedHostPathPrefixes = TelemetryContextRedactor.NormalizeMappedHostPrefixes(prefixes);
@@ -416,6 +466,9 @@ internal sealed partial class SandboxDetectionPipeline
 
     public void SyncPlan9SharePrefixes(IEnumerable<string>? prefixes) => _adapter.SyncPlan9SharePrefixes(prefixes);
 
+    public void SyncExcludedInfrastructurePrefixes(IEnumerable<string>? prefixes) =>
+        _processTrustTable.SyncExcludedInfrastructurePrefixes(prefixes);
+
     /// <summary>
     /// Hydrates in-memory <c>Asta</c> markers, <c>Julius</c> scoring state, prior findings,
     /// and slice index from <paramref name="db"/> if not yet restored or if <c>boot_seq</c> advanced.
@@ -453,6 +506,7 @@ internal sealed partial class SandboxDetectionPipeline
             _backfillHistory.Clear();
             _observedBenignFeatures.Clear();
             _processRollups.Clear();
+            _persistedStaticProfileHashes.Clear();
             _offlineFileEntropiesByPath.Clear();
             _offlineFileSignaturesByPath.Clear();
             _recentRawEventsBySeq.Clear();
@@ -465,6 +519,16 @@ internal sealed partial class SandboxDetectionPipeline
             _zone2NotableFiles.Clear();
             _zone2PersistenceWrites.Clear();
             _zone2ScriptTokens.Clear();
+            _zone2SuspiciousApiCalls.Clear();
+            _lastModelSessionFindingCount = 0;
+            _lastModelSessionProcessCount = 0;
+            _lastModelSessionFileMutationCount = 0;
+            _lastModelSessionPersistenceCount = 0;
+            _lastModelSessionNetworkCount = 0;
+            _lastModelSessionApiSuspiciousCount = 0;
+            _lastModelSessionBlockedNetCount = 0;
+            _consecutiveDecisionFailures = 0;
+            _decisionCircuitOpenUntilTimestamp = 0L;
             _hcnEgressWindow.Clear();
             _trackedWorkloads.Clear();
             _hostEgressTotalBytes = 0L;
@@ -783,6 +847,11 @@ internal sealed partial class SandboxDetectionPipeline
             db.UpsertProcessSignalRollups(output.ProcessRollups);
         }
 
+        if (output.StaticProfiles is { Count: > 0 })
+        {
+            db.UpsertStaticProfiles(output.StaticProfiles);
+        }
+
         if (output.HasCoverageGap)
         {
             db.SetCoverageGap(true, output.CoverageGapReason);
@@ -833,15 +902,64 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        if (!plan.IsFinalEvaluation
-            && Interlocked.CompareExchange(ref _decisionCallInFlight, 1, 0) != 0)
+        // Per-sandbox circuit breaker: after 3 consecutive remote failures, pause non-final calls for 120s.
+        if (!plan.IsFinalEvaluation)
         {
-            return false;
+            long openUntil = Volatile.Read(ref _decisionCircuitOpenUntilTimestamp);
+            if (openUntil != 0L && Stopwatch.GetElapsedTime(_timestampProvider(), openUntil) > TimeSpan.Zero)
+            {
+                return false;
+            }
         }
 
         JuliusDecisionCallTier triggerTier = plan.IsFinalEvaluation
             ? JuliusDecisionCallTier.FinalEvaluation
             : JuliusScoringEngine.ClassifyTriggerTier(plan.TriggerReason);
+
+        if (plan.IsFinalEvaluation)
+        {
+            CancelInFlightDecisionCall();
+        }
+        else
+        {
+            bool reserved = false;
+            lock (_decisionCallControlLock)
+            {
+                if (_decisionCallInFlight == 0)
+                {
+                    _decisionCallInFlight = 1;
+                    _activeDecisionCallCts = null;
+                    _activeDecisionCallTier = triggerTier;
+                    reserved = true;
+                }
+                else if (triggerTier == JuliusDecisionCallTier.ReservedHighRisk
+                    && _activeDecisionCallTier is not (JuliusDecisionCallTier.ReservedHighRisk or JuliusDecisionCallTier.FinalEvaluation))
+                {
+                    // Tier-1 preemption: a high-risk critical/ceiling transition cancels any slower
+                    // non-critical in-flight call (e.g. a 15s periodic LLM call) and takes the slot atomically.
+                    if (_activeDecisionCallCts is not null)
+                    {
+                        try
+                        {
+                            _activeDecisionCallCts.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+
+                        _activeDecisionCallCts = null;
+                    }
+
+                    _activeDecisionCallTier = triggerTier;
+                    reserved = true;
+                }
+            }
+
+            if (!reserved)
+            {
+                return false;
+            }
+        }
 
         List<double> updatedRecentCalls = JuliusScoringEngine.AppendAndPruneSlidingWindowCall(
             _juliusState.RecentDecisionCallElapsedSecs,
@@ -882,8 +1000,14 @@ internal sealed partial class SandboxDetectionPipeline
         return true;
     }
 
-    public void ReleaseReservedDecisionDispatchSlot() =>
-        Volatile.Write(ref _decisionCallInFlight, 0);
+    public void ReleaseReservedDecisionDispatchSlot()
+    {
+        lock (_decisionCallControlLock)
+        {
+            _activeDecisionCallCts = null;
+            _decisionCallInFlight = 0;
+        }
+    }
 
     /// <summary>
     /// Launches the background remote decision-model HTTP query for a dispatch slot already reserved
@@ -897,7 +1021,31 @@ internal sealed partial class SandboxDetectionPipeline
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(applyBackfillAsync);
 
+        if (plan.IsFinalEvaluation)
+        {
+            throw new InvalidOperationException("Final evaluation plans must execute via QueryReservedFinalDecisionAsync.");
+        }
+
         string? capturedOwnerSid = _ownerSid;
+        JuliusDecisionCallTier tier = JuliusScoringEngine.ClassifyTriggerTier(plan.TriggerReason);
+        var callCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lock (_decisionCallControlLock)
+        {
+            if (_activeDecisionCallCts is not null)
+            {
+                try
+                {
+                    _activeDecisionCallCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            _activeDecisionCallCts = callCts;
+            _activeDecisionCallTier = tier;
+        }
+
         _ = Task.Run(
             async () =>
             {
@@ -929,31 +1077,50 @@ internal sealed partial class SandboxDetectionPipeline
                                         ct)
                                     .ConfigureAwait(false);
                             },
-                            cancellationToken)
+                            callCts.Token)
                         .ConfigureAwait(false);
 
-                    if (answer is not null && !cancellationToken.IsCancellationRequested)
+                    if (answer is not null && !callCts.IsCancellationRequested)
                     {
+                        Interlocked.Exchange(ref _consecutiveDecisionFailures, 0);
+                        Volatile.Write(ref _decisionCircuitOpenUntilTimestamp, 0L);
+
                         await applyBackfillAsync(
                             plan.BootSeq,
                             plan.TargetSliceIndex,
                             plan.PreviousScoreBeforeTarget,
                             answer,
-                            cancellationToken).ConfigureAwait(false);
+                            callCts.Token).ConfigureAwait(false);
                     }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || callCts.IsCancellationRequested)
                 {
-                    // Expected during stop or shutdown.
+                    // Expected during stop, shutdown, or Tier-1 preemption.
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
+                    int failures = Interlocked.Increment(ref _consecutiveDecisionFailures);
+                    if (failures >= DecisionCircuitBreakerFailureThreshold)
+                    {
+                        long cooldownTicks = (long)(s_decisionCircuitBreakerCooldown.TotalSeconds * Stopwatch.Frequency);
+                        Volatile.Write(ref _decisionCircuitOpenUntilTimestamp, _timestampProvider() + cooldownTicks);
+                    }
+
                     string safeReason = DiagnosticRedactor.SanitizeModelErrorMessage(ex.Message, maxLength: 240);
                     LogAsyncDecisionModelFailed(_logger, _sandboxId, plan.TargetSliceIndex, safeReason);
                 }
                 finally
                 {
-                    Volatile.Write(ref _decisionCallInFlight, 0);
+                    lock (_decisionCallControlLock)
+                    {
+                        if (ReferenceEquals(_activeDecisionCallCts, callCts))
+                        {
+                            _activeDecisionCallCts = null;
+                            _decisionCallInFlight = 0;
+                        }
+                    }
+
+                    callCts.Dispose();
                 }
             },
             CancellationToken.None);
@@ -1034,13 +1201,29 @@ internal sealed partial class SandboxDetectionPipeline
         JuliusModelAnswer modelAnswer,
         bool isFinalEvaluationBackfill = false,
         int? preTargetLowestSafetyScore = null,
-        double? preTargetLowestElapsedSec = null)
+        double? preTargetLowestElapsedSec = null,
+        AsyncDecisionDispatchPlan? completedPlan = null)
     {
         ArgumentNullException.ThrowIfNull(modelAnswer);
 
-        if (bootSeq != _bootSeq || (_finalized && !isFinalEvaluationBackfill))
+        if (bootSeq != _bootSeq
+            || (_finalized && !isFinalEvaluationBackfill)
+            || (!isFinalEvaluationBackfill
+                && _juliusState.LastModelSliceIndex.HasValue
+                && targetSliceIndex < _juliusState.LastModelSliceIndex.Value))
         {
             return null;
+        }
+
+        if (completedPlan is not null)
+        {
+            _lastModelSessionFindingCount = Math.Max(_lastModelSessionFindingCount, completedPlan.SessionFindingCount);
+            _lastModelSessionProcessCount = Math.Max(_lastModelSessionProcessCount, completedPlan.SessionProcessCount);
+            _lastModelSessionFileMutationCount = Math.Max(_lastModelSessionFileMutationCount, completedPlan.SessionFileMutationCount);
+            _lastModelSessionPersistenceCount = Math.Max(_lastModelSessionPersistenceCount, completedPlan.SessionRegistryPersistenceCount);
+            _lastModelSessionNetworkCount = Math.Max(_lastModelSessionNetworkCount, completedPlan.SessionNetworkExternalCount);
+            _lastModelSessionApiSuspiciousCount = Math.Max(_lastModelSessionApiSuspiciousCount, completedPlan.SessionApiSuspiciousCount);
+            _lastModelSessionBlockedNetCount = Math.Max(_lastModelSessionBlockedNetCount, completedPlan.SessionBlockedNetworkCount);
         }
 
         var trailing = new List<JuliusBackfillSliceRecord>();
@@ -1433,7 +1616,8 @@ internal sealed partial class SandboxDetectionPipeline
                 evidenceSummaries: evidenceSnippets,
                 groupTitle: match.Hit.GroupTitle,
                 benignContext: match.CatalogEntry.BenignContext,
-                maliciousContext: match.CatalogEntry.MaliciousContext);
+                maliciousContext: match.CatalogEntry.MaliciousContext,
+                packId: match.CatalogEntry.PackId);
             updatedFindingsById[dto.FindingId] = dto;
 
             if (severity >= TelemetrySignalSeverity.Low)
@@ -1592,7 +1776,8 @@ internal sealed partial class SandboxDetectionPipeline
                     Title: direct.Title,
                     PrimaryTactic: isTamper ? "Defense Evasion" : "Command and Control",
                     RuleRole: "Observation",
-                    IsRedline: true);
+                    IsRedline: true,
+                    PackId: direct.PackId);
                 _pendingSliceFindings.Add(juliusInput);
                 _sessionJuliusFindings[merged.FindingId] = juliusInput with { Occurrences = merged.Occurrences };
             }
@@ -1783,6 +1968,12 @@ internal sealed partial class SandboxDetectionPipeline
             // Record bounded backfill metadata for async remote decision-model resolution.
             bool hadAnyAstaSusp = (finalState.PersistRisk + finalState.BurstRisk) > 0.0001
                 || finalState.HasSpecificOrApiOrHostSuspiciousHit;
+            bool sliceHadNewSuspiciousFinding = decision.HasNewSuspiciousFinding;
+            bool sliceHadSemanticMilestone = _pendingNewUntrustedOrLolBinProcesses > 0
+                || _pendingNewPersistenceWrites > 0
+                || _pendingNewScriptOrAmsiEvents > 0
+                || _pendingNewNonBrowserExternalEndpoints > 0
+                || _pendingNewBlockedNetworkEvents > 0;
             _backfillHistory.Add(new JuliusBackfillSliceRecord(
                 SliceIndex: sliceIndex,
                 DeterministicScore: decision.DeterministicScore,
@@ -1796,7 +1987,9 @@ internal sealed partial class SandboxDetectionPipeline
                 WorstClusterId: finalState.WorstClusterId,
                 HadStrongSpecificApiOrHost: finalState.HadStrongSpecificApiOrHost,
                 HadCriticalSpecificOrHost: finalState.HadCriticalSpecificOrHost,
-                NonQuietSliceCount: finalState.NonQuietSliceCount));
+                NonQuietSliceCount: finalState.NonQuietSliceCount,
+                HasNewSuspiciousFinding: sliceHadNewSuspiciousFinding,
+                HasSemanticMilestone: sliceHadSemanticMilestone));
             if (_backfillHistory.Count > MaxRetainedBackfillSlices)
             {
                 _backfillHistory.RemoveRange(0, _backfillHistory.Count - MaxRetainedBackfillSlices);
@@ -1817,6 +2010,7 @@ internal sealed partial class SandboxDetectionPipeline
                 JuliusUntrustedContextDigest? untrustedContext = strictRedaction
                     ? null
                     : BuildZone2UntrustedContextDigest(finalState.WorstClusterId);
+                int currentRuleCount = _sessionJuliusFindings.Count;
                 JuliusSliceInput promptInput = sliceInput with
                 {
                     ProcessCount = _sessionProcessCount,
@@ -1828,6 +2022,13 @@ internal sealed partial class SandboxDetectionPipeline
                     SignalHighCriticalCount = _sessionSignalHighCriticalCount,
                     UntrustedContext = untrustedContext,
                     StrictRedaction = strictRedaction,
+                    DeltaNewRulesSinceLastModel = Math.Max(0, currentRuleCount - _lastModelSessionFindingCount),
+                    DeltaProcSinceLastModel = Math.Max(0, _sessionProcessCount - _lastModelSessionProcessCount),
+                    DeltaFileSinceLastModel = Math.Max(0, _sessionFileMutationCount - _lastModelSessionFileMutationCount),
+                    DeltaPersistSinceLastModel = Math.Max(0, _sessionRegistryPersistenceCount - _lastModelSessionPersistenceCount),
+                    DeltaNetSinceLastModel = Math.Max(0, _sessionNetworkExternalCount - _lastModelSessionNetworkCount),
+                    DeltaApiSuspSinceLastModel = Math.Max(0, _sessionApiSuspiciousCount - _lastModelSessionApiSuspiciousCount),
+                    DeltaBlockedNetSinceLastModel = Math.Max(0, _sessionBlockedNetworkCount - _lastModelSessionBlockedNetCount),
                 };
                 string prompt = JuliusScoringEngine.BuildDecisionInputV2(
                     finalState,
@@ -1841,7 +2042,14 @@ internal sealed partial class SandboxDetectionPipeline
                     ZeroGuestStringPrompt: prompt,
                     TriggerReason: decision.ModelTriggerReason,
                     IsFinalEvaluation: isFinalEvaluation,
-                    TriggeredFirstCriticalBypass: triggeredFirstCriticalBypass);
+                    TriggeredFirstCriticalBypass: triggeredFirstCriticalBypass,
+                    SessionFindingCount: currentRuleCount,
+                    SessionProcessCount: _sessionProcessCount,
+                    SessionFileMutationCount: _sessionFileMutationCount,
+                    SessionRegistryPersistenceCount: _sessionRegistryPersistenceCount,
+                    SessionNetworkExternalCount: _sessionNetworkExternalCount,
+                    SessionApiSuspiciousCount: _sessionApiSuspiciousCount,
+                    SessionBlockedNetworkCount: _sessionBlockedNetworkCount);
             }
 
             _adapter.ResetSliceCoincidenceBudget();
@@ -1866,6 +2074,8 @@ internal sealed partial class SandboxDetectionPipeline
             }
         }
 
+        IReadOnlyList<StaticProfileDbRecord>? dirtyStaticProfiles = BuildDirtyStaticProfiles(batchTimestampUtc);
+
         return new DetectionBatchOutput(
             BootSeq: _bootSeq,
             DirtyProcessMarkers: dirtyMarkers,
@@ -1875,7 +2085,8 @@ internal sealed partial class SandboxDetectionPipeline
             ProcessRollups: rollupRecords,
             HasCoverageGap: _pendingIsPartial || evalResult.AnyPartial || evalResult.BudgetShed,
             CoverageGapReason: _pendingGapReason,
-            AsyncDecisionPlan: asyncPlan);
+            AsyncDecisionPlan: asyncPlan,
+            StaticProfiles: dirtyStaticProfiles);
     }
 
     private void UpdatePendingCountersFromGuestBatch(GuestTelemetryBatch batch)
@@ -1897,18 +2108,23 @@ internal sealed partial class SandboxDetectionPipeline
                     _pendingNewNonBrowserProcesses++;
                 }
 
-                bool isUntrustedOrLolBin = TrustDampingPolicy.IsLolBin(imgName)
+                // Separate bare Unsigned process launches (wait for 5.0s baseline) from high-risk
+                // LOLBin / MixedTrust / tampered / revoked / untrusted-root launches (1.5s milestone).
+                bool isHighRiskActor = TrustDampingPolicy.IsLolBin(imgName)
                     || (trust is not null
                         && (trust.IsLolBin
                             || trust.IsMixedTrustLineage
                             || trust.Anomalies != HostAuthenticodeAnomalies.None
-                            || trust.TrustTier is ImageSignatureTrustTier.Unsigned
-                                or ImageSignatureTrustTier.UntrustedRoot
+                            || trust.TrustTier is ImageSignatureTrustTier.UntrustedRoot
                                 or ImageSignatureTrustTier.Tampered
                                 or ImageSignatureTrustTier.Revoked));
-                if (isUntrustedOrLolBin)
+                if (isHighRiskActor)
                 {
                     _pendingNewUntrustedOrLolBinProcesses++;
+                }
+                else if (trust is { TrustTier: ImageSignatureTrustTier.Unsigned })
+                {
+                    _pendingNewUnsignedOnlyProcesses++;
                 }
             }
         }
@@ -2050,9 +2266,11 @@ internal sealed partial class SandboxDetectionPipeline
         IReadOnlyList<string>? evidenceSummaries = null,
         string? groupTitle = null,
         string? benignContext = null,
-        string? maliciousContext = null)
+        string? maliciousContext = null,
+        string? packId = null)
     {
         DateTimeOffset normalizedTs = timestampUtc == default ? DateTimeOffset.UtcNow : timestampUtc.ToUniversalTime();
+        string resolvedPackId = SandboxTelemetryDatabase.ResolveCanonicalPackIdForDto(ruleId, layer, packId);
         if (_sessionFindings.TryGetValue(findingId, out DetectionFindingDto? existing))
         {
             bool promotePresentation = severity >= existing.Severity;
@@ -2074,6 +2292,7 @@ internal sealed partial class SandboxDetectionPipeline
                 GroupTitle = !string.IsNullOrWhiteSpace(groupTitle) ? groupTitle : existing.GroupTitle,
                 BenignContext = !string.IsNullOrWhiteSpace(benignContext) ? benignContext : existing.BenignContext,
                 MaliciousContext = !string.IsNullOrWhiteSpace(maliciousContext) ? maliciousContext : existing.MaliciousContext,
+                PackId = promotePresentation ? resolvedPackId : (existing.PackId ?? resolvedPackId),
             };
             _sessionFindings[findingId] = updated;
             return updated;
@@ -2103,7 +2322,8 @@ internal sealed partial class SandboxDetectionPipeline
             EvidenceSummaries: boundedEvidence,
             GroupTitle: groupTitle,
             BenignContext: benignContext,
-            MaliciousContext: maliciousContext);
+            MaliciousContext: maliciousContext,
+            PackId: resolvedPackId);
         if (_sessionFindings.Count >= MaxSessionFindings)
         {
             EvictLowestPrioritySessionFinding();
@@ -2206,7 +2426,8 @@ internal sealed partial class SandboxDetectionPipeline
             LastUtc: ts,
             LeadActor: null,
             LeadPid: 0,
-            IsStrong: true);
+            IsStrong: true,
+            PackId: BuiltInRulePackRegistry.HostIntegrityPackId);
     }
 
     private void TrackBenignFeatures(RuleCatalogEntry entry)
@@ -2289,6 +2510,7 @@ internal sealed partial class SandboxDetectionPipeline
         _pendingApiSuspiciousCount = 0;
         _pendingSignalHighCriticalCount = 0;
         _pendingNewUntrustedOrLolBinProcesses = 0;
+        _pendingNewUnsignedOnlyProcesses = 0;
         _pendingNewNonBrowserProcesses = 0;
         _pendingNewExecutableDrops = 0;
         _pendingNewPersistenceWrites = 0;
@@ -2320,6 +2542,7 @@ internal sealed partial class SandboxDetectionPipeline
 
     private bool HasPendingSemanticDeltaActivity() =>
         _pendingNewUntrustedOrLolBinProcesses > 0
+        || _pendingNewUnsignedOnlyProcesses > 0
         || _pendingNewNonBrowserProcesses > 0
         || _pendingNewExecutableDrops > 0
         || _pendingNewPersistenceWrites > 0
@@ -2397,7 +2620,8 @@ internal sealed partial class SandboxDetectionPipeline
             NewApiSuspiciousEvents: _pendingNewApiSuspiciousEvents,
             NewNonCacheFileMutations: _pendingNewNonCacheFileMutations,
             NewFindingOccurrences: _pendingNewFindingOccurrences,
-            HostEgressBytesInLast60s: PruneAndComputeHcnEgressRolling60s(nowUtc));
+            HostEgressBytesInLast60s: PruneAndComputeHcnEgressRolling60s(nowUtc),
+            NewUnsignedOnlyProcesses: _pendingNewUnsignedOnlyProcesses);
 
     private void TrackWorkloadLifetime(TelemetryProcessRecord proc)
     {
@@ -3068,6 +3292,47 @@ internal sealed partial class SandboxDetectionPipeline
 
                 break;
             }
+
+            case "api.call":
+            {
+                if (f.TryGetValue("api", out string? apiName) && !string.IsNullOrWhiteSpace(apiName))
+                {
+                    string? trustTok = f.GetValueOrDefault("trust");
+                    bool isUnbacked = string.Equals(trustTok, "other", StringComparison.Ordinal);
+                    bool isSystem = string.Equals(trustTok, "system", StringComparison.Ordinal);
+                    bool isRemote = f.TryGetValue("isRemote", out string? remTok)
+                        && string.Equals(remTok, "true", StringComparison.Ordinal);
+                    bool hasSuspiciousTag = f.TryGetValue("tag", out string? tagTok)
+                        && !string.IsNullOrWhiteSpace(tagTok);
+                    if (isUnbacked || hasSuspiciousTag || (isRemote && !isSystem))
+                    {
+                        string snippet = FormatRedactedEventSnippet(ev);
+                        if (snippet.Length > 0)
+                        {
+                            string entry = isUnbacked
+                                ? $"[unbacked] {snippet}"
+                                : (hasSuspiciousTag ? $"[{tagTok}] {snippet}" : snippet);
+                            AddBoundedUniqueZone2Item(_zone2SuspiciousApiCalls, entry, maxChars: 136);
+                        }
+                    }
+                }
+
+                break;
+            }
+
+            case "api.signal":
+            {
+                if (f.TryGetValue("api", out string? sigCode) && !string.IsNullOrWhiteSpace(sigCode))
+                {
+                    string cat = f.GetValueOrDefault("category") ?? string.Empty;
+                    string entry = cat.Length > 0
+                        ? $"sig:{sigCode} ({cat})"
+                        : $"sig:{sigCode}";
+                    AddBoundedUniqueZone2Item(_zone2SuspiciousApiCalls, entry, maxChars: 120);
+                }
+
+                break;
+            }
         }
     }
 
@@ -3352,7 +3617,8 @@ internal sealed partial class SandboxDetectionPipeline
             && _zone2NetworkEndpoints.Count == 0
             && _zone2NotableFiles.Count == 0
             && _zone2PersistenceWrites.Count == 0
-            && _zone2ScriptTokens.Count == 0)
+            && _zone2ScriptTokens.Count == 0
+            && _zone2SuspiciousApiCalls.Count == 0)
         {
             return null;
         }
@@ -3363,7 +3629,8 @@ internal sealed partial class SandboxDetectionPipeline
             NetworkEndpoints: _zone2NetworkEndpoints.Count > 0 ? [.. _zone2NetworkEndpoints] : null,
             NotableFiles: _zone2NotableFiles.Count > 0 ? [.. _zone2NotableFiles] : null,
             PersistenceWrites: _zone2PersistenceWrites.Count > 0 ? [.. _zone2PersistenceWrites] : null,
-            ScriptTokens: _zone2ScriptTokens.Count > 0 ? [.. _zone2ScriptTokens] : null);
+            ScriptTokens: _zone2ScriptTokens.Count > 0 ? [.. _zone2ScriptTokens] : null,
+            SuspiciousApiCalls: _zone2SuspiciousApiCalls.Count > 0 ? [.. _zone2SuspiciousApiCalls] : null);
     }
 
     private static bool IsBrowserOrTempCachePath(string? path)
@@ -3541,6 +3808,7 @@ internal sealed partial class SandboxDetectionPipeline
             ? entry.HardCeilingCap
             : null;
         bool isRedline = coreLayer != CoreAstaRuleLayer.Custom && (entry?.IsRedline ?? false);
+        string resolvedPackId = SandboxTelemetryDatabase.ResolveCanonicalPackIdForDto(ruleId, coreLayer, entry?.PackId);
 
         return new JuliusFindingInput(
             RuleId: ruleId,
@@ -3564,7 +3832,8 @@ internal sealed partial class SandboxDetectionPipeline
             PrimaryTactic: primaryTactic,
             RuleRole: ruleRole,
             IsRedline: isRedline,
-            HardCeilingCap: hardCeilingCap);
+            HardCeilingCap: hardCeilingCap,
+            PackId: resolvedPackId);
     }
 
     private static JuliusFindingInput ConvertFindingDtoToJuliusInput(DetectionFindingDto dto)

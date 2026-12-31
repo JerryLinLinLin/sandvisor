@@ -177,7 +177,7 @@
                              Text="{Binding PidText}"
                              TextTrimming="CharacterEllipsis"
                              VerticalAlignment="Center" />
-                  <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto"
+                  <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto,Auto"
                         ClipToBounds="True"
                         VerticalAlignment="Stretch">
                     <appControls:ProcessTreeGuideControl Grid.Column="0"
@@ -231,10 +231,10 @@
 
                     <TextBlock Grid.Column="4"
                                Text="{Binding ImageName}"
-                               MinWidth="96"
                                FontSize="13"
                                FontWeight="Medium"
                                TextTrimming="CharacterEllipsis"
+                               HorizontalAlignment="Left"
                                VerticalAlignment="Center" />
 
                     <Border Grid.Column="5"
@@ -252,45 +252,67 @@
 
                     <Border Grid.Column="6"
                             Classes="ProvenanceBadge"
+                            Classes.Info="{Binding IsSignatureTrusted}"
+                            Classes.Danger="{Binding IsSignatureDanger}"
+                            Classes.Warn="{Binding IsSignatureWarn}"
+                            Margin="6,0,0,0"
+                            MaxWidth="92"
+                            VerticalAlignment="Center"
+                            IsVisible="{Binding HasSignatureBadge}"
+                            ToolTip.Tip="{Binding SignatureBadgeTooltip}">
+                      <TextBlock Text="{Binding SignatureBadgeLabel}"
+                                 FontSize="10.5"
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis" />
+                    </Border>
+
+                    <Border Grid.Column="7"
+                            Classes="ProvenanceBadge"
                             Classes.Danger="{Binding IsProvenanceDanger}"
                             Classes.Warn="{Binding IsProvenanceWarn}"
                             Classes.Info="{Binding IsProvenanceInfo}"
                             Margin="6,0,0,0"
+                            MaxWidth="92"
                             VerticalAlignment="Center"
                             IsVisible="{Binding HasProvenance}"
                             ToolTip.Tip="{Binding ProvenanceTooltip}">
                       <TextBlock Text="{Binding ProvenanceLabel}"
                                  FontSize="10.5"
-                                 FontWeight="Medium" />
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis" />
                     </Border>
 
-                    <Border Grid.Column="7"
+                    <Border Grid.Column="8"
                             Classes="ProvenanceBadge"
                             Classes.Danger="{Binding SignalBadge1.IsDanger, FallbackValue=False}"
                             Classes.Warn="{Binding SignalBadge1.IsWarn, FallbackValue=False}"
                             Margin="5,0,0,0"
+                            MaxWidth="96"
                             VerticalAlignment="Center"
                             IsVisible="{Binding HasSignalBadge1}"
                             ToolTip.Tip="{Binding SignalBadge1.Tooltip, FallbackValue=''}">
                       <TextBlock Text="{Binding SignalBadge1.Label, FallbackValue=''}"
                                  FontSize="10.5"
-                                 FontWeight="Medium" />
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis" />
                     </Border>
 
-                    <Border Grid.Column="8"
+                    <Border Grid.Column="9"
                             Classes="ProvenanceBadge"
                             Classes.Danger="{Binding SignalBadge2.IsDanger, FallbackValue=False}"
                             Classes.Warn="{Binding SignalBadge2.IsWarn, FallbackValue=False}"
                             Margin="4,0,0,0"
+                            MaxWidth="86"
                             VerticalAlignment="Center"
                             IsVisible="{Binding HasSignalBadge2}"
                             ToolTip.Tip="{Binding SignalBadge2.Tooltip, FallbackValue=''}">
                       <TextBlock Text="{Binding SignalBadge2.Label, FallbackValue=''}"
                                  FontSize="10.5"
-                                 FontWeight="Medium" />
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis" />
                     </Border>
 
-                    <Border Grid.Column="9"
+                    <Border Grid.Column="10"
                             Classes="TreeCountBadge"
                             Margin="4,0,0,0"
                             VerticalAlignment="Center"

@@ -85,6 +85,40 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
         _analysisBySandboxId[sandboxId] = analysis;
     }
 
+    private bool HasProcessDetectionOrAnomaly(string sandboxId, SandboxTelemetrySnapshot snap, TelemetryProcessRecord p)
+    {
+        if (p.StaticProfile is { } sp
+            && (sp.SignatureAnomalies & HostAuthenticodeAnomalyMasks.SecuritySignificantMaskValue) != 0u)
+        {
+            return true;
+        }
+
+        if (_analysisBySandboxId.TryGetValue(sandboxId, out DetectionAnalysisResponse? analysis)
+            && analysis.Findings is { Count: > 0 } findings)
+        {
+            int bootSeq = Math.Max(1, p.BootSeq);
+            for (int i = 0; i < findings.Count; i++)
+            {
+                DetectionFindingDto f = findings[i];
+                if (f.Severity > TelemetrySignalSeverity.Info
+                    && Math.Max(1, f.BootSeq) == bootSeq
+                    && f.LeadPid > 0
+                    && f.LeadPid == p.ProcessId)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return (snap.SecuritySignals ?? []).Any(s =>
+            s.Severity > TelemetrySignalSeverity.Info
+            && !string.Equals(s.SignalCode, "GoTlsCaptured", StringComparison.OrdinalIgnoreCase)
+            && ((p.ProcessStartKey != 0 && s.ProcessStartKey != 0 && s.ProcessStartKey == p.ProcessStartKey)
+                || ((p.ProcessStartKey == 0 || s.ProcessStartKey == 0) && s.ProcessId == p.ProcessId)));
+    }
+
     public void SetDetectionReport(string sandboxId, DetectionReportResponse report)
     {
         _reportBySandboxId[sandboxId] = report;
@@ -359,6 +393,8 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             IpcCommands.SaveUserAiPreferences => HandleSaveUserAiPreferences(request),
 
             IpcCommands.RunOfflineDiskScan => HandleRunOfflineDiskScan(request),
+
+            IpcCommands.EndSandboxAnalysis => HandleEndSandboxAnalysis(request),
 
             IpcCommands.ExtractArtifacts => new IpcResponse(
                 request.RequestId,
@@ -1198,6 +1234,52 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             if (req.FlaggedOnly)
             {
                 q = q.Where(static e => e.IsFlagged || e.CallerTrustTier >= 2);
+            }
+
+            if (req.FilterGroup?.Conditions is { Count: > 0 } conds)
+            {
+                bool isOr = req.FilterGroup.Logic == TelemetryFilterLogic.Or;
+                q = q.Where(e =>
+                {
+                    for (int i = 0; i < conds.Count; i++)
+                    {
+                        TelemetryFilterCondition c = conds[i];
+                        bool matched;
+                        if (string.Equals(c.Field, "Flagged", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool isFlagged = e.IsFlagged || e.CallerTrustTier >= 2;
+                            matched = EvaluateBoolEnumFilter(isFlagged, FilterBoolDomain.BooleanFlag, c.Operator, c.Value);
+                        }
+                        else if (string.Equals(c.Field, "Category", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string normCat = c.Value.Trim().ToLowerInvariant() switch
+                            {
+                                "memoryloader" or "memory_injection" or "memory & injection" => "memory",
+                                "cryptotls" or "crypto" => "crypto",
+                                "scriptcom" or "script" => "script",
+                                "evasion" or "system" => "system",
+                                string other => other,
+                            };
+                            matched = EvaluateTextFilter(e.Subcategory ?? string.Empty, c.Operator, normCat);
+                        }
+                        else
+                        {
+                            matched = c.Operator is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains;
+                        }
+
+                        if (isOr && matched)
+                        {
+                            return true;
+                        }
+
+                        if (!isOr && !matched)
+                        {
+                            return false;
+                        }
+                    }
+
+                    return !isOr;
+                });
             }
 
             if (!string.IsNullOrWhiteSpace(req.SearchText))
@@ -2112,7 +2194,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             UserAiPreferences: UserAiPreferences);
     }
 
-    private static TelemetryPageResponse ExecutePageQuery(SandboxTelemetrySnapshot snap, TelemetryPageQueryRequest query)
+    private TelemetryPageResponse ExecutePageQuery(SandboxTelemetrySnapshot snap, TelemetryPageQueryRequest query)
     {
         const int MaxPageSize = 500;
         int pageSize = Math.Clamp(query.PageSize <= 0 ? 50 : query.PageSize, 1, MaxPageSize);
@@ -2151,11 +2233,7 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
                         {
                             "Alive" => p.IsAlive,
                             "Exited" => !p.IsAlive,
-                            "WithSignals" => (snap.SecuritySignals ?? []).Any(s =>
-                                s.Severity > TelemetrySignalSeverity.Info
-                                && !string.Equals(s.SignalCode, "GoTlsCaptured", StringComparison.OrdinalIgnoreCase)
-                                && ((p.ProcessStartKey != 0 && s.ProcessStartKey != 0 && s.ProcessStartKey == p.ProcessStartKey)
-                                    || ((p.ProcessStartKey == 0 || s.ProcessStartKey == 0) && s.ProcessId == p.ProcessId))),
+                            "WithSignals" => HasProcessDetectionOrAnomaly(query.SandboxId, snap, p),
                             _ => true,
                         };
                         bool matchesQuery = string.IsNullOrEmpty(search)
@@ -2164,7 +2242,10 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
                             || p.ParentProcessId.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.OrdinalIgnoreCase)
                             || (p.CommandLine?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
                             || (p.ImagePath?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
-                        bool matchesGroup = EvaluateFilterGroup(p, query.FilterGroup, MatchesProcessCondition);
+                        bool matchesGroup = EvaluateFilterGroup(
+                            p,
+                            query.FilterGroup,
+                            (proc, field, op, val) => MatchesProcessCondition(query.SandboxId, snap, proc, field, op, val));
                         if (matchesFilter && matchesQuery && matchesGroup)
                         {
                             rows.Add((p, 0));
@@ -2732,7 +2813,13 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
         return !sawCondition || !isOr;
     }
 
-    private static bool MatchesProcessCondition(TelemetryProcessRecord p, string field, TelemetryFilterOperator op, string value)
+    private bool MatchesProcessCondition(
+        string sandboxId,
+        SandboxTelemetrySnapshot snap,
+        TelemetryProcessRecord p,
+        string field,
+        TelemetryFilterOperator op,
+        string value)
     {
         return field.ToLowerInvariant() switch
         {
@@ -2743,8 +2830,26 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             "commandline" => EvaluateTextFilter(p.CommandLine, op, value),
             "status" => EvaluateBoolEnumFilter(p.IsAlive, FilterBoolDomain.ProcessStatus, op, value),
             "method" or "creationmethod" => EvaluateTextFilter(p.CreationMethod, op, value),
+            "detections" => MatchesProcessDetectionsCondition(sandboxId, snap, p, op, value),
             _ => false,
         };
+    }
+
+    private bool MatchesProcessDetectionsCondition(
+        string sandboxId,
+        SandboxTelemetrySnapshot snap,
+        TelemetryProcessRecord p,
+        TelemetryFilterOperator op,
+        string value)
+    {
+        string norm = value.Trim().ToLowerInvariant();
+        bool want = norm is not ("none" or "false" or "0" or "no");
+        if (op == TelemetryFilterOperator.NotEquals)
+        {
+            want = !want;
+        }
+
+        return HasProcessDetectionOrAnomaly(sandboxId, snap, p) == want;
     }
 
     private static bool MatchesArtifactCondition(TelemetryArtifactRecord a, string field, TelemetryFilterOperator op, string value)
@@ -3426,6 +3531,77 @@ internal sealed class RecordingBackendClient : ISandvisorBackendClient
             Success: true,
             Telemetry: updated,
             TelemetrySummary: BuildSummary(updated));
+    }
+
+    private IpcResponse HandleEndSandboxAnalysis(IpcRequest request)
+    {
+        string sandboxId = request.SandboxId ?? string.Empty;
+        _running.RemoveAll(r => string.Equals(r.SandboxId, sandboxId, StringComparison.OrdinalIgnoreCase));
+
+        SandboxProfile? profile = _state.Sandboxes.FirstOrDefault(
+            s => string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase));
+        bool isEphemeral = profile?.LifecycleMode == LifecycleMode.Ephemeral;
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        SandboxTelemetrySnapshot baseSnapshot = ResolveSnapshot(sandboxId);
+        long nextSeq = baseSnapshot.LastSequence + 1;
+        const string droppedPath = @"C:\Users\admin\AppData\Roaming\OfflineDrop\dropped_agent.bin";
+        List<TelemetryArtifactRecord> offlineArtifacts =
+        [
+            .. (baseSnapshot.OfflineArtifacts ?? []),
+            new TelemetryArtifactRecord(
+                ItemKey: $"artifact:{droppedPath.ToUpperInvariant()}",
+                FileName: "dropped_agent.bin",
+                NormalizedPath: droppedPath,
+                InitialAction: "Created",
+                FirstSequence: 0,
+                LatestSequence: 0,
+                LastWriteUtc: now,
+                SizeBytes: 65536,
+                Sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                ProcessName: null,
+                ProcessId: 0,
+                CanExtract: true,
+                Source: TelemetrySource.DiskDiff,
+                IsFromDiskScan: true),
+        ];
+
+        SandboxTelemetrySnapshot updated = baseSnapshot with
+        {
+            IsRunning = false,
+            CanOfflineScan = !isEphemeral,
+            HasOfflineScan = true,
+            LastOfflineScanUtc = now,
+            OfflineArtifacts = offlineArtifacts,
+            LastSequence = nextSeq,
+        };
+        _telemetryBySandboxId[sandboxId] = updated;
+        if (isEphemeral)
+        {
+            _state = _state with
+            {
+                Sandboxes = _state.Sandboxes
+                    .Where(s => !string.Equals(s.Id, sandboxId, StringComparison.OrdinalIgnoreCase))
+                    .ToList(),
+            };
+        }
+
+        TelemetrySummaryResponse summary = BuildSummary(updated);
+        if (isEphemeral)
+        {
+            summary = summary with
+            {
+                IsArchived = true,
+                ArchivedAtUtc = now,
+                CanOfflineScan = false,
+            };
+        }
+
+        return new IpcResponse(
+            request.RequestId,
+            Success: true,
+            Telemetry: updated,
+            TelemetrySummary: summary);
     }
 
     private IpcResponse HandleBuildBaseImage(IpcRequest request)

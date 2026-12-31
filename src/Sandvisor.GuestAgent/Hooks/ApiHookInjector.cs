@@ -44,12 +44,14 @@ internal sealed unsafe class HookedProcessSession : IDisposable
         SafeKernelHandle dataReadyEventHandle,
         SafeKernelHandle injectAckEventHandle,
         SafeMappedSectionViewHandle controlViewHandle,
-        SafeMappedSectionViewHandle dataViewHandle)
+        SafeMappedSectionViewHandle dataViewHandle,
+        string? imageName = null)
     {
         Pid = pid;
         IsWow64 = isWow64;
         ProcessStartKey = processStartKey;
         RingCapacity = ringCapacity;
+        ImageName = string.IsNullOrWhiteSpace(imageName) ? null : imageName;
 
         _processHandle = processHandle;
         _controlSectionHandle = controlSectionHandle;
@@ -68,6 +70,8 @@ internal sealed unsafe class HookedProcessSession : IDisposable
     public bool IsWow64 { get; }
 
     public ulong ProcessStartKey { get; set; }
+
+    public string? ImageName { get; }
 
     public uint RingCapacity { get; }
 
@@ -707,6 +711,9 @@ internal sealed unsafe class ApiHookInjector
                 }
             }
 
+            string? sessionImageName = !string.IsNullOrWhiteSpace(targetImagePath)
+                ? Path.GetFileName(targetImagePath)
+                : null;
             var session = new HookedProcessSession(
                 pid,
                 isWow64,
@@ -718,7 +725,8 @@ internal sealed unsafe class ApiHookInjector
                 readyEvtHandle,
                 ackEvtHandle,
                 ctrlView,
-                dataRoView);
+                dataRoView,
+                sessionImageName);
 
             transferredOwnership = true;
 
@@ -982,6 +990,65 @@ internal sealed unsafe class ApiHookInjector
             sizeof(uint),
             out nuint bytesRead32);
         return read32 >= 0 && bytesRead32 == sizeof(uint) && ldr32 != 0u;
+    }
+
+    /// <summary>
+    /// Fail-closed counterpart to <see cref="IsTargetProcessLoaderInitialized"/> for Early-Bird APC
+    /// handoff validation: returns <see langword="true"/> ONLY when PEB64 (and PEB32 for WoW64)
+    /// are successfully read and their <c>Ldr</c> pointers are confirmed null. Any query/read error
+    /// fails closed (<see langword="false"/>).
+    /// </summary>
+    internal static bool IsTargetProcessLoaderConfirmedUninitialized(nint processHandle, bool isWow64)
+    {
+        HookNative.ProcessBasicInformation pbi = default;
+        int pbiStatus = HookNative.NtQueryInformationProcess(
+            processHandle,
+            HookNative.ProcessBasicInformationClass,
+            &pbi,
+            (uint)sizeof(HookNative.ProcessBasicInformation),
+            out _);
+        if (pbiStatus < 0 || pbi.PebBaseAddress == nint.Zero)
+        {
+            return false;
+        }
+
+        ulong ldr64 = 0ul;
+        int read64 = HookNative.NtReadVirtualMemory(
+            processHandle,
+            pbi.PebBaseAddress + 0x18,
+            &ldr64,
+            sizeof(ulong),
+            out nuint bytesRead64);
+        if (read64 < 0 || bytesRead64 != sizeof(ulong) || ldr64 != 0ul)
+        {
+            return false;
+        }
+
+        if (!isWow64)
+        {
+            return true;
+        }
+
+        nint peb32 = nint.Zero;
+        int wowStatus = HookNative.NtQueryInformationProcess(
+            processHandle,
+            HookNative.ProcessWow64InformationClass,
+            &peb32,
+            (uint)sizeof(nint),
+            out _);
+        if (wowStatus < 0 || peb32 == nint.Zero)
+        {
+            return false;
+        }
+
+        uint ldr32 = 0u;
+        int read32 = HookNative.NtReadVirtualMemory(
+            processHandle,
+            peb32 + 0x0C,
+            &ldr32,
+            sizeof(uint),
+            out nuint bytesRead32);
+        return read32 >= 0 && bytesRead32 == sizeof(uint) && ldr32 == 0u;
     }
 
     private static bool ResolveTargetNtdllExports(

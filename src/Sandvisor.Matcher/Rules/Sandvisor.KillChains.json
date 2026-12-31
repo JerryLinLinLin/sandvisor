@@ -3601,17 +3601,47 @@
       "maliciousContext": "Confirmed loader and fileless execution kill chains combining evasion primitives with remote memory writes, hollowing, PoolParty, or remote thread execution.",
       "sequence": [
         {
-          "event": "api.call",
-          "where": {
-            "api": [
-              "NtSetContextThread",
-              "RtlAddVectoredExceptionHandler"
-            ],
-            "trust": [
-              "app",
-              "other"
-            ]
-          }
+          "anyOf": [
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "NtSetContextThread",
+                  "RtlWow64SetThreadContext"
+                ],
+                "tag": "hwbp_dr_set",
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": "RtlAddVectoredExceptionHandler",
+                "tag": "veh_unbacked_handler",
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            },
+            {
+              "event": "api.call",
+              "where": {
+                "api": [
+                  "NtSetContextThread",
+                  "RtlWow64SetThreadContext"
+                ],
+                "isRemote": "true",
+                "trust": [
+                  "app",
+                  "other"
+                ]
+              }
+            }
+          ]
         },
         {
           "anyOf": [
@@ -3620,8 +3650,8 @@
               "where": {
                 "api": [
                   "AmsiTampered",
-                  "EtwTampered",
-                  "HardwareBreakpointTamper"
+                  "EtwEventWritePatched",
+                  "HookTamperedOrUnhooked"
                 ]
               }
             },

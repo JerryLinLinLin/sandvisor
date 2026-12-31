@@ -2,6 +2,7 @@ using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Sandvisor.App.Localization;
@@ -16,7 +17,7 @@ public sealed partial class InspectorEventsView : UserControl
     private readonly EntranceTransitionRunner _subTabTransitionRunner = new();
     private readonly ContextMenuSession _contextMenuSession;
     private InspectorViewModel? _wiredViewModel;
-    private bool _suppressSubTabAnimationThisTurn;
+    private bool _wasPromotedEventsTabActive;
 
     public InspectorEventsView()
     {
@@ -30,6 +31,23 @@ public sealed partial class InspectorEventsView : UserControl
         NetworkTableHost.ContextRequested += OnEventsListContextRequested;
         ApiTableHost.ContextRequested += OnEventsListContextRequested;
         SignalTableHost.ContextRequested += OnEventsListContextRequested;
+
+        ProcessTableHost.AddHandler(InputElement.PointerPressedEvent, OnTablePointerPressedTunnel, RoutingStrategies.Tunnel);
+        FileTableHost.AddHandler(InputElement.PointerPressedEvent, OnTablePointerPressedTunnel, RoutingStrategies.Tunnel);
+        RegistryTableHost.AddHandler(InputElement.PointerPressedEvent, OnTablePointerPressedTunnel, RoutingStrategies.Tunnel);
+        NetworkTableHost.AddHandler(InputElement.PointerPressedEvent, OnTablePointerPressedTunnel, RoutingStrategies.Tunnel);
+        ApiTableHost.AddHandler(InputElement.PointerPressedEvent, OnTablePointerPressedTunnel, RoutingStrategies.Tunnel);
+        SignalTableHost.AddHandler(InputElement.PointerPressedEvent, OnTablePointerPressedTunnel, RoutingStrategies.Tunnel);
+    }
+
+    private static void OnTablePointerPressedTunnel(object? sender, PointerPressedEventArgs e)
+    {
+        if (e.GetCurrentPoint(null).Properties.IsRightButtonPressed)
+        {
+            // Prevent Avalonia ListBox from selecting the row on right-click (which would open
+            // the workspace-dimming floating detail sheet behind the context menu).
+            e.Handled = true;
+        }
     }
 
     public void ScrollToRow(TelemetryPageTab tab, int rowIndexOnPage)
@@ -75,11 +93,16 @@ public sealed partial class InspectorEventsView : UserControl
         if (DataContext is InspectorViewModel vm)
         {
             _wiredViewModel = vm;
+            _wasPromotedEventsTabActive = vm.IsPromotedEventsTabActive;
             vm.PropertyChanged += OnViewModelPropertyChanged;
-            _ = EnsureHostMounted(MapSubTab(vm.SelectedEventsSubTab));
+            if (vm.ActiveTableTab is TelemetryPageTab tableTab && tableTab != TelemetryPageTab.Artifacts)
+            {
+                _ = EnsureHostMounted(tableTab);
+            }
         }
         else
         {
+            _wasPromotedEventsTabActive = false;
             ReleaseHostedTables();
         }
     }
@@ -102,25 +125,23 @@ public sealed partial class InspectorEventsView : UserControl
 
         if (e.PropertyName == nameof(InspectorViewModel.SelectedTab))
         {
-            if (vm.IsTabEvents)
+            bool wasPromoted = _wasPromotedEventsTabActive;
+            bool isPromoted = vm.IsPromotedEventsTabActive;
+            _wasPromotedEventsTabActive = isPromoted;
+
+            if (isPromoted && vm.ActiveTableTab is TelemetryPageTab tableTab)
             {
-                _ = EnsureHostMounted(MapSubTab(vm.SelectedEventsSubTab));
-                SuppressSubTabAnimationForCurrentTurn();
+                ContentControl? host = EnsureHostMounted(tableTab);
+                if (host is not null
+                    && IsEffectivelyVisible
+                    && wasPromoted)
+                {
+                    _subTabTransitionRunner.Run(host, EntranceTransitionKind.SubTabFade, () => vm.IsAnimationEnabled);
+                }
             }
             else
             {
                 _subTabTransitionRunner.Cancel();
-            }
-        }
-        else if (e.PropertyName == nameof(InspectorViewModel.SelectedEventsSubTab))
-        {
-            ContentControl? host = EnsureHostMounted(MapSubTab(vm.SelectedEventsSubTab));
-            if (host is not null
-                && vm.IsTabEvents
-                && IsEffectivelyVisible
-                && !_suppressSubTabAnimationThisTurn)
-            {
-                _subTabTransitionRunner.Run(host, EntranceTransitionKind.SubTabFade, () => vm.IsAnimationEnabled);
             }
         }
     }
@@ -139,7 +160,8 @@ public sealed partial class InspectorEventsView : UserControl
             return;
         }
 
-        listBox.SelectedItem = rowContainer.DataContext;
+        // Do not mutate listBox.SelectedItem on right-click; mutating selection opens the
+        // workspace-dimming floating detail overlay behind the open context menu.
 
         var items = new List<object>(6);
         switch (rowContainer.DataContext)
@@ -294,6 +316,40 @@ public sealed partial class InspectorEventsView : UserControl
                 break;
             }
 
+            case InspectorDetectionListRow detRow:
+            {
+                if (detRow.Finding is { } finding)
+                {
+                    string copyText = detRow.IsFindingChildEvidence
+                        ? detRow.PrimaryText
+                        : (!string.IsNullOrWhiteSpace(finding.Detail) ? finding.Detail : finding.Title);
+                    items.Add(ContextMenuFactory.CreateItem(
+                        Loc.Instance.InspectorMenuCopySummary,
+                        IconKind.Copy,
+                        () => _ = vm.CopyTextWithToastAsync(copyText, finding.Title),
+                        isEnabled: !string.IsNullOrWhiteSpace(copyText)));
+
+                    if (finding.LeadPid > 0)
+                    {
+                        ContextMenuFactory.AddSeparatorIfNeeded(items);
+                        items.Add(ContextMenuFactory.CreateItem(
+                            Loc.Instance.InspectorMenuFilterByProcess,
+                            IconKind.Filter,
+                            () => vm.ScopeEventsToProcess(
+                                TelemetryPageTab.SecuritySignals,
+                                finding.LeadPid,
+                                0UL,
+                                finding.LeadActor)));
+                    }
+                }
+                else
+                {
+                    return;
+                }
+
+                break;
+            }
+
             case InspectorSignalRow sigRow:
             {
                 items.Add(ContextMenuFactory.CreateItem(
@@ -323,19 +379,6 @@ public sealed partial class InspectorEventsView : UserControl
         }
 
         _contextMenuSession.Show(rowContainer, e, items);
-    }
-
-    private void SuppressSubTabAnimationForCurrentTurn()
-    {
-        if (_suppressSubTabAnimationThisTurn)
-        {
-            return;
-        }
-
-        _suppressSubTabAnimationThisTurn = true;
-        Dispatcher.UIThread.Post(
-            () => _suppressSubTabAnimationThisTurn = false,
-            DispatcherPriority.Loaded);
     }
 
     private ContentControl? EnsureHostMounted(TelemetryPageTab tab)
@@ -377,17 +420,6 @@ public sealed partial class InspectorEventsView : UserControl
         TelemetryPageTab.Api => ApiTableHost,
         TelemetryPageTab.SecuritySignals => SignalTableHost,
         _ => null,
-    };
-
-    private static TelemetryPageTab MapSubTab(InspectorEventsSubTab subTab) => subTab switch
-    {
-        InspectorEventsSubTab.Processes => TelemetryPageTab.ProcessTree,
-        InspectorEventsSubTab.Files => TelemetryPageTab.Files,
-        InspectorEventsSubTab.Registry => TelemetryPageTab.Registry,
-        InspectorEventsSubTab.Network => TelemetryPageTab.Network,
-        InspectorEventsSubTab.Api => TelemetryPageTab.Api,
-        InspectorEventsSubTab.Signals => TelemetryPageTab.SecuritySignals,
-        _ => TelemetryPageTab.ProcessTree,
     };
 
     private static void ReleaseHost(ContentControl host)

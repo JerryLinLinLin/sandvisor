@@ -8,6 +8,8 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
+using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.ViewModels;
 
@@ -20,6 +22,19 @@ public sealed partial class InspectorViewModel
     private CancellationTokenSource? _analysisQueryCts;
     private readonly Dictionary<string, DetectionFindingDto> _analysisFindingsByRuleId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DetectionFindingDto> _analysisFindingsById = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<int, List<DetectionFindingDto>> _analysisFindingsByLeadPid = [];
+    private readonly Dictionary<string, List<DetectionFindingDto>> _analysisFindingsByLeadActor = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static readonly string[] CanonicalRulePackOrder =
+    [
+        "kill-chains",
+        "api-hooks",
+        "host-integrity",
+        "threat-behaviors",
+        "windows-baseline",
+        "benign-profiles",
+        "custom",
+    ];
 
     [ObservableProperty]
     public partial IReadOnlyList<InspectorRadarAxisPoint> BenignRadarAxes { get; set; } = [];
@@ -351,6 +366,8 @@ public sealed partial class InspectorViewModel
 
         _analysisFindingsByRuleId.Clear();
         _analysisFindingsById.Clear();
+        _analysisFindingsByLeadPid.Clear();
+        _analysisFindingsByLeadActor.Clear();
         if (analysis.Findings is not null)
         {
             for (int i = 0; i < analysis.Findings.Count; i++)
@@ -358,6 +375,27 @@ public sealed partial class InspectorViewModel
                 DetectionFindingDto f = analysis.Findings[i];
                 _analysisFindingsById[f.FindingId] = f;
                 _analysisFindingsByRuleId.TryAdd(f.RuleId, f);
+                if (f.LeadPid > 0)
+                {
+                    if (!_analysisFindingsByLeadPid.TryGetValue(f.LeadPid, out List<DetectionFindingDto>? pidList))
+                    {
+                        pidList = [];
+                        _analysisFindingsByLeadPid[f.LeadPid] = pidList;
+                    }
+
+                    pidList.Add(f);
+                }
+                else if (!string.IsNullOrWhiteSpace(f.LeadActor))
+                {
+                    string actor = f.LeadActor.Trim();
+                    if (!_analysisFindingsByLeadActor.TryGetValue(actor, out List<DetectionFindingDto>? actorList))
+                    {
+                        actorList = [];
+                        _analysisFindingsByLeadActor[actor] = actorList;
+                    }
+
+                    actorList.Add(f);
+                }
             }
         }
 
@@ -382,6 +420,27 @@ public sealed partial class InspectorViewModel
         {
             RebuildReportFindingsFromAnalysis();
         }
+
+        // Sync Detection v4 findings across Process Tree, Graph, Events → Detections, and open Drawers.
+        if (_rawProcessPageItems.Count > 0)
+        {
+            _ = RebuildVisibleProcessTreeRows(SelectedDetail?.ItemKey ?? _highlightedRowKey);
+        }
+
+        if (_summary is not null)
+        {
+            if (SelectedTab == InspectorTab.Graph)
+            {
+                RebuildGraphModel();
+                _graphDirty = false;
+            }
+            else
+            {
+                _graphDirty = true;
+            }
+        }
+
+        RebuildDetectionListRows();
 
         if (SelectedDetail is not null)
         {
@@ -410,6 +469,10 @@ public sealed partial class InspectorViewModel
                         break;
                     }
                 }
+            }
+            else if (_selectedDetailSourceRecord is TelemetryProcessRecord openProc)
+            {
+                OpenProcessDetail(openProc, setGraphSelection: SelectedTab == InspectorTab.Graph);
             }
         }
     }
@@ -580,6 +643,8 @@ public sealed partial class InspectorViewModel
         _loadedAnalysisRevision = -1;
         _analysisFindingsByRuleId.Clear();
         _analysisFindingsById.Clear();
+        _analysisFindingsByLeadPid.Clear();
+        _analysisFindingsByLeadActor.Clear();
 
         RunOnUiThread(() =>
         {
@@ -633,6 +698,10 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(ShowAnalysisLegacyUnscored));
         OnPropertyChanged(nameof(ShowAnalysisActive));
         OnPropertyChanged(nameof(ShowAnalysisSkeleton));
+        OnPropertyChanged(nameof(DetectionBadgeCount));
+        OnPropertyChanged(nameof(HasDetectionBadgeCount));
+        OnPropertyChanged(nameof(DetectionBadgeCountText));
+        OnPropertyChanged(nameof(IsDetectionBadgeWarn));
     }
 
     private void CancelPendingAnalysisQuery()
@@ -686,6 +755,292 @@ public sealed partial class InspectorViewModel
             DetectionRadarAxes.Loader => Loc.Instance.InspectorRadarLoader,
             _ => axisKey,
         };
+    }
+
+    internal IReadOnlyList<DetectionFindingDto> GetFindingsForProcess(TelemetryProcessRecord proc)
+    {
+        if (_analysisFindingsByLeadPid.Count == 0 && _analysisFindingsByLeadActor.Count == 0)
+        {
+            return [];
+        }
+
+        List<DetectionFindingDto>? matched = null;
+        int bootSeq = Math.Max(1, proc.BootSeq);
+        if (proc.ProcessId > 0
+            && _analysisFindingsByLeadPid.TryGetValue(proc.ProcessId, out List<DetectionFindingDto>? byPid))
+        {
+            for (int i = 0; i < byPid.Count; i++)
+            {
+                DetectionFindingDto f = byPid[i];
+                if (Math.Max(1, f.BootSeq) == bootSeq)
+                {
+                    matched ??= [];
+                    matched.Add(f);
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(proc.ImageName)
+            && _analysisFindingsByLeadActor.TryGetValue(proc.ImageName.Trim(), out List<DetectionFindingDto>? byActor))
+        {
+            for (int i = 0; i < byActor.Count; i++)
+            {
+                DetectionFindingDto f = byActor[i];
+                if (Math.Max(1, f.BootSeq) == bootSeq)
+                {
+                    matched ??= [];
+                    matched.Add(f);
+                }
+            }
+        }
+
+        return matched ?? (IReadOnlyList<DetectionFindingDto>)[];
+    }
+
+    internal static string ResolveCanonicalPackId(string? ruleId, AstaRuleLayer layer, string? explicitPackId = null)
+    {
+        if (layer == AstaRuleLayer.Custom)
+        {
+            return "custom";
+        }
+
+        if (!string.IsNullOrWhiteSpace(explicitPackId))
+        {
+            string trimmed = explicitPackId.Trim().ToLowerInvariant();
+            if (trimmed is "kill-chains" or "api-hooks" or "host-integrity"
+                or "threat-behaviors" or "windows-baseline" or "benign-profiles"
+                or "custom" or DetectionSliceDriverPacks.DecisionModel)
+            {
+                return trimmed;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(ruleId))
+        {
+            string id = ruleId.Trim();
+            if (id.StartsWith("Model.", StringComparison.OrdinalIgnoreCase))
+            {
+                return DetectionSliceDriverPacks.DecisionModel;
+            }
+            if (id.StartsWith("HostSignature.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("HostAudit.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Host.", StringComparison.OrdinalIgnoreCase))
+            {
+                return "host-integrity";
+            }
+
+            if (id.StartsWith("HookCoincidence.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Hook.", StringComparison.OrdinalIgnoreCase))
+            {
+                return "api-hooks";
+            }
+
+            if (id.StartsWith("SV.Benign.", StringComparison.OrdinalIgnoreCase))
+            {
+                return "benign-profiles";
+            }
+
+            if (id.StartsWith("SV.Chain.", StringComparison.OrdinalIgnoreCase))
+            {
+                return "kill-chains";
+            }
+
+            if (id.StartsWith("SV.Threat.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Cred.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Script.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Stealer.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Ransom.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Net.", StringComparison.OrdinalIgnoreCase))
+            {
+                return "threat-behaviors";
+            }
+        }
+
+        return layer switch
+        {
+            AstaRuleLayer.Specific => "kill-chains",
+            AstaRuleLayer.ApiHook => "api-hooks",
+            AstaRuleLayer.Custom => "custom",
+            _ => "windows-baseline",
+        };
+    }
+
+    internal static string FormatRulePackLabel(string packId) =>
+        packId.ToLowerInvariant() switch
+        {
+            "kill-chains" => Loc.Instance.RulePacksPackKillChainsName,
+            "api-hooks" => Loc.Instance.RulePacksPackApiHooksName,
+            "host-integrity" => Loc.Instance.RulePacksPackHostIntegrityName,
+            "threat-behaviors" => Loc.Instance.RulePacksPackThreatBehaviorsName,
+            "windows-baseline" => Loc.Instance.RulePacksPackWindowsBaselineName,
+            "benign-profiles" => Loc.Instance.RulePacksPackBenignProfilesName,
+            "custom" => Loc.Instance.InspectorReportRuleLayerCustom,
+            DetectionSliceDriverPacks.DecisionModel => Loc.Instance.AiModelsRoleDecisionShort,
+            _ => Loc.Instance.RulePacksPackWindowsBaselineName,
+        };
+
+    internal static string FormatRulePackShortLabel(string packId) =>
+        packId.ToLowerInvariant() switch
+        {
+            "kill-chains" => Loc.Instance.InspectorReportPackShortKillChains,
+            "api-hooks" => Loc.Instance.InspectorReportPackShortApiHooks,
+            "host-integrity" => Loc.Instance.InspectorReportPackShortHostIntegrity,
+            "threat-behaviors" => Loc.Instance.InspectorReportPackShortThreatBehaviors,
+            "windows-baseline" => Loc.Instance.InspectorReportPackShortWindowsBaseline,
+            "benign-profiles" => Loc.Instance.InspectorReportPackShortBenignProfiles,
+            "custom" => Loc.Instance.InspectorReportRuleLayerCustom,
+            DetectionSliceDriverPacks.DecisionModel => Loc.Instance.AiModelsRoleDecisionShort,
+            _ => Loc.Instance.InspectorReportPackShortWindowsBaseline,
+        };
+
+    internal static string FormatRulePackTooltip(string packId) =>
+        packId.ToLowerInvariant() switch
+        {
+            "kill-chains" => $"{Loc.Instance.RulePacksPackKillChainsName}: {Loc.Instance.RulePacksPackKillChainsTip}",
+            "api-hooks" => $"{Loc.Instance.RulePacksPackApiHooksName}: {Loc.Instance.RulePacksPackApiHooksTip}",
+            "host-integrity" => $"{Loc.Instance.RulePacksPackHostIntegrityName}: {Loc.Instance.RulePacksPackHostIntegrityTip}",
+            "threat-behaviors" => $"{Loc.Instance.RulePacksPackThreatBehaviorsName}: {Loc.Instance.RulePacksPackThreatBehaviorsTip}",
+            "windows-baseline" => $"{Loc.Instance.RulePacksPackWindowsBaselineName}: {Loc.Instance.RulePacksPackWindowsBaselineTip}",
+            "benign-profiles" => $"{Loc.Instance.RulePacksPackBenignProfilesName}: {Loc.Instance.RulePacksPackBenignProfilesTip}",
+            "custom" => $"{Loc.Instance.InspectorReportRuleLayerCustom}: {Loc.Instance.RulePacksPackCustomDefaultTip}",
+            DetectionSliceDriverPacks.DecisionModel => Loc.Instance.AiModelsRoleDecisionFull,
+            _ => Loc.Instance.RulePacksPackWindowsBaselineName,
+        };
+
+    internal static IconKind FormatRulePackIcon(string packId) =>
+        packId.ToLowerInvariant() switch
+        {
+            "kill-chains" => IconKind.Zap,
+            "api-hooks" => IconKind.Code,
+            "host-integrity" => IconKind.Lock,
+            "threat-behaviors" => IconKind.Activity,
+            "windows-baseline" => IconKind.Shield,
+            "benign-profiles" => IconKind.Package,
+            "custom" => IconKind.Sliders,
+            DetectionSliceDriverPacks.DecisionModel => IconKind.Sparkles,
+            _ => IconKind.Shield,
+        };
+
+    internal static bool IsAccentRulePack(string packId) =>
+        packId.ToLowerInvariant() is "kill-chains" or "api-hooks" or "host-integrity" or DetectionSliceDriverPacks.DecisionModel;
+
+    internal static bool TryFormatProcessSignatureBadge(
+        TelemetryStaticProfileDto sp,
+        out string label,
+        out string tooltip,
+        out bool isTrusted,
+        out bool isDanger,
+        out bool isWarn)
+    {
+        label = string.Empty;
+        tooltip = string.Empty;
+        isTrusted = false;
+        isDanger = false;
+        isWarn = false;
+
+        var anomalies = (HostAuthenticodeAnomalies)sp.SignatureAnomalies;
+        if ((anomalies & HostAuthenticodeAnomalies.ToctouMismatch) != 0)
+        {
+            label = Loc.Instance.InspectorSigMemoryTampered;
+            tooltip = Loc.Instance.InspectorDetailSignatureTooltipTampered;
+            isDanger = true;
+            return true;
+        }
+
+        if ((anomalies & HostAuthenticodeAnomalyMasks.TamperMask) != 0
+            || string.Equals(sp.SignatureTrustTier, "Tampered", StringComparison.OrdinalIgnoreCase))
+        {
+            label = Loc.Instance.InspectorSigTampered;
+            tooltip = Loc.Instance.InspectorDetailSignatureTooltipTampered;
+            isDanger = true;
+            return true;
+        }
+
+        if ((anomalies & HostAuthenticodeAnomalies.RevokedCert) != 0
+            || string.Equals(sp.SignatureTrustTier, "Revoked", StringComparison.OrdinalIgnoreCase))
+        {
+            label = Loc.Instance.InspectorSigRevoked;
+            tooltip = Loc.Instance.InspectorDetailSignatureTooltipTampered;
+            isDanger = true;
+            return true;
+        }
+
+        if ((anomalies & HostAuthenticodeAnomalies.UntrustedChain) != 0
+            || string.Equals(sp.SignatureTrustTier, "UntrustedRoot", StringComparison.OrdinalIgnoreCase))
+        {
+            label = Loc.Instance.InspectorSigUntrustedRoot;
+            tooltip = Loc.Instance.InspectorDetailSignatureTooltipTampered;
+            isWarn = true;
+            return true;
+        }
+
+        if (sp.SignatureValid
+            && sp.SignatureTrustTier is "MicrosoftOs" or "MicrosoftApp" or "TrustedVendor")
+        {
+            string org = !string.IsNullOrWhiteSpace(sp.VerifiedPublisherOrg)
+                ? sp.VerifiedPublisherOrg.Trim()
+                : string.Empty;
+            label = ShortenPublisherOrg(org);
+            tooltip = string.IsNullOrEmpty(org)
+                ? Loc.Instance.InspectorDetailSignatureTooltipVerified
+                : $"{org} — {Loc.Instance.InspectorDetailSignatureTooltipVerified}";
+            isTrusted = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static string ShortenPublisherOrg(string? publisherOrg)
+    {
+        if (string.IsNullOrWhiteSpace(publisherOrg))
+        {
+            return Loc.Instance.InspectorSigTrusted;
+        }
+
+        string org = publisherOrg.Trim();
+        if (org.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Microsoft";
+        }
+
+        if (org.StartsWith("Google", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Google";
+        }
+
+        if (org.StartsWith("Mozilla", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Mozilla";
+        }
+
+        if (org.StartsWith("Brave Software", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Brave";
+        }
+
+        if (org.StartsWith("NVIDIA", StringComparison.OrdinalIgnoreCase))
+        {
+            return "NVIDIA";
+        }
+
+        if (org.StartsWith("Intel", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Intel";
+        }
+
+        if (org.StartsWith("Apple", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Apple";
+        }
+
+        int comma = org.IndexOf(',');
+        if (comma > 2 && comma <= 16)
+        {
+            org = org[..comma].Trim();
+        }
+
+        return org.Length > 16 ? string.Concat(org.AsSpan(0, 15), "…") : org;
     }
 
     internal static string FormatDetectionVerdict(DetectionVerdict verdict)

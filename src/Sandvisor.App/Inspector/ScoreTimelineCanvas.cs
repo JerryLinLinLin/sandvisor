@@ -1015,6 +1015,7 @@ public sealed class ScoreTimelineCanvas : Control
         using (context.PushClip(markerClipRect))
         {
             double lastMarkerX = double.NegativeInfinity;
+            var labelCandidates = new List<(int Index, FormattedText Text, Rect Bounds, bool IsPriority)>(Math.Min(pts.Count, 64));
             for (int i = 0; i < pts.Count; i++)
             {
                 InspectorScorePoint p = pts[i];
@@ -1064,7 +1065,40 @@ public sealed class ScoreTimelineCanvas : Control
 
                     double labelX = Math.Clamp(preferredX, plotL + 2.0, Math.Max(plotL + 2.0, plotL + plotW - dt.Width + 4.0));
                     double labelY = Math.Clamp(y - dt.Height - 5.0, plotT - 2.0, Math.Max(plotT - 2.0, plotT + plotH - dt.Height - 2.0));
-                    context.DrawText(dt, new Point(labelX, labelY));
+                    labelCandidates.Add((i, dt, new Rect(labelX, labelY, dt.Width, dt.Height), isSelected || isHovered));
+                }
+            }
+
+            // Two-pass 2D placed-rect collision guard: reserve & draw selected/hovered labels first,
+            // then draw non-priority delta labels only when they do not collide with any placed label.
+            var placedRects = new List<Rect>(labelCandidates.Count);
+            for (int pass = 0; pass < 2; pass++)
+            {
+                bool priorityPass = pass == 0;
+                for (int c = 0; c < labelCandidates.Count; c++)
+                {
+                    (int _, FormattedText dt, Rect bounds, bool isPriority) = labelCandidates[c];
+                    if (isPriority != priorityPass)
+                    {
+                        continue;
+                    }
+
+                    Rect padded = bounds.Inflate(new Thickness(3.0, 1.5));
+                    bool collides = false;
+                    for (int pIdx = 0; pIdx < placedRects.Count; pIdx++)
+                    {
+                        if (placedRects[pIdx].Intersects(padded))
+                        {
+                            collides = true;
+                            break;
+                        }
+                    }
+
+                    if (!collides || (priorityPass && placedRects.Count == 0))
+                    {
+                        context.DrawText(dt, bounds.TopLeft);
+                        placedRects.Add(padded);
+                    }
                 }
             }
         }

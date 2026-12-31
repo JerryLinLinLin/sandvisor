@@ -50,21 +50,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private const uint StatusStackBufferOverrun = 0xC0000409u;
     private const uint StatusHeapCorruption = 0xC0000374u;
 
-    private const uint HookOpenProcessDangerousAccessMask =
-        0x0001u // PROCESS_TERMINATE
-        | 0x0002u // PROCESS_CREATE_THREAD
-        | 0x0008u // PROCESS_VM_OPERATION
-        | 0x0010u // PROCESS_VM_READ
-        | 0x0020u // PROCESS_VM_WRITE
-        | 0x0040u // PROCESS_DUP_HANDLE
-        | 0x0100u // PROCESS_SET_QUOTA
-        | 0x0200u // PROCESS_SET_INFORMATION
-        | 0x0800u // PROCESS_SUSPEND_RESUME
-        | 0x00010000u // DELETE
-        | 0x00040000u // WRITE_DAC
-        | 0x00080000u // WRITE_OWNER
-        | 0x10000000u // GENERIC_ALL
-        | 0x40000000u; // GENERIC_WRITE
+    private const uint HookOpenProcessInvasiveAccessMask = KernelTelemetryCollector.ProcessInvasiveTamperAccessMask;
+    private const uint HookOpenProcessVmReadBit = 0x0010u;
+    private const uint CreatorProcessRequiredAccess =
+        HookNative.ProcessVmWrite | HookNative.ProcessCreateThread | HookNative.ProcessSetInformation;
+    private const uint CreatorThreadRequiredAccess =
+        HookNative.ThreadSuspendResume | HookNative.ThreadSetContext;
+    private static readonly long s_maxSpoofedChildAgeTicks = TimeSpan.FromSeconds(5).Ticks;
+    private static readonly long s_maxSpoofedChildFutureSkewTicks = TimeSpan.FromSeconds(1).Ticks;
 
     private static readonly TimeSpan s_circuitBreakerWindow = TimeSpan.FromSeconds(10);
     private static readonly long s_fastDrainCooldownTicks = Stopwatch.Frequency * 2L;
@@ -1001,8 +994,18 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             _ = TryExtractPidFromArgsSummary(argsSummary, out targetPid);
         }
 
-        if (targetPid <= 4 || targetPid == session.Pid || !IsProtectedInfraTargetPid(targetPid))
+        if (targetPid <= 4 || targetPid == session.Pid)
         {
+            return;
+        }
+
+        if (!IsProtectedInfraTargetPid(targetPid))
+        {
+            if (isOpenProcess)
+            {
+                _telemetryCollector.RecordCallerProcessEnumTarget(session.Pid, targetPid, timestamp.UtcTicks);
+            }
+
             return;
         }
 
@@ -1031,9 +1034,11 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             return;
         }
 
-        bool hasDangerousAccess = (desiredAccess & HookOpenProcessDangerousAccessMask) != 0u
-            || (desiredAccess == 0u && !string.IsNullOrWhiteSpace(argsSummary) && HasDangerousProcessAccessText(argsSummary));
-        if (!hasDangerousAccess)
+        bool hasInvasiveAccess = (desiredAccess & HookOpenProcessInvasiveAccessMask) != 0u
+            || (desiredAccess == 0u && !string.IsNullOrWhiteSpace(argsSummary) && HasInvasiveProcessAccessText(argsSummary));
+        bool isReadOnlyVmRead = !hasInvasiveAccess && (desiredAccess & HookOpenProcessVmReadBit) != 0u;
+        if (!hasInvasiveAccess
+            && (!isReadOnlyVmRead || _telemetryCollector.IsCallerDoingBulkProcessSweep(session.Pid, timestamp.UtcTicks)))
         {
             return;
         }
@@ -1202,7 +1207,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             && pid > 0;
     }
 
-    private static bool HasDangerousProcessAccessText(string argsSummary)
+    private static bool HasInvasiveProcessAccessText(string argsSummary)
     {
         ReadOnlySpan<char> span = argsSummary.AsSpan();
         int accessIdx = span.IndexOf("access=0x", StringComparison.OrdinalIgnoreCase);
@@ -1217,7 +1222,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
             if (hexEnd > hexStart
                 && uint.TryParse(span[hexStart..hexEnd], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint parsedAccess)
-                && (parsedAccess & HookOpenProcessDangerousAccessMask) != 0u)
+                && (parsedAccess & HookOpenProcessInvasiveAccessMask) != 0u)
             {
                 return true;
             }
@@ -1788,10 +1793,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
         SafeKernelHandle? childProcHandle = null;
         SafeKernelHandle? childThreadHandle = null;
+        bool parentHadCreatorProcRights = false;
+        bool parentHadCreatorThreadRights = false;
 
         try
         {
-            // Prefer duplicating handles directly from parent process, strictly validating handle identity.
+            // Prefer duplicating handles directly from parent process, strictly validating handle identity
+            // AND checking parent's own GrantedAccess via DUPLICATE_SAME_ACCESS before ever elevating
+            // (prevents LocalSystem handle-amplification if ChildInjectSlot is tampered).
             bool parentRefAdded = false;
             try
             {
@@ -1799,32 +1808,68 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 nint parentProc = parent.ProcessHandle.DangerousGetHandle();
                 nint self = HookNative.CurrentProcessPseudoHandle;
 
-                if (rawChildProc != 0ul
-                    && HookNative.DuplicateHandle(
-                        parentProc,
-                        unchecked((nint)(long)rawChildProc),
-                        self,
-                        out nint dupChildProc,
-                        HookNative.ProcessAllAccess,
-                        inheritHandle: false,
-                        0u)
-                    && dupChildProc != nint.Zero)
+                if (rawChildProc != 0ul)
                 {
-                    childProcHandle = new SafeKernelHandle(dupChildProc, ownsHandle: true);
+                    if (HookNative.DuplicateHandle(
+                            parentProc,
+                            unchecked((nint)(long)rawChildProc),
+                            self,
+                            out nint sameProc,
+                            0u,
+                            inheritHandle: false,
+                            HookNative.DuplicateSameAccess)
+                        && sameProc != nint.Zero)
+                    {
+                        using (var sameProcHandle = new SafeKernelHandle(sameProc, ownsHandle: true))
+                        {
+                            parentHadCreatorProcRights = HasGrantedAccess(sameProc, CreatorProcessRequiredAccess);
+                        }
+                    }
+
+                    if (HookNative.DuplicateHandle(
+                            parentProc,
+                            unchecked((nint)(long)rawChildProc),
+                            self,
+                            out nint dupChildProc,
+                            HookNative.ProcessAllAccess,
+                            inheritHandle: false,
+                            0u)
+                        && dupChildProc != nint.Zero)
+                    {
+                        childProcHandle = new SafeKernelHandle(dupChildProc, ownsHandle: true);
+                    }
                 }
 
-                if (rawChildThread != 0ul
-                    && HookNative.DuplicateHandle(
-                        parentProc,
-                        unchecked((nint)(long)rawChildThread),
-                        self,
-                        out nint dupChildThread,
-                        HookNative.ThreadAllAccess,
-                        inheritHandle: false,
-                        0u)
-                    && dupChildThread != nint.Zero)
+                if (rawChildThread != 0ul)
                 {
-                    childThreadHandle = new SafeKernelHandle(dupChildThread, ownsHandle: true);
+                    if (HookNative.DuplicateHandle(
+                            parentProc,
+                            unchecked((nint)(long)rawChildThread),
+                            self,
+                            out nint sameThread,
+                            0u,
+                            inheritHandle: false,
+                            HookNative.DuplicateSameAccess)
+                        && sameThread != nint.Zero)
+                    {
+                        using (var sameThreadHandle = new SafeKernelHandle(sameThread, ownsHandle: true))
+                        {
+                            parentHadCreatorThreadRights = HasGrantedAccess(sameThread, CreatorThreadRequiredAccess);
+                        }
+                    }
+
+                    if (HookNative.DuplicateHandle(
+                            parentProc,
+                            unchecked((nint)(long)rawChildThread),
+                            self,
+                            out nint dupChildThread,
+                            HookNative.ThreadAllAccess,
+                            inheritHandle: false,
+                            0u)
+                        && dupChildThread != nint.Zero)
+                    {
+                        childThreadHandle = new SafeKernelHandle(dupChildThread, ownsHandle: true);
+                    }
                 }
             }
             catch (ObjectDisposedException)
@@ -1841,7 +1886,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
             if (childProcHandle is not null)
             {
-                if (!ValidateChildProcessHandle(parent, childProcHandle, childPid, out string? mismatchReason))
+                if (!ValidateChildProcessHandle(
+                        parent,
+                        childProcHandle,
+                        childThreadHandle,
+                        childPid,
+                        childTid,
+                        parentHadCreatorProcRights && parentHadCreatorThreadRights,
+                        out string? mismatchReason))
                 {
                     if (mismatchReason is not null)
                     {
@@ -1854,7 +1906,8 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             else
             {
                 // Never open PROCESS_ALL_ACCESS on an unverified PID: query ProcessBasicInformation
-                // with minimal ProcessQueryLimitedInformation first to prove parentage.
+                // with minimal ProcessQueryLimitedInformation first to prove direct parentage.
+                // PPID-spoofed handoffs are NEVER allowed through this fallback (parent must own creator handles).
                 HookNative.ObjectAttributes oa = new() { Length = (uint)sizeof(HookNative.ObjectAttributes) };
                 HookNative.ClientId cid = new() { UniqueProcess = unchecked((nint)(long)childPid) };
                 if (HookNative.NtOpenProcess(out nint rawQueryProc, HookNative.ProcessQueryLimitedInformation, ref oa, ref cid) < 0
@@ -1865,7 +1918,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
                 using (var queryProcHandle = new SafeKernelHandle(rawQueryProc, ownsHandle: true))
                 {
-                    if (!ValidateChildProcessHandle(parent, queryProcHandle, childPid, out string? mismatchReason))
+                    if (!ValidateChildProcessHandle(
+                            parent,
+                            queryProcHandle,
+                            childThreadHandle: null,
+                            childPid,
+                            childTid,
+                            parentProvedCreatorHandles: false,
+                            out string? mismatchReason))
                     {
                         if (mismatchReason is not null)
                         {
@@ -1885,7 +1945,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 childProcHandle = new SafeKernelHandle(rawProc, ownsHandle: true);
 
                 // Re-verify after opening PROCESS_ALL_ACCESS to close any PID-reuse TOCTOU window.
-                if (!ValidateChildProcessHandle(parent, childProcHandle, childPid, out string? postOpenMismatch))
+                if (!ValidateChildProcessHandle(
+                        parent,
+                        childProcHandle,
+                        childThreadHandle: null,
+                        childPid,
+                        childTid,
+                        parentProvedCreatorHandles: false,
+                        out string? postOpenMismatch))
                 {
                     if (postOpenMismatch is not null)
                     {
@@ -2014,10 +2081,25 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             || (rawHandle <= uint.MaxValue && rawHandle >= 0xFFFFFFF0ul);
     }
 
-    private static bool ValidateChildProcessHandle(
+    private static bool HasGrantedAccess(nint handle, uint requiredMask)
+    {
+        HookNative.PublicObjectBasicInformation basicInfo = default;
+        int status = HookNative.NtQueryObject(
+            handle,
+            HookNative.ObjectBasicInformationClass,
+            &basicInfo,
+            (uint)sizeof(HookNative.PublicObjectBasicInformation),
+            out _);
+        return status >= 0 && (basicInfo.GrantedAccess & requiredMask) == requiredMask;
+    }
+
+    private bool ValidateChildProcessHandle(
         HookedProcessSession parent,
         SafeKernelHandle procHandle,
+        SafeKernelHandle? childThreadHandle,
         uint expectedChildPid,
+        uint expectedChildTid,
+        bool parentProvedCreatorHandles,
         out string? tamperReason)
     {
         tamperReason = null;
@@ -2048,16 +2130,41 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 return false;
             }
 
-            if (pbi.UniqueProcessId != (nuint)expectedChildPid
-                || pbi.InheritedFromUniqueProcessId != (nuint)unchecked((uint)parent.Pid))
+            if (pbi.UniqueProcessId != (nuint)expectedChildPid)
             {
                 tamperReason = string.Create(
                     CultureInfo.InvariantCulture,
-                    $"ChildInjectSlot parentage violation for PID {expectedChildPid} (uniquePid={(ulong)pbi.UniqueProcessId}, inheritedFrom={(ulong)pbi.InheritedFromUniqueProcessId}, expectedParent={parent.Pid}).");
+                    $"ChildInjectSlot unique PID mismatch for PID {expectedChildPid} (uniquePid={(ulong)pbi.UniqueProcessId}).");
                 return false;
             }
 
-            return true;
+            if (pbi.InheritedFromUniqueProcessId == (nuint)unchecked((uint)parent.Pid))
+            {
+                return true;
+            }
+
+            // Elevated installers legitimately use PROC_THREAD_ATTRIBUTE_PARENT_PROCESS (e.g. pointing to
+            // explorer.exe) to de-elevate newly launched desktop apps. Permit such handoffs ONLY when
+            // strict anti-spoofing AND checks prove this is a brand-new, suspended, uninitialized child
+            // whose creator-grade handles are held by the parent — never via NtOpenProcess fallback.
+            int inheritedParentPid = unchecked((int)(ulong)pbi.InheritedFromUniqueProcessId);
+            int targetChildPidInt = unchecked((int)expectedChildPid);
+            if (parentProvedCreatorHandles
+                && childThreadHandle is not null
+                && targetChildPidInt > 4
+                && targetChildPidInt != parent.Pid
+                && !IsProtectedInfraTargetPid(targetChildPidInt)
+                && inheritedParentPid > 4
+                && !IsProtectedInfraTargetPid(inheritedParentPid)
+                && IsFreshSuspendedUninitializedChild(rawHandle, childThreadHandle, expectedChildPid, expectedChildTid))
+            {
+                return true;
+            }
+
+            tamperReason = string.Create(
+                CultureInfo.InvariantCulture,
+                $"ChildInjectSlot parentage violation for PID {expectedChildPid} (uniquePid={(ulong)pbi.UniqueProcessId}, inheritedFrom={(ulong)pbi.InheritedFromUniqueProcessId}, expectedParent={parent.Pid}).");
+            return false;
         }
         catch (ObjectDisposedException)
         {
@@ -2068,6 +2175,73 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             if (refAdded)
             {
                 procHandle.DangerousRelease();
+            }
+        }
+    }
+
+    private static bool IsFreshSuspendedUninitializedChild(
+        nint rawChildProc,
+        SafeKernelHandle childThreadHandle,
+        uint expectedChildPid,
+        uint expectedChildTid)
+    {
+        if (!HookNative.GetProcessTimes(rawChildProc, out long creationFileTime, out _, out _, out _))
+        {
+            return false;
+        }
+
+        long nowFileTime = DateTimeOffset.UtcNow.ToFileTime();
+        long ageTicks = nowFileTime - creationFileTime;
+        if (ageTicks > s_maxSpoofedChildAgeTicks || ageTicks < -s_maxSpoofedChildFutureSkewTicks)
+        {
+            return false;
+        }
+
+        // Verify target is WoW64 or native accurately before checking PEB loader init state.
+        bool isWow64 = false;
+        if (HookNative.IsWow64Process2(rawChildProc, out ushort procMachine, out _))
+        {
+            isWow64 = procMachine != HookNative.ImageFileMachineUnknown;
+        }
+        else if (HookNative.IsWow64Process(rawChildProc, out bool wow64Fallback))
+        {
+            isWow64 = wow64Fallback;
+        }
+
+        if (!ApiHookInjector.IsTargetProcessLoaderConfirmedUninitialized(rawChildProc, isWow64))
+        {
+            return false;
+        }
+
+        bool threadRefAdded = false;
+        try
+        {
+            childThreadHandle.DangerousAddRef(ref threadRefAdded);
+            nint rawThread = childThreadHandle.DangerousGetHandle();
+            if (HookNative.GetThreadId(rawThread) != expectedChildTid
+                || HookNative.GetProcessIdOfThread(rawThread) != expectedChildPid)
+            {
+                return false;
+            }
+
+            uint suspendCount = 0u;
+            int suspendStatus = HookNative.NtQueryInformationThread(
+                rawThread,
+                HookNative.ThreadSuspendCountInformationClass,
+                &suspendCount,
+                sizeof(uint),
+                out _);
+            return suspendStatus >= 0 && suspendCount > 0u;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (threadRefAdded)
+            {
+                childThreadHandle.DangerousRelease();
             }
         }
     }
@@ -2249,14 +2423,19 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
     private (string? ProcessName, ulong ProcessStartKey) ResolveProcessContext(HookedProcessSession session)
     {
-        (string? procName, ulong collectorStartKey) = _telemetryCollector.TryGetHookProcessContext(session.Pid);
-        ulong startKey = collectorStartKey != 0ul ? collectorStartKey : session.ProcessStartKey;
+        (string? procName, ulong collectorStartKey) = _telemetryCollector.TryGetHookProcessContext(
+            session.Pid,
+            session.ProcessStartKey);
+        ulong startKey = session.ProcessStartKey != 0ul ? session.ProcessStartKey : collectorStartKey;
         if (collectorStartKey != 0ul && session.ProcessStartKey == 0ul)
         {
             session.ProcessStartKey = collectorStartKey;
         }
 
-        return (procName, startKey);
+        string? resolvedName = !string.IsNullOrWhiteSpace(session.ImageName)
+            ? session.ImageName
+            : procName;
+        return (resolvedName, startKey);
     }
 
     private static bool IsSessionProcessExited(HookedProcessSession session, out uint exitCode)

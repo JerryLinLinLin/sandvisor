@@ -2687,6 +2687,38 @@
       "title": "本机离线磁盘扫描发现数字签名无效或遭破坏的 PE",
       "description": "离线 VHDX 数字签名扫描发现新增或修改的 PE 文件携带已损坏或遭篡改的 Authenticode 签名。"
     },
+    "SV.Hook.Integrity.AgentOpenThread": {
+      "title": "检测到尝试入侵访问监控代理线程",
+      "description": "内核或用户态传感器拦截到尝试以高权限打开沙盒监控代理线程的行为。"
+    },
+    "SV.Hook.Integrity.WatchdogEtwTamper": {
+      "title": "内核 ETW 追踪会话被外部停止或提供程序遭屏蔽",
+      "description": "沙盒内 ETW 看门狗检测到活动遥测会话被强行停止或内核事件提供程序遭外部禁用。"
+    },
+    "SV.Hook.Integrity.AgentRegistryTamper": {
+      "title": "监控代理服务或 ETW Autologger 注册表项遭访问或篡改",
+      "description": "被跟踪进程访问或修改了监控代理服务注册表项或 ETW WMI Autologger 注册表项。"
+    },
+    "SV.Hook.Integrity.TamperCommand": {
+      "title": "执行了针对监控或遥测服务的篡改命令",
+      "description": "被跟踪进程执行了企图停止、禁用或篡改遥测会话与监控服务的命令行。"
+    },
+    "SV.Hook.Ransomware.RestartManagerSignal": {
+      "title": "调用 Restart Manager 强制关闭占用文件的进程",
+      "description": "用户态钩子观测到进程调用 Windows Restart Manager 的 RmShutdown 以强制结束锁定文件的应用程序。"
+    },
+    "SV.Hook.Observe.ForeignVmProbed": {
+      "title": "探测外部虚拟机驱动、管道或注册表特征",
+      "description": "被跟踪进程查询了常见的第三方虚拟机驱动文件、命名管道或注册表项，常见于环境指纹探测。"
+    },
+    "SV.Host.Agent.SilentArtifactMismatch": {
+      "title": "本机离线磁盘比对发现未上报的高价值落地文件",
+      "description": "离线 VHDX 磁盘差异扫描发现了新增可执行文件、脚本或持久化文件，但实时沙盒遥测从未上报。"
+    },
+    "SV.Host.Disk.OfflinePersistenceMismatch": {
+      "title": "本机离线注册表比对发现未上报的持久化变更",
+      "description": "离线 Windows 注册表配置单元差异发现了实时内核 ETW 未观测到的隐蔽持久化修改。"
+    },
     "HookCoincidence.RemoteInjectionPair": {
       "title": "跨批次远程内存写入与远程执行原语配对",
       "description": "进程在 500 毫秒内向同一目标 PID 写入远程虚拟内存并触发远程线程、APC 或线程上下文执行。"

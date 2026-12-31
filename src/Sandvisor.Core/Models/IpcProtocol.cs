@@ -119,6 +119,7 @@ public static class IpcCommandNames
     public const string GetUserAiPreferences = "GetUserAiPreferences";
     public const string SaveUserAiPreferences = "SaveUserAiPreferences";
     public const string RunOfflineDiskScan = "RunOfflineDiskScan";
+    public const string EndSandboxAnalysis = "EndSandboxAnalysis";
     public const string ExtractArtifacts = "ExtractArtifacts";
     public const string DumpProcessMemory = "DumpProcessMemory";
     public const string DeleteSandboxTelemetry = "DeleteSandboxTelemetry";
@@ -796,6 +797,9 @@ public sealed record GuestSessionPrimeResult(
 [JsonSerializable(typeof(ActivityFilterMode))]
 [JsonSerializable(typeof(RecordClientActivityRequest))]
 [JsonSerializable(typeof(string[]))]
+[JsonSerializable(typeof(TelemetryStaticCapabilityDto))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetryStaticCapabilityDto>))]
+[JsonSerializable(typeof(TelemetryStaticProfileDto))]
 [JsonSerializable(typeof(TelemetryProcessRecord))]
 [JsonSerializable(typeof(TelemetryArtifactRecord))]
 [JsonSerializable(typeof(TelemetryFileEvent))]

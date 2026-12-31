@@ -41,100 +41,19 @@
     </DataTemplate>
   </UserControl.Resources>
 
-  <Grid RowDefinitions="Auto,Auto,Auto,*" Margin="24,14,24,0">
-    <!-- ROW 0: 6-SEGMENT SUB-TAB SWITCHER + SHARED PROCESS SCOPE CHIP + QUIET LIVE-TAIL JUMP CHIP -->
-    <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Margin="0,0,0,10">
-      <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-        <Border Classes="SegTrack" VerticalAlignment="Center">
-          <StackPanel Orientation="Horizontal" Spacing="2">
-            <Button x:Name="EventsSubProcessesButton"
-                    Classes="SegBtn"
-                    Classes.Active="{Binding IsEventsSubProcesses}"
-                    Command="{Binding SelectEventsSubProcessesCommand}"
-                    Content="{Binding InspectorEventsSubProcess, Source={x:Static loc:Loc.Instance}}" />
-            <Button x:Name="EventsSubFilesButton"
-                    Classes="SegBtn"
-                    Classes.Active="{Binding IsEventsSubFiles}"
-                    Command="{Binding SelectEventsSubFilesCommand}"
-                    Content="{Binding InspectorEventsSubFiles, Source={x:Static loc:Loc.Instance}}" />
-            <Button x:Name="EventsSubRegistryButton"
-                    Classes="SegBtn"
-                    Classes.Active="{Binding IsEventsSubRegistry}"
-                    Command="{Binding SelectEventsSubRegistryCommand}"
-                    Content="{Binding InspectorEventsSubRegistry, Source={x:Static loc:Loc.Instance}}" />
-            <Button x:Name="EventsSubNetworkButton"
-                    Classes="SegBtn"
-                    Classes.Active="{Binding IsEventsSubNetwork}"
-                    Command="{Binding SelectEventsSubNetworkCommand}"
-                    Content="{Binding InspectorEventsSubNetwork, Source={x:Static loc:Loc.Instance}}" />
-            <Button x:Name="EventsSubApiButton"
-                    Classes="SegBtn"
-                    Classes.Active="{Binding IsEventsSubApi}"
-                    Command="{Binding SelectEventsSubApiCommand}"
-                    Content="{Binding InspectorEventsSubApi, Source={x:Static loc:Loc.Instance}}" />
-            <Button x:Name="EventsSubSignalsButton"
-                    Classes="SegBtn"
-                    Classes.Active="{Binding IsEventsSubSignals}"
-                    Command="{Binding SelectEventsSubSignalsCommand}"
-                    Content="{Binding InspectorEventsSubSignals, Source={x:Static loc:Loc.Instance}}" />
-          </StackPanel>
-        </Border>
-
-        <Border x:Name="EventsProcessScopeChip"
-                Classes="ActiveFilterChip"
-                IsVisible="{Binding ShowEventsProcessScopeChip}"
-                VerticalAlignment="Center">
-          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-            <TextBlock Text="{Binding EventsProcessScopeChipText}"
-                       FontSize="12"
-                       FontWeight="Medium"
-                       Foreground="{DynamicResource AccentTextBrush}"
-                       VerticalAlignment="Center" />
-            <Button x:Name="ClearEventsProcessScopeButton"
-                    Classes="FilterChipRemoveBtn"
-                    Command="{Binding ClearEventsProcessScopeCommand}"
-                    ToolTip.Tip="{Binding InspectorFilterRemoveChipTooltip, Source={x:Static loc:Loc.Instance}}">
-              <controls:SvgIcon Kind="Close" IconSize="11" />
-            </Button>
-          </StackPanel>
-        </Border>
-      </StackPanel>
-
-      <Button x:Name="EventsLiveTailChip"
-              Grid.Column="2"
-              Classes="LiveTailChip"
-              VerticalAlignment="Center"
-              IsVisible="{Binding ShowLiveTailJumpChip}"
-              Command="{Binding JumpToLatestEventsCommand}"
-              ToolTip.Tip="{Binding InspectorLiveTailJumpTooltip, Source={x:Static loc:Loc.Instance}}">
-        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-          <controls:SvgIcon Kind="ArrowUp" IconSize="12" VerticalAlignment="Center" />
-          <TextBlock Text="{Binding LiveTailNewCountText}" VerticalAlignment="Center" />
-        </StackPanel>
-      </Button>
-    </Grid>
-
-    <!-- ROW 1: PER-SUB-TAB SEARCH, FILTER & CONTEXTUAL CONTROLS -->
-    <Panel Grid.Row="1" Margin="0,0,0,10">
-      <!-- Processes Toolbar -->
+  <Grid RowDefinitions="Auto,Auto,*" Margin="24,14,24,0">
+    <!-- ROW 0: PER-TAB SEARCH, FILTER, PROCESS SCOPE CHIP & LIVE-TAIL JUMP CHIP (No Nested Sub-Tab Row!) -->
+    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Margin="0,0,0,10">
+      <Panel Grid.Column="0">
+      <!-- Processes Toolbar (Uniform 29px + Option 2A: With Detections inside Filter presets) -->
       <Grid IsVisible="{Binding IsTabProcessTree}" ColumnDefinitions="*,Auto">
         <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <TextBox Classes="Field"
                    Width="250"
                    PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                    Text="{Binding ProcessSearchText}" />
-          <Button x:Name="ProcessSignalsOnlyButton"
-                  Classes="FilterChip"
-                  Classes.Active="{Binding IsProcessSignalsOnly}"
-                  Command="{Binding ToggleProcessSignalsOnlyCommand}">
-            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-              <Ellipse Classes="StatusDot Danger" VerticalAlignment="Center" />
-              <TextBlock Text="{Binding InspectorProcessFilterWithSignals, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Button>
           <Button x:Name="ProcessFilterButton"
-                  Classes="BtnSecondary"
+                  Classes="BtnSecondary InspectorToolbarBtn"
                   Command="{Binding OpenGlobalFilterDialogCommand}">
             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
               <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
@@ -150,9 +69,7 @@
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
           <Button x:Name="ExpandAllProcessesButton"
-                  Classes="IconBtn Bordered"
-                  Width="28"
-                  Height="28"
+                  Classes="IconBtn Bordered InspectorToolbarIconBtn"
                   IsEnabled="{Binding CanExpandAllProcesses}"
                   Command="{Binding ExpandAllProcessesCommand}"
                   ToolTip.Tip="{Binding InspectorTreeExpandAllTooltip, Source={x:Static loc:Loc.Instance}}"
@@ -160,9 +77,7 @@
             <controls:SvgIcon Kind="ChevronsUpDown" IconSize="14" />
           </Button>
           <Button x:Name="CollapseAllProcessesButton"
-                  Classes="IconBtn Bordered"
-                  Width="28"
-                  Height="28"
+                  Classes="IconBtn Bordered InspectorToolbarIconBtn"
                   IsEnabled="{Binding CanCollapseAllProcesses}"
                   Command="{Binding CollapseAllProcessesCommand}"
                   ToolTip.Tip="{Binding InspectorTreeCollapseAllTooltip, Source={x:Static loc:Loc.Instance}}"
@@ -172,8 +87,8 @@
         </StackPanel>
       </Grid>
 
-      <!-- Files Toolbar -->
-      <StackPanel IsVisible="{Binding IsTabFiles}" Orientation="Horizontal" Spacing="8">
+      <!-- Files Toolbar (Uniform 29px) -->
+      <StackPanel IsVisible="{Binding IsTabFiles}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <TextBox Classes="Field"
                  Width="240"
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
@@ -185,7 +100,7 @@
                   ItemTemplate="{StaticResource UnifiedSourceFilterTemplate}"
                   SelectedItem="{Binding SelectedEventsSourceFilter, Mode=TwoWay}" />
         <Button x:Name="FileFilterButton"
-                Classes="BtnSecondary"
+                Classes="BtnSecondary InspectorToolbarBtn"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
           <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
             <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
@@ -199,8 +114,8 @@
         </Button>
       </StackPanel>
 
-      <!-- Registry Toolbar -->
-      <StackPanel IsVisible="{Binding IsTabRegistry}" Orientation="Horizontal" Spacing="8">
+      <!-- Registry Toolbar (Uniform 29px) -->
+      <StackPanel IsVisible="{Binding IsTabRegistry}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <TextBox Classes="Field"
                  Width="240"
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
@@ -212,7 +127,7 @@
                   ItemTemplate="{StaticResource UnifiedSourceFilterTemplate}"
                   SelectedItem="{Binding SelectedEventsSourceFilter, Mode=TwoWay}" />
         <Button x:Name="RegistryFilterButton"
-                Classes="BtnSecondary"
+                Classes="BtnSecondary InspectorToolbarBtn"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
           <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
             <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
@@ -226,8 +141,8 @@
         </Button>
       </StackPanel>
 
-      <!-- Network Toolbar -->
-      <StackPanel IsVisible="{Binding IsTabNetwork}" Orientation="Horizontal" Spacing="8">
+      <!-- Network Toolbar (Uniform 29px) -->
+      <StackPanel IsVisible="{Binding IsTabNetwork}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <TextBox Classes="Field"
                  Width="240"
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
@@ -239,7 +154,7 @@
                   ItemTemplate="{StaticResource UnifiedSourceFilterTemplate}"
                   SelectedItem="{Binding SelectedEventsSourceFilter, Mode=TwoWay}" />
         <Button x:Name="NetworkFilterButton"
-                Classes="BtnSecondary"
+                Classes="BtnSecondary InspectorToolbarBtn"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
           <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
             <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
@@ -253,25 +168,15 @@
         </Button>
       </StackPanel>
 
-      <!-- API Toolbar + 5 Zero-Overlap Category Chips -->
+      <!-- API Toolbar (Uniform 29px + Option 2A: Flagged Only inside Filter presets) + 26px Category Sub-Chips -->
       <StackPanel IsVisible="{Binding IsTabApi}" Spacing="8">
-        <StackPanel Orientation="Horizontal" Spacing="8">
+        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <TextBox Classes="Field"
                    Width="250"
                    PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                    Text="{Binding ApiSearchText}" />
-          <Button x:Name="ApiFlaggedFilterButton"
-                  Classes="FilterChip"
-                  Classes.Active="{Binding IsApiFlaggedOnly}"
-                  Command="{Binding ToggleApiFlaggedOnlyCommand}">
-            <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-              <Ellipse Classes="StatusDot Danger" VerticalAlignment="Center" />
-              <TextBlock Text="{Binding InspectorApiFlaggedFilter, Source={x:Static loc:Loc.Instance}}"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Button>
           <Button x:Name="ApiFilterButton"
-                  Classes="BtnSecondary"
+                  Classes="BtnSecondary InspectorToolbarBtn"
                   Command="{Binding OpenGlobalFilterDialogCommand}">
             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
               <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
@@ -306,14 +211,14 @@
         </ItemsControl>
       </StackPanel>
 
-      <!-- Signals Toolbar -->
-      <StackPanel IsVisible="{Binding IsTabSignals}" Orientation="Horizontal" Spacing="8">
+      <!-- Detections Toolbar (Uniform 29px) -->
+      <StackPanel IsVisible="{Binding IsTabSignals}" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <TextBox Classes="Field"
                  Width="250"
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                  Text="{Binding SignalSearchText}" />
         <Button x:Name="SignalFilterButton"
-                Classes="BtnSecondary"
+                Classes="BtnSecondary InspectorToolbarBtn"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
           <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
             <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
@@ -325,11 +230,52 @@
             </Border>
           </StackPanel>
         </Button>
+        <controls:InfoTip Tip="{Binding InspectorDetectionsToolbarTip, Source={x:Static loc:Loc.Instance}}"
+                          VerticalAlignment="Center" />
       </StackPanel>
-    </Panel>
+      </Panel>
 
-    <!-- ROW 2: ACTIVE FILTER CHIPS BAR -->
-    <Border Grid.Row="2"
+      <!-- Shared Process Scope Chip + Quiet Live-Tail Jump Chip (Right-Aligned on Single Toolbar Row) -->
+      <StackPanel Grid.Column="1"
+                  Orientation="Horizontal"
+                  Spacing="8"
+                  Margin="8,0,0,0"
+                  VerticalAlignment="Top">
+        <Border x:Name="EventsProcessScopeChip"
+                Classes="ActiveFilterChip"
+                IsVisible="{Binding ShowEventsProcessScopeChip}"
+                VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <TextBlock Text="{Binding EventsProcessScopeChipText}"
+                       FontSize="12"
+                       FontWeight="Medium"
+                       Foreground="{DynamicResource AccentTextBrush}"
+                       VerticalAlignment="Center" />
+            <Button x:Name="ClearEventsProcessScopeButton"
+                    Classes="FilterChipRemoveBtn"
+                    Command="{Binding ClearEventsProcessScopeCommand}"
+                    ToolTip.Tip="{Binding InspectorFilterRemoveChipTooltip, Source={x:Static loc:Loc.Instance}}">
+              <controls:SvgIcon Kind="Close" IconSize="11" />
+            </Button>
+          </StackPanel>
+        </Border>
+
+        <Button x:Name="EventsLiveTailChip"
+                Classes="LiveTailChip"
+                VerticalAlignment="Center"
+                IsVisible="{Binding ShowLiveTailJumpChip}"
+                Command="{Binding JumpToLatestEventsCommand}"
+                ToolTip.Tip="{Binding InspectorLiveTailJumpTooltip, Source={x:Static loc:Loc.Instance}}">
+          <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+            <controls:SvgIcon Kind="ArrowUp" IconSize="12" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding LiveTailNewCountText}" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+      </StackPanel>
+    </Grid>
+
+    <!-- ROW 1: ACTIVE FILTER CHIPS BAR -->
+    <Border Grid.Row="1"
             IsVisible="{Binding HasActiveTabFilters}"
             Margin="0,0,0,6">
       <Grid ColumnDefinitions="*,Auto">
@@ -365,8 +311,8 @@
       </Grid>
     </Border>
 
-    <!-- ROW 3: 6 LAZY-MOUNTED VIRTUALIZED 500-ROW SUB-TABLE HOSTS -->
-    <Panel Grid.Row="3" ClipToBounds="True">
+    <!-- ROW 2: 6 LAZY-MOUNTED VIRTUALIZED 500-ROW PROMOTED TABLE HOSTS -->
+    <Panel Grid.Row="2" ClipToBounds="True">
       <ContentControl x:Name="ProcessTableHost" IsVisible="{Binding IsTabProcessTree}" />
       <ContentControl x:Name="FileTableHost" IsVisible="{Binding IsTabFiles}" />
       <ContentControl x:Name="RegistryTableHost" IsVisible="{Binding IsTabRegistry}" />

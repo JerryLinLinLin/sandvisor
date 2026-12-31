@@ -28,6 +28,8 @@ internal static class TelemetryFilterSqlBuilder
         UnifiedSourceMask = 11,
         UnifiedSubcategory = 12,
         UnifiedNetworkDestination = 13,
+        ProcessDetections = 14,
+        UnifiedApiFlagged = 15,
     }
 
     private enum BoolDomain
@@ -56,6 +58,7 @@ internal static class TelemetryFilterSqlBuilder
         ["status"] = new("is_alive", FieldKind.BooleanEnum, BoolDomain.ProcessStatus),
         ["method"] = new("creation_method", FieldKind.Text),
         ["creationmethod"] = new("creation_method", FieldKind.Text),
+        ["detections"] = new("instance_key", FieldKind.ProcessDetections),
     };
 
     private static readonly Dictionary<string, FieldSpec> s_artifactFields = new(StringComparer.OrdinalIgnoreCase)
@@ -222,7 +225,7 @@ internal static class TelemetryFilterSqlBuilder
         ["trusttier"] = new("caller_trust_tier", FieldKind.Integer),
         ["callertier"] = new("caller_trust_tier", FieldKind.Integer),
         ["callertrusttier"] = new("caller_trust_tier", FieldKind.Integer),
-        ["flagged"] = new("is_highlighted", FieldKind.BooleanEnum, BoolDomain.BooleanFlag),
+        ["flagged"] = new("is_highlighted", FieldKind.UnifiedApiFlagged),
         ["source"] = new("sources_mask", FieldKind.UnifiedSourceMask),
     };
 
@@ -313,7 +316,8 @@ internal static class TelemetryFilterSqlBuilder
         TelemetryFilterGroup? filterGroup,
         List<SqliteParameter> parameters,
         out string sqlFragment,
-        bool hasDiskBacking = true)
+        bool hasDiskBacking = true,
+        bool hasStaticProfilesTable = true)
     {
         sqlFragment = string.Empty;
         if (filterGroup?.Conditions is null || filterGroup.Conditions.Count == 0)
@@ -362,7 +366,7 @@ internal static class TelemetryFilterSqlBuilder
             }
 
             string paramName = string.Create(CultureInfo.InvariantCulture, $"@fg{parameterIndex++}");
-            string clause = BuildConditionClause(spec, condition.Operator, value, paramName, parameters);
+            string clause = BuildConditionClause(spec, condition.Operator, value, paramName, parameters, hasStaticProfilesTable);
             clauses.Add(clause);
         }
 
@@ -484,7 +488,8 @@ internal static class TelemetryFilterSqlBuilder
         TelemetryFilterOperator op,
         string value,
         string paramName,
-        List<SqliteParameter> parameters)
+        List<SqliteParameter> parameters,
+        bool hasStaticProfilesTable = true)
     {
         return spec.Kind switch
         {
@@ -502,8 +507,67 @@ internal static class TelemetryFilterSqlBuilder
             FieldKind.TrustLevel => BuildTrustLevelClause(spec.ColumnExpression, op, value, paramName, parameters),
             FieldKind.UnifiedSourceMask => BuildUnifiedSourceMaskClause(spec.ColumnExpression, op, value),
             FieldKind.UnifiedSubcategory => BuildUnifiedSubcategoryClause(spec.ColumnExpression, op, value, paramName, parameters),
+            FieldKind.ProcessDetections => BuildProcessDetectionsClause(op, value, hasStaticProfilesTable),
+            FieldKind.UnifiedApiFlagged => BuildUnifiedApiFlaggedClause(op, value),
             _ => "1 = 0",
         };
+    }
+
+    internal static string BuildProcessWithDetectionsSqlPredicate(bool hasStaticProfilesTable) =>
+        hasStaticProfilesTable
+            ? """
+              (EXISTS (
+                  SELECT 1 FROM process_signal_rollups r
+                  WHERE r.max_severity > 0
+                    AND (r.instance_key = processes.instance_key
+                         OR (processes.process_start_key <> 0
+                             AND r.instance_key = ('b:' || processes.boot_seq || ':k:' || processes.process_start_key)))
+              )
+              OR EXISTS (
+                  SELECT 1 FROM static_profiles sp
+                  WHERE (sp.signature_anomalies & 3135) <> 0
+                    AND (sp.profile_key = ('proc:' || processes.instance_key)
+                         OR (processes.process_start_key <> 0
+                             AND sp.profile_key = ('proc:b:' || processes.boot_seq || ':k:' || processes.process_start_key)))
+              ))
+              """
+            : """
+              EXISTS (
+                  SELECT 1 FROM process_signal_rollups r
+                  WHERE r.max_severity > 0
+                    AND (r.instance_key = processes.instance_key
+                         OR (processes.process_start_key <> 0
+                             AND r.instance_key = ('b:' || processes.boot_seq || ':k:' || processes.process_start_key)))
+              )
+              """;
+
+    private static string BuildProcessDetectionsClause(
+        TelemetryFilterOperator op,
+        string value,
+        bool hasStaticProfilesTable)
+    {
+        string norm = value.Trim().ToLowerInvariant();
+        bool? parsed = norm switch
+        {
+            "withdetections" or "withsignals" or "true" or "1" or "yes" => true,
+            "none" or "false" or "0" or "no" => false,
+            _ => null,
+        };
+        if (!parsed.HasValue)
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        bool wantWithDetections = parsed.Value;
+        if (op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains)
+        {
+            wantWithDetections = !wantWithDetections;
+        }
+
+        string predicate = BuildProcessWithDetectionsSqlPredicate(hasStaticProfilesTable);
+        return wantWithDetections ? predicate : $"NOT ({predicate})";
     }
 
     private static string BuildUnifiedSourceMaskClause(string column, TelemetryFilterOperator op, string value)
@@ -974,6 +1038,25 @@ internal static class TelemetryFilterSqlBuilder
         }
 
         return BuildTextClause("category", op, value, paramName, parameters);
+    }
+
+    private static string BuildUnifiedApiFlaggedClause(TelemetryFilterOperator op, string value)
+    {
+        if (!TryParseBoolDomainValue(BoolDomain.BooleanFlag, value, out int intValue))
+        {
+            return op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains
+                ? "1 = 1"
+                : "1 = 0";
+        }
+
+        bool wantFlagged = intValue == 1;
+        if (op is TelemetryFilterOperator.NotEquals or TelemetryFilterOperator.NotContains)
+        {
+            wantFlagged = !wantFlagged;
+        }
+
+        const string predicate = "(is_highlighted <> 0 OR caller_trust_tier >= 2 OR severity >= 2)";
+        return wantFlagged ? predicate : $"NOT {predicate}";
     }
 
     private static string BuildApiFlaggedClause(TelemetryFilterOperator op, string value)

@@ -2687,6 +2687,38 @@
       "title": "ホストオフライン検査で不正署名の PE ファイルを検出",
       "description": "オフライン VHDX 検査が破損または改ざんされた Authenticode 署名を持つ PE ファイルを検出しました。"
     },
+    "SV.Hook.Integrity.AgentOpenThread": {
+      "title": "監視エージェントスレッドへの不正アクセス試行を検出",
+      "description": "カーネルまたはユーザーモードのセンサーが、サンドボックス監視エージェントのスレッドに対する高権限オープン試行を検出しました。"
+    },
+    "SV.Hook.Integrity.WatchdogEtwTamper": {
+      "title": "カーネル ETW セッションの外部停止またはプロバイダー無効化",
+      "description": "サンドボックス内の ETW ウォッチドッグが、監視用 ETW セッションの強制停止またはプロバイダーの外部無効化を検出しました。"
+    },
+    "SV.Hook.Integrity.AgentRegistryTamper": {
+      "title": "監視エージェントまたは ETW Autologger レジストリへの改ざん試行",
+      "description": "監視対象プロセスが監視エージェントのサービスキーまたは ETW WMI Autologger キーにアクセス・変更を試みました。"
+    },
+    "SV.Hook.Integrity.TamperCommand": {
+      "title": "監視・テレメトリ妨害コマンドの実行を検出",
+      "description": "監視対象プロセスがテレメトリセッションや監視サービスを停止・無効化するコマンドラインを実行しました。"
+    },
+    "SV.Hook.Ransomware.RestartManagerSignal": {
+      "title": "Restart Manager によるファイルロック中プロセスの強制終了",
+      "description": "ユーザーモードフックが Windows Restart Manager の RmShutdown 呼び出しによるファイルロック解除を観測しました。"
+    },
+    "SV.Hook.Observe.ForeignVmProbed": {
+      "title": "外部仮想マシン関連ファイル・パイプ・レジストリの探索",
+      "description": "監視対象プロセスが他社仮想マシンのドライバーファイル、名前付きパイプ、またはレジストリキーを参照しました。"
+    },
+    "SV.Host.Agent.SilentArtifactMismatch": {
+      "title": "ホストオフライン差分でライブ監視未報告の高リスクファイルを検出",
+      "description": "オフライン VHDX 差分検査が、ライブテレメトリに記録されていない実行ファイル・スクリプト・永続化ファイルを発見しました。"
+    },
+    "SV.Host.Disk.OfflinePersistenceMismatch": {
+      "title": "ホストオフラインレジストリ差分でライブ監視未報告の永続化変更を検出",
+      "description": "オフラインレジストリハイブ比較が、ライブカーネル ETW で観測されなかった隠蔽永続化変更を発見しました。"
+    },
     "HookCoincidence.RemoteInjectionPair": {
       "title": "バッチ横断のリモートメモリ書込とリモート実行プリミティブ対",
       "description": "同一ターゲット PID に対し 500ms 以内にリモートメモリ書き込みとリモートスレッド/APC/コンテキスト実行が連続発生しました。"

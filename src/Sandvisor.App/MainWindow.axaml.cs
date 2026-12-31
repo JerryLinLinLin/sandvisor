@@ -867,10 +867,19 @@ public sealed partial class MainWindow : Window
             && _viewModel.Inspector.ShowDetailStage
             && !_viewModel.IsOnboardingActive
             && !_viewModel.HasBlockingOverlayOpen
+            && !_viewModel.Inspector.IsEndAnalysisConfirmOpen
             && !_viewModel.Inspector.IsFilterDialogOpen
             && !_viewModel.Inspector.IsColumnFilterPopoverOpen)
         {
-            _viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+            if (_viewModel.Inspector.HasDetailDrawer)
+            {
+                _viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
+            }
+            else
+            {
+                _viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
+            }
+
             e.Handled = true;
         }
     }
@@ -1050,6 +1059,13 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            if (_viewModel.IsInspectorSelected && _viewModel.Inspector.IsEndAnalysisConfirmOpen)
+            {
+                _viewModel.Inspector.CancelEndAnalysisCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+
             if (_viewModel.IsInspectorSelected && _viewModel.Inspector.IsFilterDialogOpen)
             {
                 _viewModel.Inspector.CloseGlobalFilterDialogCommand.Execute(null);
@@ -1074,17 +1090,6 @@ public sealed partial class MainWindow : Window
             if (_viewModel.IsInspectorSelected && _viewModel.Inspector.IsRenamingDetailArchived)
             {
                 _viewModel.Inspector.CancelDetailArchivedRenameCommand.Execute(null);
-                e.Handled = true;
-                return;
-            }
-
-            if (_viewModel.IsInspectorSelected
-                && _viewModel.Inspector.ShowDetailStage
-                && _viewModel.Inspector.IsTabTimeline
-                && _viewModel.Inspector.IsTimelineScoped
-                && FocusManager?.GetFocusedElement() is not TextBox)
-            {
-                _viewModel.Inspector.ResetTimelineToOverviewCommand.Execute(null);
                 e.Handled = true;
                 return;
             }
