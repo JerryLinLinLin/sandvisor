@@ -1136,8 +1136,9 @@ internal sealed partial class ProcessTrustTable
         }
 
         string normalizedModulePath = TrustDampingPolicy.NormalizePath(modulePath);
-        bool isSystemModule = TrustDampingPolicy.IsProtectedWindowsSystemDirectory(normalizedModulePath);
-        if (kernelSignatureLevel != 1 && !isSystemModule && !IsForeignModulePath(normalizedModulePath))
+        bool isForeignModule = IsForeignModulePath(normalizedModulePath);
+        bool isSystemModule = !isForeignModule && TrustDampingPolicy.IsProtectedWindowsSystemDirectory(normalizedModulePath);
+        if (kernelSignatureLevel != 1 && !isSystemModule && !isForeignModule)
         {
             return false;
         }

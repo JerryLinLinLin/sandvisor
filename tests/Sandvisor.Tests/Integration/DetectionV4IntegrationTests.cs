@@ -3018,6 +3018,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WMINet_Utils.dll", Mixed),
             ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Users\u\Downloads\WMINet_Utils.dll", Heavy),
             ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Program Files\Contoso\WMINet_Utils.dll", Heavy),
+            ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Windows\System32\spool\drivers\color\WMINet_Utils.dll", Heavy),
+            ("WMINet_Utils.dll+0x4547", AllAtOnce, @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files\WMINet_Utils.dll", Heavy),
             ("WMINet_Utils.dll+0x4547", $"{FirstIsDebug}, enabledPrivs=0x00100400", null, Heavy),
             ("tool.exe+0x4547", AllAtOnce, null, Heavy),
         ];
@@ -3351,8 +3353,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             Assert.True(session.StrongFindingIds.Count == 0, $"{name}: {string.Join(", ", session.StrongFindingIds)}");
         }
 
-        // Drivers and programs in their usual folders are no finding at all, in whatever form the path is written and
-        // whatever folder or server the arguments name.
+        // Drivers and programs in their usual folders are no finding at all, in whatever form the path is written, when
+        // the arguments name another folder, a server or a Windows tool.
         string[] usual =
         [
             @"system32\drivers\contoso.sys",
@@ -3364,6 +3366,11 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             @"""C:\Program Files\Java\bin\java.exe"" -Djava.io.tmpdir=C:\Windows\Temp\contoso -jar ""C:\Program Files\Contoso\jobs.jar""",
             @"""C:\Program Files\Contoso\svc.exe"" --cache C:\Windows\Temp\contoso --server relay.example.com",
             @"""C:\Program Files\Contoso\svc.exe"" --data C:\ProgramData\Contoso --module core.dll",
+            @"""C:\Program Files\MSBuild Agent\agent.exe"" --log C:\ProgramData\Contoso\agent.log",
+            @"C:\Program Files\MSBuild Agent\agent.exe --log C:\ProgramData\Contoso\agent.log",
+            @"""C:\Program Files\Contoso\agent.exe"" --tools ""C:\BuildTools\MSBuild.exe"" --work C:\ProgramData\Contoso\work",
+            @"C:\Windows\System32\conhost.exe --headless ""C:\Program Files\Contoso\svc.exe"" --data C:\ProgramData\Contoso",
+            @"C:\Windows\System32\rundll32.exe ""C:\Program Files\Contoso\svc.dll"",Run ""C:\ProgramData\Contoso\settings.ini""",
         ];
         using var quiet = new GuestSession(_tempRoot);
         quiet.Start(Pid, @"C:\Users\u\Downloads\setup.exe", "setup.exe");
@@ -3411,6 +3418,11 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             "powershell.exe -nop -w hidden -enc VwByAGkAdABlAC0ASABvAHMAdAA=",
             @"C:\Program Files\Contoso\svc.exe C:\Users\Public\x.com",
 
+            // Names that hold what looks like the start of an argument, and a doubled separator.
+            @"C:\Windows\explorer.exe ""C:\Users\Public\x -b.exe""",
+            @"C:\ProgramData\Update - Copy.exe",
+            @"C:\ProgramData\\x.exe",
+
             // Programs that only look like a driver.
             @"""C:\Users\Public\x.exe"".sys",
             @"C:\Users\Public\x.sys",
@@ -3424,6 +3436,8 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe C:\Users\Public\x.csproj",
             @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\InstallUtil.exe /U C:\Users\Public\x.txt",
             @"msiexec /i C:\Users\Public\x.msi /qn",
+            @"regsvr32 /s /n /u /i:C:\ProgramData\Contoso\x.dat scrobj.dll",
+            @"rundll32.exe shell32.dll,ShellExec_RunDLL C:\ProgramData\Contoso\x.dat",
             @"python -u ""C:\Users\Public\x.txt""",
             @"java -jar C:\Users\Public\x.jar",
         ];

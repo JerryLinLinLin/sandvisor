@@ -195,24 +195,32 @@
       "2"
     ],
     "temporaryOrShellProgram": [
-      "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
-      "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:[^\\s\":]*\\.com(?:[\\s,;']|$)|[^\":]*\\.com\")",
-      "^\\s*\"[^\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
-      "^\\s*[^\\s\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
-      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/](?:[^\\\\/\":\\s]|\\s+[^\\\\/\":\\s-])+\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
-      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\":\\s]+\\.com(?:[\"'\\s,;]|$)",
-      "^\\s*\"[^\"]*(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\"]+\"",
-      "^\\s*[^\\s\"]*(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\\s\"]+(?:\\s+[-/][a-z]|\\s*$)",
-      "(?:^|[\\s\"\\\\/])(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?\\s.*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
-      "(?:^|[\\s\"\\\\/])(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?\\s.*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
-      "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+      "(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+      "(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+      "(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])[^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+      "^\\s*\"[^\"]*(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+      "^\\s*[^\\s\"]*(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+(?:[^\\\\/\":\\s]|\\s+(?:[^\\\\/\":\\s-]|-\\s))+\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\":\\s]+\\.com(?:[\\s,;']|$)",
+      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\":]+\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+      "^\\s*\"[^\"]*(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\"]+\"",
+      "^\\s*[^\\s\"]*(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\\s\"]+(?:\\s+[-/][a-z]|\\s*$)",
+      "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
       "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
       "^\\s*\"?%comspec%",
       "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)"
     ],
+    "windowsToolWithUserFile": [
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)%(?:te?mp|public|\\w*appdata|programdata|\\w+profile)%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)%(?:te?mp|public|\\w*appdata|programdata|\\w+profile)%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?rundll32(?:\\.exe)?\"?\\s+(?:[^\\s\"]*[\\\\/]sys(?:tem32|wow64)[\\\\/])?\\w+(?:\\.dll)?,\\S+\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]"
+    ],
     "appDataProgram": [
       "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])(?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
-      "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])(?:[^\\s\":]*\\.com(?:[\\s,;']|$)|[^\":]*\\.com\")",
+      "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])(?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+      "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])[^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
       "^\\s*\"[^\"]*(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])",
       "^\\s*[^\\s\"]*(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])",
       "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])"
@@ -5885,7 +5893,8 @@
             "op": "regex",
             "value": [
               "(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])(?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:cpl|dll|exe|jar|msi|ocx|pif|pyw?|scr|sct)(?:[\"'\\s,;]|$)",
-              "(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])(?:[^\\s\":]*\\.com(?:[\\s,;']|$)|[^\":]*\\.com\")",
+              "(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])(?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+              "(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])[^\":]*\\.(?:com|cpl|dll|exe|jar|msi|ocx|pif|pyw?|scr|sct)\"",
               "^\\s*\"?(?:[^\"]*[\\\\/])?(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])",
               "^\\s*\"?(?:[^\"]*[\\\\/])?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])",
               "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])"
@@ -6067,6 +6076,11 @@
               {
                 "field": "data",
                 "op": "regex",
+                "list": "windowsToolWithUserFile"
+              },
+              {
+                "field": "data",
+                "op": "regex",
                 "list": "appDataProgram"
               }
             ]
@@ -6147,7 +6161,7 @@
     {
       "id": "SV.Chain.Persist.DebuggerRedirect",
       "title": "Start or end of a program runs a command shell or a program from a temporary folder",
-      "description": "The debugger or exit monitor of another program was set to a command shell, a Windows host process, or a program in a temporary folder.",
+      "description": "The debugger or exit monitor of another program was set to a command shell, a Windows host process, a program in a temporary folder, or another program that runs a file from a user folder or ProgramData.",
       "group": "SV.Chain.Persist.StartRedirect",
       "groupTitle": "Start of a program or Windows component redirected",
       "severity": "suspicious",
@@ -6219,6 +6233,11 @@
               {
                 "field": "data",
                 "op": "regex",
+                "list": "windowsToolWithUserFile"
+              },
+              {
+                "field": "data",
+                "op": "regex",
                 "value": "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:regsvr32|rundll32|svchost)(?:\\.exe)?(?:[\"\\s]|$)"
               }
             ]
@@ -6281,7 +6300,7 @@
     {
       "id": "SV.Chain.Persist.LibraryRedirect",
       "title": "Other programs set to load code from a temporary folder or a script",
-      "description": "A component that other programs load was set to a program or library in a temporary folder, to a script, or to a command shell.",
+      "description": "A component that other programs load was set to a program or library in a temporary folder, to a script, to a command shell, or to another program that runs a file from a user folder or ProgramData.",
       "group": "SV.Chain.Persist.StartRedirect",
       "groupTitle": "Start of a program or Windows component redirected",
       "severity": "suspicious",
@@ -6354,9 +6373,18 @@
                 "value": "\\LocalServer32"
               },
               {
-                "field": "data",
-                "op": "regex",
-                "list": "temporaryOrShellProgram"
+                "any": [
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "list": "temporaryOrShellProgram"
+                  },
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "list": "windowsToolWithUserFile"
+                  }
+                ]
               }
             ]
           },
@@ -7145,6 +7173,11 @@
                         "field": "data",
                         "op": "regex",
                         "list": "temporaryOrShellProgram"
+                      },
+                      {
+                        "field": "data",
+                        "op": "regex",
+                        "list": "windowsToolWithUserFile"
                       },
                       {
                         "field": "data",

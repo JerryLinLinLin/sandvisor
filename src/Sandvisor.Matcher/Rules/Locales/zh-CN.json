@@ -2804,7 +2804,7 @@
     },
     "SV.Chain.Persist.DebuggerRedirect": {
       "title": "程序启动或结束时运行命令行外壳或临时文件夹中的程序",
-      "description": "另一个程序的调试器或退出监视程序被设为命令行外壳、Windows 宿主进程或临时文件夹中的程序。"
+      "description": "另一个程序的调试器或退出监视程序被设为命令行外壳、Windows 宿主进程、临时文件夹中的程序，或会运行用户文件夹或 ProgramData 中文件的其他程序。"
     },
     "SV.Chain.Persist.WindowsToolRedirect": {
       "title": "登录屏幕工具或 Microsoft Defender 的启动被重定向",
@@ -2812,7 +2812,7 @@
     },
     "SV.Chain.Persist.LibraryRedirect": {
       "title": "其他程序被设为加载临时文件夹中的代码或脚本",
-      "description": "其他程序会加载的某个组件被设为临时文件夹中的程序或库文件、脚本或命令行外壳。"
+      "description": "其他程序会加载的某个组件被设为临时文件夹中的程序或库文件、脚本、命令行外壳，或会运行用户文件夹或 ProgramData 中文件的其他程序。"
     },
     "SV.Chain.Persist.ScriptedLibrary": {
       "title": "脚本或命令行登记了用户文件夹中的组件",

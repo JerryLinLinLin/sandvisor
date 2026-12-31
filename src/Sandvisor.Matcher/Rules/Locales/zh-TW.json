@@ -2804,7 +2804,7 @@
     },
     "SV.Chain.Persist.DebuggerRedirect": {
       "title": "程式啟動或結束時執行命令列殼層或暫存資料夾中的程式",
-      "description": "另一個程式的偵錯工具或結束監視程式被設為命令列殼層、Windows 主控處理程序或暫存資料夾中的程式。"
+      "description": "另一個程式的偵錯工具或結束監視程式被設為命令列殼層、Windows 主控處理程序、暫存資料夾中的程式，或會執行使用者資料夾或 ProgramData 中檔案的其他程式。"
     },
     "SV.Chain.Persist.WindowsToolRedirect": {
       "title": "登入畫面工具或 Microsoft Defender 的啟動被重新導向",
@@ -2812,7 +2812,7 @@
     },
     "SV.Chain.Persist.LibraryRedirect": {
       "title": "其他程式被設為載入暫存資料夾中的程式碼或指令碼",
-      "description": "其他程式會載入的某個元件被設為暫存資料夾中的程式或程式庫、指令碼或命令列殼層。"
+      "description": "其他程式會載入的某個元件被設為暫存資料夾中的程式或程式庫、指令碼、命令列殼層，或會執行使用者資料夾或 ProgramData 中檔案的其他程式。"
     },
     "SV.Chain.Persist.ScriptedLibrary": {
       "title": "指令碼或命令列登記了使用者資料夾中的元件",

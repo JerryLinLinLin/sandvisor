@@ -39,13 +39,20 @@ internal sealed partial class ProcessTrustTable
 
     /// <summary>
     /// Only the system folders of Windows are left out. Users can write to some of the others, such as Temp. A library
-    /// named like the one that Windows has for WMI is checked in a program folder too, because calls are judged by it.
+    /// named like the one that Windows has for WMI is checked everywhere but in the folder of a .NET Framework version,
+    /// because calls are judged by it. Users can write to some folders below that one and below System32.
     /// </summary>
-    private static bool IsForeignModulePath(string normalizedPath) =>
-        normalizedPath.Length > 0
-        && !TrustDampingPolicy.IsProtectedWindowsSystemDirectory(normalizedPath)
-        && (!TrustDampingPolicy.IsInProgramFiles(normalizedPath)
-            || normalizedPath.EndsWith(@"\" + WmiClientLibraryName, StringComparison.OrdinalIgnoreCase));
+    private static bool IsForeignModulePath(string normalizedPath)
+    {
+        const string FrameworkFolders = @"C:\WINDOWS\MICROSOFT.NET\FRAMEWORK";
+        const int SeparatorsInFrameworkPath = 5;
+        return normalizedPath.EndsWith(@"\" + WmiClientLibraryName, StringComparison.OrdinalIgnoreCase)
+            ? !normalizedPath.StartsWith(FrameworkFolders, StringComparison.Ordinal)
+                || normalizedPath.AsSpan().Count('\\') != SeparatorsInFrameworkPath
+            : normalizedPath.Length > 0
+                && !TrustDampingPolicy.IsProtectedWindowsSystemDirectory(normalizedPath)
+                && !TrustDampingPolicy.IsInProgramFiles(normalizedPath);
+    }
 
     private ForeignModule? RecordForeignModuleLocked(ProcessTrustRecord process, string normalizedPath)
     {

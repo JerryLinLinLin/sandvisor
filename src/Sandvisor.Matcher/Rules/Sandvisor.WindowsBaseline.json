@@ -4,6 +4,13 @@
   "name": "Windows Behavior Baseline",
   "description": "Persistence, service and scheduled task control, LOLBins, scripting, WMI, discovery bursts, security tampering, and DLL hijacking.",
   "lists": {
+    "windowsToolWithUserFile": [
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)%(?:te?mp|public|\\w*appdata|programdata|\\w+profile)%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)%(?:te?mp|public|\\w*appdata|programdata|\\w+profile)%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?rundll32(?:\\.exe)?\"?\\s+(?:[^\\s\"]*[\\\\/]sys(?:tem32|wow64)[\\\\/])?\\w+(?:\\.dll)?,\\S+\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]"
+    ],
     "userDropFolders": [
       "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
       "?:\\Users\\*\\AppData\\Roaming\\**\\*",
@@ -915,23 +922,32 @@
             "value": "ImagePath"
           },
           {
-            "field": "data",
-            "op": "regex",
-            "value": [
-              "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
-              "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
-              "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:[^\\s\":]*\\.com(?:[\\s,;']|$)|[^\":]*\\.com\")",
-              "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:[^\\s\":]*\\.com(?:[\\s,;']|$)|[^\":]*\\.com\")",
-              "^\\s*\"[^\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
-              "^\\s*[^\\s\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
-              "(?:^|[\\s\"\\\\/])(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?\\s.*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
-              "(?:^|[\\s\"\\\\/])(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?\\s.*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
-              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
-              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/]",
-              "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
-              "^\\s*\"?%comspec%",
-              "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)",
-              "[\\s\"'\\\\/](?:cmd|powershell|pwsh|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)"
+            "any": [
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+                  "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+                  "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+                  "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/][^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+                  "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+                  "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/][^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+                  "^\\s*\"[^\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+                  "^\\s*[^\\s\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+                  "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
+                  "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/]",
+                  "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
+                  "^\\s*\"?%comspec%",
+                  "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)",
+                  "[\\s\"'\\\\/](?:cmd|powershell|pwsh|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)"
+                ]
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "list": "windowsToolWithUserFile"
+              }
             ]
           }
         ]
