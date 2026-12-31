@@ -12,6 +12,9 @@ public sealed record OpenEvent(
     ulong ProcessStartKey,
     IReadOnlyDictionary<string, string> Fields)
 {
+    /// <summary>How long a record can take to arrive. The kernel hands out its buffers once a second.</summary>
+    public static readonly TimeSpan MaxDelay = TimeSpan.FromSeconds(5);
+
     // Scoped to this capture epoch. Zero means missing, never a wildcard.
     public int ParentProcessId { get; init; }
 
@@ -39,6 +42,14 @@ public sealed record OpenEvent(
     /// Whether the kernel now confirms a start that was pending before. Rules look at such a start a second time.
     /// </summary>
     public bool IsStartConfirmation { get; init; }
+
+    /// <summary>
+    /// Whether records from before this start came after it, for example the write of the file that it runs. Rules then
+    /// look at the start again.
+    /// </summary>
+    public bool IsRepeatedStart { get; init; }
+
+    internal bool IsLookedAtAgain => IsStartConfirmation || IsRepeatedStart;
 
     /// <summary>
     /// Whether that confirmation put the process under another program than before. What its start showed is then

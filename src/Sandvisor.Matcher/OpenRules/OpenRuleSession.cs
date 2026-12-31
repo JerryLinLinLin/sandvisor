@@ -505,7 +505,7 @@ public sealed class OpenRuleSession
             {
                 start.ExitTicks = item.ProcessExitTicks ?? start.ExitTicks;
                 start.LastSeen = ++_startsSeen;
-                isSecondLook = item.IsStartConfirmation && !start.Restored;
+                isSecondLook = item.IsLookedAtAgain && !start.Restored;
                 if (item.HasOtherCreator && runProcessTracking)
                 {
                     start.Matched = null;

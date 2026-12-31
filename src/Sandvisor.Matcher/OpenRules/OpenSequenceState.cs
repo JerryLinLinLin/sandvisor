@@ -106,9 +106,6 @@ internal sealed class OpenSequenceState
     private readonly HashSet<int> _rulesWithConditionalEvidence = [];
     private readonly Dictionary<ulong, ProcessLifetime> _starts = [];
 
-    // Known starts that the kernel has not confirmed. Rules look at them once more, so they can still be an earlier step.
-    private readonly HashSet<ulong> _pendingStarts = [];
-
     // Records that matched a step without an earlier one. A process start or parent that arrives later can still join them.
     private readonly Dictionary<SkippedStep, SkippedRecord> _skipped = [];
 
@@ -212,12 +209,11 @@ internal sealed class OpenSequenceState
         }
 
         _starts[key] = start;
-        _ = item.IsStartPending ? _pendingStarts.Add(key) : _pendingStarts.Remove(key);
 
         // A process that starts after every skipped record cannot join them.
         if (prior.Key == 0
             ? start.Started <= _newestSkipped + MaxBoundedClockSkewTicks
-            : start.ParentKey != prior.ParentKey || start.Exited > prior.Exited || item.IsStartConfirmation)
+            : start.ParentKey != prior.ParentKey || start.Exited > prior.Exited || item.IsLookedAtAgain)
         {
             _hasLateLink = true;
             _ = _lateStarts.Add(key);
@@ -311,7 +307,8 @@ internal sealed class OpenSequenceState
             case "sameProcess":
                 // The earlier step is the start of the process, so it came first even where the clocks say otherwise.
                 return _lateStarts.Contains(target.Key)
-                    && HoldsEarlierStep(paths, target, record with { Ticks = record.Ticks + MaxBoundedClockSkewTicks });
+                    && _starts.TryGetValue(target.Key, out ProcessLifetime own)
+                    && HoldsEarlierStep(paths, target, record with { Ticks = Math.Max(record.Ticks, own.Started) });
             case "child" or "descendant":
                 return HasLateAncestor(paths, target, record);
         }
@@ -321,7 +318,7 @@ internal sealed class OpenSequenceState
         {
             if (IsEarlierStep(source, prior, target, record)
                 && (record.Relation == "anyProcess"
-                    ? _lateStarts.Contains(source.Key)
+                    ? _lateStarts.Contains(source.Key) && (source.Key != target.Key || prior.Last != record.Ticks)
                     : IsLinkedLate(source.Key, target.Key, record.Relation == "parent", ref budget)))
             {
                 return true;
@@ -333,8 +330,7 @@ internal sealed class OpenSequenceState
 
     private static bool IsEarlierStep(Prefix source, Window prior, Prefix target, SkippedRecord record) =>
         source.Next == target.Next && source.Artifact == target.Artifact && source.Version == target.Version
-        && prior.First >= record.Earliest && prior.Last <= record.Ticks
-        && (source.Key != target.Key || prior.Last != record.Ticks);
+        && prior.First >= record.Earliest && prior.Last <= record.Ticks;
 
     private static bool HoldsEarlierStep(PartialMatches paths, Prefix source, SkippedRecord record) =>
         (paths.TryGetValue(source, out Window prior) && IsEarlierStep(source, prior, source, record))
@@ -438,7 +434,6 @@ internal sealed class OpenSequenceState
         if (victimKey != 0)
         {
             _starts.Remove(victimKey);
-            _ = _pendingStarts.Remove(victimKey);
             if (!victimExited || oldestTime > now - RecentExitTicks)
             {
                 GapCauses |= OpenGapCauses.ProcessLimit;
@@ -514,7 +509,7 @@ internal sealed class OpenSequenceState
                     continue;
                 }
 
-                if (i > 0 && item.IsStartConfirmation)
+                if (i > 0 && item.IsLookedAtAgain)
                 {
                     // The first look at this start did not find the earlier step.
                     _ = _skipped.Remove(new SkippedStep(index, Key(i, step, item, isConditional: false)));
@@ -556,7 +551,7 @@ internal sealed class OpenSequenceState
                     new Window(first, now, ++_nextOrder, nextSequences, nextActors),
                     steps,
                     earliest,
-                    item.IsHostAudit);
+                    item);
             }
         }
 
@@ -567,7 +562,8 @@ internal sealed class OpenSequenceState
         step.CanComeFirst
         && (step.Relation != "sameProcess"
             || (item.Event != "process.start"
-                && (!_starts.ContainsKey(item.ProcessStartKey) || _pendingStarts.Contains(item.ProcessStartKey))));
+                && (!_starts.TryGetValue(item.ProcessStartKey, out ProcessLifetime start)
+                    || item.TimestampUtc.UtcTicks <= start.Started + OpenEvent.MaxDelay.Ticks)));
 
     private static long[] AppendSequence(long[]? prior, long sequence)
     {
@@ -699,10 +695,6 @@ internal sealed class OpenSequenceState
         step.SameArtifact ? item.ArtifactVersion : 0,
         isConditional);
 
-    /// <summary>Whether the first look at a start left this partial match, which its confirmation must not continue.</summary>
-    private static bool IsSameStart(Prefix source, Window prior, OpenEvent item) =>
-        item.IsStartConfirmation && source.Key == item.ProcessStartKey && prior.Last == item.TimestampUtc.UtcTicks;
-
     private bool TryAdvance(
         PartialMatches paths,
         int position,
@@ -723,18 +715,21 @@ internal sealed class OpenSequenceState
         }
 
         Prefix target = Key(position, step, item, isConditional);
-        long now = item.TimestampUtc.UtcTicks;
         if (step.Relation == "sameProcess")
         {
             _searchSteps++;
-            if (!paths.TryGetValue(target, out Window prior) || IsSameStart(target, prior, item))
+            if (!paths.TryGetValue(target, out Window prior))
             {
                 return false;
             }
 
-            if (!Eligible(target, prior, earliest, now, item.IsHostAudit))
+            if (!Eligible(target, prior, earliest, item, item.IsHostAudit))
             {
-                paths.Remove(target);
+                if (!item.IsLookedAtAgain)
+                {
+                    paths.Remove(target);
+                }
+
                 return false;
             }
 
@@ -761,7 +756,7 @@ internal sealed class OpenSequenceState
                 current = parent;
                 Prefix ancestor = target with { Pid = parent.Pid, Key = parent.Key };
                 if (paths.TryGetValue(ancestor, out Window prior) && prior.First > first
-                    && Eligible(ancestor, prior, earliest, now, isHostAudit: false))
+                    && Eligible(ancestor, prior, earliest, item, isHostAudit: false))
                 {
                     first = prior.First;
                     priorSequences = prior.Sequences;
@@ -779,8 +774,7 @@ internal sealed class OpenSequenceState
             if (source.Next != position || source.IsConditional != isConditional || prior.First <= first
                 || (step.Relation != "anyProcess" && source.Key == target.Key)
                 || source.Artifact != target.Artifact || source.Version != target.Version
-                || IsSameStart(source, prior, item)
-                || !Eligible(source, prior, earliest, now, isHostAudit: source.Pid == 0 && source.Key == 0))
+                || !Eligible(source, prior, earliest, item, isHostAudit: source.Pid == 0 && source.Key == 0))
             {
                 continue;
             }
@@ -834,8 +828,15 @@ internal sealed class OpenSequenceState
         return first != 0;
     }
 
-    private bool Eligible(Prefix source, Window prior, long earliest, long now, bool isHostAudit)
+    private bool Eligible(Prefix source, Window prior, long earliest, OpenEvent item, bool isHostAudit)
     {
+        long now = item.TimestampUtc.UtcTicks;
+        if (item.IsLookedAtAgain && (prior.Last > now || (prior.Last == now && source.Key == item.ProcessStartKey)))
+        {
+            // Since their first look at this start, the rules have seen what came after it, and the start itself.
+            return false;
+        }
+
         if (prior.Last > now)
         {
             if (prior.Last - now > MaxBoundedClockSkewTicks)
@@ -854,11 +855,11 @@ internal sealed class OpenSequenceState
         Window incoming,
         OpenStep[] steps,
         long earliest,
-        bool isHostAudit)
+        OpenEvent item)
     {
         if (paths.TryGetValue(key, out Window saved))
         {
-            if (incoming.Last < saved.Last - MaxBoundedClockSkewTicks)
+            if (!item.IsLookedAtAgain && incoming.Last < saved.Last - MaxBoundedClockSkewTicks)
             {
                 GapCauses |= OpenGapCauses.ClockRollback;
             }
@@ -872,7 +873,7 @@ internal sealed class OpenSequenceState
         {
             int limit = steps.Any(static step => step.SearchesAllMatches) ? MaxSearchedPrefixes : MaxPrefixes;
             if (paths.Count >= limit
-                && (isHostAudit || !RemoveFinished(paths, limit, steps, incoming.Last, earliest)))
+                && (item.IsHostAudit || !RemoveFinished(paths, limit, steps, incoming.Last, earliest)))
             {
                 Prefix victim = default;
                 long oldest = long.MaxValue;

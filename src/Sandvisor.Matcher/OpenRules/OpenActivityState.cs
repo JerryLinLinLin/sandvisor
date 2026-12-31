@@ -196,6 +196,11 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
 
             List<Row> queue = domains[i] ??= [];
             Expire(queue, earliest);
+            if (item.IsLookedAtAgain && queue.Exists(known => known.Key == row.Key && known.Ticks == ticks))
+            {
+                continue;
+            }
+
             if (queue.Count == MaxCandidates)
             {
                 GapCauses |= OpenGapCauses.ActivityLimit;

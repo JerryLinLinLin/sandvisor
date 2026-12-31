@@ -534,6 +534,9 @@ internal sealed class DetectionEventAdapter
     private readonly Func<long> _timestampProvider;
     private readonly Dictionary<(int Pid, ulong Key), TrackedProcessNode> _processesByKey = [];
     private readonly Dictionary<int, TrackedProcessNode> _latestByPid = [];
+
+    // Programs that a record from before their start can still be on its way for.
+    private readonly Dictionary<(int Pid, ulong Key), (long ArrivedAt, OpenEvent Start)> _recentStarts = [];
     private readonly Dictionary<string, DroppedExecutableAttribution> _droppedExecTrees =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<int> _lsassPids = [];
@@ -675,6 +678,7 @@ internal sealed class DetectionEventAdapter
         _bootSeq = Math.Max(1, bootSeq);
         _processesByKey.Clear();
         _latestByPid.Clear();
+        _recentStarts.Clear();
         _droppedExecTrees.Clear();
         _lsassPids.Clear();
         _processScans.Clear();
@@ -823,6 +827,66 @@ internal sealed class DetectionEventAdapter
         return mask;
     }
 
+    /// <summary>Keeps what is known of a recent start by now. Returns whether it was not in the table yet.</summary>
+    private bool RememberStart((int, ulong) key, OpenEvent start, bool isRecent)
+    {
+        bool isKnown = _recentStarts.TryGetValue(key, out (long ArrivedAt, OpenEvent) known);
+        if (!isKnown && !isRecent)
+        {
+            return false;
+        }
+
+        if (!isKnown && _recentStarts.Count >= MaxTrackedProcesses)
+        {
+            _ = _recentStarts.Remove(_recentStarts.MinBy(static recent => recent.Value.ArrivedAt).Key);
+        }
+
+        _recentStarts[key] = (isKnown ? known.ArrivedAt : _timestampProvider(), start with
+        {
+            IsStartConfirmation = false,
+            HasOtherCreator = false,
+            IsRepeatedStart = true,
+        });
+        return !isKnown;
+    }
+
+    // The host's own clock decides, because a program in the sandbox can put any time on its records.
+    private void ForgetOldStarts()
+    {
+        long now = _timestampProvider();
+        foreach (((int, ulong) key, (long arrivedAt, _)) in _recentStarts)
+        {
+            if (Stopwatch.GetElapsedTime(arrivedAt, now) > OpenEvent.MaxDelay)
+            {
+                _ = _recentStarts.Remove(key);
+            }
+        }
+    }
+
+    /// <summary>
+    /// How many operations come before the point from which none is older than this time.
+    /// </summary>
+    /// <param name="oldestFrom">For each operation, the time of the oldest one from there on, so it never falls.</param>
+    private static int CountUntilNoneIsOlder(long[] oldestFrom, long ticks)
+    {
+        int low = 0;
+        int high = oldestFrom.Length;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (oldestFrom[middle] < ticks)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
+    }
+
     private static ulong ComputeMonotonicDelta(ulong current, ulong previous) =>
         current > previous ? current - previous : 0UL;
 
@@ -944,6 +1008,8 @@ internal sealed class DetectionEventAdapter
         }
 
         List<(long TimestampTicks, int Order, OpenEvent Event)>? orderedProcs = null;
+        var newStarts = new HashSet<(int Pid, ulong Key)>();
+        var confirmations = new HashSet<(int Pid, ulong Key)>();
         if (batch.Processes is { Count: > 0 } processes)
         {
             orderedProcs = new List<(long TimestampTicks, int Order, OpenEvent Event)>(processes.Count);
@@ -955,7 +1021,17 @@ internal sealed class DetectionEventAdapter
                     continue;
                 }
 
+                long newestKnown = _nextInsertionOrder;
                 TrackedProcessNode node = TrackProcess(proc, out bool isStartConfirmed, out bool hasOtherCreator);
+                if (isStartConfirmed)
+                {
+                    _ = confirmations.Add((node.ProcessId, node.ProcessStartKey));
+                }
+                else if (node.InsertionOrder > newestKnown)
+                {
+                    _ = newStarts.Add((node.ProcessId, node.ProcessStartKey));
+                }
+
                 TrackLatestTimestamp(ref latestGuestTimestamp, proc.StartedAtUtc);
                 if (proc.ExitedAtUtc.HasValue)
                 {
@@ -1179,6 +1255,32 @@ internal sealed class DetectionEventAdapter
         int procCount = orderedProcs?.Count ?? 0;
         int opIndex = 0;
         int opCount = orderedOps?.Count ?? 0;
+
+        // Kernel sessions deliver separately, so a program is often known before the write of its own file. The rules look
+        // at its start again after the last operation from before it.
+        var oldestFrom = new long[opCount];
+        for (int i = opCount - 1; i >= 0; i--)
+        {
+            oldestFrom[i] = Math.Min(orderedOps![i].TimestampTicks, i + 1 < opCount ? oldestFrom[i + 1] : long.MaxValue);
+        }
+
+        var repeats = new PriorityQueue<(int Pid, ulong Key), (int AfterOperation, long Ticks)>();
+        ForgetOldStarts();
+        foreach (((int, ulong) key, (_, OpenEvent start)) in _recentStarts)
+        {
+            RepeatAfterOlderOperations(key, start);
+        }
+
+        void RepeatAfterOlderOperations((int, ulong) key, OpenEvent start)
+        {
+            long ticks = start.TimestampUtc.UtcTicks;
+            int last = CountUntilNoneIsOlder(oldestFrom, ticks) - 1;
+            if (last >= opIndex)
+            {
+                repeats.Enqueue(key, (last, ticks));
+            }
+        }
+
         int sigIndex = 0;
         int sigCount = orderedSignals?.Count ?? 0;
 
@@ -1191,7 +1293,17 @@ internal sealed class DetectionEventAdapter
             // Tie-break order on identical timestamp: process.start <= api.signal <= sequenced ops.
             if (procTicks <= sigTicks && procTicks <= opTicks)
             {
-                outputEvents.Add(orderedProcs![procIndex].Event);
+                OpenEvent start = orderedProcs![procIndex].Event;
+                outputEvents.Add(start);
+                (int, ulong) key = (start.ProcessId, start.ProcessStartKey);
+
+                // The guest sends its whole list again and again, so a start that is only known longer does not count.
+                bool isRecent = confirmations.Remove(key) || newStarts.Contains(key);
+                if (RememberStart(key, start, isRecent))
+                {
+                    RepeatAfterOlderOperations(key, start);
+                }
+
                 procIndex++;
             }
             else if (sigTicks <= opTicks)
@@ -1206,6 +1318,18 @@ internal sealed class DetectionEventAdapter
             else
             {
                 EmitOperationEntry(orderedOps![opIndex]);
+                while (repeats.TryPeek(out (int Pid, ulong Key) due, out (int AfterOperation, long) position)
+                    && position.AfterOperation == opIndex)
+                {
+                    _ = repeats.Dequeue();
+
+                    // A confirmation that comes next is a later look itself, and knows the creator.
+                    if (!confirmations.Contains(due) && _recentStarts.TryGetValue(due, out (long, OpenEvent Start) recent))
+                    {
+                        outputEvents.Add(recent.Start);
+                    }
+                }
+
                 opIndex++;
             }
         }
