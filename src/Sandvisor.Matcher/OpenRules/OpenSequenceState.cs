@@ -106,6 +106,9 @@ internal sealed class OpenSequenceState
     private readonly HashSet<int> _rulesWithConditionalEvidence = [];
     private readonly Dictionary<ulong, ProcessLifetime> _starts = [];
 
+    // Known starts that the kernel has not confirmed. Rules look at them once more, so they can still be an earlier step.
+    private readonly HashSet<ulong> _pendingStarts = [];
+
     // Records that matched a step without an earlier one. A process start or parent that arrives later can still join them.
     private readonly Dictionary<SkippedStep, SkippedRecord> _skipped = [];
 
@@ -185,9 +188,11 @@ internal sealed class OpenSequenceState
             }
 
             if (prior.ParentKey != 0 && start.ParentKey != 0
-                && (prior.ParentKey != start.ParentKey || prior.ParentPid != start.ParentPid))
+                && (prior.ParentKey != start.ParentKey || prior.ParentPid != start.ParentPid)
+                && !item.IsStartConfirmation)
             {
-                // Earlier records were joined through the other parent and are not evaluated again.
+                // Earlier records were joined through the other parent and are not evaluated again. A forged parent must
+                // not clear what other programs did, so for a confirmed start only the records that it hid are reported.
                 Gap(OpenGapCauses.ProcessIdentity);
             }
 
@@ -207,11 +212,12 @@ internal sealed class OpenSequenceState
         }
 
         _starts[key] = start;
+        _ = item.IsStartPending ? _pendingStarts.Add(key) : _pendingStarts.Remove(key);
 
         // A process that starts after every skipped record cannot join them.
         if (prior.Key == 0
             ? start.Started <= _newestSkipped + MaxBoundedClockSkewTicks
-            : start.ParentKey != prior.ParentKey || start.Exited > prior.Exited)
+            : start.ParentKey != prior.ParentKey || start.Exited > prior.Exited || item.IsStartConfirmation)
         {
             _hasLateLink = true;
             _ = _lateStarts.Add(key);
@@ -303,7 +309,9 @@ internal sealed class OpenSequenceState
         switch (record.Relation)
         {
             case "sameProcess":
-                return _lateStarts.Contains(target.Key) && HoldsEarlierStep(paths, target, record);
+                // The earlier step is the start of the process, so it came first even where the clocks say otherwise.
+                return _lateStarts.Contains(target.Key)
+                    && HoldsEarlierStep(paths, target, record with { Ticks = record.Ticks + MaxBoundedClockSkewTicks });
             case "child" or "descendant":
                 return HasLateAncestor(paths, target, record);
         }
@@ -325,7 +333,8 @@ internal sealed class OpenSequenceState
 
     private static bool IsEarlierStep(Prefix source, Window prior, Prefix target, SkippedRecord record) =>
         source.Next == target.Next && source.Artifact == target.Artifact && source.Version == target.Version
-        && prior.First >= record.Earliest && prior.Last <= record.Ticks;
+        && prior.First >= record.Earliest && prior.Last <= record.Ticks
+        && (source.Key != target.Key || prior.Last != record.Ticks);
 
     private static bool HoldsEarlierStep(PartialMatches paths, Prefix source, SkippedRecord record) =>
         (paths.TryGetValue(source, out Window prior) && IsEarlierStep(source, prior, source, record))
@@ -429,6 +438,7 @@ internal sealed class OpenSequenceState
         if (victimKey != 0)
         {
             _starts.Remove(victimKey);
+            _ = _pendingStarts.Remove(victimKey);
             if (!victimExited || oldestTime > now - RecentExitTicks)
             {
                 GapCauses |= OpenGapCauses.ProcessLimit;
@@ -504,6 +514,12 @@ internal sealed class OpenSequenceState
                     continue;
                 }
 
+                if (i > 0 && item.IsStartConfirmation)
+                {
+                    // The first look at this start did not find the earlier step.
+                    _ = _skipped.Remove(new SkippedStep(index, Key(i, step, item, isConditional: false)));
+                }
+
                 bool isNextConditional = needsImpostor || isPriorConditional;
                 long[] nextSequences = AppendSequence(priorSequences, item.Sequence);
                 ulong[] nextActors = AppendActor(priorActors, item.ProcessStartKey);
@@ -548,7 +564,10 @@ internal sealed class OpenSequenceState
     }
 
     private bool CanJoinLater(OpenStep step, OpenEvent item) =>
-        step.CanComeFirst && (step.Relation != "sameProcess" || !_starts.ContainsKey(item.ProcessStartKey));
+        step.CanComeFirst
+        && (step.Relation != "sameProcess"
+            || (item.Event != "process.start"
+                && (!_starts.ContainsKey(item.ProcessStartKey) || _pendingStarts.Contains(item.ProcessStartKey))));
 
     private static long[] AppendSequence(long[]? prior, long sequence)
     {
@@ -680,6 +699,10 @@ internal sealed class OpenSequenceState
         step.SameArtifact ? item.ArtifactVersion : 0,
         isConditional);
 
+    /// <summary>Whether the first look at a start left this partial match, which its confirmation must not continue.</summary>
+    private static bool IsSameStart(Prefix source, Window prior, OpenEvent item) =>
+        item.IsStartConfirmation && source.Key == item.ProcessStartKey && prior.Last == item.TimestampUtc.UtcTicks;
+
     private bool TryAdvance(
         PartialMatches paths,
         int position,
@@ -704,7 +727,7 @@ internal sealed class OpenSequenceState
         if (step.Relation == "sameProcess")
         {
             _searchSteps++;
-            if (!paths.TryGetValue(target, out Window prior))
+            if (!paths.TryGetValue(target, out Window prior) || IsSameStart(target, prior, item))
             {
                 return false;
             }
@@ -756,6 +779,7 @@ internal sealed class OpenSequenceState
             if (source.Next != position || source.IsConditional != isConditional || prior.First <= first
                 || (step.Relation != "anyProcess" && source.Key == target.Key)
                 || source.Artifact != target.Artifact || source.Version != target.Version
+                || IsSameStart(source, prior, item)
                 || !Eligible(source, prior, earliest, now, isHostAudit: source.Pid == 0 && source.Key == 0))
             {
                 continue;

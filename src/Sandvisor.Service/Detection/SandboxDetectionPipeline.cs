@@ -315,7 +315,6 @@ internal sealed partial class SandboxDetectionPipeline
             || _pendingHasHostVerifiedTamper
             || _pendingHostEgressSubstantive
             || HasPendingSemanticDeltaActivity()
-            || _adapter.HasOverdueStart
             || _heldMatches.Count > 0
             || _heldConditionalMatches.Count > 0
             || _adapter.HasPendingHostNetworkAttribution);
@@ -420,8 +419,6 @@ internal sealed partial class SandboxDetectionPipeline
         {
             _ = _adapter.DrainExpiredPendingHostNetworkEvents(flushAll: false, expiredHostEvents);
         }
-
-        _adapter.DrainUnconfirmedStarts(flushAll: false, expiredHostEvents);
 
         if (expiredHostEvents.Count == 0 && !HasPendingSliceWork)
         {
@@ -847,8 +844,6 @@ internal sealed partial class SandboxDetectionPipeline
         {
             _ = _adapter.DrainExpiredPendingHostNetworkEvents(flushAll: true, trailingEvents);
         }
-
-        _adapter.DrainUnconfirmedStarts(flushAll: true, trailingEvents);
 
         return EvaluateAdaptedEventsCore(
             events: trailingEvents,

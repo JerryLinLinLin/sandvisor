@@ -55,6 +55,8 @@ internal sealed partial class ProcessTrustTable
                 isComplete &= trust == ChainLinkTrust.Acceptable;
             }
 
+            // A parent that only the process itself names can make a chain untrusted, but never clean.
+            isComplete &= isLauncher || link.HasStartRecord;
             isComplete &= AddParentLinkLocked(
                 links,
                 link,

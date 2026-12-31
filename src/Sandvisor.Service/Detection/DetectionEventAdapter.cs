@@ -109,9 +109,12 @@ internal sealed class DetectionEventAdapter
 
         public required DateTimeOffset StartedAtUtc { get; init; }
 
-        public required string ExecutionTreeGroup { get; init; }
+        public required string ExecutionTreeGroup { get; set; }
 
-        public required int Depth { get; init; }
+        public required int Depth { get; set; }
+
+        /// <summary>Whether only the parent that the process names is known, and not yet who created it.</summary>
+        public bool IsStartPending { get; set; }
 
         public required bool IsShellOrBrowserContainer { get; init; }
 
@@ -119,7 +122,7 @@ internal sealed class DetectionEventAdapter
 
         public bool IsAlive { get; set; }
 
-        public (int Pid, ulong Key)? ParentKey { get; init; }
+        public (int Pid, ulong Key)? ParentKey { get; set; }
 
         public int ChildCount { get; set; }
 
@@ -529,10 +532,6 @@ internal sealed class DetectionEventAdapter
     ];
 
     private readonly Func<long> _timestampProvider;
-
-    // Programs that the guest agent knows before the kernel reports their start. What came before the start, such as the
-    // write of the program file, is still on its way then, so rules that look at the order would miss it.
-    private readonly Dictionary<TrackedProcessNode, (TelemetryProcessRecord Record, long HeldSince)> _unconfirmedStarts = [];
     private readonly Dictionary<(int Pid, ulong Key), TrackedProcessNode> _processesByKey = [];
     private readonly Dictionary<int, TrackedProcessNode> _latestByPid = [];
     private readonly Dictionary<string, DroppedExecutableAttribution> _droppedExecTrees =
@@ -684,7 +683,6 @@ internal sealed class DetectionEventAdapter
         _wfpBlockedWindow.Clear();
         _guestNetworkAttributionRing.Clear();
         _pendingHostNetworkRing.Clear();
-        _unconfirmedStarts.Clear();
         _taintedContainers.Clear();
         _unbackedSpawnedChildClusters.Clear();
         _healthWatermarks.Clear();
@@ -706,7 +704,7 @@ internal sealed class DetectionEventAdapter
     public void SeedProcessFromDb(TelemetryProcessRecord process)
     {
         ArgumentNullException.ThrowIfNull(process);
-        _ = TrackProcess(process);
+        _ = TrackProcess(process, out _, out _);
     }
 
     public EventCategoryMask ComputePreBatchGapMask(GuestTelemetryBatch batch)
@@ -957,27 +955,22 @@ internal sealed class DetectionEventAdapter
                     continue;
                 }
 
-                TrackedProcessNode node = TrackProcess(proc);
+                TrackedProcessNode node = TrackProcess(proc, out bool isStartConfirmed, out bool hasOtherCreator);
                 TrackLatestTimestamp(ref latestGuestTimestamp, proc.StartedAtUtc);
                 if (proc.ExitedAtUtc.HasValue)
                 {
                     TrackLatestTimestamp(ref latestGuestTimestamp, proc.ExitedAtUtc.Value);
                 }
 
-                if (proc.IsStartPending)
-                {
-                    long heldSince = _unconfirmedStarts.TryGetValue(node, out (TelemetryProcessRecord, long HeldSince) held)
-                        ? held.HeldSince
-                        : _timestampProvider();
-                    _unconfirmedStarts[node] = (proc, heldSince);
-                    continue;
-                }
-
-                _ = _unconfirmedStarts.Remove(node);
                 OpenEvent? procEvent = BuildProcessStartEvent(proc, node);
                 if (procEvent is not null)
                 {
-                    orderedProcs.Add((procEvent.TimestampUtc.UtcTicks, i, procEvent));
+                    orderedProcs.Add((procEvent.TimestampUtc.UtcTicks, i, procEvent with
+                    {
+                        IsStartPending = proc.IsStartPending,
+                        IsStartConfirmation = isStartConfirmed,
+                        HasOtherCreator = hasOtherCreator,
+                    }));
                 }
             }
 
@@ -1353,37 +1346,6 @@ internal sealed class DetectionEventAdapter
         }
     }
 
-    /// <summary>Whether <see cref="DrainUnconfirmedStarts"/> has a start to add although the session goes on.</summary>
-    public bool HasOverdueStart
-    {
-        get
-        {
-            long now = _timestampProvider();
-            return _unconfirmedStarts.Values.Any(held => IsOverdue(held.HeldSince, now));
-        }
-    }
-
-    private static bool IsOverdue(long heldSince, long now) =>
-        Stopwatch.GetElapsedTime(heldSince, now) >= ProcessTrustTable.VerdictWaitLimit;
-
-    /// <summary>
-    /// Adds the starts that the kernel did not confirm in time, so that a lost event does not hide a program.
-    /// </summary>
-    public void DrainUnconfirmedStarts(bool flushAll, List<OpenEvent> outputEvents)
-    {
-        ArgumentNullException.ThrowIfNull(outputEvents);
-        long now = _timestampProvider();
-        foreach ((TrackedProcessNode node, (TelemetryProcessRecord record, long heldSince)) in _unconfirmedStarts)
-        {
-            if ((flushAll || IsOverdue(heldSince, now))
-                && _unconfirmedStarts.Remove(node)
-                && BuildProcessStartEvent(record, node) is { } started)
-            {
-                outputEvents.Add(started);
-            }
-        }
-    }
-
     public int DrainExpiredPendingHostNetworkEvents(bool flushAll, List<OpenEvent> outputEvents)
     {
         ArgumentNullException.ThrowIfNull(outputEvents);
@@ -1655,8 +1617,13 @@ internal sealed class DetectionEventAdapter
             ResolvedStartKey: fallbackKey);
     }
 
-    private TrackedProcessNode TrackProcess(TelemetryProcessRecord proc)
+    /// <param name="proc">The process as the guest reports it.</param>
+    /// <param name="isStartConfirmed">Whether the kernel now confirms a start that was reported before.</param>
+    /// <param name="hasOtherCreator">Whether that moved it to the process tree of another program.</param>
+    private TrackedProcessNode TrackProcess(TelemetryProcessRecord proc, out bool isStartConfirmed, out bool hasOtherCreator)
     {
+        isStartConfirmed = false;
+        hasOtherCreator = false;
         int pid = Math.Max(1, proc.ProcessId);
         DateTimeOffset started = proc.StartedAtUtc == default ? DateTimeOffset.UtcNow : proc.StartedAtUtc.ToUniversalTime();
         ulong startKey = SanitizeStartKey(proc.ProcessStartKey, pid, started.UtcTicks);
@@ -1686,6 +1653,15 @@ internal sealed class DetectionEventAdapter
 
             existing.IsAlive = isAlive;
             _latestByPid[pid] = existing;
+            if (existing.IsStartPending && !proc.IsStartPending)
+            {
+                existing.IsStartPending = false;
+                isStartConfirmed = true;
+                string namedGroup = existing.ExecutionTreeGroup;
+                AttachToConfirmedParent(existing, proc);
+                hasOtherCreator = existing.ExecutionTreeGroup != namedGroup;
+            }
+
             return existing;
         }
 
@@ -1695,18 +1671,7 @@ internal sealed class DetectionEventAdapter
             EvictOldestProcessNodes();
         }
 
-        TrackedProcessNode? parentNode = null;
-        if (proc.ParentProcessId > 0)
-        {
-            parentNode = FindTrackedProcess(proc.ParentProcessId, proc.ParentProcessStartKey);
-        }
-
-        // CreatorProcessId bridging for WMI/SCM/Task Scheduler breakaway launches.
-        TrackedProcessNode? creatorNode = null;
-        if (proc.CreatorProcessId > 0 && proc.CreatorProcessId != proc.ParentProcessId)
-        {
-            creatorNode = FindTrackedProcess(proc.CreatorProcessId, 0);
-        }
+        (TrackedProcessNode? parentNode, TrackedProcessNode? creatorNode) = FindParentAndCreator(proc);
 
         // If a real kernel ProcessStartKey arrives for an already-tracked synthetic pre-ETW snapshot
         // of the same PID, inherit its ExecutionTreeGroup so findings never duplicate across two trees.
@@ -1754,34 +1719,15 @@ internal sealed class DetectionEventAdapter
         }
         else
         {
-            // Prefer tracked non-system creatorNode when ETW CreatorProcessId differs from ParentProcessId
-            // (PPID spoofing / WMI breakaway) so spoofed parents cannot split the child out of the attacker tree.
-            bool preferCreatorOverParent = proc.CreatorProcessId > 4
-                && proc.CreatorProcessId != proc.ParentProcessId
-                && creatorNode is not null
-                && !ShouldSplitNewTreeFromParent(creatorNode);
-
-            if (preferCreatorOverParent)
+            attachedParent = SelectTreeParent(proc, parentNode, creatorNode);
+            if (attachedParent is not null)
             {
-                attachedParent = creatorNode;
-                treeGroup = creatorNode!.ExecutionTreeGroup;
-                depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
-            }
-            else if (parentNode is not null && !ShouldSplitNewTreeFromParent(parentNode))
-            {
-                attachedParent = parentNode;
-                treeGroup = parentNode.ExecutionTreeGroup;
-                depth = Math.Min(MaxExecutionTreeDepth, parentNode.Depth + 1);
-            }
-            else if (creatorNode is not null && !ShouldSplitNewTreeFromParent(creatorNode))
-            {
-                attachedParent = creatorNode;
-                treeGroup = creatorNode.ExecutionTreeGroup;
-                depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
+                treeGroup = attachedParent.ExecutionTreeGroup;
+                depth = Math.Min(MaxExecutionTreeDepth, attachedParent.Depth + 1);
             }
             else if (TryResolveDroppedExecutableTree(proc.ImagePath, started, out DroppedExecutableAttribution dropped))
             {
-                // Creation-time dropped-file attribution (ExecutionTreeGroup remains init-only and immutable).
+                // Creation-time dropped-file attribution.
                 treeGroup = dropped.ExecutionTreeGroup;
                 depth = Math.Min(MaxExecutionTreeDepth, dropped.Depth + 1);
             }
@@ -1820,6 +1766,7 @@ internal sealed class DetectionEventAdapter
             IsShellOrBrowserContainer = isContainer,
             InstanceKey = instanceKey,
             IsAlive = isAlive,
+            IsStartPending = proc.IsStartPending,
             ParentKey = parentKey,
             InsertionOrder = ++_nextInsertionOrder,
         };
@@ -1827,6 +1774,70 @@ internal sealed class DetectionEventAdapter
         _processesByKey[(pid, startKey)] = node;
         _latestByPid[pid] = node;
         return node;
+    }
+
+    private (TrackedProcessNode? Parent, TrackedProcessNode? Creator) FindParentAndCreator(TelemetryProcessRecord proc) =>
+        (proc.ParentProcessId > 0 ? FindTrackedProcess(proc.ParentProcessId, proc.ParentProcessStartKey) : null,
+            proc.CreatorProcessId > 0 && proc.CreatorProcessId != proc.ParentProcessId
+                ? FindTrackedProcess(proc.CreatorProcessId, 0)
+                : null);
+
+    /// <summary>
+    /// The process whose tree a new one belongs to. The creator goes first where it is not the parent that the process
+    /// names, so that a forged parent cannot take a program out of the tree of the one that started it.
+    /// </summary>
+    private static TrackedProcessNode? SelectTreeParent(
+        TelemetryProcessRecord proc, TrackedProcessNode? parent, TrackedProcessNode? creator)
+    {
+        TrackedProcessNode? usableCreator = creator is not null && !ShouldSplitNewTreeFromParent(creator) ? creator : null;
+        TrackedProcessNode? usableParent = parent is not null && !ShouldSplitNewTreeFromParent(parent) ? parent : null;
+        return proc.CreatorProcessId > 4 ? usableCreator ?? usableParent : usableParent ?? usableCreator;
+    }
+
+    /// <summary>
+    /// Moves a process, with everything it started, to the tree of the program that really created it. Until the
+    /// kernel confirmed the start, only the parent that the process names was known.
+    /// </summary>
+    private void AttachToConfirmedParent(TrackedProcessNode node, TelemetryProcessRecord proc)
+    {
+        (TrackedProcessNode? parent, TrackedProcessNode? creator) = FindParentAndCreator(proc);
+        if (SelectTreeParent(proc, parent, creator) is not { } confirmed
+            || confirmed == node
+            || node.ParentKey == (confirmed.ProcessId, confirmed.ProcessStartKey))
+        {
+            return;
+        }
+
+        string oldGroup = node.ExecutionTreeGroup;
+        TrackedProcessNode? oldParent = node.ParentKey is { } oldKey ? _processesByKey.GetValueOrDefault(oldKey) : null;
+        if (oldParent is null ? node.Depth > 0 : oldParent.ExecutionTreeGroup != oldGroup)
+        {
+            // Something stronger than the parent put it there: a program that injected into the parent or wrote its file.
+            return;
+        }
+
+        if (oldParent is not null)
+        {
+            oldParent.ChildCount = Math.Max(0, oldParent.ChildCount - 1);
+        }
+
+        confirmed.ChildCount++;
+        node.ParentKey = (confirmed.ProcessId, confirmed.ProcessStartKey);
+        var seen = new HashSet<TrackedProcessNode> { confirmed, node };
+        var moved = new Queue<(TrackedProcessNode Node, int Depth)>([(node, confirmed.Depth + 1)]);
+        while (moved.TryDequeue(out (TrackedProcessNode Node, int Depth) next))
+        {
+            next.Node.ExecutionTreeGroup = confirmed.ExecutionTreeGroup;
+            next.Node.Depth = Math.Min(MaxExecutionTreeDepth, next.Depth);
+            (int, ulong) key = (next.Node.ProcessId, next.Node.ProcessStartKey);
+            foreach (TrackedProcessNode child in _processesByKey.Values)
+            {
+                if (child.ParentKey == key && child.ExecutionTreeGroup == oldGroup && seen.Add(child))
+                {
+                    moved.Enqueue((child, next.Depth + 1));
+                }
+            }
+        }
     }
 
     private static bool ShouldSplitNewTreeFromParent(TrackedProcessNode parent) =>

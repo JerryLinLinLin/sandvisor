@@ -30,6 +30,23 @@ public sealed record OpenEvent(
     public bool IsCallerInModule { get; init; }
 
     /// <summary>
+    /// Whether the guest agent knows this process start before the kernel reports it. Its parent is then only the one that
+    /// the process names, and what came before the start can still be on its way.
+    /// </summary>
+    public bool IsStartPending { get; init; }
+
+    /// <summary>
+    /// Whether the kernel now confirms a start that was pending before. Rules look at such a start a second time.
+    /// </summary>
+    public bool IsStartConfirmation { get; init; }
+
+    /// <summary>
+    /// Whether that confirmation put the process under another program than before. What its start showed is then
+    /// reported again, because the first report blames the parent that the process had named.
+    /// </summary>
+    public bool HasOtherCreator { get; init; }
+
+    /// <summary>
     /// The same event as rules have to read it when the process turns out not to be the program it appears to be.
     /// Null when that makes no difference. A match that needs this reading is <see cref="OpenHit.IsConditional"/>.
     /// </summary>

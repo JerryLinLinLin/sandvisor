@@ -84,7 +84,14 @@ internal sealed class OpenGraphState
             if (prior.ParentKey != 0 && lifetime.ParentKey != 0
                 && (prior.ParentKey != lifetime.ParentKey || prior.ParentPid != lifetime.ParentPid))
             {
-                DropContradicted(key);
+                if (item.IsStartConfirmation)
+                {
+                    RemoveFromGraphs(key);
+                }
+                else
+                {
+                    DropContradicted(key);
+                }
             }
 
             // Omitted metadata cannot retract a verified parent or reopen a closed generation. A later snapshot

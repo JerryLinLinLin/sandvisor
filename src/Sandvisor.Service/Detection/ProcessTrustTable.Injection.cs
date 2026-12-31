@@ -101,7 +101,7 @@ internal sealed partial class ProcessTrustTable
     /// <summary>
     /// A program that prepares a process it created from its own file adds nothing foreign, and neither does the
     /// launcher of the same product. If that program was itself taken over, the new process is judged by its
-    /// ancestors.
+    /// ancestors. A parent that only the process itself names, and the kernel did not confirm in time, does not count.
     /// </summary>
     /// <param name="process">The process that was changed.</param>
     /// <param name="onlyIfControlled">Leaves out sources that only wrote to the process.</param>
@@ -121,6 +121,7 @@ internal sealed partial class ProcessTrustTable
 
         ProcessTrustRecord? parent = FindParentLocked(process, process.ParentProcessId, process.ParentProcessStartKey);
         if (parent is null
+            || !process.HasStartRecord
             || (parent.NormalizedImagePath != process.NormalizedImagePath
                 && !IsProductLauncherLocked(parent, process, writerResults)))
         {

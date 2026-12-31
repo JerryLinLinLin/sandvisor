@@ -48,6 +48,9 @@ public sealed class OpenRuleSession
 
         internal BitArray? Pending { get; set; }
 
+        /// <summary>The rules that this start has matched, so that a second look at it reports none of them again.</summary>
+        internal HashSet<int>? Matched { get; set; }
+
         internal long CreatedInSplitBatchId { get; set; }
 
         internal long EnrichedInSplitBatchId { get; set; }
@@ -492,6 +495,7 @@ public sealed class OpenRuleSession
         StartState? start = null;
         bool enrichment = false;
         bool lineageOnly = false;
+        bool isSecondLook = false;
 
         if (item.Event == "process.start")
         {
@@ -501,6 +505,12 @@ public sealed class OpenRuleSession
             {
                 start.ExitTicks = item.ProcessExitTicks ?? start.ExitTicks;
                 start.LastSeen = ++_startsSeen;
+                isSecondLook = item.IsStartConfirmation && !start.Restored;
+                if (item.HasOtherCreator && runProcessTracking)
+                {
+                    start.Matched = null;
+                }
+
                 if (filter == RuleEvaluationFilter.InfoOnly && splitBatchId != 0
                     && (start.CreatedInSplitBatchId == splitBatchId || start.EnrichedInSplitBatchId == splitBatchId))
                 {
@@ -515,7 +525,7 @@ public sealed class OpenRuleSession
                     lineageOnly = start.GapNumber != _gapNumber || start.Restored;
                     bool newFields = (fields & ~start.Fields) != 0;
                     bool refresh = runProcessTracking && _graphs?.LifetimeChanged(item) == true;
-                    if (!refresh && !lateParent && (!newFields || start.GapNumber != _gapNumber
+                    if (!refresh && !lateParent && !isSecondLook && (!newFields || start.GapNumber != _gapNumber
                         || (start.Pending is null && _sequences is null && _graphs is null)))
                     {
                         return null;
@@ -618,13 +628,13 @@ public sealed class OpenRuleSession
             bool isConditional = false;
             bool match = rule switch
             {
-                { ActivityGraph: { } activity } => !enrichment
+                { ActivityGraph: { } activity } => (!enrichment || isSecondLook)
                     && (proof = _activities!.Observe(rule.Index, activity, rule.WithinSeconds, item)) is not null,
                 { FileRate: not null } => HasRateHit(rateHits, rule.Index),
                 { Graph: { } graph } => _graphs!.Observe(rule.Index, graph, rule.WithinSeconds, item, out witnesses, lineageOnly),
-                { Sequence: { } steps } => !enrichment
+                { Sequence: { } steps } => (!enrichment || isSecondLook)
                     && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item, out sequenceNumbers, out sequenceActors, out isConditional),
-                _ => Accept(rule, item, start, enrichment, lead: false)
+                _ => Accept(rule, item, start, enrichment && !(isSecondLook && rule.WithinSeconds == 0), lead: false)
                     && (rule.WithinSeconds == 0 || Correlate(rule, item, lead: false)),
             };
             if (!match && item.IfImpostor is { } impostor && rule is { Where: not null, WithinSeconds: 0 })
@@ -632,7 +642,7 @@ public sealed class OpenRuleSession
                 match = isConditional = Accept(rule, impostor, start: null, enrichment: false, lead: false);
             }
 
-            if (!match)
+            if (!match || (start is not null && !(start.Matched ??= []).Add(rule.Index)))
             {
                 continue;
             }

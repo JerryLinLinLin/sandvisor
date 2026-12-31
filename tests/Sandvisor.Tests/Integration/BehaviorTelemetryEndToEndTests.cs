@@ -18,7 +18,6 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
-using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
 using Sandvisor.Matcher.Matching;
@@ -2029,13 +2028,6 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.NotNull(liveChild);
 
             collector.RegisterTrackedRootProcess(liveChild.Id, cmdPath, "\"cmd.exe\" /q /k");
-
-            // There is no kernel session here to confirm the start.
-            collector.RecordProcessStart(
-                liveChild.Id,
-                Environment.ProcessId,
-                cmdPath,
-                processStartKey: ApiHookInjector.TryQueryProcessStartKey(liveChild.Handle));
 
             // Not while the sandbox is about to hibernate: the guest keeps the event for the time after the resume.
             session.State = SandboxInstanceState.Draining;
