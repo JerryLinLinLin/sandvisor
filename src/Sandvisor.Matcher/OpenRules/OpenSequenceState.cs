@@ -26,6 +26,12 @@ internal sealed record OpenStep(
     // The other relations look their partial match up by key.
     internal bool SearchesAllMatches => Relation is "parent" or "ancestor" or "anyProcess";
 
+    // Of the earlier steps of the same process, only its start can arrive after this step.
+    internal bool CanComeFirst { get; private init; }
+
+    internal OpenStep After(OpenStep previous) =>
+        this with { CanComeFirst = Relation != "sameProcess" || previous.MatchesEvent("process.start") };
+
     internal int Cost => (Alternatives is { Length: > 0 } branches
         ? branches.Sum(static branch => branch.Cost)
         : Where.Cost + (Except?.Cost ?? 0)) + RelationCost;
@@ -67,6 +73,10 @@ internal sealed class OpenSequenceState
 
     private readonly record struct Window(long First, long Last, long Order, long[] Sequences, ulong[] Actors);
 
+    private readonly record struct SkippedStep(int Rule, Prefix Target, ulong Ancestor = 0);
+
+    private readonly record struct SkippedRecord(string Relation, long Earliest, long Ticks);
+
     // The partial matches of one rule.
     private sealed class PartialMatches : Dictionary<Prefix, Window>
     {
@@ -83,6 +93,8 @@ internal sealed class OpenSequenceState
     internal const int HopBudget = MaxSearchedPrefixes * MaxHops;
     private const int MaxHops = 32;
     private const int MaxStarts = 4_096;
+    private const int MaxSkippedSteps = 4 * MaxStarts;
+    private const int MaxLateSearchSteps = 1 << 18;
 
     // No built-in guest sequence has a longer window.
     internal const long RecentExitTicks = 300L * TimeSpan.TicksPerSecond;
@@ -91,10 +103,11 @@ internal sealed class OpenSequenceState
     private readonly HashSet<int> _rulesWithConditionalEvidence = [];
     private readonly Dictionary<ulong, ProcessLifetime> _starts = [];
 
-    // Where the known ancestry of a process ended when one of its records matched a step, and the
-    // parents on the way that seemed to have ended before their child started.
-    private readonly HashSet<ulong> _unknownLinks = [];
-    private readonly HashSet<ulong> _endedParents = [];
+    // Records that matched a step without an earlier one. A process start or parent that arrives later can still join them.
+    private readonly Dictionary<SkippedStep, SkippedRecord> _skipped = [];
+    private long _newestSkipped;
+    private bool _hasLateLink;
+    private bool _hasConflict;
     private long _nextOrder;
     private int _searchSteps;
     private bool _missing;
@@ -121,8 +134,7 @@ internal sealed class OpenSequenceState
     {
         GapCauses |= causes;
         ClearPending();
-        _unknownLinks.Clear();
-        _endedParents.Clear();
+        _skipped.Clear();
         // Keep known lifetimes so later records cannot reopen a closed generation.
     }
 
@@ -153,7 +165,7 @@ internal sealed class OpenSequenceState
         {
             if (prior.Key == 0)
             {
-                // The conflict below was already reported. NoteUnknownLink reports what it hides from now on.
+                // The conflict below was already reported. ReportLateJoins reports what it hides from now on.
                 return false;
             }
 
@@ -161,6 +173,7 @@ internal sealed class OpenSequenceState
             {
                 // A generation with competing identities cannot be a trustworthy intermediate link.
                 _starts[key] = default;
+                _hasConflict = true;
                 Gap(OpenGapCauses.ProcessIdentity);
                 return false;
             }
@@ -188,49 +201,107 @@ internal sealed class OpenSequenceState
         }
 
         _starts[key] = start;
-        if (((prior.Key == 0 || start.ParentKey != prior.ParentKey) && _unknownLinks.Remove(key))
-            || (start.Exited > prior.Exited && _endedParents.Remove(key)))
-        {
-            // A record matched a step while this link was unknown, and it is not evaluated again.
-            GapCauses |= OpenGapCauses.ProcessIdentity;
-            NoteUnknownLink(key);
-        }
 
+        // A process that starts after every skipped record cannot join them.
+        _hasLateLink |= prior.Key == 0
+            ? start.Started <= _newestSkipped + MaxBoundedClockSkewTicks
+            : start.ParentKey != prior.ParentKey || start.Exited > prior.Exited;
         return lateParent;
     }
 
-    /// <summary>Remembers the processes that a later snapshot may still place among the ancestors of this one.</summary>
-    internal void NoteUnknownLink(ulong key)
+    /// <summary>Remembers two records that would have joined if the first process is an ancestor of the second.</summary>
+    internal void SkipJoin(ulong ancestor, ulong descendant, long ticks) =>
+        Skip(new SkippedStep(-1, new Prefix(0, 0, descendant, 0, 0, false), ancestor), "descendant", long.MinValue, ticks);
+
+    private void Skip(int rule, int position, OpenStep step, OpenEvent item, long earliest) =>
+        Skip(new SkippedStep(rule, Key(position, step, item, isConditional: false)), step.Relation, earliest, item.TimestampUtc.UtcTicks);
+
+    private void Skip(SkippedStep step, string relation, long earliest, long ticks)
     {
-        for (int hop = 0; hop < MaxHops && _starts.TryGetValue(key, out ProcessLifetime link); hop++)
+        if (_skipped.Count >= MaxSkippedSteps)
         {
-            if (link.Key == 0)
-            {
-                // Snapshots disagreed about this process, so it links nothing.
-                GapCauses |= OpenGapCauses.ProcessIdentity;
-                return;
-            }
-
-            if (link.ParentKey == 0)
-            {
-                break;
-            }
-
-            key = link.ParentKey;
-            if (_starts.ContainsKey(key) && !ProcessLineage.TryGetParent(link, _starts, out _))
-            {
-                _endedParents.Add(key);
-            }
-        }
-
-        if (_unknownLinks.Count + _endedParents.Count >= MaxStarts)
-        {
-            _unknownLinks.Clear();
-            _endedParents.Clear();
+            _skipped.Clear();
             GapCauses |= OpenGapCauses.ProcessLimit;
         }
 
-        _unknownLinks.Add(key);
+        _skipped[step] = new SkippedRecord(relation, earliest, ticks);
+        _newestSkipped = Math.Max(_newestSkipped, ticks);
+        _hasLateLink |= _hasConflict;
+    }
+
+    /// <summary>
+    /// Reports the skipped records that would join now, because they are not evaluated again. Runs at the end
+    /// of a batch, when the rules have seen the late process starts, which can be the earlier steps.
+    /// </summary>
+    internal void ReportLateJoins()
+    {
+        if (!_hasLateLink)
+        {
+            return;
+        }
+
+        _hasLateLink = false;
+        int budget = MaxLateSearchSteps;
+        foreach ((SkippedStep step, SkippedRecord record) in _skipped)
+        {
+            if (WouldJoin(step, record, ref budget))
+            {
+                GapCauses |= OpenGapCauses.ProcessIdentity;
+                _skipped.Remove(step);
+            }
+
+            if (budget < 0)
+            {
+                GapCauses |= OpenGapCauses.SearchLimit;
+                return;
+            }
+        }
+    }
+
+    private bool WouldJoin(SkippedStep step, SkippedRecord record, ref int budget)
+    {
+        Prefix target = step.Target;
+        if (step.Ancestor != 0)
+        {
+            return IsRelated(record.Relation, step.Ancestor, target.Key, ref budget);
+        }
+
+        if (!_pending.TryGetValue(step.Rule, out PartialMatches? paths))
+        {
+            return false;
+        }
+
+        budget -= paths.Count;
+        foreach ((Prefix source, Window prior) in paths)
+        {
+            if (source.Next == target.Next && source.Artifact == target.Artifact && source.Version == target.Version
+                && prior.First >= record.Earliest && prior.Last <= record.Ticks + MaxBoundedClockSkewTicks
+                && IsRelated(record.Relation, source.Key, target.Key, ref budget))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsRelated(string relation, ulong earlier, ulong later, ref int budget)
+    {
+        if (relation is "sameProcess" or "anyProcess")
+        {
+            return relation == "anyProcess" || earlier == later;
+        }
+
+        bool isAbove = relation is "child" or "descendant";
+        if (!_starts.TryGetValue(isAbove ? earlier : later, out ProcessLifetime ancestor)
+            || !_starts.TryGetValue(isAbove ? later : earlier, out ProcessLifetime descendant))
+        {
+            return false;
+        }
+
+        // A process that snapshots disagree about links nothing, so it can hide this join.
+        return ProcessLineage.IsAncestor(ancestor, descendant, relation is "descendant" or "ancestor", _starts, ref budget)
+            ?? _hasConflict;
     }
 
     private void EvictOldestStart(long now)
@@ -283,7 +354,7 @@ internal sealed class OpenSequenceState
         for (int i = steps.Length - 1; i >= 0; i--)
         {
             OpenStep step = steps[i];
-            if (!step.MatchesEvent(item.Event) || (i > 0 && paths is null && !step.LooksUpAncestors))
+            if (!step.MatchesEvent(item.Event) || (i > 0 && paths is null && !CanJoinLater(step, item)))
             {
                 continue;
             }
@@ -296,7 +367,7 @@ internal sealed class OpenSequenceState
 
             if (i > 0 && paths is null)
             {
-                NoteUnknownLink(item.ProcessStartKey);
+                Skip(index, i, step, item, earliest);
                 continue;
             }
 
@@ -322,9 +393,9 @@ internal sealed class OpenSequenceState
                 ulong[]? priorActors = null;
                 if (i > 0 && !TryAdvance(paths!, i, step, item, isPriorConditional, earliest, out first, out priorSequences, out priorActors))
                 {
-                    if (step.LooksUpAncestors && !isPriorConditional)
+                    if (!isPriorConditional && CanJoinLater(step, item))
                     {
-                        NoteUnknownLink(item.ProcessStartKey);
+                        Skip(index, i, step, item, earliest);
                     }
 
                     continue;
@@ -372,6 +443,9 @@ internal sealed class OpenSequenceState
 
         return hit;
     }
+
+    private bool CanJoinLater(OpenStep step, OpenEvent item) =>
+        step.CanComeFirst && (step.Relation != "sameProcess" || !_starts.ContainsKey(item.ProcessStartKey));
 
     private static long[] AppendSequence(long[]? prior, long sequence)
     {
@@ -596,7 +670,6 @@ internal sealed class OpenSequenceState
                     || !_starts.TryGetValue(target.Key, out ProcessLifetime current))
                 {
                     _missing = true;
-                    NoteUnknownLink(source.Key);
                     continue;
                 }
 
@@ -618,7 +691,6 @@ internal sealed class OpenSequenceState
                 if (related is null)
                 {
                     _missing = true;
-                    NoteUnknownLink(source.Key);
                 }
 
                 if (related != true)

@@ -4518,6 +4518,157 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         }
     }
 
+    // The guest gets process starts and other kernel records from separate sessions, so a start can come last.
+    [Fact]
+    public void ALateProcessStartIsReportedIfItHidesAChain()
+    {
+        TelemetryProcessRecord browser = RuleStateProcess(10_000, 900, "msedge.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord script = RuleStateProcess(10_100, browser.ProcessId, "powershell.exe", 2);
+        TelemetryProcessRecord mshta = RuleStateProcess(10_200, 900, "mshta.exe", 1) with { CommandLine = "mshta.exe https://example.test/a.hta" };
+        TelemetryProcessRecord registryTool = RuleStateProcess(10_300, mshta.ProcessId, "reg.exe", 2);
+        TelemetryProcessRecord locker = RuleStateProcess(10_400, 900, "locker.exe", 1);
+        TelemetryProcessRecord shadowTool = RuleStateProcess(10_500, locker.ProcessId, "vssadmin.exe", 2) with { CommandLine = "vssadmin.exe delete shadows /all /quiet" };
+
+        // The start of the program itself, of the program above it, and of a tool below it.
+        AssertReported("SV.Chain.Dropper.BrowserScriptPersist", [browser], [script], [], [RuleStateRunKeyWrite(1, script, 3)]);
+        AssertReported("SV.Chain.Dropper.MshtaDropPersist", [registryTool], [mshta], [], [RuleStateRunKeyWrite(1, registryTool, 3)]);
+        AssertReported("SV.Chain.Dropper.MshtaDropPersist", [], [mshta, registryTool], [], [RuleStateRunKeyWrite(1, registryTool, 3)]);
+        const string Document = @"C:\Users\admin\Documents\report.docx";
+        AssertReported(
+            "SV.Chain.Ransomware.VssDeleteThenRename",
+            [locker],
+            [shadowTool],
+            [new TelemetryFileEvent(1, s_ruleStateTime.AddSeconds(3), "Renamed", Document + ".locked", locker.ImageName, locker.ProcessId, OldPath: Document, ProcessStartKey: locker.ProcessStartKey)],
+            []);
+
+        void AssertReported(string rule, TelemetryProcessRecord[] first, TelemetryProcessRecord[] late, TelemetryFileEvent[] files, TelemetryRegistryEvent[] registry)
+        {
+            Assert.Equal((null, true), ReplayLateStarts(rule, [.. first, .. late], [], files, registry));
+            (string? gap, bool found) = ReplayLateStarts(rule, first, late, files, registry);
+            Assert.False(found);
+            Assert.Contains("ProcessIdentity", gap, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void ALateProcessStartOfAnInstallerIsNoCoverageGap()
+    {
+        TelemetryProcessRecord browser = RuleStateProcess(10_000, 900, "msedge.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord setup = RuleStateProcess(10_100, 900, "setup.exe", 1);
+        TelemetryProcessRecord script = RuleStateProcess(10_200, setup.ProcessId, "powershell.exe", 2);
+
+        // Setup programs write shortcuts and autostart entries, and each PowerShell start writes a policy test.
+        (string? gap, _) = ReplayLateStarts(
+            "SV.Chain.Dropper.BrowserScriptPersist",
+            [browser],
+            [setup, script],
+            [
+                FileEvent(1, "Created", @"C:\Users\Public\Desktop\App.lnk", setup, 1.4),
+                FileEvent(2, "Modified", @"C:\Users\admin\AppData\Local\Temp\__PSScriptPolicyTest_ab12cd34.ef5.ps1", script, 2.4),
+            ],
+            [RuleStateRunKeyWrite(3, setup, 2.5), RuleStateRunKeyWrite(4, script, 2.6)]);
+        Assert.Null(gap);
+    }
+
+    [Theory]
+    [InlineData(1_000)]
+    [InlineData(1_100)]
+    public void ALateParentOfAnImportedActivityIsReportedOnlyIfItLinksTheTwoPrograms(int parentProcessId)
+    {
+        // The second rule is there because a pack that reads no process starts does not track them.
+        const string Pack = """
+            {
+              "version": 2,
+              "rules": [
+                {
+                  "id": "Custom.Lab.SharedFile",
+                  "title": "Custom lab test rule",
+                  "group": "Custom.Lab.SharedFileGroup",
+                  "groupTitle": "Custom Lab Group",
+                  "severity": "suspicious",
+                  "enabled": true,
+                  "activityGraph": {
+                    "identity": "path",
+                    "actions": [
+                      { "event": "file.write", "actor": 0, "artifact": 0, "where": { "process": "writer.exe" } },
+                      { "event": "file.write", "actor": 1, "artifact": 0, "after": [0], "where": { "process": "helper.exe" } }
+                    ],
+                    "edges": [{ "parent": 0, "child": 1, "relation": "descendant" }]
+                  },
+                  "withinSeconds": 60
+                },
+                {
+                  "id": "Custom.Lab.AnyStart",
+                  "title": "Custom lab test rule",
+                  "group": "Custom.Lab.AnyStartGroup",
+                  "groupTitle": "Custom Lab Group",
+                  "severity": "suspicious",
+                  "enabled": true,
+                  "event": "process.start",
+                  "where": { "process": "unused.exe" }
+                }
+              ]
+            }
+            """;
+        OpenEvent[] known = [Start(1, 1_000, 0), Start(2, 1_100, 0)];
+        OpenEvent late = Start(3, 1_200, parentProcessId);
+        OpenEvent[] writes = [Write(4, 1_000, "writer.exe"), Write(5, 1_200, "helper.exe")];
+        bool isLinked = parentProcessId == 1_000;
+
+        AstaBatchEvaluationResult onTime = NewEvaluator().EvaluateBatch([.. known, late, .. writes]);
+        Assert.Equal((OpenGapCauses.None, isLinked), (onTime.GapCauses, onTime.Matches.Count > 0));
+
+        AstaRuleBatchEvaluator evaluator = NewEvaluator();
+        Assert.Empty(evaluator.EvaluateBatch([.. known, .. writes]).Matches);
+        Assert.Equal(isLinked ? OpenGapCauses.ProcessIdentity : OpenGapCauses.None, evaluator.EvaluateBatch([late with { Sequence = 6 }]).GapCauses);
+
+        static AstaRuleBatchEvaluator NewEvaluator() => new([OpenRuleSet.Parse(Encoding.UTF8.GetBytes(Pack))]);
+
+        static OpenEvent Start(long sequence, int pid, int parentPid) =>
+            new("process.start", sequence, s_ruleStateTime.AddSeconds(sequence), pid, (ulong)pid, new Dictionary<string, string> { ["process"] = "lab.exe" })
+            {
+                ParentProcessId = parentPid,
+                ParentProcessStartKey = (ulong)parentPid,
+            };
+
+        static OpenEvent Write(long sequence, int pid, string process) =>
+            new("file.write", sequence, s_ruleStateTime.AddSeconds(sequence), pid, (ulong)pid, new Dictionary<string, string>
+            {
+                ["process"] = process,
+                ["path"] = @"C:\Lab\shared.dat",
+                ["sizeBytes"] = "64",
+            });
+    }
+
+    private static TelemetryFileEvent FileEvent(long sequence, string action, string path, TelemetryProcessRecord process, double second) => new(
+        sequence,
+        s_ruleStateTime.AddSeconds(second),
+        action,
+        path,
+        process.ImageName,
+        process.ProcessId,
+        ProcessStartKey: process.ProcessStartKey);
+
+    // The late process starts follow in the batch after the records.
+    private (string? Gap, bool Found) ReplayLateStarts(
+        string rule,
+        TelemetryProcessRecord[] first,
+        TelemetryProcessRecord[] late,
+        TelemetryFileEvent[] files,
+        TelemetryRegistryEvent[] registry)
+    {
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        DetectionBatchOutput[] outputs =
+        [
+            pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(10, first, files, registry, Network: [])),
+            pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(20, [.. first, .. late], Files: [], Registry: [], Network: [])),
+        ];
+        return (
+            outputs.Select(ReportedGap).FirstOrDefault(static gap => gap is not null),
+            outputs.Any(output => output.Findings.Any(finding => finding.RuleId == rule)));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

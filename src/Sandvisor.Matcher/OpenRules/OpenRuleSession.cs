@@ -323,6 +323,8 @@ public sealed class OpenRuleSession
     /// <summary>Hook loss invalidates only correlations that consume hook evidence.</summary>
     public void GapApi() => GapCategory(EventCategoryMask.ApiCall | EventCategoryMask.ApiSignal);
 
+    internal void ReportLateJoins() => _sequences?.ReportLateJoins();
+
     /// <summary>
     /// Clears transient per-batch gap latches after the batch evaluator captures them so a
     /// single-slice drop does not permanently poison every subsequent clean slice.

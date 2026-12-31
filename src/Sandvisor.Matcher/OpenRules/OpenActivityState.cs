@@ -464,7 +464,7 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
                     || !lineage.Starts.TryGetValue(forward ? y.Key : x.Key, out ProcessLifetime child))
                 {
                     _missing = true;
-                    lineage.NoteUnknownLink(forward ? y.Key : x.Key);
+                    lineage.SkipJoin(forward ? x.Key : y.Key, forward ? y.Key : x.Key, rows[^1].Ticks);
                     return false;
                 }
 
@@ -485,7 +485,7 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
                 if (!related.HasValue)
                 {
                     _missing = true;
-                    lineage.NoteUnknownLink(child.Key);
+                    lineage.SkipJoin(parent.Key, child.Key, rows[^1].Ticks);
                 }
 
                 if (related != true)

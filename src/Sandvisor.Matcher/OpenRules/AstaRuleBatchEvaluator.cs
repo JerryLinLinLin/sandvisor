@@ -426,6 +426,7 @@ public sealed class AstaRuleBatchEvaluator
         for (int i = 0; i < _allSlots.Length; i++)
         {
             PackSlot slot = _allSlots[i];
+            slot.Session.ReportLateJoins();
             if (!slot.Session.HasGap)
             {
                 continue;

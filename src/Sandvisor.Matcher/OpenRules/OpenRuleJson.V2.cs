@@ -132,6 +132,11 @@ public static partial class OpenRuleJson
                 CheckExclusion(except);
                 result[index++] = new OpenStep(name, where, except, relation, artifact);
             }
+
+            if (index > 1)
+            {
+                result[index - 1] = result[index - 1].After(result[index - 2]);
+            }
         }
 
         return result;
