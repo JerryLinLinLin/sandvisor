@@ -92,13 +92,14 @@ internal static class EtwTestPayloads
         });
 
     // Microsoft-Windows-Kernel-Registry events 1 and 2: BaseObject, KeyObject, Status, Disposition, BaseName, RelativeName.
-    public static byte[] OpenKey(string keyPath, uint status = 0u) =>
+    // A disposition of 1 stands for a key that did not exist, 2 for one that did.
+    public static byte[] OpenKey(string keyPath, uint status = 0u, uint disposition = 1u) =>
         Build(writer =>
         {
             writer.Write(0ul);
             writer.Write(0x1000ul);
             writer.Write(status);
-            writer.Write(1u);
+            writer.Write(disposition);
             WriteUnicodeZ(writer, string.Empty);
             WriteUnicodeZ(writer, keyPath);
         });

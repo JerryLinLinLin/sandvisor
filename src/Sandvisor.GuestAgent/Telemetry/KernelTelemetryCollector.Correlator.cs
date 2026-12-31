@@ -5118,7 +5118,8 @@ public sealed partial class KernelTelemetryCollector
         uint ntStatus,
         long rawTimestamp,
         ushort eventId = 2,
-        bool isMutation = false)
+        bool isMutation = false,
+        bool isNewKey = false)
     {
         if (string.IsNullOrWhiteSpace(rawKeyPath))
         {
@@ -5138,7 +5139,25 @@ public sealed partial class KernelTelemetryCollector
         bool touchesAgentService = !string.IsNullOrEmpty(agentService)
             && rawKeyPath.Contains(@"\Services\", StringComparison.OrdinalIgnoreCase)
             && rawKeyPath.Contains(agentService, StringComparison.OrdinalIgnoreCase);
-        bool touchesAutologger = rawKeyPath.Contains(@"WMI\Autologger", StringComparison.OrdinalIgnoreCase);
+        bool touchesAutologger = rawKeyPath.Contains(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase);
+        if (touchesAutologger && !touchesAgentService)
+        {
+            if (isNewKey)
+            {
+                RememberAddedAutologger(rawKeyPath);
+            }
+
+            if (OnlyAddsToAutologgers(rawKeyPath, isMutation))
+            {
+                if (eventId == 2)
+                {
+                    var visitor = new AgentCaller(processId, processStartKey, processName, timestamp, TelemetrySource.LiveKernel);
+                    ReportAgentKeyObserved(visitor, AutologgerReadCategory, rawKeyPath, ntStatus);
+                }
+
+                return;
+            }
+        }
 
         if (touchesAgentService || touchesAutologger)
         {

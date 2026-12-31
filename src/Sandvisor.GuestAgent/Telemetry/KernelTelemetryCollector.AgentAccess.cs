@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using Sandvisor.Core.Models;
@@ -268,7 +269,9 @@ public sealed partial class KernelTelemetryCollector
         string agentService = Volatile.Read(ref _agentServiceName);
         bool isAgentService = !string.IsNullOrEmpty(agentService)
             && name?.Contains(agentService, StringComparison.OrdinalIgnoreCase) == true;
-        if (isAgentService || name?.Contains(@"WMI\Autologger", StringComparison.OrdinalIgnoreCase) == true)
+        if (isAgentService
+            || (name?.Contains(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase) == true
+                && !OnlyAddsToAutologgers(name, isMutation: false)))
         {
             ReportAgentTamper(
                 caller,
@@ -282,6 +285,47 @@ public sealed partial class KernelTelemetryCollector
 
         return false;
     }
+
+    private const string AutologgerKeyPart = @"WMI\Autologger";
+    private const int MaxAddedAutologgerKeys = 1024;
+
+    // The keys that were added to the list of event tracing sessions while the agent runs, without the path of the list.
+    private readonly ConcurrentDictionary<string, byte> _addedAutologgerKeys = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether a program can use this key only to add to the list of event tracing sessions that Windows starts.
+    /// Setup programs add an event source of their own there through wevtutil.exe, which switches off nothing that was
+    /// recorded before. That takes a key that did not exist, and opening the list itself with the right to add to it.
+    /// </summary>
+    private bool OnlyAddsToAutologgers(string keyPath, bool isMutation)
+    {
+        string entry = GetAutologgerEntry(keyPath);
+        if (entry.Length == 0)
+        {
+            return !isMutation;
+        }
+
+        for (int end = entry.Length; end > 0; end = entry.LastIndexOf('\\', end - 1))
+        {
+            if (_addedAutologgerKeys.ContainsKey(entry[..end]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void RememberAddedAutologger(string keyPath)
+    {
+        if (_addedAutologgerKeys.Count < MaxAddedAutologgerKeys)
+        {
+            _ = _addedAutologgerKeys.TryAdd(GetAutologgerEntry(keyPath), 0);
+        }
+    }
+
+    private static string GetAutologgerEntry(string keyPath) =>
+        keyPath[(keyPath.IndexOf(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase) + AutologgerKeyPart.Length)..].Trim('\\');
 
     private void SettleAgentKeyOpen(in AgentOpenRequest request, string keyPath)
     {

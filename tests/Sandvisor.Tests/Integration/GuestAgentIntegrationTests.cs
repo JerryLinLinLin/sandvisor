@@ -2507,12 +2507,23 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Report(CreateKey, FirstKey, EtwTestPayloads.OpenKey(ToolKey));
             Report(DeleteValue, FirstKey, EtwTestPayloads.DeleteValueKey(RunKey, "Old"));
             Report(DeleteKey, FirstKey, EtwTestPayloads.ChangeKey(ToolKey));
-            Report(SetValue, FirstKey, EtwTestPayloads.SetValueKey(AgentKey, "Start"));
+            if (isIdReusedByTrackedProcess)
+            {
+                Report(SetValue, FirstKey, EtwTestPayloads.SetValueKey(AgentKey, "Start"));
+            }
+            else
+            {
+                Report(CreateKey, FirstKey, EtwTestPayloads.OpenKey(AgentKey + @"\Performance"));
+            }
+
             Report(SetValue, SecondKey, EtwTestPayloads.SetValueKey(ToolKey, "Other"));
 
             GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
             Assert.Equal(
-                [("SetValue", "Updater"), ("CreateKey", null), ("DeleteValue", "Old"), ("DeleteKey", null), ("SetValue", "Start")],
+                [
+                    ("SetValue", "Updater"), ("CreateKey", null), ("DeleteValue", "Old"), ("DeleteKey", null),
+                    isIdReusedByTrackedProcess ? ("SetValue", "Start") : ("CreateKey", null),
+                ],
                 batch.Registry.Where(static change => change.ProcessStartKey == FirstKey && change.ProcessName == "reg.exe")
                     .Select(static change => (change.Action, change.ValueName)));
             Assert.Equal(isIdReusedByTrackedProcess ? 6 : 5, batch.Registry.Count);
@@ -2609,6 +2620,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         string kernelRoot = $@"\REGISTRY\USER\{WindowsIdentity.GetCurrent().User!.Value}\{testRoot}";
         const string RunKey = @"Microsoft\Windows\CurrentVersion\Run";
         const string WinlogonKey = @"Microsoft\Windows NT\CurrentVersion\Winlogon";
+        const string DotNetKey = @"Microsoft\.NETFramework";
 
         using var collector = new KernelTelemetryCollector(enableEtwSession: false);
         collector.SetTelemetryEnabled(true);
@@ -2619,7 +2631,9 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         {
             using (RegistryKey run = Registry.CurrentUser.CreateSubKey($@"{testRoot}\{RunKey}", writable: true))
             using (RegistryKey winlogon = Registry.CurrentUser.CreateSubKey($@"{testRoot}\{WinlogonKey}", writable: true))
+            using (RegistryKey dotNet = Registry.CurrentUser.CreateSubKey($@"{testRoot}\{DotNetKey}", writable: true))
             {
+                dotNet.SetValue("ETWEnabled", 0, RegistryValueKind.DWord);
                 run.SetValue("Updater", Command, RegistryValueKind.String);
                 run.SetValue("Flag", 1, RegistryValueKind.DWord);
                 winlogon.SetValue("DefaultPassword", "example", RegistryValueKind.String);
@@ -2635,9 +2649,18 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             Report(RunKey, "Removed", String, commandBytes);
             Report(WinlogonKey, "DefaultPassword", String, 16u);
 
+            // The collector itself looks for .NET programs that are kept from reporting what they do.
+            Report(DotNetKey, "ETWEnabled", Dword, sizeof(uint));
+
+            GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
             Assert.Equal(
-                [("Updater", Command), ("Flag", "0x00000001 (1)"), ("Updater", null), ("Flag", null), ("Removed", null), ("DefaultPassword", null)],
-                collector.DrainOrGetSince(0).Registry.Select(static written => (written.ValueName, written.ValueData)));
+                [
+                    ("Updater", Command), ("Flag", "0x00000001 (1)"), ("Updater", null), ("Flag", null), ("Removed", null),
+                    ("DefaultPassword", null), ("ETWEnabled", "0x00000000 (0)"),
+                ],
+                batch.Registry.Select(static written => (written.ValueName, written.ValueData)));
+            TelemetrySecuritySignal signal = Assert.Single(batch.SecuritySignals ?? []);
+            Assert.Equal(("DotNetEtwTampered", WriterKey), (signal.SignalCode, signal.ProcessStartKey));
         }
         finally
         {

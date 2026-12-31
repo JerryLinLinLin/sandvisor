@@ -5413,7 +5413,8 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         (string Key, ushort EventId, byte[] Payload)[] changes =
         [
             (AgentKey, CreateKey, EtwTestPayloads.OpenKey(AgentKey + @"\Performance")),
-            (AutologgerKey, CreateKey, EtwTestPayloads.OpenKey(AutologgerKey)),
+            (AutologgerKey, CreateKey, EtwTestPayloads.OpenKey(AutologgerKey, disposition: 2u)),
+            (Autologger, SetSecurity, EtwTestPayloads.ChangeKey(Autologger)),
             (AgentKey, SetValue, EtwTestPayloads.SetValueKey(AgentKey, "Start")),
             (AutologgerKey, SetValue, EtwTestPayloads.SetValueKey(AutologgerKey, "Start")),
             (AgentKey, DeleteKey, EtwTestPayloads.ChangeKey(AgentKey, Denied)),
@@ -5427,6 +5428,20 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             Kernel(writer, eventId, payload, writer.Tick());
             Assert.Equal([$"{key} {eventId}: {Tamper}"], Read(writer).Select(code => $"{key} {eventId}: {code}"));
         }
+
+        // Setup programs add event sources of their own to the list, and take them out again.
+        const string AddedKey = AutologgerKey + @"\{5c2a1f0e}";
+        AgentVisitor registrar = CreateVisitor();
+        registrar.Hook!.OpenKey(registrar.Tick(), @"SYSTEM\CurrentControlSet\Control\WMI\Autologger", 0xF003Fu);
+        registrar.WaitUntilRead();
+        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(Autologger), registrar.Now);
+        Kernel(registrar, CreateKey, EtwTestPayloads.OpenKey(AddedKey), registrar.Now);
+        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(AddedKey, "Enabled"), registrar.Now);
+        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(AddedKey), registrar.Now);
+        Kernel(registrar, DeleteKey, EtwTestPayloads.ChangeKey(AddedKey), registrar.Now);
+        Assert.Equal([AutologgerRead], Read(registrar));
+        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(AutologgerKey, "Start"), registrar.Now);
+        Assert.Equal([AutologgerRead, Tamper], Read(registrar));
 
         // Other keys may be secured and opened at will.
         AgentVisitor installer = CreateVisitor();

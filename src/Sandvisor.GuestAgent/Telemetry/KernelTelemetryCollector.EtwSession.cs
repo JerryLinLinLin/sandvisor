@@ -2081,10 +2081,15 @@ public sealed partial class KernelTelemetryCollector
 
                 // Evaluate Tier A reverse-monitoring probes BEFORE rejecting non-zero status
                 // (e.g. STATUS_OBJECT_NAME_NOT_FOUND on VBoxGuest/VMware/SbieDrv or ACCESS_DENIED on agent service key).
-                bool isTrackedPid = headerPid > 0 && !IsExcludedProcessId(headerPid) && _trackedPidSet.ContainsKey(headerPid);
-                if (isTrackedPid && !string.IsNullOrEmpty(fullKeyPath))
+                // A program that has ended still counts for what it created, as for every other change.
+                bool isNewKey = eventId == 1 && status == 0 && disposition == RegCreatedNewKeyDisposition;
+                bool isInspected = eventId == 1
+                    ? MayBeTrackedBulkSource(headerPid) && IsTrackedBulkSource(headerPid, processStartKey)
+                    : headerPid > 0 && !IsExcludedProcessId(headerPid) && _trackedPidSet.ContainsKey(headerPid);
+                if (isInspected && !string.IsNullOrEmpty(fullKeyPath))
                 {
-                    InspectTierARegistryProbe(headerPid, processStartKey, fullKeyPath, status, rawTimestamp, eventId: eventId);
+                    InspectTierARegistryProbe(
+                        headerPid, processStartKey, fullKeyPath, status, rawTimestamp, eventId: eventId, isNewKey: isNewKey);
                 }
 
                 if (status != 0)
@@ -2097,8 +2102,7 @@ public sealed partial class KernelTelemetryCollector
                     _registryKeyObjects.Set(keyObject, fullKeyPath);
                 }
 
-                if (eventId == 1
-                    && disposition == RegCreatedNewKeyDisposition
+                if (isNewKey
                     && MayBeTrackedBulkSource(headerPid)
                     && !string.IsNullOrEmpty(fullKeyPath))
                 {

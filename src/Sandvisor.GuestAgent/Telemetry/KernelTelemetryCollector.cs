@@ -1397,9 +1397,10 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending = 0;
+        ulong processStartKey;
         lock (_stateLock)
         {
-            if (!TryResolveBulkSourceLocked(processId, headerStartKey, timestamp, out ulong processStartKey, out bool mayBeLost))
+            if (!TryResolveBulkSourceLocked(processId, headerStartKey, timestamp, out processStartKey, out bool mayBeLost))
             {
                 if (mayBeLost)
                 {
@@ -1413,7 +1414,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 && (string.Equals(action, "CreateKey", StringComparison.Ordinal)
                     || string.Equals(action, "SetValue", StringComparison.Ordinal)))
             {
-                TryRecordBreakawayRegistryTouchLocked(processId, normalizedKey, timestamp);
+                TryRecordBreakawayRegistryTouchLocked(processId, processStartKey, normalizedKey, timestamp);
             }
 
             long seq = ++_sequence;
@@ -1450,6 +1451,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         {
             InspectDotNetEtwTamperRegistryValue(
                 processId,
+                processStartKey,
                 normalizedKey,
                 valueName,
                 valueData,
@@ -1827,8 +1829,14 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
     }
 
-    internal void InspectDotNetEtwTamperRegistryValue(
+    private static bool IsDotNetEtwSetting(string normalizedKeyPath, string valueName) =>
+        s_dotNetEtwTamperEnvNames.Contains(valueName, StringComparer.OrdinalIgnoreCase)
+        || (string.Equals(valueName, "ETWEnabled", StringComparison.OrdinalIgnoreCase)
+            && normalizedKeyPath.Contains(".NETFramework", StringComparison.OrdinalIgnoreCase));
+
+    private void InspectDotNetEtwTamperRegistryValue(
         int processId,
+        ulong processStartKey,
         string normalizedKeyPath,
         string? valueName,
         string? valueData,
@@ -1844,29 +1852,11 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         }
 
         string trimmedName = valueName.Trim();
-        bool matched = false;
-        for (int i = 0; i < s_dotNetEtwTamperEnvNames.Length; i++)
+        if (IsDotNetEtwSetting(normalizedKeyPath, trimmedName))
         {
-            if (string.Equals(trimmedName, s_dotNetEtwTamperEnvNames[i], StringComparison.OrdinalIgnoreCase))
-            {
-                matched = true;
-                break;
-            }
-        }
-
-        if (!matched
-            && string.Equals(trimmedName, "ETWEnabled", StringComparison.OrdinalIgnoreCase)
-            && normalizedKeyPath.Contains(".NETFramework", StringComparison.OrdinalIgnoreCase))
-        {
-            matched = true;
-        }
-
-        if (matched)
-        {
-            ulong startKey = ResolveActiveStartKey(processId);
             EmitDotNetEtwTamperedSignal(
                 processId,
-                startKey,
+                processStartKey,
                 imageName: null,
                 detail: string.Concat(normalizedKeyPath, "\\", trimmedName, "=", valueData.Trim()),
                 timestampUtc);

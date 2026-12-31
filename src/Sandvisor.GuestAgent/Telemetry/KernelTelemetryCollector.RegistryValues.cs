@@ -54,7 +54,8 @@ public sealed partial class KernelTelemetryCollector
 
     private bool ShouldReadWrittenRegistryValue(string kernelKeyPath, string valueName) =>
         _bulkRing is not { FillRatio: > MaxQueueFillForReadBack }
-        && IsInspectedRegistryValue(NormalizeRegistryPath(kernelKeyPath), valueName);
+        && NormalizeRegistryPath(kernelKeyPath) is string key
+        && (IsInspectedRegistryValue(key, valueName) || IsDotNetEtwSetting(key, valueName));
 
     internal static bool IsInspectedRegistryValue(string normalizedKeyPath, string valueName) =>
         Array.Exists(

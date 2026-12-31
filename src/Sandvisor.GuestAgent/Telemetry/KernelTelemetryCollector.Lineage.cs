@@ -2955,6 +2955,7 @@ public sealed partial class KernelTelemetryCollector
 
     private void TryRecordBreakawayRegistryTouchLocked(
         int processId,
+        ulong processStartKey,
         string normalizedKey,
         DateTimeOffset touchedAtUtc)
     {
@@ -2970,7 +2971,7 @@ public sealed partial class KernelTelemetryCollector
                 StoreServiceClientAttributionLocked(
                     serviceName,
                     processId,
-                    _activeStartKeyByPid.TryGetValue(processId, out ulong startKey) ? startKey : 0ul,
+                    processStartKey,
                     touchedAtUtc);
             }
 
