@@ -2549,6 +2549,54 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public void WhatAProgramOfTheAgentDidBeforeItEndedIsReportedLater()
+    {
+        // The agent knows of the end of the programs it runs at once. Every event about such a short program, its start
+        // included, arrives after that.
+        const int ChildPid = 900_948;
+        const ushort SetValue = 5;
+        string cmdPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        using Process program = StartWaitingSort(cmdPath);
+        try
+        {
+            ulong startKey = ApiHookInjector.TryQueryProcessStartKey(program.Handle);
+            collector.RegisterTrackedRootProcess(program.Id, cmdPath, "cmd.exe /c example", isHeadlessExec: true, suppressLateAttach: true);
+            collector.MarkHeadlessExecProcessExited(program.Id, exitCode: 0);
+
+            collector.RecordProcessStart(program.Id, Environment.ProcessId, cmdPath, commandLine: null, processStartKey: startKey);
+            collector.RecordProcessStart(
+                ChildPid, program.Id, @"C:\Tools\child.exe", commandLine: null, processStartKey: startKey + 1ul, parentProcessStartKey: startKey);
+            // The child is known, and it still belongs to a command that the sandbox does not wait for.
+            Assert.True(collector.IsPidTracked(ChildPid));
+            Assert.Equal(0, collector.ActiveNonExecTrackedProcessCount);
+
+            Assert.True(collector.IsBulkEventWanted(program.Id));
+            collector.HandleKernelRegistryEvent(
+                SetValue,
+                program.Id,
+                startKey,
+                pointerSize: 8,
+                EtwTestPayloads.SetValueKey(@"\REGISTRY\MACHINE\SOFTWARE\Contoso\Tool", "Example"),
+                DateTimeOffset.UtcNow.ToFileTime());
+            collector.RecordFileEvent("Created", @"C:\Data\example.txt", program.Id, headerStartKey: startKey);
+            collector.RecordProcessStop(program.Id, exitCode: 0, processStartKey: startKey);
+
+            GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
+            Assert.Equal((startKey, "cmd.exe"), (Assert.Single(batch.Registry).ProcessStartKey, batch.Registry[0].ProcessName));
+            Assert.Equal((startKey, "cmd.exe"), (Assert.Single(batch.Files).ProcessStartKey, batch.Files[0].ProcessName));
+            Assert.Null(batch.CategoryDropDelta);
+            TelemetryProcessRecord root = Assert.Single(batch.Processes, record => record.ProcessId == program.Id);
+            Assert.Equal((startKey, false, "cmd.exe /c example"), (root.ProcessStartKey, root.IsAlive, root.CommandLine));
+        }
+        finally
+        {
+            program.Kill(entireProcessTree: true);
+        }
+    }
+
+    [Fact]
     public void WrittenRegistryValuesAreReadBackOnlyWhereARuleLooksAtThem()
     {
         const int WriterPid = 900_945;

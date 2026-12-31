@@ -680,6 +680,10 @@ public sealed partial class KernelTelemetryCollector
 
         bool callerIsExecutable = IsDirectExecutableImagePath(callerNormalizedPath);
         bool isAliveNow = IsProcessAlive(processId);
+
+        // A program that ends at once is gone before the event about its start arrives, and without the key nothing
+        // that it did could be told from what the next process with its ID does.
+        ulong liveStartKey = isAliveNow ? TryQueryLiveProcessIdentity(processId).StartKey : 0ul;
         string? liveCommandLine = string.IsNullOrWhiteSpace(commandLine) && isAliveNow
             ? GuestSystemNative.TryQueryProcessCommandLine(processId)
             : null;
@@ -730,6 +734,10 @@ public sealed partial class KernelTelemetryCollector
             {
                 targetKey = priorSnapshot.ProcessStartKey;
             }
+            else if (liveStartKey != 0ul)
+            {
+                targetKey = liveStartKey;
+            }
 
             int knownParentPid = overrideParentPid > 0
                 ? overrideParentPid
@@ -740,7 +748,7 @@ public sealed partial class KernelTelemetryCollector
 
             ulong effectiveStartKey = existing?.ProcessStartKey is > 0
                 ? existing.ProcessStartKey
-                : (priorSnapshot?.ProcessStartKey ?? 0ul);
+                : (priorSnapshot?.ProcessStartKey is > 0 ? priorSnapshot.ProcessStartKey : liveStartKey);
             ulong effectiveParentStartKey = existing?.ParentProcessStartKey is > 0
                 ? existing.ParentProcessStartKey
                 : (priorSnapshot?.ParentProcessStartKey ?? 0ul);
@@ -1413,13 +1421,30 @@ public sealed partial class KernelTelemetryCollector
                 packageFullName = TryExtractWindowsAppsPackageName(normalizedPath);
             }
 
+            _newestProcessStartKey = Math.Max(_newestProcessStartKey, processStartKey);
+            if (processStartKey != 0ul
+                && TryFindEndedProcess(processId, processStartKey, out _)
+                && _processesByInstanceKey.TryGetValue(processStartKey, out TelemetryProcessRecord? endedRecord))
+            {
+                // The agent waits for the programs it runs, so it knew of this end before the start was read. The ID
+                // has not gone to another process, so what is remembered for its children stays.
+                _processesByInstanceKey[processStartKey] = endedRecord with
+                {
+                    ParentProcessId = parentProcessId > 0 ? parentProcessId : endedRecord.ParentProcessId,
+                    ParentProcessStartKey = parentProcessStartKey != 0ul ? parentProcessStartKey : endedRecord.ParentProcessStartKey,
+                    CommandLine = commandLine ?? endedRecord.CommandLine,
+                };
+                _processesDirty = true;
+                trackedInstanceKey = processStartKey;
+                return true;
+            }
+
             if (_processNameCache.Count >= MaxKnownParents * 2)
             {
                 _processNameCache.Clear();
             }
 
             _processNameCache[processId] = imageName;
-            _newestProcessStartKey = Math.Max(_newestProcessStartKey, processStartKey);
             _processStartTimestamps[processId] = startStamp;
             if (_processStartTimestamps.Count > MaxKnownParents)
             {
