@@ -493,7 +493,7 @@ public static class RuleCatalogMetadata
                     80,
                     IsPrimary: true,
                     IsStrong: true,
-                    "Code run in another process right after writing to its memory"),
+                    "Memory written and code run in another process within 500 ms"),
             ],
             Role: RuleRole.Observation,
             RequiredTrust: EventTrustLevel.GuestReported,

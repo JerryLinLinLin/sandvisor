@@ -1992,7 +1992,7 @@
     {
       "id": "SV.Chain.Creds.LsassMiniDumpWrite",
       "title": "LSASS memory read or dumped, then a file written",
-      "description": "A program read LSASS memory through MiniDumpWriteDump or NtReadVirtualMemory and wrote a file to a temporary folder within thirty seconds.",
+      "description": "A program read LSASS memory through MiniDumpWriteDump or NtReadVirtualMemory and wrote a file to a temporary or Public folder within thirty seconds.",
       "group": "SV.Chain.Creds.LsassKill",
       "groupTitle": "LSASS and SAM hive dump kill chains",
       "severity": "malicious",
@@ -2187,7 +2187,7 @@
     {
       "id": "SV.Chain.Creds.EtwProcessAccessLsassDump",
       "title": "LSASS accessed, then a dump file written",
-      "description": "A program opened the LSASS process with access to read its memory and, within thirty seconds, wrote a dump file or a file in a temporary folder.",
+      "description": "A program opened the LSASS process with access to read its memory and, within thirty seconds, wrote a dump file or a file in a temporary or Public folder.",
       "group": "SV.Chain.Creds.LsassKill",
       "groupTitle": "LSASS and SAM hive dump kill chains",
       "severity": "malicious",
@@ -3575,7 +3575,7 @@
     {
       "id": "SV.Chain.Inject.DirectSyscallRemoteWrite",
       "title": "Direct or indirect syscall, then remote memory injection",
-      "description": "A program made system calls without going through system DLLs and, within sixty seconds, wrote to another process's memory or mapped a section into it.",
+      "description": "A program made direct, indirect, or disguised system calls and, within sixty seconds, wrote to another process's memory or mapped a section into it.",
       "group": "SV.Chain.Inject.Kill",
       "groupTitle": "Fileless and remote process injection kill chains",
       "severity": "malicious",
@@ -3812,7 +3812,7 @@
     },
     {
       "id": "SV.Chain.Inject.EtwThreadContextHijack",
-      "title": "Another process opened, then its thread context changed",
+      "title": "Another process opened, then a thread context changed",
       "description": "A program opened another process with access to write its memory and changed a thread context within thirty seconds, which can redirect the code that process runs.",
       "group": "SV.Chain.Inject.Stage",
       "groupTitle": "Staged script-to-executable drop and bypass chains",
@@ -4155,8 +4155,8 @@
     },
     {
       "id": "SV.Chain.Inject.EtwBypassThenDotNet",
-      "title": "ETW patching followed by in-memory .NET assembly load",
-      "description": "A program changed ETW in memory to stop event logging and loaded a .NET assembly from memory within sixty seconds.",
+      "title": "ETW logging disabled or patched, then .NET loaded from memory",
+      "description": "A program turned off or patched ETW event logging and loaded a .NET assembly from memory within sixty seconds.",
       "group": "SV.Chain.Inject.Stage",
       "groupTitle": "Staged script-to-executable drop and bypass chains",
       "severity": "suspicious",
@@ -8606,7 +8606,7 @@
     },
     {
       "id": "SV.Chain.Backdoor.GoExecThenTlsC2",
-      "title": "Go program ran system commands and used encrypted networking",
+      "title": "Go program ran system commands, then used the network",
       "description": "A Go program ran a command shell or a built-in system tool and communicated over TLS, HTTP, or another network connection within two minutes.",
       "group": "SV.Chain.Dropper.Workflow",
       "groupTitle": "Document, browser, archive, and LNK malware delivery chains",

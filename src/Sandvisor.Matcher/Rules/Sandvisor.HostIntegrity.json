@@ -272,7 +272,7 @@
     {
       "id": "SV.Host.Network.WfpLanScanBurst",
       "title": "Scan of local network computers blocked",
-      "description": "A program tried to connect to port 135, 139, 445, or 3389 on at least five local network computers within sixty seconds. The connections were blocked.",
+      "description": "Programs in the sandbox tried to connect to port 135, 139, 445, or 3389 on at least five local network computers within sixty seconds. The connections were blocked.",
       "group": "SV.Host.Network.Breach",
       "groupTitle": "Network isolation bypass and hidden network activity",
       "severity": "malicious",
@@ -1115,8 +1115,8 @@
     },
     {
       "id": "SV.Host.Disk.SystemBinaryTamper",
-      "title": "Unsigned or badly signed program file in a system folder",
-      "description": "An executable, DLL, or driver that is unsigned or has an invalid signature was added or changed in System32 or SysWOW64.",
+      "title": "Program file added or changed in a Windows system folder",
+      "description": "An executable, DLL, or driver without a valid Microsoft signature was added or changed in System32 or SysWOW64, or an accessibility program such as sethc.exe was replaced.",
       "group": "SV.Host.Disk.SystemTamper",
       "groupTitle": "System file tampering and disguised program files",
       "severity": "malicious",
@@ -1309,8 +1309,8 @@
     },
     {
       "id": "SV.Host.Disk.DisguisedPeHeader",
-      "title": "Program file disguised as a document, image, or text file",
-      "description": "A new or changed file has a document, image, or text extension, but its content is actually an executable program (PE).",
+      "title": "Program file disguised as a document, image, media, or text file",
+      "description": "A new or changed file has a document, image, media, or text extension, but its content is actually an executable program (PE).",
       "group": "SV.Host.Disk.SystemTamper",
       "groupTitle": "System file tampering and disguised program files",
       "severity": "malicious",

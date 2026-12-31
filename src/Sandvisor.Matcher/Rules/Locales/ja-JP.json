@@ -1289,12 +1289,12 @@
       "description": "プログラムが WMI の Win32_Process.Create メソッドを使って、コマンド、スクリプト、または他のプログラムを起動しました。"
     },
     "SV.Wmi.Exec.ShadowCopyDelete": {
-      "title": "WMI Win32_ShadowCopy 削除の実行",
+      "title": "WMI によるシャドウコピーの照会または削除（Win32_ShadowCopy）",
       "description": "プログラムが WMI 経由でシャドウコピー（Win32_ShadowCopy）を照会または削除しました。ランサムウェアが復元ポイントを消すためによく使う方法です。"
     },
     "SV.Wmi.Exec.RemoteNodeExec": {
       "title": "リモートホストへの WMI 遠隔コマンド実行",
-      "description": "/node: 指定またはリモート WMI 名前空間による横展開実行を検出しました。"
+      "description": "プログラムが wmic.exe の /node: 指定を使い、リモートコンピューターに対して WMI 操作を実行しました。"
     },
     "SV.Wmi.Exec.SecurityProductQuery": {
       "title": "WMI SecurityCenter2 によるセキュリティ製品照会",
@@ -1517,8 +1517,8 @@
       "description": "Terminal Server の RDP 設定キーが書き換えられました。"
     },
     "SV.Observe.System.BitsJobObserve": {
-      "title": "BITS によるバックグラウンドでのファイル転送",
-      "description": "プログラムが Windows のバックグラウンドインテリジェント転送サービス（BITS）でファイルを転送しました。システム更新や多くのアプリでも使われます。"
+      "title": "BITS のバックグラウンド転送ジョブの使用",
+      "description": "プログラムが Windows のバックグラウンドインテリジェント転送サービス（BITS）の転送ジョブを使用しました。システム更新や多くのアプリでも使われます。"
     },
     "SV.Observe.System.WmiHostLaunch": {
       "title": "WMI プロバイダーホストまたはクライアントの起動",
@@ -1741,8 +1741,8 @@
       "description": "Temp/AppData/Public 配下に xmrig 等のマイナー実行体・設定ファイルが作成されました。"
     },
     "SV.Miner.Activity.ExtremeCpuSustained": {
-      "title": "プロセスが CPU を 85% 以上使用し続けた",
-      "description": "単一のプロセスが約 2 分間、CPU を 85% 以上使用し続けました。"
+      "title": "プロセスが CPU を繰り返し 85% 以上使用",
+      "description": "単一のプロセスの CPU 使用率が、2 分以内に 6 回以上、85% 以上になりました。"
     },
     "SV.Miner.Observe.GpuDllHook": {
       "title": "GPU 演算ライブラリ（OpenCL/CUDA）の読み込み",
@@ -1753,8 +1753,8 @@
       "description": "プログラムが opencl.dll または nvcuda.dll を読み込みました。ゲーム、機械学習、動画ソフトでも使われるライブラリです。"
     },
     "SV.Miner.Observe.SustainedHighCpu": {
-      "title": "プロセスが CPU を 70% 以上使用し続けた",
-      "description": "単一のプロセスが約 1 分間、CPU を 70% 以上使用し続けました。"
+      "title": "プロセスが CPU を繰り返し 70% 以上使用",
+      "description": "単一のプロセスの CPU 使用率が、1 分以内に 3 回以上、70% 以上になりました。"
     },
     "SV.Miner.Observe.AltMiningPort": {
       "title": "暗号資産ノードまたは予備マイニングプールのポートへの接続",
@@ -2149,15 +2149,15 @@
       "description": "プログラムが実行中の ETW トレースセッションを停止・無効化するか、イベントプロバイダーを取り除こうとしました。"
     },
     "SV.Hook.Integrity.HookTampered": {
-      "title": "プロセス内のサンドボックス監視を破壊または解除",
-      "description": "プログラムが、プロセス内に設置されたサンドボックス監視用の API フックを上書きまたは解除し、以降の動作を記録されにくくしました。"
+      "title": "プロセス内のサンドボックス監視の改ざん",
+      "description": "プログラムが、記録を逃れるために、プロセス内に設置されたサンドボックス監視用の API フックを上書きまたは解除したか、そうしようとしました。"
     },
     "SV.Hook.Integrity.HookRingTampered": {
       "title": "サンドボックス監視のデータバッファーを改ざん",
       "description": "プログラムが、監視記録を保持するメモリバッファーに書き込むか、そのメモリ保護を変更しました。"
     },
     "SV.Hook.Integrity.InstrumentationTampered": {
-      "title": "システムコール監視用コールバックの解除または置き換え",
+      "title": "システムコール監視用コールバックを解除または置き換える試み",
       "description": "プログラムが NtSetInformationProcess で ProcessInstrumentationCallback を解除または置き換え、システムコール監視を逃れようとしました。"
     },
     "SV.Hook.Integrity.AgentOpenProcess": {
@@ -2221,24 +2221,24 @@
       "description": "プログラムがボリュームシャドウコピーサービス（VSS）にシャドウコピーの削除を要求しました。削除されると、ファイルの復元に使えなくなります。"
     },
     "SV.Hook.Recovery.UsnJournalDelete": {
-      "title": "NTFS 変更ジャーナルの削除",
+      "title": "NTFS 変更ジャーナルの削除を要求",
       "description": "プログラムが NtFsControlFile（FSCTL_DELETE_USN_JOURNAL）で NTFS 変更ジャーナルの削除を要求しました。ファイルの変更履歴が消去されます。"
     },
     "SV.Hook.Recovery.DirectVolumeIoControl": {
-      "title": "ディスクへの直接書き込み、またはボリュームのロック・マウント解除",
-      "description": "非システムプロセスがファイルシステムを介さずディスクに直接書き込むか、NtDeviceIoControlFile や NtFsControlFile でボリュームをロックまたはマウント解除しました。"
+      "title": "ディスクへの直接アクセスやボリューム操作の要求",
+      "description": "非システムプロセスが NtDeviceIoControlFile または NtFsControlFile で、ディスクへの直接アクセス、パーティション構成の変更、ボリュームのロックまたはマウント解除を要求しました。"
     },
     "SV.Hook.Creds.DumpSignal": {
-      "title": "LSASS または SAM からの認証情報のダンプ",
-      "description": "プログラムが LSASS プロセスまたは SAM データベースからサインイン情報を取り出そうとしました。"
+      "title": "他プロセスのメモリをダンプする試み",
+      "description": "プログラムが別プロセスに対して MiniDumpWriteDump を呼び出しました。攻撃者が LSASS などから認証情報を取り出すために使う方法です。"
     },
     "SV.Hook.Creds.LsassMemoryAccess": {
       "title": "LSASS のメモリを開く・読み取る・ダンプする操作",
       "description": "プログラムが、サインイン情報を保持するプロセス LSASS に NtOpenProcess、NtReadVirtualMemory、MiniDumpWriteDump のいずれかでアクセスしました。"
     },
     "SV.Hook.Creds.SamSecurityHiveOpen": {
-      "title": "アカウントの機密情報を保持するレジストリキーを直接開いた",
-      "description": "非システムプロセスが、アカウントのパスワード情報やシステムの機密情報を保持するレジストリキー（SAM、SECURITY、LSA Secrets）を直接開きました。"
+      "title": "アカウントの機密情報を保持するレジストリキーを直接開く試み",
+      "description": "非システムプロセスが、アカウントのパスワード情報やシステムの機密情報を保持するレジストリキー（SAM、SECURITY、LSA Secrets）を直接開こうとしました。"
     },
     "SV.Hook.Creds.SamKeyWithBackupPrivilege": {
       "title": "プログラムがバックアップ権限を有効にし、SAM という名前のレジストリキーを開いた",
@@ -2269,8 +2269,8 @@
       "description": "非システムプロセスが 30 秒以内に 15 回以上、Windows が保護するデータを復号しました（CryptUnprotectData、NCryptDecrypt、NCryptUnprotectSecret）。"
     },
     "SV.Hook.Creds.VaultEnumApi": {
-      "title": "資格情報マネージャーまたは Vault の資格情報の読み取り",
-      "description": "非システムプロセスが CredEnumerateW、CredReadW、VaultEnumerateItems、VaultGetItem などで、Windows に保存された資格情報を読み取りました。"
+      "title": "資格情報マネージャーまたは Vault の資格情報を読み取る試み",
+      "description": "非システムプロセスが CredEnumerateW、CredReadW、VaultEnumerateItems、VaultGetItem などで、Windows に保存された資格情報を読み取ろうとしました。"
     },
     "SV.Hook.Creds.SamKeyOpen": {
       "title": "プログラムが SAM という名前のレジストリキーを開いた",
@@ -2285,8 +2285,8 @@
       "description": "非システムプロセスが 30 秒間に 10 回以上クリップボード内容を取得しました。"
     },
     "SV.Hook.Input.KeyloggerSignal": {
-      "title": "グローバルなキーボードまたはマウスフックの設置",
-      "description": "プログラムがシステム全体に作用するキーボードまたはマウスフック（WH_KEYBOARD_LL、WH_MOUSE_LL）を設置しました。他のプログラムへの入力を読み取れます。"
+      "title": "グローバルなキーボードフックの設置",
+      "description": "プログラムがシステム全体に作用するキーボードフック（WH_KEYBOARD、WH_KEYBOARD_LL）を設置しました。他のプログラムでのキー入力を読み取れます。"
     },
     "SV.Hook.Input.AnsiKeyloggerHook": {
       "title": "グローバルなキーボードフックの設置",
@@ -2329,8 +2329,8 @@
       "description": "非システムプロセスが NtMapViewOfSection 等で他プロセス空間にセクションをマップしました。"
     },
     "SV.Hook.Inject.ProcessDebugAttach": {
-      "title": "デバッガーとして他プロセスに接続",
-      "description": "非システムプロセスが NtDebugActiveProcess で別プロセスに接続しました。デバッガーのほか、コード注入やメモリ読み取りにも使われます。"
+      "title": "デバッガーとして他プロセスに接続する試み",
+      "description": "非システムプロセスが NtDebugActiveProcess で別プロセスに接続しようとしました。デバッガーのほか、コード注入やメモリ読み取りにも使われます。"
     },
     "SV.Hook.PrivEsc.TokenImpersonation": {
       "title": "プログラムが別のアクセストークンで一部の処理を実行",
@@ -2353,28 +2353,28 @@
       "description": "非システムプロセスが CreateProcessAsUserW・CreateProcessWithLogonW で別ユーザー権限のプロセスを起動しました。"
     },
     "SV.Hook.PrivEsc.NtLoadDriver": {
-      "title": "サービスマネージャーを介さずカーネルドライバーを直接読み込み",
-      "description": "非システムプロセスがサービスマネージャーを使わず、NtLoadDriver でカーネルドライバーを直接読み込みました。ルートキットや脆弱なドライバーを悪用するプログラムによく見られます。"
+      "title": "サービスマネージャーを介さずカーネルドライバーを読み込む試み",
+      "description": "非システムプロセスがサービスマネージャーを使わず、NtLoadDriver でカーネルドライバーを直接読み込もうとしました。ルートキットや脆弱なドライバーを悪用するプログラムによく見られます。"
     },
     "SV.Hook.PrivEsc.NtUnloadDriver": {
       "title": "カーネルドライバーをアンロードする試み",
       "description": "非システムプロセスが NtUnloadDriver でカーネルドライバーのアンロードを要求しました。セキュリティソフトのドライバーを取り除くために使われることがあります。"
     },
     "SV.Hook.PrivEsc.NetUserAdminAdd": {
-      "title": "ローカルアカウントの作成またはローカルグループへの追加",
-      "description": "プログラムが NetUserAdd でローカルアカウントを作成するか、NetLocalGroupAddMembers でアカウントをローカルグループに追加しました。"
+      "title": "ローカルアカウントの作成またはローカルグループへの追加の試み",
+      "description": "プログラムが NetUserAdd でローカルアカウントを作成するか、NetLocalGroupAddMembers でアカウントをローカルグループに追加しようとしました。"
     },
     "SV.Hook.Service.AnsiCreateModify": {
-      "title": "Windows サービスの作成",
-      "description": "非システムプロセスが CreateServiceA で Windows サービスを作成しました。"
+      "title": "Windows サービスを作成する試み",
+      "description": "非システムプロセスが CreateServiceA で Windows サービスを作成しようとしました。"
     },
     "SV.Hook.Service.WideCreateModify": {
-      "title": "不審なパスを指すサービスの作成または変更",
-      "description": "非システムプロセスが CreateServiceW または ChangeServiceConfigW で、ユーザーが書き込めるフォルダーのプログラムやコマンドシェルを起動するサービスを設定しました。"
+      "title": "不審なパスを指すサービスを作成または変更する試み",
+      "description": "非システムプロセスが CreateServiceW または ChangeServiceConfigW で、ユーザーが書き込めるフォルダーのプログラムやコマンドシェルを起動するサービスを設定しようとしました。"
     },
     "SV.Hook.Service.DeleteServiceApi": {
-      "title": "Windows サービスの削除",
-      "description": "非システムプロセスが DeleteService で Windows サービスを削除しました。セキュリティやバックアップのサービスを取り除くために使われることがあります。"
+      "title": "Windows サービスを削除する試み",
+      "description": "非システムプロセスが DeleteService で Windows サービスを削除しようとしました。セキュリティやバックアップのサービスを取り除くために使われることがあります。"
     },
     "SV.Hook.Service.SuspiciousNamedPipe": {
       "title": "遠隔操作・横展開ツールに似た名前付きパイプの作成",
@@ -2393,8 +2393,8 @@
       "description": "プログラムが mining.subscribe、mining.authorize、mining.submit などの Stratum マイニングプール用メッセージを送信しました。"
     },
     "SV.Hook.Network.SmbAdminShareMount": {
-      "title": "リモートコンピューターの管理共有への接続",
-      "description": "プログラムが WNetAddConnection2W でリモートコンピューターの管理共有（ADMIN$、C$、IPC$）に接続しました。"
+      "title": "リモートコンピューターの管理共有に接続する試み",
+      "description": "プログラムが WNetAddConnection2W でリモートコンピューターの管理共有（ADMIN$、C$、IPC$）に接続しようとしました。"
     },
     "SV.Hook.Network.LanConnectBurst": {
       "title": "短時間に多数の内部ホストのリモート管理ポートへ接続",
@@ -2417,16 +2417,16 @@
       "description": "非システムプロセスが 30 秒以内に 100 回以上、BCryptEncrypt または CryptEncrypt でデータを暗号化しました。"
     },
     "SV.Hook.Ransomware.RestartManagerShutdown": {
-      "title": "ファイルを使用中のプログラムを強制終了",
-      "description": "プログラムが Windows 再起動マネージャー（Restart Manager）のセッションを開始し、30 秒以内に RmShutdown でファイルを使用中のアプリを強制終了しました。"
+      "title": "ファイルを使用中のプログラムを終了させる試み",
+      "description": "プログラムが Windows 再起動マネージャー（Restart Manager）のセッションを開始し、30 秒以内に RmShutdown でファイルを使用中のアプリを終了させようとしました。"
     },
     "SV.Hook.Ransomware.HiddenSystemFileAttr": {
-      "title": "ファイルを隠しシステムファイルに設定",
-      "description": "非システムプロセスが SetFileAttributesW で、Temp、AppData、ProgramData、Public のいずれかのフォルダー内のファイルに隠し属性とシステム属性の両方を設定しました。"
+      "title": "ファイルを隠しシステムファイルに設定する試み",
+      "description": "非システムプロセスが SetFileAttributesW で、Temp、AppData、ProgramData、Public のいずれかのフォルダー内のファイルに隠し属性とシステム属性の両方を設定しようとしました。"
     },
     "SV.Hook.Ransomware.DeleteFileBurstApi": {
-      "title": "30 秒以内に多数のユーザーファイルを削除",
-      "description": "非システムプロセスが 30 秒以内に、DeleteFileW または NtDeleteFile でユーザーフォルダー内の 20 個以上のファイルを削除しました。"
+      "title": "30 秒以内に多数のユーザーファイルを削除する試み",
+      "description": "非システムプロセスが 30 秒以内に、DeleteFileW または NtDeleteFile でユーザーフォルダー内の 20 個以上のファイルを削除しようとしました。"
     },
     "SV.Hook.Office.SuspiciousDllLoad": {
       "title": "Office プロセスによるスクリプト・CLR・通信 DLL の動的読込",
@@ -2469,8 +2469,8 @@
       "description": "プログラムが Windows の信頼されたルート証明書ストアへの証明書の追加を要求しました。"
     },
     "SV.Hook.Observe.ComWmiLateralOrExec": {
-      "title": "COM または WMI による操作の実行",
-      "description": "プログラムが COM または WMI インターフェースを通じて管理操作を実行しました。"
+      "title": "COM または WMI インターフェースの使用",
+      "description": "プログラムが、システムの照会や操作の実行ができる COM または WMI インターフェースを使用しました。"
     },
     "SV.Hook.Observe.ComTaskScheduler": {
       "title": "COM によるタスクスケジューラーの操作",
@@ -2578,7 +2578,7 @@
     },
     "SV.Chain.Creds.LsassMiniDumpWrite": {
       "title": "LSASS のメモリを読み取り・ダンプ後にファイルを書き出し",
-      "description": "プログラムが MiniDumpWriteDump または NtReadVirtualMemory で LSASS のメモリを読み取り、30 秒以内に一時フォルダーへファイルを書き込みました。"
+      "description": "プログラムが MiniDumpWriteDump または NtReadVirtualMemory で LSASS のメモリを読み取り、30 秒以内に一時フォルダーまたは Public フォルダーへファイルを書き込みました。"
     },
     "SV.Chain.Creds.LsassDumpWithEvasion": {
       "title": "防御改ざん直後の LSASS メモリ参照・ダンプ",
@@ -2590,7 +2590,7 @@
     },
     "SV.Chain.Creds.EtwProcessAccessLsassDump": {
       "title": "LSASS プロセスへのアクセス後にダンプファイルを書き出し",
-      "description": "プログラムがメモリを読み取れる権限で LSASS プロセスを開き、30 秒以内にダンプファイルまたは一時フォルダー内のファイルを書き込みました。"
+      "description": "プログラムがメモリを読み取れる権限で LSASS プロセスを開き、30 秒以内にダンプファイル、または一時フォルダーか Public フォルダー内のファイルを書き込みました。"
     },
     "SV.Chain.Creds.ComsvcsMiniDump": {
       "title": "rundll32 comsvcs.dll MiniDump による LSASS ダンプ",
@@ -2662,7 +2662,7 @@
     },
     "SV.Chain.Inject.DirectSyscallRemoteWrite": {
       "title": "直接・間接システムコール後のリモートメモリ注入",
-      "description": "プログラムがシステム DLL を介さずにシステムコールを実行し、60 秒以内に別プロセスのメモリへの書き込みまたはセクションのマップを行いました。"
+      "description": "プログラムが直接・間接、または偽装したシステムコールを実行し、60 秒以内に別プロセスのメモリへの書き込みまたはセクションのマップを行いました。"
     },
     "SV.Chain.Inject.PoolPartyChain": {
       "title": "リモート書込後の PoolParty スレッドプール注入",
@@ -2695,8 +2695,8 @@
       "description": "RW→RX メモリ保護変更後 60 秒以内に別プロセスへリモートスレッドまたは APC を投入しました。"
     },
     "SV.Chain.Inject.EtwBypassThenDotNet": {
-      "title": "ETW パッチ直後のメモリ内 .NET アセンブリ読込",
-      "description": "プログラムがメモリ内の ETW を改変してイベント記録を阻止し、60 秒以内にメモリから .NET アセンブリを読み込みました。"
+      "title": "ETW の無効化または改変後にメモリから .NET アセンブリを読み込み",
+      "description": "プログラムが ETW のイベント記録を無効化または改変し、60 秒以内にメモリから .NET アセンブリを読み込みました。"
     },
     "SV.Chain.Dropper.OfficeScriptTempDrop": {
       "title": "Office・PDF 起動のスクリプトが一時領域へペイロード投下",
@@ -2919,7 +2919,7 @@
       "description": "ファイル裏付けのない実行メモリから 2 分以内に 3 回以上の外向き送信 API が呼ばれました。"
     },
     "SV.Chain.Backdoor.GoExecThenTlsC2": {
-      "title": "Go 製プログラムがシステムコマンドを実行し暗号化通信",
+      "title": "Go 製プログラムがシステムコマンドの実行後にネットワーク通信",
       "description": "Go 製プログラムがコマンドシェルまたはシステム標準ツールを実行し、2 分以内に TLS、HTTP などのネットワーク通信を行いました。",
       "benignContext": "通常アプリが ETW 改ざん、Defender 無効化、キーロガー設置、シェルからの生ソケット通信を連鎖させることはありません。",
       "maliciousContext": "防御無効化・リバースシェル・未マップビーコン・キーロガーと永続化・外部 C2 送信を結ぶ高精度チェーンです。"
@@ -2952,7 +2952,7 @@
     },
     "SV.Host.Network.WfpLanScanBurst": {
       "title": "内部ネットワークのホストへのスキャンを遮断",
-      "description": "プログラムが 60 秒以内に 5 台以上の内部ネットワークのホストのポート 135、139、445、3389 に接続を試みました。接続は遮断されました。"
+      "description": "サンドボックス内のプログラムが 60 秒以内に 5 台以上の内部ネットワークのホストのポート 135、139、445、3389 に接続を試みました。接続は遮断されました。"
     },
     "SV.Host.Network.UnattributedGuestEgress": {
       "title": "発信元プログラムを特定できない外部接続",
@@ -2960,7 +2960,7 @@
     },
     "SV.Host.Network.WfpBlockedBurst": {
       "title": "短時間に複数の遮断対象アドレスへ接続",
-      "description": "プログラムが 60 秒以内に 5 つ以上の異なるアドレスへの接続を試み、いずれも遮断されました。",
+      "description": "サンドボックス内のプログラムが 60 秒以内に 5 つ以上の異なるアドレスへの接続を試み、いずれも遮断されました。",
       "benignContext": "通常のプログラムが、自身の通信を隠したり、クラウドのメタデータアドレスにアクセスしたり、遮断されたアドレスへ繰り返し接続したりすることはありません。",
       "maliciousContext": "マルウェアは、ネットワーク隔離の回避、内部ネットワークの探索、自身の通信の隠蔽を試みることがあります。"
     },
@@ -3017,16 +3017,16 @@
       "description": "3 つ以上のユーザーフォルダーに、復号や支払いの方法を記した身代金要求とみられるファイルが作成されました。"
     },
     "SV.Host.Disk.SystemBinaryTamper": {
-      "title": "システムフォルダーに未署名または署名が無効なプログラムファイル",
-      "description": "System32 または SysWOW64 フォルダーに、未署名または署名が無効な実行ファイル、DLL、ドライバーが追加または変更されました。"
+      "title": "Windows システムフォルダーでプログラムファイルが追加または変更",
+      "description": "System32 または SysWOW64 で、有効な Microsoft 署名のない実行ファイル、DLL、ドライバーが追加または変更されたか、sethc.exe などのアクセシビリティ用プログラムが置き換えられました。"
     },
     "SV.Host.Disk.SystemVersionDowngrade": {
       "title": "Windows システムファイルが旧バージョンに置き換え",
       "description": "System32 または SysWOW64 のシステムファイルが古いバージョンに置き換えられました。修正済みの脆弱性を再び悪用するために行われることがあります。"
     },
     "SV.Host.Disk.DisguisedPeHeader": {
-      "title": "文書・画像・テキストに偽装したプログラムファイル",
-      "description": "追加または変更されたファイルの拡張子は文書、画像、テキストのものですが、中身は実行可能プログラム（PE）です。"
+      "title": "文書・画像・音声・動画・テキストに偽装したプログラムファイル",
+      "description": "追加または変更されたファイルの拡張子は文書、画像、音声、動画、テキストのものですが、中身は実行可能プログラム（PE）です。"
     },
     "SV.Host.Disk.PersistenceRegistryHijack": {
       "title": "高リスクな自動起動レジストリキーの変更",
@@ -3077,8 +3077,8 @@
       "description": "プログラムが、監視サービスやイベントトレースセッションを停止・無効化・改ざんするためのコマンドを実行しました。"
     },
     "SV.Hook.Ransomware.RestartManagerSignal": {
-      "title": "ファイルを使用中のプログラムを強制終了",
-      "description": "プログラムが Windows 再起動マネージャー（Restart Manager）の RmShutdown を呼び出し、ファイルを使用中のアプリを強制終了しました。"
+      "title": "ファイルを使用中のプログラムを終了させる試み",
+      "description": "プログラムが Windows 再起動マネージャー（Restart Manager）の RmShutdown を呼び出し、ファイルを使用中のアプリを終了させようとしました。"
     },
     "SV.Hook.Observe.ForeignVmProbed": {
       "title": "他の仮想マシンソフトのドライバー・パイプ・レジストリキーの照会",
@@ -3093,7 +3093,7 @@
       "description": "レジストリの自動起動設定が変わっていますが、サンドボックスの実行中に該当する記録がありません。プログラムが監視を避けている可能性があります。"
     },
     "HookCoincidence.RemoteInjectionPair": {
-      "title": "他プロセスのメモリへの書き込み直後にコードを実行",
+      "title": "他プロセスのメモリへの書き込みとコード実行がほぼ同時に発生",
       "description": "プログラムが別プロセスのメモリに書き込み、500 ミリ秒以内にリモートスレッド、APC、またはスレッドコンテキストを使ってその中でコードを実行しました。"
     }
   }

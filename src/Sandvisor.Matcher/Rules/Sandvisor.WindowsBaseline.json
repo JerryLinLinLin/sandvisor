@@ -3937,7 +3937,7 @@
     {
       "id": "SV.Script.Ps.AmsiBypassContent",
       "title": "PowerShell script block contains AMSI bypass code",
-      "description": "The script refers to AmsiUtils, amsiInitFailed, or AmsiScanBuffer, which are used to bypass AMSI checks.",
+      "description": "The script refers to AmsiUtils, amsiInitFailed, or AmsiScanBuffer, which are often used to bypass AMSI checks.",
       "group": "SV.Script.PowerShell.Malicious",
       "groupTitle": "Malicious PowerShell script block content",
       "severity": "suspicious",
@@ -4576,7 +4576,7 @@
     },
     {
       "id": "SV.Wmi.Exec.ShadowCopyDelete",
-      "title": "Shadow copies deleted through WMI (Win32_ShadowCopy)",
+      "title": "Shadow copies queried or deleted through WMI (Win32_ShadowCopy)",
       "description": "A program queried or deleted shadow copies through WMI (Win32_ShadowCopy). Ransomware often does this to remove restore points.",
       "group": "SV.Wmi.Exec.Suspicious",
       "groupTitle": "Suspicious WMI execution and security queries",
@@ -4612,7 +4612,7 @@
     {
       "id": "SV.Wmi.Exec.RemoteNodeExec",
       "title": "Remote WMI command execution targeting another host",
-      "description": "A program ran a WMI operation on a remote computer through wmic.exe with /node: or through a remote WMI namespace.",
+      "description": "A program ran a WMI operation on a remote computer through wmic.exe with /node:.",
       "group": "SV.Wmi.Exec.Suspicious",
       "groupTitle": "Suspicious WMI execution and security queries",
       "severity": "suspicious",
@@ -7472,8 +7472,8 @@
     },
     {
       "id": "SV.Observe.System.BitsJobObserve",
-      "title": "File transferred in the background with BITS",
-      "description": "A program transferred a file with the Windows Background Intelligent Transfer Service (BITS). System updates and many apps also use it.",
+      "title": "BITS background transfer job used",
+      "description": "A program used a transfer job of the Windows Background Intelligent Transfer Service (BITS). System updates and many apps also use it.",
       "group": "SV.Observe.System.Info",
       "groupTitle": "Routine system configuration observations (informational)",
       "severity": "info",

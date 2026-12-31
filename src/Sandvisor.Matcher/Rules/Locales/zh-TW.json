@@ -1238,7 +1238,7 @@
     },
     "SV.Script.Ps.AmsiBypassContent": {
       "title": "PowerShell 指令碼區塊包含 AMSI 繞過程式碼",
-      "description": "指令碼存取了 AmsiUtils、amsiInitFailed，或修改了 AmsiScanBuffer，用於繞過 AMSI 檢查。"
+      "description": "指令碼中出現了 AmsiUtils、amsiInitFailed 或 AmsiScanBuffer，這些內容常用於繞過 AMSI 檢查。"
     },
     "SV.Script.Ps.EtwBypassContent": {
       "title": "PowerShell 指令碼區塊包含 ETW 或日誌繞過程式碼",
@@ -1289,12 +1289,12 @@
       "description": "程式透過 WMI 的 Win32_Process.Create 方法啟動了命令、指令碼或其他程式。"
     },
     "SV.Wmi.Exec.ShadowCopyDelete": {
-      "title": "透過 WMI 刪除陰影複製（Win32_ShadowCopy）",
+      "title": "透過 WMI 查詢或刪除陰影複製（Win32_ShadowCopy）",
       "description": "程式透過 WMI 對陰影複製（Win32_ShadowCopy）執行了查詢或刪除操作。勒索軟體常用這種方式清除還原點。"
     },
     "SV.Wmi.Exec.RemoteNodeExec": {
       "title": "向遠端主機發起 WMI 橫向命令執行",
-      "description": "wmic.exe 使用 /node: 或 WMI 命名空間連線遠端主機執行橫向操作。"
+      "description": "程式透過 wmic.exe 的 /node: 參數在遠端主機上執行 WMI 操作。"
     },
     "SV.Wmi.Exec.SecurityProductQuery": {
       "title": "透過 WMI SecurityCenter2 查詢防毒與防火牆清單",
@@ -1517,8 +1517,8 @@
       "description": "程序修改了 Terminal Server 遠端桌面連接埠或連線原則設定。"
     },
     "SV.Observe.System.BitsJobObserve": {
-      "title": "使用 BITS 在背景傳輸檔案",
-      "description": "程式使用 Windows 背景智慧型傳送服務（BITS）傳輸檔案。系統更新和許多應用程式也會使用它。"
+      "title": "使用 BITS 背景傳輸工作",
+      "description": "程式使用了 Windows 背景智慧型傳送服務（BITS）的傳輸工作。系統更新和許多應用程式也會使用它。"
     },
     "SV.Observe.System.WmiHostLaunch": {
       "title": "WMI 提供者主機或用戶端啟動",
@@ -1741,8 +1741,8 @@
       "description": "程序在 Temp/AppData/Public 目錄建立符合 xmrig、nbminer、phoenixminer 特徵的檔案。"
     },
     "SV.Miner.Activity.ExtremeCpuSustained": {
-      "title": "程序持續佔用 85% 以上 CPU",
-      "description": "單一程序在約 2 分鐘內持續佔用 85% 或更多的 CPU。"
+      "title": "程序多次佔用 85% 以上 CPU",
+      "description": "單一程序在 2 分鐘內至少 6 次被測得佔用 85% 或更多的 CPU。"
     },
     "SV.Miner.Observe.GpuDllHook": {
       "title": "載入 GPU 運算函式庫（OpenCL/CUDA）",
@@ -1753,8 +1753,8 @@
       "description": "程式載入了 opencl.dll 或 nvcuda.dll。遊戲、機器學習和影片軟體也會使用這些函式庫。"
     },
     "SV.Miner.Observe.SustainedHighCpu": {
-      "title": "程序持續佔用 70% 以上 CPU",
-      "description": "單一程序在約 1 分鐘內持續佔用 70% 或更多的 CPU。"
+      "title": "程序多次佔用 70% 以上 CPU",
+      "description": "單一程序在 1 分鐘內至少 3 次被測得佔用 70% 或更多的 CPU。"
     },
     "SV.Miner.Observe.AltMiningPort": {
       "title": "連線到常見加密貨幣節點或備用礦池連接埠",
@@ -2149,16 +2149,16 @@
       "description": "程式嘗試停止、停用正在執行的 ETW 追蹤工作階段，或移除其中的事件來源。"
     },
     "SV.Hook.Integrity.HookTampered": {
-      "title": "破壞或移除程序內的沙盒監控",
-      "description": "程式覆寫或移除了沙盒監控在其程序中安裝的 API 掛鉤，使後續行為難以被記錄。"
+      "title": "竄改程序內的沙盒監控",
+      "description": "程式覆寫、移除或試圖破壞沙盒監控在其程序中安裝的 API 掛鉤，以躲避記錄。"
     },
     "SV.Hook.Integrity.HookRingTampered": {
       "title": "竄改沙盒監控的資料緩衝區",
       "description": "程式寫入了沙盒監控用於保存行為記錄的記憶體緩衝區，或變更了它的記憶體保護。"
     },
     "SV.Hook.Integrity.InstrumentationTampered": {
-      "title": "清除或替換程序的系統呼叫監控回呼",
-      "description": "程式透過 NtSetInformationProcess 清除或替換了程序的插樁回呼（ProcessInstrumentationCallback），以躲避系統呼叫監控。"
+      "title": "嘗試清除或替換程序的系統呼叫監控回呼",
+      "description": "程式嘗試透過 NtSetInformationProcess 清除或替換程序的插樁回呼（ProcessInstrumentationCallback），以躲避系統呼叫監控。"
     },
     "SV.Hook.Integrity.AgentOpenProcess": {
       "title": "嘗試取得沙盒監控程序的控制權限",
@@ -2221,24 +2221,24 @@
       "description": "程式透過磁碟區陰影複製服務（VSS）介面要求刪除陰影複製。刪除後，將無法用它們復原檔案。"
     },
     "SV.Hook.Recovery.UsnJournalDelete": {
-      "title": "刪除 NTFS 變更日誌",
+      "title": "要求刪除 NTFS 變更日誌",
       "description": "程式透過 NtFsControlFile（FSCTL_DELETE_USN_JOURNAL）要求刪除 NTFS 變更日誌，這會清除檔案變更歷程記錄。"
     },
     "SV.Hook.Recovery.DirectVolumeIoControl": {
-      "title": "直接寫入磁碟，或鎖定、卸載磁碟區",
-      "description": "非系統程序繞過檔案系統直接寫入磁碟，或透過 NtDeviceIoControlFile、NtFsControlFile 鎖定或卸載磁碟區。"
+      "title": "要求直接存取磁碟、變更磁碟分割配置，或鎖定、卸載磁碟區",
+      "description": "非系統程序透過 NtDeviceIoControlFile 或 NtFsControlFile 要求直接存取磁碟、變更磁碟分割配置，或鎖定、卸載磁碟區。"
     },
     "SV.Hook.Creds.DumpSignal": {
-      "title": "傾印 LSASS 或 SAM 中的登入憑證",
-      "description": "程式試圖從 LSASS 程序或 SAM 資料庫中匯出登入憑證。"
+      "title": "嘗試傾印其他程序的記憶體",
+      "description": "程式對另一個程序呼叫了 MiniDumpWriteDump。攻擊者會用這種方式擷取登入憑證，例如從 LSASS 中擷取。"
     },
     "SV.Hook.Creds.LsassMemoryAccess": {
       "title": "開啟、讀取或傾印 LSASS 記憶體",
       "description": "程式透過 NtOpenProcess、NtReadVirtualMemory 或 MiniDumpWriteDump 存取了 LSASS，該程序保存登入憑證。"
     },
     "SV.Hook.Creds.SamSecurityHiveOpen": {
-      "title": "直接開啟保存帳戶機密的登錄機碼",
-      "description": "非系統程序直接開啟了保存帳戶密碼資料和系統機密的登錄機碼（SAM、SECURITY 或 LSA Secrets）。"
+      "title": "嘗試直接開啟保存帳戶機密的登錄機碼",
+      "description": "非系統程序嘗試直接開啟保存帳戶密碼資料和系統機密的登錄機碼（SAM、SECURITY 或 LSA Secrets）。"
     },
     "SV.Hook.Creds.SamKeyWithBackupPrivilege": {
       "title": "程式啟用備份權限並開啟名為 SAM 的登錄機碼",
@@ -2269,8 +2269,8 @@
       "description": "非系統程序在 30 秒內至少 15 次解密受 Windows 保護的資料（CryptUnprotectData、NCryptDecrypt 或 NCryptUnprotectSecret）。"
     },
     "SV.Hook.Creds.VaultEnumApi": {
-      "title": "讀取認證管理員或保存庫中的憑證",
-      "description": "非系統程序透過 CredEnumerateW、CredReadW、VaultEnumerateItems 或 VaultGetItem 等介面讀取了 Windows 保存的憑證。"
+      "title": "嘗試讀取認證管理員或保存庫中的憑證",
+      "description": "非系統程序嘗試透過 CredEnumerateW、CredReadW、VaultEnumerateItems 或 VaultGetItem 等介面讀取 Windows 保存的憑證。"
     },
     "SV.Hook.Creds.SamKeyOpen": {
       "title": "程式開啟了名為 SAM 的登錄機碼",
@@ -2285,8 +2285,8 @@
       "description": "非系統程序在 30 秒內呼叫 GetClipboardData 至少 10 次，存在竊取複製密碼或位址的風險。"
     },
     "SV.Hook.Input.KeyloggerSignal": {
-      "title": "安裝全域鍵盤或滑鼠掛鉤",
-      "description": "程式安裝了作用於整個系統的鍵盤或滑鼠掛鉤（WH_KEYBOARD_LL 或 WH_MOUSE_LL），可以讀取其他程式中的輸入。"
+      "title": "安裝全域鍵盤掛鉤",
+      "description": "程式安裝了作用於整個系統的鍵盤掛鉤（WH_KEYBOARD 或 WH_KEYBOARD_LL），可以讀取其他程式中的按鍵。"
     },
     "SV.Hook.Input.AnsiKeyloggerHook": {
       "title": "安裝全域鍵盤掛鉤",
@@ -2329,8 +2329,8 @@
       "description": "非系統程序透過 NtMapViewOfSection/NtMapViewOfSectionEx 向目標程序對應共用記憶體區段。"
     },
     "SV.Hook.Inject.ProcessDebugAttach": {
-      "title": "以偵錯方式附加到其他程序",
-      "description": "非系統程序透過 NtDebugActiveProcess 附加到另一個程序。偵錯工具會這麼做，注入程式碼或讀取記憶體時也會用到。"
+      "title": "嘗試以偵錯方式附加到其他程序",
+      "description": "非系統程序嘗試透過 NtDebugActiveProcess 附加到另一個程序。偵錯工具會這麼做，注入程式碼或讀取記憶體時也會用到。"
     },
     "SV.Hook.PrivEsc.TokenImpersonation": {
       "title": "程式使用另一個存取權杖執行部分操作",
@@ -2353,28 +2353,28 @@
       "description": "非系統程序呼叫 CreateProcessAsUserW、CreateProcessWithTokenW 或 CreateProcessWithLogonW 以其他身分啟動程序。"
     },
     "SV.Hook.PrivEsc.NtLoadDriver": {
-      "title": "繞過服務管理員直接載入核心驅動程式",
-      "description": "非系統程序沒有經過服務管理員，而是透過 NtLoadDriver 直接載入核心驅動程式。Rootkit 和利用漏洞驅動程式提權的程式常這麼做。"
+      "title": "嘗試繞過服務管理員直接載入核心驅動程式",
+      "description": "非系統程序沒有經過服務管理員，而是嘗試透過 NtLoadDriver 直接載入核心驅動程式。Rootkit 和利用漏洞驅動程式提權的程式常這麼做。"
     },
     "SV.Hook.PrivEsc.NtUnloadDriver": {
       "title": "嘗試卸載核心驅動程式",
       "description": "非系統程序透過 NtUnloadDriver 要求卸載核心驅動程式。這種方式可用於移除安全軟體的驅動程式。"
     },
     "SV.Hook.PrivEsc.NetUserAdminAdd": {
-      "title": "建立本機帳戶或將帳戶加入本機群組",
-      "description": "程式透過 NetUserAdd 建立了本機帳戶，或透過 NetLocalGroupAddMembers 將帳戶加入了本機群組。"
+      "title": "嘗試建立本機帳戶或將帳戶加入本機群組",
+      "description": "程式嘗試透過 NetUserAdd 建立本機帳戶，或透過 NetLocalGroupAddMembers 將帳戶加入本機群組。"
     },
     "SV.Hook.Service.AnsiCreateModify": {
-      "title": "建立 Windows 服務",
-      "description": "非系統程序透過 CreateServiceA 建立了 Windows 服務。"
+      "title": "嘗試建立 Windows 服務",
+      "description": "非系統程序嘗試透過 CreateServiceA 建立 Windows 服務。"
     },
     "SV.Hook.Service.WideCreateModify": {
-      "title": "建立或修改了指向可疑路徑的服務",
-      "description": "非系統程序透過 CreateServiceW 或 ChangeServiceConfigW，將服務設為啟動使用者可寫入資料夾中的程式或命令列殼層。"
+      "title": "嘗試建立或修改指向可疑路徑的服務",
+      "description": "非系統程序嘗試透過 CreateServiceW 或 ChangeServiceConfigW，將服務設為啟動使用者可寫入資料夾中的程式或命令列殼層。"
     },
     "SV.Hook.Service.DeleteServiceApi": {
-      "title": "刪除 Windows 服務",
-      "description": "非系統程序透過 DeleteService 刪除了 Windows 服務。這種方式可用於清除安全或備份服務。"
+      "title": "嘗試刪除 Windows 服務",
+      "description": "非系統程序嘗試透過 DeleteService 刪除 Windows 服務。這種方式可用於清除安全或備份服務。"
     },
     "SV.Hook.Service.SuspiciousNamedPipe": {
       "title": "建立疑似遠端控制或橫向移動工具的具名管道",
@@ -2393,8 +2393,8 @@
       "description": "程式向外傳送了 Stratum 礦池協定訊息，例如 mining.subscribe、mining.authorize 或 mining.submit。"
     },
     "SV.Hook.Network.SmbAdminShareMount": {
-      "title": "連線至遠端主機的系統管理共用",
-      "description": "程式透過 WNetAddConnection2W 連線至遠端主機的系統管理共用（ADMIN$、C$ 或 IPC$）。"
+      "title": "嘗試連線至遠端主機的系統管理共用",
+      "description": "程式嘗試透過 WNetAddConnection2W 連線至遠端主機的系統管理共用（ADMIN$、C$ 或 IPC$）。"
     },
     "SV.Hook.Network.LanConnectBurst": {
       "title": "短時間內連線多台內部網路主機的遠端管理連接埠",
@@ -2417,16 +2417,16 @@
       "description": "非系統程序在 30 秒內透過 BCryptEncrypt 或 CryptEncrypt 加密了至少 100 次資料。"
     },
     "SV.Hook.Ransomware.RestartManagerShutdown": {
-      "title": "強制關閉占用檔案的程式",
-      "description": "程式啟動 Windows 重新啟動管理員（Restart Manager）工作階段，並在 30 秒內透過 RmShutdown 強制關閉了占用檔案的應用程式。"
+      "title": "嘗試關閉占用檔案的程式",
+      "description": "程式啟動 Windows 重新啟動管理員（Restart Manager）工作階段，並在 30 秒內透過 RmShutdown 嘗試關閉占用檔案的應用程式。"
     },
     "SV.Hook.Ransomware.HiddenSystemFileAttr": {
-      "title": "將檔案設為隱藏的系統檔案",
-      "description": "非系統程序透過 SetFileAttributesW，為 Temp、AppData、ProgramData 或 Public 資料夾中的檔案同時設定了隱藏和系統屬性。"
+      "title": "嘗試將檔案設為隱藏的系統檔案",
+      "description": "非系統程序嘗試透過 SetFileAttributesW，為 Temp、AppData、ProgramData 或 Public 資料夾中的檔案同時設定隱藏和系統屬性。"
     },
     "SV.Hook.Ransomware.DeleteFileBurstApi": {
-      "title": "30 秒內刪除大量使用者檔案",
-      "description": "非系統程序在 30 秒內透過 DeleteFileW 或 NtDeleteFile 刪除了使用者資料夾中的至少 20 個不同檔案。"
+      "title": "30 秒內嘗試刪除大量使用者檔案",
+      "description": "非系統程序在 30 秒內透過 DeleteFileW 或 NtDeleteFile 嘗試刪除使用者資料夾中的至少 20 個不同檔案。"
     },
     "SV.Hook.Office.SuspiciousDllLoad": {
       "title": "辦公軟體程序動態載入指令碼、CLR 或網路下載 DLL",
@@ -2469,8 +2469,8 @@
       "description": "程式要求向 Windows 受信任的根憑證存放區新增憑證。"
     },
     "SV.Hook.Observe.ComWmiLateralOrExec": {
-      "title": "透過 COM 或 WMI 執行操作",
-      "description": "程式透過 COM 或 WMI 介面執行了管理操作。"
+      "title": "使用 COM 或 WMI 介面",
+      "description": "程式使用了可查詢系統資訊或執行操作的 COM 或 WMI 介面。"
     },
     "SV.Hook.Observe.ComTaskScheduler": {
       "title": "透過 COM 操作排程工作",
@@ -2578,7 +2578,7 @@
     },
     "SV.Chain.Creds.LsassMiniDumpWrite": {
       "title": "讀取或傾印 LSASS 記憶體後寫出檔案",
-      "description": "程式透過 MiniDumpWriteDump 或 NtReadVirtualMemory 讀取了 LSASS 記憶體，並在 30 秒內向暫存資料夾寫入了檔案。"
+      "description": "程式透過 MiniDumpWriteDump 或 NtReadVirtualMemory 讀取了 LSASS 記憶體，並在 30 秒內向暫存資料夾或 Public 資料夾寫入了檔案。"
     },
     "SV.Chain.Creds.LsassDumpWithEvasion": {
       "title": "防禦竄改後緊接存取或傾印 LSASS 記憶體",
@@ -2590,7 +2590,7 @@
     },
     "SV.Chain.Creds.EtwProcessAccessLsassDump": {
       "title": "存取 LSASS 程序後寫出傾印檔案",
-      "description": "程式以可讀取記憶體的權限開啟了 LSASS 程序，並在 30 秒內寫出了傾印檔案，或在暫存資料夾中寫入了檔案。"
+      "description": "程式以可讀取記憶體的權限開啟了 LSASS 程序，並在 30 秒內寫出了傾印檔案，或在暫存資料夾或 Public 資料夾中寫入了檔案。"
     },
     "SV.Chain.Creds.ComsvcsMiniDump": {
       "title": "透過 rundll32 呼叫 comsvcs.dll MiniDump 傾印 LSASS",
@@ -2662,7 +2662,7 @@
     },
     "SV.Chain.Inject.DirectSyscallRemoteWrite": {
       "title": "直接或間接系統呼叫繞過後執行遠端記憶體注入",
-      "description": "程式繞過系統 DLL 發起系統呼叫，並在 60 秒內寫入了其他程序的記憶體，或在其中對應了記憶體區段。"
+      "description": "程式發起了直接、間接或經過偽裝的系統呼叫，並在 60 秒內寫入了其他程序的記憶體，或在其中對應了記憶體區段。"
     },
     "SV.Chain.Inject.PoolPartyChain": {
       "title": "跨程序寫入記憶體後實施 PoolParty 執行緒池注入",
@@ -2673,7 +2673,7 @@
       "description": "程序登錄 VEH 硬體中斷點後在 60 秒內執行無檔案 CLR/指令碼載入或跨程序注入。"
     },
     "SV.Chain.Inject.EtwThreadContextHijack": {
-      "title": "開啟其他程序後竄改其執行緒內容",
+      "title": "開啟其他程序後修改執行緒內容",
       "description": "程式以可寫入記憶體的權限開啟了另一個程序，並在 30 秒內修改了執行緒內容（Context），可用於改變該程序接下來執行的程式碼。",
       "benignContext": "正常桌面應用不會將編碼 PowerShell、無檔案 CLR 託管、直接系統呼叫或 VEH 硬體中斷點與遠端程序注入串聯。",
       "maliciousContext": "已證實的載入器攻擊鏈，將防禦規避原語與跨程序記憶體寫入、掏空、PoolParty 或遠端執行緒執行串聯。"
@@ -2695,8 +2695,8 @@
       "description": "程序觸發記憶體頁 RW->RX 脫殼轉換並在 60 秒內向其他程序發起遠端執行緒或 APC 執行。"
     },
     "SV.Chain.Inject.EtwBypassThenDotNet": {
-      "title": "修補 ETW 追蹤後緊接在記憶體中載入 .NET 組件",
-      "description": "程式修改了記憶體中的 ETW 功能以阻止事件記錄，並在 60 秒內從記憶體載入了 .NET 組件。"
+      "title": "關閉或竄改 ETW 事件記錄後在記憶體中載入 .NET 組件",
+      "description": "程式關閉或竄改了 ETW 事件記錄，並在 60 秒內從記憶體載入了 .NET 組件。"
     },
     "SV.Chain.Dropper.OfficeScriptTempDrop": {
       "title": "辦公軟體或 PDF 閱讀器衍生指令碼直譯器並向 Temp 投遞酬載",
@@ -2919,7 +2919,7 @@
       "description": "無對應可執行記憶體區域在 2 分鐘內至少 3 次呼叫網路傳送介面，符合記憶體駐留 C2 信標特徵。"
     },
     "SV.Chain.Backdoor.GoExecThenTlsC2": {
-      "title": "Go 程式執行系統命令並進行加密網路通訊",
+      "title": "Go 程式執行系統命令後進行網路通訊",
       "description": "Go 程式執行了命令列殼層或系統內建工具，並在 2 分鐘內進行了 TLS、HTTP 或其他網路通訊。",
       "benignContext": "常規應用不會修補 ETW、關閉 Defender、安裝全域鍵盤側錄器或從命令列/無對應記憶體建立原始通訊端 C2。",
       "maliciousContext": "高精度後門與遠控攻擊鏈，將防禦竄改、反彈 Shell、Go/無對應信標或鍵盤側錄與持久化及外連通訊串聯。"
@@ -2952,7 +2952,7 @@
     },
     "SV.Host.Network.WfpLanScanBurst": {
       "title": "掃描內部網路主機並被阻止",
-      "description": "程式在 60 秒內嘗試連線至少 5 台內部網路主機的 135、139、445 或 3389 連接埠，連線已被阻止。"
+      "description": "沙盒內的程式在 60 秒內嘗試連線至少 5 台內部網路主機的 135、139、445 或 3389 連接埠，連線已被阻止。"
     },
     "SV.Host.Network.UnattributedGuestEgress": {
       "title": "存在無法確定來源程式的外部連線",
@@ -2960,7 +2960,7 @@
     },
     "SV.Host.Network.WfpBlockedBurst": {
       "title": "短時間內連線多個被阻止的位址",
-      "description": "程式在 60 秒內嘗試連線至少 5 個不同的位址，這些連線都被阻止。",
+      "description": "沙盒內的程式在 60 秒內嘗試連線至少 5 個不同的位址，這些連線都被阻止。",
       "benignContext": "正常程式不會隱藏自己的網路連線、存取雲端中繼資料位址，或反覆連線被阻止的位址。",
       "maliciousContext": "惡意程式可能試圖繞過網路隔離、探測內部網路，或隱藏自己的網路連線。"
     },
@@ -3017,16 +3017,16 @@
       "description": "至少 3 個使用者資料夾中出現了疑似勒索說明的檔案，通常寫有解密或付款方式。"
     },
     "SV.Host.Disk.SystemBinaryTamper": {
-      "title": "系統目錄中寫入了未簽署或簽章無效的程式檔案",
-      "description": "System32 或 SysWOW64 資料夾中新增或修改了未簽署、簽章無效的可執行檔、DLL 或驅動程式。"
+      "title": "Windows 系統目錄中新增或修改了程式檔案",
+      "description": "System32 或 SysWOW64 中新增或修改了沒有有效 Microsoft 簽章的可執行檔、DLL 或驅動程式，或 sethc.exe 等協助工具程式被替換。"
     },
     "SV.Host.Disk.SystemVersionDowngrade": {
       "title": "Windows 系統檔案被替換為舊版本",
       "description": "System32 或 SysWOW64 中的系統檔案被換成了更舊的版本。攻擊者會這麼做，以重新利用已修補的漏洞。"
     },
     "SV.Host.Disk.DisguisedPeHeader": {
-      "title": "程式檔案偽裝成文件、圖片或文字",
-      "description": "一個新增或修改的檔案使用了文件、圖片或文字的副檔名，但內容實際上是可執行程式（PE）。"
+      "title": "程式檔案偽裝成文件、圖片、影音或文字",
+      "description": "一個新增或修改的檔案使用了文件、圖片、影音或文字的副檔名，但內容實際上是可執行程式（PE）。"
     },
     "SV.Host.Disk.PersistenceRegistryHijack": {
       "title": "高風險自動啟動登錄機碼被修改",
@@ -3077,8 +3077,8 @@
       "description": "程式執行了用於停止、停用或竄改沙盒監控服務或事件追蹤工作階段的命令。"
     },
     "SV.Hook.Ransomware.RestartManagerSignal": {
-      "title": "強制關閉占用檔案的程式",
-      "description": "程式透過 Windows 重新啟動管理員（Restart Manager）的 RmShutdown 強制關閉了正在占用檔案的應用程式。"
+      "title": "嘗試關閉占用檔案的程式",
+      "description": "程式透過 Windows 重新啟動管理員（Restart Manager）的 RmShutdown 嘗試關閉正在占用檔案的應用程式。"
     },
     "SV.Hook.Observe.ForeignVmProbed": {
       "title": "查詢其他虛擬機器軟體的驅動程式、管道或登錄機碼",
@@ -3093,7 +3093,7 @@
       "description": "登錄中的自動啟動設定發生了變化，但沙盒執行期間沒有相應的記錄。可能有程式在躲避監控。"
     },
     "HookCoincidence.RemoteInjectionPair": {
-      "title": "向其他程序寫入記憶體後立即在其中執行程式碼",
+      "title": "向其他程序寫入記憶體並立即在其中執行程式碼",
       "description": "程式向另一個程序寫入記憶體，並在 500 毫秒內透過遠端執行緒、APC 或執行緒內容在其中執行程式碼。"
     }
   }

@@ -1238,7 +1238,7 @@
     },
     "SV.Script.Ps.AmsiBypassContent": {
       "title": "PowerShell 脚本块包含 AMSI 绕过代码",
-      "description": "脚本访问了 AmsiUtils、amsiInitFailed，或修改了 AmsiScanBuffer，用于绕过 AMSI 检查。"
+      "description": "脚本中出现了 AmsiUtils、amsiInitFailed 或 AmsiScanBuffer，这些内容常用于绕过 AMSI 检查。"
     },
     "SV.Script.Ps.EtwBypassContent": {
       "title": "PowerShell 脚本块包含 ETW 或日志绕过代码",
@@ -1289,12 +1289,12 @@
       "description": "程序通过 WMI 的 Win32_Process.Create 方法启动了命令、脚本或其他程序。"
     },
     "SV.Wmi.Exec.ShadowCopyDelete": {
-      "title": "通过 WMI 删除卷影副本（Win32_ShadowCopy）",
+      "title": "通过 WMI 查询或删除卷影副本（Win32_ShadowCopy）",
       "description": "程序通过 WMI 对卷影副本（Win32_ShadowCopy）执行了查询或删除操作。勒索软件常用这种方式清除恢复点。"
     },
     "SV.Wmi.Exec.RemoteNodeExec": {
       "title": "向远程主机发起 WMI 横向命令执行",
-      "description": "wmic.exe 使用 /node: 或 WMI 命名空间连接远程主机执行横向操作。"
+      "description": "程序通过 wmic.exe 的 /node: 参数在远程主机上执行 WMI 操作。"
     },
     "SV.Wmi.Exec.SecurityProductQuery": {
       "title": "通过 WMI SecurityCenter2 查询杀软与防火墙列表",
@@ -1517,8 +1517,8 @@
       "description": "进程修改了 Terminal Server 远程桌面端口或连接策略设置。"
     },
     "SV.Observe.System.BitsJobObserve": {
-      "title": "使用 BITS 在后台传输文件",
-      "description": "程序使用 Windows 后台智能传输服务（BITS）传输文件。系统更新和许多应用也会使用它。"
+      "title": "使用 BITS 后台传输任务",
+      "description": "程序使用了 Windows 后台智能传输服务（BITS）的传输任务。系统更新和许多应用也会使用它。"
     },
     "SV.Observe.System.WmiHostLaunch": {
       "title": "WMI 提供程序宿主或客户端启动",
@@ -1741,8 +1741,8 @@
       "description": "进程在 Temp/AppData/Public 目录创建匹配 xmrig、nbminer、phoenixminer 特征的文件。"
     },
     "SV.Miner.Activity.ExtremeCpuSustained": {
-      "title": "进程持续占用 85% 以上 CPU",
-      "description": "单个进程在约 2 分钟内持续占用 85% 或更多的 CPU。"
+      "title": "进程多次占用 85% 以上 CPU",
+      "description": "单个进程在 2 分钟内至少 6 次被测得占用 85% 或更多的 CPU。"
     },
     "SV.Miner.Observe.GpuDllHook": {
       "title": "加载 GPU 计算库（OpenCL/CUDA）",
@@ -1753,8 +1753,8 @@
       "description": "程序加载了 opencl.dll 或 nvcuda.dll。游戏、机器学习和视频软件也会使用这些库。"
     },
     "SV.Miner.Observe.SustainedHighCpu": {
-      "title": "进程持续占用 70% 以上 CPU",
-      "description": "单个进程在约 1 分钟内持续占用 70% 或更多的 CPU。"
+      "title": "进程多次占用 70% 以上 CPU",
+      "description": "单个进程在 1 分钟内至少 3 次被测得占用 70% 或更多的 CPU。"
     },
     "SV.Miner.Observe.AltMiningPort": {
       "title": "连接到常见加密货币节点或备用矿池端口",
@@ -2149,16 +2149,16 @@
       "description": "程序尝试停止、禁用正在运行的 ETW 跟踪会话，或移除其中的事件来源。"
     },
     "SV.Hook.Integrity.HookTampered": {
-      "title": "破坏或移除进程内的沙盒监控",
-      "description": "程序覆盖或移除了沙盒监控在其进程中安装的 API 钩子，使后续行为难以被记录。"
+      "title": "篡改进程内的沙盒监控",
+      "description": "程序覆盖、移除或试图破坏沙盒监控在其进程中安装的 API 钩子，以躲避记录。"
     },
     "SV.Hook.Integrity.HookRingTampered": {
       "title": "篡改沙盒监控的数据缓冲区",
       "description": "程序写入了沙盒监控用于保存行为记录的内存缓冲区，或更改了它的内存保护。"
     },
     "SV.Hook.Integrity.InstrumentationTampered": {
-      "title": "清除或替换进程的系统调用监控回调",
-      "description": "程序通过 NtSetInformationProcess 清除或替换了进程的插桩回调（ProcessInstrumentationCallback），以躲避系统调用监控。"
+      "title": "尝试清除或替换进程的系统调用监控回调",
+      "description": "程序尝试通过 NtSetInformationProcess 清除或替换进程的插桩回调（ProcessInstrumentationCallback），以躲避系统调用监控。"
     },
     "SV.Hook.Integrity.AgentOpenProcess": {
       "title": "尝试获取沙盒监控进程的控制权限",
@@ -2221,24 +2221,24 @@
       "description": "程序通过卷影复制服务（VSS）接口请求删除卷影副本。删除后，将无法用它们恢复文件。"
     },
     "SV.Hook.Recovery.UsnJournalDelete": {
-      "title": "删除 NTFS 变更日志",
+      "title": "请求删除 NTFS 变更日志",
       "description": "程序通过 NtFsControlFile（FSCTL_DELETE_USN_JOURNAL）请求删除 NTFS 变更日志，这会清除文件变更历史。"
     },
     "SV.Hook.Recovery.DirectVolumeIoControl": {
-      "title": "直接写入磁盘，或锁定、卸载卷",
-      "description": "非系统进程绕过文件系统直接写入磁盘，或通过 NtDeviceIoControlFile、NtFsControlFile 锁定或卸载卷。"
+      "title": "请求直接访问磁盘、更改分区布局，或锁定、卸载卷",
+      "description": "非系统进程通过 NtDeviceIoControlFile 或 NtFsControlFile 请求直接访问磁盘、更改分区布局，或锁定、卸载卷。"
     },
     "SV.Hook.Creds.DumpSignal": {
-      "title": "转储 LSASS 或 SAM 中的登录凭据",
-      "description": "程序试图从 LSASS 进程或 SAM 数据库中导出登录凭据。"
+      "title": "尝试转储其他进程的内存",
+      "description": "程序对另一个进程调用了 MiniDumpWriteDump。攻击者会用这种方式提取登录凭据，例如从 LSASS 中提取。"
     },
     "SV.Hook.Creds.LsassMemoryAccess": {
       "title": "打开、读取或转储 LSASS 内存",
       "description": "程序通过 NtOpenProcess、NtReadVirtualMemory 或 MiniDumpWriteDump 访问了 LSASS，该进程保存登录凭据。"
     },
     "SV.Hook.Creds.SamSecurityHiveOpen": {
-      "title": "直接打开保存账户机密的注册表项",
-      "description": "非系统进程直接打开了保存账户密码数据和系统机密的注册表项（SAM、SECURITY 或 LSA Secrets）。"
+      "title": "尝试直接打开保存账户机密的注册表项",
+      "description": "非系统进程尝试直接打开保存账户密码数据和系统机密的注册表项（SAM、SECURITY 或 LSA Secrets）。"
     },
     "SV.Hook.Creds.SamKeyWithBackupPrivilege": {
       "title": "程序启用备份权限并打开名为 SAM 的注册表项",
@@ -2269,8 +2269,8 @@
       "description": "非系统进程在 30 秒内至少 15 次解密受 Windows 保护的数据（CryptUnprotectData、NCryptDecrypt 或 NCryptUnprotectSecret）。"
     },
     "SV.Hook.Creds.VaultEnumApi": {
-      "title": "读取凭据管理器或保管库中的凭据",
-      "description": "非系统进程通过 CredEnumerateW、CredReadW、VaultEnumerateItems 或 VaultGetItem 等接口读取了 Windows 保存的凭据。"
+      "title": "尝试读取凭据管理器或保管库中的凭据",
+      "description": "非系统进程尝试通过 CredEnumerateW、CredReadW、VaultEnumerateItems 或 VaultGetItem 等接口读取 Windows 保存的凭据。"
     },
     "SV.Hook.Creds.SamKeyOpen": {
       "title": "程序打开了名为 SAM 的注册表项",
@@ -2285,8 +2285,8 @@
       "description": "非系统进程在 30 秒内调用 GetClipboardData 至少 10 次，存在窃取复制密码或地址的风险。"
     },
     "SV.Hook.Input.KeyloggerSignal": {
-      "title": "安装全局键盘或鼠标钩子",
-      "description": "程序安装了作用于整个系统的键盘或鼠标钩子（WH_KEYBOARD_LL 或 WH_MOUSE_LL），可以读取其他程序中的输入。"
+      "title": "安装全局键盘钩子",
+      "description": "程序安装了作用于整个系统的键盘钩子（WH_KEYBOARD 或 WH_KEYBOARD_LL），可以读取其他程序中的按键。"
     },
     "SV.Hook.Input.AnsiKeyloggerHook": {
       "title": "安装全局键盘钩子",
@@ -2329,8 +2329,8 @@
       "description": "非系统进程通过 NtMapViewOfSection/NtMapViewOfSectionEx 向目标进程映射共享内存节。"
     },
     "SV.Hook.Inject.ProcessDebugAttach": {
-      "title": "以调试方式附加到其他进程",
-      "description": "非系统进程通过 NtDebugActiveProcess 附加到另一个进程。调试器会这样做，注入代码或读取内存时也会用到。"
+      "title": "尝试以调试方式附加到其他进程",
+      "description": "非系统进程尝试通过 NtDebugActiveProcess 附加到另一个进程。调试器会这样做，注入代码或读取内存时也会用到。"
     },
     "SV.Hook.PrivEsc.TokenImpersonation": {
       "title": "程序使用另一个访问令牌执行部分操作",
@@ -2353,28 +2353,28 @@
       "description": "非系统进程调用 CreateProcessAsUserW、CreateProcessWithTokenW 或 CreateProcessWithLogonW 以其他身份启动进程。"
     },
     "SV.Hook.PrivEsc.NtLoadDriver": {
-      "title": "绕过服务管理器直接加载内核驱动",
-      "description": "非系统进程没有经过服务管理器，而是通过 NtLoadDriver 直接加载内核驱动。Rootkit 和利用漏洞驱动提权的程序常这样做。"
+      "title": "尝试绕过服务管理器直接加载内核驱动",
+      "description": "非系统进程没有经过服务管理器，而是尝试通过 NtLoadDriver 直接加载内核驱动。Rootkit 和利用漏洞驱动提权的程序常这样做。"
     },
     "SV.Hook.PrivEsc.NtUnloadDriver": {
       "title": "尝试卸载内核驱动",
       "description": "非系统进程通过 NtUnloadDriver 请求卸载内核驱动。这种方式可用于移除安全软件的驱动。"
     },
     "SV.Hook.PrivEsc.NetUserAdminAdd": {
-      "title": "创建本地账户或将账户加入本地组",
-      "description": "程序通过 NetUserAdd 创建了本地账户，或通过 NetLocalGroupAddMembers 将账户加入了本地组。"
+      "title": "尝试创建本地账户或将账户加入本地组",
+      "description": "程序尝试通过 NetUserAdd 创建本地账户，或通过 NetLocalGroupAddMembers 将账户加入本地组。"
     },
     "SV.Hook.Service.AnsiCreateModify": {
-      "title": "创建 Windows 服务",
-      "description": "非系统进程通过 CreateServiceA 创建了 Windows 服务。"
+      "title": "尝试创建 Windows 服务",
+      "description": "非系统进程尝试通过 CreateServiceA 创建 Windows 服务。"
     },
     "SV.Hook.Service.WideCreateModify": {
-      "title": "创建或修改了指向可疑路径的服务",
-      "description": "非系统进程通过 CreateServiceW 或 ChangeServiceConfigW，将服务设为启动用户可写文件夹中的程序或命令行外壳。"
+      "title": "尝试创建或修改指向可疑路径的服务",
+      "description": "非系统进程尝试通过 CreateServiceW 或 ChangeServiceConfigW，将服务设为启动用户可写文件夹中的程序或命令行外壳。"
     },
     "SV.Hook.Service.DeleteServiceApi": {
-      "title": "删除 Windows 服务",
-      "description": "非系统进程通过 DeleteService 删除了 Windows 服务。这种方式可用于清除安全或备份服务。"
+      "title": "尝试删除 Windows 服务",
+      "description": "非系统进程尝试通过 DeleteService 删除 Windows 服务。这种方式可用于清除安全或备份服务。"
     },
     "SV.Hook.Service.SuspiciousNamedPipe": {
       "title": "创建疑似远控或横向移动工具的命名管道",
@@ -2393,8 +2393,8 @@
       "description": "程序向外发送了 Stratum 矿池协议消息，例如 mining.subscribe、mining.authorize 或 mining.submit。"
     },
     "SV.Hook.Network.SmbAdminShareMount": {
-      "title": "连接远程主机的管理共享",
-      "description": "程序通过 WNetAddConnection2W 连接了远程主机的管理共享（ADMIN$、C$ 或 IPC$）。"
+      "title": "尝试连接远程主机的管理共享",
+      "description": "程序尝试通过 WNetAddConnection2W 连接远程主机的管理共享（ADMIN$、C$ 或 IPC$）。"
     },
     "SV.Hook.Network.LanConnectBurst": {
       "title": "短时间内连接多台内网主机的远程管理端口",
@@ -2417,16 +2417,16 @@
       "description": "非系统进程在 30 秒内通过 BCryptEncrypt 或 CryptEncrypt 加密了至少 100 次数据。"
     },
     "SV.Hook.Ransomware.RestartManagerShutdown": {
-      "title": "强制关闭占用文件的程序",
-      "description": "程序启动 Windows 重启管理器（Restart Manager）会话，并在 30 秒内通过 RmShutdown 强制关闭了占用文件的应用。"
+      "title": "尝试关闭占用文件的程序",
+      "description": "程序启动 Windows 重启管理器（Restart Manager）会话，并在 30 秒内通过 RmShutdown 尝试关闭占用文件的应用。"
     },
     "SV.Hook.Ransomware.HiddenSystemFileAttr": {
-      "title": "将文件设为隐藏的系统文件",
-      "description": "非系统进程通过 SetFileAttributesW，为 Temp、AppData、ProgramData 或 Public 文件夹中的文件同时设置了隐藏和系统属性。"
+      "title": "尝试将文件设为隐藏的系统文件",
+      "description": "非系统进程尝试通过 SetFileAttributesW，为 Temp、AppData、ProgramData 或 Public 文件夹中的文件同时设置隐藏和系统属性。"
     },
     "SV.Hook.Ransomware.DeleteFileBurstApi": {
-      "title": "30 秒内删除大量用户文件",
-      "description": "非系统进程在 30 秒内通过 DeleteFileW 或 NtDeleteFile 删除了用户文件夹中的至少 20 个不同文件。"
+      "title": "30 秒内尝试删除大量用户文件",
+      "description": "非系统进程在 30 秒内通过 DeleteFileW 或 NtDeleteFile 尝试删除用户文件夹中的至少 20 个不同文件。"
     },
     "SV.Hook.Office.SuspiciousDllLoad": {
       "title": "办公软件进程动态加载脚本、CLR 或网络下载 DLL",
@@ -2469,8 +2469,8 @@
       "description": "程序请求向 Windows 受信任的根证书存储区添加证书。"
     },
     "SV.Hook.Observe.ComWmiLateralOrExec": {
-      "title": "通过 COM 或 WMI 执行操作",
-      "description": "程序通过 COM 或 WMI 接口执行了管理操作。"
+      "title": "使用 COM 或 WMI 接口",
+      "description": "程序使用了可查询系统信息或执行操作的 COM 或 WMI 接口。"
     },
     "SV.Hook.Observe.ComTaskScheduler": {
       "title": "通过 COM 操作计划任务",
@@ -2578,7 +2578,7 @@
     },
     "SV.Chain.Creds.LsassMiniDumpWrite": {
       "title": "读取或转储 LSASS 内存后写出文件",
-      "description": "程序通过 MiniDumpWriteDump 或 NtReadVirtualMemory 读取了 LSASS 内存，并在 30 秒内向临时文件夹写入了文件。"
+      "description": "程序通过 MiniDumpWriteDump 或 NtReadVirtualMemory 读取了 LSASS 内存，并在 30 秒内向临时文件夹或 Public 文件夹写入了文件。"
     },
     "SV.Chain.Creds.LsassDumpWithEvasion": {
       "title": "防御篡改后紧接访问或转储 LSASS 内存",
@@ -2590,7 +2590,7 @@
     },
     "SV.Chain.Creds.EtwProcessAccessLsassDump": {
       "title": "访问 LSASS 进程后写出转储文件",
-      "description": "程序以可读取内存的权限打开了 LSASS 进程，并在 30 秒内写出了转储文件，或在临时文件夹中写入了文件。"
+      "description": "程序以可读取内存的权限打开了 LSASS 进程，并在 30 秒内写出了转储文件，或在临时文件夹或 Public 文件夹中写入了文件。"
     },
     "SV.Chain.Creds.ComsvcsMiniDump": {
       "title": "通过 rundll32 调用 comsvcs.dll MiniDump 转储 LSASS",
@@ -2662,7 +2662,7 @@
     },
     "SV.Chain.Inject.DirectSyscallRemoteWrite": {
       "title": "直接或间接系统调用绕过后执行远程内存注入",
-      "description": "程序绕过系统 DLL 发起系统调用，并在 60 秒内写入了其他进程的内存，或在其中映射了内存节。"
+      "description": "程序发起了直接、间接或经过伪装的系统调用，并在 60 秒内写入了其他进程的内存，或在其中映射了内存节。"
     },
     "SV.Chain.Inject.PoolPartyChain": {
       "title": "跨进程写入内存后实施 PoolParty 线程池注入",
@@ -2673,7 +2673,7 @@
       "description": "进程注册 VEH 硬件断点后在 60 秒内执行无文件 CLR/脚本加载或跨进程注入。"
     },
     "SV.Chain.Inject.EtwThreadContextHijack": {
-      "title": "打开其他进程后篡改其线程上下文",
+      "title": "打开其他进程后修改线程上下文",
       "description": "程序以可写入内存的权限打开了另一个进程，并在 30 秒内修改了线程上下文，可用于改变该进程接下来执行的代码。",
       "benignContext": "正常桌面应用不会将编码 PowerShell、无文件 CLR 托管、直接系统调用或 VEH 硬件断点与远程进程注入串联。",
       "maliciousContext": "已证实的加载器攻击链，将防御规避原语与跨进程内存写入、镂空、PoolParty 或远程线程执行串联。"
@@ -2695,8 +2695,8 @@
       "description": "进程触发内存页 RW->RX 脱壳转换并在 60 秒内向其他进程发起远程线程或 APC 执行。"
     },
     "SV.Chain.Inject.EtwBypassThenDotNet": {
-      "title": "修补 ETW 追踪后紧接在内存中加载 .NET 程序集",
-      "description": "程序修改了内存中的 ETW 功能以阻止事件记录，并在 60 秒内从内存加载了 .NET 程序集。"
+      "title": "关闭或篡改 ETW 事件记录后在内存中加载 .NET 程序集",
+      "description": "程序关闭或篡改了 ETW 事件记录，并在 60 秒内从内存加载了 .NET 程序集。"
     },
     "SV.Chain.Dropper.OfficeScriptTempDrop": {
       "title": "办公软件或 PDF 阅读器派生脚本解释器并向 Temp 投递载荷",
@@ -2919,7 +2919,7 @@
       "description": "无映射可执行内存区域在 2 分钟内至少 3 次调用网络发送接口，符合内存驻留 C2 信标特征。"
     },
     "SV.Chain.Backdoor.GoExecThenTlsC2": {
-      "title": "Go 程序执行系统命令并进行加密网络通信",
+      "title": "Go 程序执行系统命令后进行网络通信",
       "description": "Go 程序运行了命令行外壳或系统自带工具，并在 2 分钟内进行了 TLS、HTTP 或其他网络通信。",
       "benignContext": "常规应用不会修补 ETW、关闭 Defender、安装全局键盘记录器或从命令行/无映射内存建立原始套接字 C2。",
       "maliciousContext": "高精度后门与远控攻击链，将防御篡改、反弹 Shell、Go/无映射信标或键盘记录与持久化及外联通信串联。"
@@ -2952,7 +2952,7 @@
     },
     "SV.Host.Network.WfpLanScanBurst": {
       "title": "扫描内网主机并被阻止",
-      "description": "程序在 60 秒内尝试连接至少 5 台内网主机的 135、139、445 或 3389 端口，连接已被阻止。"
+      "description": "沙盒内的程序在 60 秒内尝试连接至少 5 台内网主机的 135、139、445 或 3389 端口，连接已被阻止。"
     },
     "SV.Host.Network.UnattributedGuestEgress": {
       "title": "存在无法确定来源程序的外部连接",
@@ -2960,7 +2960,7 @@
     },
     "SV.Host.Network.WfpBlockedBurst": {
       "title": "短时间内连接多个被阻止的地址",
-      "description": "程序在 60 秒内尝试连接至少 5 个不同的地址，这些连接都被阻止。",
+      "description": "沙盒内的程序在 60 秒内尝试连接至少 5 个不同的地址，这些连接都被阻止。",
       "benignContext": "正常程序不会隐藏自己的网络连接、访问云元数据地址，或反复连接被阻止的地址。",
       "maliciousContext": "恶意程序可能试图绕过网络隔离、探测内网，或隐藏自己的网络连接。"
     },
@@ -3017,16 +3017,16 @@
       "description": "至少 3 个用户文件夹中出现了疑似勒索说明的文件，通常写有解密或付款方式。"
     },
     "SV.Host.Disk.SystemBinaryTamper": {
-      "title": "系统目录中写入了未签名或签名无效的程序文件",
-      "description": "System32 或 SysWOW64 文件夹中新增或修改了未签名、签名无效的可执行文件、DLL 或驱动。"
+      "title": "Windows 系统目录中新增或修改了程序文件",
+      "description": "System32 或 SysWOW64 中新增或修改了没有有效 Microsoft 签名的可执行文件、DLL 或驱动，或 sethc.exe 等辅助功能程序被替换。"
     },
     "SV.Host.Disk.SystemVersionDowngrade": {
       "title": "Windows 系统文件被替换为旧版本",
       "description": "System32 或 SysWOW64 中的系统文件被换成了更旧的版本。攻击者会这样做，以重新利用已修复的漏洞。"
     },
     "SV.Host.Disk.DisguisedPeHeader": {
-      "title": "程序文件伪装成文档、图片或文本",
-      "description": "一个新增或修改的文件使用了文档、图片或文本的扩展名，但内容实际上是可执行程序（PE）。"
+      "title": "程序文件伪装成文档、图片、音视频或文本",
+      "description": "一个新增或修改的文件使用了文档、图片、音视频或文本的扩展名，但内容实际上是可执行程序（PE）。"
     },
     "SV.Host.Disk.PersistenceRegistryHijack": {
       "title": "高危自启动注册表项被修改",
@@ -3077,8 +3077,8 @@
       "description": "程序运行了用于停止、禁用或篡改沙盒监控服务或事件跟踪会话的命令。"
     },
     "SV.Hook.Ransomware.RestartManagerSignal": {
-      "title": "强制关闭占用文件的程序",
-      "description": "程序通过 Windows 重启管理器（Restart Manager）的 RmShutdown 强制关闭了正在占用文件的应用。"
+      "title": "尝试关闭占用文件的程序",
+      "description": "程序通过 Windows 重启管理器（Restart Manager）的 RmShutdown 尝试关闭正在占用文件的应用。"
     },
     "SV.Hook.Observe.ForeignVmProbed": {
       "title": "查询其他虚拟机软件的驱动、管道或注册表项",
@@ -3093,7 +3093,7 @@
       "description": "注册表中的自启动设置发生了变化，但沙盒运行期间没有相应的记录。可能有程序在躲避监控。"
     },
     "HookCoincidence.RemoteInjectionPair": {
-      "title": "向其他进程写入内存后立即在其中执行代码",
+      "title": "向其他进程写入内存并立即在其中执行代码",
       "description": "程序向另一个进程写入内存，并在 500 毫秒内通过远程线程、APC 或线程上下文在其中执行代码。"
     }
   }

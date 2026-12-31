@@ -2783,8 +2783,8 @@
     },
     {
       "id": "SV.Miner.Activity.ExtremeCpuSustained",
-      "title": "Process kept using at least 85% of the CPU",
-      "description": "A single process used 85% or more of the CPU for about two minutes.",
+      "title": "Process repeatedly used at least 85% of the CPU",
+      "description": "A single process was measured at 85% CPU or more at least six times within two minutes.",
       "group": "SV.Miner.Activity.Strong",
       "groupTitle": "Cryptocurrency mining indicators",
       "severity": "suspicious",
@@ -2899,8 +2899,8 @@
     },
     {
       "id": "SV.Miner.Observe.SustainedHighCpu",
-      "title": "Process kept using at least 70% of the CPU",
-      "description": "A single process used 70% or more of the CPU for about one minute.",
+      "title": "Process repeatedly used at least 70% of the CPU",
+      "description": "A single process was measured at 70% CPU or more at least three times within one minute.",
       "group": "SV.Miner.Activity.Info",
       "groupTitle": "GPU compute and high-CPU observations (informational)",
       "severity": "info",
@@ -7611,7 +7611,7 @@
     {
       "id": "SV.Host.Network.WfpBlockedBurst",
       "title": "Many blocked addresses contacted in a short time",
-      "description": "A program tried to connect to at least five different addresses within sixty seconds, and all of these connections were blocked.",
+      "description": "Programs in the sandbox tried to connect to at least five different addresses within sixty seconds, and all of these connections were blocked.",
       "group": "SV.C2.Channel.Abuse",
       "groupTitle": "Covert C2 web services, webhooks, DDNS, Tor, and raw-IP traffic",
       "severity": "suspicious",

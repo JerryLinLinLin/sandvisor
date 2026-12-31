@@ -612,7 +612,7 @@ public static class RuleLocalizationCatalog
         }
 
         var coincidence = new LocalizedRuleText(
-            Title: "Code run in another process right after writing to its memory",
+            Title: "Memory written and code run in another process within 500 ms",
             GroupTitle: "Code written into and run in another process",
             Description: "A program wrote to another process's memory and, within 500 ms, ran code there through a remote thread, an APC, or a thread context.",
             BenignContext: "Rarely seen in legitimate debuggers, crash-reporting injection agents, or anti-cheat/accessibility instrumentation that attach to another running process.",

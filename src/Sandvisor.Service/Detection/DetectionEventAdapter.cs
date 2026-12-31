@@ -2838,7 +2838,7 @@ internal sealed class DetectionEventAdapter
                 EmitCoincidenceIfNew(
                     "HookCoincidence.RemoteInjectionPair",
                     "HookCoincidence.Injection",
-                    "Code run in another process right after writing to its memory",
+                    "Memory written and code run in another process within 500 ms",
                     "A program wrote to another process's memory and, within 500 ms, ran code there through a remote thread, an APC, or a thread context.",
                     TelemetrySignalSeverity.High,
                     current,
