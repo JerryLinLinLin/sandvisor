@@ -180,6 +180,7 @@
   "ServiceErr.TemplateInMaintenance": "テンプレート「{0}」は現在エディターで開かれています。サンドボックスを作成する前に、閉じるか確定してロックしてください。",
   "ServiceErr.TemplateAlreadyInMaintenance": "テンプレート「{0}」はすでに編集用に開かれています。",
   "ServiceErr.TemplateDiskLocked": "テンプレート「{0}」のディスクがまだ使用中です。このテンプレートを使用しているサンドボックスを停止してから再試行してください。",
+  "ServiceErr.SandboxDiskInUse": "サンドボックス「{0}」のディスクはまだ使用中です。しばらく待ってからもう一度お試しください。解決しない場合は、PC を再起動してください。",
   "ServiceErr.BaseImageNotFound": "ベースイメージ「{0}」が見つかりません。",
   "ServiceErr.BaseImageDeleteDependentTemplates": "ベースイメージ「{0}」は以下のテンプレートが依存しているため削除できません：{1}。先にこれらのテンプレートを削除してください。",
   "ServiceErr.BaseImageOutdated": "ベースイメージ「{0}」はサポート終了済みの古いゲスト環境形式を使用しています。Windows 11 ISO から新しいベースイメージを構築した後、この古いイメージを削除してください。",

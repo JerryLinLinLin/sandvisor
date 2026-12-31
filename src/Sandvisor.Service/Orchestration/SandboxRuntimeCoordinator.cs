@@ -1968,6 +1968,20 @@ internal sealed partial class SandboxRuntimeCoordinator
                 {
                     await _hcsComputeManager.WaitForLeftoverVmAsync(session.ComputeSystemId).ConfigureAwait(false);
                     LogVmEnded(_logger, session.ComputeSystemId, session.SandboxId);
+                    try
+                    {
+                        // Windows can hold the disks a little longer than the machine.
+                        if (File.Exists(session.VhdxPath))
+                        {
+                            await WaitForExclusiveVhdxAccessAsync(session.VhdxPath, session.Name, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    catch (IOException ex)
+                    {
+                        LogShutdownCleanupError(_logger, session.SandboxId, ex);
+                    }
+
                     if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
                     {
                         HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
@@ -2059,10 +2073,27 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
+    /// <summary>
+    /// Fails when the disk of a sandbox is still in use, before a step that would cost its saved state. The virtual
+    /// machine that saved the state can outlast it, also a restart of the service.
+    /// </summary>
+    internal async Task EnsureSandboxDiskIsFreeAsync(SandboxProfile profile, CancellationToken cancellationToken)
+    {
+        if (File.Exists(profile.ActiveVhdxPath))
+        {
+            await WaitForExclusiveVhdxAccessAsync(
+                profile.ActiveVhdxPath,
+                profile.Name,
+                cancellationToken,
+                messageKey: "ServiceErr.SandboxDiskInUse").ConfigureAwait(false);
+        }
+    }
+
     internal async Task WaitForExclusiveVhdxAccessAsync(
         string vhdxPath,
         string templateName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string messageKey = "ServiceErr.TemplateDiskLocked")
     {
         DateTimeOffset deadline = DateTimeOffset.UtcNow + _templateUnlockWaitTimeout;
         IOException? lastSharingError = null;
@@ -2118,7 +2149,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
         }
 
-        string baseMessage = SandvisorLocalizer.Format("ServiceErr.TemplateDiskLocked", templateName);
+        string baseMessage = SandvisorLocalizer.Format(messageKey, templateName);
         LogVhdxExclusiveAccessTimedOut(_logger, vhdxPath, templateName, activeVmDetail);
         throw new IOException(
             string.IsNullOrEmpty(activeVmDetail) ? baseMessage : $"{baseMessage}{activeVmDetail}",
@@ -2460,6 +2491,10 @@ internal sealed partial class SandboxRuntimeCoordinator
         catch (ObjectDisposedException)
         {
             // Store already disposed during shutdown.
+        }
+        catch (IOException ex)
+        {
+            LogShutdownCleanupError(_logger, sandboxId, ex);
         }
     }
 

@@ -334,6 +334,34 @@ public sealed class ServiceLifecycleAndStorageIntegrationTests : ServiceOrchestr
         Assert.Equal(4, chainAfterSnap3Merge.Count);
         Assert.Equal(Path.GetFullPath(snap1.FrozenVhdxPath), chainAfterSnap3Merge[1], StringComparer.OrdinalIgnoreCase);
 
+        // 10b. While a virtual machine still uses the disk, no disk operation may cost the sandbox its saved state.
+        string keptStatePath = Path.Combine(ConfigStore.SandboxesDirectory, sandbox.Id, "saved-state.vmrs");
+        await File.WriteAllBytesAsync(keptStatePath, [1, 2, 3, 4], ct);
+        await ConfigStore.UpdateSandboxAsync(sandbox.Id, p => p with { SavedStateFilePath = keptStatePath }, ct);
+        using (new FileStream(sandbox.ActiveVhdxPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            foreach (string command in (string[])
+                [
+                    IpcCommandNames.CreateSnapshot,
+                    IpcCommandNames.RollbackSnapshot,
+                    IpcCommandNames.DeleteSnapshot,
+                    IpcCommandNames.CompactSandboxDisk,
+                ])
+            {
+                IpcResponse refused = await Client.SendAsync(
+                    new IpcRequest(
+                        Guid.NewGuid().ToString("N"),
+                        command,
+                        SandboxId: sandbox.Id,
+                        SnapshotId: command is IpcCommandNames.RollbackSnapshot or IpcCommandNames.DeleteSnapshot ? snap1.Id : null),
+                    ct);
+                Assert.False(refused.Success, command);
+                Assert.Contains(sandbox.Name, refused.ErrorMessage, StringComparison.Ordinal);
+                Assert.True(File.Exists(keptStatePath), command);
+                Assert.Equal(keptStatePath, (await ConfigStore.GetSandboxAsync(sandbox.Id, ct))?.SavedStateFilePath);
+            }
+        }
+
         // 11. DeleteSnapshot on snap1 (now direct parent of active.vhdx) merges active into snap1 via virtdisk.dll!
         IpcResponse deleteDirectParentSnap1 = await Client.SendAsync(
             new IpcRequest(

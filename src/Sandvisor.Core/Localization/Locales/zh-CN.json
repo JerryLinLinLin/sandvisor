@@ -180,6 +180,7 @@
   "ServiceErr.TemplateInMaintenance": "模板“{0}”正在编辑中，请先关闭编辑器并完成锁定后再使用。",
   "ServiceErr.TemplateAlreadyInMaintenance": "模板“{0}”的编辑桌面已打开。",
   "ServiceErr.TemplateDiskLocked": "模板“{0}”的磁盘仍被占用，请确认相关沙盒已停止后重试。",
+  "ServiceErr.SandboxDiskInUse": "沙盒“{0}”的磁盘仍在使用中。请稍候再试。如果仍然不行，请重启电脑。",
   "ServiceErr.BaseImageNotFound": "未找到系统镜像“{0}”。",
   "ServiceErr.BaseImageDeleteDependentTemplates": "无法删除系统镜像“{0}”，以下软件模板仍依赖它：{1}。请先删除这些模板。",
   "ServiceErr.BaseImageOutdated": "系统镜像“{0}”使用的是旧版沙盒环境格式，已不再支持。请重新导入 Windows 11 ISO 构建新镜像，再删除此旧镜像。",

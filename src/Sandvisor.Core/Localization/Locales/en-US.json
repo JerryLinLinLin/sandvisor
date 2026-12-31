@@ -180,6 +180,7 @@
   "ServiceErr.TemplateInMaintenance": "Template '{0}' is currently open in the editor. Close or finalize it before creating sandboxes from it.",
   "ServiceErr.TemplateAlreadyInMaintenance": "Template '{0}' is already open for editing.",
   "ServiceErr.TemplateDiskLocked": "Template '{0}' disk is still in use. Make sure sandboxes using it have stopped and try again.",
+  "ServiceErr.SandboxDiskInUse": "The disk of sandbox '{0}' is still in use. Wait a moment and try again. If that does not help, restart your PC.",
   "ServiceErr.BaseImageNotFound": "Base image '{0}' was not found.",
   "ServiceErr.BaseImageDeleteDependentTemplates": "Cannot delete base image '{0}' while templates still depend on it: {1}. Delete those templates first.",
   "ServiceErr.BaseImageOutdated": "Base image '{0}' uses an older guest environment format that is no longer supported. Build a new base image from a Windows 11 ISO, then delete this outdated image.",

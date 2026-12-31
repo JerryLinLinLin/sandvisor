@@ -180,6 +180,7 @@
   "ServiceErr.TemplateInMaintenance": "軟體範本「{0}」目前正於編輯器中開啟。請先關閉或完成鎖定，再從中建立沙盒。",
   "ServiceErr.TemplateAlreadyInMaintenance": "軟體範本「{0}」已開啟供編輯。",
   "ServiceErr.TemplateDiskLocked": "軟體範本「{0}」的磁碟仍在使用中。請確認使用它的沙盒皆已停止後再重試。",
+  "ServiceErr.SandboxDiskInUse": "沙盒「{0}」的磁碟仍在使用中。請稍候再試。如果仍然不行，請重新啟動電腦。",
   "ServiceErr.BaseImageNotFound": "找不到系統映像「{0}」。",
   "ServiceErr.BaseImageDeleteDependentTemplates": "無法刪除系統映像「{0}」，下列軟體範本仍相依於它：{1}。請先刪除這些範本。",
   "ServiceErr.BaseImageOutdated": "系統映像「{0}」使用舊版沙盒環境格式，已不再支援。請從 Windows 11 ISO 建置新的系統映像，再刪除此過時映像。",

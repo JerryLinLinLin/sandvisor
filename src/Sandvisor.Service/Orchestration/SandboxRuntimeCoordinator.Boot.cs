@@ -1530,6 +1530,16 @@ internal sealed partial class SandboxRuntimeCoordinator
                 HostEnvironmentService.SaveProtectedSavedStateKeyBestEffort(saveStateFilePath, savedSessionKey, _logger);
                 _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
 
+                // Ending the machine can take a while, and without this the next save would delete the state.
+                SandboxProfile updatedProfile = await _configStore.UpdateSandboxAsync(
+                    profile.Id,
+                    p => p with
+                    {
+                        SavedStateFilePath = saveStateFilePath,
+                        LastUsedAtUtc = DateTimeOffset.UtcNow,
+                    },
+                    CancellationToken.None).ConfigureAwait(false);
+
                 // HcsSaveComputeSystem(ToFile) persists the .vmrs file while leaving the compute
                 // system alive in Paused state, holding exclusive locks on active.vhdx and
                 // active.vmgs. Terminate it explicitly before closing the handle so subsequent
@@ -1561,15 +1571,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                 }
 
                 removed = _runningSessions.TryRemove(trimmedId, out _);
-
-                SandboxProfile updatedProfile = await _configStore.UpdateSandboxAsync(
-                    profile.Id,
-                    p => p with
-                    {
-                        SavedStateFilePath = saveStateFilePath,
-                        LastUsedAtUtc = DateTimeOffset.UtcNow,
-                    },
-                    cancellationToken).ConfigureAwait(false);
 
                 SandvisorStateDocument updatedState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
                 return new IpcResponse(
@@ -2988,6 +2989,9 @@ internal sealed partial class SandboxRuntimeCoordinator
 
                 if (restoringSavedState)
                 {
+                    // A state that cannot be restored is deleted below. A disk in use says nothing about the state.
+                    await EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
+
                     string staleSavedStatePath = profile.SavedStateFilePath!;
                     try
                     {

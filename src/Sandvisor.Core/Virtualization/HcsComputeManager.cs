@@ -542,11 +542,17 @@ public sealed class HcsComputeManager
         try
         {
             // The limit has to cover the native call as well, which could block before there is anything to wait for.
-            await Task.Run(
-                    () => ComputeCore.TerminateComputeSystemAsync(computeSystem, optionsJson: null, CancellationToken.None),
-                    CancellationToken.None)
-                .WaitAsync(s_terminateTimeout, cancellationToken)
-                .ConfigureAwait(false);
+            Task ending = Task.Run(
+                () => ComputeCore.TerminateComputeSystemAsync(computeSystem, optionsJson: null, CancellationToken.None),
+                CancellationToken.None);
+
+            // An error that arrives after the limit has no one left to handle it.
+            _ = ending.ContinueWith(
+                static task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            await ending.WaitAsync(s_terminateTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
             or ComputeCore.HcsErrorTerminated
