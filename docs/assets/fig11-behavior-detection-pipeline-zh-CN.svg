@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 548" width="1080" height="548">
+  <defs>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif; }
+      .h1 { font-size: 17px; font-weight: 600; fill: #1D1D1F; }
+      .zone { font-size: 11px; font-weight: 600; fill: #6E6E73; letter-spacing: 0.4px; }
+      .node { font-size: 13px; font-weight: 600; fill: #1D1D1F; }
+      .node-md { font-size: 12px; font-weight: 600; fill: #1D1D1F; }
+      .node-sm { font-size: 11.5px; font-weight: 600; fill: #1D1D1F; }
+      .node-xs { font-size: 10.5px; font-weight: 600; fill: #1D1D1F; }
+      .node-inv { font-size: 13px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-md { font-size: 12px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-sm { font-size: 11.5px; font-weight: 600; fill: #FFFFFF; }
+      .node-inv-xs { font-size: 10.5px; font-weight: 600; fill: #FFFFFF; }
+      .meta { font-size: 11px; fill: #6E6E73; }
+      .meta-sm { font-size: 10px; fill: #6E6E73; }
+      .meta-inv { font-size: 11px; fill: #A1A1A6; }
+      .meta-inv-sm { font-size: 10px; fill: #A1A1A6; }
+      .edge { font-size: 10.5px; font-weight: 500; fill: #6E6E73; text-anchor: middle; }
+      .num { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .num-sm { font-size: 9.5px; font-weight: 700; fill: #FFFFFF; text-anchor: middle; dominant-baseline: central; }
+      .ic { fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#86868B"/>
+    </marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0071E3"/>
+    </marker>
+    <!-- Official Lucide Icons (ISC License) -->
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><path d="M12 20v2"/><path d="M12 2v2"/><path d="M17 20v2"/><path d="M17 2v2"/><path d="M2 12h2"/><path d="M2 17h2"/><path d="M2 7h2"/><path d="M20 12h2"/><path d="M20 17h2"/><path d="M20 7h2"/><path d="M7 20v2"/><path d="M7 2v2"/><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="8" y="8" width="8" height="8" rx="1"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-net" viewBox="0 0 24 24"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+    <symbol id="i-dash" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></symbol>
+  </defs>
+
+  <rect width="1080" height="548" fill="#FFFFFF"/>
+  <text x="40" y="38" class="f h1">行为检测、安全评分与分析报告</text>
+
+  <rect x="40" y="58" width="262" height="202" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="54" y="80" class="f zone">隔离虚拟机</text>
+  <rect x="54" y="92" width="234" height="154" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="76" cy="118" r="10" fill="#1D1D1F"/><text x="76" y="118" class="f num">1</text>
+  <use href="#i-activity" x="94" y="110" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="117" y="122" class="f node">客户机记录</text>
+  <text x="117" y="139" class="f meta">由客户机上报</text>
+  <rect x="68" y="154" width="206" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="175" class="f node-sm">内核事件</text>
+  <rect x="68" y="196" width="206" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="217" class="f node-sm">可选 API 追踪</text>
+
+  <rect x="40" y="276" width="262" height="244" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="54" y="298" class="f zone">宿主机观测</text>
+  <rect x="54" y="310" width="234" height="196" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="76" cy="336" r="10" fill="#1D1D1F"/><text x="76" y="336" class="f num">2</text>
+  <use href="#i-server" x="94" y="328" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="117" y="340" class="f node">独立核验</text>
+  <text x="117" y="357" class="f meta">由宿主机确认</text>
+  <rect x="68" y="372" width="206" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="393" class="f node-sm">网络审计</text>
+  <rect x="68" y="414" width="206" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="435" class="f node-sm">内存捕获</text>
+  <rect x="68" y="456" width="206" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="80" y="477" class="f node-sm">磁盘比对</text>
+
+  <rect x="360" y="58" width="680" height="462" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="374" y="80" class="f zone">宿主机检测服务</text>
+  <rect x="374" y="92" width="196" height="154" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="396" cy="118" r="10" fill="#1D1D1F"/><text x="396" y="118" class="f num">3</text>
+  <use href="#i-net" x="414" y="110" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="437" y="122" class="f node">统一格式</text>
+  <text x="437" y="139" class="f meta">按时间排序</text>
+  <rect x="388" y="154" width="168" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="400" y="175" class="f node-sm">进程树</text>
+  <rect x="388" y="196" width="168" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="400" y="217" class="f node-sm">记录缺口</text>
+  <rect x="602" y="92" width="196" height="154" rx="8" fill="#1D1D1F"/>
+  <circle cx="624" cy="118" r="10" fill="#0071E3"/><text x="624" y="118" class="f num">4</text>
+  <use href="#i-layers" x="642" y="110" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="665" y="122" class="f node-inv">检测规则</text>
+  <text x="665" y="139" class="f meta-inv">内置与自定义</text>
+  <rect x="616" y="154" width="168" height="34" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="628" y="175" class="f node-inv-sm">检测结果</text>
+  <rect x="616" y="196" width="168" height="34" rx="6" fill="#2C2C2E" stroke="#48484A"/>
+  <text x="628" y="217" class="f node-inv-sm">MITRE ATT&amp;CK</text>
+  <rect x="830" y="92" width="196" height="154" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
+  <circle cx="852" cy="118" r="10" fill="#1D1D1F"/><text x="852" y="118" class="f num">5</text>
+  <use href="#i-shield" x="870" y="110" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="893" y="122" class="f node">身份核验</text>
+  <text x="893" y="139" class="f meta">确认操作者</text>
+  <rect x="844" y="154" width="168" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="856" y="175" class="f node-sm">数字签名</text>
+  <rect x="844" y="196" width="168" height="34" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="856" y="217" class="f node-sm">进程来源链</text>
+
+  <rect x="602" y="296" width="424" height="122" rx="8" fill="#1D1D1F"/>
+  <circle cx="624" cy="322" r="10" fill="#0071E3"/><text x="624" y="322" class="f num">6</text>
+  <text x="644" y="326" class="f node-inv">安全评分</text>
+  <text x="644" y="343" class="f meta-inv">由 100 递减至 0</text>
+  <rect x="616" y="364" width="154" height="36" rx="6" fill="#48484A"/>
+  <text x="693" y="380" class="f node-inv-xs" text-anchor="middle">高危</text>
+  <text x="693" y="393" class="f" font-size="10" fill="#A1A1A6" text-anchor="middle">0-39</text>
+  <rect x="774" y="364" width="134" height="36" rx="6" fill="#3A3A3C"/>
+  <text x="841" y="380" class="f node-inv-xs" text-anchor="middle">可疑</text>
+  <text x="841" y="393" class="f" font-size="10" fill="#A1A1A6" text-anchor="middle">40-74</text>
+  <rect x="912" y="364" width="96" height="36" rx="6" fill="#0071E3"/>
+  <text x="960" y="380" class="f node-inv-xs" text-anchor="middle">安全</text>
+  <text x="960" y="393" class="f" font-size="10" fill="#FFFFFF" text-anchor="middle">75-100</text>
+
+  <rect x="602" y="446" width="424" height="60" rx="8" fill="#FFFFFF" stroke="#86868B" stroke-dasharray="4 3"/>
+  <circle cx="624" cy="476" r="10" fill="#1D1D1F"/><text x="624" y="476" class="f num">7</text>
+  <use href="#i-cpu" x="642" y="468" width="16" height="16" class="ic" stroke="#6E6E73"/>
+  <text x="665" y="473" class="f node">AI 模型</text>
+  <text x="665" y="490" class="f meta">可选，默认关闭</text>
+
+  <rect x="374" y="296" width="196" height="210" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.6"/>
+  <circle cx="396" cy="322" r="10" fill="#0071E3"/><text x="396" y="322" class="f num">8</text>
+  <use href="#i-dash" x="414" y="314" width="16" height="16" class="ic" stroke="#0071E3"/>
+  <text x="437" y="326" class="f node">行为检查器</text>
+  <text x="437" y="343" class="f meta">结论在前</text>
+  <rect x="388" y="358" width="168" height="28" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="400" y="376" class="f node-sm">行为检测</text>
+  <rect x="388" y="392" width="168" height="28" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="400" y="410" class="f node-sm">实时分析</text>
+  <rect x="388" y="426" width="168" height="28" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="400" y="444" class="f node-sm">报告</text>
+  <rect x="388" y="460" width="168" height="28" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
+  <text x="400" y="478" class="f node-sm">原始记录</text>
+
+  <!-- Arrows -->
+  <line x1="288" y1="169" x2="370" y2="169" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <path d="M 288 408 H 331 V 205 H 370" fill="none" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
+  <line x1="570" y1="169" x2="598" y2="169" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <line x1="798" y1="169" x2="826" y2="169" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <line x1="928" y1="246" x2="928" y2="292" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <text x="868" y="275" class="f edge">加权结果</text>
+  <line x1="602" y1="357" x2="574" y2="357" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
+  <line x1="814" y1="446" x2="814" y2="422" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
+  <line x1="602" y1="476" x2="574" y2="476" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
+</svg>

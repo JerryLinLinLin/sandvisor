@@ -34,11 +34,11 @@
   </defs>
 
   <rect width="1080" height="564" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Multi-Layer VHDX Differencing Chains (LUN 0 OS and LUN 1 GPU Cache)</text>
+  <text x="40" y="38" class="f h1">Virtual Disk Layers: Windows on LUN 0 and Graphics Drivers on LUN 1</text>
 
   <!-- Left Main Canvas: LUN 0 OS Chain -->
   <rect x="40" y="58" width="748" height="398" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="64" y="80" class="f tier">SCSI LUN 0  OPERATING SYSTEM DISK CHAIN</text>
+  <text x="64" y="80" class="f tier">SCSI LUN 0  WINDOWS DISK CHAIN</text>
 
   <!-- Tier Labels -->
   <text x="64" y="118" class="f tier">TIER 0</text>
@@ -51,14 +51,14 @@
   <text x="64" y="342" class="f edge">Sandboxes</text>
 
   <text x="64" y="416" class="f tier">SNAPSHOT</text>
-  <text x="64" y="432" class="f edge">Restore Chain</text>
+  <text x="64" y="432" class="f edge">Restore Point</text>
 
   <!-- Tier 0: Base Image -->
   <rect x="174" y="92" width="582" height="60" rx="8" fill="#1D1D1F"/>
   <circle cx="198" cy="122" r="10" fill="#0071E3"/><text x="198" y="122" class="f num">1</text>
   <use href="#i-drive" x="224" y="113" width="18" height="18" class="ic" stroke="#A1A1A6"/>
   <text x="254" y="117" class="f node-inv">Windows 11 Pro Base Image (VHDX)</text>
-  <text x="254" y="136" class="f meta-inv">Pure Immutable OS Base (DISM + UEFI Boot Only)</text>
+  <text x="254" y="136" class="f meta-inv">Original Windows files, permanently read-only</text>
   <use href="#i-lock" x="720" y="114" width="16" height="16" class="ic" stroke="#86868B"/>
 
   <!-- Connectors T0 -> T1 -->
@@ -70,13 +70,13 @@
   <circle cx="196" cy="226" r="10" fill="#1D1D1F"/><text x="196" y="226" class="f num">2</text>
   <use href="#i-layers" x="218" y="217" width="18" height="18" class="ic" stroke="#6E6E73"/>
   <text x="246" y="222" class="f node">Clean System Template</text>
-  <text x="246" y="240" class="f meta">Specialized &amp; Locked Read-Only</text>
+  <text x="246" y="240" class="f meta">Prepared Windows, read-only</text>
 
   <rect x="480" y="196" width="276" height="60" rx="8" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.2"/>
   <circle cx="502" cy="226" r="10" fill="#1D1D1F"/><text x="502" y="226" class="f num">2</text>
   <use href="#i-package" x="524" y="217" width="18" height="18" class="ic" stroke="#0071E3"/>
   <text x="552" y="222" class="f node">Software Store Template</text>
-  <text x="552" y="240" class="f meta">Pre-Installed WinGet Apps (Read-Only)</text>
+  <text x="552" y="240" class="f meta">With installed apps, read-only</text>
 
   <!-- Connectors T1 -> T2 -->
   <path d="M 314 256 L 314 296" fill="none" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
@@ -86,55 +86,55 @@
   <rect x="174" y="300" width="276" height="60" rx="8" fill="#FFFFFF" stroke="#86868B" stroke-width="1.3" stroke-dasharray="5 3"/>
   <circle cx="196" cy="330" r="10" fill="#6E6E73"/><text x="196" y="330" class="f num">3</text>
   <use href="#i-trash" x="218" y="321" width="18" height="18" class="ic" stroke="#6E6E73"/>
-  <text x="246" y="325" class="f node">Ephemeral Sandbox Disk</text>
-  <text x="246" y="343" class="f meta">Deleted Automatically on Exit</text>
+  <text x="246" y="325" class="f node">Temporary Sandbox</text>
+  <text x="246" y="343" class="f meta">Deleted automatically on exit</text>
 
   <!-- Tier 2 Right: Persistent -->
   <rect x="480" y="300" width="276" height="60" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
   <circle cx="502" cy="330" r="10" fill="#0071E3"/><text x="502" y="330" class="f num">4</text>
   <use href="#i-save" x="524" y="321" width="18" height="18" class="ic" stroke="#0071E3"/>
-  <text x="552" y="325" class="f node">Persistent Sandbox Disk</text>
-  <text x="552" y="343" class="f meta">Retained Across Sessions</text>
+  <text x="552" y="325" class="f node">Persistent Sandbox</text>
+  <text x="552" y="343" class="f meta">Kept across restarts</text>
 
   <!-- Snapshot Sub-branch -->
   <path d="M 616 360 L 616 390" fill="none" stroke="#0071E3" stroke-width="1.5" marker-end="url(#a-blue)"/>
   <rect x="480" y="394" width="276" height="44" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
   <use href="#i-clock" x="498" y="408" width="16" height="16" class="ic" stroke="#0071E3"/>
-  <text x="524" y="420" class="f meta" fill="#1D1D1F">Read-Only Snapshot  →  Active Layer</text>
+  <text x="524" y="420" class="f meta" fill="#1D1D1F">Read-only disk  →  Writable disk</text>
 
   <!-- Bottom Strip: SCSI LUN 1 GPU Driver Cache Chain -->
   <rect x="40" y="472" width="748" height="68" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="66" cy="506" r="10" fill="#1D1D1F"/><text x="66" y="506" class="f num">6</text>
   <use href="#i-cpu" x="86" y="497" width="18" height="18" class="ic" stroke="#6E6E73"/>
-  <text x="114" y="502" class="f node">SCSI LUN 1  GPU Driver Chain</text>
-  <text x="114" y="519" class="f meta">Optional, Zero OS Disk Mount</text>
+  <text x="114" y="502" class="f node">SCSI LUN 1  GPU Driver Disks</text>
+  <text x="114" y="519" class="f meta">Optional, for GPU-PV only</text>
 
   <rect x="336" y="486" width="194" height="40" rx="6" fill="#1D1D1F"/>
-  <text x="433" y="503" class="f node-inv-c">Shared Cache Parent</text>
-  <text x="433" y="518" class="f meta-inv-c">Read-Only DriverStore VHDX</text>
+  <text x="433" y="503" class="f node-inv-c">Shared Driver Disk</text>
+  <text x="433" y="518" class="f meta-inv-c">Read-only driver packages</text>
 
   <line x1="530" y1="506" x2="564" y2="506" stroke="#0071E3" stroke-width="1.5" marker-end="url(#a-blue)"/>
 
   <rect x="568" y="486" width="196" height="40" rx="6" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.3"/>
-  <text x="666" y="503" class="f node-c">Per-VM Ephemeral Leaf</text>
-  <text x="666" y="518" class="f meta-c">Attached RO, Deleted on Exit</text>
+  <text x="666" y="503" class="f node-c">One Disk per VM</text>
+  <text x="666" y="518" class="f meta-c">Read-only, deleted on exit</text>
 
   <!-- Right Panel: Copy-on-Write Data Path -->
   <rect x="812" y="58" width="228" height="482" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="836" cy="88" r="10" fill="#1D1D1F"/><text x="836" y="88" class="f num">5</text>
-  <text x="854" y="92" class="f tier">COPY-ON-WRITE I/O</text>
+  <text x="854" y="92" class="f tier">COPY-ON-WRITE</text>
 
   <!-- Read Path -->
   <rect x="832" y="118" width="188" height="176" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <text x="926" y="144" class="f node-c">Disk Read Path</text>
+  <text x="926" y="144" class="f node-c">Read Request</text>
 
   <rect x="852" y="160" width="148" height="28" rx="5" fill="#F5F5F7" stroke="#0071E3"/>
-  <text x="926" y="178" class="f meta-c">Active Diff Layer</text>
+  <text x="926" y="178" class="f meta-c">Sandbox Disk</text>
 
   <line x1="926" y1="188" x2="926" y2="206" stroke="#86868B" stroke-width="1.2" marker-end="url(#a-gray)"/>
 
   <rect x="852" y="208" width="148" height="28" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
-  <text x="926" y="226" class="f meta-c">Template Layer</text>
+  <text x="926" y="226" class="f meta-c">Template</text>
 
   <line x1="926" y1="236" x2="926" y2="254" stroke="#86868B" stroke-width="1.2" marker-end="url(#a-gray)"/>
 
@@ -143,15 +143,16 @@
 
   <!-- Write Path -->
   <rect x="832" y="316" width="188" height="202" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <text x="926" y="346" class="f node-c">Disk Write Path</text>
+  <text x="926" y="346" class="f node-c">Write Request</text>
 
   <rect x="852" y="368" width="148" height="36" rx="5" fill="#0071E3"/>
-  <text x="926" y="390" class="f node-inv-c">Active Layer Only</text>
+  <text x="926" y="390" class="f node-inv-c">Top Disk Only</text>
 
-  <line x1="926" y1="404" x2="926" y2="444" stroke="#86868B" stroke-width="1.2" stroke-dasharray="3 3"/>
-  <text x="926" y="429" class="f meta-c">✕ Blocked Below</text>
+  <line x1="926" y1="404" x2="926" y2="416" stroke="#86868B" stroke-width="1.2" stroke-dasharray="3 3"/>
+  <line x1="926" y1="435" x2="926" y2="446" stroke="#86868B" stroke-width="1.2" stroke-dasharray="3 3"/>
+  <text x="926" y="429" class="f meta-c">✕ Never below</text>
 
   <rect x="852" y="448" width="148" height="46" rx="5" fill="#F5F5F7" stroke="#D2D2D7"/>
-  <text x="926" y="468" class="f meta-c">Parents Locked</text>
+  <text x="926" y="468" class="f meta-c">Parent Disks</text>
   <text x="926" y="484" class="f meta-c">Read-Only</text>
 </svg>

@@ -4,224 +4,230 @@
 
 ## 1. Hardware virtualization and the Windows HCS interface
 
-Modern x64 processors include hardware virtualization extensions, Intel VT-x[^vtx] and AMD-V[^amdv], that add a privileged execution mode beneath the operating system kernel. A Hypervisor[^hypervisor] runs in that mode to schedule virtual processors and mediate hardware access across isolated partitions. Processors divide system memory in silicon through Second Level Address Translation (SLAT)[^slat]. Intel names this mechanism Extended Page Tables (EPT), while AMD names it Nested Page Tables (NPT). SLAT inserts a hardware-managed translation layer between guest physical addresses and host physical RAM.
+Modern x64 processors can run several operating systems side by side. Intel calls this feature VT-x[^vtx], and AMD calls it AMD-V[^amdv]. It adds an execution mode with more privileges than the kernel, which is the core of an operating system. A Hypervisor[^hypervisor] runs in this mode. It divides processor time among the virtual machines and controls their access to hardware. The processor also keeps the memory of each virtual machine separate through Second Level Address Translation (SLAT)[^slat]. Intel calls its version Extended Page Tables (EPT), and AMD calls it Nested Page Tables (NPT). The operating system in a virtual machine uses memory addresses that it takes for physical ones. SLAT adds a second translation in hardware, which maps these addresses to the real memory of the PC.
 
-Each Sandvisor sandbox runs an independent Windows 11 kernel inside its own SLAT-bounded memory partition. Even if untrusted software gains administrator rights or exploits a guest kernel flaw, the processor blocks access to host RAM and host kernel structures.
+Each Sandvisor sandbox runs its own Windows 11 kernel in its own separate memory. The PC that runs Sandvisor is called the host, and the Windows system inside the virtual machine is called the guest. Untrusted software may gain administrator rights in the guest or exploit a flaw in the guest kernel. Even then, the processor blocks access to the memory and the kernel of the host.
 
-Windows 11 exposes three public user-mode programming interfaces above the Hyper-V virtualization engine. At the lowest layer, the Windows Hypervisor Platform (WHP)[^whp] provides raw virtual processors and memory page mappings. Running a full Windows guest directly on WHP requires building custom firmware, virtual storage controllers, paravirtualized network adapters, and synthetic bus devices independently. At the highest layer, the legacy Hyper-V Windows Management Instrumentation (WMI)[^wmi] interface targets server administration. Hyper-V WMI excludes Windows 11 Home editions and stores machine definitions in opaque system directories managed by server tools.
+Windows 11 offers three public programming interfaces for virtual machines. The lowest one is the Windows Hypervisor Platform (WHP)[^whp], which provides only virtual processors and memory mapping. A full Windows guest also needs firmware, a virtual disk controller, a virtual network adapter, and virtual bus devices. A product based on WHP would have to build all of these itself. The highest one is the older Hyper-V interface, which uses Windows Management Instrumentation (WMI)[^wmi] and is meant for server administration. It is not available on Windows 11 Home. It also stores the definitions of virtual machines in system folders that belong to the server tools.
 
-Between those layers sit the Host Compute System (HCS)[^hcs] and Host Compute Network (HCN)[^hcn] interfaces. Microsoft built HCS and HCN to power lightweight modern virtualization features on Windows 11, including WSL 2[^wsl2] and Windows Sandbox[^wsb]. HCS accepts declarative JSON documents defining virtual processor counts, memory limits, virtual disks, graphics assignment, and cross-boundary socket tables. HCN configures virtual switches, address translation gateways, and network endpoint policies in the same declarative format.
+The Host Compute System (HCS)[^hcs] and the Host Compute Network (HCN)[^hcn] lie between these two. Microsoft built them for the lightweight virtualization features of Windows 11, such as WSL 2[^wsl2] and Windows Sandbox[^wsb]. A program describes the virtual machine it needs in a JSON document, and HCS creates it. The document states the number of virtual processors, the memory limit, the virtual disks, and the graphics settings. It also lists the permitted connections between host and guest. HCN uses the same kind of description for virtual switches, address translation, and network rules.
 
-Sandvisor builds directly on HCS and HCN with no custom host kernel drivers. Compute isolation, virtual disk attachment, and host packet filtering rely on built-in Windows platform components maintained alongside the operating system. GPU Paravirtualization (GPU-PV)[^gpupv] and inter-partition transport over VMBus[^vmbus] use the same built-in platform stack.
+Sandvisor is built directly on HCS and HCN and installs no kernel driver of its own on the host. Isolation, virtual disks, and network filtering on the host all use components that are part of Windows and are updated with it. The same is true of GPU Paravirtualization (GPU-PV)[^gpupv], which shares the graphics card with virtual machines, and of VMBus[^vmbus], which connects host and guest.
 
-Choosing HCS and HCN also broadens host operating system compatibility. Both interfaces require only the optional Virtual Machine Platform[^vmp] feature, which Windows 11 includes across Home, Pro, Enterprise, and Education editions. Workstations running Windows 11 Home can run hardware-isolated sandboxes without installing the full Hyper-V management role.
+HCS and HCN also allow Sandvisor to run on more editions of Windows. Both need only an optional feature called Virtual Machine Platform[^vmp], which is included in Windows 11 Home, Pro, Enterprise, and Education. A PC with Windows 11 Home can therefore run hardware-isolated sandboxes without the full Hyper-V role.
 
-That partial feature configuration introduces a Windows platform gap. When Virtual Machine Platform is enabled without the full Hyper-V role, Windows omits a local virtualization service certificate from the local machine certificate store. Windows runs Hyper-V and HCS worker processes under the built-in `NT VIRTUAL MACHINE\Virtual Machines` group identity. Without that certificate and private-key read permission for that group, worker processes cannot open the certificate and initial HCS virtual machine boots fail. At startup, the Sandvisor background service checks the local machine certificate store for a valid virtualization service certificate. When the certificate is missing or near expiration, the service provisions a local certificate automatically. It also ensures private-key read access for `NT VIRTUAL MACHINE\Virtual Machines` on both existing valid certificates and newly created ones. Windows 11 Home hosts therefore boot as reliably as Pro and Enterprise systems.
+This setup exposes a gap in Windows. The virtualization service of Windows needs a certificate. When only Virtual Machine Platform is enabled, without the full Hyper-V role, Windows does not create this certificate. The processes that run virtual machines belong to a built-in group named `NT VIRTUAL MACHINE\Virtual Machines`. If they cannot open the certificate and read its private key, the first start of a virtual machine fails. The Sandvisor background service, which the next section describes, therefore checks the certificate store of the PC each time it starts. If no valid certificate exists, or if it is about to expire, the service creates a new local one. It also gives the group permission to read the private key, for existing certificates as well as new ones. Virtual machines therefore start as reliably on Windows 11 Home as on Pro and Enterprise.
 
-Host edition flexibility does not apply to the guest operating system image. Guest virtual machines require Windows 11 x64 Pro, Enterprise, or Education. Windows 11 Home guest images omit the built-in Remote Desktop service needed for Remote Applications Integrated Locally (RAIL)[^rail] window projection.
+This freedom applies only to the edition of the host. The Windows image used for sandboxes must be Windows 11 x64 Pro, Enterprise, or Education. Home images do not contain the Remote Desktop service. Sandvisor needs this service to show single app windows on the host desktop, a method called Remote Applications Integrated Locally (RAIL)[^rail].
 
-## 2. Host privilege separation and UIPI compatibility
+## 2. Separating privileges on the host and keeping drag-and-drop
 
-Creating HCS compute systems, attaching VHDX[^vhdx] virtual disks, and configuring HCN virtual switches require administrator or `LocalSystem` privileges. Installing host kernel Windows Filtering Platform (WFP)[^wfp] rules requires the same privileges. Granting those privileges to the desktop application itself produces two immediate failures on Windows 11.
+Windows reserves some of the operations that Sandvisor needs for administrators and for `LocalSystem`, the account used by system services. These operations include creating virtual machines, connecting VHDX[^vhdx] virtual disks, and configuring virtual switches. The Windows Filtering Platform (WFP)[^wfp], the network filter in the host kernel, also accepts new rules only from such accounts. Giving these rights to the desktop application would cause two problems on Windows 11.
 
-First, Windows User Account Control (UAC)[^uac] prompts the user for administrative approval on every launch. Second, Windows enforces User Interface Privilege Isolation (UIPI)[^uipi] across integrity levels. File Explorer runs at standard medium integrity under the interactive user's token. Windows therefore drops drag-and-drop and window messages sent from File Explorer to a high-integrity elevated window. Running the desktop UI elevated would break File Explorer drag-and-drop and expose graphical rendering parsers to administrative privileges.
+First, User Account Control (UAC)[^uac] would ask the user for approval at every launch. Second, dragging files from File Explorer would stop working. Windows assigns every program an integrity level, which states how much it may change. File Explorer runs at the medium level like other normal programs, while administrator programs run at the high level. User Interface Privilege Isolation (UIPI)[^uipi] stops a medium-level program from sending files or window messages to a high-level window. There is also a security concern. The code that draws the interface has to process images and other complex data, and a flaw in it would be more dangerous with administrator rights.
 
-Sandvisor avoids both problems by running every interactive surface as a standard user at medium integrity. The resident tray host, desktop management interface, per-sandbox window workers, File Explorer shell extension, and `sandvisor` CLI all run under the user's standard account. Drag-and-drop from File Explorer works natively because both processes share medium integrity.
+Sandvisor avoids both problems by running every program that users work with as a standard user at the medium level. These programs are the tray program, the management interface, the window process of each sandbox, the File Explorer menu component, and the `sandvisor` command line tool. Dragging files from File Explorer works as usual, because both sides have the same integrity level.
 
-A single Windows background service running as `LocalSystem` owns the privileged control plane on the host. That service handles virtualization lifecycles, storage chain mutations, network switches, and kernel firewall rules. It also manages the standby pool, telemetry persistence, and host state-file writes. Standard-user processes never read or write host state files directly.
+A single background service runs as `LocalSystem` and carries out every privileged operation on the host. It starts and stops virtual machines, manages their disks, and configures virtual switches and kernel firewall rules. It also maintains the standby sandbox, a virtual machine that is started in advance and waits for the next launch. Behavior records and the files in which Sandvisor stores its own state are written by this service as well. Programs that run as a standard user never read or write these state files directly.
 
-Every standard-user component sends control requests to the background service over an authenticated local Named Pipe[^namedpipe]. On signed releases, the service verifies the client binary's Authenticode[^authenticode] signature, certificate thumbprint, installation path, and executable allowlist offline before evaluating permissions. The service then reads the caller's kernel-verified Security Identifier (SID)[^sid] to enforce two authorization tiers. Standard users launch and manage their own sandboxes with no UAC prompts, while per-SID ownership isolates users on shared workstations. Machine-wide administrative actions include base image import, template edits, machine settings, and cross-user sandbox control. Those actions require an elevated administrator token or a short-lived, memory-only UAC administrator lease bound to the caller's Process Identifier (PID)[^pid] and creation time.
+Programs of the standard user send their requests to the service through a Named Pipe[^namedpipe], a communication channel between programs on the same PC. The service checks every caller in two steps. In signed releases, the first step examines the calling program. The service verifies its Authenticode[^authenticode] signature, the fingerprint of its certificate, and its installation path. It also confirms that the program is on a fixed list of permitted programs. All of these checks work offline.
 
-## 3. Process lifetime split: thin Win32 tray host, on-demand UI, and isolated window workers
+The second step examines the user. Windows itself tells the service the Security Identifier (SID)[^sid] of the caller, so the caller cannot forge it. There are two levels of permission. Standard users can start and manage their own sandboxes without a UAC prompt. Every sandbox belongs to one SID, so people who share a PC cannot reach each other's sandboxes. Operations that affect the whole PC need administrator rights. They include importing base images, editing software templates, changing machine settings, and controlling the sandboxes of other users. The caller must either run as an administrator or hold an administrator lease. A lease is a temporary approval that a user grants through a UAC prompt. The service keeps it only in memory for a short time. It is valid only for the process that requested it, which is identified by its Process Identifier (PID)[^pid] and creation time.
 
-Standard-user host processes face two separate engineering pressures: idle memory overhead and fault isolation across active sandbox sessions. Cross-platform GPU-accelerated UI frameworks built on Skia[^skia] and Direct3D deliver responsive layouts. Keeping a full rendering stack resident while minimized to the system tray, however, holds substantial RAM and video memory continuously. Hosting Remote Desktop Protocol (RDP)[^rdp] clients inside the main dashboard process creates a second hazard. RDP Component Object Model (COM)[^com] hooks run inside the host process and can interfere with the dashboard's taskbar identity. Coupling them also ties the survival of every open sandbox window to the management window.
+## 3. Host processes: tray program, management interface, and window processes
 
-Every Sandvisor binary compiles with .NET 10 Native AOT[^nativeaot] to avoid preinstalled runtime dependencies. Within host user space, Sandvisor splits its desktop executable into three distinct process roles selected at startup.
+The programs of the standard user have to meet two goals. They should use little memory while idle, and a problem in one of them should not affect running sandboxes. Modern user interface frameworks draw with the GPU through libraries such as Skia[^skia] and Direct3D. A program that keeps such a framework loaded while it waits in the system tray constantly occupies a large amount of memory and video memory. Displaying sandbox windows raises a second difficulty. It requires a client for the Remote Desktop Protocol (RDP)[^rdp], which is a Component Object Model (COM)[^com] component and runs inside the program that uses it. Inside the management interface, this client could disturb the way the taskbar identifies the program. All sandbox windows would also disappear whenever the management interface ended.
 
-In default tray mode, the executable runs as a resident pure-Win32 tray host. It loads no cross-platform UI framework, Skia, or GPU libraries, holding roughly 10 MB of resident RAM and near-zero idle CPU. It handles single-instance activation and batches rapid File Explorer multi-file launches. It also presents native Desktop Window Manager (DWM)[^dwm] rounded tray menus and a hover-triggered or click-pinned Win32 status flyout for live sandbox control. Finally, it delivers Windows Runtime (WinRT)[^winrt] progress and update notifications, runs periodic update checks, and supervises every active window worker.
+All C# programs in Sandvisor are compiled with .NET 10 Native AOT[^nativeaot], so neither the host nor the guest needs a .NET installation. The desktop program can start in three roles, and each role is a separate process.
 
-When the user opens the management window, the tray host spawns an on-demand desktop UI child process. Both processes communicate over a random Globally Unique Identifier (GUID)[^guid] local bridge pipe. The tray host restricts bridge connections to the current user's SID, the spawned child PID, and a matching signature on signed builds. Before creating the main window, the UI child fetches a single-round-trip startup snapshot over that bridge under a 300 ms timeout. The snapshot carries saved window bounds and visual preferences covering theme, language, Mica[^mica], and animations. It also supplies active RAIL window counts, worker PIDs, updater state, and the tray host's cached service snapshot. During the session, the bridge continues synchronizing window geometry, notifications, and user preferences.
+The first role is the tray program, which runs all the time. It uses only Win32, the basic programming interface of Windows, and loads no user interface framework, Skia, or GPU library. It occupies about 10 MB of memory and almost no processor time while idle. Only one copy runs at a time. When the user opens several files in File Explorer, it combines them into one launch. It provides the tray menu, whose rounded corners come from the Desktop Window Manager (DWM)[^dwm]. A small status panel for controlling running sandboxes appears when the mouse rests on the tray icon, and a click keeps it open. The tray program also shows progress and update notifications through the Windows Runtime (WinRT)[^winrt] and checks for updates regularly. It starts and supervises the window process of every sandbox.
 
-Before constructing controls, the UI child applies theme and locale immediately. That pre-hydration eliminates cold-start blank frames and redraw flicker without keeping a UI framework resident. It validates saved window coordinates against visible monitor working areas, accepting Windows 11 left-snapped `-8px` resize margins and centering the window if off-screen. Next, it races a live service status query against a 150 ms pre-show budget before calling `Show()`. The first frame therefore opens populated even when the background service is busy or offline. Unverified cached settings cannot write back to the service or overwrite CLI debug logging before a live query succeeds. Closing the management window revokes any active UAC administrator lease and terminates the UI child process completely. The operating system reclaims all UI framework and GPU memory immediately while active sandboxes keep running under the tray host.
+The second role is the management interface. The tray program starts it as a separate process when the user opens it. Both communicate through a private pipe on the PC, whose name contains a random Globally Unique Identifier (GUID)[^guid]. The tray program accepts only the process that it started itself and only under the same user. Signed builds must also have the matching signature. Before the management interface creates its window, it asks the tray program once for the current state and waits at most 300 ms. The answer contains the saved window position and the display preferences, which are theme, language, Mica[^mica] background, and animations. It also contains the number of open sandbox windows, the PIDs of the window processes, the update state, and the last known state of the background service. While the management interface is open, both sides keep the window position, notifications, and preferences synchronized.
 
-Borderless custom-chrome windows normally strip Win32 `WS_CAPTION` and `WS_SYSMENU` styles, which disables Windows 11 DWM open, close, minimize, restore, and snap animations. Across its desktop app and installer windows, Sandvisor retains both styles while extending the client area behind empty drawn decorations. Explicit `WM_NCHITTEST` hit-test roles separate title-bar drag regions from client controls, so Windows 11 renders native rounded frames and DWM transitions intact.
+The management interface applies the theme and language before it creates any buttons or lists. The user therefore sees no blank window and no redrawing, although no framework stays in memory. It then checks whether the saved window position is still visible on a monitor and centers the window if it is not. A window that Windows 11 has snapped to the left edge starts at `-8px`, and the check accepts this value. Next, it asks the background service for live data and waits at most 150 ms before it shows the window. The window therefore opens with content even when the service is busy or offline. Stored settings are only displayed at first. Until live data confirms them, they are not written back to the service and cannot replace a debug logging setting made on the command line.
 
-Each running sandbox receives its own isolated RAIL window worker supervised by the tray host. In seamless window mode, this out-of-process worker runs on a pure-Win32 Single-Threaded Apartment (STA)[^sta] message dispatcher and loads no UI framework libraries. Before initializing the RDP client, the worker assigns a per-sandbox `AppUserModelID`[^aumid]. Windows then groups that sandbox's projected windows on the taskbar separately from both the management window and other sandboxes. Each worker connects exclusively to a peer-verified local loopback bridge exposed by the background service.
+When the window closes, the management interface gives up its administrator lease and exits completely. Windows then reclaims all memory and video memory that the framework used. Running sandboxes continue, because the tray program supervises them.
+
+Sandvisor draws its own title bars. Many programs with custom title bars remove two window properties of Win32, `WS_CAPTION` and `WS_SYSMENU`. Windows 11 then no longer animates opening, closing, minimizing, restoring, and snapping. The desktop program and the installer keep both properties and draw their own content over the standard title bar area. When Windows asks through the message `WM_NCHITTEST` what lies under the mouse, the program answers whether it is title bar or content. Windows 11 can therefore draw its rounded frame and play its animations as usual.
+
+The third role is the window process. Each running sandbox has its own window process, which the tray program starts and supervises. When it shows single app windows, it uses only Win32 and loads no user interface framework. The Remote Desktop client must run on a thread of a special type, called Single-Threaded Apartment (STA)[^sta]. Before the client loads, the window process sets an `AppUserModelID`[^aumid] of its own, the identifier by which the taskbar groups windows. The windows of one sandbox therefore form a separate group next to the management interface and other sandboxes. The window process connects only to a local connection of the background service, and the service checks which process is connecting.
 
 ```mermaid
 %%{init: {'theme': 'neutral'}}%%
 flowchart LR
-    T["1. Thin Win32 tray host (no UI framework or GPU)"] -->|"2. Random-GUID bridge pipe (SID, child PID, signature)"| U["3. On-demand UI child (exits on close)"]
-    T -->|"4. Worker supervision"| R["5. Isolated RAIL workers (one per sandbox)"]
-    T -->|"WinRT COM ABI"| N["6. Native AOT WinRT notifications"]
-    T -->|"Signed Named Pipe"| S["7. Privileged LocalSystem service"]
-    U -->|"Pooled signed Named Pipe"| S
-    R -->|"Peer-verified loopback bridge"| S
+    T["1. Tray program (no UI framework or GPU library)"] -->|"2. Private pipe (user, process, and signature checked)"| U["3. Management interface (exits on close)"]
+    T -->|"4. Starts and supervises"| R["5. Window processes (one per sandbox)"]
+    T -->|"Windows Runtime"| N["6. Windows notifications"]
+    T -->|"Named Pipe"| S["7. Background service (system rights)"]
+    U -->|"Named Pipe"| S
+    R -->|"Verified local connection"| S
 ```
 
-Figure 1 shows the three user-space host roles and their authenticated paths to the background service:
+Figure 1 shows the three roles on the host and how each one reaches the background service:
 
-1. The resident Win32 tray host stays lightweight with no UI framework or GPU libraries, coordinating activation, tray controls, and background checks.
-2. A random-GUID bridge pipe links the tray host to its single UI child after verifying SID, child PID, and signature. It also delivers the pre-show startup snapshot.
-3. The on-demand UI child hydrates preferences and cached state before calling `Show()`. On close, it revokes active UAC leases and exits to release UI memory.
-4. Out-of-process worker supervision isolates running sandboxes from the management window so opening or closing the dashboard never disrupts active applications.
-5. Each RAIL worker runs one sandbox on a pure-Win32 STA dispatcher with a dedicated `AppUserModelID` for separate taskbar grouping.
-6. Native AOT WinRT bindings deliver Windows 11 launch progress and update notifications directly from the standard-user tray host.
-7. All three user-space roles reach virtualization, storage, networking, and host state exclusively through the `LocalSystem` service over authenticated local channels.
+1. The tray program runs all the time and stays small, because it loads no user interface framework or GPU library. It handles launches, the tray menu, and regular checks in the background.
+2. A private pipe with a random name connects the tray program to the management interface. The tray program checks the user, the process, and the signature. The pipe also carries the state that the management interface needs before it shows its window.
+3. The management interface loads preferences and stored state before the window appears. When it closes, it gives up its administrator lease and exits, which frees its memory.
+4. Window processes belong to the tray program. Opening or closing the management interface therefore never interrupts running apps.
+5. Each window process displays one sandbox. It has its own `AppUserModelID`, so the taskbar shows the windows of each sandbox as a separate group.
+6. The tray program shows launch progress and updates as Windows 11 notifications. It needs no administrator rights for this.
+7. All three roles use virtual machines, disks, networks, and stored state only through the background service, over local connections that verify the caller.
 
-Table 1: Privilege-separated architectural components across host and guest
+Table 1: Components on the host and in the guest, and their privileges
 
-| Component | Execution context | Primary responsibilities |
+| Component | Runs as | Main tasks |
 | :--- | :--- | :--- |
-| Thin Win32 tray host | Host standard user (resident) | Single-instance activation, DWM tray menu, Win32 status flyout, Explorer multi-file batching, WinRT notifications, update checks, and RAIL worker supervision |
-| On-demand desktop UI | Host standard user (exits on close) | Interactive management workspace rendering, local WinGet[^winget] index queries, behavior inspection views, configuration requests, and UAC lease revocation on close |
-| Isolated RAIL window worker | Host standard user (one per sandbox) | Pure-Win32 STA RDP client hosting, per-sandbox `AppUserModelID` grouping, paired High-DPI scaling, mouse-warp blocking, and DWM security borders |
-| Shell extension and `sandvisor` CLI | Host standard user | Signed sparse MSIX[^msix] File Explorer top-level menu in `ShellExt\` and standalone CLI for lifecycle control, headless `exec`, file copy, and GUI automation |
-| Background control service | Host `LocalSystem` service | Authenticated two-gate Named Pipe server, caller-impersonated file I/O, HCS, HCN, and WFP control, VHDX and GPU driver cache orchestration, Warm Standby, SQLite[^sqlite] telemetry ingestion, and update staging |
-| Guest agent service | Guest `LocalSystem` service | Per-template randomized service handling `SVA1` mutual HvSocket[^hvsocket] authentication, Plan 9[^plan9] and GPU mounts, VPN multiplexing, kernel ETW[^etw], headless execution, GUI helpers, and privileged Job Object[^jobobject] tracking |
-| Standalone installer and updater | Host administrator (on demand) | Non-blocking Windows 11 installation, hardened DLL search paths, Windows Restart Manager[^restartmanager] `dllhost.exe` lock release, rollback-safe upgrades, and synchronous silent uninstallation |
+| Tray program | Standard user on the host, always running | Provides the tray menu, status panel, and notifications. Combines launches of several files, checks for updates, and supervises the window processes. |
+| Management interface | Standard user on the host, exits on close | Shows the management pages and behavior records and searches the local WinGet[^winget] index. Sends changes to the background service and gives up its administrator lease on close. |
+| Window process | Standard user on the host, one per sandbox | Runs the Remote Desktop client and gives each sandbox its own taskbar group. Sends the two display scaling values together, stops the guest from moving the host mouse, and draws the colored security frames. |
+| File Explorer menu component and `sandvisor` command line tool | Standard user on the host | The menu component is a signed sparse MSIX[^msix] package in the folder `ShellExt\` and adds entries to the top level of the menu. The command line tool manages sandboxes, runs commands without a window through `exec`, copies files, and operates app windows. |
+| Background service | `LocalSystem` service on the host | Checks callers in two steps and accesses host files with the rights of the caller. Controls HCS, HCN, WFP, virtual disks, the GPU driver cache, and the standby sandbox. Stores behavior records in SQLite[^sqlite] and prepares updates. |
+| Guest agent | `LocalSystem` service in the guest | Has a random name in each template. Performs mutual authentication over HvSocket[^hvsocket] with the `SVA1` protocol, connects Plan 9[^plan9] shares and GPU drivers, and carries VPN traffic. Records behavior through ETW[^etw], runs commands, operates app windows, and tracks administrator programs in a Job Object[^jobobject]. |
+| Installer and updater | Administrator on the host, when needed | Installs in a window that stays responsive and loads DLLs only from protected locations. Uses Windows Restart Manager[^restartmanager] to make `dllhost.exe` release its files, and undoes a failed upgrade. A silent uninstall returns only when it is complete. |
 
-## 4. Windows 11 sparse MSIX shell integration and target lifecycle
+## 4. File Explorer menu and detecting when a program has ended
 
-Windows 11 redesigned the File Explorer context menu and moved legacy registry shell extensions behind the secondary "Show more options" submenu. Top-level menu integration requires a signed MSIX package identity implementing the `IExplorerCommand` COM interface.
+Windows 11 introduced a new context menu in File Explorer. Entries that older programs add through the registry now appear only under "Show more options". An entry in the top level requires a signed MSIX package and a component with the COM interface `IExplorerCommand`.
 
-Sandvisor distributes as a classic Win32 desktop installer without running its host executables inside an AppContainer[^appcontainer]. It therefore registers its File Explorer integration exclusively as a signed MSIX sparse package with an external location. Sandvisor places that external location inside a dedicated `ShellExt\` subfolder away from the main installation directory. Isolating the shell extension keeps the install layout orderly and confines file locks held by the COM surrogate (`dllhost.exe`) to one subfolder. During upgrades and removal, the installer queries Windows Restart Manager to release `dllhost.exe` locks on the shell extension DLL. File Explorer keeps running without a restart, so open desktop folder windows stay intact.
+Sandvisor is installed as a classic Win32 desktop program. Its host programs do not run in an AppContainer[^appcontainer], the restricted environment for packaged apps. It therefore registers its menu only through a sparse MSIX package. Such a package contains the registration, while the program files stay in a normal folder outside the package. Sandvisor uses a separate subfolder named `ShellExt\` for these files. Windows loads the menu component into a helper process named `dllhost.exe`, which keeps the file open. Because of the separate subfolder, only files in that folder can be locked. During an upgrade or removal, the installer asks Windows Restart Manager to make `dllhost.exe` release the component. File Explorer does not restart, so open folder windows remain open.
 
-File Explorer selections pass through the shell extension dynamically across single files, folders, multi-file sets, and mixed selections. Small selections pass inline on the child process command line. Large multi-file selections exceed Windows command-line length limits, so the extension writes them to a temporary UTF-8 paths file in local app data. Before writing that file, the extension checks the Sandvisor and temporary directories under local app data for an NTFS Reparse Point[^reparsepoint]. When rapid activations arrive from File Explorer, the resident tray host merges them within a short batching window into one sandbox launch. Launches started while the management window is closed run in the background. Native AOT WinRT App Notifications report live progress for virtual machine setup, file transfer, and app startup. Those notifications support direct cancellation and dismiss automatically once the first sandbox window appears and takes focus.
+The menu works for single files, folders, several files, and mixed selections. A small selection is passed on the command line of the program that the menu starts. A large selection would exceed the length limit of the Windows command line. The menu component then writes the paths to a temporary UTF-8 file in the local application data folder of the user. Before it writes this file, it checks the Sandvisor folder and the temporary folder there for NTFS reparse points[^reparsepoint], which can redirect a path to another location. If File Explorer sends several launches in quick succession, the tray program waits briefly and combines them into one sandbox launch.
 
-Determining when an ephemeral sandbox has finished its task requires more than monitoring a single process identifier. Many Windows installers are short-lived bootstrappers that extract a secondary setup binary into a temporary directory and exit immediately. Documents, archives, and MSIX packages activate through Windows shell verbs and out-of-process application brokers. Execution then moves to a host process outside the original launcher's direct child tree. Watching only the first PID would shut down the sandbox while the real application or setup wizard remained active.
+Launches that begin while the management interface is closed run in the background. Windows notifications show the progress of virtual machine startup, file transfer, and app startup. The user can cancel the launch from the notification. The notification disappears once the first sandbox window is visible and has the focus.
 
-Inside the guest, Sandvisor routes each target by file type. Standard executables start suspended, join the sandbox's Windows Job Object and behavior monitoring scope before their first instruction executes, and then resume. Batch scripts, PowerShell scripts, and `.msi` packages invoke their canonical system interpreters directly. Folders open in a dedicated File Explorer instance. Documents, archives, and packaged apps activate through Windows shell verbs and retry with elevation when an executable requires administrator privileges. Windows blocks medium-integrity processes from opening elevated processes with Job-assignment rights. The standard-privilege launcher therefore hands elevated targets to the guest `LocalSystem` service, which attaches them to a separate privileged Job Object.
+A temporary sandbox is deleted when its task is finished, so Sandvisor has to recognize that moment. Watching a single process is not enough. Many Windows installers begin with a small program that unpacks the real setup program into a temporary folder, starts it, and exits at once. Documents, archives, and MSIX packages are opened by the program that Windows associates with them, often through a helper process of the system. The program that does the work is then not a child of the process that was started first. If Sandvisor watched only the first PID, it would shut down the sandbox while the real application or setup wizard was still open.
 
-Ephemeral exit detection fuses three live signals evaluated continuously inside the guest. The standard-user Job Object tracks active standard user processes. The privileged Job Object managed by the guest `LocalSystem` service tracks UAC-elevated installers and their descendant trees. Desktop enumeration counts visible or minimized top-level user windows to catch shell-opened editors and brokered MSIX apps outside the initial Job Object. Headless commands started through `sandvisor exec` use a separate counter. Active command execution therefore pauses ephemeral teardown without interfering with graphical window tracking.
+Inside the guest, the file type decides how a target is started. A normal executable is created in a suspended state, so that none of its code runs yet. It is added to a Job Object and to behavior monitoring, and then it is allowed to run. A Job Object is a Windows feature that manages a group of processes as one unit. Batch files, PowerShell scripts, and `.msi` packages are passed directly to the Windows program that runs them. Folders open in a separate File Explorer process. Documents, archives, and packaged apps are opened with their associated program. If that program needs administrator rights, the launch is repeated with a request for these rights. Windows does not allow a program with standard rights to add an administrator program to a Job Object. The launcher therefore passes such programs to the guest agent, which has system rights and adds them to a second, privileged Job Object.
 
-Short bounded grace periods cover normal Windows activation transitions without letting stray background helpers hold a disposable sandbox open forever. A brief startup grace window covers shell verb handoffs and fast-exiting launcher stubs before an initial user window appears. After at least one user window has appeared and every visible or minimized window later closes, a brief remnant grace period starts. That period lets background helper processes such as browser crash handlers or WebView2 workers settle before shutdown. Windows minimized to the taskbar keep the session active.
+The guest agent combines three signals to decide whether a temporary sandbox is finished. The first Job Object shows which programs with standard rights are still running. The privileged Job Object shows installers with administrator rights and all programs that they started. The third signal is the number of app windows on the desktop, including minimized ones. It covers editors and MSIX apps that Windows started outside the first Job Object. Commands started with `sandvisor exec` have no window and are counted separately. The sandbox is not deleted while such a command is running, and the count does not affect the tracking of windows.
+
+Short waiting periods cover the normal gaps between one program and the next. Their length is limited, so that a leftover background process cannot keep a temporary sandbox open forever. The first period follows the launch. Before a window appears, Windows may need time to open a file with its associated program. A small starter program may also need time to hand over to the real one. The second period begins when at least one window has appeared and all visible or minimized windows have closed. It gives background processes, such as the crash handler of a browser or WebView2, time to finish before the shutdown. A window that is minimized to the taskbar keeps the sandbox running.
 
 ```mermaid
 %%{init: {'theme': 'neutral'}}%%
 sequenceDiagram
     autonumber
     participant U as User and File Explorer
-    participant C as Shell Extension, Tray Host, UI, or CLI
-    participant S as Background Service (LocalSystem)
-    participant H as HCS, HCN, Static WFP, Virtual Disk
-    participant G as Guest Agent and Remote Desktop
-    participant R as Isolated RAIL Window Worker
+    participant C as Menu, tray program, management interface, or CLI
+    participant S as Background service (system rights)
+    participant H as HCS, HCN, WFP, virtual disks
+    participant G as Guest agent and Remote Desktop
+    participant R as Window process of the sandbox
 
-    U->>C: Right-click, drop, or run target items
-    C->>S: Send launch request over signed Named Pipe
-    S->>H: Claim standby VM or prepare LUN 0/1 VHDX and network
-    S->>G: Bootstrap SVA1 session key and hot-plug GPU if enabled
-    S->>G: Deliver files, attach Plan 9 shares, and launch target
-    R->>S: Connect to peer-verified loopback bridge for RAIL session
-    S-->>G: Relay encrypted RAIL display stream and ingest ETW telemetry
-    G-->>R: Present native app windows, UAC prompts, and color borders
-    Note over G: Fuse standard Job Object, privileged Job Object, user windows, and exec jobs
-    G->>S: Report session exit after all signals and grace periods clear
-    S->>H: Shut down VM, run optional offline VHDX diff, clean ephemeral disks
+    U->>C: Right-click, drop, or run files
+    C->>S: Send launch request over Named Pipe
+    S->>H: Take over standby sandbox, or prepare disks and network
+    S->>G: Send session key and connect GPU if enabled
+    S->>G: Deliver files, connect shared folders, start target
+    R->>S: Connect to verified local connection
+    S-->>G: Relay window images, receive behavior records
+    G-->>R: Show app windows and UAC prompts with colored frame
+    Note over G: Watch both Job Objects, app windows, and exec commands
+    G->>S: Report end of session after waiting periods
+    S->>H: Shut down, compare disk if enabled, delete temporary disks
 ```
 
-Figure 2 traces the ten steps from target launch through ephemeral teardown or persistent shutdown:
+Figure 2 follows a launch in ten steps, up to the deletion of a temporary sandbox or the shutdown of a persistent one:
 
-1. The user launches one or more targets from File Explorer, the desktop interface, or the `sandvisor` CLI. Large File Explorer selections pass through a temporary paths file, and rapid activations merge inside the tray host's batching window.
-2. The standard-user client sends target paths, per-item delivery modes, lifecycle settings, network policy, and launch overrides to the `LocalSystem` service over the signed Named Pipe.
-3. For matching ephemeral launches, the service immediately claims a paused Warm Standby virtual machine. A match checks template, network mode, graphics settings (including driver hash), compute quotas, and caller SID when session-primed. Otherwise, the service derives a fresh Logical Unit Number (LUN)[^lun] 0 differencing VHDX disk and attaches a read-only LUN 1 driver leaf when GPU-PV is enabled. It then configures HCN and static WFP network rules and boots the virtual machine through HCS.
-4. On cold boots, the service sends a random 256-bit per-boot session key via a write-once bootstrap command before user code runs. That key activates `SVA1` mutual HMAC-SHA256[^hmac] authentication across every HvSocket stream. When GPU-PV is enabled, the guest mounts its LUN 1 driver volume and receives a deferred graphics hot-plug.
-5. Once the guest user profile is ready, the service delivers host items according to each item's configured mode. It streams isolated copies over HvSocket, exposes read-only single files through Virtual Plan 9, or mounts caller-authenticated Plan 9 folders. Standard executables start suspended, enter the Job Object and monitoring scope, and then resume.
-6. The tray host starts or reuses the sandbox's isolated RAIL window worker. That worker connects to the service's peer-verified local loopback bridge and signs silently into the guest Remote Desktop session inside a hidden Win32 window.
-7. The service relays encrypted RAIL display frames and user input over authenticated HvSocket while recording kernel ETW telemetry in the sandbox's SQLite database.
-8. Sandboxed applications and interactive guest UAC dialogs appear directly on the host desktop with color-coded DWM security borders. Any active WinRT launch progress notification dismisses automatically once the first sandbox window takes focus.
-9. Inside the guest, exit detection monitors standard and privileged Job Objects, visible or minimized user windows, and active headless `exec` jobs. Once all tracked signals and brief transition grace periods clear, the guest agent reports session exit to the host service.
-10. The background service shuts down the virtual machine and runs optional sequential read-only offline VHDX verification to confirm persisted Artifacts. It deletes any LUN 1 driver leaf disk. Finally, it deletes the ephemeral LUN 0 disk or keeps the persistent workspace disk for future sessions.
+1. The user starts one or more files from File Explorer, the management interface, or the `sandvisor` command line. A large selection is passed through a temporary file with the paths. Launches in quick succession are combined by the tray program.
+2. The program of the standard user sends the launch request to the background service over the Named Pipe. The request contains the paths, the way each item is delivered, the type of sandbox, the network mode, and any settings that apply only to this launch.
+3. For a temporary sandbox, the service first tries to take over the paused standby sandbox. The template, network mode, graphics settings with the driver version, and processor and memory limits must match. If a user is already signed in to the standby sandbox, the launch must come from the same user. Otherwise, the service creates a new differencing VHDX disk, which stores only the changes made in this sandbox. It is connected under Logical Unit Number (LUN)[^lun] 0. With GPU-PV, a read-only disk with the graphics driver is connected as LUN 1. The service then sets up HCN and static WFP rules and starts the virtual machine through HCS.
+4. When a virtual machine starts from the beginning, the service sends it a random 256-bit key before any user code runs. The guest accepts such a key only once per start. From then on, `SVA1` authentication with HMAC-SHA256[^hmac] protects every HvSocket connection, and both sides prove that they know the key. With GPU-PV, the guest first mounts the driver disk on LUN 1, and the GPU is connected afterwards.
+5. When the user profile in the guest is ready, the service delivers each item in the way the user chose. It can copy the item into the sandbox over HvSocket. It can also share a single file read-only through Plan 9, or share a folder through Plan 9 with the rights of the user. A normal executable is created suspended, added to the Job Object and to monitoring, and then allowed to run.
+6. The tray program starts the window process of the sandbox, or reuses it if it is already running. The window process connects to the verified local connection of the service. It signs in to the Remote Desktop service of the guest inside a hidden window, without asking the user.
+7. The service relays the encrypted window images and the input of the user over authenticated HvSocket. At the same time, it stores the ETW behavior records in the SQLite database of the sandbox.
+8. App windows and UAC prompts from the guest appear directly on the host desktop with a colored security frame. The progress notification disappears when the first sandbox window has the focus.
+9. Inside the guest, the agent watches both Job Objects, the visible or minimized windows, and running `exec` commands. When all of them have ended and the short waiting periods are over, it reports the end of the session to the service. A restart of Windows inside the sandbox does not count as an end, as [Chapter 3](03-rail-latency-standby-and-gpupv.md) explains.
+10. The service shuts down the virtual machine. If the check is enabled, it then examines the stopped disks one after another, read-only, to confirm which files the programs left behind. These files are called Artifacts. The service deletes the temporary driver disk on LUN 1. Finally, it deletes the LUN 0 disk of a temporary sandbox, or keeps the disk of a persistent sandbox for the next start.
 
-Index: [Architecture Index](README.md) | Next: [Chapter 2: Virtual storage, immutable templates, and headless software management](02-storage-templates-and-software-store.md)
+Index: [Architecture Index](README.md) | Next: [Chapter 2: Storage hierarchy, templates, and Software Store](02-storage-templates-and-software-store.md)
 
 ## Terminology notes
 
-[^vtx]: Intel VT-x is Intel's x64 processor hardware virtualization extension that enables a hypervisor to execute isolated guest operating systems directly on physical CPU cores.
+[^vtx]: Intel VT-x is the virtualization feature of Intel x64 processors. It lets the operating system of a virtual machine run directly on the processor.
 
-[^amdv]: AMD-V is AMD's x64 processor hardware virtualization extension that delivers hardware-assisted guest execution and partition isolation equivalent to Intel VT-x.
+[^amdv]: AMD-V is the virtualization feature of AMD x64 processors. It does the same as Intel VT-x.
 
-[^hypervisor]: A Hypervisor is a low-level virtualization layer running beneath the operating system that schedules physical processor cores and isolates memory across independent virtual machines.
+[^hypervisor]: A Hypervisor runs beneath the operating system. It assigns processor time and memory to virtual machines and keeps them separate.
 
-[^slat]: SLAT (Second Level Address Translation, implemented as Intel EPT and AMD NPT) is a processor hardware feature mapping guest physical addresses to host physical RAM so a virtual machine cannot read or modify host memory.
+[^slat]: SLAT (Second Level Address Translation) is a processor feature, called EPT on Intel and NPT on AMD processors. It lets a virtual machine reach only the memory assigned to it.
 
-[^whp]: WHP (Windows Hypervisor Platform) is the lowest-level public Windows user-mode virtualization API exposing raw virtual CPU execution and memory mapping without built-in device emulation.
+[^whp]: WHP (Windows Hypervisor Platform) is the most basic public virtualization interface of Windows. It runs virtual processors and maps memory, but it does not provide virtual devices.
 
-[^wmi]: WMI (Windows Management Instrumentation) is the legacy Windows system management interface used by traditional Hyper-V administrative tools and absent on Windows 11 Home hosts.
+[^wmi]: WMI (Windows Management Instrumentation) is the older management interface of Windows. The traditional Hyper-V tools use it, and its Hyper-V part is not available on Windows 11 Home.
 
-[^hcs]: HCS (Host Compute System) is the modern Windows virtualization API that creates and manages virtual machines and containers through declarative JSON documents.
+[^hcs]: HCS (Host Compute System) is the Windows interface for creating and managing virtual machines and containers.
 
-[^hcn]: HCN (Host Compute Network) is the companion Windows virtual networking API for configuring virtual switches, address translation gateways, network endpoints, and port access policies.
+[^hcn]: HCN (Host Compute Network) is the network interface that belongs to HCS. It manages virtual switches, virtual network adapters, and network rules.
 
-[^wsl2]: WSL 2 (Windows Subsystem for Linux 2) is Microsoft's Linux subsystem on Windows built on lightweight HCS and HCN virtual machines.
+[^wsl2]: WSL 2 (Windows Subsystem for Linux 2) runs Linux on Windows in a lightweight virtual machine based on HCS and HCN.
 
-[^wsb]: Windows Sandbox is the built-in disposable desktop environment in Windows 11 Pro and Enterprise built on HCS without persistent workspace support.
+[^wsb]: Windows Sandbox is a disposable desktop included in Windows 11 Pro and Enterprise. It is based on HCS and does not keep files after it closes.
 
-[^gpupv]: GPU-PV (GPU Paravirtualization) is a Windows display driver capability that lets the host and virtual machines share a physical GPU for Direct3D rendering and hardware video encoding.
+[^gpupv]: GPU-PV (GPU Paravirtualization) lets several virtual machines share one physical GPU with the host, for 3D graphics and for video encoding.
 
-[^vmbus]: VMBus is the high-speed synthetic communication bus connecting the host partition and isolated virtual machines in Hyper-V for storage, networking, graphics, and sockets.
+[^vmbus]: VMBus is the internal bus of Hyper-V. It moves data between the host and virtual machines at high speed.
 
-[^vmp]: Virtual Machine Platform is an optional built-in Windows 11 feature that enables HCS virtualization across Windows 11 Home, Pro, Enterprise, and Education hosts.
+[^vmp]: The Virtual Machine Platform is an optional feature of Windows 11 that is available in every edition, including Home.
 
-[^rail]: RAIL (Remote Applications Integrated Locally) is a Remote Desktop Protocol extension that projects individual guest application windows onto the host desktop without a nested desktop frame.
+[^rail]: RAIL (Remote Applications Integrated Locally) is an extension of RDP that shows single app windows without the rest of the remote desktop.
 
-[^vhdx]: VHDX (Hyper-V Virtual Hard Disk v2) is the native Windows virtual disk format supporting resilient metadata logs and Copy-on-Write parent-child differencing chains.
+[^vhdx]: VHDX is the virtual disk file format of Windows. It supports differencing disks, which store only what differs from a parent disk.
 
-[^wfp]: WFP (Windows Filtering Platform) is the built-in Windows host kernel packet filtering framework used in static session mode to drop prohibited sandbox network traffic before address translation.
+[^wfp]: WFP (Windows Filtering Platform) is the network filter built into the Windows kernel. Sandvisor uses static rules, which stay in force after a service crash and block forbidden traffic before address translation.
 
-[^uac]: UAC (User Account Control) is the Windows privilege elevation mechanism that prompts the user before a program executes with administrative rights.
+[^uac]: UAC (User Account Control) is the Windows permission prompt. Windows asks the user before a program receives administrator rights.
 
-[^uipi]: UIPI (User Interface Privilege Isolation) is a Windows security boundary that blocks standard medium-integrity processes such as File Explorer from sending drag-and-drop or window messages to high-integrity elevated windows.
+[^uipi]: UIPI (User Interface Privilege Isolation) is a Windows protection that stops programs with low privileges from operating the windows of programs with high privileges.
 
-[^namedpipe]: A Named Pipe is a built-in Windows local inter-process communication channel supporting bidirectional streams, kernel-verified caller identity, and security token impersonation.
+[^namedpipe]: A Named Pipe is a way for programs on the same Windows PC to communicate. The receiver can find out which user and which process is calling.
 
-[^authenticode]: Authenticode is Microsoft's digital code-signing format for attaching cryptographically verifiable publisher signatures to Windows executables, DLLs, and packages.
+[^authenticode]: Authenticode is the digital signature format of Microsoft. It shows who published a program and whether the program was changed afterwards.
 
-[^sid]: SID (Security Identifier) is a unique identifier assigned by Windows to every user account, security group, and logon session for ownership and access control verification.
+[^sid]: SID (Security Identifier) is the unique number that Windows assigns to each user and group.
 
-[^pid]: PID (Process Identifier) is the numeric identifier assigned by the Windows kernel to a running process.
+[^pid]: PID (Process Identifier) is the number that Windows assigns to a running process.
 
-[^skia]: Skia is a cross-platform 2D graphics rendering library used by modern desktop UI frameworks to draw hardware-accelerated interfaces.
+[^skia]: Skia is an open source library for 2D graphics. Many user interface frameworks use it to draw with the GPU.
 
-[^rdp]: RDP (Remote Desktop Protocol) is Microsoft's protocol for streaming display surfaces, keyboard and mouse input, clipboard data, audio, and device redirection across sessions.
+[^rdp]: RDP (Remote Desktop Protocol) is the Microsoft protocol that carries screen images, keyboard, mouse, and sound.
 
-[^com]: COM (Component Object Model) is Microsoft's binary interface standard used by Windows Shell extensions, WinRT APIs, and the Windows Remote Desktop client control.
+[^com]: COM (Component Object Model) is the Microsoft standard that lets programs use components written by others. File Explorer menus and the Remote Desktop client are based on it.
 
-[^nativeaot]: Native AOT (Ahead-of-Time compilation) compiles .NET binaries directly into standalone native machine code with no runtime JIT compiler or preinstalled .NET runtime dependency.
+[^nativeaot]: Native AOT (Ahead-of-Time compilation) turns a .NET program into machine code when it is published, so it runs without a separate .NET installation.
 
-[^dwm]: DWM (Desktop Window Manager) is the Windows desktop compositor responsible for window frames, rounded popup menus, and exact visible window bounds without drop-shadow margins.
+[^dwm]: DWM (Desktop Window Manager) is the part of Windows that draws windows, shadows, and animations. It can also report the exact visible edge of a window.
 
-[^winrt]: WinRT (Windows Runtime) is Microsoft's COM-based modern Windows API platform invoked through Native AOT bindings to present Windows 11 App Notifications.
+[^winrt]: WinRT (Windows Runtime) is the modern programming interface of Windows. Sandvisor uses it to show Windows 11 notifications.
 
-[^guid]: GUID (Globally Unique Identifier) is a 128-bit unique identifier used by Windows to distinguish local bridge pipes, partitions, and Hyper-V endpoints without collisions.
+[^guid]: GUID (Globally Unique Identifier) is a 128-bit number that is practically never assigned twice.
 
-[^mica]: Mica is a Windows 11 translucent window backdrop material rendered by DWM that samples the user's desktop wallpaper subtly behind application frames.
+[^mica]: Mica is a window background of Windows 11 that shows a soft tint of the desktop wallpaper.
 
-[^sta]: STA (Single-Threaded Apartment) is a Windows COM threading model required by Win32 UI windows and COM controls such as the Windows Remote Desktop client.
+[^sta]: STA (Single-Threaded Apartment) is a COM rule that a component is used by only one thread. Window components such as the Remote Desktop client require it.
 
-[^aumid]: `AppUserModelID` (Application User Model ID) is a Windows Shell process identifier that controls how the Windows taskbar groups windows belonging to separate applications or sandbox workers.
+[^aumid]: `AppUserModelID` is an identifier that a program gives to its windows. The Windows taskbar shows windows with the same identifier as one group.
 
-[^winget]: WinGet (Windows Package Manager) is Microsoft's official package manager for discovering, installing, and updating Windows desktop software from the community repository.
+[^winget]: WinGet (Windows Package Manager) is the software installation tool of Microsoft and comes with a public software catalog.
 
-[^msix]: MSIX is Microsoft's modern Windows packaging format supporting sparse packages with an external location for registering native Windows 11 top-level File Explorer context menus.
+[^msix]: MSIX is the app package format of Microsoft. Windows 11 requires it for entries in the top level of the context menu. A sparse package contains only the registration, and the program files stay in a normal folder.
 
-[^sqlite]: SQLite is an embedded relational database engine used by Sandvisor to store per-sandbox behavior telemetry and read local package indexes.
+[^sqlite]: SQLite is a small database that runs inside a program and stores its data in a file. Sandvisor uses it for behavior records and for reading the local software index.
 
-[^hvsocket]: HvSocket (Hyper-V Socket) is a stream channel running directly over VMBus without TCP/IP or a virtual network adapter, carrying control, display, file transfer, VPN, and telemetry traffic.
+[^hvsocket]: HvSocket (Hyper-V Socket) is a direct connection between the host and a virtual machine. It needs no network adapter or IP address.
 
-[^plan9]: Plan 9 (9P) is a lightweight filesystem protocol built into Windows HCS over HvSocket to share host files and folders into virtual machines without opening network ports.
+[^plan9]: Plan 9 (9P) is a file sharing protocol. Windows uses it to offer host folders to a virtual machine without opening a network port.
 
-[^etw]: ETW (Event Tracing for Windows) is the built-in Windows kernel tracing framework used inside the sandbox to capture process, file, registry, and network activity.
+[^etw]: ETW (Event Tracing for Windows) is the recording feature of Windows for process, file, registry, and network activity.
 
-[^jobobject]: A Job Object is a Windows kernel process container that groups a root process with all descendants it creates so Sandvisor can track or terminate entire process trees reliably.
+[^jobobject]: A Job Object is a Windows feature that manages a group of processes as one unit. It can limit their resources or end them together.
 
-[^restartmanager]: Windows Restart Manager is a built-in operating system service that identifies processes locking files slated for upgrade or removal, letting the installer release `dllhost.exe` without restarting File Explorer.
+[^restartmanager]: Windows Restart Manager finds the processes that hold a file and asks them to close, which avoids a restart of the PC or of File Explorer.
 
-[^appcontainer]: AppContainer is a Windows process isolation environment used by packaged applications; sparse MSIX packages let classic desktop applications integrate with Windows 11 Shell APIs without running inside an AppContainer.
+[^appcontainer]: AppContainer is a restricted environment in which Windows runs packaged apps. A sparse MSIX package lets a classic desktop program use the Windows 11 menu without running in it.
 
-[^reparsepoint]: An NTFS Reparse Point is a filesystem attribute used by symbolic links, directory junctions, and mount points; Sandvisor checks directory segments against reparse points to prevent path traversal.
+[^reparsepoint]: An NTFS reparse point is a special entry in the file system that redirects a path to another location. Symbolic links and directory junctions use it. Sandvisor checks for reparse points so that nobody can redirect its files.
 
-[^lun]: LUN (Logical Unit Number) identifies an individual virtual disk on a virtual SCSI controller; Sandvisor attaches the operating system disk on LUN 0 and optional GPU driver cache disks on LUN 1.
+[^lun]: LUN (Logical Unit Number) is the number of a disk on a virtual disk controller. Sandvisor connects the system disk as LUN 0 and the optional graphics driver disk as LUN 1.
 
-[^hmac]: HMAC-SHA256 is a keyed cryptographic message authentication code used in Sandvisor's `SVA1` per-boot mutual HvSocket authentication handshake.
+[^hmac]: HMAC-SHA256 is a verification method that uses a secret key. Host and guest use it to verify each other with the key created for each start.

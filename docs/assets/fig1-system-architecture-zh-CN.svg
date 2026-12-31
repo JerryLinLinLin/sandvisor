@@ -40,68 +40,68 @@
 
   <!-- Layer 1: User Space -->
   <rect x="40" y="58" width="1000" height="114" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="58" y="80" class="f zone">本机用户空间（普通用户权限）</text>
+  <text x="58" y="80" class="f zone">宿主机程序（普通用户权限）</text>
 
   <rect x="58" y="94" width="286" height="60" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="76" cy="124" r="10" fill="#1D1D1F"/><text x="76" y="124" class="f num">1</text>
   <use href="#i-click" x="96" y="115" width="18" height="18" class="ic" stroke="#6E6E73"/>
   <text x="122" y="119" class="f node">资源管理器菜单与 sandvisor CLI</text>
-  <text x="122" y="137" class="f meta">稀疏 MSIX、无头执行、GUI 与 AI 技能</text>
+  <text x="122" y="137" class="f meta">MSIX 包、脚本与 AI 工具</text>
 
   <rect x="360" y="94" width="346" height="60" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="378" cy="124" r="10" fill="#1D1D1F"/><text x="378" y="124" class="f num">2</text>
   <use href="#i-dash" x="398" y="115" width="18" height="18" class="ic" stroke="#6E6E73"/>
-  <text x="424" y="119" class="f node">轻量托盘宿主与按需管理界面</text>
-  <text x="424" y="137" class="f meta">Win32 浮层、Sandvisor.UI 与行为检查器</text>
+  <text x="424" y="119" class="f node">托盘程序与管理界面</text>
+  <text x="424" y="137" class="f meta">状态面板、软件商店与行为检查器</text>
 
   <rect x="722" y="94" width="300" height="60" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.3"/>
   <circle cx="740" cy="124" r="10" fill="#0071E3"/><text x="740" y="124" class="f num">6</text>
   <use href="#i-window" x="760" y="115" width="18" height="18" class="ic" stroke="#0071E3"/>
-  <text x="786" y="119" class="f node">无缝应用窗口进程（RAIL）</text>
-  <text x="786" y="137" class="f meta">纯 Win32 STA、动态 DPI 与 DWM 边框</text>
+  <text x="786" y="119" class="f node">应用窗口进程（RAIL）</text>
+  <text x="786" y="137" class="f meta">缩放、UAC 提示与彩色边框</text>
 
   <!-- Vertical Connectors L1 -> L2 -->
   <line x1="201" y1="154" x2="201" y2="210" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
   <line x1="533" y1="154" x2="533" y2="210" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
-  <text x="367" y="191" class="f edge">命名管道 IPC（签名验签与两级权限控制）</text>
+  <text x="367" y="191" class="f edge">命名管道（核验调用方身份）</text>
 
   <line x1="897" y1="210" x2="897" y2="158" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>
-  <text x="968" y="191" class="f edge" fill="#0071E3">对端校验本地环回</text>
+  <text x="968" y="191" class="f edge" fill="#0071E3">本地连接</text>
 
   <!-- Layer 2: Privileged Control Plane -->
   <rect x="40" y="212" width="1000" height="142" rx="10" fill="#1D1D1F"/>
   <circle cx="62" cy="234" r="10" fill="#0071E3"/><text x="62" y="234" class="f num">3</text>
-  <text x="80" y="238" class="f zone" fill="#D2D2D7">特权控制平面（后台系统服务）</text>
+  <text x="80" y="238" class="f zone" fill="#D2D2D7">后台服务（系统权限）</text>
 
   <!-- L2 Top Row -->
   <rect x="58" y="252" width="340" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-activity" x="74" y="263" width="16" height="16" class="ic" stroke="#0071E3"/>
-  <text x="98" y="268" class="f node-inv">遥测、活动日志与诊断</text>
-  <text x="98" y="283" class="f meta-inv">SQLite WAL 与离线比对</text>
+  <text x="98" y="268" class="f node-inv">记录、活动日志与诊断</text>
+  <text x="98" y="283" class="f meta-inv">SQLite 与离线检查</text>
 
   <rect x="414" y="252" width="342" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-package" x="430" y="263" width="16" height="16" class="ic" stroke="#A1A1A6"/>
   <text x="454" y="268" class="f node-inv">软件商店、显卡缓存与更新</text>
-  <text x="454" y="283" class="f meta-inv">WinGet、LUN 1 与暂存</text>
+  <text x="454" y="283" class="f meta-inv">WinGet 与驱动磁盘</text>
 
   <!-- L2 Bottom Row -->
   <rect x="58" y="300" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-server" x="74" y="311" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="98" y="323" class="f node-inv">生命周期、无头与 GUI</text>
+  <text x="98" y="323" class="f node-inv">虚拟机与自动化</text>
 
   <rect x="296" y="300" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-drive" x="312" y="311" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="336" y="323" class="f node-inv">VHDX、Plan 9 与核验</text>
+  <text x="336" y="323" class="f node-inv">磁盘与文件共享</text>
 
   <rect x="534" y="300" width="222" height="38" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-net" x="550" y="311" width="16" height="16" class="ic" stroke="#A1A1A6"/>
-  <text x="574" y="323" class="f node-inv">HCN、静态 WFP 与 VPN</text>
+  <text x="574" y="323" class="f node-inv">网络、WFP 与 VPN</text>
 
   <!-- L2 Right Column -->
   <rect x="772" y="252" width="250" height="86" rx="6" fill="#2C2C2E" stroke="#0071E3" stroke-width="1.2"/>
   <use href="#i-shield" x="790" y="278" width="18" height="18" class="ic" stroke="#0071E3"/>
   <text x="816" y="286" class="f node-inv">双向认证 HvSocket 通道</text>
-  <text x="816" y="305" class="f meta-inv">SVA1 控制、显示、执行与 VPN</text>
+  <text x="816" y="305" class="f meta-inv">控制、显示、文件与 VPN</text>
 
   <!-- Vertical Connectors L2 -> L3 -->
   <line x1="169" y1="354" x2="169" y2="388" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
@@ -112,22 +112,22 @@
   <!-- Layer 3: Windows Virtualization Platform -->
   <rect x="40" y="390" width="1000" height="94" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
   <circle cx="62" cy="412" r="10" fill="#1D1D1F"/><text x="62" y="412" class="f num">4</text>
-  <text x="80" y="416" class="f zone">WINDOWS 虚拟化平台层（系统内置组件，零自定义宿主机驱动）</text>
+  <text x="80" y="416" class="f zone">WINDOWS 虚拟化平台（系统内置组件）</text>
 
   <rect x="58" y="428" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-cpu" x="74" y="441" width="16" height="16" class="ic" stroke="#6E6E73"/>
-  <text x="98" y="447" class="f node">HCS 计算服务</text>
-  <text x="98" y="462" class="f meta">虚拟机与列表模式 GPU-PV</text>
+  <text x="98" y="447" class="f node">HCS</text>
+  <text x="98" y="462" class="f meta">虚拟机与显卡共享</text>
 
   <rect x="296" y="428" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-drive" x="312" y="441" width="16" height="16" class="ic" stroke="#6E6E73"/>
   <text x="336" y="447" class="f node">虚拟磁盘接口</text>
-  <text x="336" y="462" class="f meta">LUN 0 系统盘与 LUN 1 驱动盘</text>
+  <text x="336" y="462" class="f meta">系统磁盘与显卡驱动磁盘</text>
 
   <rect x="534" y="428" width="222" height="42" rx="6" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-net" x="550" y="441" width="16" height="16" class="ic" stroke="#6E6E73"/>
-  <text x="574" y="447" class="f node">HCN 与静态 WFP</text>
-  <text x="574" y="462" class="f meta">虚拟交换机与持久内核规则</text>
+  <text x="574" y="447" class="f node">HCN 与 WFP</text>
+  <text x="574" y="462" class="f meta">虚拟交换机与网络规则</text>
 
   <rect x="772" y="428" width="250" height="42" rx="6" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
   <use href="#i-cable" x="790" y="441" width="16" height="16" class="ic" stroke="#0071E3"/>
@@ -137,7 +137,7 @@
   <!-- Hardware Isolation Boundary -->
   <line x1="40" y1="514" x2="1040" y2="514" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
   <rect x="380" y="502" width="320" height="24" rx="12" fill="#FFFFFF" stroke="#1D1D1F"/>
-  <text x="540" y="518" class="f edge" fill="#1D1D1F">硬件虚拟化隔离边界（SLAT）</text>
+  <text x="540" y="518" class="f edge" fill="#1D1D1F">硬件隔离边界</text>
 
   <!-- Boundary crossings -->
   <line x1="169" y1="484" x2="169" y2="540" stroke="#86868B" stroke-width="1.4" marker-end="url(#a-gray)"/>
@@ -148,27 +148,27 @@
   <!-- Layer 4: Isolated Guest VM -->
   <rect x="40" y="542" width="1000" height="114" rx="10" fill="#F5F5F7" stroke="#D2D2D7" stroke-width="1.2"/>
   <circle cx="62" cy="564" r="10" fill="#1D1D1F"/><text x="62" y="564" class="f num">5</text>
-  <text x="80" y="568" class="f zone">隔离虚拟机（独立 WINDOWS 11 PRO 内核环境）</text>
+  <text x="80" y="568" class="f zone">隔离虚拟机（WINDOWS 11 PRO）</text>
 
   <rect x="58" y="582" width="222" height="56" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-box" x="74" y="601" width="16" height="16" class="ic" stroke="#6E6E73"/>
   <text x="98" y="605" class="f node">沙盒内应用程序</text>
-  <text x="98" y="622" class="f meta">作业对象、驱动与按需 API 钩子</text>
+  <text x="98" y="622" class="f meta">驱动与可选的 API 挂钩</text>
 
   <rect x="296" y="582" width="222" height="56" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-folder" x="312" y="601" width="16" height="16" class="ic" stroke="#6E6E73"/>
   <text x="336" y="605" class="f node">存储、共享与显卡</text>
-  <text x="336" y="622" class="f meta">VHDX、Plan 9 与驱动缓存卷</text>
+  <text x="336" y="622" class="f meta">磁盘、文件夹与显卡驱动</text>
 
   <rect x="534" y="582" width="222" height="56" rx="7" fill="#FFFFFF" stroke="#D2D2D7"/>
   <use href="#i-monitor" x="550" y="601" width="16" height="16" class="ic" stroke="#6E6E73"/>
   <text x="574" y="605" class="f node">远程桌面服务</text>
-  <text x="574" y="622" class="f meta">本地环回 RAIL、UAC 与策略</text>
+  <text x="574" y="622" class="f meta">应用窗口与 UAC</text>
 
   <rect x="772" y="582" width="250" height="56" rx="7" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.2"/>
   <use href="#i-cable" x="790" y="601" width="16" height="16" class="ic" stroke="#0071E3"/>
   <text x="814" y="605" class="f node">沙盒代理服务</text>
-  <text x="814" y="622" class="f meta">SVA1、ETW、C17 钩子、执行与 VPN</text>
+  <text x="814" y="622" class="f meta">记录、命令、GUI 与 VPN</text>
 
   <!-- Guest internal bridge -->
   <line x1="756" y1="610" x2="770" y2="610" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)" marker-start="url(#a-blue)"/>

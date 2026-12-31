@@ -35,96 +35,96 @@
   </defs>
 
   <rect width="1080" height="572" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">第三层隐藏桌面 RAIL 会话预热与 Dekker 领养屏障架构</text>
+  <text x="40" y="38" class="f h1">在隐藏桌面上提前登录</text>
 
   <!-- Left Zone: Host Privileged Service & Isolated Hidden Desktop -->
   <rect x="40" y="58" width="424" height="484" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="56" y="80" class="f zone">宿主机特权服务与隔离隐藏桌面</text>
+  <text x="56" y="80" class="f zone">宿主机：后台服务与隐藏桌面</text>
 
   <!-- Stage 1: Warm Standby Pool -->
   <rect x="56" y="96" width="392" height="108" rx="8" fill="#1D1D1F"/>
   <circle cx="78" cy="122" r="10" fill="#0071E3"/><text x="78" y="122" class="f num">1</text>
   <use href="#i-server" x="96" y="113" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="120" y="126" class="f node-inv-md">后台待命虚拟机池（宿主机内存 &gt;= 12 GiB）</text>
-  <text x="72" y="152" class="f meta-inv">核验用户默认配置与单用户 SID 归属权</text>
+  <text x="120" y="126" class="f node-inv-md">待命沙盒（宿主机内存 &gt;= 12 GiB）</text>
+  <text x="72" y="152" class="f meta-inv">记录当前使用电脑的用户</text>
 
   <rect x="70" y="164" width="364" height="28" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-lock" x="80" y="171" width="14" height="14" class="ic" stroke="#0071E3"/>
-  <text x="102" y="182" class="f node-inv-xs">建立 RDP 隧道前先获取 Dekker StoreLoad 领养屏障</text>
+  <text x="102" y="182" class="f node-inv-xs">连接 RDP 前检查是否已有启动请求</text>
 
   <!-- Arrow 1 -> 2 -->
   <line x1="252" y1="204" x2="252" y2="234" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="342" y="223" class="f edge">挂起创建并绑定自动终止作业</text>
+  <text x="342" y="223" class="f edge">创建 P1，起初暂停</text>
 
   <!-- Stage 2: Coordinator P1 -->
   <rect x="56" y="238" width="392" height="94" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="78" cy="264" r="10" fill="#1D1D1F"/><text x="78" y="264" class="f num">2</text>
   <use href="#i-monitor" x="96" y="255" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="120" y="268" class="f node">会话协调器 P1（winsta0\default）</text>
-  <text x="72" y="294" class="f meta">采集真实多显示器几何布局与每显示器 DPI</text>
-  <text x="72" y="314" class="f meta">调用 CreateDesktop 并移除 DESKTOP_SWITCHDESKTOP</text>
+  <text x="120" y="268" class="f node">协调进程 P1（普通桌面）</text>
+  <text x="72" y="294" class="f meta">读取显示器的尺寸和缩放</text>
+  <text x="72" y="314" class="f meta">创建不会显示的隐藏桌面</text>
 
   <!-- Arrow 2 -> Hidden Desktop -->
   <line x1="252" y1="332" x2="252" y2="362" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="336" y="351" class="f edge">在隔离桌面中挂起创建</text>
+  <text x="336" y="351" class="f edge">创建 P2，起初暂停</text>
 
   <!-- Subtle Inner Box: Hidden Desktop -->
   <rect x="52" y="366" width="400" height="160" rx="8" fill="#FFFFFF" stroke="#D2D2D7" stroke-dasharray="4 3"/>
-  <text x="66" y="385" class="f subzone">隔离隐藏桌面（零弹窗、零焦点抢占）</text>
+  <text x="66" y="385" class="f subzone">隐藏桌面（不会干扰用户）</text>
 
   <!-- Stage 3: Hidden-Desktop Worker P2 -->
   <rect x="64" y="396" width="376" height="118" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
   <circle cx="86" cy="420" r="10" fill="#0071E3"/><text x="86" y="420" class="f num">3</text>
   <use href="#i-shield" x="104" y="411" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="128" y="424" class="f node">隐藏桌面预热工作进程 P2</text>
-  <text x="80" y="448" class="f meta">静默完成会话登录预热，绝不抢占宿主桌面焦点</text>
+  <text x="128" y="424" class="f node">工作进程 P2</text>
+  <text x="80" y="448" class="f meta">通过 RDP 登录客户机</text>
 
   <rect x="78" y="460" width="348" height="42" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="88" y="477" class="f node-xs">后台服务独立对端身份核验</text>
-  <text x="88" y="493" class="f meta-sm">核验作业、父 PID、SID、权限级别、镜像路径与固定 EPROCESS</text>
+  <text x="88" y="477" class="f node-xs">后台服务的八项检查</text>
+  <text x="88" y="493" class="f meta-sm">包括作业对象、父进程、用户、权限级别和文件路径</text>
 
   <!-- Right Zone: Warm Standby Virtual Machine -->
   <rect x="616" y="58" width="424" height="484" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="630" y="80" class="f zone">后台待命虚拟机（挂起时零 CPU 与零显存占用）</text>
+  <text x="630" y="80" class="f zone">待命沙盒（虚拟机）</text>
 
   <!-- Stage 6: Instant Single-User Claim & Live Attach -->
   <rect x="632" y="96" width="392" height="114" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.8"/>
   <circle cx="654" cy="122" r="10" fill="#0071E3"/><text x="654" y="122" class="f num">6</text>
   <use href="#i-window" x="672" y="113" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="696" y="126" class="f node">单用户瞬时认领与实时窗口挂载</text>
-  <text x="648" y="152" class="f meta">同 SID 启动立即恢复虚拟机，或在预热中直接领养</text>
-  <text x="648" y="171" class="f meta">仅在剪贴板策略变化时定向重启 rdpclip.exe</text>
-  <text x="648" y="190" class="f meta">即时挂载纯 Win32 RAIL 工作进程呈现无缝应用窗口</text>
+  <text x="696" y="126" class="f node">同一用户启动应用</text>
+  <text x="648" y="152" class="f meta">接管已暂停或正在启动的虚拟机</text>
+  <text x="648" y="171" class="f meta">剪贴板策略改变时重启 rdpclip.exe</text>
+  <text x="648" y="190" class="f meta">窗口进程连接到会话 1</text>
 
   <!-- Arrow 5 -> 6 -->
   <line x1="828" y1="246" x2="828" y2="214" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="900" y="234" class="f edge">同 SID 匹配瞬时恢复</text>
+  <text x="900" y="234" class="f edge">启动时恢复运行</text>
 
   <!-- Stage 5: Zero-CPU / Zero-VRAM Pause & Fail-Closed Guard -->
   <rect x="632" y="246" width="392" height="112" rx="8" fill="#1D1D1F"/>
   <circle cx="654" cy="272" r="10" fill="#0071E3"/><text x="654" y="272" class="f num">5</text>
   <use href="#i-power" x="672" y="263" width="17" height="17" class="ic" stroke="#0071E3"/>
-  <text x="696" y="276" class="f node-inv-md">零 CPU 与零显存挂起及故障关闭守卫</text>
-  <text x="648" y="302" class="f meta-inv">已预挂 LUN 1 驱动磁盘，推迟 vGPU 热插拔以零占显存</text>
+  <text x="696" y="276" class="f node-inv-md">暂停，不占用处理器和显存</text>
+  <text x="648" y="302" class="f meta-inv">已连接 LUN 1，启动时再连接显卡</text>
 
   <rect x="646" y="314" width="364" height="30" rx="6" fill="#2C2C2E" stroke="#48484A"/>
   <use href="#i-shield" x="656" y="322" width="14" height="14" class="ic" stroke="#A1A1A6"/>
-  <text x="677" y="333" class="f node-inv-xs">故障关闭守卫：暴露后任意失败立即销毁受污染虚拟机</text>
+  <text x="677" y="333" class="f node-inv-xs">向用户开放后若出现故障，则删除虚拟机</text>
 
   <!-- Arrow 4 -> 5 -->
   <line x1="828" y1="394" x2="828" y2="362" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="902" y="382" class="f edge">断开会话并暂停待机</text>
+  <text x="902" y="382" class="f edge">断开连接并暂停</text>
 
   <!-- Stage 4: RDP Listener Probe & RAIL Session 1 -->
   <rect x="632" y="394" width="392" height="124" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="654" cy="420" r="10" fill="#1D1D1F"/><text x="654" y="420" class="f num">4</text>
   <use href="#i-layers" x="672" y="411" width="17" height="17" class="ic" stroke="#6E6E73"/>
-  <text x="696" y="424" class="f node">RDP 监听探测与 RAIL 会话 1 预热</text>
-  <text x="648" y="449" class="f meta">GetExtendedTcpTable 探测 3389 且初始化完成</text>
-  <text x="648" y="468" class="f meta">隐藏登录拉起 userinit → rdpinit → rdpshell</text>
+  <text x="696" y="424" class="f node">登录会话 1</text>
+  <text x="648" y="449" class="f meta">等待 3389 端口和 Windows 设置完成</text>
+  <text x="648" y="468" class="f meta">依次启动 userinit → rdpinit → rdpshell</text>
 
   <rect x="646" y="480" width="364" height="26" rx="6" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="658" y="497" class="f meta-sm">预热完成后干净断开会话 1（WTSDisconnected）等待挂起</text>
+  <text x="658" y="497" class="f meta-sm">随后会话保持 WTSDisconnected 状态</text>
 
   <!-- Center Hardware & Privilege Boundary -->
   <line x1="540" y1="58" x2="540" y2="542" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
@@ -132,17 +132,17 @@
   <!-- Top Dashed Connector: Stage 1 Dekker Barrier -> Stage 6 Claim/Adopt -->
   <line x1="448" y1="150" x2="628" y2="150" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
   <rect x="473" y="108" width="134" height="32" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <text x="540" y="121" class="f edge">Dekker 屏障同步</text>
-  <text x="540" y="134" class="f edge">认领或直连领养</text>
+  <text x="540" y="121" class="f edge">启动时</text>
+  <text x="540" y="134" class="f edge">核对用户</text>
 
   <!-- Center Boundary Label Box -->
   <rect x="468" y="276" width="144" height="46" rx="8" fill="#FFFFFF" stroke="#1D1D1F"/>
-  <text x="540" y="295" class="f edge" fill="#1D1D1F">对端进程核验环回</text>
+  <text x="540" y="295" class="f edge" fill="#1D1D1F">经过检查的环回</text>
   <text x="540" y="311" class="f edge">与 SVA1 HvSocket</text>
 
   <!-- Bottom Active Priming Connector: Stage 3 P2 -> Service Allowlist -> Stage 4 Guest Session 1 -->
   <line x1="440" y1="456" x2="628" y2="456" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
   <rect x="472" y="412" width="136" height="34" rx="8" fill="#0071E3"/>
-  <text x="540" y="423" class="f num-sm">服务白名单放行</text>
-  <text x="540" y="436" class="f num-sm">SVA1 通道（VMBus）</text>
+  <text x="540" y="423" class="f num-sm">只允许 P2 连接</text>
+  <text x="540" y="436" class="f num-sm">SVA1（VMBus）</text>
 </svg>

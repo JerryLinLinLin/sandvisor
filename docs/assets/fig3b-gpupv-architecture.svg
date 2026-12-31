@@ -29,42 +29,42 @@
   </defs>
 
   <rect width="1080" height="512" fill="#FFFFFF"/>
-  <text x="40" y="38" class="f h1">Zero-Offline-Mount Hybrid GPU-PV Architecture and Per-VM LUN 1 Cache</text>
+  <text x="40" y="38" class="f h1">GPU Sharing with a Separate Driver Disk for Each Virtual Machine</text>
 
   <!-- Left Zone: Host GPU Storage & HCS Orchestration -->
   <rect x="40" y="60" width="430" height="418" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
-  <text x="60" y="84" class="f zone">HOST DRIVER CACHE AND HCS ORCHESTRATION</text>
+  <text x="60" y="84" class="f zone">HOST: DRIVER DISKS AND HCS</text>
 
   <!-- Node 1: Host GPU Discovery -->
   <rect x="62" y="102" width="386" height="72" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="86" cy="138" r="10" fill="#1D1D1F"/><text x="86" y="138" class="f num">1</text>
   <use href="#i-search" x="110" y="129" width="18" height="18" class="ic" stroke="#6E6E73"/>
-  <text x="138" y="133" class="f node">Host GPU &amp; DriverStore Closure</text>
-  <text x="138" y="151" class="f meta">Canonical GPUPARAV Path, INFs &amp; CopyToVm</text>
+  <text x="138" y="133" class="f node">Find GPUs and Driver Files</text>
+  <text x="138" y="151" class="f meta">Driver packages, INF and CopyToVm files</text>
 
   <line x1="255" y1="174" x2="255" y2="214" stroke="#86868B" stroke-width="1.5" marker-end="url(#a-gray)"/>
-  <text x="342" y="198" class="f edge">SHA-256 &amp; Attach Gate</text>
+  <text x="342" y="198" class="f edge">Under the mount lock</text>
 
   <!-- Node 2: Immutable Cache Parent VHDX -->
   <rect x="62" y="218" width="386" height="78" rx="8" fill="#1D1D1F"/>
   <circle cx="86" cy="257" r="10" fill="#0071E3"/><text x="86" y="257" class="f num">2</text>
   <use href="#i-drive" x="110" y="248" width="18" height="18" class="ic" stroke="#A1A1A6"/>
-  <text x="138" y="252" class="f node-inv">Immutable Driver Cache VHDX</text>
-  <text x="138" y="270" class="f meta-inv">NO_DRIVE_LETTER | READ_ONLY &amp; AppContainer ACLs</text>
+  <text x="138" y="252" class="f node-inv">Shared Driver Disk (VHDX)</text>
+  <text x="138" y="270" class="f meta-inv">No drive letter, read-only, browser access</text>
   <use href="#i-lock" x="418" y="249" width="15" height="15" class="ic" stroke="#86868B"/>
 
   <line x1="255" y1="296" x2="255" y2="334" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="330" y="319" class="f edge">Per-VM CoW Diff</text>
+  <text x="330" y="319" class="f edge">One disk per VM</text>
 
   <!-- Node 3: Per-VM LUN 1 Diff VHDX -->
   <rect x="62" y="338" width="386" height="76" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
   <circle cx="86" cy="376" r="10" fill="#0071E3"/><text x="86" y="376" class="f num">3</text>
   <use href="#i-layers" x="110" y="367" width="18" height="18" class="ic" stroke="#0071E3"/>
-  <text x="138" y="371" class="f node">Per-VM Ephemeral LUN 1 Diff VHDX</text>
-  <text x="138" y="389" class="f meta">Eliminates Multi-VM Exclusive Lock Contention</text>
+  <text x="138" y="371" class="f node">Temporary Differencing Disk</text>
+  <text x="138" y="389" class="f meta">One per virtual machine, no lock conflicts</text>
 
   <rect x="62" y="426" width="386" height="36" rx="6" fill="#FFFFFF" stroke="#E5E5EA"/>
-  <text x="255" y="448" class="f edge">Warm Standby pre-attaches LUN 1 with zero VRAM held while paused</text>
+  <text x="255" y="448" class="f edge">The standby sandbox has LUN 1 but uses no video memory</text>
 
   <!-- Right Zone: Isolated Guest VM -->
   <rect x="610" y="60" width="430" height="418" rx="10" fill="#F5F5F7" stroke="#E5E5EA"/>
@@ -74,31 +74,31 @@
   <rect x="632" y="338" width="386" height="76" rx="8" fill="#1D1D1F"/>
   <circle cx="656" cy="376" r="10" fill="#0071E3"/><text x="656" y="376" class="f num">4</text>
   <use href="#i-folder" x="680" y="367" width="18" height="18" class="ic" stroke="#0071E3"/>
-  <text x="708" y="371" class="f node-inv">Native NTFS Mount &amp; CopyToVm</text>
-  <text x="708" y="389" class="f meta-inv">HostDriverStore Volume Mount (Zero WinFsp)</text>
+  <text x="708" y="371" class="f node-inv">Driver Folder and CopyToVm</text>
+  <text x="708" y="389" class="f meta-inv">NTFS folder HostDriverStore, no WinFsp</text>
 
   <line x1="825" y1="338" x2="825" y2="300" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="905" y="323" class="f edge">Drivers Ready</text>
+  <text x="905" y="323" class="f edge">Drivers ready</text>
 
   <!-- Node 5 (Middle Right): Deferred HCS List-Mode Hot-Plug -->
   <rect x="632" y="218" width="386" height="78" rx="8" fill="#FFFFFF" stroke="#0071E3" stroke-width="1.5"/>
   <circle cx="656" cy="257" r="10" fill="#0071E3"/><text x="656" y="257" class="f num">5</text>
   <use href="#i-cpu" x="680" y="248" width="18" height="18" class="ic" stroke="#0071E3"/>
-  <text x="708" y="252" class="f node">Deferred HCS List-Mode Hot-Plug</text>
-  <text x="708" y="270" class="f meta">AssignmentMode List &amp; Single Code 43 Recycle</text>
+  <text x="708" y="252" class="f node">GPU Connected at Launch</text>
+  <text x="708" y="270" class="f meta">One restart after device error 43 or 10</text>
 
   <line x1="825" y1="218" x2="825" y2="178" stroke="#0071E3" stroke-width="1.6" marker-end="url(#a-blue)"/>
-  <text x="905" y="201" class="f edge">VRD PnP Started</text>
+  <text x="905" y="201" class="f edge">GPU started</text>
 
   <!-- Node 6 (Top Right): Hardware Rendering & WARP Fallback -->
   <rect x="632" y="102" width="386" height="72" rx="8" fill="#FFFFFF" stroke="#D2D2D7"/>
   <circle cx="656" cy="138" r="10" fill="#1D1D1F"/><text x="656" y="138" class="f num">6</text>
   <use href="#i-monitor" x="680" y="129" width="18" height="18" class="ic" stroke="#6E6E73"/>
-  <text x="708" y="133" class="f node">Hardware Direct3D &amp; AVC 444</text>
-  <text x="708" y="151" class="f meta">Opt-In Default OFF &amp; Clean WARP Fallback</text>
+  <text x="708" y="133" class="f node">Direct3D and AVC 444 Video</text>
+  <text x="708" y="151" class="f meta">Off by default, WARP if the GPU fails</text>
 
   <rect x="632" y="426" width="386" height="36" rx="6" fill="#FFFFFF" stroke="#E5E5EA"/>
-  <text x="825" y="448" class="f edge">Hibernation (.vmrs) strictly blocked while GPU-PV is enabled</text>
+  <text x="825" y="448" class="f edge">No hibernation (.vmrs) while a GPU is connected</text>
 
   <!-- Center Isolation Wall & Cross-Boundary Channels -->
   <line x1="540" y1="60" x2="540" y2="478" stroke="#1D1D1F" stroke-width="1.2" stroke-dasharray="6 5"/>
@@ -109,10 +109,10 @@
   <!-- HCS Hot-Plug Arrow (Host -> Node 5) -->
   <line x1="470" y1="257" x2="626" y2="257" stroke="#86868B" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#a-gray)"/>
   <rect x="486" y="230" width="108" height="20" rx="10" fill="#FFFFFF" stroke="#D2D2D7"/>
-  <text x="540" y="244" class="f edge">HCS List Hot-Plug</text>
+  <text x="540" y="244" class="f edge">GPU via HCS</text>
 
   <!-- SCSI LUN 1 Read-Only Attach Arrow (Node 3 -> Node 4) -->
   <line x1="454" y1="376" x2="626" y2="376" stroke="#0071E3" stroke-width="2" marker-end="url(#a-blue)"/>
   <rect x="480" y="344" width="120" height="22" rx="11" fill="#0071E3"/>
-  <text x="540" y="355" class="f num">SCSI LUN 1 (RO)</text>
+  <text x="540" y="355" class="f num">LUN 1 read only</text>
 </svg>

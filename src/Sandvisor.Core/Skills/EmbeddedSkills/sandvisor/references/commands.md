@@ -43,7 +43,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
   - `--max-mb <1..2048>` (total transfer limit in MiB; default `256`)
   - `--start` (headlessly start a stopped or saved persistent sandbox before copying)
 - `sandvisor gui <subcommand> <sandbox-id-or-name> [options]` *(alias: `sandbox gui`)* `[Owner or Admin | maint-* Admin]`
-  - GuestAgent-native multi-sandbox GUI inspection and automation over authenticated HvSocket while the user keeps working uninterrupted in host apps (zero host focus stealing, zero host cursor hijacking, zero RDP disconnect, zero host UAC for own sandboxes). Automatically arms a sliding 60-second background focus lease on every `gui` command; pass `--background` on launch/start/attach for Frame-0 silent startup.
+  - GuestAgent-native multi-sandbox GUI inspection and automation over authenticated HvSocket while the user keeps working uninterrupted in host apps (zero host focus stealing, zero host cursor hijacking, zero RDP disconnect, zero host UAC for own sandboxes). Automatically arms a sliding 60-second background focus lease on every `gui` command. Every `gui` subcommand also accepts `--lease-ttl <30..3600>` to set how long automation keeps an ephemeral sandbox alive; pass `--background` on launch/start/attach for Frame-0 silent startup.
   - `gui status <sandbox>`: interactive session state (`active`/`locked`/`none`), session ID/type (`rail`/`desktop`/`console`), elevated helper status, DPI scale, virtual screen bounds, foreground window.
   - `gui windows <sandbox> [--all]`: list visible GUI windows (`hwnd`, `pid`, `processName`, `title`, `className`, `rect`, `minimized`, `foreground`, `zIndex`).
   - `gui window <focus|move|resize|minimize|maximize|restore|close> <sandbox> [--hwnd <hex-or-dec>] [--x N] [--y N] [--width N] [--height N]`: manage window state and geometry.
@@ -56,7 +56,11 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
   - `gui type <sandbox> (<text> | --text <text>) [--ref <eN> [--snapshot-id <id>]] [--hwnd <id>] [--clear] [--enter] [--method auto|uia|unicode|paste] [--allow-clipboard-sync]`: type via UIA `ValuePattern`, `KEYEVENTF_UNICODE`, or guarded guest-local clipboard paste (blocked with Exit Code `6` `ClipboardPolicyConflict` when `ClipboardMode.Bidirectional` is active unless `--allow-clipboard-sync` is passed).
   - `gui key <sandbox> (<combo> | --key <combo>) [--hwnd <id>]`: send scancode-mapped key chords (`ctrl+s`, `alt+f4`, `ctrl+shift+esc`, `enter`, `f5`).
   - `gui wait <sandbox> [--window-title <substr>] [--name <substr>] [--automation-id <id>] [--hwnd <id>] [--timeout 1..300]`: non-blocking service-side polling until a matching window or UIA element appears (Exit Code `7` on timeout).
-  - `gui uac <status|approve|deny> <sandbox> [--hwnd <hex-or-dec>] [--lease-ttl <30..3600>]`: inspect or explicitly approve/deny an active guest Windows UAC (`consent.exe`) consent prompt inside the isolated sandbox via a one-shot privilege-purged `SYSTEM + UIAccess` worker (handles both `Default` and `Winlogon` desktops; refuses blind approval on credential/Windows Hello/admin-blocked prompts; pass `--hwnd` from `gui uac status` to prevent UAC-swap races).
+  - `gui uac <status|approve|deny> <sandbox> [--hwnd <hex-or-dec>]`: inspect or explicitly approve/deny an active guest Windows UAC (`consent.exe`) consent prompt inside the isolated sandbox via a one-shot privilege-purged `SYSTEM + UIAccess` worker (handles both `Default` and `Winlogon` desktops; refuses blind approval on credential/Windows Hello/admin-blocked prompts; pass `--hwnd` from `gui uac status` to prevent UAC-swap races).
+- `sandvisor app list` `[Standard User]`
+  - List the apps installed in software templates and how many instances run.
+- `sandvisor app run <id-or-name> [--mode ephemeral|persistent] [--sandbox <id-or-name>] [--monitoring|--no-monitoring] [--no-attach]` `[Owner or Admin]`
+  - Start a template app in a temporary or persistent sandbox, or in an existing persistent sandbox that contains the app.
 - `sandvisor choose [--mode ...] [--delivery ...] [--paths-file <file>] [path...]` `[Standard User]`
 - `sandvisor launch cancel <operation-id>` `[Owner or Admin]`
 
@@ -70,7 +74,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
   - Live-only subset applies to running ephemeral (`eph-*`) sandboxes; non-live changes exit `6`.
 - `sandvisor sandbox delete <id-or-name> [--keep-telemetry] [--yes]` `[Owner or Admin]`
 - `sandvisor sandbox start <id-or-name> [--no-attach] [--background] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--api-hook|--no-api-hook]` `[Owner or Admin]`
-- `sandvisor sandbox launch [--template <id-or-name>] [--network ...] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [--background] [path...]` `[Owner or Admin]`
+- `sandvisor sandbox launch [<id-or-name> | <host-path>] [--sandbox <id-or-name>] [--mode ephemeral|persistent] [--template <id-or-name>] [--network ...] [--vpn-adapter ...] [--bridge-adapter ...] [--clipboard ...] [--gpu ...] [--gpu-device <path>] [--args <str>] [--monitoring|--no-monitoring] [--api-hook|--no-api-hook] [--no-attach] [--background]` `[Owner or Admin]`
 - `sandvisor sandbox stop <id-or-name>` *(alias: `stop`)* `[Owner or Admin]`
 - `sandvisor sandbox restart <id-or-name> [--no-attach] [--background]` *(alias: `restart`)* `[Owner or Admin]`
 - `sandvisor sandbox save-state <id-or-name>` *(alias: `save-state`)* `[Owner or Admin]`
@@ -107,17 +111,23 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
 
 ## Behavior Telemetry & Forensics (`telemetry`)
 
-- `sandvisor telemetry list [--archived-only] [--running-only]` `[Standard User]`
+- `sandvisor telemetry list [--archived | --running | --stopped]` `[Standard User]`
 - `sandvisor telemetry summary <sandbox-id-or-name> [--include-graph] [--include-icons]` `[Owner or Admin]`
-- `sandvisor telemetry query <sandbox-id-or-name> --tab processes|artifacts|files|registry|network|api [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]` `[Owner or Admin]`
-- `sandvisor telemetry api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N]` `[Owner or Admin]`
-- `sandvisor telemetry signals <sandbox-id-or-name> [--severity <sev>] [--pid N]` `[Owner or Admin]`
+- `sandvisor telemetry query <sandbox-id-or-name> --tab processes|artifacts|files|registry|network|api|signals [--page N] [--page-size N] [--search text] [--filter field:op:value] [--logic and|or] [--sort col] [--desc] [--include-icons]` `[Owner or Admin]`
+- `sandvisor telemetry api <sandbox-id-or-name> [--category <cat>] [--flagged] [--pid N] [--search text] [--page N] [--page-size N] [--filter field:op:value] [--logic and|or] [--sort col] [--desc]` `[Owner or Admin]`
+- `sandvisor telemetry signals <sandbox-id-or-name> [--severity <sev> | --min-severity <sev>] [--pid N] [--search text] [--page N] [--page-size N]` `[Owner or Admin]`
+- `sandvisor telemetry analysis <sandbox-id-or-name> [--boot-seq N]` `[Owner or Admin]`
+  - Safety score (100 down to 0), verdict (`Safe`, `Suspicious`, `Malicious`, or `Unknown` while no score exists yet), findings with ATT&CK techniques, and score history.
+- `sandvisor telemetry report <sandbox-id-or-name> [--generate] [--model <id-or-name>] [--boot-seq N]` `[Owner or Admin]`
+  - Prints the stored analysis report. `--generate` creates a new one, and `--model` (only with `--generate`) selects a configured AI model.
+- `sandvisor telemetry rules [list]` `[Standard User]`
+- `sandvisor telemetry rules enable|disable <pack-id>` / `telemetry rules import <json-path> [--name <display-name>]` / `telemetry rules delete <pack-id>` `[Admin / UAC]`
 - `sandvisor telemetry events <sandbox-id-or-name> [--after-seq N] [--include-icons]` `[Owner or Admin]`
 - `sandvisor telemetry scan <sandbox-id-or-name>` `[Owner or Admin]`
 - `sandvisor telemetry extract <sandbox-id-or-name> [--path <guest-path>...] [-o|--output <zip-path>]` `[Owner or Admin]`
 - `sandvisor telemetry dump-memory <sandbox-id-or-name> --pid <guest-pid> [-o|--output <dmp-path>]` `[Owner or Admin]`
 - `sandvisor telemetry export <sandbox-id-or-name>... [--format html|json|zip] [-o|--output <path>]` `[Owner or Admin]`
-- `sandvisor telemetry rename <sandbox-id-or-name> --name <new-name>` *(archived history only)* `[Owner or Admin]`
+- `sandvisor telemetry rename <sandbox-id-or-name> <new-name>` *(archived history only)* `[Owner or Admin]`
 - `sandvisor telemetry delete <sandbox-id-or-name>... [--yes]` `[Owner or Admin]`
 
 ## Software Templates (`template`) & Base Images (`image`)
@@ -141,6 +151,7 @@ All commands use `sandvisor` and support global flags anywhere before `--`:
 - `sandvisor host restart --yes` `[Admin / UAC]`
 - `sandvisor settings get [key]` `[Standard User]`
 - `sandvisor settings set <key> <value> [--yes]` `[User keys: Standard User | Machine keys: Admin / UAC]`
+  - Keys that affect automation and downloads: `keep-windows-in-background true|false`, `host-proxy-mode system|custom|direct`, `host-custom-proxy-url <url>` (host downloads only; never sandbox traffic).
 - `sandvisor activity list [--after <id> | --before <id> [--before-ts <ms>]] [--limit <1..200>] [--category ...] [--severity ...]` `[Standard User]`
 - `sandvisor activity clear [--yes]` `[Admin / UAC]`
 - `sandvisor diagnostics export [output-path] [-o|--output <path>] [--offline] [--no-fallback]` *(alias: `export-diagnostics`)* `[Online: Admin / UAC | Offline: Standard User]`
