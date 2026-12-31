@@ -673,8 +673,8 @@ internal static partial class HostEnvironmentService
         try
         {
             // Always grant root-to-child without caching by LastWriteTimeUtc: DirectoryAclHelper
-            // subtree hardening (invoked by EnsureDirectoryStructure / SaveUnlockedAsync) strips
-            // explicit S-1-5-83-0 ACEs without modifying file timestamps.
+            // subtree hardening (EnsureDirectoryStructure, when the service starts or the data folder
+            // changes) strips explicit S-1-5-83-0 ACEs without modifying file timestamps.
             string normalizedParent = Path.GetFullPath(parentVhdxPath);
             IReadOnlyList<string> chain = vhdxManager.ResolveParentChain(normalizedParent);
             for (int i = chain.Count - 1; i >= 0; i--)

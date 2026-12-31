@@ -82,6 +82,31 @@ public sealed class SandvisorConfigStore : IDisposable
             Directory.CreateDirectory(fullRoot);
         }
 
+        CreateSubdirectories(fullRoot);
+    }
+
+    /// <summary>
+    /// Creates what is missing while sandboxes may start or run. <see cref="EnsureDirectoryStructure(bool)"/> also resets
+    /// the permissions of every file, and a sandbox cannot start when it loses the access to its parent disks just then.
+    /// </summary>
+    public void EnsureDirectoriesExist()
+    {
+        if (!Directory.Exists(DataRootPath))
+        {
+            EnsureDirectoryStructure();
+            return;
+        }
+
+        if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
+        {
+            DirectoryAclHelper.VerifyAdminOnlyDirectoryRoot(DataRootPath);
+        }
+
+        CreateSubdirectories(DataRootPath);
+    }
+
+    private static void CreateSubdirectories(string fullRoot)
+    {
         Directory.CreateDirectory(Path.Combine(fullRoot, BaseImagesDirectoryName));
         Directory.CreateDirectory(Path.Combine(fullRoot, TemplatesDirectoryName));
         Directory.CreateDirectory(Path.Combine(fullRoot, SandboxesDirectoryName));
@@ -221,9 +246,14 @@ public sealed class SandvisorConfigStore : IDisposable
                     },
                     DataRootPath);
 
-                EnsureDirectoryStructure(
-                    normalized.DataRootPath,
-                    takeOwnershipIfExistingRealDirectory: dataRootChanged);
+                if (dataRootChanged)
+                {
+                    EnsureDirectoryStructure(normalized.DataRootPath, takeOwnershipIfExistingRealDirectory: true);
+                }
+                else
+                {
+                    EnsureDirectoriesExist();
+                }
 
                 Dictionary<string, UserSettingsOverride>? updatedUserSettings = state.UserSettings is not null
                     ? new Dictionary<string, UserSettingsOverride>(state.UserSettings, StringComparer.OrdinalIgnoreCase)
@@ -1340,17 +1370,7 @@ public sealed class SandvisorConfigStore : IDisposable
         SandvisorStateDocument document,
         CancellationToken cancellationToken)
     {
-        if (!Directory.Exists(DataRootPath))
-        {
-            EnsureDirectoryStructure();
-        }
-        else if (ProcessTokenHelper.IsCurrentProcessElevatedAdmin())
-        {
-            // Verify root ownership and non-reparse status on writes without recursively
-            // walking every VHDX and telemetry artifact on each state.json save.
-            DirectoryAclHelper.VerifyAdminOnlyDirectoryRoot(DataRootPath);
-        }
-
+        EnsureDirectoriesExist();
         string tempFilePath = StateFilePath + ".tmp";
         try
         {

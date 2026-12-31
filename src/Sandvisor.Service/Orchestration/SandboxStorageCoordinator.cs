@@ -751,7 +751,7 @@ internal sealed partial class SandboxStorageCoordinator
             string clonedName = normalizedRequestedName
                 ?? SandvisorLocalizer.Format("Templates.CloneNameFormat", sourceTemplate.Name);
 
-            _configStore.EnsureDirectoryStructure();
+            _configStore.EnsureDirectoriesExist();
 
             string clonedTemplateId = $"tpl-{Guid.NewGuid().ToString("N")[..12]}";
             string clonedVhdxPath = Path.Combine(_configStore.TemplatesDirectory, $"{clonedTemplateId}.vhdx");
@@ -2063,6 +2063,7 @@ internal sealed partial class SandboxStorageCoordinator
             // Discard any saved VM memory state since disk chain is branching.
             if (IsManagedPath(profile.SavedStateFilePath))
             {
+                await _runtime.EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
                 HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
                 await _configStore.UpdateSandboxAsync(
                     profile.Id,
@@ -2214,6 +2215,7 @@ internal sealed partial class SandboxStorageCoordinator
 
             if (IsManagedPath(profile.SavedStateFilePath))
             {
+                await _runtime.EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
                 HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
             }
 
@@ -2399,6 +2401,7 @@ internal sealed partial class SandboxStorageCoordinator
                         // replace active.vhdx with the merged VHDX, and refresh its parent locator.
                         if (IsManagedPath(profile.SavedStateFilePath))
                         {
+                            await _runtime.EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
                             HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
                             clearedSavedState = true;
                         }
@@ -2520,6 +2523,7 @@ internal sealed partial class SandboxStorageCoordinator
             // Clear any stale saved VM memory state before compacting the backing VHDX.
             if (IsManagedPath(profile.SavedStateFilePath))
             {
+                await _runtime.EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
                 HostEnvironmentService.TryDeleteSavedStateBestEffort(profile.SavedStateFilePath!, _logger);
                 profile = await _configStore.UpdateSandboxAsync(
                     profile.Id,
@@ -2686,11 +2690,9 @@ internal sealed partial class SandboxStorageCoordinator
 
         if (IsManagedPath(profile.ActiveVhdxPath))
         {
-            if (waitForExclusiveAccess && File.Exists(profile.ActiveVhdxPath))
+            if (waitForExclusiveAccess)
             {
-                await _runtime
-                    .WaitForExclusiveVhdxAccessAsync(profile.ActiveVhdxPath, profile.Name, cancellationToken)
-                    .ConfigureAwait(false);
+                await _runtime.EnsureSandboxDiskIsFreeAsync(profile, cancellationToken).ConfigureAwait(false);
             }
 
             _vhdxManager.DeleteEphemeralDisk(profile.ActiveVhdxPath);

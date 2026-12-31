@@ -126,6 +126,8 @@ typedef NTSTATUS(NTAPI* TestNtCreateKeyFn)(PHANDLE key, ACCESS_MASK access,
                                            PUNICODE_STRING class_name, ULONG options,
                                            PULONG disposition);
 
+typedef NTSTATUS(NTAPI* TestNtQueueApcThreadFn)(HANDLE thread, void* routine, void* argument1,
+                                                void* argument2, void* argument3);
 typedef NTSTATUS(NTAPI* TestNtOpenKeyFn)(PHANDLE key, ACCESS_MASK access,
                                          POBJECT_ATTRIBUTES object_attributes);
 
@@ -1569,6 +1571,30 @@ static int RunCreateEarly(const wchar_t* self_path, const wchar_t* report_path) 
   return result;
 }
 
+// Lets a new thread read a key before it runs any code of this program, so only Windows is on its
+// stack.
+static bool OpenKeyFromWindows(TestNtOpenKeyFn open_key, HKEY root, const wchar_t* name) {
+  const TestNtQueueApcThreadFn queue_apc = (TestNtQueueApcThreadFn)(void*)GetProcAddress(
+      GetModuleHandleW(L"ntdll.dll"), "NtQueueApcThread");
+  const LPTHREAD_START_ROUTINE exit_thread = (LPTHREAD_START_ROUTINE)(void*)GetProcAddress(
+      GetModuleHandleW(L"kernel32.dll"), "ExitThread");
+  const USHORT name_bytes = (USHORT)(wcslen(name) * sizeof(wchar_t));
+  UNICODE_STRING key_name = {name_bytes, name_bytes, (PWSTR)(ULONG_PTR)name};
+  OBJECT_ATTRIBUTES attributes;
+  InitializeObjectAttributes(&attributes, &key_name, OBJ_CASE_INSENSITIVE, root, NULL);
+  HANDLE key = NULL;
+  const HANDLE thread = CreateThread(NULL, 0u, exit_thread, NULL, CREATE_SUSPENDED, NULL);
+  if (thread == NULL) {
+    return false;
+  }
+  const bool queued = queue_apc(thread, (void*)open_key, &key, (void*)(ULONG_PTR)KEY_READ,
+                                &attributes) == 0;
+  const bool ended =
+      ResumeThread(thread) == 1u && WaitForSingleObject(thread, 10000u) == WAIT_OBJECT_0;
+  CloseHandle(thread);
+  return queued && ended;
+}
+
 static int RunKeyNames(const wchar_t* report_path) {
   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
   const TestNtCreateKeyFn create_key =
@@ -1631,6 +1657,11 @@ static int RunKeyNames(const wchar_t* report_path) {
   HANDLE key = NULL;
   if (open_key(&key, KEY_READ, &attributes) != kNameNotFound) {
     return 83;
+  }
+
+  if (!OpenKeyFromWindows(open_key, root, L"EventLog-SvSession") ||
+      !OpenKeyFromWindows(open_key, root, L"SvUnreported")) {
+    return 86;
   }
 
   // An ordinary string ends at its NUL, whatever follows it in the buffer.
