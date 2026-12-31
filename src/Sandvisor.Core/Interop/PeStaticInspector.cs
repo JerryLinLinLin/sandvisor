@@ -16,13 +16,27 @@ namespace Sandvisor.Core.Interop;
 /// <para>
 /// Enforces a 4 KB Step 0 fast path for unsigned PEs (zero bytes hashed), strict CVE-2013-3900 / SigFlip
 /// certificate padding inspection with a strict Google Omaha TLV validator, trailing overlay detection,
-/// bounded 64 MiB per-file / 256 MiB per-sandbox hashing budgets, and bounded version/marker profiling.
+/// bounded 64 MiB per-file / 256 MiB per-sandbox hashing budgets (512 MiB / 1 GiB for large main programs
+/// inspected by the guest worker), and bounded version/marker profiling.
 /// </para>
 /// </summary>
 public static class PeStaticInspector
 {
     public const long MaxFileHashBytes = 64L * 1024 * 1024;
     public const long DefaultSandboxHashBudgetBytes = 256L * 1024 * 1024;
+
+    /// <summary>
+    /// Per-file digest cap for the main executable of a tracked process. Desktop applications that bundle
+    /// their runtime routinely exceed <see cref="MaxFileHashBytes"/>, which stays the cap for everything else.
+    /// </summary>
+    public const long MaxMainProgramHashBytes = 512L * 1024 * 1024;
+
+    /// <summary>
+    /// Per-session budget reserved for main executables larger than <see cref="MaxFileHashBytes"/>,
+    /// accounted apart from <see cref="DefaultSandboxHashBudgetBytes"/>.
+    /// </summary>
+    public const long DefaultLargeProgramHashBudgetBytes = 1024L * 1024 * 1024;
+
     public const int MaxEmbeddedCertBlobBytes = 256 * 1024;
     public const int FastPathHeaderReadBytes = 4096;
     public const int MaxLightweightHintReadBytes = 64 * 1024;
@@ -148,13 +162,18 @@ public static class PeStaticInspector
 
     /// <summary>
     /// Inspects an already-open non-reparse pinned <see cref="SafeFileHandle"/> while debiting
-    /// <paramref name="sandboxRemainingBudgetBytes"/>.
+    /// <paramref name="sandboxRemainingBudgetBytes"/>. Images whose digest would cover more than
+    /// <paramref name="maxFileHashBytes"/> or the remaining budget are reported as
+    /// <see cref="PeStaticAnomalies.OversizedDigestSkipped"/> without hashing.
     /// </summary>
+    /// <exception cref="OperationCanceledException">Hashing was cancelled; bytes read so far are still debited.</exception>
     public static PeStaticInspectionResult InspectHandle(
         SafeFileHandle handle,
         ref long sandboxRemainingBudgetBytes,
         long? knownLength = null,
-        bool yieldEvery1MiB = false)
+        bool yieldEvery1MiB = false,
+        long maxFileHashBytes = MaxFileHashBytes,
+        CancellationToken cancellationToken = default)
     {
         if (handle is null || handle.IsInvalid || handle.IsClosed)
         {
@@ -167,7 +186,12 @@ public static class PeStaticInspector
                 ? knownLength.Value
                 : RandomAccess.GetLength(handle);
             using var stream = new RandomAccessHandleStream(handle, length);
-            return InspectStream(stream, ref sandboxRemainingBudgetBytes, yieldEvery1MiB);
+            return InspectStream(
+                stream,
+                ref sandboxRemainingBudgetBytes,
+                yieldEvery1MiB,
+                maxFileHashBytes,
+                cancellationToken);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
         {
@@ -191,7 +215,9 @@ public static class PeStaticInspector
     public static PeStaticInspectionResult InspectStream(
         Stream stream,
         ref long sandboxRemainingBudgetBytes,
-        bool yieldEvery1MiB = false)
+        bool yieldEvery1MiB = false,
+        long maxFileHashBytes = MaxFileHashBytes,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         if (!stream.CanRead || !stream.CanSeek)
@@ -351,10 +377,12 @@ public static class PeStaticInspector
                         sizeOfHeaders,
                         certStart,
                         fileLength,
+                        maxFileHashBytes,
                         ref sandboxRemainingBudgetBytes,
                         yieldEvery1MiB,
                         ref flags,
-                        out bytesHashed);
+                        out bytesHashed,
+                        cancellationToken);
                 }
 
                 return new PeStaticInspectionResult(
@@ -2236,10 +2264,12 @@ public static class PeStaticInspector
         long sizeOfHeaders,
         long certStart,
         long fileLength,
+        long maxFileHashBytes,
         ref long sandboxRemainingBudgetBytes,
         bool yieldEvery1MiB,
         ref PeStaticAnomalies flags,
-        out long totalBytesHashed)
+        out long totalBytesHashed,
+        CancellationToken cancellationToken)
     {
         totalBytesHashed = 0;
 
@@ -2286,7 +2316,7 @@ public static class PeStaticInspector
         long plannedTotal = plannedHeaderBytes + plannedSectionBytes + extraBytes;
 
         if (plannedTotal < 0
-            || plannedTotal > MaxFileHashBytes
+            || plannedTotal > maxFileHashBytes
             || plannedTotal > sandboxRemainingBudgetBytes)
         {
             flags |= PeStaticAnomalies.OversizedDigestSkipped;
@@ -2300,7 +2330,16 @@ public static class PeStaticInspector
         try
         {
             // 1. Header up to CheckSum (4 bytes excluded).
-            if (!HashRange(stream, sha256, 0, checkSumFieldOffset, buffer, yieldEvery1MiB, ref totalBytesHashed, ref bytesSinceYield))
+            if (!HashRange(
+                stream,
+                sha256,
+                0,
+                checkSumFieldOffset,
+                buffer,
+                yieldEvery1MiB,
+                ref totalBytesHashed,
+                ref bytesSinceYield,
+                cancellationToken))
             {
                 flags |= PeStaticAnomalies.InspectionReadFailed;
                 return null;
@@ -2315,7 +2354,8 @@ public static class PeStaticInspector
                 buffer,
                 yieldEvery1MiB,
                 ref totalBytesHashed,
-                ref bytesSinceYield))
+                ref bytesSinceYield,
+                cancellationToken))
             {
                 flags |= PeStaticAnomalies.InspectionReadFailed;
                 return null;
@@ -2330,7 +2370,8 @@ public static class PeStaticInspector
                 buffer,
                 yieldEvery1MiB,
                 ref totalBytesHashed,
-                ref bytesSinceYield))
+                ref bytesSinceYield,
+                cancellationToken))
             {
                 flags |= PeStaticAnomalies.InspectionReadFailed;
                 return null;
@@ -2347,7 +2388,8 @@ public static class PeStaticInspector
                     buffer,
                     yieldEvery1MiB,
                     ref totalBytesHashed,
-                    ref bytesSinceYield))
+                    ref bytesSinceYield,
+                    cancellationToken))
                 {
                     flags |= PeStaticAnomalies.InspectionReadFailed;
                     return null;
@@ -2365,20 +2407,22 @@ public static class PeStaticInspector
                     buffer,
                     yieldEvery1MiB,
                     ref totalBytesHashed,
-                    ref bytesSinceYield))
+                    ref bytesSinceYield,
+                    cancellationToken))
                 {
                     flags |= PeStaticAnomalies.InspectionReadFailed;
                     return null;
                 }
             }
 
-            sandboxRemainingBudgetBytes = Math.Max(0L, sandboxRemainingBudgetBytes - totalBytesHashed);
             Span<byte> digest = stackalloc byte[32];
             _ = sha256.GetHashAndReset(digest);
             return Convert.ToHexStringLower(digest);
         }
         finally
         {
+            // Debit on every exit: a file that vanishes or is truncated mid-hash has still cost the work.
+            sandboxRemainingBudgetBytes = Math.Max(0L, sandboxRemainingBudgetBytes - totalBytesHashed);
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }
@@ -2391,7 +2435,8 @@ public static class PeStaticInspector
         byte[] buffer,
         bool yieldEvery1MiB,
         ref long totalHashed,
-        ref long bytesSinceYield)
+        ref long bytesSinceYield,
+        CancellationToken cancellationToken)
     {
         if (length <= 0)
         {
@@ -2402,6 +2447,7 @@ public static class PeStaticInspector
         long remaining = length;
         while (remaining > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int toRead = (int)Math.Min(buffer.Length, remaining);
             int read = stream.Read(buffer, 0, toRead);
             if (read <= 0)

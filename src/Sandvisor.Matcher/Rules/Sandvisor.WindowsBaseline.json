@@ -80,7 +80,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"
@@ -115,7 +115,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|endsWith": "\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
@@ -127,8 +127,8 @@
     },
     {
       "id": "SV.Persist.Autostart.StartupScriptRename",
-      "title": "Script or executable renamed into a Windows Startup folder",
-      "description": "A process renamed a file into a Startup folder as a script or executable to evade create-only monitors.",
+      "title": "Program or shortcut renamed into a Windows Startup folder",
+      "description": "A program moved or renamed a file into a Startup folder, and the result is a program or a shortcut. Windows opens it when the user signs in.",
       "group": "SV.Persist.Autostart.HighRisk",
       "groupTitle": "High-risk logon and startup persistence",
       "severity": "suspicious",
@@ -162,7 +162,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "file.rename",
       "where": {
         "all": [
@@ -175,15 +175,9 @@
             "field": "extension",
             "op": "equals",
             "value": [
-              "bat",
-              "cmd",
               "exe",
-              "hta",
-              "js",
               "lnk",
-              "ps1",
-              "scr",
-              "vbs"
+              "scr"
             ]
           }
         ]
@@ -218,7 +212,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
@@ -254,7 +248,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Microsoft\\Active Setup\\Installed Components\\",
@@ -290,7 +284,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx"
@@ -3460,6 +3454,11 @@
           " -encodedcommand ",
           "frombase64string"
         ]
+      },
+      "except": {
+        "field": "commandLine",
+        "op": "regex",
+        "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
       }
     },
     {
@@ -3585,6 +3584,97 @@
               "-ep bypass",
               "-exec bypass",
               "-executionpolicy bypass"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": [
+              " -e ",
+              " -ec ",
+              " -enc ",
+              " -encodedcommand ",
+              "frombase64string"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s|:)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Exec.LolBin.PowerShellHiddenEncoded",
+      "title": "PowerShell started in a hidden window with an encoded command",
+      "description": "PowerShell was started with a hidden window and a command that is encoded, so neither the window nor the command can be read by the user.",
+      "group": "SV.Exec.LolBin.ScriptHost",
+      "groupTitle": "Suspicious script interpreter command lines",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1059.001",
+        "T1027.010",
+        "T1564.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.ps_hidden_encoded"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Automation scripts and enterprise logon scripts occasionally launch PowerShell, WScript, or CMD with non-interactive switches.",
+      "maliciousContext": "Encoded PowerShell, download cradles, hidden bypass invocations, user-Temp script execution, and headless conhost launches are core malware delivery techniques.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
+          },
+          {
+            "any": [
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": [
+                  " -e ",
+                  " -ec ",
+                  " -enc ",
+                  " -encodedcommand ",
+                  "frombase64string"
+                ]
+              },
+              {
+                "field": "commandLine",
+                "op": "regex",
+                "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s|:)"
+              }
             ]
           }
         ]
@@ -3896,6 +3986,11 @@
       "event": "script.observe",
       "where": {
         "all": [
+          {
+            "field": "contentTags",
+            "op": "contains",
+            "value": "download_cradle"
+          },
           {
             "field": "content",
             "op": "contains",
@@ -4896,7 +4991,7 @@
     {
       "id": "SV.Discovery.Burst.AccountGroupEnum",
       "title": "Local account, privilege, or administrator group enumeration",
-      "description": "A process executed whoami /priv, whoami /all, or net localgroup administrators to assess privilege level.",
+      "description": "A process ran whoami /priv, whoami /all, or net localgroup administrators to see which rights it has. Adding an account to a group is reported separately.",
       "group": "SV.Discovery.Burst.System",
       "groupTitle": "System, account, and network reconnaissance bursts",
       "severity": "suspicious",
@@ -4971,6 +5066,11 @@
             ]
           }
         ]
+      },
+      "except": {
+        "field": "commandLine",
+        "op": "regex",
+        "value": "/ad{1,2}(?:[\\s\"&|]|$)"
       }
     },
     {
@@ -5083,6 +5183,212 @@
       }
     },
     {
+      "id": "SV.Persist.LocalAccount.NetUserAdd",
+      "title": "net user created a local account",
+      "description": "The Windows net command was used to create a user account.",
+      "group": "SV.Persist.LocalAccount.Create",
+      "groupTitle": "Local user account created from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1136.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.net_user_account"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some installers create an account for their own service, and administrators create accounts for other people.",
+      "maliciousContext": "An attacker creates an account to get back in later, usually together with administrator rights or remote desktop access.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "net.exe",
+              "net1.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+/\\S+)*\\s+\"?users?\"?(?:\\s|$)"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "/ad{1,2}(?:[\\s\"&|]|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Persist.LocalAccount.PsUserAdd",
+      "title": "PowerShell created a local account",
+      "description": "PowerShell was started with a command that creates a local user account.",
+      "group": "SV.Persist.LocalAccount.Create",
+      "groupTitle": "Local user account created from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1136.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ps_user_account"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some installers create an account for their own service, and administrators create accounts for other people.",
+      "maliciousContext": "An attacker creates an account to get back in later, usually together with administrator rights or remote desktop access.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": "new-localuser"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Persist.LocalAccount.NetAdminAdd",
+      "title": "net localgroup added an account to a powerful group",
+      "description": "The Windows net command was used to add an account to Administrators or Remote Desktop Users.",
+      "group": "SV.Persist.LocalAccount.Admin",
+      "groupTitle": "Account given administrator or remote desktop access from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1098"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.net_admin_member"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators do this when they set up a computer. A normal application does not need it.",
+      "maliciousContext": "An attacker adds an account to these groups to keep full control of the computer or to sign in to it remotely.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "net.exe",
+              "net1.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+/\\S+)*\\s+\"?localgroup\"?\\s.*(?:administrat(?:ors|eurs|oren|orzy|orer|örer)|administradores|amministratori|администраторы|s-1-5-32-544|remote desktop users|s-1-5-32-555)"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "/ad{1,2}(?:[\\s\"&|]|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Persist.LocalAccount.PsAdminAdd",
+      "title": "PowerShell added an account to a powerful group",
+      "description": "PowerShell was started with a command that adds an account to Administrators or Remote Desktop Users.",
+      "group": "SV.Persist.LocalAccount.Admin",
+      "groupTitle": "Account given administrator or remote desktop access from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1098"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ps_admin_member"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators do this when they set up a computer. A normal application does not need it.",
+      "maliciousContext": "An attacker adds an account to these groups to keep full control of the computer or to sign in to it remotely.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "add-localgroupmember\\b.*(?:administrat(?:ors|eurs|oren|orzy|orer|örer)|administradores|amministratori|администраторы|s-1-5-32-544|remote desktop users|s-1-5-32-555)"
+          }
+        ]
+      }
+    },
+    {
       "id": "SV.Discovery.Wmi.VmAntiAnalysis",
       "title": "WMI virtualization and BIOS/hardware anti-analysis query",
       "description": "A non-utility process queried Win32_BIOS, Win32_ComputerSystem, Win32_DiskDrive, or MSAcpi_ThermalZoneTemperature to detect virtual machines.",
@@ -5141,6 +5447,7 @@
         "process": [
           "cpuz.exe",
           "hwinfo64.exe",
+          "systeminfo.exe",
           "wmiprvse.exe"
         ]
       }
@@ -5181,6 +5488,12 @@
         "wmiClass|contains": [
           "Win32_Process",
           "Win32_Service"
+        ]
+      },
+      "except": {
+        "process": [
+          "taskkill.exe",
+          "tasklist.exe"
         ]
       }
     },
@@ -6377,6 +6690,168 @@
       "count": 2,
       "withinSeconds": 60,
       "distinctBy": "value"
+    },
+    {
+      "id": "SV.Defense.Masquerade.WindowsName",
+      "title": "Program uses the name of a Windows program but runs from another folder",
+      "description": "A program named like a core Windows program, such as svchost.exe or lsass.exe, was started from outside the Windows folder.",
+      "group": "SV.Defense.Masquerade.Program",
+      "groupTitle": "Program disguised as something else",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1036.005"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.windows_name_elsewhere"
+        },
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.windows_name_elsewhere"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Windows keeps these programs in its own folders. A copy elsewhere is unusual, apart from test setups and a few portable tools.",
+      "maliciousContext": "Malware copies itself or PowerShell under the name of a Windows program, so it looks normal in a process list and avoids rules that check for PowerShell by name.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "csrss.exe",
+              "ctfmon.exe",
+              "dllhost.exe",
+              "dwm.exe",
+              "explorer.exe",
+              "fontdrvhost.exe",
+              "logonui.exe",
+              "lsass.exe",
+              "runtimebroker.exe",
+              "services.exe",
+              "sihost.exe",
+              "smss.exe",
+              "spoolsv.exe",
+              "svchost.exe",
+              "systeminfo.exe",
+              "taskhostw.exe",
+              "taskkill.exe",
+              "tasklist.exe",
+              "userinit.exe",
+              "wininit.exe",
+              "winlogon.exe"
+            ]
+          },
+          {
+            "field": "imagePath",
+            "op": "regex",
+            "value": "^(?:[a-z]:\\\\|\\\\\\\\[^\\\\?.])"
+          },
+          {
+            "any": [
+              {
+                "not": {
+                  "field": "imagePath",
+                  "op": "windowsPath",
+                  "value": "?:\\Windows\\**\\*"
+                }
+              },
+              {
+                "field": "imagePath",
+                "op": "windowsPath",
+                "value": [
+                  "?:\\Windows\\Tasks\\**\\*",
+                  "?:\\Windows\\Temp\\**\\*"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Defense.Masquerade.RenamedPowerShell",
+      "title": "Renamed PowerShell started with a hidden encoded command",
+      "description": "A program that is not named PowerShell was started with PowerShell switches for a hidden window and an encoded command.",
+      "group": "SV.Defense.Masquerade.Program",
+      "groupTitle": "Program disguised as something else",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1036.003",
+        "T1027.010"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 50,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.renamed_powershell"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Windows keeps these programs in its own folders. A copy elsewhere is unusual, apart from test setups and a few portable tools.",
+      "maliciousContext": "Malware copies itself or PowerShell under the name of a Windows program, so it looks normal in a process list and avoids rules that check for PowerShell by name.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s+|:)[\"']?[a-z0-9+/=]{16}"
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": [
+              "powershell",
+              "pwsh"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "SV.Observe.Persist.RunKeyWrite",

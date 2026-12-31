@@ -149,6 +149,7 @@ internal sealed partial class SandboxTelemetryDatabase : IDisposable
     private const string MetaKeyIsUsingOfflineBaseline = "is_using_offline_baseline";
     private const string MetaKeyDecisionCallBudget = "decision_call_budget";
     private const string MetaKeyDetectionStateExtPrefix = "detection_state_ext:";
+    private const string MetaKeyProcessTrustState = "process_trust_state";
     private const string MetaKeyLifecycleMode = "lifecycle_mode";
     private const string MetaKeyIsArchived = "is_archived";
     private const string MetaKeyArchivedAtUtc = "archived_at_utc";

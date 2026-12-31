@@ -468,76 +468,31 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
         DisposeCancellationSourceBestEffort(previousGraceCts);
     }
 
-    public void AttachGuiLaunchedProcessToBusinessJob(int processId, string? targetPath)
+    /// <summary>
+    /// Attaches a program that was started for GUI automation. With <paramref name="processIsSuspended"/> it is
+    /// hooked before this method returns, so that its first actions are seen once the caller resumes it.
+    /// </summary>
+    public void AttachGuiLaunchedProcessToBusinessJob(int processId, string? targetPath, bool processIsSuspended)
     {
         if (processId <= 4 || processId == Environment.ProcessId)
         {
             return;
         }
 
-        if (!string.IsNullOrWhiteSpace(targetPath))
+        if (!AttachToJobTracker(processId, targetPath, gracePeriod: null, processIsSuspended, out _, out _))
         {
-            _telemetryCollector.AddWatchedLaunchPaths([targetPath]);
+            return;
         }
 
-        ProcessTreeJobTracker? retiredTracker = null;
-        CancellationTokenSource? previousMonitorCts = null;
-        CancellationTokenSource? previousGraceCts = null;
-
+        // The launcher of a RAIL program resumes it when this takes too long. Here the caller is in this process.
+        Task injection = Task.Run(() => _apiHookManager.InjectSuspendedProcessOrAttachLate(processId));
         try
         {
-            lock (_processLock)
-            {
-                if (_jobTracker is not null && _processTreeExited && _jobTracker.GetActiveProcessCount() == 0)
-                {
-                    retiredTracker = _jobTracker;
-                    _jobTracker = null;
-                }
-
-                _jobTracker ??= CreateAndWireJobTrackerLocked();
-                ProcessTreeJobTracker tracker = _jobTracker;
-
-                try
-                {
-                    tracker.AssignProcess(processId);
-                }
-                catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorAccessDenied
-                    && GuestTokenHelpers.TryEnablePrivilege(SeDebugPrivilegeName))
-                {
-                    tracker.AssignProcess(processId);
-                }
-
-                if (IsExplorerOrDirectoryTarget(targetPath, processId))
-                {
-                    _telemetryCollector.RegisterExplorerProcess(processId);
-                }
-                else if (ShouldTrackRailProcessAsRoot(targetPath, processId))
-                {
-                    ResolveTelemetryLaunchMetadata(
-                        explicitExecutablePath: null,
-                        targetPath,
-                        rawArguments: null,
-                        out string? rootImagePath,
-                        out string? rootCommandLine);
-                    _telemetryCollector.RegisterTrackedRootProcess(processId, rootImagePath, rootCommandLine);
-                }
-
-                _telemetryCollector.ReconcileJobTrackedProcesses(tracker.GetActiveProcessIds());
-                _hasLaunchedProcess = true;
-                _processTreeExited = false;
-                previousGraceCts = CancelExitGraceLocked();
-                previousMonitorCts = EnsureJobTrackerMonitorStartedLocked(tracker, _latestJobGracePeriod);
-            }
+            _ = injection.Wait(RailProcessLauncher.s_suspendedHookAckTimeout);
         }
-        finally
+        catch (AggregateException)
         {
-            DisposeCancellationSourceBestEffort(previousMonitorCts);
-            DisposeCancellationSourceBestEffort(previousGraceCts);
-            if (retiredTracker is not null)
-            {
-                retiredTracker.ProcessAdded -= OnJobTrackerProcessAdded;
-                retiredTracker.Dispose();
-            }
+            // Fail-Open: API hook injection errors MUST NEVER keep the program from starting.
         }
     }
 
@@ -1268,7 +1223,7 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
 
         if (suspendedPidToInject > 0)
         {
-            _ = _apiHookManager.TryInjectSuspendedProcessByPid(suspendedPidToInject);
+            _apiHookManager.InjectSuspendedProcessOrAttachLate(suspendedPidToInject);
         }
 
         if (_logger is not null)
@@ -1327,6 +1282,56 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 ErrorMessage: "Target process user SID does not match the interactive RAIL caller.");
         }
 
+        bool shouldInjectSuspended;
+        int totalActive;
+        int session0Active;
+        try
+        {
+            shouldInjectSuspended = AttachToJobTracker(
+                processId,
+                targetPath,
+                gracePeriod,
+                processIsSuspended,
+                out totalActive,
+                out session0Active);
+        }
+        catch (Win32Exception ex)
+        {
+            return new RailTrackerAck(Success: false, ErrorMessage: ex.Message);
+        }
+        catch (ObjectDisposedException ex)
+        {
+            return new RailTrackerAck(Success: false, ErrorMessage: ex.Message);
+        }
+
+        if (shouldInjectSuspended)
+        {
+            _apiHookManager.InjectSuspendedProcessOrAttachLate(processId);
+        }
+
+        if (_logger is not null)
+        {
+            GuestControlServerLog.ElevatedProcessAttached(_logger, sessionId, processId, totalActive);
+        }
+
+        return new RailTrackerAck(
+            Success: true,
+            Session0ActiveProcessCount: session0Active,
+            AutomationKeepAlive: _hasActiveGuiLease());
+    }
+
+    /// <summary>
+    /// Adds a process to the job of the sandbox's programs and registers it for telemetry. Returns
+    /// <see langword="true"/> when it is suspended and has to be hooked before it is resumed.
+    /// </summary>
+    private bool AttachToJobTracker(
+        int processId,
+        string? targetPath,
+        TimeSpan? gracePeriod,
+        bool processIsSuspended,
+        out int totalActive,
+        out int session0Active)
+    {
         if (!string.IsNullOrWhiteSpace(targetPath))
         {
             _telemetryCollector.AddWatchedLaunchPaths([targetPath]);
@@ -1336,8 +1341,6 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
         CancellationTokenSource? previousMonitorCts = null;
         CancellationTokenSource? previousGraceCts = null;
         bool shouldInjectSuspended = false;
-        int totalActive;
-        int session0Active;
 
         try
         {
@@ -1432,19 +1435,13 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
                 _processTreeExited = false;
 
                 previousGraceCts = CancelExitGraceLocked();
-                previousMonitorCts = EnsureJobTrackerMonitorStartedLocked(tracker, gracePeriod);
+                previousMonitorCts = EnsureJobTrackerMonitorStartedLocked(
+                    tracker,
+                    gracePeriod ?? _latestJobGracePeriod);
 
                 session0Active = tracker.GetActiveProcessCount();
                 totalActive = ComputeTotalActiveProcessesLocked();
             }
-        }
-        catch (Win32Exception ex)
-        {
-            return new RailTrackerAck(Success: false, ErrorMessage: ex.Message);
-        }
-        catch (ObjectDisposedException ex)
-        {
-            return new RailTrackerAck(Success: false, ErrorMessage: ex.Message);
         }
         finally
         {
@@ -1457,20 +1454,7 @@ internal sealed class GuestProcessLifecycleCoordinator : IAsyncDisposable
             }
         }
 
-        if (shouldInjectSuspended)
-        {
-            _ = _apiHookManager.TryInjectSuspendedProcessByPid(processId);
-        }
-
-        if (_logger is not null)
-        {
-            GuestControlServerLog.ElevatedProcessAttached(_logger, sessionId, processId, totalActive);
-        }
-
-        return new RailTrackerAck(
-            Success: true,
-            Session0ActiveProcessCount: session0Active,
-            AutomationKeepAlive: _hasActiveGuiLease());
+        return shouldInjectSuspended;
     }
 
     private ProcessTreeJobTracker CreateAndWireJobTrackerLocked()

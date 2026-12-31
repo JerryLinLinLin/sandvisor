@@ -2028,6 +2028,13 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.NotNull(liveChild);
 
             collector.RegisterTrackedRootProcess(liveChild.Id, cmdPath, "\"cmd.exe\" /q /k");
+
+            // Not while the sandbox is about to hibernate: the guest keeps the event for the time after the resume.
+            session.State = SandboxInstanceState.Draining;
+            await coordinator.PollRunningSessionAsync(session, ct);
+            Assert.False(File.Exists(dbPath));
+
+            session.State = SandboxInstanceState.Running;
             await coordinator.PollRunningSessionAsync(session, ct);
 
             Assert.True(File.Exists(dbPath));

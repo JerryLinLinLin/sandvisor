@@ -3,9 +3,11 @@ using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Sandvisor.Core.Detection;
@@ -17,6 +19,7 @@ using Sandvisor.Core.Protocols;
 using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
+using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Detection;
@@ -498,7 +501,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 RegistryDropped: 1,
                 NetworkDropped: 3,
                 ApiDropped: 5,
-                SignalDropped: 0),
+                SignalDropped: 0,
+                ApiShed: 7_000),
             ProcessCpuDeltas:
             [
                 new TelemetryProcessCpuDelta(
@@ -539,6 +543,16 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal(1, decodedSve2.Batch.CategoryDropDelta.RegistryDropped);
         Assert.Equal(3, decodedSve2.Batch.CategoryDropDelta.NetworkDropped);
         Assert.Equal(5, decodedSve2.Batch.CategoryDropDelta.ApiDropped);
+        Assert.Equal(7_000, decodedSve2.Batch.CategoryDropDelta.ApiShed);
+
+        // Guests from before ApiShed existed send six counters. Nothing was declined as far as they can tell.
+        TelemetryStreamFrame sixCounterFrame = TelemetryStreamProtocol.DecodePayload(
+            TelemetryStreamFrameKind.Batch,
+            RemoveLastDropCounter(sve2RawBytes, lastCounter: 7_000));
+        Assert.NotNull(sixCounterFrame.Batch?.CategoryDropDelta);
+        Assert.Equal(5, sixCounterFrame.Batch.CategoryDropDelta.ApiDropped);
+        Assert.Equal(0, sixCounterFrame.Batch.CategoryDropDelta.ApiShed);
+        Assert.Equal(2205, Assert.Single(sixCounterFrame.Batch.ProcessCpuDeltas!).ProcessId);
 
         TelemetryProcessCpuDelta cpu = Assert.Single(decodedSve2.Batch.ProcessCpuDeltas!);
         Assert.Equal(2205, cpu.ProcessId);
@@ -857,10 +871,10 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. All 6 embedded v4 rule packs load & validate cleanly with zero cross-pack collisions (552 total rules).
+        // 1. All 6 embedded v4 rule packs load & validate cleanly with zero cross-pack collisions (606 total rules).
         BuiltInRulePackRegistry.ValidateAll();
         Assert.Equal(6, BuiltInRulePackRegistry.AllDescriptors.Count);
-        Assert.Equal(552, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
+        Assert.Equal(606, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
         Assert.True(BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.Count) >= 500);
 
         // 2. Sliding-ring FileRateState resists sleep-past-origin and recovers post-gap!
@@ -2664,6 +2678,8 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 new TelemetryProcessRecord(201, 200, "cmd.exe", @"C:\Windows\System32\cmd.exe", "cmd.exe /c helper.exe", t0.AddMilliseconds(20), IsAlive: true, IsTrackedRoot: false, ProcessStartKey: 2001ul, ParentProcessStartKey: 2000ul),
                 new TelemetryProcessRecord(202, 201, "helper.exe", @"C:\Temp\helper.exe", "helper.exe", t0.AddMilliseconds(30), IsAlive: true, IsTrackedRoot: false, ProcessStartKey: 2002ul, ParentProcessStartKey: 2001ul),
                 new TelemetryProcessRecord(777, 4, "lsass.exe", @"C:\Windows\System32\lsass.exe", "lsass.exe", t0.AddMilliseconds(40), IsAlive: true, IsTrackedRoot: false, ProcessStartKey: 7770ul),
+                new TelemetryProcessRecord(300, 4, "explorer.exe", @"C:\Windows\Temp\explorer.exe", "explorer.exe", t0.AddMilliseconds(41), IsAlive: true, IsTrackedRoot: false, ProcessStartKey: 3000ul),
+                new TelemetryProcessRecord(301, 300, "stage2.exe", @"C:\Temp\stage2.exe", "stage2.exe", t0.AddMilliseconds(42), IsAlive: true, IsTrackedRoot: false, ProcessStartKey: 3001ul, ParentProcessStartKey: 3000ul),
             ],
             Files:
             [
@@ -2690,6 +2706,12 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         ProcessTreeResolution helperTree = adapter.ResolveTreeGroup(202, 2002ul, EventTrustLevel.GuestReported);
         Assert.Equal(payloadTree.ExecutionTreeGroup, cmdTree.ExecutionTreeGroup);
         Assert.Equal(payloadTree.ExecutionTreeGroup, helperTree.ExecutionTreeGroup);
+
+        // The real shell starts a new tree for each program. A copy of its name in a writable folder does not.
+        Assert.NotEqual(adapter.ResolveTreeGroup(100, 1000ul, EventTrustLevel.GuestReported).ExecutionTreeGroup, payloadTree.ExecutionTreeGroup);
+        Assert.Equal(
+            adapter.ResolveTreeGroup(300, 3000ul, EventTrustLevel.GuestReported).ExecutionTreeGroup,
+            adapter.ResolveTreeGroup(301, 3001ul, EventTrustLevel.GuestReported).ExecutionTreeGroup);
 
         OpenEvent fileWriteEv = Assert.Single(adapted, static e => e.Event == "file.write");
         Assert.Equal("0", fileWriteEv.Fields["sizeBytes"]);
@@ -3815,6 +3837,1326 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal(dropperTree.ExecutionTreeGroup, stage2Tree.ExecutionTreeGroup);
     }
 
+    // =========================================================================
+    // API record shedding: what the guest declines under load, and what counts as loss
+    // =========================================================================
+
+    private const int ShedTestPid = 52_001;
+    private const int ShedTestChildPid = 52_002;
+    private const int ShedTestLsassPid = 700;
+    private const int ShedTestAgentPid = 704;
+    private const ulong ShedTestStartKey = 520_010ul;
+
+    private static readonly DateTimeOffset s_shedTestTime = new(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
+
+    private static readonly ApiEventShedPolicy.KnownProcesses s_shedTestProcesses = new(
+        new Dictionary<int, string?>
+        {
+            [ShedTestLsassPid] = "lsass.exe",
+            [ShedTestAgentPid] = "agent.exe",
+            [ShedTestPid] = "tool.exe",
+            [ShedTestChildPid] = "child.exe",
+        },
+        static processId => processId == ShedTestAgentPid);
+
+    // Calls the guest never declines that give a rule its evidence although the rule does not name them.
+    private static readonly string[] s_unlistedEvidenceApis =
+    [
+        "CredEnumerateW", "CredReadW", "CredReadDomainCredentialsW", "VaultEnumerateItems", "VaultGetItem",
+    ];
+
+    [Fact]
+    public void GuestDeclinesOnlyApiRecordsThatNoBuiltInRuleOrHostCorrelationCanUse()
+    {
+        // 1. Text pass over the rule sources: every value that a rule compares must make the guest keep the record.
+        var knownArguments = new HashSet<string>(ApiEventShedPolicy.ListedApis.Select(PlainArguments), StringComparer.Ordinal);
+        foreach (RulePackDescriptor pack in BuiltInRulePackRegistry.AllDescriptors)
+        {
+            using JsonDocument document = JsonDocument.Parse(BuiltInRulePackRegistry.GetRawUtf8(pack.PackId));
+            var lists = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            if (document.RootElement.TryGetProperty("lists", out JsonElement listsElement))
+            {
+                foreach (JsonProperty list in listsElement.EnumerateObject())
+                {
+                    lists[list.Name] = ReadStrings(list.Value);
+                }
+            }
+
+            foreach (JsonElement rule in document.RootElement.GetProperty("rules").EnumerateArray())
+            {
+                string ruleId = rule.GetProperty("id").GetString()!;
+                foreach (JsonElement predicate in EnumerateApiCallPredicates(rule))
+                {
+                    var terms = new List<(string Field, string[] Values, bool Negated)>();
+                    CollectTerms(predicate, lists, negated: false, terms);
+                    AssertRulePredicateIsServed(ruleId, terms);
+                }
+            }
+        }
+
+        // 2. Compiled pass: every listed call gets the plain arguments of all calls and every sample of the first
+        //    pass. A declined record goes through the real host adapter and must not match any predicate.
+        List<OpenExpression> predicates = CompiledApiCallPredicates();
+        Assert.True(predicates.Count > 90, $"Expected the API predicates of all packs but found {predicates.Count}.");
+        foreach (string api in ApiEventShedPolicy.ListedApis)
+        {
+            foreach (string arguments in knownArguments)
+            {
+                for (uint tier = 0u; tier <= 1u; tier++)
+                {
+                    foreach (string status in (string[])["0x00000000", AccessDenied])
+                    {
+                        TelemetryApiEvent record = ShedTestApiRecord(api, arguments, tier, status);
+                        if (!ApiEventShedPolicy.MayDecline(record, s_shedTestProcesses))
+                        {
+                            continue;
+                        }
+
+                        OpenEvent adapted = AdaptShedTestRecord(record);
+                        Assert.False(
+                            predicates.Any(predicate => predicate.Match(adapted) == true),
+                            $"The guest declines {api} ({arguments}, {status}) from caller tier {tier}, but a rule matches it.");
+                    }
+                }
+            }
+        }
+
+        // 3. The host pairs remote writes with remote starts for every caller, without a rule.
+        string[] pairedApis =
+        [
+            "NtWriteVirtualMemory", "WriteProcessMemory", "NtMapViewOfSection", "NtMapViewOfSectionEx",
+            "CreateRemoteThread", "CreateRemoteThreadEx", "NtCreateThreadEx", "NtQueueApcThread", "NtQueueApcThreadEx",
+            "NtQueueApcThreadEx2", "NtSetContextThread", "RtlWow64SetThreadContext",
+        ];
+        foreach (string api in pairedApis)
+        {
+            for (uint tier = 0u; tier <= 1u; tier++)
+            {
+                AssertKept(api, $"target=pid={ShedTestChildPid} (0x608), protect=PAGE_EXECUTE_READ", tier, "host injection pairing");
+            }
+        }
+
+        // 4. Unreadable arguments, unbacked callers, evidence flags and unknown calls prove nothing.
+        TelemetryApiEvent plain = ShedTestApiRecord("NtOpenKeyEx", PlainArguments("NtOpenKeyEx"), 1u);
+        Assert.True(ApiEventShedPolicy.MayDecline(plain, s_shedTestProcesses));
+        Assert.False(ApiEventShedPolicy.MayDecline(plain with { ArgumentsSummary = null }, s_shedTestProcesses));
+        Assert.False(ApiEventShedPolicy.MayDecline(plain with { CallerTrustTier = 2u }, s_shedTestProcesses));
+        Assert.False(ApiEventShedPolicy.MayDecline(plain with { Flags = HookAbiConstants.EventFlagRootDeviceProbe }, s_shedTestProcesses));
+        Assert.False(ApiEventShedPolicy.MayDecline(plain with { ApiName = "FutureHookedCall" }, s_shedTestProcesses));
+        TelemetryApiEvent unknownTarget = ShedTestApiRecord("NtReadVirtualMemory", "target=pid=9999 (0x237C), size=8 B", 0u);
+        Assert.False(ApiEventShedPolicy.MayDecline(unknownTarget, s_shedTestProcesses));
+        foreach (string report in (string[])["HookDegraded", "UnhookIntegrityViolation"])
+        {
+            Assert.False(ApiEventShedPolicy.MayDecline(plain with { ApiName = report }, s_shedTestProcesses));
+        }
+
+        // A refused open matters if its target may be LSASS. The guest knows the names of running processes, and
+        // an open that failed because there is no such process has no target.
+        (int Target, string Status, bool MayDecline)[] refusedOpens =
+        [
+            (ShedTestChildPid, AccessDenied, true),
+            (ShedTestLsassPid, AccessDenied, false),
+            (9_999, AccessDenied, false),
+            (9_999, "0xC000000B", true),
+        ];
+        foreach ((int target, string status, bool mayDecline) in refusedOpens)
+        {
+            TelemetryApiEvent open = ShedTestApiRecord("NtOpenProcess", OpenProcessArguments(target), 1u, status);
+            Assert.Equal(mayDecline, ApiEventShedPolicy.MayDecline(open, s_shedTestProcesses));
+        }
+
+        // 5. Handle copies: only zero-access copies out of an ordinary process are free of evidence. A copy
+        //    whose source is the caller itself is the only record of a zero-access handle raised to real rights.
+        for (uint tier = 0u; tier <= 1u; tier++)
+        {
+            string plainCopy = PlainArguments("NtDuplicateObject");
+            Assert.True(ApiEventShedPolicy.MayDecline(ShedTestApiRecord("NtDuplicateObject", plainCopy, tier), s_shedTestProcesses));
+            Assert.True(ApiEventShedPolicy.MayDecline(ShedTestApiRecord("NtDuplicateObject", $"{plainCopy}, repeat=1024", tier), s_shedTestProcesses));
+            (int Source, int Destination, string Access, string Options)[] evidence =
+            [
+                (ShedTestPid, ShedTestPid, "0x1F0003", "0x0"),
+                (ShedTestPid, ShedTestPid, "0x0", "0x0"),
+                (ShedTestChildPid, ShedTestPid, "0x40", "0x0"),
+                (ShedTestChildPid, ShedTestPid, "0x0", "0x2"),
+                (ShedTestChildPid, ShedTestChildPid, "0x0", "0x0"),
+                (ShedTestLsassPid, ShedTestPid, "0x0", "0x0"),
+                (ShedTestAgentPid, ShedTestPid, "0x0", "0x0"),
+                (ShedTestAgentPid, ShedTestPid, "0x40", "0x0"),
+                (ShedTestAgentPid, ShedTestPid, "0x0", "0x2"),
+                (9_999, ShedTestPid, "0x0", "0x0"),
+            ];
+            foreach ((int source, int destination, string access, string options) in evidence)
+            {
+                AssertKept(
+                    "NtDuplicateObject",
+                    $"src=pid={source} (0x195C), srcHandle=0x4DC, dst=pid={destination} (0xFFFFFFFFFFFFFFFF), access={access}, options={options}, repeat=3",
+                    tier,
+                    "handle tamper detection");
+            }
+
+            AssertKept("NtDuplicateObject", "src=0x1D7C, srcHandle=0x4DC, dst=pid=52001 (0xFFFFFFFFFFFFFFFF), access=0x0, options=0x0", tier, "handle tamper detection");
+            AssertKept("NtDuplicateObject", $"src=pid={ShedTestAgentPid} (0x195C), srcHandle=0xFFFFFFFFFFFFFFFF, dst=pid={ShedTestPid} (0xFFFFFFFFFFFFFFFF), access=0x0, options=0x0", tier, "handle tamper detection");
+            AssertKept("NtDuplicateObject", $"src=pid={ShedTestPid} (0xFFFFFFFFFFFFFFFF), srcHandle=0x4DC, dst=pid={ShedTestPid} (0xFFFFFFFFFFFFFFFF), access=0x1F0003, options=0x1, raises=1", tier, "handle tamper detection");
+            AssertKept("NtOpenProcess", $"targetPid={ShedTestAgentPid}, access=PROCESS_VM_READ", tier, "agent tamper detection");
+        }
+
+        void AssertRulePredicateIsServed(string ruleId, List<(string Field, string[] Values, bool Negated)> terms)
+        {
+            string[] namedApis = [.. terms.Where(static term => term is { Field: "api", Negated: false }).SelectMany(static term => term.Values)];
+            bool namesNoApi = namedApis.Length == 0;
+            string[]? trust = terms.Where(static term => term is { Field: "trust", Negated: false }).Select(static term => term.Values).FirstOrDefault();
+            (string Field, string[] Values, bool Negated)[] evidence =
+                [.. terms.Where(static term => !term.Negated && term.Field is not ("api" or "trust" or "outcome" or "process" or "category"))];
+            var unproven = new HashSet<(string Field, string Value)>(
+                namesNoApi ? evidence.SelectMany(static term => term.Values.Select(value => (term.Field, value))) : []);
+            Assert.True(!namesNoApi || unproven.Count > 0, $"{ruleId} matches API records without naming a call or a value.");
+            foreach (string api in namesNoApi ? [.. ApiEventShedPolicy.ListedApis, .. s_unlistedEvidenceApis] : namedApis)
+            {
+                for (uint tier = 0u; tier <= 1u; tier++)
+                {
+                    if ((trust is not null && !trust.Contains(tier == 0u ? "system" : "app"))
+                        || (!namesNoApi && !ApiEventShedPolicy.MayDecline(ShedTestApiRecord(api, PlainArguments(api), tier), s_shedTestProcesses)))
+                    {
+                        continue;
+                    }
+
+                    Assert.True(evidence.Length > 0, $"{ruleId} uses {api} from caller tier {tier}, but the guest declines it.");
+                    foreach ((string field, string[] values, _) in evidence)
+                    {
+                        foreach (string value in values)
+                        {
+                            string? arguments = EvidenceArguments(api, field, value);
+                            if (arguments is null && namesNoApi)
+                            {
+                                continue;
+                            }
+
+                            Assert.True(
+                                arguments is not null,
+                                $"{ruleId} compares {field} '{value}' of {api}, but the guest may decline that call. Keep it in ApiEventShedPolicy.");
+                            knownArguments.Add(arguments);
+                            unproven.Remove((field, value));
+                            string status = value.Contains("_denied", StringComparison.Ordinal) ? AccessDenied : "0x00000000";
+                            TelemetryApiEvent record = AssertKept(api, arguments, tier, ruleId, status);
+                            OpenEvent host = AdaptShedTestRecord(record, afterOtherOpens: value.EndsWith("_scan", StringComparison.Ordinal));
+                            string adapted = Assert.Contains(field, host.Fields);
+                            Assert.True(
+                                field == "path" || string.Equals(adapted, value, StringComparison.OrdinalIgnoreCase),
+                                $"The sample for {ruleId} shows {field} '{adapted}' instead of '{value}'.");
+                        }
+                    }
+                }
+            }
+
+            Assert.True(
+                unproven.Count == 0,
+                $"{ruleId} names no call, and no sample shows which call carries {string.Join(", ", unproven)}. Add one to EvidenceArguments.");
+        }
+
+        static TelemetryApiEvent AssertKept(string api, string arguments, uint tier, string consumer, string status = "0x00000000")
+        {
+            TelemetryApiEvent record = ShedTestApiRecord(api, arguments, tier, status);
+            Assert.False(
+                ApiEventShedPolicy.MayDecline(record, s_shedTestProcesses),
+                $"The guest declines {api} ({arguments}) from caller tier {tier}, but {consumer} needs it.");
+            return record;
+        }
+    }
+
+    [Fact]
+    public void GuestKeepsAttackCallsThatFollowAFloodOfCheapCalls()
+    {
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.AdjustStreamBackpressureCount(1);
+
+        const int FloodCalls = 30_000;
+        for (int i = 0; i < FloodCalls; i++)
+        {
+            collector.RecordApiEvent((i % 3) switch
+            {
+                0 => ShedTestApiRecord("NtOpenKeyEx", $@"Software\Vendor\Product{i}", 1u),
+                1 => ShedTestApiRecord("NtCreateFile", $@"path=\??\C:\Users\admin\AppData\Local\Temp\cache{i}.tmp, access=GENERIC_WRITE", 0u),
+                _ => ShedTestApiRecord("RegSetValueExW", $"value=State{i}", 1u),
+            });
+        }
+
+        const string RaisedHandle = "src=pid=52001 (0xFFFFFFFFFFFFFFFF), srcHandle=0x2A0, dst=pid=52001 (0xFFFFFFFFFFFFFFFF), access=0x1F0003, options=0x0";
+        collector.RecordApiEvent(ShedTestApiRecord("NtDuplicateObject", RaisedHandle, 1u));
+
+        collector.RecordApiEvent(ShedTestApiRecord("MiniDumpWriteDump", $"targetPid={ShedTestLsassPid}, dumpType=0x2, fileHandle=0x2C4", 1u) with { Category = "ComWmi", ReturnStatus = "0x1" });
+        collector.RecordApiEvent(ShedTestApiRecord("NetUserAdd", "user=support2, server=, level=1", 1u) with { Category = "ComWmi" });
+
+        GuestTelemetryBatch drained = collector.DrainOrGetSince(afterSequence: 0);
+        Assert.NotNull(drained.ApiEvents);
+        Assert.Equal(["NtDuplicateObject", "MiniDumpWriteDump", "NetUserAdd"], drained.ApiEvents.Select(static item => item.ApiName));
+        Assert.Equal(new TelemetryCategoryDropDelta(ApiShed: FloodCalls), drained.CategoryDropDelta);
+
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        DetectionBatchOutput output = pipeline.EvaluateGuestBatch(drained with { Processes = ShedTestProcesses() });
+        Assert.Contains(output.Findings, static finding => finding.RuleId == "SV.Hook.Creds.LsassMemoryAccess");
+        Assert.Contains(output.Findings, static finding => finding.RuleId == "SV.Hook.PrivEsc.NetUserAdminAdd");
+        Assert.False(output.HasCoverageGap);
+        Assert.Null(output.CoverageGapReason);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RefusedLsassOpenKeepsItsMeaningUnderLoad(bool listsEveryProcess)
+    {
+        const uint ReadAndQuery = 0x0410u;
+        const uint Refused = 0xC0000022u;
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        int[] running = StartShedTestServices(collector);
+        using HookRingConsumer consumer = HookedProcessSimulator.CreateConsumer(collector, Path.Combine(_tempRoot, $"hook-{Guid.NewGuid():N}"));
+        using var hook = new HookedProcessSimulator(consumer, ShedTestPid, processStartKey: ShedTestStartKey);
+
+        collector.AdjustStreamBackpressureCount(1);
+        foreach (int processId in listsEveryProcess ? running : [])
+        {
+            hook.OpenProcess(s_shedTestTime, processId, ReadAndQuery);
+        }
+
+        hook.OpenProcess(s_shedTestTime, ShedTestLsassPid, ReadAndQuery, Refused);
+        hook.WaitUntilRead();
+        GuestTelemetryBatch drained = collector.DrainOrGetSince(afterSequence: 0);
+        Assert.InRange(drained.ApiEvents!.Count, 1, 20);
+
+        using var clients = new ModelProtocolClients();
+        DetectionBatchOutput output = CreateShedTestPipeline(clients).EvaluateGuestBatch(drained with { Processes = ShedTestProcesses() });
+        string[] fired = [.. output.Findings.Select(static finding => finding.RuleId).Where(static id => id.StartsWith("SV.Creds.Lsass.", StringComparison.Ordinal))];
+        Assert.Equal([listsEveryProcess ? "SV.Creds.Lsass.ListedByHook" : "SV.Creds.Lsass.HookReadDenied"], fired);
+        Assert.Null(ReportedGap(output));
+    }
+
+    [Fact]
+    public void OpeningEveryProcessDoesNotFillTheQueue()
+    {
+        const int Passes = 100;
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        int[] running = StartShedTestServices(collector);
+        collector.AdjustStreamBackpressureCount(1);
+        for (int pass = 0; pass < Passes; pass++)
+        {
+            Open(ShedTestLsassPid, AccessDenied);
+            foreach (int processId in running)
+            {
+                Open(processId, pass % 2 == 0 ? "0x00000000" : AccessDenied);
+            }
+        }
+
+        // Trying every process ID that could exist adds nothing.
+        for (int processId = 100_000; processId < 180_000; processId += 4)
+        {
+            Open(processId, "0xC000000B");
+        }
+
+        GuestTelemetryBatch drained = collector.DrainOrGetSince(afterSequence: 0);
+        Assert.InRange(drained.ApiEvents!.Count, Passes, 2 * Passes);
+        Assert.Equal(0, drained.CategoryDropDelta!.ApiDropped);
+
+        void Open(int processId, string status) => collector.RecordApiEvent(
+            ShedTestApiRecord("NtOpenProcess", OpenProcessArguments(processId), 1u, status) with { TargetProcessId = processId });
+    }
+
+    private static int[] StartShedTestServices(KernelTelemetryCollector collector)
+    {
+        int[] services = [.. Enumerable.Range(1, 200).Select(static i => 60_000 + (i * 4))];
+        collector.RecordProcessStart(ShedTestLsassPid, 600, @"C:\Windows\System32\lsass.exe");
+        foreach (int processId in services)
+        {
+            collector.RecordProcessStart(processId, 600, @"C:\Program Files\App\service.exe");
+        }
+
+        return services;
+    }
+
+    [Theory]
+    [InlineData("""{ "api": "WbemExecQuery" }""", "api.call", true)]
+    [InlineData("""{ "process": "custom_probe.exe" }""", "process.start", false)]
+    public void DeclinedApiRecordsAreACoverageGapOnlyForImportedRulesThatReadApiCalls(string where, string eventName, bool expectGap)
+    {
+        string packFile = Path.Combine(_tempRoot, $"declined-{Guid.NewGuid():N}.json");
+        File.WriteAllText(
+            packFile,
+            $$"""
+            {
+              "version": 2,
+              "rules": [
+                {
+                  "id": "Custom.Lab.Declined",
+                  "title": "Custom lab test rule",
+                  "group": "Custom.Lab.DeclinedGroup",
+                  "groupTitle": "Custom Lab Group",
+                  "severity": "suspicious",
+                  "enabled": true,
+                  "event": "{{eventName}}",
+                  "where": {{where}}
+                }
+              ]
+            }
+            """);
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients, packFile);
+        var batch = new GuestTelemetryBatch(LastSequence: 1, ShedTestProcesses(), Files: [], Registry: [], Network: []);
+        Assert.Null(ReportedGap(pipeline.EvaluateGuestBatch(batch)));
+
+        string? gap = ReportedGap(pipeline.EvaluateGuestBatch(batch with { LastSequence = 2, CategoryDropDelta = new TelemetryCategoryDropDelta(ApiShed: 3) }));
+        if (expectGap)
+        {
+            Assert.Contains("imported rule", gap, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Null(gap);
+        }
+    }
+
+    [Fact]
+    public void OnlyEvictedApiRecordsCountAsLostTelemetry()
+    {
+        const int QueueCapacity = 20_000;
+        const int Evicted = 250;
+        const int Declined = 40;
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        for (int i = 0; i < QueueCapacity + Evicted; i++)
+        {
+            collector.RecordApiEvent(ShedTestApiRecord("LdrLoadDll", $@"C:\Windows\System32\module{i}.dll", 1u));
+        }
+
+        for (int i = 0; i < Declined; i++)
+        {
+            collector.RecordApiEvent(ShedTestApiRecord("NtOpenKeyEx", PlainArguments("NtOpenKeyEx"), 1u));
+        }
+
+        // A batch that never reached the host is taken back, so its counters are sent again with the next one.
+        var expected = new TelemetryCategoryDropDelta(ApiDropped: Evicted, ApiShed: Declined);
+        Assert.Equal(expected, BuildStreamBatch(collector, out _).CategoryDropDelta);
+        collector.RollbackUnackedDropWatermark();
+        GuestTelemetryBatch resent = BuildStreamBatch(collector, out KernelTelemetryCollector.DropCounterWatermark sent);
+        Assert.Equal(expected, resent.CategoryDropDelta);
+        collector.AcknowledgeStreamEvents(resent.LastSequence, ackedSignalSequence: 0, sent);
+        collector.RollbackUnackedDropWatermark();
+        Assert.Null(BuildStreamBatch(collector, out _).CategoryDropDelta);
+
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        DetectionBatchOutput output = pipeline.EvaluateGuestBatch(resent with { Processes = ShedTestProcesses() });
+        Assert.True(output.HasCoverageGap);
+        Assert.Contains("ApiCall", output.CoverageGapReason, StringComparison.Ordinal);
+
+        static GuestTelemetryBatch BuildStreamBatch(
+            KernelTelemetryCollector collector,
+            out KernelTelemetryCollector.DropCounterWatermark dropWatermark)
+        {
+            Assert.True(collector.TryBuildStreamBatch(
+                afterEventSequence: 0,
+                afterSignalSequence: 0,
+                afterProcessRevision: null,
+                criticalOnly: false,
+                agentInstanceId: null,
+                maxEventsPerFrame: 512,
+                out GuestTelemetryBatch? batch,
+                out _,
+                out _,
+                out _,
+                out _,
+                out dropWatermark));
+            return Assert.IsType<GuestTelemetryBatch>(batch);
+        }
+    }
+
+    // =========================================================================
+    // Rule state limits, records out of time order, and later process details
+    // =========================================================================
+
+    private static readonly DateTimeOffset s_ruleStateTime = new(2026, 12, 21, 9, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public void ABusyBrowserAndBuildSessionReportsNoGapAndKeepsAnOlderAttackChain()
+    {
+        const int Tabs = 200;
+        const int BuildSteps = 1_000;
+        const double SessionSeconds = 100;
+        const double BatchSeconds = 0.5;
+        const int BrowserPid = 10_000;
+        string[] buildTools = ["cl.exe", "link.exe", "node.exe", "git.exe", "conhost.exe"];
+        string[] folders =
+        [
+            @"C:\Users\admin\AppData\Local\Temp\",
+            @"C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Default\",
+            @"C:\src\repo\obj\",
+        ];
+
+        // The browser starts first. Its tabs open over the first 60 seconds, and each build step runs for 1.5 seconds.
+        var processes = new List<TelemetryProcessRecord>
+        {
+            RuleStateProcess(BrowserPid, 900, "msedge.exe", 0) with { IsTrackedRoot = true },
+        };
+        for (int i = 1; i <= Tabs; i++)
+        {
+            processes.Add(RuleStateProcess(BrowserPid + (i * 4), BrowserPid, "msedge.exe", i * 0.3));
+        }
+
+        for (int i = 0; i < BuildSteps; i++)
+        {
+            double started = 1 + (i * 0.09);
+            processes.Add(RuleStateProcess(20_000 + (i * 4), 900, buildTools[i % buildTools.Length], started) with
+            {
+                ExitedAtUtc = s_ruleStateTime.AddSeconds(started + 1.5),
+            });
+        }
+
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        var random = new Random(11);
+        long sequence = 0;
+        for (double now = 0; now < SessionSeconds; now += BatchSeconds)
+        {
+            double end = now + BatchSeconds;
+            TelemetryProcessRecord[] visible = Snapshot(end);
+            TelemetryProcessRecord[] active = [.. visible.Where(process => process.IsAlive && process.StartedAtUtc <= s_ruleStateTime.AddSeconds(now))];
+            var files = new List<TelemetryFileEvent>();
+            var registry = new List<TelemetryRegistryEvent>();
+            var network = new List<TelemetryNetworkEvent>();
+            for (int i = 0; i < 60 && active.Length > 0; i++)
+            {
+                TelemetryProcessRecord process = active[random.Next(active.Length)];
+                DateTimeOffset time = s_ruleStateTime.AddSeconds(now + (random.NextDouble() * BatchSeconds));
+                files.Add(new TelemetryFileEvent(++sequence, time, i % 4 == 0 ? "Created" : "Modified", $"{folders[i % folders.Length]}f{random.Next(5_000)}.tmp", process.ImageName, process.ProcessId, 4_096, ProcessStartKey: process.ProcessStartKey));
+                if (i % 6 == 0)
+                {
+                    registry.Add(new TelemetryRegistryEvent(++sequence, time, "SetValue", $@"HKCU\Software\Vendor\Key{random.Next(200)}", "State", "1", process.ImageName, process.ProcessId, ProcessStartKey: process.ProcessStartKey));
+                    network.Add(new TelemetryNetworkEvent(++sequence, time, "TCP", $"93.184.216.{random.Next(1, 250)}", null, 443, process.ImageName, process.ProcessId, ProcessStartKey: process.ProcessStartKey, Outcome: "connected"));
+                }
+            }
+
+            DetectionBatchOutput output = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(++sequence, visible, files, registry, network));
+            Assert.False(output.HasCoverageGap, $"{now:F1}s: {output.CoverageGapReason}");
+            Assert.DoesNotContain(output.Findings, static finding => finding.RuleId == "SV.Chain.Dropper.BrowserScriptPersist");
+        }
+
+        // The first browser process has the oldest partial match, and only it leads to this script.
+        TelemetryProcessRecord script = RuleStateProcess(60_000, BrowserPid, "powershell.exe", SessionSeconds);
+        DetectionBatchOutput attack = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+            ++sequence,
+            [.. Snapshot(SessionSeconds + 1), script],
+            Files: [],
+            Registry: [RuleStateRunKeyWrite(++sequence, script, SessionSeconds + 1)],
+            Network: []));
+        Assert.Contains(attack.Findings, static finding => finding.RuleId == "SV.Chain.Dropper.BrowserScriptPersist");
+        Assert.False(attack.HasCoverageGap, attack.CoverageGapReason);
+
+        TelemetryProcessRecord[] Snapshot(double now) =>
+        [
+            .. processes
+                .Where(process => process.StartedAtUtc <= s_ruleStateTime.AddSeconds(now)
+                    && (process.ExitedAtUtc is null || process.ExitedAtUtc > s_ruleStateTime.AddSeconds(now - 10)))
+                .Select(process => process.ExitedAtUtc <= s_ruleStateTime.AddSeconds(now)
+                    ? process with { IsAlive = false, ExitCode = 0 }
+                    : process with { ExitedAtUtc = null }),
+        ];
+    }
+
+    [Fact]
+    public void DroppedRuleStateIsReportedWithTheLimitThatWasReached()
+    {
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord[] browsers =
+        [
+            .. Enumerable.Range(0, 700).Select(static i => RuleStateProcess(10_000 + (i * 4), 900, "msedge.exe", i * 0.01) with { IsTrackedRoot = i == 0 }),
+        ];
+
+        DetectionBatchOutput crowded = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(1, browsers, Files: [], Registry: [], Network: []));
+        Assert.True(crowded.HasCoverageGap);
+        Assert.Contains("capacity limit", crowded.CoverageGapReason, StringComparison.Ordinal);
+        Assert.Contains("SequenceLimit", crowded.CoverageGapReason, StringComparison.Ordinal);
+
+        // Records from a guest clock that jumped ahead end all open matches. The next record in real time reveals that.
+        SandboxDetectionPipeline jumped = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord[] full = browsers[..OpenSequenceState.MaxPrefixes];
+        TelemetryProcessRecord[] ahead = [.. Enumerable.Range(0, 100).Select(static i => RuleStateProcess(30_000 + (i * 4), 900, "msedge.exe", 4_000))];
+        TelemetryProcessRecord script = RuleStateProcess(40_000, browsers[0].ProcessId, "powershell.exe", 10);
+        Assert.Null(ReportedGap(jumped.EvaluateGuestBatch(new GuestTelemetryBatch(1, full, Files: [], Registry: [], Network: []))));
+        Assert.Null(ReportedGap(jumped.EvaluateGuestBatch(new GuestTelemetryBatch(2, ahead, Files: [], Registry: [], Network: []))));
+        DetectionBatchOutput attack = jumped.EvaluateGuestBatch(new GuestTelemetryBatch(3, [script], Files: [], Registry: [RuleStateRunKeyWrite(3, script, 11)], Network: []));
+        Assert.DoesNotContain(attack.Findings, static finding => finding.RuleId == "SV.Chain.Dropper.BrowserScriptPersist");
+        Assert.Contains("SequenceLimit", ReportedGap(attack), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(1.5, true)]
+    [InlineData(20, false)]
+    public void RecordsFarOutOfTimeOrderAreReportedAndLaterActivityStillCounts(double delaySeconds, bool countsTogether)
+    {
+        const int DeletesPerBatch = 10;
+        const string Rule = "SV.Ransomware.Rate.MassDocDeleteBurst";
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord tool = RuleStateProcess(10_000, 900, "tool.exe", 0) with { IsTrackedRoot = true };
+
+        DetectionBatchOutput first = pipeline.EvaluateGuestBatch(DeleteBatch(sequence: 100, second: 25, firstFile: 0));
+        Assert.DoesNotContain(first.Findings, static finding => finding.RuleId == Rule);
+        DetectionBatchOutput late = pipeline.EvaluateGuestBatch(DeleteBatch(sequence: 200, second: 25 - delaySeconds, firstFile: DeletesPerBatch));
+        Assert.Equal(countsTogether, late.Findings.Any(static finding => finding.RuleId == Rule));
+        if (countsTogether)
+        {
+            Assert.Null(ReportedGap(late));
+            return;
+        }
+
+        Assert.Contains("ClockRollback", ReportedGap(late), StringComparison.Ordinal);
+        DetectionBatchOutput[] later =
+        [
+            .. Enumerable.Range(0, 2).Select(i => pipeline.EvaluateGuestBatch(DeleteBatch(300 + (i * 100), 30 + i, DeletesPerBatch * (2 + i)))),
+        ];
+        Assert.Contains(later, static output => output.Findings.Any(static finding => finding.RuleId == Rule));
+
+        GuestTelemetryBatch DeleteBatch(long sequence, double second, int firstFile) => new(
+            sequence,
+            [tool],
+            [
+                .. Enumerable.Range(0, DeletesPerBatch).Select(i => new TelemetryFileEvent(
+                    sequence + i,
+                    s_ruleStateTime.AddSeconds(second + (i * 0.05)),
+                    "Deleted",
+                    $@"C:\Users\admin\Documents\report{firstFile + i}.docx",
+                    tool.ImageName,
+                    tool.ProcessId,
+                    ProcessStartKey: tool.ProcessStartKey)),
+            ],
+            Registry: [],
+            Network: []);
+    }
+
+    [Fact]
+    public void LaterProcessDetailsKeepRuleStateAndALateParentIsReported()
+    {
+        TelemetryProcessRecord browser = RuleStateProcess(10_000, 900, "msedge.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord broker = RuleStateProcess(10_200, 900, "broker.exe", 0);
+        TelemetryProcessRecord launcher = RuleStateProcess(10_800, browser.ProcessId, "launcher.exe", 2);
+        TelemetryProcessRecord script = RuleStateProcess(10_400, launcher.ProcessId, "powershell.exe", 3);
+        TelemetryProcessRecord exited = launcher with { IsAlive = false, ExitedAtUtc = s_ruleStateTime.AddSeconds(4) };
+
+        // Missing details, an exit time and a corrected exit time change nothing about the chain.
+        (string? gap, bool found) = Replay(
+            activeAtFirst: false,
+            [browser, broker, launcher with { ImagePath = null, CommandLine = null }],
+            [browser, broker, launcher],
+            [browser, broker, launcher with { CommandLine = null }],
+            [browser, broker, exited],
+            [browser, broker, exited with { ExitedAtUtc = s_ruleStateTime.AddSeconds(4.5) }, script]);
+        Assert.Null(gap);
+        Assert.True(found);
+
+        // A parent that becomes known before any activity below it is one of these details.
+        (gap, found) = Replay(activeAtFirst: false, [browser, broker, WithoutParent(launcher)], [browser, broker, launcher], [browser, broker, launcher, script]);
+        Assert.Null(gap);
+        Assert.True(found);
+
+        // The end of a process above the activity can also be corrected later.
+        TelemetryProcessRecord brokerExit = broker with { IsAlive = false, ExitedAtUtc = s_ruleStateTime.AddSeconds(4) };
+        (gap, found) = Replay(
+            activeAtFirst: true,
+            [browser, broker, UnderBroker(launcher), script],
+            [browser, brokerExit, UnderBroker(launcher), script],
+            [browser, brokerExit with { ExitedAtUtc = s_ruleStateTime.AddSeconds(4.5) }, UnderBroker(launcher), script]);
+        Assert.Null(gap);
+        Assert.False(found);
+
+        // That correction matters if the process seemed to end before its child started.
+        (gap, _) = Replay(
+            activeAtFirst: true,
+            [browser, broker, exited with { ExitedAtUtc = s_ruleStateTime.AddSeconds(2.5) }, script],
+            [browser, broker, exited, script]);
+        Assert.Contains("ProcessIdentity", gap, StringComparison.Ordinal);
+
+        // The script was active before its place below the browser was known, or it had another place first.
+        (gap, _) = Replay(activeAtFirst: true, [browser, broker, WithoutParent(launcher), script], [browser, broker, launcher, script]);
+        Assert.Contains("ProcessIdentity", gap, StringComparison.Ordinal);
+        (gap, _) = Replay(activeAtFirst: true, [browser, broker, script], [browser, broker, launcher, script]);
+        Assert.Contains("ProcessIdentity", gap, StringComparison.Ordinal);
+        (gap, _) = Replay(activeAtFirst: true, [browser, broker, UnderBroker(launcher), script], [browser, broker, launcher, script]);
+        Assert.Contains("ProcessIdentity", gap, StringComparison.Ordinal);
+
+        TelemetryProcessRecord UnderBroker(TelemetryProcessRecord process) => process with
+        {
+            ParentProcessId = broker.ProcessId,
+            CreatorProcessId = broker.ProcessId,
+            ParentProcessStartKey = broker.ProcessStartKey,
+        };
+
+        static TelemetryProcessRecord WithoutParent(TelemetryProcessRecord process) => process with
+        {
+            ParentProcessId = 7_776,
+            CreatorProcessId = 7_776,
+            ParentProcessStartKey = 0UL,
+        };
+
+        // The script writes its Run key with the first snapshot or with an additional last one.
+        (string? Gap, bool Found) Replay(bool activeAtFirst, params TelemetryProcessRecord[][] snapshots)
+        {
+            using var clients = new ModelProtocolClients();
+            SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+            string? gap = null;
+            bool found = false;
+            for (int i = 0; i <= snapshots.Length; i++)
+            {
+                DetectionBatchOutput output = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+                    i + 1,
+                    i < snapshots.Length ? snapshots[i] : [browser, broker, script],
+                    Files: [],
+                    Registry: i == (activeAtFirst ? 0 : snapshots.Length) ? [RuleStateRunKeyWrite(i + 1, script, 6)] : [],
+                    Network: []));
+                gap ??= ReportedGap(output);
+                found |= output.Findings.Any(static finding => finding.RuleId == "SV.Chain.Dropper.BrowserScriptPersist");
+            }
+
+            return (gap, found);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CountersOfEndedProcessesMakeRoomWithoutHidingAnAttack(bool guestClockJumps)
+    {
+        const int Deletes = 20;
+        const int BlockedConnections = 6;
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord tool = RuleStateProcess(10_000, 900, "tool.exe", 0) with { IsTrackedRoot = true };
+        long sequence = 0;
+
+        // The tool has the oldest counter, and it lacks one deletion. Each short-lived process opens
+        // five counters, so the second wave needs more of them than a rule pack may hold.
+        Evaluate([tool], [.. Enumerable.Range(0, Deletes - 1).Select(i => Delete(tool, i, 1))], [], []);
+        pipeline.EvaluateHostFeedBatch([.. Enumerable.Range(0, BlockedConnections / 2).Select(i => Blocked(i, 1))], hostSecuritySignals: null, forceFlush: false);
+        RunWave(processCount: 400, firstPid: 20_000, second: 2);
+        RunWave(processCount: 80, firstPid: 30_000, second: guestClockJumps ? 4_000 : 45);
+
+        // Counters that a wrong clock removed are reported, and records of the guest never remove those of the host.
+        DetectionBatchOutput last = Evaluate([tool], [Delete(tool, Deletes, 50)], [], []);
+        Assert.Equal(!guestClockJumps, last.Findings.Any(static finding => finding.RuleId == "SV.Ransomware.Rate.MassDocDeleteBurst"));
+        Assert.Equal(guestClockJumps, ReportedGap(last)?.Contains("WindowLimit", StringComparison.Ordinal) == true);
+        DetectionBatchOutput host = pipeline.EvaluateHostFeedBatch(
+            [.. Enumerable.Range(BlockedConnections / 2, BlockedConnections / 2).Select(i => Blocked(i, 5))],
+            hostSecuritySignals: null,
+            forceFlush: false);
+        Assert.Contains(host.Findings, static finding => finding.RuleId == "SV.Host.Network.WfpBlockedBurst");
+
+        static TelemetryNetworkEvent Blocked(int connection, double second) => new(
+            0,
+            s_ruleStateTime.AddSeconds(second),
+            "TCP",
+            $"93.184.216.{connection + 10}",
+            null,
+            445,
+            null,
+            0,
+            SourcePort: (ushort)(50_000 + connection),
+            IsBlocked: true);
+
+        void RunWave(int processCount, int firstPid, double second)
+        {
+            foreach (int[] group in Enumerable.Range(0, processCount).Chunk(40))
+            {
+                TelemetryProcessRecord[] steps =
+                [
+                    .. group.Select(i => RuleStateProcess(firstPid + (i * 4), 900, "step.exe", second) with
+                    {
+                        IsAlive = false,
+                        ExitedAtUtc = s_ruleStateTime.AddSeconds(second + 1),
+                    }),
+                ];
+                DateTimeOffset time = s_ruleStateTime.AddSeconds(second + 0.5);
+                DetectionBatchOutput output = Evaluate(
+                    [tool, .. steps],
+                    [.. steps.Select(step => Delete(step, step.ProcessId, second + 0.5))],
+                    [.. steps.Select(step => new TelemetryNetworkEvent(++sequence, time, "TCP", "192.168.1.20", null, 445, step.ImageName, step.ProcessId, ProcessStartKey: step.ProcessStartKey, Outcome: "connected"))],
+                    [
+                        .. steps.Select(step => Query(step, time, queryType: 1, status: 9003)),
+                        .. steps.Select(step => Query(step, time, queryType: 16, status: 0)),
+                        .. steps.Select(step => Query(step, time, queryType: 15, status: 0)),
+                    ]);
+                Assert.False(output.HasCoverageGap, output.CoverageGapReason);
+            }
+        }
+
+        DetectionBatchOutput Evaluate(
+            TelemetryProcessRecord[] processes,
+            TelemetryFileEvent[] files,
+            TelemetryNetworkEvent[] network,
+            TelemetryStructuredEtwEvent[] queries) =>
+            pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(++sequence, processes, files, Registry: [], network, StructuredEtwEvents: queries));
+
+        TelemetryFileEvent Delete(TelemetryProcessRecord process, int file, double second) => new(
+            ++sequence,
+            s_ruleStateTime.AddSeconds(second),
+            "Deleted",
+            $@"C:\Users\admin\Documents\report{file}.docx",
+            process.ImageName,
+            process.ProcessId,
+            ProcessStartKey: process.ProcessStartKey);
+
+        TelemetryStructuredEtwEvent Query(TelemetryProcessRecord process, DateTimeOffset time, ushort queryType, uint status) => new(
+            ++sequence,
+            time,
+            TelemetryStructuredEtwKind.DnsQuery,
+            process.ProcessId,
+            process.ProcessStartKey,
+            null,
+            "QueryCompleted",
+            $"host{sequence}.example.org",
+            string.Empty,
+            $"Type={queryType}, Status={status}",
+            AuxPort: queryType,
+            Flags: status);
+    }
+
+    [Fact]
+    public void BusyBatchesStayWithinTheRuleBudgetAndStillShowAnAttack()
+    {
+        const int Starts = 450;
+        const int RegistryWrites = 1_500;
+        const string Pair = "SV.Chain.Persist.AdminAccountCreated";
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+
+        // Two administrators' tools that have nothing to do with each other. Every later process could still
+        // complete the pair, so an engine that tries all combinations gets slower with each one.
+        TelemetryProcessRecord[] tools =
+        [
+            RuleStateProcess(8_000, 900, "first.exe", 0) with { IsTrackedRoot = true },
+            RuleStateProcess(8_100, 900, "second.exe", 0) with { IsTrackedRoot = true },
+            NetCommand(8_004, 8_000, "net user support /add", 1),
+            NetCommand(8_104, 8_100, "net localgroup administrators support /add", 1),
+        ];
+        AssertQuiet(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(1, tools, Files: [], Registry: [], Network: [])));
+
+        for (int batch = 0; batch < 3; batch++)
+        {
+            double second = 2 + (batch * 2);
+            TelemetryProcessRecord[] steps =
+            [
+                .. Enumerable.Range(0, Starts).Select(i => RuleStateProcess(10_000 + (((batch * Starts) + i) * 4), 8_000, "compiler.exe", second + (i * 0.001)) with
+                {
+                    CommandLine = $@"compiler.exe /c /O2 /Fo""C:\src\out\unit{i}.obj"" ""C:\src\unit{i}.cpp""",
+                }),
+            ];
+            TelemetryRegistryEvent[] writes =
+            [
+                .. Enumerable.Range(0, RegistryWrites).Select(i => new TelemetryRegistryEvent(
+                    1_000 + i, s_ruleStateTime.AddSeconds(second + 1), "SetValue", $@"HKCU\Software\Vendor\Key{i}", "State", "1",
+                    tools[0].ImageName, tools[0].ProcessId, ProcessStartKey: tools[0].ProcessStartKey)),
+            ];
+            AssertQuiet(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(10_000 * (batch + 1), [.. tools, .. steps], Files: [], writes, Network: [])));
+        }
+
+        DetectionBatchOutput attack = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+            90_000,
+            [.. tools, NetCommand(8_108, 8_100, "net user helper /add", 10)],
+            Files: [],
+            Registry: [],
+            Network: []));
+        Assert.Contains(attack.Findings, static finding => finding.RuleId == Pair);
+
+        static void AssertQuiet(DetectionBatchOutput output)
+        {
+            Assert.Null(ReportedGap(output));
+            Assert.DoesNotContain(output.Findings, static finding => finding.RuleId == Pair);
+        }
+    }
+
+    [Fact]
+    public void ManyShortProcessesDoNotMakeRunningProcessesCountAgain()
+    {
+        const int Batches = 18;
+        const int StepsPerBatch = 300;
+        const string Created = "SV.Persist.LocalAccount.NetUserAdd";
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord[] running =
+        [
+            RuleStateProcess(8_000, 900, "build.exe", 0) with { IsTrackedRoot = true },
+            NetCommand(8_004, 8_000, "net user support /add", 1),
+            .. Enumerable.Range(0, 40).Select(static i => RuleStateProcess(8_100 + (i * 4), 8_000, "worker.exe", 1)),
+        ];
+        int created = 0;
+        for (int batch = 0; batch < Batches; batch++)
+        {
+            TelemetryProcessRecord[] steps =
+            [
+                .. Enumerable.Range(0, StepsPerBatch).Select(i =>
+                {
+                    double second = 10 + (batch * 60) + (i * 0.2);
+                    return RuleStateProcess(20_000 + (((batch * StepsPerBatch) + i) * 4), 8_000, "step.exe", second) with
+                    {
+                        IsAlive = false,
+                        ExitedAtUtc = s_ruleStateTime.AddSeconds(second + 0.1),
+                    };
+                }),
+            ];
+            DetectionBatchOutput output = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(batch + 1, [.. running, .. steps], Files: [], Registry: [], Network: []));
+            Assert.Null(ReportedGap(output));
+            created = Math.Max(created, output.Findings.Where(static finding => finding.RuleId == Created).Sum(static finding => finding.Occurrences));
+        }
+
+        Assert.Equal(1, created);
+        DetectionBatchOutput attack = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+            Batches + 1,
+            [.. running, NetCommand(8_008, 8_000, "net user helper /add", 1_200)],
+            Files: [],
+            Registry: [],
+            Network: []));
+        Assert.Equal(2, Assert.Single(attack.Findings, static finding => finding.RuleId == Created).Occurrences);
+    }
+
+    [Fact]
+    public void CorrectedProcessDetailsDoNotHideANewAdministratorAccount()
+    {
+        TelemetryProcessRecord setup = RuleStateProcess(8_000, 900, "setup.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord helper = RuleStateProcess(8_004, 8_000, "helper.exe", 1);
+        TelemetryProcessRecord exited = helper with { IsAlive = false, ExitedAtUtc = s_ruleStateTime.AddSeconds(2) };
+        TelemetryProcessRecord orphan = helper with { ParentProcessId = 7_776, CreatorProcessId = 7_776, ParentProcessStartKey = 0UL };
+        TelemetryProcessRecord[][] corrections =
+        [
+            [exited, exited with { ExitedAtUtc = s_ruleStateTime.AddSeconds(2.5) }],
+            [orphan, helper],
+        ];
+        foreach (TelemetryProcessRecord[] versions in corrections)
+        {
+            using var clients = new ModelProtocolClients();
+            SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+            foreach (TelemetryProcessRecord version in versions)
+            {
+                Assert.Null(ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(1, [setup, version], Files: [], Registry: [], Network: []))));
+            }
+
+            DetectionBatchOutput attack = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+                2,
+                [
+                    setup,
+                    versions[^1],
+                    NetCommand(8_008, 8_004, "net user support /add", 2.2),
+                    NetCommand(8_012, 8_000, "net localgroup administrators support /add", 5),
+                ],
+                Files: [],
+                Registry: [],
+                Network: []));
+            Assert.Null(ReportedGap(attack));
+            Assert.Contains(attack.Findings, static finding => finding.RuleId == "SV.Chain.Persist.AdminAccountCreated");
+        }
+    }
+
+    [Fact]
+    public void ContradictoryProcessRecordsHideOnlyThatProcess()
+    {
+        TelemetryProcessRecord setup = RuleStateProcess(8_000, 900, "setup.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord helper = RuleStateProcess(8_004, 8_000, "helper.exe", 1);
+        TelemetryProcessRecord worker = RuleStateProcess(8_008, 8_000, "worker.exe", 1);
+        TelemetryProcessRecord[] contradictions =
+        [
+            worker with { ProcessId = 8_020 },
+            worker with { ParentProcessId = helper.ProcessId, CreatorProcessId = helper.ProcessId, ParentProcessStartKey = helper.ProcessStartKey },
+        ];
+        foreach (TelemetryProcessRecord contradiction in contradictions)
+        {
+            using var clients = new ModelProtocolClients();
+            SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+            Assert.Null(ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(1, [setup, helper, worker], Files: [], Registry: [], Network: []))));
+            Assert.NotNull(ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(2, [setup, helper, contradiction], Files: [], Registry: [], Network: []))));
+
+            // Nothing about the setup program changes any more, and it is the parent in the attack.
+            DetectionBatchOutput attack = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+                3,
+                [
+                    setup,
+                    helper,
+                    NetCommand(8_012, 8_000, "net user support /add", 4),
+                    NetCommand(8_016, 8_000, "net localgroup administrators support /add", 5),
+                ],
+                Files: [],
+                Registry: [],
+                Network: []));
+            Assert.Contains(attack.Findings, static finding => finding.RuleId == "SV.Chain.Persist.AdminAccountCreated");
+        }
+    }
+
+    [Theory]
+    [InlineData("net user support /add", true)]
+    [InlineData("net user support", false)]
+    public void ForgettingHalfAnAttackIsReported(string commandLine, bool isHalfAnAttack)
+    {
+        const int Batches = 15;
+        const int StepsPerBatch = 300;
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord setup = RuleStateProcess(8_000, 900, "setup.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord first = NetCommand(8_004, 8_000, commandLine, 1) with { IsAlive = false, ExitedAtUtc = s_ruleStateTime.AddSeconds(1.1) };
+        Assert.Null(ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(1, [setup, first], Files: [], Registry: [], Network: []))));
+
+        // More processes than the engine remembers, within the ten minutes in which the second half could follow.
+        bool isReported = false;
+        for (int batch = 0; batch < Batches; batch++)
+        {
+            TelemetryProcessRecord[] steps =
+            [
+                .. Enumerable.Range(0, StepsPerBatch).Select(i =>
+                {
+                    double second = 10 + (((batch * StepsPerBatch) + i) * 0.1);
+                    return RuleStateProcess(20_000 + (((batch * StepsPerBatch) + i) * 4), 8_000, "step.exe", second) with
+                    {
+                        IsAlive = false,
+                        ExitedAtUtc = s_ruleStateTime.AddSeconds(second + 0.05),
+                    };
+                }),
+            ];
+            isReported |= ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(batch + 2, [setup, .. steps], Files: [], Registry: [], Network: []))) is not null;
+        }
+
+        Assert.Equal(isHalfAnAttack, isReported);
+    }
+
+    [Fact]
+    public void ProcessesTheGuestForgotDoNotMakeOthersCountAgain()
+    {
+        const int Forgotten = 4_000;
+        const int ForgottenPerBatch = 250;
+        const string Created = "SV.Persist.LocalAccount.NetUserAdd";
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord setup = RuleStateProcess(8_000, 900, "setup.exe", 0) with { IsTrackedRoot = true };
+
+        // The guest follows a limited number of processes. These still run when it drops them, so no end is ever reported.
+        for (int i = 0; i < Forgotten; i += ForgottenPerBatch)
+        {
+            pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+                1,
+                [setup, .. Enumerable.Range(i, ForgottenPerBatch).Select(static k => RuleStateProcess(20_000 + (k * 4), 8_000, "idle.exe", 1 + (k * 0.01)))],
+                Files: [],
+                Registry: [],
+                Network: []));
+        }
+
+        TelemetryProcessRecord[] snapshot =
+        [
+            setup,
+            .. new[] { NetCommand(8_004, 8_000, "net user support /add", 60) }
+                .Concat(Enumerable.Range(0, 200).Select(static i => RuleStateProcess(60_000 + (i * 4), 8_000, "step.exe", 61 + (i * 0.01))))
+                .Select(static record => record with { IsAlive = false, ExitedAtUtc = record.StartedAtUtc.AddSeconds(0.1) }),
+        ];
+        int created = 0;
+        for (int batch = 0; batch < 4; batch++)
+        {
+            DetectionBatchOutput output = pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(batch + 2, snapshot, Files: [], Registry: [], Network: []));
+            created = Math.Max(created, output.Findings.Where(static finding => finding.RuleId == Created).Sum(static finding => finding.Occurrences));
+        }
+
+        Assert.Equal(1, created);
+    }
+
+    [Fact]
+    public void VeryLongPathsUseUpTheRuleBudgetAndDoNotHideAnAttack()
+    {
+        // As many file records as the guest sends at once. A very long path takes many times longer to search
+        // than an ordinary one.
+        const int Files = 1_000;
+        using var clients = new ModelProtocolClients();
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord setup = RuleStateProcess(8_000, 900, "setup.exe", 0) with { IsTrackedRoot = true };
+        Assert.Null(ReportedGap(pipeline.EvaluateGuestBatch(Batch(1, [setup], 200))));
+
+        TelemetryProcessRecord[] attack =
+        [
+            setup,
+            NetCommand(8_004, 8_000, "net user support /add", 4),
+            NetCommand(8_008, 8_000, "net localgroup administrators support /add", 5),
+        ];
+        DetectionBatchOutput busy = pipeline.EvaluateGuestBatch(Batch(2, attack, 16_000));
+        Assert.Contains("budget", ReportedGap(busy), StringComparison.Ordinal);
+
+        // Rules that did not get to the processes in that batch see them again in the next snapshot.
+        DetectionBatchOutput next = pipeline.EvaluateGuestBatch(Batch(3, attack, 200));
+        Assert.Contains([.. busy.Findings, .. next.Findings], static finding => finding.RuleId == "SV.Chain.Persist.AdminAccountCreated");
+
+        GuestTelemetryBatch Batch(int number, TelemetryProcessRecord[] processes, int pathLength)
+        {
+            string folder = @"C:\Data" + string.Concat(Enumerable.Repeat(@"\a", pathLength / 2));
+            return new GuestTelemetryBatch(
+                number,
+                processes,
+                [
+                    .. Enumerable.Range(0, Files).Select(i => new TelemetryFileEvent(
+                        (number * Files) + i, s_ruleStateTime.AddSeconds(number), "Created", $@"{folder}\{i}.dat",
+                        setup.ImageName, setup.ProcessId, ProcessStartKey: setup.ProcessStartKey)),
+                ],
+                Registry: [],
+                Network: []);
+        }
+    }
+
+    private static TelemetryProcessRecord NetCommand(int pid, int parentPid, string commandLine, double startedAtSecond) =>
+        RuleStateProcess(pid, parentPid, "net.exe", startedAtSecond) with
+        {
+            ImagePath = @"C:\Windows\System32\net.exe",
+            CommandLine = commandLine,
+        };
+
+    private static string? ReportedGap(DetectionBatchOutput output) => output.HasCoverageGap ? output.CoverageGapReason : null;
+
+    private static TelemetryProcessRecord RuleStateProcess(int pid, int parentPid, string imageName, double startedAtSecond) => new(
+        pid,
+        parentPid,
+        imageName,
+        $@"C:\Program Files\App\{imageName}",
+        imageName,
+        s_ruleStateTime.AddSeconds(startedAtSecond),
+        ProcessStartKey: 0x0003_0000_0000_0000UL + (ulong)pid,
+        ParentProcessStartKey: parentPid == 900 ? 0UL : 0x0003_0000_0000_0000UL + (ulong)parentPid,
+        CreatorProcessId: parentPid);
+
+    private static TelemetryRegistryEvent RuleStateRunKeyWrite(long sequence, TelemetryProcessRecord process, double second) => new(
+        sequence,
+        s_ruleStateTime.AddSeconds(second),
+        "SetValue",
+        @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        "Updater",
+        @"C:\Users\admin\AppData\Local\Temp\updater.exe",
+        process.ImageName,
+        process.ProcessId,
+        IsPersistence: true,
+        ProcessStartKey: process.ProcessStartKey);
+
+    private SandboxDetectionPipeline CreateShedTestPipeline(ModelProtocolClients clients, string? importedPackFile = null)
+    {
+        string workspace = Path.Combine(_tempRoot, $"shed-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        var rulePacks = new RulePackManager(workspace, NullLogger.Instance);
+        if (importedPackFile is not null)
+        {
+            IpcResponse imported = rulePacks.HandleImportCustomRulePack(
+                "req-import",
+                new ImportCustomRulePackRequest(importedPackFile, "Lab Pack"),
+                new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid()));
+            Assert.True(imported.Success, imported.ErrorMessage);
+        }
+
+        return new SandboxDetectionPipeline(
+            "sbx-shed",
+            "Shedding Lab",
+            ownerSid: null,
+            rulePacks,
+            new ModelVaultStore(workspace, clients, NullLogger.Instance),
+            clients,
+            new NeroReportEngine(clients),
+            NullLogger.Instance);
+    }
+
+    private static TelemetryProcessRecord[] ShedTestProcesses() =>
+    [
+        new(ShedTestLsassPid, 600, "lsass.exe", @"C:\Windows\System32\lsass.exe", "lsass.exe", s_shedTestTime.AddMinutes(-5), IsAlive: true, ProcessStartKey: 7_000ul),
+        new(ShedTestPid, 4_000, "tool.exe", @"C:\Users\admin\Downloads\tool.exe", "tool.exe", s_shedTestTime.AddSeconds(-1), IsAlive: true, IsTrackedRoot: true, ProcessStartKey: ShedTestStartKey),
+        new(ShedTestChildPid, ShedTestPid, "child.exe", @"C:\Users\admin\Downloads\child.exe", "child.exe", s_shedTestTime.AddSeconds(-1), IsAlive: true, ProcessStartKey: 520_020ul),
+    ];
+
+    private const string AccessDenied = "0xC0000022";
+
+    private static TelemetryApiEvent ShedTestApiRecord(string api, string? arguments, uint callerTrustTier, string status = "0x00000000") => new(
+        Sequence: 1,
+        TimestampUtc: s_shedTestTime,
+        ApiId: 0u,
+        Category: "Process",
+        ApiName: api,
+        ModuleName: "ntdll.dll",
+        ArgumentsSummary: arguments,
+        ReturnStatus: status,
+        ProcessName: "tool.exe",
+        ProcessId: ShedTestPid,
+        ThreadId: 52_004,
+        ProcessStartKey: ShedTestStartKey,
+        CallerTrustTier: callerTrustTier);
+
+    // The host reads a refused open of LSASS differently if the program also opened several other processes.
+    private static OpenEvent AdaptShedTestRecord(TelemetryApiEvent record, bool afterOtherOpens = false)
+    {
+        var adapter = new DetectionEventAdapter(bootSeq: 1);
+        var events = new List<OpenEvent>();
+        TelemetryApiEvent[] otherOpens = afterOtherOpens
+            ? [.. Enumerable.Range(1, 8).Select(i => record with { ArgumentsSummary = OpenProcessArguments(ShedTestLsassPid + (i * 100)), ReturnStatus = "0x00000000" })]
+            : [];
+        adapter.AdaptGuestBatch(
+            new GuestTelemetryBatch(LastSequence: 1, Processes: ShedTestProcesses(), Files: [], Registry: [], Network: [], ApiEvents: [.. otherOpens, record]),
+            events,
+            []);
+        return events.Last(static item => item.Event == "api.call");
+    }
+
+    private static string OpenProcessArguments(int targetPid) => $"targetPid={targetPid}, access=PROCESS_VM_READ|PROCESS_QUERY_INFORMATION";
+
+    // Arguments in the shape the hooks report, without anything a rule looks for.
+    private static string PlainArguments(string api) => api switch
+    {
+        "NtCreateFile" => @"path=\??\C:\Users\admin\AppData\Local\Temp\cache.tmp, access=GENERIC_READ, share=0, disposition=FILE_OPEN",
+        "NtOpenFile" or "NtDeleteFile" => @"\??\C:\Users\admin\AppData\Local\Temp\cache.tmp",
+        "DeleteFileW" => @"C:\Users\admin\AppData\Local\Temp\cache.tmp",
+        "NtFsControlFile" => "fileHandle=0x304, fsctl=0x110008, inLen=0 B, outLen=0 B",
+        "NtDeviceIoControlFile" => "fileHandle=0x188C, ioctl=0x6D0030, inLen=50 B, outLen=528 B",
+        "NtOpenProcess" => $"targetPid={ShedTestChildPid}, access=PROCESS_ALL_ACCESS",
+        "NtReadVirtualMemory" => $"target=pid={ShedTestChildPid} (0x237C), base=0x213F31113D0, size=136 B",
+        "NtDuplicateObject" => $"src=pid={ShedTestChildPid} (0x195C), srcHandle=0x4DC, dst=pid={ShedTestPid} (0xFFFFFFFFFFFFFFFF), access=0x0, options=0x0",
+        "NtProtectVirtualMemory" or "NtAllocateVirtualMemory" or "NtAllocateVirtualMemoryEx" or "NtMapViewOfSection" or "NtMapViewOfSectionEx" =>
+            $"target=pid={ShedTestPid} (0xFFFFFFFFFFFFFFFF), base=0x24F5FD20000, size=4096 B, protect=PAGE_READWRITE",
+        _ => @"Software\Vendor\Product",
+    };
+
+    // Arguments that make the host derive the given field value, or null if this call cannot carry it.
+    private static string? EvidenceArguments(string api, string field, string value)
+    {
+        string? path = (field, value) switch
+        {
+            ("tag", "browser_cred_open") => @"C:\Users\admin\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            ("path", _) => value.StartsWith('\\')
+                ? $@"C:\Users\admin{value}file.bin"
+                : value.Replace("?:", "C:", StringComparison.Ordinal).Replace(@"**\", @"Default\", StringComparison.Ordinal).Replace("*", "admin", StringComparison.Ordinal),
+            _ => null,
+        };
+        string? controlCode = value switch
+        {
+            "delete_usn_journal" or "FSCTL_DELETE_USN_JOURNAL" => "0x900F8",
+            "volume_lock" => "0x90018",
+            "volume_dismount" => "0x90020",
+            "raw_disk_write" => "0x7C010",
+            "pipe_impersonate" => "0x11001C",
+            _ => null,
+        };
+        return api switch
+        {
+            "NtCreateFile" when path is not null => $@"path=\??\{path}, access=GENERIC_READ, share=0, disposition=FILE_OPEN",
+            "NtOpenFile" when path is not null => $@"\??\{path}",
+            "NtDeleteFile" when field == "path" => $@"\??\{path}",
+            "DeleteFileW" when field == "path" => path,
+            "NtFsControlFile" when controlCode is not null => $"fileHandle=0x304, fsctl={controlCode}, inLen=0 B, outLen=0 B",
+            "NtDeviceIoControlFile" when controlCode is not null => $"fileHandle=0x304, ioctl={controlCode}, inLen=0 B, outLen=0 B",
+            "NtOpenKey" or "NtOpenKeyEx" or "RegOpenKeyExW" when value == "sam_security_hive" => @"\REGISTRY\MACHINE\SAM\SAM\Domains",
+            "NtOpenKey" or "NtOpenKeyEx" or "RegOpenKeyExW" when value == "sam_key" => "SAM",
+            "NtAdjustPrivilegesToken" when value == "backup_priv" => "tokenHandle=0x2B4, disableAll=0, privCount=1, firstLuid=17, firstAttrs=0x2, enabledPrivs=0x20000",
+            "NtProtectVirtualMemory" when value == "amsi_patch" => "target=pid=52001 (0xFFFFFFFFFFFFFFFF), module=amsi.dll, newProtect=PAGE_READWRITE",
+            "CredEnumerateW" or "CredReadW" or "CredReadDomainCredentialsW" or "VaultEnumerateItems" or "VaultGetItem"
+                when value == "cred_vault_access" => "filter=, flags=0x1",
+            "NtOpenProcess" when value == "lsass_target" => $"targetPid={ShedTestLsassPid}, access=PROCESS_ALL_ACCESS",
+            "NtOpenProcess" when value.StartsWith("lsass_read_denied", StringComparison.Ordinal) => OpenProcessArguments(ShedTestLsassPid),
+            "NtReadVirtualMemory" when value == "lsass_target" => $"target=pid={ShedTestLsassPid} (0x237C), base=0x213F31113D0, size=136 B",
+            "NtMapViewOfSection" or "NtMapViewOfSectionEx" when value == "exec_section_map" || field == "isRemote" =>
+                $"target=pid={ShedTestChildPid} (0x608), base=0x24F5FD20000, viewSize=4096 B, protect=PAGE_EXECUTE_READ",
+            _ => null,
+        };
+    }
+
+    private static List<OpenExpression> CompiledApiCallPredicates()
+    {
+        const string ApiCall = "api.call";
+        var predicates = new List<OpenExpression>();
+        foreach (OpenRuleSet ruleSet in BuiltInRulePackRegistry.AllRuleSets)
+        {
+            if (ruleSet.GetPlan(ApiCall) is not { } plan)
+            {
+                continue;
+            }
+
+            foreach (OpenRuleSet.Rule rule in plan.Current)
+            {
+                if (rule.Event == ApiCall && rule.Where is not null)
+                {
+                    predicates.Add(rule.Where);
+                }
+
+                predicates.AddRange((rule.Sequence ?? [])
+                    .SelectMany(static step => step.EnumerateBranches())
+                    .Where(static branch => branch.Event == ApiCall)
+                    .Select(static branch => branch.Where));
+            }
+
+            predicates.AddRange(plan.Leads.Select(static rule => rule.After!.Where));
+        }
+
+        return predicates;
+    }
+
+    private static IEnumerable<JsonElement> EnumerateApiCallPredicates(JsonElement node)
+    {
+        if (node.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in node.EnumerateArray())
+            {
+                foreach (JsonElement predicate in EnumerateApiCallPredicates(item))
+                {
+                    yield return predicate;
+                }
+            }
+        }
+        else if (node.ValueKind == JsonValueKind.Object)
+        {
+            if (node.TryGetProperty("event", out JsonElement name) && name.ValueKind == JsonValueKind.String && name.GetString() == "api.call"
+                && node.TryGetProperty("where", out JsonElement where))
+            {
+                yield return where;
+            }
+
+            foreach (JsonProperty property in node.EnumerateObject())
+            {
+                foreach (JsonElement predicate in EnumerateApiCallPredicates(property.Value))
+                {
+                    yield return predicate;
+                }
+            }
+        }
+    }
+
+    private static void CollectTerms(
+        JsonElement expression,
+        Dictionary<string, string[]> lists,
+        bool negated,
+        List<(string Field, string[] Values, bool Negated)> terms)
+    {
+        if (expression.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement child in expression.EnumerateArray())
+            {
+                CollectTerms(child, lists, negated, terms);
+            }
+
+            return;
+        }
+
+        if (expression.TryGetProperty("field", out JsonElement field))
+        {
+            string[] values = expression.TryGetProperty("list", out JsonElement list)
+                ? lists[list.GetString()!]
+                : expression.TryGetProperty("value", out JsonElement value) ? ReadStrings(value) : [];
+            terms.Add((field.GetString()!, values, negated));
+            return;
+        }
+
+        foreach (JsonProperty property in expression.EnumerateObject())
+        {
+            if (property.Name is "all" or "any" or "not")
+            {
+                CollectTerms(property.Value, lists, negated ^ (property.Name == "not"), terms);
+            }
+            else
+            {
+                terms.Add((property.Name.Split('|')[0], ReadStrings(property.Value), negated));
+            }
+        }
+    }
+
+    private static string[] ReadStrings(JsonElement value) => value.ValueKind == JsonValueKind.Array
+        ? [.. value.EnumerateArray().Select(static item => item.GetString()!)]
+        : [value.GetString()!];
+
     public void Dispose()
     {
         for (int i = _junctionPaths.Count - 1; i >= 0; i--)
@@ -3880,6 +5222,28 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         using var output = new MemoryStream();
         deflate.CopyTo(output);
         return output.ToArray();
+    }
+
+    // Rewrites the drop counter block of an uncompressed batch to the shorter layout of older guests.
+    private static byte[] RemoveLastDropCounter(byte[] rawBatch, long lastCounter)
+    {
+        const int SevenCounters = 7 * sizeof(long);
+        byte[] lengthPrefix = BitConverter.GetBytes(SevenCounters);
+        byte[] counterBytes = BitConverter.GetBytes(lastCounter);
+        int counterOffset = rawBatch.AsSpan().IndexOf(counterBytes);
+        int lengthOffset = counterOffset - (SevenCounters - sizeof(long)) - lengthPrefix.Length;
+        Assert.True(lengthOffset > 0);
+        Assert.Equal(lengthPrefix, rawBatch[lengthOffset..(lengthOffset + lengthPrefix.Length)]);
+
+        const byte Uncompressed = 0;
+        return
+        [
+            Uncompressed,
+            .. rawBatch[..lengthOffset],
+            .. BitConverter.GetBytes(SevenCounters - sizeof(long)),
+            .. rawBatch[(lengthOffset + lengthPrefix.Length)..counterOffset],
+            .. rawBatch[(counterOffset + sizeof(long))..],
+        ];
     }
 
     private static IEnumerable<byte[]> SliceAllFourByteWindows(byte[] data)
@@ -4233,6 +5597,2037 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             }
         }
     }
+
+    // =========================================================================
+    // Identity hold: a match waits for the process identity, never the event
+    // =========================================================================
+
+    private const string EdgeCookiesPath = @"C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies";
+    private const string EdgeLoginDataPath = @"C:\Users\admin\AppData\Local\Microsoft\Edge\User Data\Default\Login Data";
+    private const string EdgeInstallPath = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+    private const string CookieReadRuleId = "SV.Creds.Browser.ChromiumCookiesRead";
+    private const string StoreOpenApiRuleId = "SV.Hook.Creds.BrowserStoreOpenApi";
+
+    private sealed record LabProgram(int Pid, ulong StartKey, string ImagePath);
+
+    /// <summary>A real pipeline whose monotonic clock only moves when the test advances it.</summary>
+    private sealed class PipelineLab : IDisposable
+    {
+        private readonly string _directory;
+        private readonly ModelProtocolClients _clients = new();
+        private readonly RulePackManager _rulePacks;
+        private readonly ModelVaultStore _vault;
+        private readonly ActorExemptionSet? _exemptions;
+        private long _clock = 1_000_000;
+        private long _sequence;
+
+        public PipelineLab(string root, ActorExemptionSet? exemptions = null)
+        {
+            _exemptions = exemptions;
+            _directory = Path.Combine(root, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_directory);
+            _rulePacks = new RulePackManager(_directory, NullLogger.Instance);
+            _vault = new ModelVaultStore(_directory, _clients, NullLogger.Instance);
+            Trust = new ProcessTrustTable(() => _clock);
+            Pipeline = CreatePipeline();
+        }
+
+        public ProcessTrustTable Trust { get; private set; }
+
+        public SandboxDetectionPipeline Pipeline { get; private set; }
+
+        public DateTimeOffset Now { get; private set; } = new(2026, 12, 20, 10, 0, 0, TimeSpan.Zero);
+
+        /// <summary>Replaces the pipeline the way a service restart does: same rules, empty memory.</summary>
+        public void Restart()
+        {
+            Trust = new ProcessTrustTable(() => _clock);
+            Pipeline = CreatePipeline();
+        }
+
+        /// <summary>Hibernates the sandbox and resumes it after the service was restarted.</summary>
+        public void Resume()
+        {
+            string? savedState = Trust.SerializeState();
+            Assert.NotNull(savedState);
+            Restart();
+            Trust.StartFollowing(bootSeq: 1, isResuming: true, savedState);
+        }
+
+        public void ImportRulePack(string json)
+        {
+            string file = Path.Combine(_directory, "imported.json");
+            File.WriteAllText(file, json);
+            IpcResponse response = _rulePacks.HandleImportCustomRulePack(
+                "req-lab",
+                new ImportCustomRulePackRequest(file, "Lab Pack"),
+                new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid()));
+            Assert.True(response.Success, response.ErrorMessage);
+            Restart();
+        }
+
+        public void Advance(TimeSpan elapsed)
+        {
+            _clock += (long)(elapsed.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+            Now += elapsed;
+        }
+
+        public DetectionBatchOutput Observe(
+            IReadOnlyList<TelemetryProcessRecord>? processes = null,
+            IReadOnlyList<TelemetryFileEvent>? files = null,
+            IReadOnlyList<TelemetryApiEvent>? apis = null,
+            IReadOnlyList<TelemetryStructuredEtwEvent>? etw = null,
+            IReadOnlyList<TelemetrySecuritySignal>? signals = null,
+            IReadOnlyList<TelemetryNetworkEvent>? network = null) =>
+            Pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+                LastSequence: ++_sequence,
+                Processes: processes ?? [],
+                Files: files ?? [],
+                Registry: [],
+                Network: network ?? [],
+                ApiEvents: apis ?? [],
+                SecuritySignals: signals ?? [],
+                StructuredEtwEvents: etw));
+
+        /// <summary>
+        /// Reports a running program without a signature verdict. <paramref name="reuse"/> tells programs apart that
+        /// had the same process ID one after the other.
+        /// </summary>
+        public LabProgram Start(int pid, string imagePath, LabProgram? parent = null, int reuse = 0)
+        {
+            var program = new LabProgram(pid, ((ulong)pid * 10ul) + (ulong)reuse, imagePath);
+            _ = Observe(processes:
+            [
+                Process(pid, program.StartKey, imagePath) with
+                {
+                    ParentProcessId = parent?.Pid ?? 0,
+                    ParentProcessStartKey = parent?.StartKey ?? 0ul,
+                },
+            ]);
+            return program;
+        }
+
+        public LabProgram StartSigned(int pid, string imagePath, string signerOrg, LabProgram? parent = null)
+        {
+            LabProgram program = Start(pid, imagePath, parent);
+            Verify(program, signerOrg);
+            return program;
+        }
+
+        /// <summary>
+        /// Delivers the host's verdict on the program's file; no organization means unsigned. The file was never
+        /// renamed unless <paramref name="originalFileName"/> says otherwise.
+        /// </summary>
+        public void Verify(
+            LabProgram program,
+            string? signerOrg,
+            HostAuthenticodeAnomalies anomalies = HostAuthenticodeAnomalies.None,
+            GuestImageHeaderMatchState liveHeader = GuestImageHeaderMatchState.LiveHeaderMatched,
+            PeInstallerRuntimeMarker marker = PeInstallerRuntimeMarker.None,
+            string? originalFileName = "")
+        {
+            string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(program.ImagePath + signerOrg)));
+            _ = Trust.RecordGuestImageSignature(
+                new GuestProcessImageSignatureEvent(
+                    program.Pid,
+                    program.StartKey,
+                    program.ImagePath,
+                    FileSizeBytes: 512_000,
+                    TimeDateStamp: 0x67000001u,
+                    SizeOfImage: 0x20000u,
+                    CheckSum: 0x12345u,
+                    LiveHeaderState: liveHeader,
+                    StaticFlags: PeStaticAnomalies.None,
+                    Marker: PeInstallerRuntimeMarker.None,
+                    AuthentihashSha256Hex: hash,
+                    CertBlobSha256Hex: hash,
+                    EmbeddedPkcs7Der: null,
+                    CompanyName: null,
+                    ProductName: null,
+                    OriginalFileName: null,
+                    ObservedAtUtc: Now),
+                CreateVerdict(signerOrg, hash, anomalies) with
+                {
+                    Marker = marker,
+                    VersionOriginalFileName = originalFileName is "" ? Path.GetFileName(program.ImagePath) : originalFileName,
+                });
+        }
+
+        /// <summary>Reports a library that the kernel did not check, or found unsigned with level 1.</summary>
+        public DetectionBatchOutput Load(LabProgram program, string libraryPath, byte signatureLevel = 0) =>
+            Observe(etw:
+            [
+                new TelemetryStructuredEtwEvent(
+                    ++_sequence,
+                    Now,
+                    TelemetryStructuredEtwKind.ModuleLoad,
+                    program.Pid,
+                    program.StartKey,
+                    Path.GetFileName(program.ImagePath),
+                    "ImageLoad",
+                    libraryPath,
+                    Detail: null,
+                    SignatureLevel: signatureLevel),
+            ]);
+
+        /// <summary>
+        /// Delivers the host's verdict on a loaded library; no organization means unsigned. A file that the guest
+        /// could not read or that is too large has no hash and stays unknown.
+        /// </summary>
+        public void VerifyLibrary(LabProgram program, string libraryPath, string? signerOrg, bool isReadable = true)
+        {
+            string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(libraryPath + signerOrg)));
+            HostAuthenticodeVerificationResult verdict = CreateVerdict(signerOrg, hash);
+            _ = Trust.RecordGuestImageSignature(
+                new GuestProcessImageSignatureEvent(
+                    program.Pid,
+                    program.StartKey,
+                    libraryPath,
+                    FileSizeBytes: 200_000,
+                    TimeDateStamp: 0x67000001u,
+                    SizeOfImage: 0x20000u,
+                    CheckSum: 0x12345u,
+                    LiveHeaderState: GuestImageHeaderMatchState.NotChecked,
+                    StaticFlags: PeStaticAnomalies.None,
+                    Marker: PeInstallerRuntimeMarker.None,
+                    AuthentihashSha256Hex: isReadable ? hash : null,
+                    CertBlobSha256Hex: null,
+                    EmbeddedPkcs7Der: null,
+                    CompanyName: null,
+                    ProductName: null,
+                    OriginalFileName: null,
+                    ObservedAtUtc: Now,
+                    ImageKind: GuestImageKind.LoadedModule),
+                isReadable ? verdict : verdict with { TrustTier = ImageSignatureTrustTier.Unknown });
+        }
+
+        private static HostAuthenticodeVerificationResult CreateVerdict(
+            string? signerOrg,
+            string hash,
+            HostAuthenticodeAnomalies anomalies = HostAuthenticodeAnomalies.None)
+        {
+            ImageSignatureTrustTier tier = signerOrg switch
+            {
+                null => ImageSignatureTrustTier.Unsigned,
+                "Microsoft Corporation" => ImageSignatureTrustTier.MicrosoftApp,
+                _ => ImageSignatureTrustTier.TrustedVendor,
+            };
+            return new HostAuthenticodeVerificationResult(
+                tier,
+                SignatureValid: signerOrg is not null,
+                HasValidTimestamp: signerOrg is not null,
+                TimestampUtc: null,
+                VerifiedPublisherOrg: signerOrg,
+                VerifiedSignerCommonName: signerOrg,
+                LeafThumbprintSha256: null,
+                RootThumbprintSha256: null,
+                AuthentihashSha256Hex: hash,
+                CertBlobSha256Hex: hash,
+                DigestAlgorithmOid: null,
+                OmahaTagExempted: false,
+                anomalies);
+        }
+
+        public DetectionBatchOutput LookUp(LabProgram program, string domain, ushort queryType = 1) =>
+            Observe(etw:
+            [
+                new TelemetryStructuredEtwEvent(
+                    ++_sequence,
+                    Now,
+                    TelemetryStructuredEtwKind.DnsQuery,
+                    program.Pid,
+                    program.StartKey,
+                    Path.GetFileName(program.ImagePath),
+                    "QueryCompleted",
+                    domain,
+                    Detail: null,
+                    AuxPort: queryType),
+            ]);
+
+        public DetectionBatchOutput Write(LabProgram program, string path) =>
+            Observe(files: [Read(program.Pid, program.StartKey, path, Path.GetFileName(program.ImagePath)) with { Action = "Modified" }]);
+
+        /// <summary>A change to the memory of another process, as the hook in <paramref name="source"/> reports it.</summary>
+        public TelemetryApiEvent Change(LabProgram source, int targetPid, string api = "NtMapViewOfSectionEx", uint callerTier = 1u) =>
+            new(
+                ++_sequence,
+                Now,
+                0x0301u,
+                "Memory",
+                api,
+                "ntdll.dll",
+                $"target=pid={targetPid} (0x2A4), base=0x500000, viewSize=65536 B, protect=PAGE_EXECUTE_READ",
+                "0x00000000",
+                Path.GetFileName(source.ImagePath),
+                source.Pid,
+                source.Pid + 1,
+                source.StartKey,
+                callerTier,
+                TargetProcessId: targetPid);
+
+        public TelemetrySecuritySignal Signal(LabProgram source, string code, string category, string detail) =>
+            new(
+                ++_sequence,
+                Now,
+                code,
+                category,
+                TelemetrySignalSeverity.Critical,
+                TelemetryTrustLevel.GuestReported,
+                Score: 95,
+                Summary: "Lab signal",
+                detail,
+                Path.GetFileName(source.ImagePath),
+                source.Pid,
+                source.StartKey,
+                TelemetrySource.UserApiHook);
+
+        public TelemetryProcessRecord Process(int pid, ulong startKey, string imagePath, DateTimeOffset? startedAtUtc = null) =>
+            new(pid, 1000, Path.GetFileName(imagePath), imagePath, Path.GetFileName(imagePath), startedAtUtc ?? Now, IsAlive: true, ProcessStartKey: startKey);
+
+        public TelemetryFileEvent Read(int pid, ulong startKey, string path, string? processName) =>
+            new(++_sequence, Now, "Read", path, processName, pid, 4096, null, false, ProcessStartKey: startKey);
+
+        public TelemetryApiEvent Open(int pid, ulong startKey, string path, string? processName) =>
+            new(++_sequence, Now, 0x0201u, "File", "NtCreateFile", "ntdll.dll", $@"path=\??\{path}", "0x0", processName, pid, pid + 1, startKey, 1u);
+
+        public TelemetryApiEvent Decrypt(LabProgram program) =>
+            new(++_sequence, Now, 0x0522u, "CryptoTls", "PK11_Decrypt", "nss3.dll", "blob", "0x0", Path.GetFileName(program.ImagePath), program.Pid, program.Pid + 1, program.StartKey, 1u);
+
+        public TelemetryApiEvent ListPasswords(LabProgram program) =>
+            new(++_sequence, Now, 0x0601u, "Credential", "CredEnumerateW", "advapi32.dll", "filter=(null)", "0x1", Path.GetFileName(program.ImagePath), program.Pid, program.Pid + 1, program.StartKey, 1u);
+
+        public TelemetryNetworkEvent Connect(LabProgram program) =>
+            new(++_sequence, Now, "HTTPS", "203.0.113.20", "example.com", 443, Path.GetFileName(program.ImagePath), program.Pid, ProcessStartKey: program.StartKey);
+
+        public void Dispose() => _clients.Dispose();
+
+        private SandboxDetectionPipeline CreatePipeline() =>
+            new(
+                "sbx-identity-lab",
+                "Identity Lab",
+                ownerSid: null,
+                _rulePacks,
+                _vault,
+                _clients,
+                new NeroReportEngine(_clients),
+                NullLogger.Instance,
+                timestampProvider: () => _clock,
+                processTrustTable: Trust,
+                exemptions: _exemptions);
+    }
+
+    [Fact]
+    public void BrowserStoreMatchWaitsForTheProcessIdentityAndClearsOnlyTheOwningBrowser()
+    {
+        // The browser's network process opens its own cookies before its process record has arrived. The hook
+        // reports no start key and the kernel event reports one; both must clear when the record shows up.
+        using (var edge = new PipelineLab(_tempRoot))
+        {
+            DateTimeOffset started = edge.Now;
+            edge.Advance(TimeSpan.FromMilliseconds(440));
+            DetectionBatchOutput early = edge.Observe(
+                files: [edge.Read(7328, 73_280ul, EdgeCookiesPath, "msedge.exe")],
+                apis: [edge.Open(7328, 0ul, EdgeCookiesPath, processName: null)]);
+            Assert.DoesNotContain(early.Findings, static f => f.RuleId is CookieReadRuleId or StoreOpenApiRuleId);
+            Assert.True(edge.Pipeline.HasPendingSliceWork);
+
+            edge.Advance(TimeSpan.FromMilliseconds(400));
+            DetectionBatchOutput identified = edge.Observe(processes: [edge.Process(7328, 73_280ul, EdgeInstallPath, started)]);
+            Assert.DoesNotContain(identified.Findings, static f => f.RuleId is CookieReadRuleId or StoreOpenApiRuleId);
+
+            DetectionBatchOutput final = edge.Pipeline.FinalizeSessionEvaluation(edge.Now);
+            Assert.DoesNotContain(final.Findings, static f => f.RuleId is CookieReadRuleId or StoreOpenApiRuleId);
+        }
+
+        // Hostile twin: same name and same early read, but the record shows a copy outside the install folder.
+        using (var renamed = new PipelineLab(_tempRoot))
+        {
+            DateTimeOffset readAt = renamed.Now;
+            _ = renamed.Observe(files: [renamed.Read(7400, 74_000ul, EdgeCookiesPath, "msedge.exe")]);
+            renamed.Advance(TimeSpan.FromMilliseconds(500));
+            DetectionBatchOutput identified = renamed.Observe(processes: [renamed.Process(7400, 74_000ul, @"C:\Users\admin\Downloads\msedge.exe", readAt)]);
+
+            DetectionFindingDto finding = Assert.Single(identified.Findings, static f => f.RuleId == CookieReadRuleId);
+            Assert.Equal(readAt, finding.FirstUtc);
+            Assert.Equal(7400, finding.LeadPid);
+            Assert.Equal("msedge.exe", finding.LeadActor);
+            Assert.Contains(finding.EvidenceSummaries!, static e => e.Contains("Cookies", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Hostile twin: a program that does not even claim to be the browser has nothing to wait for.
+        using (var stranger = new PipelineLab(_tempRoot))
+        {
+            DetectionBatchOutput output = stranger.Observe(files: [stranger.Read(7500, 75_000ul, EdgeCookiesPath, "updater_x.exe")]);
+            Assert.Contains(output.Findings, static f => f.RuleId == CookieReadRuleId);
+        }
+
+        // Hostile twin: injected code has no file, so the name of its host process excuses nothing.
+        using (var injected = new PipelineLab(_tempRoot))
+        {
+            DetectionBatchOutput output = injected.Observe(
+                apis: [injected.Open(7550, 75_500ul, EdgeCookiesPath, "msedge.exe") with { CallerTrustTier = 2u }]);
+            Assert.Contains(output.Findings, static f => f.RuleId == StoreOpenApiRuleId);
+        }
+
+        // Hostile twin: the reader exits and the real browser then gets the same process ID.
+        using (var reused = new PipelineLab(_tempRoot))
+        {
+            _ = reused.Observe(apis: [reused.Open(7600, 0ul, EdgeCookiesPath, processName: null)]);
+            reused.Advance(TimeSpan.FromSeconds(1));
+            DetectionBatchOutput output = reused.Observe(processes: [reused.Process(7600, 76_000ul, EdgeInstallPath)]);
+            Assert.Contains(output.Findings, static f => f.RuleId == StoreOpenApiRuleId);
+        }
+    }
+
+    [Fact]
+    public void HeldMatchBecomesANormalFindingOnTimeoutOverflowAndDetachAndRedlineChainsNeverWait()
+    {
+        // Nothing else arrives: the periodic flush must report the match once the window has passed.
+        using (var silent = new PipelineLab(_tempRoot))
+        {
+            DateTimeOffset firstReadAt = silent.Now;
+            for (int i = 0; i < 300; i++)
+            {
+                _ = silent.Observe(files: [silent.Read(8000, 80_000ul, EdgeCookiesPath, "msedge.exe")]);
+                silent.Advance(TimeSpan.FromMilliseconds(1));
+            }
+
+            DateTimeOffset lastReadAt = silent.Now - TimeSpan.FromMilliseconds(1);
+            silent.Advance(TimeSpan.FromSeconds(1));
+            Assert.False(silent.Pipeline.TryFlushPendingSliceIfDue(silent.Now, out DetectionBatchOutput? early)
+                && early!.Findings.Any(static f => f.RuleId == CookieReadRuleId));
+
+            silent.Advance(SandboxDetectionPipeline.IdentityHoldWindow);
+            Assert.True(silent.Pipeline.TryFlushPendingSliceIfDue(silent.Now, out DetectionBatchOutput? late));
+            DetectionFindingDto finding = Assert.Single(late!.Findings, static f => f.RuleId == CookieReadRuleId);
+            Assert.Equal(300, finding.Occurrences);
+            Assert.Equal(firstReadAt, finding.FirstUtc);
+            Assert.Equal(lastReadAt, finding.LastUtc);
+        }
+
+        // A flood of unidentified readers cannot push a match out unreported.
+        using (var flood = new PipelineLab(_tempRoot))
+        {
+            // One cookie read matches two ownership rules, so this is more than twice the capacity.
+            const int Readers = SandboxDetectionPipeline.MaxHeldMatches + 6;
+            var reads = new List<TelemetryFileEvent>(Readers);
+            for (int i = 0; i < Readers; i++)
+            {
+                reads.Add(flood.Read(9000 + (i * 4), 90_000ul + (ulong)i, EdgeCookiesPath, "msedge.exe"));
+            }
+
+            DetectionFindingDto[] atOnce = OwnershipFindings(flood.Observe(files: reads));
+            Assert.Equal((2 * Readers) - SandboxDetectionPipeline.MaxHeldMatches, atOnce.Length);
+
+            DetectionFindingDto[] final = OwnershipFindings(flood.Pipeline.FinalizeSessionEvaluation(flood.Now));
+            Assert.Equal(SandboxDetectionPipeline.MaxHeldMatches, final.Length);
+            Assert.Empty(final.Select(static f => f.FindingId).Intersect(atOnce.Select(static f => f.FindingId)));
+
+            static DetectionFindingDto[] OwnershipFindings(DetectionBatchOutput output) =>
+                [.. output.Findings.Where(static f => SandboxDetectionPipeline.BrowserOwnershipRuleIds.Contains(f.RuleId))];
+        }
+
+        // Reboot and hibernation detach the pipeline without a final evaluation.
+        using (var detached = new PipelineLab(_tempRoot))
+        {
+            _ = detached.Observe(files: [detached.Read(8100, 81_000ul, EdgeCookiesPath, "msedge.exe")]);
+            Assert.True(detached.Pipeline.TryReleaseHeldMatches(detached.Now, out DetectionBatchOutput? released));
+            Assert.Contains(released!.Findings, static f => f.RuleId == CookieReadRuleId);
+            Assert.False(detached.Pipeline.TryReleaseHeldMatches(detached.Now, out _));
+        }
+
+        // The theft chain fires in the same batch even though the identity is still open.
+        using (var chain = new PipelineLab(_tempRoot))
+        {
+            DetectionBatchOutput output = chain.Observe(
+                files: [chain.Read(8200, 82_000ul, EdgeLoginDataPath, "msedge.exe")],
+                apis: [new TelemetryApiEvent(5_000, chain.Now.AddMilliseconds(50), 0x0502u, "CryptoTls", "CryptUnprotectData", "crypt32.dll", "blob", "0x1", "msedge.exe", 8200, 8201, 82_000ul, 1u)]);
+            Assert.Contains(output.Findings, static f => f.RuleId == "SV.Chain.Stealer.EdgeCredDpapi");
+            Assert.DoesNotContain(output.Findings, static f => f.RuleId == "SV.Creds.Browser.EdgeStoreRead");
+        }
+    }
+
+    [Fact]
+    public async Task RebootStoresMatchesThatWereStillWaitingForAProcessIdentity()
+    {
+        const string SandboxId = "sbx-identity-reboot";
+        string dataRoot = Path.Combine(_tempRoot, "identity-reboot");
+        Directory.CreateDirectory(dataRoot);
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var hcs = new HcsComputeManager();
+        using var hcn = new HcnNetworkManager();
+        var vhdx = new VhdxManager();
+        await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+        var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
+        string dbPath = SandboxTelemetryDatabase.GetDatabasePath(dataRoot, SandboxId);
+        try
+        {
+            using (var coordinator = new SandboxTelemetryCoordinator(configStore, new GuestControlClient(), runtime))
+            {
+                coordinator.MergeGuestBatch(
+                    SandboxId,
+                    "Identity Reboot",
+                    new GuestTelemetryBatch(
+                        LastSequence: 1,
+                        Processes: [],
+                        Files:
+                        [
+                            new TelemetryFileEvent(1, DateTimeOffset.UtcNow, "Read", EdgeCookiesPath, "msedge.exe", 8300, 4096, null, false, ProcessStartKey: 83_000ul),
+                        ],
+                        Registry: [],
+                        Network: []));
+                Assert.DoesNotContain(LoadFindings(), static f => f.RuleId == CookieReadRuleId);
+
+                coordinator.MarkSandboxRebooting(SandboxId);
+                Assert.Contains(LoadFindings(), static f => f.RuleId == CookieReadRuleId);
+            }
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
+        }
+
+        List<DetectionFindingDto> LoadFindings()
+        {
+            using var db = new SandboxTelemetryDatabase(SandboxId, "Identity Reboot", dbPath, NullLogger.Instance, readOnly: true);
+            return db.LoadDetectionFindings(bootSeq: 1);
+        }
+    }
+
+    [Fact]
+    public void OnlySingleEventRulesThatDependOnBrowserOwnershipMayWait()
+    {
+        string[] identityMarkers = ["isOwningBrowser", "browser_cred_open", "cred_vault_access"];
+        var dependent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (RulePackDescriptor pack in BuiltInRulePackRegistry.AllDescriptors)
+        {
+            using JsonDocument document = JsonDocument.Parse(BuiltInRulePackRegistry.GetRawUtf8(pack.PackId));
+            foreach (JsonElement rule in document.RootElement.GetProperty("rules").EnumerateArray())
+            {
+                // Only these two shapes report a match that depends on whether the program is an impostor.
+                bool dependsOnIdentity = identityMarkers.Any(marker => rule.GetRawText().Contains(marker, StringComparison.Ordinal));
+                Assert.True(
+                    !dependsOnIdentity
+                        || rule.TryGetProperty("sequence", out _)
+                        || (rule.TryGetProperty("where", out _) && !rule.TryGetProperty("withinSeconds", out _)),
+                    rule.GetProperty("id").GetString());
+
+                if (rule.GetProperty("isRedline").GetBoolean() || !rule.TryGetProperty("where", out JsonElement where) || rule.TryGetProperty("withinSeconds", out _))
+                {
+                    continue;
+                }
+
+                bool excusesOwner = rule.TryGetProperty("except", out JsonElement except)
+                    && except.ValueKind == JsonValueKind.Object
+                    && except.TryGetProperty("isOwningBrowser", out JsonElement owning)
+                    && owning.ValueEquals("true");
+                if (excusesOwner || where.GetRawText().Contains("browser_cred_open", StringComparison.Ordinal))
+                {
+                    Assert.True(dependent.Add(rule.GetProperty("id").GetString()!));
+                }
+            }
+        }
+
+        Assert.Equal(
+            dependent.Order(StringComparer.OrdinalIgnoreCase),
+            SandboxDetectionPipeline.BrowserOwnershipRuleIds.Order(StringComparer.OrdinalIgnoreCase));
+    }
+
+    // =========================================================================
+    // Actor exemptions: verified identity and exact behavior, always visible
+    // =========================================================================
+
+    private const string ExplorerPath = @"C:\Windows\explorer.exe";
+    private const string WebViewPath = @"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\140.0.0.0\msedgewebview2.exe";
+    private const string FirefoxHelperPath = @"C:\Program Files\Mozilla Firefox\uninstall\helper.exe";
+    private const string FirefoxShortcutPath = @"C:\Users\admin\Desktop\Firefox.lnk";
+    private const string PasteRuleId = "SV.C2.Channel.PasteSiteFetch";
+    private const string ShortcutRuleId = "SV.Browser.Abuse.ShortcutHijack";
+    private const string FirefoxPath = @"C:\Program Files\Mozilla Firefox\firefox.exe";
+    private const string FirefoxStorePath = @"C:\Users\admin\AppData\Roaming\Mozilla\Firefox\Profiles\a1b2.default-release\key4.db";
+    private const string HollowingRuleId = "SV.Hook.Inject.ProcessHollowing";
+    private const string SectionMapRuleId = "SV.Hook.Inject.RemoteSectionMap";
+    private const string ChildSetupId = ActorExemption.FindingRuleIdPrefix + "Firefox.ChildSetup";
+
+    /// <summary>Entries that work with today's rules. They drive the real pipeline, but are not shipped.</summary>
+    private const string LabExceptions = """
+        {
+          "version": 1,
+          "identities": {
+            "webView": { "names": ["msedgewebview2.exe"], "tier": ["MicrosoftApp"], "signerOrg": ["Microsoft Corporation"] },
+            "firefoxHelper": { "names": ["helper.exe"], "tier": ["TrustedVendor"], "signerOrg": ["Mozilla Corporation"] }
+          },
+          "exceptions": [
+            {
+              "id": "Lab.SiteLookup",
+              "rules": ["SV.C2.Channel.PasteSiteFetch", "SV.C2.Channel.DynamicDns"],
+              "actors": ["webView"],
+              "behavior": { "dnsQueryType": ["1", "28", "65"] },
+              "scope": "action", "owner": "tests", "reviewBy": "2099-12-31",
+              "proof": {
+                "benign": "WebView in a signed app looks up a paste site",
+                "hostile": "Unsigned program named after WebView looks up a paste site"
+              },
+              "title": "Lookup by WebView", "reason": "English reason",
+              "i18n": {
+                "zh-CN": { "title": "WebView 查询", "reason": "简体原因" },
+                "zh-TW": { "title": "WebView 查詢", "reason": "繁體原因" },
+                "ja-JP": { "title": "WebView の検索", "reason": "日本語の理由" }
+              }
+            },
+            {
+              "id": "Lab.Shortcut",
+              "rules": ["SV.Browser.Abuse.ShortcutHijack"],
+              "actors": ["firefoxHelper"],
+              "behavior": { "fileName": ["Firefox.lnk", "Google Chrome.lnk"] },
+              "scope": "action", "owner": "tests", "reviewBy": "2099-12-31",
+              "proof": {
+                "benign": "Firefox setup helper refreshes the Firefox shortcut",
+                "hostile": "Program signed by another company uses the same name on the Firefox shortcut"
+              },
+              "title": "Shortcut by Firefox", "reason": "English reason",
+              "i18n": {
+                "zh-CN": { "title": "Firefox 快捷方式", "reason": "简体原因" },
+                "zh-TW": { "title": "Firefox 捷徑", "reason": "繁體原因" },
+                "ja-JP": { "title": "Firefox のショートカット", "reason": "日本語の理由" }
+              }
+            }
+          ]
+        }
+        """;
+
+    /// <summary>One entry per proof named in the exception file. A missing case fails the replay test.</summary>
+    private static readonly Dictionary<string, Func<PipelineLab, DetectionBatchOutput>> s_exemptionProofs =
+        new(StringComparer.Ordinal)
+        {
+            ["Installed Firefox prepares a Firefox process that it just started"] = static lab =>
+                PrepareChild(lab, StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation")),
+            ["Unsigned program named firefox.exe prepares a copy of itself"] = static lab =>
+                PrepareChild(lab, StartFirefoxPair(lab, @"C:\Users\admin\AppData\Local\Temp\firefox.exe", signerOrg: null)),
+            ["Installed Firefox changes system code inside its own process"] = static lab =>
+                ChangeOwnSystemCode(lab, lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", lab.Start(1000, ExplorerPath))),
+            ["Unsigned program named firefox.exe changes system code inside its own process"] = static lab =>
+            {
+                LabProgram impostor = lab.Start(3600, FirefoxPath, lab.Start(1000, ExplorerPath));
+                lab.Verify(impostor, signerOrg: null);
+                return ChangeOwnSystemCode(lab, impostor);
+            },
+            ["Signed Chrome looks up a paste site"] = static lab =>
+                lab.LookUp(
+                    lab.StartSigned(3400, @"C:\Program Files\Google\Chrome\Application\chrome.exe", "Google LLC", lab.Start(1000, ExplorerPath)),
+                    "pastebin.com"),
+            ["Unsigned program named chrome.exe looks up a paste site"] = static lab =>
+            {
+                LabProgram impostor = lab.Start(3500, @"C:\Users\admin\AppData\Local\Temp\chrome.exe", lab.Start(1000, ExplorerPath));
+                lab.Verify(impostor, signerOrg: null);
+                return lab.LookUp(impostor, "pastebin.com");
+            },
+            ["WebView in a signed app looks up a paste site"] = static lab =>
+                lab.LookUp(StartWebView(lab, hostSignerOrg: "Contoso Ltd"), "pastebin.com"),
+            ["Unsigned program named after WebView looks up a paste site"] = static lab =>
+            {
+                LabProgram explorer = lab.Start(1000, ExplorerPath);
+                LabProgram impostor = lab.Start(3100, @"C:\Users\admin\AppData\Local\Temp\msedgewebview2.exe", explorer);
+                lab.Verify(impostor, signerOrg: null);
+                return lab.LookUp(impostor, "pastebin.com");
+            },
+            ["Firefox setup helper refreshes the Firefox shortcut"] = static lab =>
+                lab.Write(StartFirefoxHelper(lab), FirefoxShortcutPath),
+            ["Program signed by another company uses the same name on the Firefox shortcut"] = static lab =>
+                lab.Write(
+                    lab.StartSigned(3200, @"C:\Program Files\Contoso\helper.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath)),
+                    FirefoxShortcutPath),
+        };
+
+    private static readonly string[] s_exemptionLocales = ["en-US", "zh-CN", "zh-TW", "ja-JP"];
+
+    internal static ActorExemptionSet CreateLabExemptions() => ParseExceptions(static _ => { });
+
+    private PipelineLab CreateExemptionLab() => new(_tempRoot, CreateLabExemptions());
+
+    private static LabProgram StartWebView(PipelineLab lab, string? hostSignerOrg)
+    {
+        LabProgram explorer = lab.Start(1000, ExplorerPath);
+        LabProgram host = lab.Start(3000, @"C:\Program Files\Contoso\notes.exe", explorer);
+        lab.Verify(host, hostSignerOrg);
+        return lab.StartSigned(3004, WebViewPath, "Microsoft Corporation", host);
+    }
+
+    private static LabProgram StartFirefoxHelper(PipelineLab lab) =>
+        lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", lab.Start(1000, ExplorerPath));
+
+    /// <summary>Firefox starts through a small launcher process that then prepares the real browser process.</summary>
+    private static (LabProgram Launcher, LabProgram Child) StartFirefoxPair(PipelineLab lab, string imagePath, string? signerOrg)
+    {
+        LabProgram launcher = lab.Start(3600, imagePath, lab.Start(1000, ExplorerPath));
+        LabProgram child = lab.Start(3604, imagePath, launcher);
+        lab.Verify(launcher, signerOrg);
+        lab.Verify(child, signerOrg);
+        return (launcher, child);
+    }
+
+    private static DetectionBatchOutput PrepareChild(PipelineLab lab, (LabProgram Launcher, LabProgram Child) pair) =>
+        PrepareProcess(lab, pair.Launcher, pair.Child.Pid);
+
+    /// <summary>Maps code into a process that has not run yet and starts it, which the hook reports as hollowing.</summary>
+    private static DetectionBatchOutput PrepareProcess(PipelineLab lab, LabProgram source, int targetPid, uint callerTier = 1u) =>
+        lab.Observe(
+            apis: [lab.Change(source, targetPid, callerTier: callerTier)],
+            signals:
+            [
+                lab.Signal(source, "ProcessHollowing", "Process", $"Detected process hollowing sequence. (tid=11, trustTier={callerTier}, rva=0x22652, aux=0x{targetPid:X}00000010)"),
+            ]);
+
+    private static DetectionBatchOutput ChangeOwnSystemCode(PipelineLab lab, LabProgram program, uint callerTier = 1u) =>
+        lab.Observe(signals:
+        [
+            lab.Signal(program, "UnhookProtectText", "Integrity", $"System code made writable. (tid=11, trustTier={callerTier}, rva=0x16561, aux=0x40)"),
+        ]);
+
+    private static bool IsExplained(DetectionFindingDto finding) =>
+        finding.RuleId.StartsWith(ActorExemption.FindingRuleIdPrefix, StringComparison.Ordinal);
+
+    [Fact]
+    public void EveryExemptionExplainsItsProgramAndNotItsImpostor()
+    {
+        ActorExemptionSet builtIn = ActorExemptionSet.BuiltIn;
+        Assert.InRange(builtIn.All.Count, 0, ActorExemptionSet.MaxExemptions);
+        foreach (ActorExemption exemption in builtIn.All)
+        {
+            Assert.True(
+                exemption.ReviewBy >= DateOnly.FromDateTime(DateTime.UtcNow),
+                $"Exception '{exemption.Id}' was due for review on {exemption.ReviewBy:yyyy-MM-dd}. Check that it is still needed, then move the date or delete the entry.");
+            Assert.All(s_exemptionLocales, locale =>
+            {
+                Assert.True(RuleLocalizationCatalog.TryGetRuleText(exemption.FindingRuleId, locale, out LocalizedRuleText? text));
+                Assert.Equal(exemption.GetText(locale), text);
+            });
+        }
+
+        ActorExemptionSet lab = CreateLabExemptions();
+        foreach ((ActorExemptionSet set, ActorExemption exemption) in new[] { builtIn, lab }.SelectMany(static set => set.All, static (set, exemption) => (set, exemption)))
+        {
+            using (var benign = new PipelineLab(_tempRoot, set))
+            {
+                DetectionBatchOutput output = s_exemptionProofs[exemption.BenignProof](benign);
+                DetectionFindingDto explained = Assert.Single(output.Findings, IsExplained);
+                Assert.Equal(exemption.FindingRuleId, explained.RuleId);
+                Assert.Equal(TelemetrySignalSeverity.Info, explained.Severity);
+                Assert.Contains(explained.EvidenceSummaries!, line => exemption.RuleIds.Any(rule => line.StartsWith(rule, StringComparison.Ordinal)));
+                Assert.DoesNotContain(output.Findings, f => exemption.RuleIds.Contains(f.RuleId, StringComparer.Ordinal));
+
+                DetectionBatchOutput final = benign.Pipeline.FinalizeSessionEvaluation(benign.Now);
+                Assert.Equal(0.0, final.UpdatedState!.PersistRisk + final.UpdatedState.BurstRisk);
+            }
+
+            using (var hostile = new PipelineLab(_tempRoot, set))
+            {
+                DetectionBatchOutput output = s_exemptionProofs[exemption.HostileProof](hostile);
+                Assert.Contains(output.Findings, f => exemption.RuleIds.Contains(f.RuleId, StringComparer.Ordinal));
+                Assert.DoesNotContain(output.Findings, IsExplained);
+            }
+
+            Assert.Equal(s_exemptionLocales.Length, s_exemptionLocales.Select(locale => exemption.GetText(locale).Title).Distinct(StringComparer.Ordinal).Count());
+        }
+    }
+
+    [Fact]
+    public void ExemptionIsVoidOnceTheProcessOrItsAncestryIsNoLongerTrustworthy()
+    {
+        (string Name, Func<PipelineLab, LabProgram> Arrange)[] cases =
+        [
+            ("unsigned library loaded from a user folder", static lab =>
+            {
+                LabProgram helper = StartFirefoxHelper(lab);
+                Assert.True(lab.Trust.RecordLoadedModuleSignal(helper.Pid, helper.StartKey, @"C:\Users\admin\AppData\Local\Temp\version.dll", 1));
+                return helper;
+            }),
+            ("unsigned plug-in that it unpacked itself", static lab =>
+            {
+                const string plugin = @"C:\Users\admin\AppData\Local\Temp\nsk3A1F.tmp\PinToTaskbar.dll";
+                LabProgram helper = lab.Start(3300, FirefoxHelperPath, lab.Start(1000, ExplorerPath));
+                lab.Verify(helper, "Mozilla Corporation", marker: PeInstallerRuntimeMarker.Nsis);
+                _ = lab.Write(helper, plugin);
+                _ = lab.Trust.RecordLoadedModuleSignal(helper.Pid, helper.StartKey, plugin, 1);
+                Assert.True(lab.Trust.TryGetProcessTrust(helper.Pid, helper.StartKey)!.HasOwnInstallerPlugin);
+                return helper;
+            }),
+            ("started by an unsigned program", static lab =>
+            {
+                LabProgram dropper = lab.Start(2900, @"C:\Users\admin\Downloads\free_tool.exe", lab.Start(1000, ExplorerPath));
+                lab.Verify(dropper, signerOrg: null);
+                return lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", dropper);
+            }),
+            ("file in memory differs from the file on disk", static lab =>
+            {
+                LabProgram helper = lab.Start(3300, FirefoxHelperPath, lab.Start(1000, ExplorerPath));
+                lab.Verify(helper, "Mozilla Corporation", liveHeader: GuestImageHeaderMatchState.ToctouMismatch);
+                return helper;
+            }),
+            ("signature anomaly", static lab =>
+            {
+                LabProgram helper = lab.Start(3300, FirefoxHelperPath, lab.Start(1000, ExplorerPath));
+                lab.Verify(helper, "Mozilla Corporation", HostAuthenticodeAnomalies.CertPaddingAnomaly);
+                return helper;
+            }),
+            ("earlier serious detection on the same process", static lab =>
+            {
+                LabProgram helper = StartFirefoxHelper(lab);
+                _ = lab.Trust.RecordSuspiciousBehavior(helper.Pid, helper.StartKey, TelemetrySignalSeverity.High, ["T1055"]);
+                return helper;
+            }),
+            ("code written into it by another program", static lab =>
+            {
+                LabProgram helper = StartFirefoxHelper(lab);
+                LabProgram injector = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                _ = lab.Observe(apis: [lab.Change(injector, helper.Pid, "WriteProcessMemory")]);
+                return helper;
+            }),
+            ("code written into it before its start was reported", static lab =>
+            {
+                LabProgram explorer = lab.Start(1000, ExplorerPath);
+                LabProgram injector = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", explorer);
+                _ = lab.Observe(apis: [lab.Change(injector, targetPid: 3300, "WriteProcessMemory")]);
+                return StartFirefoxHelper(lab);
+            }),
+            ("thread taken over by another program", static lab =>
+            {
+                LabProgram helper = StartFirefoxHelper(lab);
+                LabProgram injector = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                _ = lab.Observe(etw: [new TelemetryStructuredEtwEvent(
+                    900,
+                    lab.Now,
+                    TelemetryStructuredEtwKind.ThreadContext,
+                    injector.Pid,
+                    injector.StartKey,
+                    "notes.exe",
+                    "SetContextThread",
+                    "helper.exe",
+                    Detail: null,
+                    TargetProcessId: helper.Pid,
+                    TargetProcessStartKey: helper.StartKey)]);
+                return helper;
+            }),
+            ("thread started in the program that started it", static lab =>
+                StartHelperFromChangedProgram(lab, static (lab, injector, parent) => lab.Observe(apis: [lab.Change(injector, parent.Pid, "NtCreateThreadEx")]))),
+            ("code mapped into the program that started it", static lab =>
+                StartHelperFromChangedProgram(lab, static (lab, injector, parent) => lab.Observe(apis: [lab.Change(injector, parent.Pid)]))),
+            ("waiting thread of the program that started it redirected by a write", static lab =>
+                StartHelperFromChangedProgram(lab, static (lab, injector, parent) => lab.Observe(
+                    apis: [lab.Change(injector, parent.Pid, "NtWriteVirtualMemory")],
+                    signals: [lab.Signal(injector, "WaitingThreadHijacking", "Process", $"Return address replaced. (tid=11, trustTier=1, rva=0x1000, aux=0x{parent.Pid:X}00000010)")]))),
+            ("call queued to a thread of Explorer", static lab =>
+            {
+                LabProgram explorer = lab.Start(1000, ExplorerPath);
+                LabProgram injector = lab.StartSigned(2800, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", explorer);
+                _ = lab.Observe(apis: [lab.Change(injector, explorer.Pid, "NtQueueApcThread")]);
+                return lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", explorer);
+            }),
+            ("code written into an earlier process of the same program", static lab =>
+            {
+                LabProgram first = StartFirefoxHelper(lab);
+                LabProgram injector = lab.StartSigned(2800, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                _ = lab.Observe(apis: [lab.Change(injector, first.Pid, "WriteProcessMemory")]);
+                return lab.StartSigned(3310, FirefoxHelperPath, "Mozilla Corporation", first);
+            }),
+            ("another program of the same company under this name", static lab =>
+            {
+                LabProgram helper = lab.Start(3300, FirefoxHelperPath, lab.Start(1000, ExplorerPath));
+                lab.Verify(helper, "Mozilla Corporation", originalFileName: "pingsender.exe");
+                return helper;
+            }),
+            ("signed file that does not say what it was called", static lab =>
+            {
+                LabProgram helper = lab.Start(3300, FirefoxHelperPath, lab.Start(1000, ExplorerPath));
+                lab.Verify(helper, "Mozilla Corporation", originalFileName: null);
+                return helper;
+            }),
+            ("started by a program that could not be checked", static lab =>
+            {
+                LabProgram starter = lab.Start(2900, @"C:\Users\admin\Downloads\free_tool.exe", lab.Start(1000, ExplorerPath));
+                lab.Advance(ProcessTrustTable.VerdictWaitLimit);
+                return lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", starter);
+            }),
+            ("earlier serious detection on the program that started it", static lab =>
+            {
+                LabProgram parent = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                LabProgram helper = lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", parent);
+                _ = lab.Trust.RecordSuspiciousBehavior(parent.Pid, parent.StartKey, TelemetrySignalSeverity.High, ["T1055"]);
+                return helper;
+            }),
+        ];
+
+        foreach ((string name, Func<PipelineLab, LabProgram> arrange) in cases)
+        {
+            using var lab = CreateExemptionLab();
+            DetectionBatchOutput output = lab.Write(arrange(lab), FirefoxShortcutPath);
+            Assert.True(output.Findings.Any(static f => f.RuleId == ShortcutRuleId), name);
+            Assert.False(output.Findings.Any(IsExplained), name);
+        }
+
+        // A tool that keeps the positions of the desktop icons exchanges data with Explorer through a buffer there.
+        using (var lab = CreateExemptionLab())
+        {
+            LabProgram helper = lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", StartExplorerWithIconTool(lab));
+            Assert.Contains(lab.Write(helper, FirefoxShortcutPath).Findings, IsExplained);
+        }
+
+        using (var lab = new PipelineLab(_tempRoot))
+        {
+            LabProgram explorer = StartExplorerWithIconTool(lab);
+            LabProgram firefox = lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", explorer);
+            LabProgram child = lab.StartSigned(3604, FirefoxPath, "Mozilla Corporation", firefox);
+            DetectionBatchOutput output = PrepareProcess(lab, firefox, child.Pid);
+            Assert.Contains(output.Findings, IsExplained);
+            Assert.DoesNotContain(output.Findings, static f => f.RuleId is HollowingRuleId or SectionMapRuleId);
+            Assert.Contains(ChangeOwnSystemCode(lab, firefox).Findings, IsExplained);
+        }
+
+        // Developer tools and Windows itself start browsers through script hosts, shells, and WMI.
+        foreach ((string starterPath, string? starterSigner) in new[]
+        {
+            (@"C:\Program Files\PowerShell\7\pwsh.exe", "Microsoft Corporation"),
+            (@"C:\Windows\System32\cmd.exe", null),
+            (@"C:\Windows\System32\wbem\WmiPrvSE.exe", null),
+        })
+        {
+            using var lab = CreateExemptionLab();
+            LabProgram starter = lab.Start(2900, starterPath, lab.Start(1000, ExplorerPath));
+            lab.Verify(starter, starterSigner);
+            DetectionBatchOutput output = lab.Write(lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", starter), FirefoxShortcutPath);
+            Assert.True(output.Findings.Any(IsExplained), starterPath);
+        }
+
+        // Same program and rule, but not the behavior the entry describes.
+        using (var lab = CreateExemptionLab())
+        {
+            DetectionBatchOutput output = lab.Write(StartFirefoxHelper(lab), @"C:\Users\admin\Desktop\Firefox (free upgrade).lnk");
+            Assert.Contains(output.Findings, static f => f.RuleId == ShortcutRuleId);
+        }
+
+        using (var lab = CreateExemptionLab())
+        {
+            DetectionBatchOutput output = lab.LookUp(StartWebView(lab, "Contoso Ltd"), "x1.duckdns.org", queryType: 16);
+            Assert.Contains(output.Findings, static f => f.RuleId == "SV.C2.Channel.DynamicDns");
+        }
+
+        // WebView acts for the program that hosts it, so an unsigned host gets no excuse.
+        using (var lab = CreateExemptionLab())
+        {
+            DetectionBatchOutput output = lab.LookUp(StartWebView(lab, hostSignerOrg: null), "pastebin.com");
+            Assert.Contains(output.Findings, static f => f.RuleId == PasteRuleId);
+        }
+
+        static LabProgram StartExplorerWithIconTool(PipelineLab lab)
+        {
+            LabProgram explorer = lab.Start(1000, ExplorerPath);
+            LabProgram iconTool = lab.StartSigned(2800, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", explorer);
+            _ = lab.Observe(apis: [lab.Change(iconTool, explorer.Pid, "WriteProcessMemory")]);
+            return explorer;
+        }
+
+        static LabProgram StartHelperFromChangedProgram(PipelineLab lab, Action<PipelineLab, LabProgram, LabProgram> change)
+        {
+            LabProgram explorer = lab.Start(1000, ExplorerPath);
+            LabProgram injector = lab.StartSigned(2800, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", explorer);
+            LabProgram parent = lab.StartSigned(2900, @"C:\Program Files\Fabrikam\setup.exe", "Fabrikam Inc", explorer);
+            change(lab, injector, parent);
+            return lab.StartSigned(3300, FirefoxHelperPath, "Mozilla Corporation", parent);
+        }
+    }
+
+    [Fact]
+    public void ForeignLibraryIsExcusedOnlyOnceItsSignatureIsVerified()
+    {
+        const string foreign = @"C:\Users\admin\AppData\Local\Temp\version.dll";
+        const string antivirus = @"C:\ProgramData\Contoso\Antivirus\scan.dll";
+        foreach (bool isInChild in new[] { false, true })
+        {
+            // Firefox loads its own libraries, some too large to be checked, and those of Windows.
+            using (var lab = new PipelineLab(_tempRoot))
+            {
+                (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                LabProgram host = isInChild ? pair.Child : pair.Launcher;
+                foreach (string own in new[] { @"C:\Program Files\Mozilla Firefox\xul.dll", @"C:\Program Files\Mozilla Firefox\nss3.dll", @"C:\Windows\System32\version.dll" })
+                {
+                    _ = lab.Load(host, own);
+                }
+
+                lab.VerifyLibrary(host, @"C:\Program Files\Mozilla Firefox\xul.dll", signerOrg: null, isReadable: false);
+                AssertExcused(PrepareChild(lab, pair), true, "own libraries");
+                AssertExcused(ChangeOwnSystemCode(lab, host), true, "own libraries");
+            }
+
+            // A signed library of another product waits for its check and is then accepted for good.
+            using (var lab = new PipelineLab(_tempRoot))
+            {
+                (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                LabProgram host = isInChild ? pair.Child : pair.Launcher;
+                _ = lab.Load(host, antivirus);
+                Assert.Empty(PrepareChild(lab, pair).Findings);
+                Assert.Empty(ChangeOwnSystemCode(lab, host).Findings);
+                lab.Advance(TimeSpan.FromSeconds(2));
+                lab.VerifyLibrary(host, antivirus, "Contoso Ltd");
+                DetectionBatchOutput output = lab.Observe();
+                Assert.Equal(2, output.Findings.Count(IsExplained));
+                AssertExcused(output, true, "verified library");
+                lab.Advance(ProcessTrustTable.VerdictWaitLimit);
+                _ = lab.Load(host, antivirus);
+                AssertExcused(PrepareChild(lab, pair), true, "verified library");
+            }
+
+            // Users can write to some folders of Windows, such as Temp.
+            (string Name, string Library, Action<PipelineLab, LabProgram> Act)[] hostile =
+            [
+                ("unsigned", foreign, static (lab, host) => lab.VerifyLibrary(host, foreign, signerOrg: null)),
+                ("could not be read", foreign, static (lab, host) => lab.VerifyLibrary(host, foreign, signerOrg: null, isReadable: false)),
+                ("no answer", foreign, static (lab, _) => lab.Advance(ProcessTrustTable.VerdictWaitLimit)),
+                ("no answer in Windows", @"C:\Windows\Temp\version.dll", static (lab, _) => lab.Advance(ProcessTrustTable.VerdictWaitLimit)),
+            ];
+            foreach ((string name, string library, Action<PipelineLab, LabProgram> act) in hostile)
+            {
+                // The answer comes before or after what the library does.
+                foreach (bool isEarly in new[] { true, false })
+                {
+                    using var lab = new PipelineLab(_tempRoot);
+                    (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                    LabProgram host = isInChild ? pair.Child : pair.Launcher;
+                    _ = lab.Load(host, library);
+                    if (isEarly)
+                    {
+                        act(lab, host);
+                    }
+
+                    DateTimeOffset preparedAt = lab.Now;
+                    DetectionBatchOutput output = PrepareChild(lab, pair);
+                    if (!isEarly)
+                    {
+                        Assert.Empty(output.Findings);
+                        act(lab, host);
+                        output = lab.Observe();
+                    }
+
+                    AssertExcused(output, false, name);
+                    Assert.Equal(preparedAt, Assert.Single(output.Findings, static f => f.RuleId == HollowingRuleId).FirstUtc);
+                    output = ChangeOwnSystemCode(lab, host);
+                    Assert.Contains(output.Findings, static f => f.RuleId == "SV.Hook.Evasion.UnhookProtectText");
+                    AssertExcused(output, false, name);
+                }
+            }
+
+            // More libraries than can be followed.
+            using (var lab = new PipelineLab(_tempRoot))
+            {
+                (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                LabProgram host = isInChild ? pair.Child : pair.Launcher;
+                for (int i = 0; i < 40; i++)
+                {
+                    string library = $@"C:\ProgramData\Contoso\part{i}.dll";
+                    _ = lab.Load(host, library);
+                    lab.VerifyLibrary(host, library, "Contoso Ltd");
+                }
+
+                AssertExcused(PrepareChild(lab, pair), false, "too many");
+            }
+        }
+
+        // A library that arrives later does not change what was explained before, but everything after it.
+        using (var late = new PipelineLab(_tempRoot))
+        {
+            (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(late, FirefoxPath, "Mozilla Corporation");
+            AssertExcused(PrepareChild(late, pair), true, "before");
+            _ = late.Load(pair.Launcher, foreign);
+            late.VerifyLibrary(pair.Launcher, foreign, signerOrg: null, isReadable: false);
+            Assert.Empty(late.Observe().Findings);
+            AssertExcused(PrepareChild(late, pair), false, "after");
+        }
+
+        static void AssertExcused(DetectionBatchOutput output, bool isExcused, string name)
+        {
+            Assert.True(output.Findings.Any(IsExplained) == isExcused, name);
+            Assert.True(output.Findings.Any(static f => !IsExplained(f)) != isExcused, name);
+        }
+    }
+
+    [Fact]
+    public void InjectionIsRememberedForTheNextProcessWithTheSameId()
+    {
+        // The guest reports a write before the start of its target, while an exited program is still known under the ID.
+        foreach ((double startDelay, bool isMarked) in new[] { (0d, true), (4d, true), (6d, false) })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram explorer = lab.Start(1000, ExplorerPath);
+            LabProgram injector = lab.Start(2900, @"C:\Users\admin\Downloads\free_tool.exe", explorer);
+            lab.Verify(injector, signerOrg: null);
+            _ = lab.StartSigned(3600, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", explorer);
+            _ = lab.Observe(apis: [lab.Change(injector, targetPid: 3600, "NtWriteVirtualMemory")]);
+            lab.Advance(TimeSpan.FromSeconds(startDelay));
+            LabProgram firefox = lab.Start(3600, FirefoxPath, explorer, reuse: 1);
+            lab.Verify(firefox, "Mozilla Corporation");
+            Assert.Equal(isMarked, lab.LookUp(firefox, "pastebin.com").Findings.Any(static f => f.RuleId == PasteRuleId));
+        }
+
+        // Firefox prepares its own child under an ID that another program had before.
+        using var own = new PipelineLab(_tempRoot);
+        LabProgram launcher = own.StartSigned(3600, FirefoxPath, "Mozilla Corporation", own.Start(1000, ExplorerPath));
+        _ = own.StartSigned(3604, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", own.Start(1000, ExplorerPath));
+        _ = own.Observe(apis: [own.Change(launcher, targetPid: 3604, "NtWriteVirtualMemory")]);
+        LabProgram child = own.Start(3604, FirefoxPath, launcher, reuse: 1);
+        own.Verify(child, "Mozilla Corporation");
+        Assert.Contains(own.LookUp(child, "pastebin.com").Findings, IsExplained);
+    }
+
+    [Fact]
+    public void BrowserLookupsAreExcusedOnlyFromTheRealInstallFolderUnderTheOriginalName()
+    {
+        const string edge = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        const string userChrome = @"C:\Users\admin\AppData\Local\Google\Chrome\Application\chrome.exe";
+        (string Path, string Signer, string? OriginalName, bool IsExcused)[] browsers =
+        [
+            (edge, "Microsoft Corporation", "msedge.exe", true),
+            (FirefoxPath, "Mozilla Corporation", "firefox.exe", true),
+            (userChrome, "Google LLC", "chrome.exe", true),
+
+            // A signed script host under the browser's name, even in the browser's own folder.
+            (edge, "Microsoft Corporation", "pwsh.dll", false),
+            (edge, "Microsoft Corporation", null, false),
+
+            // A genuine browser that was copied to where anyone can put a library next to it.
+            (@"C:\Users\admin\AppData\Local\Temp\app\msedge.exe", "Microsoft Corporation", "msedge.exe", false),
+            (@"C:\Users\admin\Desktop\Mozilla Firefox\firefox.exe", "Mozilla Corporation", "firefox.exe", false),
+            (@"C:\Tools\Google\Chrome\Application\chrome.exe", "Google LLC", "chrome.exe", false),
+        ];
+        foreach ((string path, string signer, string? originalName, bool isExcused) in browsers)
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram browser = lab.Start(3400, path, lab.Start(1000, ExplorerPath));
+            lab.Verify(browser, signer, originalFileName: originalName);
+            DetectionBatchOutput output = lab.LookUp(browser, "pastebin.com");
+            Assert.True(output.Findings.Any(IsExplained) == isExcused, $"{path} ({originalName})");
+            Assert.True(output.Findings.Any(static f => f.RuleId == PasteRuleId) != isExcused, $"{path} ({originalName})");
+        }
+
+        // A browser that was installed for one user only is recognized once its signature is known.
+        foreach (string? signer in new[] { "Google LLC", null })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram browser = lab.Start(3400, userChrome, lab.Start(1000, ExplorerPath));
+            Assert.Empty(lab.LookUp(browser, "pastebin.com").Findings);
+            lab.Verify(browser, signer);
+            DetectionFindingDto finding = Assert.Single(lab.Observe().Findings, static f => f.RuleId == PasteRuleId || IsExplained(f));
+            Assert.Equal(signer is not null, IsExplained(finding));
+        }
+    }
+
+    [Fact]
+    public void PreparingAnotherProcessIsExcusedOnlyForAnInstalledBrowserAndItsOwnChild()
+    {
+        (string Name, Func<PipelineLab, DetectionBatchOutput> Act)[] hostile =
+        [
+            ("genuine Firefox copied to the desktop", static lab =>
+                PrepareChild(lab, StartFirefoxPair(lab, @"C:\Users\admin\Desktop\Mozilla Firefox\firefox.exe", "Mozilla Corporation"))),
+            ("another signed program that prepares a copy of itself", static lab =>
+                PrepareChild(lab, StartFirefoxPair(lab, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd"))),
+            ("target is a Firefox process that someone else started", static lab =>
+            {
+                LabProgram explorer = lab.Start(1000, ExplorerPath);
+                LabProgram firefox = lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", explorer);
+                return PrepareProcess(lab, firefox, lab.StartSigned(3700, FirefoxPath, "Mozilla Corporation", explorer).Pid);
+            }),
+            ("target is another program that Firefox started", static lab =>
+            {
+                LabProgram firefox = lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", lab.Start(1000, ExplorerPath));
+                LabProgram viewer = lab.StartSigned(3700, @"C:\Program Files\Contoso\viewer.exe", "Contoso Ltd", firefox);
+                return PrepareProcess(lab, firefox, viewer.Pid);
+            }),
+            ("program header of the child was replaced", static lab =>
+            {
+                LabProgram firefox = lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", lab.Start(1000, ExplorerPath));
+                LabProgram child = lab.Start(3604, FirefoxPath, firefox);
+                lab.Verify(child, "Mozilla Corporation", liveHeader: GuestImageHeaderMatchState.ToctouMismatch);
+                return PrepareProcess(lab, firefox, child.Pid);
+            }),
+            ("Firefox loaded an unsigned library from a user folder", static lab =>
+            {
+                (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                Assert.True(lab.Trust.RecordLoadedModuleSignal(pair.Launcher.Pid, pair.Launcher.StartKey, @"C:\Users\admin\AppData\Local\Temp\version.dll", 1));
+                return PrepareChild(lab, pair);
+            }),
+            ("Firefox runs code of another program", static lab =>
+            {
+                (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                LabProgram injector = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                _ = lab.Observe(apis: [lab.Change(injector, pair.Launcher.Pid, "WriteProcessMemory")]);
+                return PrepareChild(lab, pair);
+            }),
+            ("child runs code of another program besides what Firefox put there", static lab =>
+            {
+                (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                LabProgram injector = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                _ = lab.Observe(apis:
+                [
+                    lab.Change(pair.Launcher with { StartKey = 0ul }, pair.Child.Pid),
+                    lab.Change(pair.Launcher, pair.Child.Pid),
+                    lab.Change(injector, pair.Child.Pid, "NtCreateThreadEx"),
+                ]);
+                return PrepareChild(lab, pair);
+            }),
+            ("Firefox was started by an unsigned program", static lab =>
+            {
+                LabProgram dropper = lab.Start(2900, @"C:\Users\admin\Downloads\free_tool.exe", lab.Start(1000, ExplorerPath));
+                lab.Verify(dropper, signerOrg: null);
+                LabProgram firefox = lab.StartSigned(3600, FirefoxPath, "Mozilla Corporation", dropper);
+                return PrepareProcess(lab, firefox, lab.StartSigned(3604, FirefoxPath, "Mozilla Corporation", firefox).Pid);
+            }),
+            ("the change comes from code that belongs to no file", static lab =>
+            {
+                (LabProgram launcher, LabProgram child) = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                return PrepareProcess(lab, launcher, child.Pid, callerTier: 2u);
+            }),
+            ("the guest compared the child with its file and found a difference", static lab =>
+            {
+                (LabProgram launcher, LabProgram child) = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+                return lab.Observe(signals:
+                [
+                    lab.Signal(launcher, "ProcessHollowing", "Process", $"targetPid={child.Pid}, liveOEP=0x1000, diskOEP=0x2000, headersDiffer=true"),
+                ]);
+            }),
+        ];
+        foreach ((string name, Func<PipelineLab, DetectionBatchOutput> act) in hostile)
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            DetectionBatchOutput output = act(lab);
+            Assert.True(output.Findings.Any(static f => f.RuleId == HollowingRuleId), name);
+            Assert.False(output.Findings.Any(IsExplained), name);
+        }
+
+        // Changing system code inside the own process follows the same conditions.
+        foreach ((string path, uint callerTier, bool isExcused) in new[]
+        {
+            (FirefoxPath, 1u, true),
+            (FirefoxPath, 2u, false),
+            (@"C:\Users\admin\Desktop\Mozilla Firefox\firefox.exe", 1u, false),
+        })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram firefox = lab.StartSigned(3600, path, "Mozilla Corporation", lab.Start(1000, ExplorerPath));
+            DetectionBatchOutput output = ChangeOwnSystemCode(lab, firefox, callerTier);
+            Assert.True(output.Findings.Any(IsExplained) == isExcused, $"{path} ({callerTier})");
+            Assert.True(output.Findings.Any(static f => f.RuleId == "SV.Hook.Evasion.UnhookProtectText") != isExcused, $"{path} ({callerTier})");
+        }
+
+        // The guest reports every caller of a program that is not excused. The score counts them once.
+        int ScoreAfter(int signalCount)
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram program = lab.Start(3600, @"C:\Program Files\Contoso\player.exe", lab.Start(1000, ExplorerPath));
+            lab.Verify(program, signerOrg: null);
+            for (int i = 1; i <= signalCount; i++)
+            {
+                lab.Advance(TimeSpan.FromSeconds(1));
+                Assert.Equal(i, Assert.Single(ChangeOwnSystemCode(lab, program).Findings).Occurrences);
+            }
+
+            return lab.Pipeline.FinalizeSessionEvaluation(lab.Now).Slice!.SafetyScore;
+        }
+
+        Assert.Equal(ScoreAfter(1), ScoreAfter(12));
+
+        // It also waits as long as a signature check may take.
+        foreach (bool isVerified in new[] { true, false })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram firefox = lab.Start(3600, FirefoxPath, lab.Start(1000, ExplorerPath));
+            Assert.Empty(ChangeOwnSystemCode(lab, firefox).Findings);
+            lab.Advance(ProcessTrustTable.VerdictWaitLimit - TimeSpan.FromSeconds(1));
+            Assert.False(lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out DetectionBatchOutput? early) && early!.Findings.Count > 0);
+            if (isVerified)
+            {
+                lab.Verify(firefox, "Mozilla Corporation");
+                Assert.True(IsExplained(Assert.Single(lab.Observe().Findings)));
+            }
+            else
+            {
+                lab.Advance(TimeSpan.FromSeconds(1));
+                Assert.True(lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out DetectionBatchOutput? output));
+                Assert.Contains(output!.Findings, static f => f.RuleId == "SV.Hook.Evasion.UnhookProtectText");
+            }
+        }
+
+        // Injection is known before the start of the new process and the signatures of both are.
+        using (var late = new PipelineLab(_tempRoot))
+        {
+            LabProgram launcher = late.Start(3600, FirefoxPath, late.Start(1000, ExplorerPath));
+            DateTimeOffset preparedAt = late.Now;
+            Assert.Empty(PrepareProcess(late, launcher, targetPid: 3604).Findings);
+            late.Advance(TimeSpan.FromSeconds(1));
+            LabProgram child = late.Start(3604, FirefoxPath, launcher);
+            late.Verify(launcher, "Mozilla Corporation");
+            Assert.Empty(late.Observe().Findings);
+            late.Verify(child, "Mozilla Corporation");
+            DetectionFindingDto explained = Assert.Single(late.Observe().Findings);
+            Assert.Equal(ChildSetupId, explained.RuleId);
+            Assert.Equal(2, explained.Occurrences);
+            Assert.Equal(preparedAt, explained.FirstUtc);
+        }
+
+        // Two targets wait at the same time. Only one of them turns out to be Firefox's own child.
+        using (var mixed = new PipelineLab(_tempRoot))
+        {
+            LabProgram explorer = mixed.Start(1000, ExplorerPath);
+            LabProgram firefox = mixed.StartSigned(3600, FirefoxPath, "Mozilla Corporation", explorer);
+            LabProgram child = mixed.Start(3604, FirefoxPath, firefox);
+            const int victimPid = 3700;
+            Assert.Empty(mixed.Observe(apis: [mixed.Change(firefox, child.Pid), mixed.Change(firefox, victimPid)]).Findings);
+            mixed.Verify(child, "Mozilla Corporation");
+            DetectionBatchOutput output = mixed.Observe(processes:
+            [
+                mixed.Process(victimPid, startKey: 37_000ul, @"C:\Program Files\Contoso\notes.exe") with
+                {
+                    ParentProcessId = explorer.Pid,
+                    ParentProcessStartKey = explorer.StartKey,
+                },
+            ]);
+            Assert.Contains(output.Findings, IsExplained);
+            Assert.Equal(1, Assert.Single(output.Findings, static f => f.RuleId == SectionMapRuleId).Occurrences);
+            Assert.Contains(mixed.Pipeline.FinalizeSessionEvaluation(mixed.Now).Slice!.Drivers!, static d => d.RuleId == SectionMapRuleId);
+        }
+
+        using (var never = new PipelineLab(_tempRoot))
+        {
+            LabProgram launcher = never.Start(3600, FirefoxPath, never.Start(1000, ExplorerPath));
+            DateTimeOffset preparedAt = never.Now;
+            Assert.Empty(PrepareProcess(never, launcher, targetPid: 3604).Findings);
+            never.Advance(ProcessTrustTable.VerdictWaitLimit);
+            Assert.True(never.Pipeline.TryFlushPendingSliceIfDue(never.Now, out DetectionBatchOutput? output));
+            Assert.Equal(preparedAt, Assert.Single(output!.Findings, static f => f.RuleId == HollowingRuleId).FirstUtc);
+            Assert.Contains(output.Findings, static f => f.RuleId == SectionMapRuleId);
+            Assert.DoesNotContain(output.Findings, IsExplained);
+        }
+    }
+
+    [Fact]
+    public void FirefoxAndItsImpostorGetTheSameAnswerHoweverLongTheSignatureCheckTakes()
+    {
+        string[] setupRuleIds = [SectionMapRuleId, HollowingRuleId];
+        string[] storeRuleIds = ["SV.Creds.Browser.FirefoxStoreRead", "SV.Hook.Creds.BrowserStoreOpenApi"];
+        string[] theftRuleIds = ["SV.Chain.Stealer.FirefoxNssOrExfil", "SV.Chain.Stealer.EtwBrowserCredExfil"];
+        foreach (string? signerOrg in new[] { "Mozilla Corporation", "Contoso Ltd", null })
+        {
+            foreach (int? resultAfterSeconds in new int?[] { 2, 6, 14, null })
+            {
+                string name = $"{signerOrg ?? "unsigned"}, {resultAfterSeconds?.ToString(CultureInfo.InvariantCulture) ?? "never"}";
+                using var lab = new PipelineLab(_tempRoot);
+                LabProgram launcher = lab.Start(3600, FirefoxPath, lab.Start(1000, ExplorerPath));
+                DateTimeOffset preparedAt = lab.Now;
+                var early = new List<DetectionFindingDto>(PrepareProcess(lab, launcher, targetPid: 3604).Findings);
+                LabProgram browser = lab.Start(3604, FirefoxPath, launcher);
+
+                lab.Advance(TimeSpan.FromSeconds(1));
+                DateTimeOffset usedAt = lab.Now;
+                early.AddRange(OpenStore(lab, launcher, browser).Findings);
+                early.AddRange(SendStore(lab, launcher, browser).Findings);
+                Assert.Empty(early);
+
+                int decidedAfterSeconds = resultAfterSeconds ?? (int)ProcessTrustTable.VerdictWaitLimit.TotalSeconds;
+                for (int second = 2; second < decidedAfterSeconds; second++)
+                {
+                    lab.Advance(TimeSpan.FromSeconds(1));
+                    Assert.False(
+                        lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out DetectionBatchOutput? tick) && tick!.Findings.Count > 0,
+                        $"{name}: finding after {second} s");
+                }
+
+                Assert.All(new[] { launcher, browser }, program =>
+                    Assert.False(lab.Trust.TryGetProcessTrust(program.Pid, program.StartKey)!.DampingRevoked, name));
+
+                lab.Advance(TimeSpan.FromSeconds(1));
+                DetectionBatchOutput? decided;
+                if (resultAfterSeconds is null)
+                {
+                    Assert.True(lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out decided), name);
+                }
+                else
+                {
+                    lab.Verify(launcher, signerOrg);
+                    lab.Verify(browser, signerOrg);
+                    decided = lab.Observe();
+                }
+
+                if (signerOrg is "Mozilla Corporation" && resultAfterSeconds is not null)
+                {
+                    DetectionFindingDto explained = Assert.Single(decided!.Findings);
+                    Assert.Equal(ChildSetupId, explained.RuleId);
+                    Assert.Equal(preparedAt, explained.FirstUtc);
+
+                    // What was read while the answer was open does not count against Firefox later either.
+                    lab.Advance(TimeSpan.FromSeconds(1));
+                    Assert.Empty(SendStore(lab, launcher, browser).Findings);
+                    Assert.Empty(OpenStore(lab, launcher, browser).Findings);
+                    Assert.Equal(100, lab.Pipeline.FinalizeSessionEvaluation(lab.Now).Slice!.SafetyScore);
+                    continue;
+                }
+
+                Assert.DoesNotContain(decided!.Findings, IsExplained);
+                Assert.All(setupRuleIds, ruleId =>
+                    Assert.Equal(preparedAt, Assert.Single(decided.Findings, f => f.RuleId == ruleId).FirstUtc));
+                Assert.All([.. storeRuleIds, .. theftRuleIds], ruleId =>
+                {
+                    DetectionFindingDto[] findings = [.. decided.Findings.Where(f => f.RuleId == ruleId)];
+                    Assert.Equal([launcher.Pid, browser.Pid], findings.Select(static f => f.LeadPid).Order());
+                    Assert.All(findings, finding =>
+                    {
+                        Assert.Equal(usedAt, finding.FirstUtc);
+                        Assert.Equal(1, finding.Occurrences);
+                        Assert.Contains(finding.EvidenceSummaries!, static line => line.Contains("key4.db", StringComparison.OrdinalIgnoreCase));
+                    });
+                });
+                Assert.True(lab.Trust.TryGetProcessTrust(launcher.Pid, launcher.StartKey)!.DampingRevoked, name);
+            }
+        }
+
+        // The check of the child ends the wait for both, although the launcher is genuine.
+        using (var changed = new PipelineLab(_tempRoot))
+        {
+            LabProgram launcher = changed.StartSigned(3600, FirefoxPath, "Mozilla Corporation", changed.Start(1000, ExplorerPath));
+            LabProgram child = changed.Start(3604, FirefoxPath, launcher);
+
+            // The same batch brings the change and the first look into the store.
+            DetectionBatchOutput together = changed.Observe(
+                files: [changed.Read(launcher.Pid, launcher.StartKey, FirefoxStorePath, "firefox.exe")],
+                apis: [changed.Change(launcher, child.Pid)]);
+            Assert.Empty(together.Findings);
+            Assert.Empty(PrepareProcess(changed, launcher, child.Pid).Findings);
+            Assert.Empty(changed.Observe(apis: [changed.ListPasswords(launcher)], network: [changed.Connect(launcher)]).Findings);
+            changed.Advance(TimeSpan.FromSeconds(6));
+            changed.Verify(child, "Mozilla Corporation", liveHeader: GuestImageHeaderMatchState.ToctouMismatch);
+            DetectionBatchOutput output = changed.Observe();
+            Assert.Contains(output.Findings, static f => f.RuleId == HollowingRuleId);
+            Assert.Contains(output.Findings, static f => f.RuleId == "SV.Creds.Browser.FirefoxStoreRead");
+            Assert.Contains(output.Findings, static f => f.RuleId == "SV.Chain.Stealer.VaultOrCredManagerExfil");
+        }
+
+        // The other way round: an unsigned launcher prepares a genuine child. The launcher's result is enough.
+        using (var hollowed = new PipelineLab(_tempRoot))
+        {
+            LabProgram launcher = hollowed.Start(3600, FirefoxPath, hollowed.Start(1000, ExplorerPath));
+            LabProgram child = hollowed.Start(3604, FirefoxPath, launcher);
+            Assert.Empty(PrepareProcess(hollowed, launcher, child.Pid).Findings);
+            hollowed.Advance(TimeSpan.FromSeconds(1));
+            Assert.Empty(OpenStore(hollowed, child).Findings);
+            Assert.Empty(SendStore(hollowed, child).Findings);
+            hollowed.Verify(launcher, signerOrg: null);
+            var findings = new List<DetectionFindingDto>(hollowed.Observe().Findings);
+            Assert.All(setupRuleIds, ruleId => Assert.Contains(findings, f => f.RuleId == ruleId));
+            hollowed.Verify(child, "Mozilla Corporation");
+            findings.AddRange(hollowed.Observe().Findings);
+            Assert.All([.. storeRuleIds, .. theftRuleIds], ruleId => Assert.Contains(findings, f => f.RuleId == ruleId));
+        }
+
+        // A finding that only waits 3 seconds does not cut the longer wait short.
+        using (var lookup = new PipelineLab(_tempRoot))
+        {
+            LabProgram launcher = lookup.Start(3600, FirefoxPath, lookup.Start(1000, ExplorerPath));
+            LabProgram browser = lookup.Start(3604, FirefoxPath, launcher);
+            Assert.Empty(PrepareProcess(lookup, launcher, browser.Pid).Findings);
+            Assert.Empty(ChangeOwnSystemCode(lookup, browser).Findings);
+            Assert.Empty(lookup.LookUp(browser, "pastebin.com").Findings);
+            lookup.Advance(TimeSpan.FromSeconds(5));
+            Assert.Contains(lookup.Observe().Findings, static f => f.RuleId == PasteRuleId);
+            Assert.False(lookup.Trust.TryGetProcessTrust(browser.Pid, browser.StartKey)!.DampingRevoked);
+            lookup.Advance(TimeSpan.FromSeconds(1));
+            lookup.Verify(launcher, "Mozilla Corporation");
+            lookup.Verify(browser, "Mozilla Corporation");
+            DetectionBatchOutput output = lookup.Observe();
+            Assert.All(output.Findings, static f => Assert.True(IsExplained(f), f.RuleId));
+            Assert.Contains(output.Findings, static f => f.RuleId == ChildSetupId);
+            Assert.Contains(output.Findings, static f => f.RuleId == ActorExemption.FindingRuleIdPrefix + "Firefox.OwnHooks");
+        }
+
+        // Hibernation ends the wait without an answer.
+        using (var detached = new PipelineLab(_tempRoot))
+        {
+            LabProgram launcher = detached.Start(3600, FirefoxPath, detached.Start(1000, ExplorerPath));
+            LabProgram browser = detached.Start(3604, FirefoxPath, launcher);
+            Assert.Empty(PrepareProcess(detached, launcher, browser.Pid).Findings);
+            Assert.Empty(OpenStore(detached, launcher, browser).Findings);
+            Assert.True(detached.Pipeline.TryReleaseHeldMatches(detached.Now, out DetectionBatchOutput? released));
+            Assert.All([.. setupRuleIds, .. storeRuleIds], ruleId => Assert.Contains(released!.Findings, f => f.RuleId == ruleId));
+            Assert.False(detached.Pipeline.TryReleaseHeldMatches(detached.Now, out _));
+        }
+
+        static DetectionBatchOutput OpenStore(PipelineLab lab, params LabProgram[] programs) =>
+            lab.Observe(
+                files: [.. programs.Select(program => lab.Read(program.Pid, program.StartKey, FirefoxStorePath, "firefox.exe"))],
+                apis: [.. programs.Select(program => lab.Open(program.Pid, program.StartKey, FirefoxStorePath, "firefox.exe"))]);
+
+        static DetectionBatchOutput SendStore(PipelineLab lab, params LabProgram[] programs) =>
+            lab.Observe(
+                apis: [.. programs.Select(lab.Decrypt)],
+                network: [.. programs.Select(lab.Connect)]);
+    }
+
+    [Fact]
+    public void OpenIdentityDelaysOnlyMatchesThatDependOnIt()
+    {
+        const string chromeStorePath = @"C:\Users\admin\AppData\Local\Google\Chrome\User Data\Default\Login Data";
+        using var lab = new PipelineLab(_tempRoot);
+        lab.ImportRulePack(
+            """
+            {
+              "version": 2,
+              "rules": [
+                {
+                  "id": "Lab.AnyKeyRead", "title": "Key file read", "group": "Lab.AnyKeyRead", "groupTitle": "Lab",
+                  "severity": "suspicious", "enabled": true, "event": "file.read", "where": { "fileName": "key4.db" }
+                },
+                {
+                  "id": "Lab.ForeignKeyRead", "title": "Key file read by another program", "group": "Lab.ForeignKeyRead", "groupTitle": "Lab",
+                  "severity": "suspicious", "enabled": true, "event": "file.read", "where": { "fileName": "key4.db" },
+                  "except": { "isOwningBrowser": "true" }
+                }
+              ]
+            }
+            """);
+        LabProgram launcher = lab.Start(3600, FirefoxPath, lab.Start(1000, ExplorerPath));
+        LabProgram browser = lab.Start(3604, FirefoxPath, launcher);
+        Assert.Empty(PrepareProcess(lab, launcher, browser.Pid).Findings);
+
+        // Firefox reads the passwords of Chrome and then its own. Its own store must not hide the other one.
+        DetectionBatchOutput read = lab.Observe(files:
+        [
+            lab.Read(browser.Pid, browser.StartKey, chromeStorePath, "firefox.exe"),
+            lab.Read(browser.Pid, browser.StartKey, FirefoxStorePath, "firefox.exe"),
+        ]);
+        Assert.Contains(read.Findings, static f => f.RuleId == "SV.Creds.Browser.ChromeStoreRead");
+        Assert.DoesNotContain(read.Findings, static f => f.RuleId == "SV.Creds.Browser.FirefoxStoreRead");
+        Assert.Contains(read.Findings, static f => f.RuleId == "Lab.AnyKeyRead");
+        Assert.DoesNotContain(read.Findings, static f => f.RuleId == "Lab.ForeignKeyRead");
+        Assert.Contains(lab.Observe(network: [lab.Connect(browser)]).Findings, static f => f.RuleId == "SV.Chain.Stealer.EtwBrowserCredExfil");
+    }
+
+    [Fact]
+    public void FirefoxOwnsItsPasswordStoreAfterPreparingItsProcessesButNotAfterAnotherProgramChangedIt()
+    {
+        foreach (string? intruderApi in new[] { null, "WriteProcessMemory", "NtSetContextThread" })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            (LabProgram launcher, LabProgram browser) = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+            LabProgram contentProcess = lab.StartSigned(3608, FirefoxPath, "Mozilla Corporation", browser);
+            var findings = new List<DetectionFindingDto>();
+            findings.AddRange(PrepareProcess(lab, launcher, browser.Pid).Findings);
+            findings.AddRange(PrepareProcess(lab, browser, contentProcess.Pid).Findings);
+            findings.AddRange(ChangeOwnSystemCode(lab, browser).Findings);
+            if (intruderApi is not null)
+            {
+                LabProgram intruder = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                _ = lab.Observe(apis: [lab.Change(intruder, browser.Pid, intruderApi)]);
+            }
+
+            findings.AddRange(lab.Observe(
+                files: [lab.Read(browser.Pid, browser.StartKey, FirefoxStorePath, "firefox.exe")],
+                apis: [lab.Open(browser.Pid, browser.StartKey, FirefoxStorePath, "firefox.exe")]).Findings);
+            findings.AddRange(lab.LookUp(browser, "pastebin.com").Findings);
+
+            if (intruderApi is null)
+            {
+                Assert.All(findings, static finding => Assert.True(IsExplained(finding), finding.RuleId));
+                Assert.Equal(3, findings.Select(static finding => finding.RuleId).Distinct(StringComparer.Ordinal).Count());
+                Assert.Equal(100, lab.Pipeline.FinalizeSessionEvaluation(lab.Now).Slice!.SafetyScore);
+            }
+            else
+            {
+                Assert.Contains(findings, static f => f.RuleId == "SV.Creds.Browser.FirefoxStoreRead");
+                Assert.Contains(findings, static f => f.RuleId == "SV.Hook.Creds.BrowserStoreOpenApi");
+                Assert.Contains(findings, static f => f.RuleId == PasteRuleId);
+            }
+        }
+    }
+
+    [Fact]
+    public void BrowserStaysItselfWhenItsOwnLauncherPreparesIt()
+    {
+        const string folder = @"C:\Program Files\Google\Chrome\Application\";
+        const string storePath = @"C:\Users\admin\AppData\Local\Google\Chrome\User Data\Default\Login Data";
+        (string LauncherPath, string? LauncherSigner, bool IsOwnLauncher)[] cases =
+        [
+            (folder + "chrome_proxy.exe", "Google LLC", true),
+            (@"C:\Program Files\Google\Chrome\launcher.exe", "Google LLC", true),
+            (folder + "chrome_proxy.exe", "Contoso Ltd", false),
+            (folder + "chrome_proxy.exe", null, false),
+            (@"C:\Program Files\Google\launcher.exe", "Google LLC", false),
+            (@"C:\Program Files\Google\Tool\updater.exe", "Google LLC", false),
+            (@"C:\Users\admin\Downloads\chrome_proxy.exe", "Google LLC", false),
+        ];
+        foreach ((string launcherPath, string? launcherSigner, bool isOwnLauncher) in cases)
+        {
+            string name = $"{launcherPath} ({launcherSigner})";
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram launcher = lab.Start(3400, launcherPath, lab.Start(1000, ExplorerPath));
+            LabProgram chrome = lab.Start(3404, folder + "chrome.exe", launcher);
+            _ = lab.Observe(apis: [lab.Change(launcher, chrome.Pid, "NtWriteVirtualMemory")]);
+            if (isOwnLauncher)
+            {
+                // Chrome opens its passwords before its signature was checked.
+                Assert.Empty(lab.Observe(files: [lab.Read(chrome.Pid, chrome.StartKey, storePath, "chrome.exe")]).Findings);
+            }
+
+            lab.Verify(launcher, launcherSigner);
+            lab.Verify(chrome, "Google LLC");
+            DetectionBatchOutput output = lab.Observe(files: [lab.Read(chrome.Pid, chrome.StartKey, storePath, "chrome.exe")]);
+            Assert.True(output.Findings.Any(static f => f.RuleId == "SV.Creds.Browser.ChromeStoreRead") != isOwnLauncher, name);
+            Assert.True(lab.LookUp(chrome, "pastebin.com").Findings.Any(IsExplained) == isOwnLauncher, name);
+        }
+
+        // Anyone can put a signed Google program above a Chrome that was installed for one user, and anyone can make
+        // the real launcher run other code.
+        const string userFolder = @"C:\Users\admin\AppData\Local\Google\Chrome\Application\";
+        (string Name, string LauncherPath, Action<PipelineLab, LabProgram>? TakeOver, bool IsOwnLauncher)[] userCases =
+        [
+            ("own launcher", userFolder + "chrome_proxy.exe", null, true),
+            ("signed program in the user's folder", @"C:\Users\admin\GoogleUpdate.exe", null, false),
+            ("launcher with an unsigned library", userFolder + "chrome_proxy.exe", static (lab, launcher) =>
+                _ = lab.Load(launcher, userFolder + "version.dll", signatureLevel: 1), false),
+            ("launcher with a library that could not be read", userFolder + "chrome_proxy.exe", static (lab, launcher) =>
+            {
+                _ = lab.Load(launcher, userFolder + "version.dll");
+                lab.VerifyLibrary(launcher, userFolder + "version.dll", signerOrg: null, isReadable: false);
+            }, false),
+            ("launcher with a library that is not checked yet", userFolder + "chrome_proxy.exe", static (lab, launcher) =>
+                _ = lab.Load(launcher, userFolder + "version.dll"), false),
+            ("launcher that another program wrote to", userFolder + "chrome_proxy.exe", static (lab, launcher) =>
+            {
+                LabProgram injector = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", lab.Start(1000, ExplorerPath));
+                _ = lab.Observe(apis: [lab.Change(injector, launcher.Pid, "NtWriteVirtualMemory")]);
+            }, false),
+        ];
+        foreach ((string name, string launcherPath, Action<PipelineLab, LabProgram>? takeOver, bool isOwnLauncher) in userCases)
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram launcher = lab.StartSigned(3400, launcherPath, "Google LLC", lab.Start(1000, ExplorerPath));
+            takeOver?.Invoke(lab, launcher);
+            LabProgram chrome = lab.StartSigned(3404, userFolder + "chrome.exe", "Google LLC", launcher);
+            _ = lab.Observe(apis: [lab.Change(launcher, chrome.Pid, "NtWriteVirtualMemory")]);
+            DetectionBatchOutput output = lab.Observe(files: [lab.Read(chrome.Pid, chrome.StartKey, storePath, "chrome.exe")]);
+            Assert.True(output.Findings.Any(static f => f.RuleId == "SV.Creds.Browser.ChromeStoreRead") != isOwnLauncher, name);
+        }
+    }
+
+    [Fact]
+    public void ResumedSandboxRemembersChangedProcessesAndStillWaitsForLateResults()
+    {
+        foreach (bool isInjected in new[] { false, true })
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            lab.Trust.StartFollowing(bootSeq: 1, isResuming: false, savedState: null);
+            LabProgram explorer = lab.Start(1000, ExplorerPath);
+            LabProgram firefox = lab.Start(3600, FirefoxPath, explorer);
+            if (isInjected)
+            {
+                LabProgram injector = lab.StartSigned(2900, @"C:\Program Files\Contoso\notes.exe", "Contoso Ltd", explorer);
+                _ = lab.Observe(apis: [lab.Change(injector, firefox.Pid, "WriteProcessMemory")]);
+            }
+
+            lab.Resume();
+            Assert.Equal(isInjected, lab.LookUp(firefox, "pastebin.com").Findings.Any(static f => f.RuleId == PasteRuleId));
+            lab.Verify(firefox, "Mozilla Corporation");
+            Assert.Equal(!isInjected, lab.Observe().Findings.Any(IsExplained));
+        }
+
+        // A library whose check failed is remembered. One that was still being checked gets the full time again.
+        foreach (bool hasFailed in new[] { true, false })
+        {
+            const string library = @"C:\ProgramData\Contoso\Antivirus\scan.dll";
+            using var lab = new PipelineLab(_tempRoot);
+            lab.Trust.StartFollowing(bootSeq: 1, isResuming: false, savedState: null);
+            (LabProgram Launcher, LabProgram Child) pair = StartFirefoxPair(lab, FirefoxPath, "Mozilla Corporation");
+            _ = lab.Load(pair.Launcher, library);
+            if (hasFailed)
+            {
+                lab.VerifyLibrary(pair.Launcher, library, signerOrg: null, isReadable: false);
+            }
+
+            lab.Advance(ProcessTrustTable.VerdictWaitLimit - TimeSpan.FromSeconds(1));
+            lab.Resume();
+            lab.Advance(TimeSpan.FromSeconds(2));
+            _ = lab.Observe(processes:
+            [
+                lab.Process(pair.Child.Pid, pair.Child.StartKey, FirefoxPath) with
+                {
+                    ParentProcessId = pair.Launcher.Pid,
+                    ParentProcessStartKey = pair.Launcher.StartKey,
+                },
+            ]);
+            Assert.Equal(hasFailed, PrepareChild(lab, pair).Findings.Any(static f => f.RuleId == HollowingRuleId));
+            lab.VerifyLibrary(pair.Launcher, library, "Contoso Ltd");
+            Assert.Equal(!hasFailed, lab.Observe().Findings.Any(IsExplained));
+        }
+    }
+
+    [Fact]
+    public void HeldFindingShowsTheSameEvidenceAsOneThatWasReportedAtOnce()
+    {
+        string[] lookups = ["pastebin.com", "paste.ee", "pastebin.com", "rentry.co", "hastebin.com", "ghostbin.com", "pastebin.com"];
+        const string chrome = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
+
+        using var immediate = new PipelineLab(_tempRoot);
+        LabProgram impostor = immediate.Start(3400, chrome, immediate.Start(1000, ExplorerPath));
+        immediate.Verify(impostor, signerOrg: null);
+        DetectionFindingDto expected = Array.ConvertAll(lookups, domain => immediate.LookUp(impostor, domain))
+            .SelectMany(static output => output.Findings)
+            .Last(static f => f.RuleId == PasteRuleId);
+        Assert.True(expected.EvidenceSummaries!.Count > 2);
+
+        using var held = new PipelineLab(_tempRoot);
+        LabProgram pending = held.Start(3400, chrome, held.Start(1000, ExplorerPath));
+        Assert.All(lookups, domain => Assert.DoesNotContain(held.LookUp(pending, domain).Findings, static f => f.RuleId == PasteRuleId));
+        held.Verify(pending, signerOrg: null);
+        DetectionFindingDto actual = Assert.Single(held.Observe().Findings, static f => f.RuleId == PasteRuleId);
+
+        Assert.Equal(expected.EvidenceSummaries, actual.EvidenceSummaries);
+        Assert.Equal(expected.Occurrences, actual.Occurrences);
+    }
+
+    [Fact]
+    public void AddressTableInCapturedMemoryIsNotReadAsCode()
+    {
+        // The import addresses that Firefox's launcher writes into the browser process. The bytes 30 15 7A E1 also
+        // read as an XOR followed by a jump back.
+        ulong[] imports =
+        [
+            0x7FFFE17A0F90, 0x7FFFE17A1530, 0x7FFFE17A12B0, 0x7FFFE17A1410,
+            0x7FFFE17A10D0, 0x7FFFE17A0FB0, 0x7FFFE17A1210, 0x7FFFE17A1590, 0,
+        ];
+        byte[] table = MemoryMarshal.AsBytes<ulong>(imports).ToArray();
+        Assert.Equal(StaticStructuralAnomalies.None, Analyze(table));
+
+        // The same table with a decoding loop behind it, or with one address changed into code, is read as code.
+        byte[] decoder = [0x30, 0x06, 0x48, 0xFF, 0xC6, 0xE2, 0xF9, 0x90];
+        Assert.True(Analyze([.. table, .. decoder]).HasFlag(StaticStructuralAnomalies.Tier2NzxorLoop));
+        Assert.True(Analyze([.. decoder, .. table]).HasFlag(StaticStructuralAnomalies.Tier2NzxorLoop));
+
+        static StaticStructuralAnomalies Analyze(byte[] memory) =>
+            StaticIntentAnalyzer.Shared.AnalyzeMemoryBytes(
+                memory,
+                "capture.bin",
+                StaticArtifactSourceKind.MemoryCaptureShellcode,
+                isRemoteWrite: true).StructuralFlags;
+    }
+
+    [Fact]
+    public async Task OnlyMemoryWrittenIntoAnotherProcessCanBeAnAddressTable()
+    {
+        // XOR loop whose instructions are spread so that every 8 bytes look like an address in a Windows library.
+        ulong[] code = [0x7FFC_A95A3180, 0x7FFC_A9C1FF48, 0x7FFC_EC75CAFF, 0x7FFC_90E0FFC9];
+        byte[] memory = MemoryMarshal.AsBytes<ulong>(code).ToArray();
+        string dataRoot = Path.Combine(_tempRoot, "address-table");
+        Directory.CreateDirectory(dataRoot);
+        var configStore = new SandvisorConfigStore(dataRoot);
+        var hcs = new HcsComputeManager();
+        using var hcn = new HcnNetworkManager();
+        var vhdx = new VhdxManager();
+        await using var standby = new WarmStandbyPool(configStore, hcs, hcn, vhdx);
+        var runtime = new SandboxRuntimeCoordinator(configStore, hcs, hcn, vhdx, standby, new GuestControlClient(), NullLogger.Instance);
+        using var coordinator = new SandboxTelemetryCoordinator(configStore, new GuestControlClient(), runtime);
+
+        // One sandbox makes the bytes executable after it wrote them into another process, the other one before that.
+        foreach (string sandboxId in new[] { "sbx-table-first", "sbx-code-first" })
+        {
+            SvMemoryPayloadReason[] order = [SvMemoryPayloadReason.HollowedImage, SvMemoryPayloadReason.RwToRxUnpack];
+            foreach (SvMemoryPayloadReason reason in sandboxId is "sbx-table-first" ? order : order.Reverse())
+            {
+                StaticCapabilityProfile? profile = coordinator.IngestMemoryArtifactChunk(
+                    sandboxId,
+                    sandboxId,
+                    new TelemetryMemoryArtifactChunk(
+                        ArtifactId: Guid.NewGuid().ToString("N"),
+                        ProcessId: 4242,
+                        ProcessStartKey: 42_420ul,
+                        BaseAddress: 0x100000ul,
+                        Reason: (uint)reason,
+                        Sha256Hex: Convert.ToHexStringLower(SHA256.HashData(memory)),
+                        TotalLength: memory.Length,
+                        ChunkOffset: 0,
+                        ChunkBytes: memory,
+                        ProcessName: "probe.exe"))?.StaticProfile;
+                Assert.NotNull(profile);
+                Assert.Equal(reason == SvMemoryPayloadReason.RwToRxUnpack, profile.Tier2DisasmUsed);
+            }
+        }
+    }
+
+    [Fact]
+    public void ExemptionWaitsForAPendingSignatureVerdictAndLosesNothingWhenItNeverArrives()
+    {
+        using (var late = CreateExemptionLab())
+        {
+            LabProgram helper = late.Start(3300, FirefoxHelperPath, late.Start(1000, ExplorerPath));
+            DateTimeOffset writtenAt = late.Now;
+            DetectionBatchOutput early = late.Write(helper, FirefoxShortcutPath);
+            Assert.DoesNotContain(early.Findings, static f => f.RuleId == ShortcutRuleId || IsExplained(f));
+
+            late.Advance(TimeSpan.FromSeconds(1));
+            late.Verify(helper, "Mozilla Corporation");
+            DetectionBatchOutput output = late.Observe();
+            DetectionFindingDto explained = Assert.Single(output.Findings, IsExplained);
+            Assert.Equal(writtenAt, explained.FirstUtc);
+            Assert.DoesNotContain(output.Findings, static f => f.RuleId == ShortcutRuleId);
+        }
+
+        // The verdict arrives in time but names another company.
+        using (var impostor = CreateExemptionLab())
+        {
+            LabProgram helper = impostor.Start(3300, FirefoxHelperPath, impostor.Start(1000, ExplorerPath));
+            _ = impostor.Write(helper, FirefoxShortcutPath);
+            impostor.Verify(helper, "Contoso Ltd");
+            Assert.Contains(impostor.Observe().Findings, static f => f.RuleId == ShortcutRuleId);
+        }
+
+        using (var never = CreateExemptionLab())
+        {
+            LabProgram helper = never.Start(3300, FirefoxHelperPath, never.Start(1000, ExplorerPath));
+            DateTimeOffset writtenAt = never.Now;
+            _ = never.Write(helper, FirefoxShortcutPath);
+            never.Advance(SandboxDetectionPipeline.IdentityHoldWindow);
+            Assert.True(never.Pipeline.TryFlushPendingSliceIfDue(never.Now, out DetectionBatchOutput? output));
+            DetectionFindingDto finding = Assert.Single(output!.Findings, static f => f.RuleId == ShortcutRuleId);
+            Assert.Equal(writtenAt, finding.FirstUtc);
+            Assert.DoesNotContain(output.Findings, IsExplained);
+        }
+
+        // The program itself is verified, but the check of the one that started it is still running.
+        (LabProgram Child, Func<PipelineLab, LabProgram, DetectionBatchOutput> Act, string RuleId, string Signer)[] children =
+        [
+            (new LabProgram(3300, 33000ul, FirefoxHelperPath), static (lab, child) => lab.Write(child, FirefoxShortcutPath), ShortcutRuleId, "Mozilla Corporation"),
+            (new LabProgram(3004, 30040ul, WebViewPath), static (lab, child) => lab.LookUp(child, "pastebin.com"), PasteRuleId, "Microsoft Corporation"),
+        ];
+        foreach ((LabProgram child, Func<PipelineLab, LabProgram, DetectionBatchOutput> act, string ruleId, string signer) in children)
+        {
+            foreach (string? starterSigner in new[] { "Contoso Ltd", null })
+            {
+                using var lab = CreateExemptionLab();
+                LabProgram starter = lab.Start(2900, @"C:\Users\admin\Downloads\contoso_setup.exe", lab.Start(1000, ExplorerPath));
+                DetectionBatchOutput early = act(lab, lab.StartSigned(child.Pid, child.ImagePath, signer, starter));
+                Assert.DoesNotContain(early.Findings, f => f.RuleId == ruleId || IsExplained(f));
+
+                lab.Verify(starter, starterSigner);
+                DetectionBatchOutput output = lab.Observe();
+                Assert.Equal(starterSigner is not null, output.Findings.Any(IsExplained));
+                Assert.Equal(starterSigner is null, output.Findings.Any(f => f.RuleId == ruleId));
+            }
+        }
+
+        // A program no entry names is reported at once, verdict or not.
+        using (var stranger = CreateExemptionLab())
+        {
+            LabProgram other = stranger.Start(3400, @"C:\Program Files\Contoso\linker.exe", stranger.Start(1000, ExplorerPath));
+            Assert.Contains(stranger.Write(other, FirefoxShortcutPath).Findings, static f => f.RuleId == ShortcutRuleId);
+        }
+    }
+
+    [Fact]
+    public void ExplainedFindingLeavesScoreAndTrustAloneAndSurvivesRestart()
+    {
+        using var lab = CreateExemptionLab();
+        string dbPath = Path.Combine(_tempRoot, "explained.db");
+        using var db = new SandboxTelemetryDatabase("sbx-identity-lab", "Identity Lab", dbPath, NullLogger.Instance);
+        lab.Pipeline.EnsureHydrated(db);
+
+        LabProgram helper = StartFirefoxHelper(lab);
+        lab.Pipeline.PersistBatchOutput(db, lab.Write(helper, FirefoxShortcutPath));
+        DetectionBatchOutput second = lab.Write(helper, @"C:\Users\admin\Desktop\Google Chrome.lnk");
+        lab.Pipeline.PersistBatchOutput(db, second);
+
+        // Repeats in one process tree stay one finding, and the program keeps its standing.
+        DetectionFindingDto explained = Assert.Single(second.Findings, IsExplained);
+        Assert.Equal(2, explained.Occurrences);
+        Assert.Empty(second.ProcessRollups);
+        ProcessTrustSnapshot trust = lab.Trust.TryGetProcessTrust(helper.Pid, helper.StartKey)!;
+        Assert.False(trust.DampingRevoked);
+        Assert.False(trust.HasHighSeverityCrossTacticEvidence);
+
+        lab.Restart();
+        lab.Pipeline.EnsureHydrated(db);
+        DetectionBatchOutput afterRestart = lab.Pipeline.FinalizeSessionEvaluation(lab.Now);
+        Assert.Equal(0.0, afterRestart.UpdatedState!.PersistRisk + afterRestart.UpdatedState.BurstRisk);
+        Assert.False(afterRestart.UpdatedState.BenignDiscountApplied);
+
+        DetectionFindingDto stored = Assert.Single(db.LoadDetectionFindings(bootSeq: 1), IsExplained);
+        Assert.Equal(2, stored.Occurrences);
+        Assert.Equal(TelemetrySignalSeverity.Info, stored.Severity);
+    }
+
+    [Fact]
+    public void ExceptionFileIsRejectedWhenAnEntryIsIncompleteOrTargetsACriticalRule()
+    {
+        // Control: the unchanged file is accepted.
+        Assert.Equal(2, CreateLabExemptions().All.Count);
+
+        Action<JsonObject>[] invalid =
+        [
+            // A name, a folder, or "signed by anyone" is not an identity.
+            static root => root["identities"]!["firefoxHelper"]!.AsObject().Remove("signerOrg"),
+            static root => root["identities"]!["firefoxHelper"]!.AsObject().Remove("tier"),
+            static root => root["identities"]!["firefoxHelper"]!.AsObject().Remove("names"),
+            static root => root["identities"]!["firefoxHelper"]!["signerOrg"] = new JsonArray(),
+            static root => root["identities"]!["firefoxHelper"]!["tier"] = new JsonArray("Unsigned"),
+            static root => root["identities"]!["firefoxHelper"]!["path"] = new JsonArray(@"C:\Program Files\*"),
+
+            // A clean chain can be faked by starting the program through Explorer, so it must not become a condition.
+            static root => root["identities"]!["firefoxHelper"]!["requireCleanChain"] = true,
+
+            static root => FindException(root, "Lab.Shortcut").Remove("behavior"),
+            static root => FindException(root, "Lab.Shortcut").Remove("reason"),
+            static root => FindException(root, "Lab.Shortcut").Remove("owner"),
+            static root => FindException(root, "Lab.Shortcut").Remove("reviewBy"),
+            static root => FindException(root, "Lab.Shortcut")["reviewBy"] = "next year",
+            static root => FindException(root, "Lab.Shortcut")["proof"]!.AsObject().Remove("hostile"),
+            static root => FindException(root, "Lab.Shortcut")["proof"]!.AsObject().Remove("benign"),
+            static root => FindException(root, "Lab.Shortcut")["i18n"]!.AsObject().Remove("ja-JP"),
+            static root => FindException(root, "Lab.Shortcut")["actors"] = new JsonArray("nobody"),
+            static root => FindException(root, "Lab.Shortcut").Remove("scope"),
+            static root => FindException(root, "Lab.Shortcut")["scope"] = "anything",
+
+            // The scopes for programs that act on themselves reach no ordinary rule.
+            static root => FindException(root, "Lab.Shortcut")["scope"] = "ownProcess",
+            static root => FindException(root, "Lab.Shortcut")["scope"] = "ownChild",
+            static root => FindException(root, "Lab.Shortcut")["rules"] = new JsonArray("SV.Browser.*"),
+            static root =>
+            {
+                JsonObject entry = FindException(root, "Lab.Shortcut");
+                for (int i = root["exceptions"]!.AsArray().Count; i <= ActorExemptionSet.MaxExemptions; i++)
+                {
+                    JsonNode copy = entry.DeepClone();
+                    copy["id"] = $"Copy.{i}";
+                    root["exceptions"]!.AsArray().Add(copy);
+                }
+            },
+        ];
+        for (int i = 0; i < invalid.Length; i++)
+        {
+            Exception? rejection = Record.Exception(() => ParseExceptions(invalid[i]));
+            Assert.True(rejection is InvalidDataException, $"Case {i}: {rejection?.GetType().Name ?? "accepted"}");
+        }
+
+        // An entry past its review date keeps working in the product; the replay test is what fails.
+        ActorExemptionSet overdue = ParseExceptions(static root => FindException(root, "Lab.Shortcut")["reviewBy"] = "2020-01-01");
+        Assert.NotEmpty(overdue.ForRule(ShortcutRuleId));
+
+        // Every critical, host-verified, and multi-event rule in the packs is off limits, with any behavior. A scope
+        // for programs that act on themselves opens only its own technique, and no host-verified or multi-event rule.
+        string[] protectedPrefixes = ["T1003", "T1055", "T1486", "T1490", "T1562"];
+        int offLimits = 0;
+        foreach (OpenRule rule in BuiltInRulePackRegistry.AllRuleSets.SelectMany(static set => set.Rules))
+        {
+            if (!rule.IsRedline
+                && !rule.IsStateful
+                && rule.RequiredTrust != EventTrustLevel.HostVerified
+                && rule.Event != "api.signal"
+                && !(rule.AttackIds ?? []).Any(id => protectedPrefixes.Any(prefix => id.StartsWith(prefix, StringComparison.Ordinal))))
+            {
+                continue;
+            }
+
+            offLimits++;
+            foreach ((string scope, string? technique) in new[] { ("action", null), ("ownProcess", "T1562.001"), ("ownChild", "T1055") })
+            {
+                if (technique is not null
+                    && !rule.IsStateful
+                    && rule.RequiredTrust != EventTrustLevel.HostVerified
+                    && rule.AttackIds is { Count: > 0 }
+                    && rule.AttackIds.All(id => id.StartsWith(technique, StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                InvalidDataException rejection = Assert.Throws<InvalidDataException>(() => ParseExceptions(root =>
+                {
+                    JsonObject entry = FindException(root, "Lab.Shortcut");
+                    entry["scope"] = scope;
+                    entry["rules"] = new JsonArray(rule.Id);
+                    entry["behavior"] = new JsonObject { ["process"] = "helper.exe" };
+                }));
+                Assert.Contains(rule.Id, rejection.Message, StringComparison.Ordinal);
+            }
+        }
+
+        Assert.True(offLimits > 150, $"Only {offLimits} rules were checked.");
+    }
+
+    [Fact]
+    public void ImportedRulePackCannotDefineIdentitiesOrExceptions()
+    {
+        string dataRoot = Path.Combine(_tempRoot, "exception-import");
+        Directory.CreateDirectory(dataRoot);
+        var manager = new RulePackManager(dataRoot, NullLogger.Instance);
+        var caller = new CallerIdentityInfo(Environment.ProcessId, ProcessTokenHelper.GetCurrentUserSid());
+        JsonObject lab = JsonNode.Parse(LabExceptions)!.AsObject();
+
+        Assert.False(Import("identities").Success);
+        Assert.False(Import("exceptions").Success);
+        Assert.True(Import(property: null).Success);
+
+        IpcResponse Import(string? property)
+        {
+            JsonObject pack = JsonNode.Parse(BuildMinimalCustomRuleJson("Lab.Custom.Probe", "Lab.Group"))!.AsObject();
+            if (property is not null)
+            {
+                pack[property] = lab[property]!.DeepClone();
+            }
+
+            string file = Path.Combine(dataRoot, $"{property ?? "plain"}.json");
+            File.WriteAllText(file, pack.ToJsonString());
+            return manager.HandleImportCustomRulePack($"req-{property}", new ImportCustomRulePackRequest(file, "Lab Pack"), caller);
+        }
+    }
+
+    [Fact]
+    public void ShippedWindowsToolsStillTriggerAnEvaluationAlthoughTheyAreNotReportedAsUnsigned()
+    {
+        // Attacks that use nothing but Windows' own tools never start an unsigned program. A tool that runs
+        // commands is evaluated within two seconds, one that no rule knows with the next regular evaluation.
+        (string Path, bool IsEarly)[] tools =
+        [
+            (@"C:\Windows\System32\cmd.exe", true),
+            (@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", true),
+            (@"C:\Windows\System32\reg.exe", true),
+            (@"C:\Windows\System32\xcopy.exe", false),
+        ];
+        foreach ((string path, bool isEarly) in tools)
+        {
+            using var lab = new PipelineLab(_tempRoot);
+            LabProgram explorer = lab.Start(1000, ExplorerPath);
+            Assert.False(lab.Pipeline.HasPendingSliceWork);
+
+            lab.Verify(new LabProgram(5000, 50000ul, path), signerOrg: null);
+            _ = lab.Start(5000, path, explorer);
+            Assert.True(lab.Trust.TryGetProcessTrust(5000, 50000ul)!.IsSystemPathUnverified, path);
+
+            lab.Advance(TimeSpan.FromSeconds(2));
+            bool isEvaluated = lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out DetectionBatchOutput? output);
+            Assert.True(isEvaluated == isEarly, path);
+            if (!isEarly)
+            {
+                lab.Advance(TimeSpan.FromSeconds(4));
+                Assert.True(lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out output), path);
+            }
+
+            Assert.True(output!.Slice is not null, path);
+        }
+    }
+
+    private static string MutateExceptions(Action<JsonObject> mutate)
+    {
+        JsonObject root = JsonNode.Parse(LabExceptions)!.AsObject();
+        mutate(root);
+        return root.ToJsonString();
+    }
+
+    private static ActorExemptionSet ParseExceptions(Action<JsonObject> mutate) =>
+        ActorExemptionSet.Parse(Encoding.UTF8.GetBytes(MutateExceptions(mutate)), BuiltInRulePackRegistry.AllRuleSets);
+
+    private static JsonObject FindException(JsonObject root, string id) =>
+        root["exceptions"]!.AsArray().Select(static node => node!.AsObject()).Single(entry => (string)entry["id"]! == id);
 
     [Fact]
     public void TelemetryDatabaseV8ReadOnlyV7CompatibilityMigrationStaticProfilesAndWithSignalsSync()

@@ -1,3 +1,5 @@
+using Sandvisor.Matcher.OpenRules;
+
 namespace Sandvisor.Matcher.Matching;
 
 internal sealed record RateBand(int Id, int ActivityClass, int Tier, int MinimumCount, long LimitTicks);
@@ -195,19 +197,21 @@ internal sealed class FileRateState
         _maxActors = maxActors;
     }
 
-    internal bool Partial { get; private set; }
+    internal bool Partial => GapCauses != OpenGapCauses.None;
+
+    internal OpenGapCauses GapCauses { get; private set; }
 
     internal int CreatedInSessionCount => _createdInSessionPaths?.Count ?? 0;
 
-    internal void ClearBatchPartial() => Partial = false;
+    internal void ClearBatchPartial() => GapCauses = OpenGapCauses.None;
 
     /// <summary>
     /// Resets only the active sliding bucket windows after a telemetry gap while keeping the
     /// session operational for post-gap activity and preserving already-fired deduplication.
     /// </summary>
-    internal void ResetCurrentWindows()
+    internal void ResetCurrentWindows(OpenGapCauses causes)
     {
-        Partial = true;
+        GapCauses |= causes;
         foreach (Actor actor in _actors.Values)
         {
             for (int i = 0; i < actor.Counters.Length; i++)
@@ -229,7 +233,7 @@ internal sealed class FileRateState
     {
         if (sequence <= _lastSequence)
         {
-            Partial = true;
+            GapCauses |= OpenGapCauses.InvalidRecord;
             return [];
         }
 
@@ -241,7 +245,8 @@ internal sealed class FileRateState
             oldPath = StripDefaultDataStream(oldPath);
         }
 
-        if (IsStream(path) || (action == "Renamed" && IsStream(oldPath)))
+        if (IsStream(path) || IsDirectory(path)
+            || (action == "Renamed" && (IsStream(oldPath) || IsDirectory(oldPath))))
         {
             return [];
         }
@@ -250,7 +255,7 @@ internal sealed class FileRateState
             || bytes < 0 || string.IsNullOrWhiteSpace(action) || !IsValidPath(path)
             || (action == "Renamed" && !IsValidPath(oldPath)))
         {
-            Partial = true;
+            GapCauses |= OpenGapCauses.InvalidRecord;
             return [];
         }
 
@@ -363,11 +368,11 @@ internal sealed class FileRateState
                     {
                         if (!TryEvictStalestUnfiredActor())
                         {
-                            Partial = true;
+                            GapCauses |= OpenGapCauses.FileRateLimit;
                             return [];
                         }
 
-                        Partial = true;
+                        GapCauses |= OpenGapCauses.FileRateLimit;
                     }
 
                     actor = new Actor(pid, _tracks.Length);
@@ -376,7 +381,7 @@ internal sealed class FileRateState
 
                 if (actor.Pid != pid)
                 {
-                    Partial = true;
+                    GapCauses |= OpenGapCauses.ProcessIdentity;
                     return [];
                 }
 
@@ -422,8 +427,11 @@ internal sealed class FileRateState
         }
 
         string canonical = StripDefaultDataStream(path);
-        return WindowsPath.FileName(canonical).IndexOf(':') > 0;
+        return WindowsPath.FileName(canonical).IndexOf(':') >= 0;
     }
+
+    // The kernel reports a directory with the trailing separator that the caller used.
+    private static bool IsDirectory(string? path) => path is [.., '\\' or '/'];
 
     internal static ulong ComputePathHash64(ReadOnlySpan<char> path)
     {
@@ -475,7 +483,7 @@ internal sealed class FileRateState
             else
             {
                 // Genuine clock rollback invalidates only the current sliding window; later forward events recover cleanly.
-                Partial = true;
+                GapCauses |= OpenGapCauses.ClockRollback;
                 state.ResetWindow();
                 return null;
             }
@@ -642,8 +650,7 @@ internal sealed class FileRateState
     }
 
     private static bool IsValidPath(string? path) =>
-        !string.IsNullOrWhiteSpace(path) && path.Length <= 32_767 && !path.Contains('\0')
-        && path[^1] is not ('\\' or '/' or '.' or ' ') && !WindowsPath.FileName(path).Contains(':');
+        !string.IsNullOrWhiteSpace(path) && path.Length <= 32_767 && !path.Contains('\0');
 
     private static bool IncludesLeaf(CompiledTrack track, string path)
     {

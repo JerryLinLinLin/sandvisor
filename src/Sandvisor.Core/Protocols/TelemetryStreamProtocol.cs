@@ -82,6 +82,7 @@ public static class TelemetryStreamProtocol
         ScriptAndAmsiBlobs = 11,
         ImageSignatureExtensions = 12,
         ImageSignatureStaticMetrics = 13,
+        ImageSignatureLiveHeaders = 14,
     }
 
     public const int ProtocolVersion = 1;
@@ -691,6 +692,7 @@ public static class TelemetryStreamProtocol
 
         bool hasImageSignatureExtensions = false;
         bool hasImageSignatureStaticMetrics = false;
+        int liveHeaderCount = 0;
         if (hasImageSignatures)
         {
             int sigCheckCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
@@ -711,6 +713,11 @@ public static class TelemetryStreamProtocol
                 {
                     hasImageSignatureStaticMetrics = true;
                 }
+
+                if (sig.MismatchedLiveHeader is not null)
+                {
+                    liveHeaderCount++;
+                }
             }
         }
 
@@ -726,7 +733,8 @@ public static class TelemetryStreamProtocol
             + (hasStructuredEtw ? 1 : 0)
             + (hasScriptBlobs ? 1 : 0)
             + (hasImageSignatureExtensions ? 1 : 0)
-            + (hasImageSignatureStaticMetrics ? 1 : 0);
+            + (hasImageSignatureStaticMetrics ? 1 : 0)
+            + (liveHeaderCount > 0 ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -738,13 +746,14 @@ public static class TelemetryStreamProtocol
             {
                 TelemetryCategoryDropDelta drops = batch.CategoryDropDelta!;
                 WriteByte(body, (byte)ExtensionSubBlockKind.CategoryDropDelta);
-                WriteInt32(body, 6 * sizeof(long));
+                WriteInt32(body, 7 * sizeof(long));
                 WriteInt64(body, drops.FileReadDropped);
                 WriteInt64(body, drops.FileMutationDropped);
                 WriteInt64(body, drops.RegistryDropped);
                 WriteInt64(body, drops.NetworkDropped);
                 WriteInt64(body, drops.ApiDropped);
                 WriteInt64(body, drops.SignalDropped);
+                WriteInt64(body, drops.ApiShed);
             }
 
             if (hasFileExtensions)
@@ -1053,6 +1062,24 @@ public static class TelemetryStreamProtocol
                     WriteUInt16(body, sig.ImportCount);
                 }
             }
+
+            if (liveHeaderCount > 0)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.ImageSignatureLiveHeaders);
+                WriteInt32(body, sizeof(int) + (liveHeaderCount * (sizeof(int) + (3 * sizeof(uint)))));
+                WriteInt32(body, liveHeaderCount);
+                int sigCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
+                for (int i = 0; i < sigCount; i++)
+                {
+                    if (imageSignatures[i].MismatchedLiveHeader is { } liveHeader)
+                    {
+                        WriteInt32(body, i);
+                        WriteUInt32(body, liveHeader.TimeDateStamp);
+                        WriteUInt32(body, liveHeader.SizeOfImage);
+                        WriteUInt32(body, liveHeader.CheckSum);
+                    }
+                }
+            }
         }
 
         // Assemble final output: string table + body.
@@ -1303,7 +1330,9 @@ public static class TelemetryStreamProtocol
                             RegistryDropped: subReader.ReadInt64(),
                             NetworkDropped: subReader.ReadInt64(),
                             ApiDropped: subReader.ReadInt64(),
-                            SignalDropped: subReader.ReadInt64());
+                            SignalDropped: subReader.ReadInt64(),
+                            // Guests saved before ApiShed existed send a block that ends here.
+                            ApiShed: subReader.IsAtEnd ? 0L : subReader.ReadInt64());
                         break;
 
                     case ExtensionSubBlockKind.FileExtensions:
@@ -1672,6 +1701,30 @@ public static class TelemetryStreamProtocol
                                     ImportCount = importCount,
                                 };
                             }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.ImageSignatureLiveHeaders:
+                    {
+                        int sigAvail = imageSignatures?.Count ?? 0;
+                        int headerCount = subReader.ReadBoundedCount(sigAvail, "image_signature_live_headers");
+                        for (int i = 0; i < headerCount; i++)
+                        {
+                            int sigIndex = subReader.ReadInt32();
+                            if ((uint)sigIndex >= (uint)sigAvail)
+                            {
+                                throw new InvalidDataException($"Invalid image signature live header index {sigIndex}.");
+                            }
+
+                            imageSignatures![sigIndex] = imageSignatures[sigIndex] with
+                            {
+                                MismatchedLiveHeader = new PeHeaderIdentity(
+                                    subReader.ReadUInt32(),
+                                    subReader.ReadUInt32(),
+                                    subReader.ReadUInt32()),
+                            };
                         }
 
                         break;

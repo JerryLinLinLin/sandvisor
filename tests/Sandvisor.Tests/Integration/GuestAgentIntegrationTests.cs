@@ -21,8 +21,10 @@ using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Storage;
 using Sandvisor.GuestAgent;
+using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
+using Sandvisor.Service.Detection;
 using Sandvisor.Service.Orchestration;
 using Sandvisor.Tests.Helpers;
 using Xunit;
@@ -1392,7 +1394,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.Contains(batch2.Processes, p => p.ProcessId == 703_003 && p.IsTrackedRoot && p.ImageName == "sublime_text_setup.tmp");
         Assert.Contains(batch2.Processes, p => p.ProcessId == 703_005 && p.IsTrackedRoot && p.ImageName == "msiexec.exe");
         Assert.Contains(batch2.Processes, p => p.ProcessId == 703_006 && p.IsTrackedRoot && p.ImageName == "drop-tool.exe");
-        Assert.DoesNotContain(batch2.Processes, p => p.ProcessId is 703_007 or 703_101);
+        Assert.Contains(batch2.Processes, p => p.ProcessId == 703_007 && p.IsTrackedRoot && p.ImageName == "tzsync.exe");
+        Assert.DoesNotContain(batch2.Processes, p => p.ProcessId == 703_101);
         Assert.Contains(batch2.Processes, p => p.ProcessId == 703_102 && p.IsTrackedRoot && p.ImageName == "second-app.exe");
         Assert.Contains(batch2.Processes, p => p.ProcessId == 703_201 && p.ImageName == "injected-host.exe");
         Assert.Contains(batch2.Processes, p => p.ProcessId == 703_202 && p.ParentProcessId == 703_201 && p.ImageName == "whoami.exe");
@@ -2368,6 +2371,171 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public void FileChangesAreReportedForHardLinksAndForProcessesThatHaveJustEnded()
+    {
+        const int WriterPid = 900_940;
+        const ulong FirstKey = 0x0001_0000_0000_0200ul;
+        const ulong SecondKey = FirstKey + 8ul;
+        const ushort Write = 16;
+        const ushort DeletePath = 26;
+        const ushort SetLinkPath = 28;
+        const ushort CreateNewFile = 30;
+        const string Source = @"C:\Temp\x.exe";
+        const string Link = @"C:\Windows\System32\x.exe";
+        const string Late = @"C:\Windows\System32\late.exe";
+        const string AgentFile = @"C:\ProgramData\Contoso\Agent\agent.dll";
+
+        foreach (bool isIdReusedByTrackedProcess in new[] { false, true })
+        {
+            using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+            collector.SetTelemetryEnabled(true);
+            collector.ConfigureReverseMonitoringIdentity(
+                serviceName: "SysDispBroker112233",
+                railTrackerPipeName: "nt.broker.1122334455",
+                agentDirectory: @"C:\ProgramData\Contoso\Agent",
+                guestVpnDirectory: null,
+                winFspInstallDirectory: null);
+            Start(FirstKey, @"C:\Tools\writer.exe", isTracked: true);
+
+            // The new name is reported, and the file keeps the one it was opened with.
+            Report(CreateNewFile, FirstKey, EtwTestPayloads.CreateNewFile(0x10ul, Source));
+            Report(SetLinkPath, FirstKey, EtwTestPayloads.ChangeFileName(0x10ul, Link));
+            Report(Write, FirstKey, EtwTestPayloads.WriteFile(0x10ul, 64u));
+            Assert.Equal(
+                [("Created", Source, "writer.exe"), ("Created", Link, "writer.exe"), ("Modified", Source, "writer.exe")],
+                Files(FirstKey));
+
+            // The stop is read before the last changes, and then another process gets the same ID.
+            collector.RecordProcessStop(WriterPid, exitCode: 0, processStartKey: FirstKey);
+            Report(CreateNewFile, FirstKey, EtwTestPayloads.CreateNewFile(0x20ul, Late));
+            Start(SecondKey, @"C:\Tools\other.exe", isIdReusedByTrackedProcess);
+            Report(Write, FirstKey, EtwTestPayloads.WriteFile(0x20ul, 64u));
+            Report(DeletePath, FirstKey, EtwTestPayloads.ChangeFileName(0x30ul, AgentFile));
+            Report(CreateNewFile, SecondKey, EtwTestPayloads.CreateNewFile(0x40ul, @"C:\Temp\other.txt"));
+
+            Assert.Equal(
+                [("Created", Late, "writer.exe"), ("Modified", Late, "writer.exe"), ("Deleted", AgentFile, "writer.exe")],
+                Files(FirstKey).Skip(3));
+            Assert.Equal(isIdReusedByTrackedProcess ? [("Created", @"C:\Temp\other.txt", "other.exe")] : [], Files(SecondKey));
+            GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
+            Assert.Equal(isIdReusedByTrackedProcess ? 7 : 6, batch.Files.Count);
+            TelemetrySecuritySignal signal = Assert.Single(
+                batch.SecuritySignals ?? [], static s => s.SignalCode == "AgentPipeOrPathProbed");
+            Assert.Equal((FirstKey, "writer.exe"), (signal.ProcessStartKey, signal.ProcessName));
+            Assert.Null(batch.CategoryDropDelta);
+
+            // A change that cannot be told to be from either of them is counted as lost.
+            collector.RecordProcessStop(WriterPid, exitCode: 0, processStartKey: SecondKey);
+            Report(CreateNewFile, 0ul, EtwTestPayloads.CreateNewFile(0x50ul, @"C:\Windows\System32\lost.exe"));
+            Assert.Equal(1L, collector.DrainOrGetSince(0).CategoryDropDelta?.FileMutationDropped);
+
+            void Start(ulong startKey, string imagePath, bool isTracked)
+            {
+                if (isTracked)
+                {
+                    collector.RegisterTrackedRootProcess(WriterPid, imagePath, Path.GetFileName(imagePath));
+                }
+
+                collector.RecordProcessStart(
+                    WriterPid, parentProcessId: 0, imagePath, commandLine: null, processStartKey: startKey);
+            }
+
+            void Report(ushort eventId, ulong startKey, byte[] payload) =>
+                collector.HandleKernelFileEvent(
+                    eventId, version: 1, WriterPid, startKey, pointerSize: 8, payload, DateTime.UtcNow.ToFileTimeUtc());
+
+            IEnumerable<(string Action, string Path, string? ProcessName)> Files(ulong startKey) =>
+                collector.DrainOrGetSince(0).Files
+                    .Where(file => file.ProcessStartKey == startKey)
+                    .Select(static file => (file.Action, file.Path, file.ProcessName));
+        }
+    }
+
+    [Fact]
+    public void ScriptTextLosesItsCommentsButNothingThatPowerShellRuns()
+    {
+        const int ScriptPid = 900_950;
+        const string Payload = "IEX $payload";
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        collector.RegisterTrackedRootProcess(ScriptPid, @"C:\Tools\powershell.exe", "powershell.exe");
+        List<(string Script, string? Expected)> scripts = [];
+
+        // An ordinary script is compacted whatever line ends it has.
+        const string Script =
+            "# Copies the files (it's needed)\r\n\r\nfunction Copy-All { # all of them\r\n    Copy-Item  'a #1'  C:\\b\r\n}\r\n"
+            + "<# more\r\n text #> $x = @'\r\nit's #1\r\n'@ # done\r\nCopy-All";
+        const string Compacted = "function Copy-All {\nCopy-Item 'a #1' C:\\b\n}\n$x = @'\nit's #1\n'@\nCopy-All";
+        foreach (string lineEnd in new[] { "\r\n", "\n", "\r" })
+        {
+            // The same text is recorded only once, so each variant gets a line of its own.
+            string last = $"\nWrite-Host {scripts.Count}";
+            scripts.Add((Script.Replace("\r\n", lineEnd, StringComparison.Ordinal) + last, Compacted + last));
+        }
+
+        scripts.Add(("#" + new string('A', 20_000) + "\r" + Payload, Payload));
+
+        // PowerShell sees no comment around the payload in any of these.
+        string[] tricks =
+        [
+            "echo a#b; IEX $payload",
+            "echo a` #b; IEX $payload",
+            "echo ${a}#b; IEX $payload",
+            "echo ${#a}; IEX $payload",
+            "echo a$(1)#b; IEX $payload",
+            "b$(# );IEX $payload",
+            "b\"$( #IEX $payload\n)\"",
+            "echo \"$(1 #(\n)\" #b\n)\"; IEX $payload",
+            "cmd --% # | IEX $payload",
+            "cmd -`-% # | IEX $payload",
+            "$x=<#'#>1; $y=' #'; IEX $payload",
+            "$a#'\n$y=' #'; IEX $payload",
+            "$x = @'\rit's #1\r'@; IEX $payload",
+            "$x = @\"\na`\n\"@ #b\n\"@; IEX $payload",
+            "echo -x`\"|#\"; IEX $payload",
+            "echo -x`'|#'; IEX $payload",
+        ];
+        scripts.AddRange(tricks.Select(static trick => (trick, (string?)null)));
+        for (int i = 0; i < scripts.Count; i++)
+        {
+            Report(EtwTestPayloads.ScriptBlock(scripts[i].Script, $"script-{i}"));
+        }
+
+        // Without its first part, the text may start inside a string.
+        const string LostStart = "script-without-start";
+        Report(EtwTestPayloads.ScriptBlock(" #1'; IEX $payload", LostStart, messageNumber: 2, messageTotal: 4));
+        Report(EtwTestPayloads.ScriptBlock(new string('b', 30_000), LostStart, messageNumber: 3, messageTotal: 4));
+        Report(EtwTestPayloads.ScriptBlock(new string('b', 40_000), LostStart, messageNumber: 4, messageTotal: 4));
+
+        Dictionary<string, string> recorded = [];
+        GuestTelemetryBatch page = collector.DrainOrGetSince(0);
+        while (page.ScriptBlobs is { Count: > 0 } blobs)
+        {
+            foreach (TelemetryScriptBlobEvent blob in blobs)
+            {
+                recorded.Add(blob.ScriptId!, blob.Content);
+            }
+
+            page = collector.DrainOrGetSince(page.LastSequence);
+        }
+
+        for (int i = 0; i < scripts.Count; i++)
+        {
+            (string script, string? expected) = scripts[i];
+            string text = recorded[$"script-{i}"];
+            Assert.True(
+                expected is null ? text.Contains(Payload, StringComparison.Ordinal) : text == expected,
+                $"{script[..Math.Min(script.Length, 200)]} became {text}");
+        }
+
+        Assert.Contains(Payload, recorded[LostStart], StringComparison.Ordinal);
+
+        void Report(byte[] payload) =>
+            collector.HandlePowerShellScriptBlockEvent(
+                isCore: false, eventId: 4104, ScriptPid, headerStartKey: 0ul, payload, DateTime.UtcNow.ToFileTimeUtc());
+    }
+
+    [Fact]
     public async Task KernelTelemetryPidReusePruningEvictionAndStaleParentCleanupWorkEndToEnd()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -2949,6 +3117,163 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
     }
 
     [Fact]
+    public void SystemProcessNamesOnlyCountInTheFolderWindowsKeepsThemIn()
+    {
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string system32 = Path.Combine(windows, "System32");
+        string agentName = Path.GetFileName(Environment.ProcessPath!);
+        string windowsDevice = QueryDeviceName(windows[..2]) + windows[2..];
+
+        foreach (string path in new[]
+        {
+            Path.Combine(system32, "svchost.exe"),
+            Path.Combine(windows, @"SysWOW64\svchost.exe"),
+            Path.Combine(system32, "LSASS.EXE").ToUpperInvariant(),
+            @"\SystemRoot\System32\smss.exe",
+            @"\??\" + Path.Combine(system32, "csrss.exe"),
+            @"\\?\" + Path.Combine(system32, "conhost.exe"),
+            windowsDevice + @"\System32\services.exe",
+            Path.Combine(system32, @"wbem\WmiPrvSE.exe"),
+            Path.Combine(windows, "explorer.exe"),
+            Path.Combine(windows, @"WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_10.0.26100.1_none_0\TiWorker.exe"),
+            Path.Combine(programData, @"Microsoft\Windows Defender\Platform\4.18.26050.15-0\MsMpEng.exe"),
+            Path.Combine(programFiles, @"WindowsApps\MicrosoftWindows.Client.WebExperience_525.1.0.0_x64__cw5n1h2txyewy\Dashboard\Widgets.exe"),
+            Environment.ProcessPath!,
+            "svchost.exe",
+            agentName,
+        })
+        {
+            Assert.True(collector.IsNoisyOrInfraProcess(Path.GetFileName(path), path), path);
+        }
+
+        foreach (string path in new[]
+        {
+            Path.Combine(Path.GetTempPath(), "svchost.exe"),
+            Path.Combine(windows, @"Temp\svchost.exe"),
+            Path.Combine(windows, @"Tasks\svchost.exe"),
+            Path.Combine(windows, "svchost.exe"),
+            Path.Combine(system32, @"spool\drivers\color\svchost.exe"),
+            Path.Combine(system32, @"..\Temp\svchost.exe"),
+            Path.Combine(system32, "explorer.exe"),
+            Path.Combine(windows, @"SysWOW64\lsass.exe"),
+            @"D:\Windows\System32\svchost.exe",
+            @"\\server\share\Windows\System32\svchost.exe",
+            @"\Device\HarddiskVolume9999\Windows\System32\svchost.exe",
+            Path.Combine(programData, @"Microsoft\Windows Defender\Platform\MsMpEng.exe"),
+            Path.Combine(programData, @"Microsoft\Windows Defender\Platform\4.18.1.0-0\extra\MsMpEng.exe"),
+            Path.Combine(windows, @"WinSxS\Temp\TiWorker.exe"),
+            Path.Combine(Path.GetTempPath(), "System"),
+            Path.Combine(Path.GetTempPath(), "sv-copy", agentName),
+            Path.Combine(Path.GetTempPath(), "hev-socks5-tunnel.exe"),
+
+            // Different names, although Windows path functions turn them into the real ones.
+            windows + @".\System32\svchost.exe",
+            windows + @" \System32\svchost.exe",
+            @"\\?\" + windows + @".\System32\svchost.exe",
+            @"\??\" + system32 + @". \svchost.exe",
+            windowsDevice + @".\System32\services.exe",
+            windows.Replace('\\', '/') + "./System32/svchost.exe",
+            system32 + @".\..\System32\svchost.exe",
+            Path.Combine(system32, "svchost.exe "),
+        })
+        {
+            Assert.False(collector.IsNoisyOrInfraProcess(Path.GetFileName(path), path), path);
+        }
+
+        // The table has to fit the Windows it runs on, or an operating system process would be hooked.
+        foreach (Process process in Process.GetProcesses())
+        {
+            using (process)
+            {
+                string? path = TryGetImagePath(process);
+                if (path is not null
+                    && path.StartsWith(windows + @"\", StringComparison.OrdinalIgnoreCase)
+                    && collector.IsNoisyOrInfraProcess(Path.GetFileName(path), imagePath: null))
+                {
+                    Assert.True(collector.IsNoisyOrInfraProcess(Path.GetFileName(path), path), path);
+                }
+            }
+        }
+
+        static string? TryGetImagePath(Process process)
+        {
+            using SafeKernelHandle handle = GuestSystemNative.OpenProcess(
+                GuestSystemNative.ProcessQueryLimitedInformation,
+                inheritHandle: false,
+                unchecked((uint)process.Id));
+            return handle.IsInvalid ? null : ApiHookInjector.TryQueryProcessImageName(handle.DangerousGetHandle());
+        }
+
+        static unsafe string QueryDeviceName(string drive)
+        {
+            char* target = stackalloc char[512];
+            Assert.NotEqual(0u, GuestSystemNative.QueryDosDeviceW(drive, target, 512u));
+            return new string(target);
+        }
+    }
+
+    [Theory]
+    [InlineData(@"C:\Users\Public\Downloads")]
+    [InlineData(@"C:\Windows.\System32")]
+    public void ProgramsNamedLikeSystemProcessesAreTrackedAndMonitored(string folder)
+    {
+        const int ExplorerPid = 904_001;
+        const int RealHostPid = 905_101;
+        const int RenamedHostPid = 905_102;
+        const int RealLsassPid = 905_103;
+        const int RenamedLsassPid = 905_104;
+        const uint TerminateAccess = 0x0001u;
+        string system32 = Environment.SystemDirectory;
+
+        // Started by the user.
+        using (var collector = new KernelTelemetryCollector(enableEtwSession: false))
+        {
+            collector.SetTelemetryEnabled(true);
+            collector.SetTrackInteractiveShellChildren(true);
+            collector.RegisterExplorerProcess(ExplorerPid);
+            collector.RecordProcessStart(RealHostPid, ExplorerPid, Path.Combine(system32, "svchost.exe"), sessionId: 1);
+            collector.RecordProcessStart(RenamedHostPid, ExplorerPid, folder + @"\svchost.exe", sessionId: 1);
+            Assert.Equal([RenamedHostPid], collector.DrainOrGetSince(0).Processes.Select(static p => p.ProcessId));
+        }
+
+        // Not tracked, but touching the agent, or being touched by the tracked program.
+        using (var collector = new KernelTelemetryCollector(enableEtwSession: false))
+        {
+            collector.SetTelemetryEnabled(true);
+            collector.RecordProcessStart(RealHostPid, 0, Path.Combine(system32, "svchost.exe"));
+            collector.RecordProcessStart(RenamedHostPid, 0, folder + @"\svchost.exe");
+            collector.RecordProcessStart(RealLsassPid, 0, Path.Combine(system32, "lsass.exe"));
+            collector.RecordProcessStart(RenamedLsassPid, 0, folder + @"\lsass.exe");
+            foreach (int caller in new[] { RealHostPid, RenamedHostPid })
+            {
+                collector.HandleAuditApiCallsEvent(
+                    eventId: 5,
+                    version: 0,
+                    pointerSize: 8,
+                    caller,
+                    callerStartKey: 0ul,
+                    EtwTestPayloads.OpenProcess(Environment.ProcessId, TerminateAccess),
+                    DateTime.UtcNow.ToFileTimeUtc());
+            }
+
+            TelemetrySecuritySignal signal = Assert.Single(collector.DrainOrGetSince(0).SecuritySignals ?? []);
+            Assert.Equal("AgentOpenProcessTamperAttempt", signal.SignalCode);
+            Assert.Equal(RenamedHostPid, signal.ProcessId);
+
+            const int SamplePid = 905_201;
+            collector.RegisterTrackedRootProcess(SamplePid, folder + @"\sample.exe", "sample.exe");
+            InvokeHandleRemoteThreadStart(collector, headerPid: SamplePid, targetPid: RealLsassPid);
+            InvokeHandleRemoteThreadStart(collector, headerPid: SamplePid, targetPid: RenamedLsassPid);
+            Assert.Equal(
+                [SamplePid, RenamedLsassPid],
+                collector.DrainOrGetSince(0).Processes.Select(static p => p.ProcessId).OrderDescending());
+        }
+    }
+
+    [Fact]
     public void KernelTelemetryCollectorTracksInteractiveMsixAndExplorerChildrenWhileFilteringNoise()
     {
         using var collector = new KernelTelemetryCollector(enableEtwSession: false);
@@ -3244,35 +3569,33 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 commandLine: "powershell.exe -NoP -c whoami");
 
             // (d) Service Control Manager breakaway + pre-existing shared svchost.exe (>5s old) guard.
-            InvokeRecordServiceClientAttribution(
-                breakawayCollector,
+            breakawayCollector.RecordServiceClientAttribution(
                 serviceName: "SandvisorTestSvc",
                 clientPid: 62001,
-                clientStartKey: 4001ul);
+                clientStartKey: 4001ul,
+                requestedAtUtc: DateTimeOffset.UtcNow);
             breakawayCollector.RecordProcessStart(
                 processId: 62006,
                 parentProcessId: 1000,
                 rawImagePath: @"C:\Users\admin\svc-payload.exe",
                 processStartKey: 4006ul);
-            InvokeHandleServiceStarted(
-                breakawayCollector,
+            breakawayCollector.HandleServiceStarted(
                 servicePid: 62006,
                 serviceName: "SandvisorTestSvc",
                 imageName: @"C:\Users\admin\svc-payload.exe");
 
-            InvokeRecordServiceClientAttribution(
-                breakawayCollector,
-                serviceName: "PreExistingSharedHostSvc",
-                clientPid: 62001,
-                clientStartKey: 4001ul);
             breakawayCollector.RecordProcessStart(
                 processId: 62007,
                 parentProcessId: 1000,
                 rawImagePath: @"C:\Windows\System32\svchost.exe",
                 startedAtUtc: DateTimeOffset.UtcNow.AddMinutes(-5),
-                processStartKey: 4007ul);
-            InvokeHandleServiceStarted(
-                breakawayCollector,
+                processStartKey: 3907ul);
+            breakawayCollector.RecordServiceClientAttribution(
+                serviceName: "PreExistingSharedHostSvc",
+                clientPid: 62001,
+                clientStartKey: 4001ul,
+                requestedAtUtc: DateTimeOffset.UtcNow);
+            breakawayCollector.HandleServiceStarted(
                 servicePid: 62007,
                 serviceName: "PreExistingSharedHostSvc",
                 imageName: @"C:\Windows\System32\svchost.exe");
@@ -3417,6 +3740,142 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         Assert.NotNull(decoded.FilterGroup);
         Assert.Equal(TelemetryFilterLogic.And, decoded.FilterGroup.Logic);
         Assert.Equal(filterGroup.Conditions, decoded.FilterGroup.Conditions);
+    }
+
+    [Fact]
+    public async Task ServiceHostIsTrackedOnlyWhenCreatedForTheTrackedProcessRequest()
+    {
+        const ulong BootPrefix = 0x0007_0000_0000_0000UL;
+        const int RequesterPid = 900_001;
+        const ulong RequesterKey = BootPrefix | 5_000UL;
+        const string LsassPath = @"C:\Windows\System32\lsass.exe";
+        const string SvchostPath = @"C:\Windows\System32\svchost.exe";
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        collector.AddWatchedLaunchPaths([@"C:\Probe\installer.exe"]);
+
+        // Every host below is present in the process table before the tracked process asks for anything.
+        StartProcess(900_010, LsassPath, now.AddHours(-1), sequence: 12);
+        StartProcess(900_011, @"C:\Program Files\Vendor\multihost.exe", now.AddMinutes(-30), sequence: 4_100);
+        StartProcess(RequesterPid, @"C:\Probe\installer.exe", now.AddMinutes(-3), sequence: 5_000);
+        StartProcess(900_012, SvchostPath, now.AddSeconds(-110), sequence: 5_010);
+        Assert.True(collector.IsPidTracked(RequesterPid));
+
+        // Hosts that were already running stay untracked, whatever their image is.
+        RequestService("KeyHostedInLsass", now.AddSeconds(-100));
+        ReportServiceStarted("KeyHostedInLsass", 900_010, LsassPath);
+        RequestService("SecondServiceOfVendorHost", now.AddSeconds(-100));
+        ReportServiceStarted("SecondServiceOfVendorHost", 900_011, @"C:\Program Files\Vendor\multihost.exe");
+        RequestService("SharedSvchostService", now.AddSeconds(-100));
+        ReportServiceStarted("SharedSvchostService", 900_012, SvchostPath);
+        Assert.False(IsInProcessTree(900_010));
+        Assert.False(IsInProcessTree(900_011));
+        Assert.False(IsInProcessTree(900_012));
+
+        // A clock that ran backwards after boot makes lsass.exe look newer than the request.
+        StartProcess(900_013, LsassPath, now.AddHours(5), sequence: 13);
+        RequestService("ClockSkewedLsassService", now.AddSeconds(-90));
+        ReportServiceStarted("ClockSkewedLsassService", 900_013, LsassPath);
+        Assert.False(IsInProcessTree(900_013));
+
+        // A new service process is tracked even when it needs far longer than five seconds to report running,
+        // and even when the sample touches the service again after its process exists.
+        RequestService("SlowSvchostGroup", now.AddSeconds(-80));
+        StartProcess(900_020, SvchostPath, now.AddSeconds(-79), sequence: 5_020);
+        RequestService("SlowSvchostGroup", now.AddSeconds(-20));
+        ReportServiceStarted("SlowSvchostGroup", 900_020, SvchostPath);
+        Assert.True(IsInProcessTree(900_020));
+
+        // Setting the clock back between the request and the start does not hide the new process.
+        RequestService("ClockRollbackService", now.AddSeconds(-60));
+        StartProcess(900_021, @"C:\Probe\rollback.exe", now.AddHours(-2), sequence: 5_030);
+        ReportServiceStarted("ClockRollbackService", 900_021, @"C:\Probe\rollback.exe");
+        Assert.True(IsInProcessTree(900_021));
+
+        // The same holds when the service has crashed and Windows is restarting it in a new process.
+        StartProcess(900_022, SvchostPath, now.AddSeconds(-50), sequence: 5_040);
+        RequestService("SlowSvchostGroup", now.AddSeconds(-10));
+        ReportServiceStarted("SlowSvchostGroup", 900_022, SvchostPath);
+        Assert.True(IsInProcessTree(900_022));
+
+        // A second request does not make a host that was already there before the first one new.
+        RequestService("SharedSvchostService", now.AddSeconds(-10));
+        ReportServiceStarted("SharedSvchostService", 900_012, SvchostPath);
+        Assert.False(IsInProcessTree(900_012));
+
+        // No creation evidence at all: a sample's own service image is still tracked.
+        RequestService("UnknownAgeService", now.AddSeconds(-5));
+        ReportServiceStarted("UnknownAgeService", 900_030, @"C:\Probe\unknown-age.exe");
+        Assert.True(IsInProcessTree(900_030));
+
+        // PID reuse: the cached identity belongs to an old process, the live process was created after the request.
+        DateTimeOffset beforeLiveStart = DateTimeOffset.UtcNow;
+        RequestService("ReusedPidService", beforeLiveStart);
+        using Process live = Process.Start(new ProcessStartInfo(
+            Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c pause")
+        {
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+        })!;
+        try
+        {
+            StartProcess(live.Id, @"C:\Program Files\Vendor\old-tenant.exe", now.AddHours(-3), sequence: 90);
+            ReportServiceStarted("ReusedPidService", live.Id, @"C:\Probe\reused-pid.exe");
+            Assert.True(IsInProcessTree(live.Id));
+
+            // The same live process without a cached identity is recognised as pre-existing for a later request.
+            using var lateCollector = new KernelTelemetryCollector(enableEtwSession: false);
+            lateCollector.SetTelemetryEnabled(true);
+            lateCollector.RegisterTrackedRootProcess(RequesterPid, @"C:\Probe\installer.exe", "installer.exe");
+            lateCollector.RecordServiceClientAttribution(
+                "LateRequest",
+                RequesterPid,
+                clientStartKey: 0ul,
+                requestedAtUtc: DateTimeOffset.UtcNow.AddMinutes(1));
+            lateCollector.HandleServiceStarted(live.Id, "LateRequest", @"C:\Probe\already-running.exe");
+            Assert.False(lateCollector.IsPidTracked(live.Id));
+        }
+        finally
+        {
+            live.Kill();
+            await live.WaitForExitAsync(TestContext.Current.CancellationToken);
+        }
+
+        // The service start itself stays visible as evidence even when its host is not tracked.
+        GuestTelemetryBatch batch = collector.DrainOrGetSince(0);
+        Assert.NotNull(batch.StructuredEtwEvents);
+        Assert.Contains(
+            batch.StructuredEtwEvents,
+            e => e.Action == "ServiceStart" && e.Target == "KeyHostedInLsass" && e.TargetProcessId == 900_010);
+
+        bool IsInProcessTree(int pid) =>
+            collector.DrainOrGetSince(0).Processes.Any(p => p.ProcessId == pid);
+
+        void StartProcess(int pid, string imagePath, DateTimeOffset startedAtUtc, ulong sequence) =>
+            collector.RecordProcessStart(
+                processId: pid,
+                parentProcessId: 1000,
+                rawImagePath: imagePath,
+                startedAtUtc: startedAtUtc,
+                processStartKey: BootPrefix | sequence);
+
+        void RequestService(string serviceName, DateTimeOffset requestedAtUtc) =>
+            collector.HandleServicesEvent(
+                eventId: 201,
+                headerPid: 700,
+                EtwTestPayloads.ServiceStartTypeChanged(serviceName, RequesterKey, RequesterPid),
+                requestedAtUtc.ToFileTime());
+
+        void ReportServiceStarted(string serviceName, int hostPid, string imagePath) =>
+            collector.HandleServicesEvent(
+                eventId: 105,
+                headerPid: 700,
+                EtwTestPayloads.ServiceStart(hostPid, serviceName, imagePath),
+                DateTimeOffset.UtcNow.ToFileTime());
     }
 
     [Fact]
@@ -5362,20 +5821,6 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         int createdPid,
         string? commandLine);
 
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordServiceClientAttribution")]
-    private static extern void InvokeRecordServiceClientAttribution(
-        KernelTelemetryCollector collector,
-        string serviceName,
-        int clientPid,
-        ulong clientStartKey);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandleServiceStarted")]
-    private static extern void InvokeHandleServiceStarted(
-        KernelTelemetryCollector collector,
-        int servicePid,
-        string serviceName,
-        string? imageName);
-
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordScheduledTaskRegisteredOrUpdated")]
     private static extern void InvokeRecordScheduledTaskRegisteredOrUpdated(
         KernelTelemetryCollector collector,
@@ -5593,5 +6038,232 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             ipv6External[1] = 0x06;
             Assert.False(GuestRuntimeMetricsCollector.IsIpv6OrMappedIpv4Loopback(ipv6External));
         }
+    }
+
+    [Fact]
+    public async Task ReplacedLiveHeaderIsReportedWithTheChangedFieldsAndGenuineProcessIsQuiet()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string imagePath = Path.Combine(Environment.SystemDirectory, "sort.exe");
+        PeHeaderIdentity onDisk = PeStaticInspector.InspectFile(imagePath).HeaderIdentity;
+        using Process genuine = StartWaitingSort(imagePath);
+        using Process replaced = StartWaitingSort(imagePath);
+        try
+        {
+            GuestProcessImageSignatureEvent genuineEvent = await InspectLiveImageAsync(genuine, imagePath, liveHeaderChecker: null, ct);
+            Assert.Equal(GuestImageHeaderMatchState.LiveHeaderMatched, genuineEvent.LiveHeaderState);
+            Assert.Null(genuineEvent.MismatchedLiveHeader);
+
+            uint newTimeDateStamp = onDisk.TimeDateStamp ^ 0x01020304u;
+            OverwriteLiveTimeDateStamp(replaced, newTimeDateStamp);
+            GuestProcessImageSignatureEvent replacedEvent = await InspectLiveImageAsync(replaced, imagePath, liveHeaderChecker: null, ct);
+            Assert.Equal(GuestImageHeaderMatchState.ToctouMismatch, replacedEvent.LiveHeaderState);
+            Assert.Equal(onDisk with { TimeDateStamp = newTimeDateStamp }, replacedEvent.MismatchedLiveHeader);
+
+            // The live values have to reach the host next to the right image of the batch.
+            byte[] payload = TelemetryStreamProtocol.EncodePayload(new TelemetryStreamFrame(
+                TelemetryStreamFrameKind.Batch,
+                TelemetryStreamBatchFlags.None,
+                Batch: new GuestTelemetryBatch(1, [], [], [], [], ProcessImageSignatures: [genuineEvent, replacedEvent])));
+            IReadOnlyList<GuestProcessImageSignatureEvent>? received =
+                TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, payload).Batch?.ProcessImageSignatures;
+            Assert.NotNull(received);
+            Assert.Equal(2, received.Count);
+
+            var verifier = new HostAuthenticodeVerifier();
+            var table = new ProcessTrustTable();
+            Assert.Empty(table.RecordGuestImageSignature(received[0], verifier.VerifyGuestEvent(received[0])));
+            SignatureAnomalyDescriptor finding = Assert.Single(
+                table.RecordGuestImageSignature(received[1], verifier.VerifyGuestEvent(received[1])));
+            Assert.Equal("HostSignature.LiveHeaderToctouMismatch", finding.RuleId);
+            Assert.Contains(
+                $"TimeDateStamp 0x{onDisk.TimeDateStamp:X8} on disk and 0x{newTimeDateStamp:X8} in memory",
+                finding.Detail,
+                StringComparison.Ordinal);
+            Assert.DoesNotContain("SizeOfImage", finding.Detail, StringComparison.Ordinal);
+            Assert.DoesNotContain("CheckSum", finding.Detail, StringComparison.Ordinal);
+
+            // A guest that does not send the live values still gets its finding.
+            GuestProcessImageSignatureEvent withoutValues = received[1] with { MismatchedLiveHeader = null };
+            Assert.Single(new ProcessTrustTable().RecordGuestImageSignature(withoutValues, verifier.VerifyGuestEvent(withoutValues)));
+        }
+        finally
+        {
+            await StopAsync(genuine, ct);
+            await StopAsync(replaced, ct);
+        }
+    }
+
+    [Fact]
+    public async Task HeaderMismatchThatASecondReadDoesNotConfirmIsNotReported()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string imagePath = Path.Combine(Environment.SystemDirectory, "sort.exe");
+        using Process genuine = StartWaitingSort(imagePath);
+        using Process exiting = StartWaitingSort(imagePath);
+        try
+        {
+            GuestProcessImageSignatureEvent genuineEvent = await InspectLiveImageAsync(
+                genuine,
+                imagePath,
+                static (_, _, _, _) => GuestImageHeaderMatchState.ToctouMismatch,
+                ct);
+            Assert.Equal(GuestImageHeaderMatchState.LiveHeaderMatched, genuineEvent.LiveHeaderState);
+
+            // The header really is replaced, but the process ends before it can be read again.
+            OverwriteLiveTimeDateStamp(exiting, 0x01020304u);
+            GuestImageHeaderMatchState firstRead = GuestImageHeaderMatchState.NotChecked;
+            GuestProcessImageSignatureEvent exitedEvent = await InspectLiveImageAsync(
+                exiting,
+                imagePath,
+                (processId, startKey, startedAt, diskHeader) =>
+                {
+                    firstRead = GuestImageSignatureWorker.CheckLiveProcessPeHeader(processId, startKey, startedAt, diskHeader);
+                    exiting.Kill();
+                    exiting.WaitForExit();
+                    return firstRead;
+                },
+                ct);
+            Assert.Equal(GuestImageHeaderMatchState.ToctouMismatch, firstRead);
+            Assert.Equal(GuestImageHeaderMatchState.PostExitOrPplSkipped, exitedEvent.LiveHeaderState);
+            Assert.Null(exitedEvent.MismatchedLiveHeader);
+
+            // The unconfirmed mismatch must not leave the file on disk as proof of what was running.
+            Assert.True(exitedEvent.StaticFlags.HasFlag(PeStaticAnomalies.InspectionReadFailed));
+        }
+        finally
+        {
+            await StopAsync(genuine, ct);
+            await StopAsync(exiting, ct);
+        }
+    }
+
+    [Fact]
+    public async Task FileSwappedWhileItIsInspectedIsInspectedAgainAndDecoyLeftInPlaceIsReported()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string imagePath = Path.Combine(_tempRoot, "tool.exe");
+        string movedPath = Path.Combine(_tempRoot, "tool.moved.exe");
+        string decoyPath = Path.Combine(Environment.SystemDirectory, "where.exe");
+        File.Copy(Path.Combine(Environment.SystemDirectory, "sort.exe"), imagePath);
+        PeHeaderIdentity running = PeStaticInspector.InspectFile(imagePath).HeaderIdentity;
+        PeHeaderIdentity decoy = PeStaticInspector.InspectFile(decoyPath).HeaderIdentity;
+        Assert.NotEqual(running, decoy);
+
+        using Process process = StartWaitingSort(imagePath);
+        try
+        {
+            File.Move(imagePath, movedPath);
+            File.Copy(decoyPath, imagePath);
+            GuestProcessImageSignatureEvent decoyEvent = await InspectLiveImageAsync(process, imagePath, liveHeaderChecker: null, ct);
+            Assert.Equal(GuestImageHeaderMatchState.ToctouMismatch, decoyEvent.LiveHeaderState);
+            Assert.Equal(running, decoyEvent.MismatchedLiveHeader);
+            Assert.Equal(decoy.TimeDateStamp, decoyEvent.TimeDateStamp);
+
+            GuestProcessImageSignatureEvent restoredEvent = await InspectLiveImageAsync(
+                process,
+                imagePath,
+                (processId, startKey, startedAt, diskHeader) =>
+                {
+                    GuestImageHeaderMatchState state =
+                        GuestImageSignatureWorker.CheckLiveProcessPeHeader(processId, startKey, startedAt, diskHeader);
+                    if (File.Exists(movedPath))
+                    {
+                        File.Delete(imagePath);
+                        File.Move(movedPath, imagePath);
+                    }
+
+                    return state;
+                },
+                ct);
+            Assert.Equal(GuestImageHeaderMatchState.LiveHeaderMatched, restoredEvent.LiveHeaderState);
+            Assert.Equal(running.TimeDateStamp, restoredEvent.TimeDateStamp);
+            Assert.Equal(new FileInfo(imagePath).Length, restoredEvent.FileSizeBytes);
+        }
+        finally
+        {
+            await StopAsync(process, ct);
+
+            // Windows releases the image of an ended process a moment after the exit is signaled.
+            Assert.True(SpinWait.SpinUntil(
+                () =>
+                {
+                    try
+                    {
+                        File.Delete(imagePath);
+                        return true;
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        return false;
+                    }
+                },
+                TimeSpan.FromSeconds(10)));
+        }
+    }
+
+    private static Process StartWaitingSort(string imagePath) =>
+        Process.Start(new ProcessStartInfo(imagePath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+        })!;
+
+    private static async Task StopAsync(Process process, CancellationToken cancellationToken)
+    {
+        process.Kill();
+        await process.WaitForExitAsync(cancellationToken);
+    }
+
+    private static async Task<GuestProcessImageSignatureEvent> InspectLiveImageAsync(
+        Process process,
+        string imagePath,
+        Func<int, ulong, DateTimeOffset, PeHeaderIdentity, GuestImageHeaderMatchState>? liveHeaderChecker,
+        CancellationToken cancellationToken)
+    {
+        using var completed = new SemaphoreSlim(0);
+        using var worker = new GuestImageSignatureWorker(() => completed.Release(), liveHeaderChecker);
+        ulong startKey = ApiHookInjector.TryQueryProcessStartKey(process.Handle);
+        Assert.True(worker.Enqueue(process.Id, startKey, imagePath, process.StartTime));
+        Assert.True(await completed.WaitAsync(TimeSpan.FromSeconds(20), cancellationToken));
+        return Assert.Single(worker.DrainCompletedBatch(maxCount: 10, maxRawCertBytes: 400_000)!);
+    }
+
+    private static unsafe void OverwriteLiveTimeDateStamp(Process process, uint timeDateStamp)
+    {
+        const int DosHeaderNewHeaderOffset = 0x3C;
+        const int CoffTimeDateStampOffset = 8;
+
+        // The main module is listed only once the loader has run.
+        nint imageBase = nint.Zero;
+        Assert.True(SpinWait.SpinUntil(
+            () =>
+            {
+                try
+                {
+                    process.Refresh();
+                    imageBase = process.MainModule?.BaseAddress ?? nint.Zero;
+                }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                    return false;
+                }
+
+                return imageBase != nint.Zero;
+            },
+            TimeSpan.FromSeconds(10)));
+
+        int newHeaderOffset;
+        Assert.True(HookNative.NtReadVirtualMemory(
+            process.Handle, imageBase + DosHeaderNewHeaderOffset, &newHeaderOffset, sizeof(int), out _) >= 0);
+        nint field = imageBase + newHeaderOffset + CoffTimeDateStampOffset;
+        nint page = field;
+        nuint size = sizeof(uint);
+        Assert.True(HookNative.NtProtectVirtualMemory(
+            process.Handle, ref page, ref size, HookNative.PageReadWrite, out uint oldProtect) >= 0);
+        Assert.True(HookNative.NtWriteVirtualMemory(process.Handle, field, &timeDateStamp, sizeof(uint), out _) >= 0);
+        Assert.True(HookNative.NtProtectVirtualMemory(process.Handle, ref page, ref size, oldProtect, out _) >= 0);
     }
 }

@@ -110,19 +110,25 @@ internal sealed partial class SandboxDetectionPipeline
                 int effectiveParentPid = proc.CreatorProcessId > 4 && proc.CreatorProcessId != proc.ParentProcessId
                     ? proc.CreatorProcessId
                     : proc.ParentProcessId;
-                ulong effectiveParentStartKey = effectiveParentPid == proc.ParentProcessId
-                    ? proc.ParentProcessStartKey
-                    : 0ul;
+                bool hasOtherCreator = effectiveParentPid != proc.ParentProcessId;
+                ulong effectiveParentStartKey = hasOtherCreator ? 0ul : proc.ParentProcessStartKey;
                 _ = _processTrustTable.RecordProcessLineage(
                     proc.ProcessId,
                     proc.ProcessStartKey,
                     effectiveParentPid,
                     effectiveParentStartKey,
-                    proc.ImagePath ?? proc.ImageName);
+                    proc.ImagePath ?? proc.ImageName,
+                    declaredParentProcessId: hasOtherCreator ? proc.ParentProcessId : 0,
+                    declaredParentProcessStartKey: hasOtherCreator ? proc.ParentProcessStartKey : 0ul);
             }
         }
 
         // 2. Invalidate writable copied-in launch entries whenever the guest mutates those paths.
+        if (HasLostFileWriteEvents(batch))
+        {
+            _processTrustTable.RecordFileWriteEventLoss();
+        }
+
         if (batch.Files is { Count: > 0 } files)
         {
             for (int i = 0; i < files.Count; i++)
@@ -136,25 +142,25 @@ internal sealed partial class SandboxDetectionPipeline
 
                 if (!string.IsNullOrWhiteSpace(f.Path))
                 {
-                    _ = _processTrustTable.InvalidateWritablePath(f.Path, f.Action);
+                    _ = _processTrustTable.InvalidateWritablePath(f.Path, f.Action, f.ProcessId, f.ProcessStartKey);
                 }
 
                 if (!string.IsNullOrWhiteSpace(f.OldPath))
                 {
-                    _ = _processTrustTable.InvalidateWritablePath(f.OldPath, f.Action);
+                    _ = _processTrustTable.InvalidateWritablePath(f.OldPath, f.Action, f.ProcessId, f.ProcessStartKey);
                 }
             }
         }
 
-        // 2b. Process kernel ETW ModuleLoad SignatureLevel == 1 (unsigned) sideload-prone modules
-        //     without overwriting main EXE trust entries.
+        // 2b. Process kernel ETW ModuleLoad SignatureLevel == 1 (unsigned) sideload-prone modules and
+        //     unchecked (level 0) modules in Windows folders without overwriting main EXE trust entries.
         if (batch.StructuredEtwEvents is { Count: > 0 } structuredEtw)
         {
             for (int i = 0; i < structuredEtw.Count; i++)
             {
                 TelemetryStructuredEtwEvent etw = structuredEtw[i];
                 if (etw.Kind == TelemetryStructuredEtwKind.ModuleLoad
-                    && etw.SignatureLevel == 1
+                    && etw.SignatureLevel <= 1
                     && etw.ProcessId > 4
                     && !string.IsNullOrWhiteSpace(etw.Target))
                 {
@@ -211,6 +217,34 @@ internal sealed partial class SandboxDetectionPipeline
         return anomalies;
     }
 
+    /// <summary>
+    /// File mutation events travel in the guest's bulk ETW session, whose loss counters are cumulative.
+    /// </summary>
+    private static bool HasLostFileWriteEvents(GuestTelemetryBatch batch)
+    {
+        if (batch.CategoryDropDelta is { FileMutationDropped: > 0 })
+        {
+            return true;
+        }
+
+        if (batch.HealthMetrics is not { Count: > 0 } health)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < health.Count; i++)
+        {
+            TelemetryHealthMetric metric = health[i];
+            if ((metric.EventsLost > 0 || metric.RealTimeBuffersLost > 0 || metric.RingDropped > 0)
+                && metric.SessionName?.TrimEnd().EndsWith("_Bulk", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private JuliusFindingInput EnrichJuliusFindingWithTrustAndStaticIntent(
         OpenMatch match,
         CoreAstaRuleLayer coreLayer,
@@ -241,41 +275,40 @@ internal sealed partial class SandboxDetectionPipeline
 
         bool isBrowserActor = IsBrowserActorProcess(tree.LeadActor, trust);
         bool isMixedTrustActor = trust?.IsMixedTrustLineage ?? false;
-        bool isSignedCleanActor = trust is
-            {
-                SignatureValid: true,
-                IsLolBin: false,
-                IsMixedTrustLineage: false,
-                DampingRevoked: false,
-                Anomalies: HostAuthenticodeAnomalies.None,
-            }
-            && trust.TrustTier is ImageSignatureTrustTier.MicrosoftOs
-                or ImageSignatureTrustTier.MicrosoftApp
-                or ImageSignatureTrustTier.TrustedVendor;
-        bool isUntrustedOrLolBinActor = trust is null
-            ? TrustDampingPolicy.IsLolBin(tree.LeadActor)
-            : (trust.IsLolBin
-                || trust.Anomalies != HostAuthenticodeAnomalies.None
-                || trust.TrustTier is ImageSignatureTrustTier.Unsigned
-                    or ImageSignatureTrustTier.UntrustedRoot
-                    or ImageSignatureTrustTier.Tampered
-                    or ImageSignatureTrustTier.Revoked);
-
-        bool isUnbackedMemoryExecution = match.RuleId.Contains("Unbacked", StringComparison.OrdinalIgnoreCase);
-        bool isRedline = coreLayer != CoreAstaRuleLayer.Custom
-            && (isUnbackedMemoryExecution || match.CatalogEntry.IsRedline);
+        bool isSignedCleanActor = IsSignedCleanActor(trust);
+        bool isUntrustedOrLolBinActor = trust?.IsUntrustedActor ?? TrustDampingPolicy.IsLolBin(tree.LeadActor);
 
         return juliusFinding with
         {
             TrustDampingMultiplier = dampingMultiplier,
             StaticCorroborationLift = staticLift,
-            IsRedline = isRedline,
+            IsRedline = IsRedlineRule(coreLayer, match.RuleId),
             IsSignedCleanActor = isSignedCleanActor,
             IsBrowserActor = isBrowserActor,
             IsMixedTrustActor = isMixedTrustActor,
             IsUntrustedOrLolBinActor = isUntrustedOrLolBinActor,
         };
     }
+
+    private static bool IsSignedCleanActor(ProcessTrustSnapshot? trust) =>
+        trust is
+        {
+            SignatureValid: true,
+            IsUntrustedActor: false,
+            IsMixedTrustLineage: false,
+            DampingRevoked: false,
+            ChainTrust: not ProcessChainTrust.UntrustedAncestor,
+            HasOwnInstallerPlugin: false,
+            IsInjectedByOther: false,
+            TrustTier: ImageSignatureTrustTier.MicrosoftOs
+                or ImageSignatureTrustTier.MicrosoftApp
+                or ImageSignatureTrustTier.TrustedVendor,
+        };
+
+    private static bool IsRedlineRule(CoreAstaRuleLayer layer, string ruleId) =>
+        layer != CoreAstaRuleLayer.Custom
+        && (ruleId.Contains("Unbacked", StringComparison.OrdinalIgnoreCase)
+            || (RuleCatalogMetadata.TryGet(ruleId, out RuleCatalogEntry? entry) && entry is { IsRedline: true }));
 
     private static double? ComputeStaticCorroborationLift(
         ProcessTrustSnapshot? trust,
@@ -464,12 +497,16 @@ internal sealed partial class SandboxDetectionPipeline
 
         if (trust.IsMixedTrustLineage
             || trust.DampingRevoked
+            || trust.IsInjectedByOther
             || trust.Anomalies != HostAuthenticodeAnomalies.None)
         {
             return true;
         }
 
-        return !trust.SignatureValid && trust.TrustTier != ImageSignatureTrustTier.Unknown;
+        // Callers use this to decide who may be excused by name and folder alone. A file that nothing vouches for
+        // may not, even though it lies in a Windows folder and no write to it was seen.
+        return trust.IsSystemPathUnverified
+            || (!trust.SignatureValid && trust.TrustTier != ImageSignatureTrustTier.Unknown);
     }
 
     private static bool IsBrowserActorProcess(string? imageName, ProcessTrustSnapshot? trust)
@@ -627,7 +664,7 @@ internal sealed partial class SandboxDetectionPipeline
                 PackId: BuiltInRulePackRegistry.HostIntegrityPackId);
 
             _pendingSliceFindings.Add(juliusInput);
-            _sessionJuliusFindings[findingId] = juliusInput with { Occurrences = dto.Occurrences };
+            TrackSessionFinding(findingId, juliusInput, dto.Occurrences, anomaly.ProcessId, anomaly.ProcessStartKey);
             _pendingHasHighSeverityHit = true;
             _pendingSignalHighCriticalCount++;
 
@@ -646,8 +683,9 @@ internal sealed partial class SandboxDetectionPipeline
             return null;
         }
 
-        // Prioritize anomalous, mixed-trust, and verified non-system processes; deduplicate identical
-        // context tuples so Julius receives maximum signal within the 4 KiB prompt budget.
+        // Prioritize the processes behind the strongest hits, then anomalous, mixed-trust, and verified
+        // non-system processes; deduplicate identical context tuples so Julius receives maximum signal
+        // within the 4 KiB prompt budget.
         var ordered = new List<ProcessTrustSnapshot>(snapshots);
         ordered.Sort(static (a, b) =>
         {
@@ -656,6 +694,8 @@ internal sealed partial class SandboxDetectionPipeline
             int cmp = scoreB.CompareTo(scoreA);
             return cmp != 0 ? cmp : a.ProcessId.CompareTo(b.ProcessId);
         });
+        List<ProcessTrustSnapshot> causes = GetFindingActorSnapshots(MaxJuliusProcessContexts);
+        ordered.InsertRange(0, causes);
 
         var result = new List<JuliusProcessContextSummary>(Math.Min(ordered.Count, MaxJuliusProcessContexts));
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -666,6 +706,7 @@ internal sealed partial class SandboxDetectionPipeline
             bool hasStaticCaps = p.StaticCapabilityBits != StaticCapabilityBits.None
                 || p.StaticStructuralFlags != StaticStructuralAnomalies.None;
             if (p.TrustTier == ImageSignatureTrustTier.Unknown
+                && !p.IsSystemPathUnverified
                 && p.Anomalies == HostAuthenticodeAnomalies.None
                 && !p.IsMixedTrustLineage
                 && p.Marker == PeInstallerRuntimeMarker.None
@@ -690,10 +731,12 @@ internal sealed partial class SandboxDetectionPipeline
             string staticCapsKey = staticCaps.Count > 0 ? string.Join(',', staticCaps) : string.Empty;
 
             string dedupKey = string.Concat(
-                tree.ExecutionTreeGroup, "|", trustText, "|", verifiedOrg ?? string.Empty, "|", dirBucket, "|", markerText, "|",
-                p.IsLolBin ? "1" : "0", "|", p.IsMixedTrustLineage ? "1" : "0", "|", anomaliesText ?? string.Empty, "|", staticCapsKey);
+                tree.ExecutionTreeGroup, "|", trustText, p.IsSystemPathUnverified ? "*|" : "|", verifiedOrg ?? string.Empty, "|", dirBucket, "|", markerText, "|",
+                p.IsLolBin ? "1" : "0", "|", p.IsMixedTrustLineage ? "1" : "0", "|", anomaliesText ?? string.Empty, "|", staticCapsKey, "|",
+                p.HasOwnInstallerPlugin ? "1" : "0", "|", p.ChainTrust.ToString());
 
-            if (!seen.Add(dedupKey))
+            // Every process behind a hit keeps its own line, since the rule lines refer to it by process ID.
+            if (!seen.Add(dedupKey) && i >= causes.Count)
             {
                 continue;
             }
@@ -708,7 +751,11 @@ internal sealed partial class SandboxDetectionPipeline
                 SignatureAnomalies: anomaliesText,
                 ProcessId: p.ProcessId,
                 ClusterId: tree.ExecutionTreeGroup,
-                StaticCapabilities: staticCaps.Count > 0 ? staticCaps : null));
+                StaticCapabilities: staticCaps.Count > 0 ? staticCaps : null,
+                IsSystemFileUnverified: p.IsSystemPathUnverified,
+                IsSignedCleanActor: IsSignedCleanActor(p),
+                HasOwnInstallerPlugin: p.HasOwnInstallerPlugin,
+                ChainTrust: MapChainTrust(p.ChainTrust)));
         }
 
         return result.Count > 0 ? result : null;
@@ -1116,6 +1163,11 @@ internal sealed partial class SandboxDetectionPipeline
             score += 15;
         }
 
+        if (p.ChainTrust == ProcessChainTrust.UntrustedAncestor || p.HasOwnInstallerPlugin)
+        {
+            score += 10;
+        }
+
         if (p.Marker != PeInstallerRuntimeMarker.None
             || p.StaticCapabilityBits != StaticCapabilityBits.None
             || p.StaticStructuralFlags != StaticStructuralAnomalies.None)
@@ -1165,9 +1217,13 @@ internal sealed partial class SandboxDetectionPipeline
         }
 
         string norm = imagePath.Trim().Replace('/', '\\');
-        if (norm.StartsWith(@"C:\Windows\System32\", StringComparison.OrdinalIgnoreCase)
-            || norm.StartsWith(@"C:\Windows\SysWOW64\", StringComparison.OrdinalIgnoreCase)
-            || norm.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
+        if (norm.Contains(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase)
+            || norm.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase))
+        {
+            return "<USER_TEMP>";
+        }
+
+        if (norm.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase))
         {
             return "<SYS32>";
         }
@@ -1176,12 +1232,6 @@ internal sealed partial class SandboxDetectionPipeline
             || norm.StartsWith(@"C:\Program Files (x86)\", StringComparison.OrdinalIgnoreCase))
         {
             return "<PROG_FILES>";
-        }
-
-        if (norm.Contains(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase)
-            || norm.StartsWith(@"C:\Windows\Temp\", StringComparison.OrdinalIgnoreCase))
-        {
-            return "<USER_TEMP>";
         }
 
         if (norm.Contains(@"\AppData\", StringComparison.OrdinalIgnoreCase))

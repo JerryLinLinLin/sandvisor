@@ -283,9 +283,9 @@ public static partial class OpenRuleJson
 
             if (document.Version >= 3)
             {
-                if (rule.Role == RuleRole.Profile)
+                if (rule.Role != RuleRole.Observation)
                 {
-                    writer.WriteString("role", "profile");
+                    writer.WriteString("role", rule.Role == RuleRole.Profile ? "profile" : "descriptor");
                 }
 
                 if (rule.RequiredTrust == EventTrustLevel.HostVerified)
@@ -618,6 +618,7 @@ public static partial class OpenRuleJson
                 {
                     "observation" => RuleRole.Observation,
                     "profile" => RuleRole.Profile,
+                    "descriptor" => RuleRole.Descriptor,
                     _ => throw new InvalidDataException("Invalid rule role."),
                 };
             }
@@ -878,7 +879,7 @@ public static partial class OpenRuleJson
         RuleAxisContribution[]? radarAxes)
     {
         bool isSuspicious = severity is "suspicious" or "malicious";
-        if (role == RuleRole.Profile)
+        if (role is RuleRole.Profile or RuleRole.Descriptor)
         {
             Require(!isSuspicious, "Profile rules must use info severity.");
             Require((baseWeight ?? 0.0) == 0.0, "Profile rules must have zero baseWeight.");

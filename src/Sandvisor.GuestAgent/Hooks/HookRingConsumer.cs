@@ -20,7 +20,7 @@ namespace Sandvisor.GuestAgent.Hooks;
 /// <c>ChildInjectSlot</c> grandchild handoff (APC only, never <c>ResumeThread</c>), bounded memory
 /// payload artifact extraction, and a 3-crash-in-10s circuit breaker.
 /// </summary>
-internal sealed unsafe class HookRingConsumer : IDisposable
+internal sealed unsafe class HookRingConsumer : IHookEvidenceSource, IDisposable
 {
     private readonly record struct ChildInjectWorkItem(
         HookedProcessSession Parent,
@@ -35,6 +35,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private const int ChildInjectWorkerCount = 2;
     private const int ChildInjectChannelCapacity = 64;
     private const int MaxActiveHookSessions = 128;
+    private const int MaxEndedSessions = 64;
     private const int DefaultMaxRecordsPerPidPerTick = 4096;
     private const int FastDrainMaxRecordsPerPidPerTick = 8192;
     private const int DefaultMaxBytesPerPidPerTick = 1024 * 1024;
@@ -50,8 +51,6 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private const uint StatusStackBufferOverrun = 0xC0000409u;
     private const uint StatusHeapCorruption = 0xC0000374u;
 
-    private const uint HookOpenProcessInvasiveAccessMask = KernelTelemetryCollector.ProcessInvasiveTamperAccessMask;
-    private const uint HookOpenProcessVmReadBit = 0x0010u;
     private const uint CreatorProcessRequiredAccess =
         HookNative.ProcessVmWrite | HookNative.ProcessCreateThread | HookNative.ProcessSetInformation;
     private const uint CreatorThreadRequiredAccess =
@@ -60,6 +59,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private static readonly long s_maxSpoofedChildFutureSkewTicks = TimeSpan.FromSeconds(1).Ticks;
 
     private static readonly TimeSpan s_circuitBreakerWindow = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan s_endedSessionKeepTime = TimeSpan.FromSeconds(10);
     private static readonly long s_fastDrainCooldownTicks = Stopwatch.Frequency * 2L;
 
     private readonly KernelTelemetryCollector _telemetryCollector;
@@ -69,7 +69,6 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private readonly Action? _onSnapshotRequestPending;
     private readonly Action<CapturedMemoryArtifact>? _onInlineMemoryArtifactCaptured;
     private readonly Func<(string? StagingDir, string? X64Name, string? X86Name)>? _getHookArtifactNames;
-    private readonly Func<IReadOnlyCollection<int>>? _getProtectedInfraPids;
     private readonly Func<int, nint, nint, HookInjectionResult>? _tryInjectChildProcess;
     private readonly string? _memoryCaptureDirectory;
     private readonly ILogger? _logger;
@@ -77,6 +76,10 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     private readonly Lock _lifecycleLock = new();
     private readonly Lock _sessionsLock = new();
     private readonly List<HookedProcessSession> _sessions = [];
+
+    // The kernel events of a process can come after its hook session ended. The oldest one comes first.
+    private readonly List<EndedSession> _endedSessions = [];
+    private readonly HookedKeyReads _keyReads = new();
     private readonly Queue<long> _recentCrashTimestamps = new();
     private readonly AutoResetEvent _wakeEvent = new(initialState: false);
     private readonly byte[] _scratchFrame = new byte[HookAbiConstants.MaxMemoryPayloadRecordBytes];
@@ -103,7 +106,6 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         Action? onSnapshotRequestPending = null,
         Action<CapturedMemoryArtifact>? onInlineMemoryArtifactCaptured = null,
         Func<(string? StagingDir, string? X64Name, string? X86Name)>? getHookArtifactNames = null,
-        Func<IReadOnlyCollection<int>>? getProtectedInfraPids = null,
         Func<int, nint, nint, HookInjectionResult>? tryInjectChildProcess = null)
     {
         ArgumentNullException.ThrowIfNull(telemetryCollector);
@@ -118,7 +120,6 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         _onSnapshotRequestPending = onSnapshotRequestPending;
         _onInlineMemoryArtifactCaptured = onInlineMemoryArtifactCaptured;
         _getHookArtifactNames = getHookArtifactNames;
-        _getProtectedInfraPids = getProtectedInfraPids;
         _tryInjectChildProcess = tryInjectChildProcess;
         _memoryCaptureDirectory = string.IsNullOrWhiteSpace(memoryCaptureDirectory)
             ? null
@@ -131,6 +132,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 SingleWriter = true,
                 FullMode = BoundedChannelFullMode.Wait,
             });
+        _telemetryCollector.SetHookEvidenceSource(this);
     }
 
     public int ActiveSessionCount
@@ -281,6 +283,24 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
     public void SetAllSessionsKillSwitch(bool active)
     {
+        if (active)
+        {
+            // From here on these processes can use a handle to the agent unseen. That also covers a process that
+            // crashes its children on purpose to trip the circuit breaker.
+            List<HookedProcessSession> unwatched = [];
+            CopyActiveSessionsWithRef(unwatched);
+            foreach (HookedProcessSession session in unwatched)
+            {
+                LoseSight(session, HookEvidence.HookingTurnedOff);
+                session.ReleaseRef();
+            }
+        }
+
+        WriteKillSwitchToAllSessions(active);
+    }
+
+    private void WriteKillSwitchToAllSessions(bool active)
+    {
         lock (_sessionsLock)
         {
             for (int i = 0; i < _sessions.Count; i++)
@@ -308,7 +328,10 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             _childInjectWorkerTasks = null;
         }
 
-        SetAllSessionsKillSwitch(active: true);
+        // Opens still waiting for a decision are judged while the sessions can still vouch for them.
+        _telemetryCollector.FlushHeldAgentOpens();
+        _telemetryCollector.SetHookEvidenceSource(null);
+        WriteKillSwitchToAllSessions(active: true);
         SignalWake();
 
         if (thread is not null && thread.IsAlive && thread != Thread.CurrentThread)
@@ -461,6 +484,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                     for (int i = 0; i < toRemove.Count; i++)
                     {
                         _ = _sessions.Remove(toRemove[i]);
+                        KeepEvidenceLocked(toRemove[i]);
                     }
                 }
 
@@ -469,6 +493,8 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                     toRemove[i].Dispose();
                 }
             }
+
+            _keyReads.DropOld();
 
             if (!moreWorkPending && Volatile.Read(ref _stopRequested) == 0)
             {
@@ -742,7 +768,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 Buffer.MemoryCopy(ringBase + offset, dstPtr, _scratchFrame.Length, hdrCopy.TotalSize);
             }
 
-            ReadOnlySpan<byte> frameSpan = _scratchFrame.AsSpan(0, (int)hdrCopy.TotalSize);
+            Span<byte> frameSpan = _scratchFrame.AsSpan(0, (int)hdrCopy.TotalSize);
             bool validRecord = kind switch
             {
                 SvRecordKind.ApiEvent => ParseAndDispatchApiEvent(session, frameSpan),
@@ -784,7 +810,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         return hitBudget;
     }
 
-    private bool ParseAndDispatchApiEvent(HookedProcessSession session, ReadOnlySpan<byte> frame)
+    private bool ParseAndDispatchApiEvent(HookedProcessSession session, Span<byte> frame)
     {
         int headerBytes = sizeof(SvRingRecordHeader);
         int bodyBytes = sizeof(SvApiEventRecord);
@@ -799,6 +825,11 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         }
 
         int pos = headerBytes + bodyBytes;
+        if ((rec.EventFlags & HookAbiConstants.EventFlagTlvPayload) != 0)
+        {
+            PassedId.RoundAll(ref rec, frame.Slice(pos, rec.Arg1Len));
+        }
+
         ReadOnlySpan<byte> arg1Span = frame.Slice(pos, rec.Arg1Len);
         pos += rec.Arg1Len;
         ReadOnlySpan<byte> arg2Span = frame.Slice(pos, rec.Arg2Len);
@@ -827,6 +858,8 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                             ringAbiHash,
                             HookMetadataGenerated.GeneratedAbiHash);
                     }
+
+                    LoseSight(session, HookEvidence.RecordsUnreadable);
                 }
 
                 argsSummary = null;
@@ -921,6 +954,28 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             TargetProcessId: targetProcessId,
             AuxPort: auxPort));
 
+        UpdateHookEvidence(session, rec, timestamp);
+
+        // For every caller tier: whoever made the call, the process now holds the handle.
+        var caller = new AgentCaller(session.Pid, processStartKey, processName, timestamp, TelemetrySource.UserApiHook);
+        if (rec.ApiId == (uint)SvApiId.NtDuplicateObject)
+        {
+            InspectHandleCopy(session, rec, arg1Span, caller);
+        }
+        else if (rec.ApiId == (uint)SvApiId.NtOpenProcess)
+        {
+            InspectProcessOpen(rec, caller);
+        }
+        else if (rec.ApiId is (uint)SvApiId.NtOpenKey or (uint)SvApiId.NtOpenKeyEx
+            && rec.NtStatusOrRet >= 0
+            && _telemetryCollector.InspectHookedKeyOpen(caller, argsSummary, unchecked((uint)rec.AuxValue))
+            && argsSummary is not null
+            && (rec.EventFlags & HookAbiConstants.EventFlagTruncated) == 0)
+        {
+            // The end of a name that was cut off is unknown, so such a record cannot explain any open.
+            _keyReads.Add(session.Evidence, argsSummary, timestamp);
+        }
+
         if (rec.CallerTrustTier >= (uint)SvCallerTrustTier.App
             && rec.ApiId != (uint)SvApiId.HookInitialized
             && rec.ApiId != (uint)SvApiId.HookDegraded)
@@ -977,119 +1032,266 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             }
         }
 
-        // 2. Detect OpenProcess / TerminateProcess tamper attempts targeting GuestAgent or protected VPN tunnel PIDs.
-        bool isOpenProcess = rec.ApiId == (uint)SvApiId.NtOpenProcess
-            || string.Equals(apiName, "OpenProcess", StringComparison.OrdinalIgnoreCase);
-        bool isTerminateProcess = rec.ApiId == (uint)SvApiId.NtTerminateProcess
-            || string.Equals(apiName, "TerminateProcess", StringComparison.OrdinalIgnoreCase);
-        if (!isOpenProcess && !isTerminateProcess)
+        // 2. Detect TerminateProcess tamper attempts targeting GuestAgent or protected VPN tunnel PIDs.
+        if (rec.ApiId != (uint)SvApiId.NtTerminateProcess
+            && !string.Equals(apiName, "TerminateProcess", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
 
         int targetPid = unchecked((int)(rec.AuxValue >> 32));
-        uint desiredAccess = unchecked((uint)(rec.AuxValue & 0xFFFFFFFFul));
         if (targetPid <= 0 && !string.IsNullOrWhiteSpace(argsSummary))
         {
             _ = TryExtractPidFromArgsSummary(argsSummary, out targetPid);
         }
 
-        if (targetPid <= 4 || targetPid == session.Pid)
+        if (targetPid <= 4 || targetPid == session.Pid || !_telemetryCollector.IsProtectedInfraPid(targetPid))
         {
             return;
         }
 
-        if (!IsProtectedInfraTargetPid(targetPid))
+        var caller = new AgentCaller(
+            session.Pid,
+            processStartKey,
+            processName,
+            timestamp,
+            TelemetrySource.UserApiHook);
+        _telemetryCollector.ReportAgentTamper(
+            caller,
+            "AgentTerminateProcessAttempt",
+            score: 95,
+            targetPid == Environment.ProcessId
+                ? "Hooked process attempted TerminateProcess against GuestAgent."
+                : "Hooked process attempted TerminateProcess against protected guest infrastructure process.",
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Api={apiName}, TargetPid={targetPid}, ReturnStatus=0x{unchecked((uint)rec.NtStatusOrRet):X8}"));
+    }
+
+    private void InspectProcessOpen(in SvApiEventRecord rec, in AgentCaller caller)
+    {
+        int targetPid = unchecked((int)(rec.AuxValue >> 32));
+        if (!_telemetryCollector.IsProtectedInfraPid(targetPid))
         {
-            if (isOpenProcess)
+            _telemetryCollector.RecordCallerProcessEnumTarget(
+                caller.ProcessId, targetPid, caller.TimestampUtc.UtcTicks);
+        }
+        else if (targetPid != caller.ProcessId)
+        {
+            _telemetryCollector.InspectAgentOpen(new AgentOpenRequest(
+                caller,
+                targetPid,
+                TargetThreadId: null,
+                DesiredAccess: unchecked((uint)rec.AuxValue),
+                unchecked((uint)rec.NtStatusOrRet)));
+        }
+    }
+
+    private void UpdateHookEvidence(
+        HookedProcessSession session,
+        in SvApiEventRecord rec,
+        DateTimeOffset timestamp)
+    {
+        switch ((SvApiId)rec.ApiId)
+        {
+            case SvApiId.HookInitialized when rec.NtStatusOrRet >= 0:
+                session.Evidence.MarkHooked(timestamp);
+                break;
+            case SvApiId.HookInitialized:
+            case SvApiId.HookDegraded:
+            case SvApiId.DirectSyscall:
+            case SvApiId.IndirectSyscall:
+                LoseSight(session, HookEvidence.HooksBypassed);
+                break;
+            default:
+                if ((rec.EventFlags & HookAbiConstants.EventFlagUnhookSuspicious) != 0)
+                {
+                    LoseSight(session, HookEvidence.HooksBypassed);
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Looks at one duplicated handle. A tool that lists open handles copies every handle of every process without
+    /// rights, just to read its name, and that is harmless. Any other copy out of the agent is not, above all one
+    /// of its own process pseudo handle, which gives full control.
+    /// </summary>
+    private void InspectHandleCopy(
+        HookedProcessSession session,
+        in SvApiEventRecord rec,
+        ReadOnlySpan<byte> tlv,
+        in AgentCaller caller)
+    {
+        if ((rec.EventFlags & HookAbiConstants.EventFlagTlvPayload) == 0
+            || !HandleCopyRecord.TryParse(tlv, session.IsWow64, out HandleCopyRecord copy))
+        {
+            LoseSight(session, HookEvidence.RecordsUnreadable);
+            return;
+        }
+
+        // Described only when reported: a tool that lists handles makes hundreds of thousands of these calls.
+        uint status = unchecked((uint)rec.NtStatusOrRet);
+        if (copy.SourcePid != session.Pid && _telemetryCollector.IsProtectedInfraPid(copy.SourcePid))
+        {
+            if (copy.IsHarmless && _telemetryCollector.HasScanOpen(caller))
             {
-                _telemetryCollector.RecordCallerProcessEnumTarget(session.Pid, targetPid, timestamp.UtcTicks);
+                // The open that made this possible has a finding of its own, or will have one.
+                return;
+            }
+
+            if (copy.IsHarmless && rec.NtStatusOrRet < 0)
+            {
+                _telemetryCollector.ReportAgentAccessObserved(
+                    caller,
+                    "Process was refused a copy of a handle of a protected process.",
+                    copy.Describe(status));
+            }
+            else
+            {
+                _telemetryCollector.ReportAgentHandleCopy(
+                    caller,
+                    "Hooked process copied a handle out of a protected process.",
+                    copy.Describe(status));
             }
 
             return;
         }
 
-        if (isTerminateProcess)
+        if (copy.TargetPid != session.Pid && _telemetryCollector.IsProtectedInfraPid(copy.TargetPid))
         {
-            _telemetryCollector.RecordSecuritySignal(
-                new TelemetrySecuritySignal(
-                    Sequence: 0,
-                    TimestampUtc: timestamp,
-                    SignalCode: "AgentTerminateProcessAttempt",
-                    Category: "AgentTamper",
-                    Severity: TelemetrySignalSeverity.Critical,
-                    TrustLevel: TelemetryTrustLevel.GuestReported,
-                    Score: 95,
-                    Summary: targetPid == Environment.ProcessId
-                        ? "Hooked process attempted TerminateProcess against GuestAgent."
-                        : "Hooked process attempted TerminateProcess against protected guest infrastructure process.",
-                    Detail: string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Api={apiName}, TargetPid={targetPid}, ReturnStatus=0x{unchecked((uint)rec.NtStatusOrRet):X8}"),
-                    ProcessName: processName,
-                    ProcessId: session.Pid,
-                    ProcessStartKey: processStartKey,
-                    Source: TelemetrySource.UserApiHook),
-                isUrgent: true);
+            _telemetryCollector.ReportAgentHandleCopy(
+                caller,
+                "Hooked process placed a handle in a protected process.",
+                copy.Describe(status));
             return;
         }
 
-        bool hasInvasiveAccess = (desiredAccess & HookOpenProcessInvasiveAccessMask) != 0u
-            || (desiredAccess == 0u && !string.IsNullOrWhiteSpace(argsSummary) && HasInvasiveProcessAccessText(argsSummary));
-        bool isReadOnlyVmRead = !hasInvasiveAccess && (desiredAccess & HookOpenProcessVmReadBit) != 0u;
-        if (!hasInvasiveAccess
-            && (!isReadOnlyVmRead || _telemetryCollector.IsCallerDoingBulkProcessSweep(session.Pid, timestamp.UtcTicks)))
+        if (rec.NtStatusOrRet < 0)
         {
             return;
         }
 
-        _telemetryCollector.RecordSecuritySignal(
-            new TelemetrySecuritySignal(
-                Sequence: 0,
-                TimestampUtc: timestamp,
-                SignalCode: "AgentOpenProcessTamperAttempt",
-                Category: "AgentTamper",
-                Severity: TelemetrySignalSeverity.Critical,
-                TrustLevel: TelemetryTrustLevel.GuestReported,
-                Score: 95,
-                Summary: targetPid == Environment.ProcessId
-                    ? "Hooked process requested invasive OpenProcess access to GuestAgent."
-                    : "Hooked process requested invasive OpenProcess access to protected guest infrastructure process.",
-                Detail: string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Api={apiName}, TargetPid={targetPid}, DesiredAccess=0x{desiredAccess:X8}, ReturnStatus=0x{unchecked((uint)rec.NtStatusOrRet):X8}"),
-                ProcessName: processName,
-                ProcessId: session.Pid,
-                ProcessStartKey: processStartKey,
-                Source: TelemetrySource.UserApiHook),
-            isUrgent: true);
+        // The process behind a handle that got more rights, or 0 when the hook could not tell.
+        int raisedPid = copy.RaisesOwnHandle ? unchecked((int)(rec.AuxValue >> 32)) : 0;
+        bool raisesAgentHandle = _telemetryCollector.IsProtectedInfraPid(raisedPid);
+
+        // Any handle of the caller may be the one it got to the agent, so these count against it while it has one.
+        // Pseudo handles, unchanged copies for itself, and more rights over some other process do not.
+        bool isOwnHandle = copy.SourcePid == session.Pid;
+        string? reason = copy.TargetPid != session.Pid ? HookEvidence.HandleGivenAway
+            : !isOwnHandle ? copy.IsHarmless ? null : HookEvidence.HandleTakenFromOtherProcess
+            : raisedPid != 0 && !raisesAgentHandle ? null
+            : copy.RaisesOwnHandle || copy.NamesControlRights ? HookEvidence.HandleGotNewRights
+            : null;
+        if (reason is null)
+        {
+            return;
+        }
+
+        // Whatever a handle to the agent allowed before, Windows has now checked the caller again and let it have more.
+        session.Evidence.MarkHandleUse(caller.TimestampUtc, reason);
+        if (raisesAgentHandle || _telemetryCollector.HasScanOpen(caller))
+        {
+            _telemetryCollector.ReportAgentHandleCopy(
+                caller,
+                raisesAgentHandle
+                    ? "Hooked process added rights to a handle to a protected process."
+                    : "Hooked process gave a handle away or added rights to it while it held one to a protected process.",
+                copy.Describe(status));
+            _telemetryCollector.WithdrawScanOpen(caller.ProcessId, caller.ProcessStartKey, reason);
+        }
+
+        if (!isOwnHandle)
+        {
+            _telemetryCollector.NoteHandleTaken(caller, copy.SourcePid);
+        }
     }
 
-    private bool IsProtectedInfraTargetPid(int targetPid)
+    /// <summary>The hook no longer sees everything this process does.</summary>
+    private void LoseSight(HookedProcessSession session, string reason)
     {
-        if (targetPid == Environment.ProcessId)
+        session.Evidence.MarkHookGap(reason);
+        _telemetryCollector.WithdrawScanOpen(session.Pid, session.ProcessStartKey, reason);
+    }
+
+    string? IHookEvidenceSource.FindGap(int processId, ulong processStartKey, DateTimeOffset openedAtUtc)
+    {
+        lock (_sessionsLock)
+        {
+            // Records lost since the last count are not in the evidence yet.
+            HookedProcessSession? session = FindSessionLocked(processId, processStartKey);
+            return session is not null && HasDroppedRecords(session) ? HookEvidence.RecordsDropped
+                : (session?.Evidence ?? FindEndedLocked(processId, processStartKey)) is { } evidence
+                    ? evidence.FindGap(openedAtUtc)
+                    : HookEvidence.NotHooked;
+        }
+    }
+
+    bool IHookEvidenceSource.TryConfirmKeyRead(
+        int processId, ulong processStartKey, string keyPath, DateTimeOffset openedAtUtc)
+    {
+        HookEvidence? evidence;
+        lock (_sessionsLock)
+        {
+            evidence = FindSessionLocked(processId, processStartKey)?.Evidence
+                ?? FindEndedLocked(processId, processStartKey);
+        }
+
+        return evidence is { IsHookBroken: false } && _keyReads.TryTake(evidence, keyPath, openedAtUtc);
+    }
+
+    private HookedProcessSession? FindSessionLocked(int processId, ulong processStartKey)
+    {
+        foreach (HookedProcessSession session in _sessions)
+        {
+            if (session.Pid == processId
+                && (session.ProcessStartKey == processStartKey || session.ProcessStartKey == 0ul || processStartKey == 0ul))
+            {
+                return session;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Process IDs are reused, so without a start key nobody can say that this is the same process.</summary>
+    private HookEvidence? FindEndedLocked(int processId, ulong processStartKey) => processStartKey == 0ul
+        ? null
+        : _endedSessions.FindLast(ended => ended.ProcessId == processId && ended.ProcessStartKey == processStartKey).Evidence;
+
+    private void KeepEvidenceLocked(HookedProcessSession session)
+    {
+        _ = _endedSessions.RemoveAll(static ended => Stopwatch.GetElapsedTime(ended.EndedAt) > s_endedSessionKeepTime);
+        if (_endedSessions.Count >= MaxEndedSessions)
+        {
+            _endedSessions.RemoveAt(0);
+        }
+
+        _endedSessions.Add(
+            new EndedSession(session.Pid, session.ProcessStartKey, session.Evidence, Stopwatch.GetTimestamp()));
+    }
+
+    private readonly record struct EndedSession(
+        int ProcessId, ulong ProcessStartKey, HookEvidence Evidence, long EndedAt);
+
+    private static bool HasDroppedRecords(HookedProcessSession session)
+    {
+        if (!session.TryAddRef())
         {
             return true;
         }
 
-        if (_getProtectedInfraPids is not null)
+        try
         {
-            IReadOnlyCollection<int> protectedPids = _getProtectedInfraPids();
-            if (protectedPids is not null)
-            {
-                foreach (int pid in protectedPids)
-                {
-                    if (pid == targetPid)
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
+            SvDataRingHeader* header = session.DataRingHeader;
+            return header is null || Volatile.Read(ref header->DroppedEvents) != 0ul;
         }
-
-        return _telemetryCollector.IsProtectedInfraPid(targetPid);
+        finally
+        {
+            session.ReleaseRef();
+        }
     }
 
     private static bool IsHookArtifactProbeApi(uint apiId, string apiName)
@@ -1207,43 +1409,6 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             && pid > 0;
     }
 
-    private static bool HasInvasiveProcessAccessText(string argsSummary)
-    {
-        ReadOnlySpan<char> span = argsSummary.AsSpan();
-        int accessIdx = span.IndexOf("access=0x", StringComparison.OrdinalIgnoreCase);
-        if (accessIdx >= 0)
-        {
-            int hexStart = accessIdx + 9;
-            int hexEnd = hexStart;
-            while (hexEnd < span.Length && char.IsAsciiHexDigit(span[hexEnd]))
-            {
-                hexEnd++;
-            }
-
-            if (hexEnd > hexStart
-                && uint.TryParse(span[hexStart..hexEnd], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint parsedAccess)
-                && (parsedAccess & HookOpenProcessInvasiveAccessMask) != 0u)
-            {
-                return true;
-            }
-        }
-
-        return argsSummary.Contains("PROCESS_ALL_ACCESS", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("GENERIC_ALL", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("GENERIC_WRITE", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_TERMINATE", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_VM_WRITE", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_VM_OPERATION", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_CREATE_THREAD", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_SET_INFORMATION", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_SET_QUOTA", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_SUSPEND_RESUME", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("PROCESS_DUP_HANDLE", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("WRITE_DAC", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("WRITE_OWNER", StringComparison.OrdinalIgnoreCase)
-            || argsSummary.Contains("DELETE", StringComparison.OrdinalIgnoreCase);
-    }
-
     private static bool TryExtractTargetPidFromArgs(string? argsSummary, out int pid)
     {
         pid = 0;
@@ -1286,28 +1451,46 @@ internal sealed unsafe class HookRingConsumer : IDisposable
         return value.Length <= maxLength ? value : value[..maxLength];
     }
 
-    internal bool IsProtectedEtwSessionTamperTarget(string? rawSessionName)
+    /// <summary>
+    /// Whether MiniDumpWriteDump was called by a crash handler for its own program, or by Windows Error Reporting.
+    /// </summary>
+    /// <remarks>
+    /// The signal names the process that the dumped handle belongs to. It has detail text when the caller claimed
+    /// a different one, or when the hook could not tell. The latter is always so for a process snapshot, so a dump
+    /// made from one keeps its signal. The hook asks before and after the dump. A caller that swaps the handle in
+    /// between and puts the first one back is not noticed here, but it needs a handle to lsass for that, and opening
+    /// one is reported by itself.
+    /// </remarks>
+    private bool IsCrashDump(HookedProcessSession session, in SvSecuritySignalRecord signal)
     {
-        if (string.IsNullOrWhiteSpace(rawSessionName))
+        int targetPid = unchecked((int)(signal.AuxValue >> 32));
+        if (signal.DetailLen != 0
+            || targetPid <= 4
+            || targetPid == session.Pid // The handle was for the caller itself, but it claimed another process.
+            || signal.CallerTrustTier >= (uint)SvCallerTrustTier.UnbackedExec
+            || session.Evidence.IsHookBroken
+            || HasDroppedRecords(session)
+            || _telemetryCollector.IsProtectedInfraPid(targetPid))
         {
             return false;
         }
 
-        string trimmed = rawSessionName.Trim();
-        if (_telemetryCollector.IsOwnedEtwSessionName(trimmed))
-        {
-            return true;
-        }
-
-        return string.Equals(trimmed, "EventLog-Security", StringComparison.OrdinalIgnoreCase)
-            || trimmed.StartsWith("Defender", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "NT Kernel Logger", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "Circular Kernel Context Logger", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "Microsoft-Windows-Threat-Intelligence", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "EventLog-System", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "EventLog-Application", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trimmed, "DiagLog", StringComparison.OrdinalIgnoreCase);
+        string? targetName = _telemetryCollector.ResolveProcessName(targetPid);
+        return !string.IsNullOrEmpty(targetName)
+            && !string.Equals(targetName, "lsass.exe", StringComparison.OrdinalIgnoreCase)
+            && (_telemetryCollector.IsWindowsErrorReporting(session.Pid)
+                || _telemetryCollector.IsSameTrackedProgram(session.Pid, targetPid));
     }
+
+    private static bool IsHookBypassSign(SvSignalCode code) => code
+        is SvSignalCode.UnhookProtectText
+        or SvSignalCode.KnownDllsNtdllOpen
+        or SvSignalCode.HookTamperedOrUnhooked
+        or SvSignalCode.DirectSyscallDetected
+        or SvSignalCode.IndirectSyscallBypass
+        or SvSignalCode.CallStackSpoofedSyscall
+        or SvSignalCode.InstrumentationCallbackTampered
+        or SvSignalCode.Wow64HeavensGateStub;
 
     private bool ParseAndDispatchSecuritySignal(HookedProcessSession session, ReadOnlySpan<byte> frame)
     {
@@ -1324,8 +1507,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
         string? rawDetail = DecodeBoundedUtf8(frame.Slice(headerBytes + bodyBytes, sig.DetailLen));
         if ((SvSignalCode)sig.SignalCodeId == SvSignalCode.EtwSessionTamper
-            && !IsProtectedEtwSessionTamperTarget(rawDetail))
+            && !_telemetryCollector.IsProtectedEtwSessionName(rawDetail))
         {
+            return true;
+        }
+
+        if ((SvSignalCode)sig.SignalCodeId == SvSignalCode.CredentialDump && IsCrashDump(session, sig))
+        {
+            // The call itself is still recorded as an ordinary API event.
             return true;
         }
 
@@ -1342,6 +1531,10 @@ internal sealed unsafe class HookRingConsumer : IDisposable
 
         DateTimeOffset timestamp = ConvertFileTimeUtc(sig.TimestampFileTime);
         (string? processName, ulong processStartKey) = ResolveProcessContext(session);
+        if (IsHookBypassSign((SvSignalCode)sig.SignalCodeId))
+        {
+            LoseSight(session, HookEvidence.HooksBypassed);
+        }
 
         _telemetryCollector.RecordSecuritySignal(
             new TelemetrySecuritySignal(
@@ -1358,7 +1551,14 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 ProcessId: session.Pid,
                 ProcessStartKey: processStartKey,
                 Source: TelemetrySource.UserApiHook),
-            isUrgent: severity >= TelemetrySignalSeverity.High);
+            isUrgent: severity >= TelemetrySignalSeverity.High,
+            (SvSignalCode)sig.SignalCodeId switch
+            {
+                SvSignalCode.UnhookProtectText => new HookSignalOrigin(sig.CallerTrustTier, sig.CallerRva, TargetPid: 0),
+                SvSignalCode.ProcessHollowing => new HookSignalOrigin(
+                    sig.CallerTrustTier, sig.CallerRva, unchecked((int)(sig.AuxValue >> 32))),
+                _ => default,
+            });
 
         return true;
     }
@@ -2153,9 +2353,9 @@ internal sealed unsafe class HookRingConsumer : IDisposable
                 && childThreadHandle is not null
                 && targetChildPidInt > 4
                 && targetChildPidInt != parent.Pid
-                && !IsProtectedInfraTargetPid(targetChildPidInt)
+                && !_telemetryCollector.IsProtectedInfraPid(targetChildPidInt)
                 && inheritedParentPid > 4
-                && !IsProtectedInfraTargetPid(inheritedParentPid)
+                && !_telemetryCollector.IsProtectedInfraPid(inheritedParentPid)
                 && IsFreshSuspendedUninitializedChild(rawHandle, childThreadHandle, expectedChildPid, expectedChildTid))
             {
                 return true;
@@ -2324,6 +2524,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
             ulong delta = currentDropped - session.LastReportedDroppedEvents;
             session.LastReportedDroppedEvents = currentDropped;
             _telemetryCollector.RecordHookRingDropped(delta > long.MaxValue ? long.MaxValue : (long)delta);
+            LoseSight(session, HookEvidence.RecordsDropped);
             return true;
         }
 
@@ -2334,6 +2535,7 @@ internal sealed unsafe class HookRingConsumer : IDisposable
     {
         session.IsTampered = true;
         session.SetKillSwitch(active: true);
+        LoseSight(session, HookEvidence.RecordsUnreadable);
 
         (string? processName, ulong processStartKey) = ResolveProcessContext(session);
         _telemetryCollector.RecordSecuritySignal(

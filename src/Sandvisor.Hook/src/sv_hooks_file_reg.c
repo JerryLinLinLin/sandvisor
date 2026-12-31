@@ -641,6 +641,16 @@ static NTSTATUS NTAPI HookNtCreateKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK
   return status;
 }
 
+// Windows DLLs read the registry all the time, and nothing follows from it. The reads of the
+// program itself are needed, also when the program is a part of Windows, like reg.exe: only they
+// tell the guest that an open of the agent's key, which the kernel reports without the access, was
+// harmless.
+static bool IsKeyOpenPublished(_In_ const SvCallerInfo* caller, _In_ ACCESS_MASK desired_access) {
+  return (desired_access & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY)) != 0u ||
+         caller->trust_tier >= kSvCallerTrustApp ||
+         caller->module_base == (uintptr_t)SvGetMainImageBase();
+}
+
 static NTSTATUS NTAPI HookNtOpenKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK desired_access,
                                     _In_ POBJECT_ATTRIBUTES object_attributes) {
   SvNtOpenKeyFn orig = (SvNtOpenKeyFn)g_orig_nt_open_key;
@@ -654,8 +664,7 @@ static NTSTATUS NTAPI HookNtOpenKey(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK d
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool write_access = (desired_access & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY)) != 0u;
-  if (write_access || caller.trust_tier >= kSvCallerTrustApp) {
+  if (IsKeyOpenPublished(&caller, desired_access)) {
     uint16_t flags = 0u;
     char key_path[256] = {0};
     const uint16_t len =
@@ -682,8 +691,7 @@ static NTSTATUS NTAPI HookNtOpenKeyEx(_Out_ PHANDLE key_handle, _In_ ACCESS_MASK
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool write_access = (desired_access & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY)) != 0u;
-  if (write_access || caller.trust_tier >= kSvCallerTrustApp) {
+  if (IsKeyOpenPublished(&caller, desired_access)) {
     uint16_t flags = 0u;
     char key_path[256] = {0};
     const uint16_t len =
@@ -976,6 +984,7 @@ static LSTATUS WINAPI HookRegOpenKeyExW(_In_ HKEY key, _In_opt_ LPCWSTR sub_key,
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
+    // No read by a Windows program here: its call of NtOpenKeyEx tells the same.
     if (caller.trust_tier >= kSvCallerTrustApp ||
         (desired & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY)) != 0u) {
       char sub[224] = {0};

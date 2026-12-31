@@ -1496,10 +1496,6 @@ internal sealed partial class SandboxRuntimeCoordinator
                     await _vpnManager.TryDisableGuestTunnelBestEffortAsync(session.RuntimeVmId).ConfigureAwait(false);
                 }
 
-                // Flush buffered Asta markers, pending findings, and current active-time slice before
-                // .vmrs hibernation save so no buffered detection state is lost across save/resume.
-                InvokeFlushDetectionStateForSaveStateBestEffort(session.SandboxId);
-
                 if (session.RuntimeVmId != Guid.Empty)
                 {
                     _ = await _guestControlClient
@@ -1517,6 +1513,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                 HostEnvironmentService.TryDeleteSavedStateBestEffort(saveStateFilePath, _logger);
 
                 byte[]? savedSessionKey = _guestControlClient.TryGetVmSessionKey(session.RuntimeVmId);
+
+                // Flush buffered Asta markers, pending findings, the current active-time slice, and process trust
+                // before the .vmrs hibernation save so no detection state is lost across save/resume. This is the
+                // last step, because a telemetry poll that began earlier can still deliver a batch until now.
+                InvokeFlushDetectionStateForSaveStateBestEffort(session.SandboxId);
 
                 await _hcsComputeManager.SaveVmStateAsync(
                     session.SystemHandle,

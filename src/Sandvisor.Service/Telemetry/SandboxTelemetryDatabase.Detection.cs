@@ -479,6 +479,37 @@ internal sealed partial class SandboxTelemetryDatabase
         }
     }
 
+    /// <summary>Stores what is known about the trust of running programs while the sandbox hibernates.</summary>
+    public void SaveProcessTrustState(string state)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(state);
+
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
+
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            UpsertMetaLocked(tx, MetaKeyProcessTrustState, state);
+            tx.Commit();
+        }
+    }
+
+    /// <summary>Returns the stored trust state and removes it, so that it can never be applied once it is outdated.</summary>
+    public string? TakeProcessTrustState()
+    {
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
+
+            using SqliteCommand cmd = _connection.CreateCommand();
+            cmd.CommandText = "DELETE FROM meta WHERE key = @key RETURNING value;";
+            cmd.Parameters.AddWithValue("@key", MetaKeyProcessTrustState);
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
     public void UpsertDetectionFinding(DetectionFindingDto finding, bool additiveOccurrences = false)
     {
         ArgumentNullException.ThrowIfNull(finding);
@@ -1407,7 +1438,8 @@ internal sealed partial class SandboxTelemetryDatabase
                               'is_forensic_hold',
                               'forensic_hold_reason',
                               'has_coverage_gap',
-                              'coverage_gap_reason'
+                              'coverage_gap_reason',
+                              'process_trust_state'
                           ) OR key LIKE 'detection_state_ext:%';
                           """
                         : """
@@ -1439,7 +1471,8 @@ internal sealed partial class SandboxTelemetryDatabase
                               'is_forensic_hold',
                               'forensic_hold_reason',
                               'has_coverage_gap',
-                              'coverage_gap_reason'
+                              'coverage_gap_reason',
+                              'process_trust_state'
                           ) OR key LIKE 'detection_state_ext:%';
                           """;
                     wipeCmd.ExecuteNonQuery();

@@ -493,17 +493,19 @@ internal sealed class OpenFileRatePlan(FileRateTrackSpec[] tracks, int createObs
 /// </summary>
 internal sealed class OpenFileRateSession(FileRateState state)
 {
-    internal bool Partial { get; private set; }
+    internal OpenGapCauses GapCauses { get; private set; }
 
-    internal void Gap()
+    internal bool Partial => GapCauses != OpenGapCauses.None;
+
+    internal void Gap(OpenGapCauses causes)
     {
-        Partial = true;
-        state.ResetCurrentWindows();
+        GapCauses |= causes;
+        state.ResetCurrentWindows(causes);
     }
 
     internal void ClearBatchPartial()
     {
-        Partial = false;
+        GapCauses = OpenGapCauses.None;
         state.ClearBatchPartial();
     }
 
@@ -529,7 +531,7 @@ internal sealed class OpenFileRateSession(FileRateState state)
 
         if (string.IsNullOrWhiteSpace(path))
         {
-            Partial = true;
+            GapCauses |= OpenGapCauses.InvalidRecord;
             return [];
         }
 
@@ -554,7 +556,7 @@ internal sealed class OpenFileRateSession(FileRateState state)
                 CultureInfo.InvariantCulture,
                 out bytes) || bytes < 0)
             {
-                Partial = true;
+                GapCauses |= OpenGapCauses.InvalidRecord;
                 return [];
             }
 
@@ -573,7 +575,7 @@ internal sealed class OpenFileRateSession(FileRateState state)
             path,
             oldPath,
             bytes);
-        Partial |= state.Partial;
+        GapCauses |= state.GapCauses;
         return hits;
     }
 }

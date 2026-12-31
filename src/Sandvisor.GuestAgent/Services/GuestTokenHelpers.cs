@@ -153,4 +153,26 @@ internal static class GuestTokenHelpers
             }
         }
     }
+
+    /// <summary>
+    /// Whether the process runs as one of the accounts of Windows itself. One whose token cannot be read counts as such.
+    /// </summary>
+    public static bool MayRunAsSystem(SafeKernelHandle process)
+    {
+        if (!GuestSystemNative.OpenProcessToken(process, TokenQuery, out SafeKernelHandle token))
+        {
+            return true;
+        }
+
+        using (token)
+        {
+            return IsWindowsAccount(TryExtractTokenUserSid(token));
+        }
+    }
+
+    internal static bool IsWindowsAccount(string? sid) => sid
+        is null
+        or "S-1-5-18" // SYSTEM
+        or "S-1-5-19" // LOCAL SERVICE
+        or "S-1-5-20"; // NETWORK SERVICE
 }

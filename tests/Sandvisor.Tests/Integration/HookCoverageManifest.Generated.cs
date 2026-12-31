@@ -22,7 +22,7 @@ internal readonly record struct HookSignalManifestEntry(
 
 internal static class HookCoverageManifestGenerated
 {
-    public const ulong GeneratedAbiHash = 0x4751589FCFB2F2C3UL;
+    public const ulong GeneratedAbiHash = 0xCDDF0554BE19AA77UL;
     public const int TotalCategoryCount = 15;
     public const int TotalApiCount = 289;
     public const int TotalSignalCount = 38;
@@ -42,8 +42,8 @@ internal static class HookCoverageManifestGenerated
         new HookSpecManifestEntry(0x0109u, "NtResumeThread", "NtResumeThread", "ntdll.dll", "Process", 3),
         new HookSpecManifestEntry(0x010Au, "NtCreateThreadEx", "NtCreateThreadEx", "ntdll.dll", "Process", 5),
         new HookSpecManifestEntry(0x010Bu, "NtSuspendThread", "NtSuspendThread", "ntdll.dll", "Process", 3),
-        new HookSpecManifestEntry(0x010Cu, "NtDuplicateObject", "NtDuplicateObject", "ntdll.dll", "Process", 5),
-        new HookSpecManifestEntry(0x010Du, "NtAdjustPrivilegesToken", "NtAdjustPrivilegesToken", "ntdll.dll", "Process", 5),
+        new HookSpecManifestEntry(0x010Cu, "NtDuplicateObject", "NtDuplicateObject", "ntdll.dll", "Process", 7),
+        new HookSpecManifestEntry(0x010Du, "NtAdjustPrivilegesToken", "NtAdjustPrivilegesToken", "ntdll.dll", "Process", 6),
         new HookSpecManifestEntry(0x010Eu, "TpAllocWork", "TpAllocWork", "ntdll.dll", "Process", 2),
         new HookSpecManifestEntry(0x010Fu, "TpPostWork", "TpPostWork", "ntdll.dll", "Process", 1),
         new HookSpecManifestEntry(0x0110u, "TpAllocTimer", "TpAllocTimer", "ntdll.dll", "Process", 2),

@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define kSvGeneratedAbiHash ((uint64_t)0x4751589FCFB2F2C3ULL)
+#define kSvGeneratedAbiHash ((uint64_t)0xCDDF0554BE19AA77ULL)
 
 enum {
   kSvSpecCategoryCount = 15u,

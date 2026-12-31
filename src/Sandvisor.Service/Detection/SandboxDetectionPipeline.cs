@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -153,6 +154,15 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly Dictionary<string, ProcessRollupAccumulator> _processRollups =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly List<JuliusFindingInput> _pendingSliceFindings = [];
+
+    /// <summary>
+    /// The guest repeats these signals for every caller and target, so that a harmless one cannot hide a hostile one.
+    /// They still describe one habit of the process, so the score counts them once.
+    /// </summary>
+    private static readonly FrozenSet<string> s_ruleIdsCountedOncePerProcess =
+        FrozenSet.Create(StringComparer.Ordinal, "SV.Hook.Evasion.UnhookProtectText", "SV.Hook.Inject.ProcessHollowing");
+
+    private readonly HashSet<(string RuleId, int ProcessId, ulong ProcessStartKey)> _countedOnce = [];
     private readonly List<JuliusBackfillSliceRecord> _backfillHistory = [];
     private readonly HashSet<string> _observedBenignFeatures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> _offlineFileEntropiesByPath = new(StringComparer.OrdinalIgnoreCase);
@@ -249,7 +259,8 @@ internal sealed partial class SandboxDetectionPipeline
         Func<long>? timestampProvider = null,
         ProcessTrustTable? processTrustTable = null,
         HostAuthenticodeVerifier? authenticodeVerifier = null,
-        ServiceHostProxyResolver? hostProxyResolver = null)
+        ServiceHostProxyResolver? hostProxyResolver = null,
+        ActorExemptionSet? exemptions = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(rulePackManager);
@@ -267,13 +278,17 @@ internal sealed partial class SandboxDetectionPipeline
         _hostProxyResolver = hostProxyResolver;
         _logger = logger ?? NullLogger.Instance;
         _timestampProvider = timestampProvider ?? Stopwatch.GetTimestamp;
-        _processTrustTable = processTrustTable ?? new ProcessTrustTable();
+        _processTrustTable = processTrustTable ?? new ProcessTrustTable(_timestampProvider);
         _authenticodeVerifier = authenticodeVerifier;
+        _exemptions = exemptions ?? ActorExemptionSet.BuiltIn;
 
         _bootSeq = 1;
         _adapter = new DetectionEventAdapter(_bootSeq, _timestampProvider);
         _adapter.AttachVerifiedLocalAppDataBrowserChecker(IsHostVerifiedLocalAppDataBrowser);
         _adapter.AttachProcessUntrustedChecker(IsProcessConfirmedUntrustedOrMixedTrust);
+        _adapter.AttachProcessTrustLookup(_processTrustTable.TryGetProcessTrust);
+        _adapter.AttachInjectionRecorder(_processTrustTable.RecordInjection);
+        _adapter.AttachOpenIdentityChecker(CanPrepareOwnChild);
         _ruleSelectionRevision = _rulePackManager.SelectionRevision;
         _evaluator = new AstaRuleBatchEvaluator(_rulePackManager.GetActiveRuleSets());
         _juliusState = new JuliusStateSnapshot(BootSeq: _bootSeq);
@@ -289,7 +304,7 @@ internal sealed partial class SandboxDetectionPipeline
 
     public bool HasPendingSliceWork =>
         !_finalized
-        && (_pendingSliceFindings.Count > 0
+        && (JuliusScoringEngine.HasActivityFinding(_pendingSliceFindings)
             || _pendingProcessCount > 0
             || _pendingFileMutationCount > 0
             || _pendingRegistryPersistenceCount > 0
@@ -300,6 +315,8 @@ internal sealed partial class SandboxDetectionPipeline
             || _pendingHasHostVerifiedTamper
             || _pendingHostEgressSubstantive
             || HasPendingSemanticDeltaActivity()
+            || _heldMatches.Count > 0
+            || _heldConditionalMatches.Count > 0
             || _adapter.HasPendingHostNetworkAttribution);
 
     internal void MarkFinalized()
@@ -381,7 +398,7 @@ internal sealed partial class SandboxDetectionPipeline
     }
 
     /// <summary>
-    /// Flushes the pending detection slice (or expired host-network attribution entries) if
+    /// Flushes the pending detection slice (or expired host-network attribution entries and held matches) if
     /// <see cref="HasPendingSliceWork"/> is <see langword="true"/> and any slice flush window
     /// (1.0s high-severity, 1.5s early_baseline substantive, or 5.0s regular) is due.
     /// </summary>
@@ -415,7 +432,11 @@ internal sealed partial class SandboxDetectionPipeline
             && (_nextSliceIndex == 0 || activeDelta >= HighSeveritySliceThrottleSeconds);
         bool regularDue = activeDelta >= RegularSliceWindowSeconds;
 
-        if (expiredHostEvents.Count == 0 && !earlyBaselineDue && !highSevDue && !regularDue)
+        if (expiredHostEvents.Count == 0
+            && !earlyBaselineDue
+            && !highSevDue
+            && !regularDue
+            && !HasDecidedHeldMatch(nowMono))
         {
             return false;
         }
@@ -482,6 +503,11 @@ internal sealed partial class SandboxDetectionPipeline
         bool bootChanged = _hydratedFromDatabase && dbBootSeq != _bootSeq;
         bool rulesChanged = currentRuleRev != _ruleSelectionRevision;
 
+        if (bootChanged && TryReleaseHeldMatches(DateTimeOffset.UtcNow, out DetectionBatchOutput? released))
+        {
+            PersistBatchOutput(db, released!);
+        }
+
         if (!_hydratedFromDatabase || bootChanged)
         {
             _bootSeq = dbBootSeq;
@@ -503,6 +529,7 @@ internal sealed partial class SandboxDetectionPipeline
             _sessionSignalHighCriticalCount = 0;
             _sessionFindings.Clear();
             _sessionJuliusFindings.Clear();
+            _sessionProfileFindings.Clear();
             _backfillHistory.Clear();
             _observedBenignFeatures.Clear();
             _processRollups.Clear();
@@ -510,6 +537,8 @@ internal sealed partial class SandboxDetectionPipeline
             _offlineFileEntropiesByPath.Clear();
             _offlineFileSignaturesByPath.Clear();
             _recentRawEventsBySeq.Clear();
+            _questionedProcesses.Clear();
+            _countedOnce.Clear();
             _redactedEventSummariesBySeq.Clear();
             _redactedEventSeqOrder.Clear();
             _processStartRingByKey.Clear();
@@ -564,7 +593,13 @@ internal sealed partial class SandboxDetectionPipeline
             {
                 DetectionFindingDto f = existingFindings[i];
                 _sessionFindings[f.FindingId] = f;
-                _sessionJuliusFindings[f.FindingId] = ConvertFindingDtoToJuliusInput(f);
+                if (f.Layer != CoreAstaRuleLayer.Custom
+                    && f.RuleId.StartsWith(ActorExemption.FindingRuleIdPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                TrackSessionFinding(f.FindingId, ConvertFindingDtoToJuliusInput(f), f.Occurrences, f.LeadPid);
                 if (f.Layer != CoreAstaRuleLayer.Custom
                     && RuleCatalogMetadata.TryGet(f.RuleId, out RuleCatalogEntry? catalogEntry)
                     && catalogEntry is not null)
@@ -648,7 +683,8 @@ internal sealed partial class SandboxDetectionPipeline
             forceFlushSlice: (_nextSliceIndex == 0 && (events.Count > 0 || coincidences.Count > 0))
                 || (signatureAnomalies is { Count: > 0 }),
             isFinalEvaluation: false,
-            signatureAnomalies: signatureAnomalies);
+            signatureAnomalies: signatureAnomalies,
+            apiRecordsDeclined: batch.CategoryDropDelta is { ApiShed: > 0 });
     }
 
     public DetectionBatchOutput EvaluateHostFeedBatch(
@@ -1537,7 +1573,9 @@ internal sealed partial class SandboxDetectionPipeline
         bool forceFlushSlice,
         bool isFinalEvaluation,
         List<DirectHostSignalCandidate>? directHostCandidates = null,
-        List<SignatureAnomalyDescriptor>? signatureAnomalies = null)
+        List<SignatureAnomalyDescriptor>? signatureAnomalies = null,
+        bool apiRecordsDeclined = false,
+        bool releaseAllHeldMatches = false)
     {
         // Index incoming events into the bounded 512-entry raw-event ring, 256-entry process.start ring,
         // and session-cumulative Zone 2 ACTIVITY buckets before evaluating rules so single-event AND
@@ -1552,7 +1590,7 @@ internal sealed partial class SandboxDetectionPipeline
             ref batchZeroSeqEvents,
             ref unbackedApiSequences);
 
-        AstaBatchEvaluationResult evalResult = _evaluator.EvaluateBatch(events, preBatchGaps);
+        AstaBatchEvaluationResult evalResult = _evaluator.EvaluateBatch(events, preBatchGaps, apiRecordsDeclined);
 
         var updatedFindingsById = new Dictionary<string, DetectionFindingDto>(StringComparer.Ordinal);
         var dirtyRollupKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1560,101 +1598,40 @@ internal sealed partial class SandboxDetectionPipeline
         bool anyHostSignalMatched = false;
 
         // 1. Convert Asta OpenMatches -> DetectionFindingDto + JuliusFindingInput + ProcessSignalRollup.
+        //    Matches held from earlier batches come first so that findings keep their time order.
+        var matchSink = new MatchReportSink(updatedFindingsById, dirtyRollupKeys);
+        ReleaseHeldMatches(isFinalEvaluation || releaseAllHeldMatches, matchSink);
+        List<OpenMatch>? conditionalMatches = null;
         for (int i = 0; i < evalResult.Matches.Count; i++)
         {
             OpenMatch match = evalResult.Matches[i];
+            if (match.Hit.IsConditional)
+            {
+                (conditionalMatches ??= []).Add(match);
+                continue;
+            }
+
             if (string.Equals(match.Hit.Event, "host.signal", StringComparison.Ordinal))
             {
                 anyHostSignalMatched = true;
                 matchedHostSignalRuleIds.Add(match.RuleId);
             }
 
-            CoreAstaRuleLayer coreLayer = MapLayer(match.Layer);
-            TelemetryTrustLevel trustLevel = coreLayer == CoreAstaRuleLayer.Custom
-                ? TelemetryTrustLevel.GuestReported
-                : (match.TrustLevel == EventTrustLevel.HostVerified
-                    ? TelemetryTrustLevel.HostVerified
-                    : TelemetryTrustLevel.GuestReported);
-            TelemetrySignalSeverity severity = MapMatchSeverity(match, trustLevel);
-
-            bool isSuspiciousOrMalicious = severity >= TelemetrySignalSeverity.Medium
-                && match.CatalogEntry.Role != RuleRole.Profile;
-            bool isUnbackedApiCaller = IsMatchUnbackedApiCaller(match, unbackedApiSequences);
-
-            IReadOnlyList<ulong>? multiKeys = match.Hit.GraphProcessStartKeys ?? match.Hit.ActivityProcessStartKeys;
-            ProcessTreeResolution tree = _adapter.ResolveTreeGroup(
-                match.ProcessId,
-                processStartKey: 0,
-                match.TrustLevel,
-                multiKeys,
-                isSuspiciousOrMalicious: isSuspiciousOrMalicious,
-                isUnbackedApiCaller: isUnbackedApiCaller,
-                eventTimestampUtc: match.TimestampUtc);
-
-            List<string>? evidenceSnippets = ResolveEvidenceSnippetsForMatch(
+            HandleMatch(
                 match,
-                tree.ResolvedStartKey,
+                IsMatchUnbackedApiCaller(match, unbackedApiSequences),
+                canWait: !isFinalEvaluation,
                 batchEventsBySeq,
-                batchZeroSeqEvents);
-
-            string findingId = BuildFindingId(_bootSeq, coreLayer, match.GroupKey, tree.ExecutionTreeGroup);
-            DetectionFindingDto dto = MergeFinding(
-                findingId,
-                coreLayer,
-                match.RuleId,
-                match.GroupKey,
-                tree.ExecutionTreeGroup,
-                severity,
-                trustLevel,
-                match.Hit.Title,
-                match.Hit.Description,
-                match.CatalogEntry.AttackIds,
-                match.TimestampUtc,
-                tree.LeadActor,
-                match.ProcessId,
-                match.CatalogEntry.IsStrong,
-                evidenceSummaries: evidenceSnippets,
-                groupTitle: match.Hit.GroupTitle,
-                benignContext: match.CatalogEntry.BenignContext,
-                maliciousContext: match.CatalogEntry.MaliciousContext,
-                packId: match.CatalogEntry.PackId);
-            updatedFindingsById[dto.FindingId] = dto;
-
-            if (severity >= TelemetrySignalSeverity.Low)
-            {
-                _pendingNewFindingOccurrences++;
-            }
-
-            JuliusFindingInput juliusFinding = BuildJuliusFindingInputFromMatch(
-                match,
-                coreLayer,
-                severity,
-                trustLevel,
-                tree);
-            juliusFinding = EnrichJuliusFindingWithTrustAndStaticIntent(
-                match,
-                coreLayer,
-                severity,
-                trustLevel,
-                tree,
-                juliusFinding);
-
-            _pendingSliceFindings.Add(juliusFinding);
-            _sessionJuliusFindings[findingId] = juliusFinding with { Occurrences = dto.Occurrences };
-
-            TrackBenignFeatures(match.CatalogEntry);
-
-            if (severity is TelemetrySignalSeverity.High or TelemetrySignalSeverity.Critical
-                || match.CatalogEntry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling)
-            {
-                _pendingHasHighSeverityHit = true;
-            }
-
-            if (tree.InstanceKey is not null && severity >= TelemetrySignalSeverity.Low)
-            {
-                RecordProcessRollup(tree.InstanceKey, severity, match.GroupKey, dirtyRollupKeys);
-            }
+                batchZeroSeqEvents,
+                matchSink);
         }
+
+        SettleConditionalMatches(
+            conditionalMatches,
+            unbackedApiSequences,
+            canWait: !isFinalEvaluation && !releaseAllHeldMatches,
+            batchEventsBySeq,
+            matchSink);
 
         // 2. Include 500ms cross-batch HookCoincidence signals.
         if (coincidences is { Count: > 0 })
@@ -1717,7 +1694,7 @@ internal sealed partial class SandboxDetectionPipeline
                         : (sigTrust.IsLolBin || !sigTrust.SignatureValid),
                 };
                 _pendingSliceFindings.Add(juliusInput);
-                _sessionJuliusFindings[findingId] = juliusInput with { Occurrences = dto.Occurrences };
+                TrackSessionFinding(findingId, juliusInput, dto.Occurrences, sig.ProcessId, sig.ProcessStartKey);
                 _pendingHasHighSeverityHit = true;
 
                 ProcessTreeResolution tree = _adapter.ResolveTreeGroup(sig.ProcessId, sig.ProcessStartKey, EventTrustLevel.GuestReported);
@@ -1779,7 +1756,7 @@ internal sealed partial class SandboxDetectionPipeline
                     IsRedline: true,
                     PackId: direct.PackId);
                 _pendingSliceFindings.Add(juliusInput);
-                _sessionJuliusFindings[merged.FindingId] = juliusInput with { Occurrences = merged.Occurrences };
+                TrackSessionFinding(merged.FindingId, juliusInput, merged.Occurrences);
             }
         }
 
@@ -1812,10 +1789,14 @@ internal sealed partial class SandboxDetectionPipeline
                 }
                 else
                 {
-                    _pendingGapReason = "Rule evaluation capacity limit reached during capture.";
+                    _pendingGapReason = DescribeRuleStateGap(evalResult.GapCauses);
                 }
             }
         }
+
+        // A slice flush below starts a new pending slice, but this batch still reports its gap.
+        bool hasCoverageGap = _pendingIsPartial;
+        string? coverageGapReason = _pendingGapReason;
 
         bool hasActivityInBatch = events.Count > 0 || updatedFindings.Count > 0 || isFinalEvaluation;
         if (hasActivityInBatch)
@@ -1839,7 +1820,7 @@ internal sealed partial class SandboxDetectionPipeline
             _lastActiveSliceTimestamp = nowMonoTimestamp;
         }
 
-        bool hasPendingWork = _pendingSliceFindings.Count > 0
+        bool hasPendingWork = JuliusScoringEngine.HasActivityFinding(_pendingSliceFindings)
             || _pendingProcessCount > 0
             || _pendingFileMutationCount > 0
             || _pendingRegistryPersistenceCount > 0
@@ -2033,7 +2014,7 @@ internal sealed partial class SandboxDetectionPipeline
                 string prompt = JuliusScoringEngine.BuildDecisionInputV2(
                     finalState,
                     promptInput,
-                    [.. _sessionJuliusFindings.Values],
+                    BuildPromptFindings(),
                     _mappedHostPathPrefixes);
                 asyncPlan = new AsyncDecisionDispatchPlan(
                     BootSeq: _bootSeq,
@@ -2083,10 +2064,143 @@ internal sealed partial class SandboxDetectionPipeline
             Slice: emittedSlice,
             UpdatedState: updatedState,
             ProcessRollups: rollupRecords,
-            HasCoverageGap: _pendingIsPartial || evalResult.AnyPartial || evalResult.BudgetShed,
-            CoverageGapReason: _pendingGapReason,
+            HasCoverageGap: hasCoverageGap,
+            CoverageGapReason: coverageGapReason,
             AsyncDecisionPlan: asyncPlan,
             StaticProfiles: dirtyStaticProfiles);
+    }
+
+    private static string DescribeRuleStateGap(OpenGapCauses causes)
+    {
+        const OpenGapCauses Limits = OpenGapCauses.WindowLimit
+            | OpenGapCauses.ProcessLimit
+            | OpenGapCauses.SequenceLimit
+            | OpenGapCauses.ActivityLimit
+            | OpenGapCauses.ProcessGraphLimit
+            | OpenGapCauses.FileRateLimit
+            | OpenGapCauses.SearchLimit;
+        if (causes == OpenGapCauses.DeclinedTelemetry)
+        {
+            return "The guest declined API records under load that an imported rule may read.";
+        }
+
+        OpenGapCauses reached = causes & Limits;
+        return reached != OpenGapCauses.None
+            ? $"Rule evaluation capacity limit reached during capture ({reached})."
+            : $"Rule evaluation could not place some records during capture ({causes}).";
+    }
+
+    private readonly record struct MatchReportSink(
+        Dictionary<string, DetectionFindingDto> UpdatedFindingsById,
+        HashSet<string> DirtyRollupKeys);
+
+    private void ReportMatch(
+        OpenMatch match,
+        bool isUnbackedApiCaller,
+        Dictionary<(bool IsSignal, long Sequence), OpenEvent>? batchEventsBySeq,
+        Dictionary<(string EventName, int Pid), OpenEvent>? batchZeroSeqEvents,
+        MatchReportSink sink,
+        ulong processStartKey = 0,
+        ActorExemption? exemption = null)
+    {
+        if (exemption is not null)
+        {
+            ReportExplainedMatch(match, exemption, batchEventsBySeq, sink, processStartKey);
+            return;
+        }
+
+        CoreAstaRuleLayer coreLayer = MapLayer(match.Layer);
+        TelemetryTrustLevel trustLevel = coreLayer == CoreAstaRuleLayer.Custom
+            ? TelemetryTrustLevel.GuestReported
+            : (match.TrustLevel == EventTrustLevel.HostVerified
+                ? TelemetryTrustLevel.HostVerified
+                : TelemetryTrustLevel.GuestReported);
+        TelemetrySignalSeverity severity = MapMatchSeverity(match, trustLevel);
+
+        bool isSuspiciousOrMalicious = severity >= TelemetrySignalSeverity.Medium
+            && match.CatalogEntry.Role != RuleRole.Profile;
+
+        IReadOnlyList<ulong>? multiKeys = match.Hit.GraphProcessStartKeys ?? match.Hit.ActivityProcessStartKeys;
+        ProcessTreeResolution tree = _adapter.ResolveTreeGroup(
+            match.ProcessId,
+            processStartKey,
+            match.TrustLevel,
+            multiKeys,
+            isSuspiciousOrMalicious: isSuspiciousOrMalicious,
+            isUnbackedApiCaller: isUnbackedApiCaller,
+            eventTimestampUtc: match.TimestampUtc);
+
+        List<string>? evidenceSnippets = ResolveEvidenceSnippetsForMatch(
+            match,
+            tree.ResolvedStartKey,
+            batchEventsBySeq,
+            batchZeroSeqEvents);
+
+        string findingId = BuildFindingId(_bootSeq, coreLayer, match.GroupKey, tree.ExecutionTreeGroup);
+        DetectionFindingDto dto = MergeFinding(
+            findingId,
+            coreLayer,
+            match.RuleId,
+            match.GroupKey,
+            tree.ExecutionTreeGroup,
+            severity,
+            trustLevel,
+            match.Hit.Title,
+            match.Hit.Description,
+            match.CatalogEntry.AttackIds,
+            match.TimestampUtc,
+            tree.LeadActor,
+            match.ProcessId,
+            match.CatalogEntry.IsStrong,
+            evidenceSummaries: evidenceSnippets,
+            groupTitle: match.Hit.GroupTitle,
+            benignContext: match.CatalogEntry.BenignContext,
+            maliciousContext: match.CatalogEntry.MaliciousContext,
+            packId: match.CatalogEntry.PackId);
+        sink.UpdatedFindingsById[dto.FindingId] = dto;
+
+        if (severity >= TelemetrySignalSeverity.Low)
+        {
+            _pendingNewFindingOccurrences++;
+        }
+
+        JuliusFindingInput juliusFinding = BuildJuliusFindingInputFromMatch(
+            match,
+            coreLayer,
+            severity,
+            trustLevel,
+            tree);
+        juliusFinding = EnrichJuliusFindingWithTrustAndStaticIntent(
+            match,
+            coreLayer,
+            severity,
+            trustLevel,
+            tree,
+            juliusFinding);
+
+        // The radar counts a description once per process tree, and descriptions alone never complete a slice, so
+        // repeats would only pile up.
+        bool isRepeat = s_ruleIdsCountedOncePerProcess.Contains(match.RuleId)
+            && !_countedOnce.Add((match.RuleId, match.ProcessId, tree.ResolvedStartKey));
+        if (!isRepeat && (!JuliusScoringEngine.IsDescriptorFinding(juliusFinding) || IsNewProfileFinding(juliusFinding)))
+        {
+            _pendingSliceFindings.Add(juliusFinding);
+        }
+
+        TrackSessionFinding(findingId, juliusFinding, dto.Occurrences, match.ProcessId, tree.ResolvedStartKey);
+
+        TrackBenignFeatures(match.CatalogEntry);
+
+        if (severity is TelemetrySignalSeverity.High or TelemetrySignalSeverity.Critical
+            || match.CatalogEntry.HardCeilingCap < RuleCatalogMetadata.NoHardCeiling)
+        {
+            _pendingHasHighSeverityHit = true;
+        }
+
+        if (tree.InstanceKey is not null && severity >= TelemetrySignalSeverity.Low)
+        {
+            RecordProcessRollup(tree.InstanceKey, severity, match.GroupKey, sink.DirtyRollupKeys);
+        }
     }
 
     private void UpdatePendingCountersFromGuestBatch(GuestTelemetryBatch batch)
@@ -2194,7 +2308,7 @@ internal sealed partial class SandboxDetectionPipeline
         {
             for (int i = 0; i < apis.Count; i++)
             {
-                if (apis[i].CallerTrustTier >= 2u || apis[i].Flags != 0u)
+                if (apis[i].CallerTrustTier >= 2u || (apis[i].Flags & TelemetryApiEventFlags.Suspicious) != 0u)
                 {
                     _pendingApiSuspiciousCount++;
                     _pendingNewApiSuspiciousEvents++;
@@ -2273,7 +2387,10 @@ internal sealed partial class SandboxDetectionPipeline
         string resolvedPackId = SandboxTelemetryDatabase.ResolveCanonicalPackIdForDto(ruleId, layer, packId);
         if (_sessionFindings.TryGetValue(findingId, out DetectionFindingDto? existing))
         {
-            bool promotePresentation = severity >= existing.Severity;
+            // A redline keeps its name: after a restart the rule ID alone says that this finding is one.
+            bool promotePresentation = severity > existing.Severity
+                || (severity == existing.Severity
+                    && (IsRedlineRule(layer, ruleId) || !IsRedlineRule(existing.Layer, existing.RuleId)));
             DetectionFindingDto updated = existing with
             {
                 RuleId = promotePresentation ? ruleId : existing.RuleId,
@@ -2432,6 +2549,11 @@ internal sealed partial class SandboxDetectionPipeline
 
     private void TrackBenignFeatures(RuleCatalogEntry entry)
     {
+        if (entry.Role == RuleRole.Descriptor)
+        {
+            return;
+        }
+
         for (int i = 0; i < entry.Contributions.Count; i++)
         {
             RuleAxisContribution c = entry.Contributions[i];
@@ -2560,7 +2682,7 @@ internal sealed partial class SandboxDetectionPipeline
             return false;
         }
 
-        bool hasSubstantiveWork = _pendingSliceFindings.Count > 0
+        bool hasSubstantiveWork = JuliusScoringEngine.HasActivityFinding(_pendingSliceFindings)
             || _pendingApiSuspiciousCount > 0
             || _pendingRegistryPersistenceCount > 0
             || _pendingNetworkExternalCount > 0
@@ -3322,7 +3444,10 @@ internal sealed partial class SandboxDetectionPipeline
 
             case "api.signal":
             {
-                if (f.TryGetValue("api", out string? sigCode) && !string.IsNullOrWhiteSpace(sigCode))
+                // Looking at the monitoring agent without any right to change it is recorded, but is not suspicious.
+                if (f.TryGetValue("api", out string? sigCode)
+                    && !string.IsNullOrWhiteSpace(sigCode)
+                    && sigCode is not ("AgentRegistryObserved" or "AgentProcessAccessObserved"))
                 {
                     string cat = f.GetValueOrDefault("category") ?? string.Empty;
                     string entry = cat.Length > 0
@@ -3800,7 +3925,12 @@ internal sealed partial class SandboxDetectionPipeline
         string? primaryTactic = entry?.PrimaryTactic
             ?? (attckIds is { Count: > 0 } ? RuleCatalogMetadata.ResolveAttackTactic(attckIds[0]) : null);
         string? ruleRole = entry is not null
-            ? (entry.Role == RuleRole.Profile ? "BenignProfile" : "Observation")
+            ? entry.Role switch
+            {
+                RuleRole.Profile => "BenignProfile",
+                RuleRole.Descriptor => JuliusScoringEngine.DescriptorRuleRole,
+                _ => "Observation",
+            }
             : null;
         int? hardCeilingCap = coreLayer != CoreAstaRuleLayer.Custom
             && entry is not null
@@ -3858,7 +3988,12 @@ internal sealed partial class SandboxDetectionPipeline
             fallbackAttckIds: dto.AttckIds,
             fallbackMaliciousAxes: null,
             fallbackIsStrong: dto.IsStrong,
-            fallbackCeiling30: false);
+            fallbackCeiling30: false) with
+        {
+            // The stored finding knows whether any rule of its group was strong; the catalog only knows the last one.
+            IsStrong = dto.IsStrong || entry is { IsStrong: true },
+            IsRedline = IsRedlineRule(dto.Layer, dto.RuleId),
+        };
     }
 
     private static TelemetrySignalSeverity MapMatchSeverity(OpenMatch match, TelemetryTrustLevel trustLevel)

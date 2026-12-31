@@ -210,12 +210,22 @@ public sealed class StaticIntentAnalyzer
     /// and <see cref="StaticArtifactSourceKind.MemoryCaptureShellcode"/>, and runs the script analyzer
     /// for <see cref="StaticArtifactSourceKind.MemoryCaptureAmsiScript"/>.
     /// </summary>
+    /// <param name="bytes">The captured memory.</param>
+    /// <param name="artifactRef">Name of the capture.</param>
+    /// <param name="sourceKind">What the capture is expected to contain.</param>
+    /// <param name="linkedProcessId">The process the memory belongs to.</param>
+    /// <param name="linkedProcessStartKey">The start key of that process.</param>
+    /// <param name="isRemoteWrite">
+    /// The bytes are what one process wrote into another. Only then can they be a table of addresses. Memory that a
+    /// program made executable is meant to be code, whatever it looks like.
+    /// </param>
     public StaticCapabilityProfile AnalyzeMemoryBytes(
         ReadOnlySpan<byte> bytes,
         string artifactRef,
         StaticArtifactSourceKind sourceKind,
         int? linkedProcessId = null,
-        ulong linkedProcessStartKey = 0)
+        ulong linkedProcessStartKey = 0,
+        bool isRemoteWrite = false)
     {
         string safeRef = artifactRef ?? string.Empty;
         if (bytes.IsEmpty)
@@ -230,7 +240,9 @@ public sealed class StaticIntentAnalyzer
         bool allowTier2 = sourceKind is StaticArtifactSourceKind.MemoryCapturePe
             or StaticArtifactSourceKind.MemoryCaptureShellcode;
 
-        CacheKey cacheKey = BuildCacheKey(sha256Hex, ext, sourceKind, allowTier2);
+        // Whether the bytes may be read as a table is part of the answer, so both answers are kept apart.
+        bool isAddressTable = isRemoteWrite && IsPointerTable(bytes);
+        CacheKey cacheKey = BuildCacheKey(sha256Hex, ext, sourceKind, allowTier2, isAddressTable);
         if (TryGetCached(cacheKey, out StaticCapabilityProfile? cached))
         {
             return RebindProfileMetadata(cached, safeRef, sourceKind, linkedProcessId, linkedProcessStartKey);
@@ -291,7 +303,8 @@ public sealed class StaticIntentAnalyzer
                     sourceKind,
                     stopwatch,
                     linkedProcessId,
-                    linkedProcessStartKey);
+                    linkedProcessStartKey,
+                    isAddressTable: false);
             }
         }
         else if (sourceKind == StaticArtifactSourceKind.MemoryCaptureShellcode
@@ -304,7 +317,8 @@ public sealed class StaticIntentAnalyzer
                 sourceKind,
                 stopwatch,
                 linkedProcessId,
-                linkedProcessStartKey);
+                linkedProcessStartKey,
+                isAddressTable);
         }
         else
         {
@@ -644,7 +658,8 @@ public sealed class StaticIntentAnalyzer
                     sourceKind,
                     stopwatch,
                     linkedProcessId,
-                    linkedProcessStartKey);
+                    linkedProcessStartKey,
+                    isAddressTable: false);
             }
             finally
             {
@@ -755,6 +770,46 @@ public sealed class StaticIntentAnalyzer
             linkedProcessStartKey);
     }
 
+    /// <summary>
+    /// Whether the bytes are nothing but addresses inside loaded libraries, such as the import table that a launcher
+    /// fills in for the process it starts. Read as instructions, addresses form decoding loops by chance.
+    /// </summary>
+    /// <remarks>
+    /// Code that was written for it can still take this shape, with at most four free bytes in every eight. The
+    /// write or the mapping that placed it is reported either way, and so is every other finding about the bytes.
+    /// </remarks>
+    private static bool IsPointerTable(ReadOnlySpan<byte> bytes)
+    {
+        // Windows normally loads 64-bit libraries between 0x7FF0_0000_0000 and 0x7FFF_FFFF_FFFF.
+        const uint LowestLibraryUpperHalf = 0x7FF0u;
+        const uint HighestLibraryUpperHalf = 0x7FFFu;
+        if (bytes.Length < 2 * sizeof(ulong) || bytes.Length % sizeof(ulong) != 0)
+        {
+            return false;
+        }
+
+        uint sharedUpperHalf = 0u;
+        for (int offset = 0; offset < bytes.Length; offset += sizeof(ulong))
+        {
+            ulong address = BinaryPrimitives.ReadUInt64LittleEndian(bytes[offset..]);
+            if (address == 0ul)
+            {
+                continue;
+            }
+
+            uint upperHalf = (uint)(address >> 32);
+            if (upperHalf is < LowestLibraryUpperHalf or > HighestLibraryUpperHalf
+                || (sharedUpperHalf != 0u && upperHalf != sharedUpperHalf))
+            {
+                return false;
+            }
+
+            sharedUpperHalf = upperHalf;
+        }
+
+        return sharedUpperHalf != 0u;
+    }
+
     private static StaticCapabilityProfile AnalyzeRawShellcodeBytes(
         ReadOnlySpan<byte> bytes,
         string sha256Hex,
@@ -762,7 +817,8 @@ public sealed class StaticIntentAnalyzer
         StaticArtifactSourceKind sourceKind,
         Stopwatch stopwatch,
         int? linkedProcessId,
-        ulong linkedProcessStartKey)
+        ulong linkedProcessStartKey,
+        bool isAddressTable)
     {
         bool truncated = bytes.Length > Tier2OpcodePatternScanner.MaxCodeScanBytes;
         var evidence = new StaticEvidenceAccumulator
@@ -784,7 +840,7 @@ public sealed class StaticIntentAnalyzer
         }
 
         bool tier2Used = false;
-        if (bytes.Length <= Tier2OpcodePatternScanner.MaxEligibleFileSizeBytes)
+        if (bytes.Length <= Tier2OpcodePatternScanner.MaxEligibleFileSizeBytes && !isAddressTable)
         {
             tier2Used = true;
             int remainingMs = Math.Max(1, PeAndRuntimeStaticAnalyzer.MaxScanBudgetMs - (int)stopwatch.ElapsedMilliseconds);
@@ -967,7 +1023,8 @@ public sealed class StaticIntentAnalyzer
         string sha256Hex,
         string normalizedExt,
         StaticArtifactSourceKind sourceKind,
-        bool allowTier2)
+        bool allowTier2,
+        bool isAddressTable = false)
     {
         byte modeFlags = 0;
         if (allowTier2)
@@ -983,6 +1040,11 @@ public sealed class StaticIntentAnalyzer
         if (sourceKind == StaticArtifactSourceKind.MemoryCaptureAmsiScript)
         {
             modeFlags |= 4;
+        }
+
+        if (isAddressTable)
+        {
+            modeFlags |= 8;
         }
 
         return new CacheKey(sha256Hex, normalizedExt, modeFlags);

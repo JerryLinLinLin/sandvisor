@@ -77,6 +77,31 @@
       "benignContext": "オフィススイートはロックファイル（~$*）作成、一時ファイル経由の安全な保存、履歴更新、印刷スプールを行います。",
       "maliciousContext": "悪性文書は通常の編集と異なり、スクリプトやシェルの起動、外部テンプレート取得を伴います。"
     },
+    "SV.Benign.Installer.Components": {
+      "groupTitle": "ドライバー、サービス、共有コンポーネントのインストール",
+      "benignContext": "セットアッププログラムやデバイスツールは、ドライバーの追加、バックグラウンドサービスの登録、他のソフトウェアが必要とする共有ランタイムのインストールを行います。",
+      "maliciousContext": "マルウェアも同じ方法で独自のドライバーやサービスを導入できます。この項目は動作を説明するだけで、プログラムの安全性を保証するものではありません。"
+    },
+    "SV.Benign.Updater.Maintenance": {
+      "groupTitle": "プログラムによる自身のファイルの更新",
+      "benignContext": "自動更新を行うプログラムは、古いファイルを退避して新しいバージョンを配置し、定期的な更新確認を予約します。",
+      "maliciousContext": "マルウェアは他のプログラムのファイルを置き換えたり、更新を装ったタスク名に隠れたりすることがあります。この項目は動作を説明するだけで、プログラムの安全性を保証するものではありません。"
+    },
+    "SV.Benign.Utility.DesktopApps": {
+      "groupTitle": "デスクトップアプリの構成と起動",
+      "benignContext": "多くのデスクトップアプリは内蔵ブラウザーエンジン上で複数の補助プロセスを使って動作し、トレイアプリはサインイン時に起動します。",
+      "maliciousContext": "マルウェアも同じアプリ基盤を使ったり、サインイン時に自動起動したりできます。この項目はプログラムを説明するだけで、安全性を保証するものではありません。"
+    },
+    "SV.Benign.Utility.DiskTools": {
+      "groupTitle": "ディスクイメージツール",
+      "benignContext": "ディスクイメージを USB ドライブに書き込むツールは、イメージファイルを読み取り、書き込み前に対象ドライブをロックしてマウント解除します。",
+      "maliciousContext": "ディスク消去型のマルウェアもボリュームをロックしてマウント解除します。ツールはファイル名だけで判別しており、どのプログラムでもその名前を使えます。"
+    },
+    "SV.Benign.Utility.RemoteControl": {
+      "groupTitle": "リモート操作ソフトウェア",
+      "benignContext": "リモートサポート用プログラムは 2 台のコンピューターを接続して画面を共有し、他の人がデスクトップを表示・操作できるようにします。",
+      "maliciousContext": "リモート操作ソフトウェアは悪用されることがあります。攻撃者や詐欺師もコンピューターを乗っ取るために導入し、ファイル名も簡単にまねできます。"
+    },
     "SV.Persist.Autostart.HighRisk": {
       "groupTitle": "高リスクなログオン・自動起動永続化",
       "benignContext": "企業ポリシーや旧管理スクリプトが使うこともありますが、通常インストーラーは標準 Run キーを使います。",
@@ -162,6 +187,16 @@
       "benignContext": "サポート診断スクリプトが一連の確認コマンドを実行する場合があります。",
       "maliciousContext": "短時間での複数偵察コマンド連続実行（whoami・net・ipconfig・nltest 等）は侵害後の環境把握に特徴的です。"
     },
+    "SV.Persist.LocalAccount.Create": {
+      "groupTitle": "コマンドラインからローカルユーザーアカウントを作成",
+      "benignContext": "一部のインストーラーは自身のサービス用にアカウントを作成し、管理者は他の人のためにアカウントを作成します。",
+      "maliciousContext": "攻撃者は後で再び侵入するためにアカウントを作成し、多くの場合、管理者権限やリモートデスクトップのアクセス権も与えます。"
+    },
+    "SV.Persist.LocalAccount.Admin": {
+      "groupTitle": "コマンドラインからアカウントに管理者またはリモートデスクトップのアクセス権を付与",
+      "benignContext": "管理者がコンピューターを設定するときに行います。通常のアプリには必要ありません。",
+      "maliciousContext": "攻撃者はコンピューターを完全に制御し続けたり、リモートでサインインしたりするために、アカウントをこれらのグループに追加します。"
+    },
     "SV.Discovery.Wmi.Recon": {
       "groupTitle": "仮想環境・サンドボックス検知および WMI 列挙",
       "benignContext": "ハードウェア確認やライセンス機構が BIOS や OS 情報を WMI で参照する場合があります。",
@@ -181,6 +216,11 @@
       "groupTitle": "ファイアウォール無効化および管理ツールロックアウト",
       "benignContext": "通常アプリがファイアウォール全体停止やタスクマネージャー・レジストリエディター無効化を行うことはありません。",
       "maliciousContext": "バックドア通信許可のためのファイアウォール無効化や、対処妨害のための管理ツール無効化を検出します。"
+    },
+    "SV.Defense.Masquerade.Program": {
+      "groupTitle": "別のものに見せかけたプログラム",
+      "benignContext": "Windows はこれらのプログラムを自身のフォルダーに置きます。テスト環境や一部のポータブルツールを除き、他の場所に同名のコピーがあることはまれです。",
+      "maliciousContext": "マルウェアは自身や PowerShell を Windows プログラムの名前に変え、プロセス一覧で正常に見せかけ、名前で PowerShell を調べるルールを避けます。"
     },
     "SV.Observe.Persistence.Info": {
       "groupTitle": "通常の自動起動領域の変更観測（情報レベル）",
@@ -227,6 +267,11 @@
       "benignContext": "通常アプリが SAM 書込、LSASS メモリ読取アクセス、procdump/comsvcs/reg save による資格情報抽出を行うことはありません。",
       "maliciousContext": "LSASS メモリ・SAM/SYSTEM/SECURITY ハイブ・NTDS.dit を標的とする高リスクな認証情報ダンプです。"
     },
+    "SV.Creds.Lsass.ProcessList": {
+      "groupTitle": "すべてのプロセスの一覧取得中に LSASS を開いた",
+      "benignContext": "タスクマネージャー、監視ツール、プロセスを一覧表示するスクリプトは、すべてのプロセスを読み取り用に開きます。Windows は LSASS に対する要求を拒否します。",
+      "maliciousContext": "攻撃者が先に多くのプロセスを開いて LSASS への試みを隠すこともあるため、小さな検出として表示します。"
+    },
     "SV.Creds.Secrets.Harvest": {
       "groupTitle": "秘密鍵・DPAPI マスター鍵・ウォレット・トークン収集",
       "benignContext": "開発ツールやウォレット・チャットアプリは自身の設定のみ参照します。",
@@ -252,6 +297,11 @@
       "benignContext": "通常アプリが内部スキャン、ADMIN$/C$ への実行体配置、PsExec/Impacket 実行、リムーバブル媒体複製を行うことはありません。",
       "maliciousContext": "内部横展開スキャン、SMB 管理共有展開、PsExec/Impacket 手法、外部メディア感染を検出します。"
     },
+    "SV.Worm.ScriptHost.Smb": {
+      "groupTitle": "スクリプトが Windows ファイル共有ポートへ直接接続",
+      "benignContext": "管理者が PowerShell でポート 445 を確認することがあります。通常のファイル共有は Windows 自身が処理するため、スクリプトが直接接続することはまれです。",
+      "maliciousContext": "ネットワーク経由で広がるスクリプトやパスワードハッシュを集めるスクリプトは、Windows のファイル共有サービスを使わず自分でポート 445 に接続します。"
+    },
     "SV.Worm.Lateral.Exec": {
       "groupTitle": "リモートサービス・WinRM・RDP・SSH・パイプ横展開",
       "benignContext": "管理目的で WinRM や SSH を使う場合はありますが、サンドボックス内サンプルからの遠隔実行は極めて不審です。",
@@ -273,9 +323,24 @@
       "maliciousContext": "CLI アップロード、rclone 持ち出し、一時アーカイブ連発、非ブラウザー大量送信、ライブ共有 共有の一括読取を検出します。"
     },
     "SV.C2.Rmm.Tools": {
-      "groupTitle": "RMM ツールおよびリバーストンネル悪用",
-      "benignContext": "正規のサポート業務で RMM ツールや SSH 転送を使う場合もありますが、一時領域からの無断展開は高リスクです。",
-      "maliciousContext": "AnyDesk・RustDesk・ScreenConnect・chisel・frp・plink・netcat による持続的遠隔操作やトンネル構築を検出します。"
+      "groupTitle": "リモート操作ソフト",
+      "benignContext": "サポート担当者や家族を手伝う人が、離れた場所からコンピューターを表示して操作するために使います。",
+      "maliciousContext": "同じソフトが悪用されることもあります。完全に操作でき、普通のソフトに見えるため、犯罪者は被害者に実行させたり、気付かれないように導入したりします。"
+    },
+    "SV.C2.Rmm.SilentDeploy": {
+      "groupTitle": "確認なしで導入されたリモート操作ソフト",
+      "benignContext": "企業が自社の多数のコンピューターにサポート用ソフトを導入するときに使う方法です。",
+      "maliciousContext": "攻撃者は、使っている人に気付かれないように、リモート操作ソフトを裏で導入します。"
+    },
+    "SV.C2.Rmm.PresetAccess": {
+      "groupTitle": "接続方法があらかじめ設定されたリモート操作ソフト",
+      "benignContext": "企業は自社のコンピューターにサポート用ソフトを導入するとき、サーバーとパスワードを事前に設定します。",
+      "maliciousContext": "パスワードやサーバーが事前に決められていると、攻撃者はいつでも接続でき、使っている人の同意は必要ありません。"
+    },
+    "SV.C2.Tunnel.Tools": {
+      "groupTitle": "トンネルとリモートシェルのツール",
+      "benignContext": "開発者や管理者が、テスト用サーバーやプライベートネットワーク内のサービスに接続するために使います。",
+      "maliciousContext": "攻撃者は、ファイアウォールの内側にあるコンピューターに接続して命令を送るために使います。"
     },
     "SV.Office.Execution.Abuse": {
       "groupTitle": "Office からの不審な子プロセス起動・DDE・悪用挙動",
@@ -322,6 +387,21 @@
       "benignContext": "一部の保護パッカーや DRM・アンチチートがデバッガー隠蔽や診断設定の変更を行う場合があります。",
       "maliciousContext": "マルウェアが解析回避のためにスレッド隠蔽、コード保護変更、コールスタック偽装、トレース停止を悪用します。"
     },
+    "SV.Hook.AgentAccess.Process": {
+      "groupTitle": "サンドボックス監視プロセスの読み取り専用の参照",
+      "benignContext": "タスクマネージャーやシステム情報ツールなど、実行中のプログラムを一覧するソフトは監視プロセスも参照します。変更できる権限は与えられていません。",
+      "maliciousContext": "マルウェアが監視されているかを調べるために監視プロセスを参照することがあります。これだけでは弱い手がかりです。"
+    },
+    "SV.Hook.AgentAccess.HandleCopyRight": {
+      "groupTitle": "監視プロセスからハンドルを複製できる権限の取得",
+      "benignContext": "ディスクツールや、ファイルを使用中のプログラムを調べるツールは、実行中のすべてのプログラムをこの方法で開き、ファイルやドライブを使用しているプログラムを探します。",
+      "maliciousContext": "マルウェアが監視プロセスからハンドルを複製し、監視プロセスを制御したり停止したりするおそれがあります。"
+    },
+    "SV.Hook.AgentAccess.Registry": {
+      "groupTitle": "レジストリ内の監視設定の読み取り専用の参照",
+      "benignContext": "パフォーマンスカウンター、サービス一覧、システム情報ツールは広い範囲を読む際にこれらの設定も読み取ります。変更は行われていません。",
+      "maliciousContext": "マルウェアが動作前にサンドボックスを見分けるため監視設定を読むことがあります。読み取りだけでは悪意の証明になりません。"
+    },
     "SV.Hook.Recovery.Critical": {
       "groupTitle": "プロセス内リカバリ・ジャーナル破壊フック",
       "benignContext": "正規バックアップやディスク保守ツールが計画保守で VSS やボリューム制御 API を使う場合があります。",
@@ -331,6 +411,16 @@
       "groupTitle": "LSASS ダンプおよび高権限認証情報アクセスフック",
       "benignContext": "診断ダンプツールや権限付き管理ツールが SeDebugPrivilege 有効化や保護プロセス検査を行う場合があります。",
       "maliciousContext": "認証情報窃取ツールが LSASS メモリ読取・MiniDumpWriteDump・特権昇格で資格情報を抽出します。"
+    },
+    "SV.Hook.PrivEsc.RoutinePrivilege": {
+      "groupTitle": "管理者として動くプログラムが強い権限を有効化",
+      "benignContext": "PowerShell、Git for Windows、ディスクや USB のツール、バックアップソフト、デバッガーなど、管理者として動く多くのプログラムが起動時にいずれかの権限を有効にします。これだけなら通常の動作です。",
+      "maliciousContext": "パスワードを盗んだり他のプログラムを改ざんしたりするツールは、まずいずれかの権限を必要とします。LSASS や SAM レジストリハイブを開くなど、その後の動作を確認してください。"
+    },
+    "SV.Hook.PrivEsc.TokenUse": {
+      "groupTitle": "プログラムがアクセストークンを切り替えた、または複製した",
+      "benignContext": "PowerShell は管理クエリの際にこの操作を行い、多くのインストーラーもサインイン中のユーザーとして処理を行うために使います。",
+      "maliciousContext": "攻撃ツールは盗んだトークンで同じことを行います。別のプロセスからのトークンの取得や、それを使ったプログラムの起動は、別に報告され、重く扱われます。"
     },
     "SV.Hook.Creds.Collection": {
       "groupTitle": "ブラウザー認証情報・DPAPI・資格情報ストアフック",
@@ -436,6 +526,26 @@
       "groupTitle": "スクリプト起因の展開・永続化シーケンス",
       "benignContext": "管理用 PowerShell や自動導入スクリプトが一時補助ツールやタスクを配置する場合があります。",
       "maliciousContext": "スクリプトからの実行体配置・タスク登録・DLL サイドロードを相関させる中信頼度チェーンです。"
+    },
+    "SV.Chain.Persist.UserScript": {
+      "groupTitle": "どのプログラムも書き込めるフォルダーのスクリプトをサインインのたびに実行",
+      "benignContext": "管理者のスクリプトや個人用ツールが、サインイン時にバッチや PowerShell のファイルを起動することがあります。通常のアプリは自身のプログラムファイルを登録します。",
+      "maliciousContext": "マルウェアは Temp や AppData などにスクリプトを置いて Run キーに登録し、再起動のたびに動くようにします。"
+    },
+    "SV.Chain.Persist.StartupScript": {
+      "groupTitle": "Windows のスタートアップフォルダーにスクリプトを配置",
+      "benignContext": "管理者のスクリプトや個人用ツールが、サインイン時にバッチや PowerShell のファイルを起動することがあります。通常のアプリはスタートアップフォルダーにショートカットを置きます。",
+      "maliciousContext": "マルウェアは特定のユーザーまたは全ユーザーのスタートアップフォルダーにスクリプトを置き、再起動のたびに動くようにします。"
+    },
+    "SV.Chain.Persist.RunKeyProgram": {
+      "groupTitle": "不審なプログラムまたは隠されたコマンドをサインインのたびに実行",
+      "benignContext": "通常のアプリは Program Files や AppData\\Local\\Programs にある自身のプログラムを登録します。Temp からの起動、Windows プログラムと同じ名前の使用、エンコードされたコマンドの隠蔽はまれです。",
+      "maliciousContext": "マルウェアは Temp 内のプログラム、Windows プログラムと同名のコピー、隠されたエンコード済みコマンドを登録し、再起動のたびに動くようにします。"
+    },
+    "SV.Chain.Persist.AdminAccount": {
+      "groupTitle": "管理者またはリモートデスクトップのアクセス権を持つ新しいアカウント",
+      "benignContext": "管理者が手作業でコンピューターを設定するときに、管理者アカウントを追加で作成することがあります。インストーラーは行いません。",
+      "maliciousContext": "アカウントを作成してすぐに完全なアクセス権やリモートのアクセス権を与えるのは、コンピューターの制御を維持するためのよくある手口です。"
     },
     "SV.Chain.PrivEsc.Uac": {
       "groupTitle": "UAC バイパス・トークン・サービス・BYOVD 権限昇格チェーン",
@@ -739,6 +849,54 @@
       "title": "オフィス文書の印刷スプール作成",
       "description": "オフィスアプリまたは印刷スプーラーが印刷ジョブ用ファイル（.spl/.shd）を作成しました。"
     },
+    "SV.Benign.Installer.DriverPackageInstall": {
+      "title": "Windows ドライバーインストーラーがドライバーパッケージを追加",
+      "description": "Windows 標準のドライバーインストーラー（pnputil または drvinst）が、ドライバーパッケージの追加または設定のために実行されました。"
+    },
+    "SV.Benign.Installer.ServiceInstall": {
+      "title": "Program Files のバックグラウンドサービスを登録",
+      "description": "プログラムが、実行ファイルが Program Files にある Windows サービスを登録しました。"
+    },
+    "SV.Benign.Installer.RuntimeRedistributable": {
+      "title": "共有ランタイムのインストーラーが起動",
+      "description": "Microsoft Visual C++、.NET、DirectX のランタイムインストーラーに似た名前のプログラムが起動しました。名前だけでは提供元を証明できません。"
+    },
+    "SV.Benign.Installer.PerUserInstall": {
+      "title": "現在のユーザー専用にプログラムをインストール",
+      "description": "プログラムが現在のユーザーの Programs フォルダーに複数の実行ファイルを配置しました。この操作に管理者権限は不要です。"
+    },
+    "SV.Benign.Updater.SelfUpdateSwap": {
+      "title": "インストール済みのプログラムファイルを別バージョンに入れ替え",
+      "description": "プロセスがインストールフォルダー内のプログラムファイルの名前を変更し、古いバージョンを退避するか新しいバージョンを配置しました。"
+    },
+    "SV.Benign.Updater.UpdateTaskRegister": {
+      "title": "更新を示す名前のスケジュールタスクを登録",
+      "description": "名前に「update」を含むスケジュールタスクが登録または変更されました。タスク名は作成したプログラムが自由に決められます。"
+    },
+    "SV.Benign.Utility.ChromiumAppHelper": {
+      "title": "ブラウザーエンジンを使うアプリが補助プロセスを起動",
+      "description": "既知の Web ブラウザーではないデスクトップアプリが、内蔵 Chromium エンジンの補助プロセスを起動しました。"
+    },
+    "SV.Benign.Utility.InstalledAppAutostart": {
+      "title": "インストール済みアプリをサインイン時の起動に設定",
+      "description": "Program Files またはユーザーの Programs フォルダーにあるプログラムの Run 起動項目が追加されました。"
+    },
+    "SV.Benign.Utility.DiskToolVolumeLock": {
+      "title": "ディスクイメージツールがドライブをロックまたはマウント解除",
+      "description": "既知のディスクイメージツールに似た名前のプログラムが、ドライブへの書き込み前に行うボリュームのロックまたはマウント解除を行いました。"
+    },
+    "SV.Benign.Utility.DiskToolImageRead": {
+      "title": "ディスクイメージツールがディスクイメージを読み取り",
+      "description": "既知のディスクイメージツールに似た名前のプログラムが、ISO、IMG、WIM、または仮想ディスクのファイルを読み取りました。"
+    },
+    "SV.Benign.Utility.RemoteControlTraffic": {
+      "title": "リモート操作プログラムがリモートセッション用ポートを使用",
+      "description": "既知のリモート操作ソフトウェアに似た名前のプログラムが、リモートセッションに使われるポートで接続しました。"
+    },
+    "SV.Benign.Utility.RemoteControlScreenCapture": {
+      "title": "リモート操作プログラムが画面を取り込み",
+      "description": "既知のリモート操作ソフトウェアに似た名前のプログラムが、相手側にデスクトップを表示するために画面を繰り返し取り込みました。"
+    },
     "SV.Persist.Autostart.PolicyRunKey": {
       "title": "Explorer ポリシー自動起動（Policies\\Run）の書込",
       "description": "Explorer\\Policies\\Run 配下にログオン時自動実行エントリが書き込まれました。"
@@ -748,8 +906,8 @@
       "description": "Windows NT\\CurrentVersion\\Windows の Load または Run 値が書き込まれました。"
     },
     "SV.Persist.Autostart.StartupScriptRename": {
-      "title": "Startup フォルダーへのスクリプト・実行体リネーム配置",
-      "description": "作成監視を避ける形でスクリプト・実行ファイルがスタートアップ配下へリネーム配置されました。"
+      "title": "プログラムまたはショートカットを Windows のスタートアップフォルダーにリネーム配置",
+      "description": "プログラムがファイルをスタートアップフォルダーに移動またはリネームし、プログラムまたはショートカットとして配置しました。サインイン時に Windows が開きます。"
     },
     "SV.Persist.Autostart.TerminalInitialProgram": {
       "title": "Terminal Server InitialProgram の設定",
@@ -1051,6 +1209,10 @@
       "title": "非表示ウィンドウ＋ExecutionPolicy Bypass の PowerShell 起動",
       "description": "-w hidden と -ep bypass を併用した PowerShell 起動を検出しました。"
     },
+    "SV.Exec.LolBin.PowerShellHiddenEncoded": {
+      "title": "PowerShell が非表示ウィンドウでエンコード済みコマンドを実行",
+      "description": "PowerShell がウィンドウを隠し、エンコードされたコマンドで起動されました。ユーザーはウィンドウもコマンドの内容も確認できません。"
+    },
     "SV.Exec.LolBin.CmdChainedDownload": {
       "title": "cmd.exe によるダウンロードと実行の連鎖コマンド",
       "description": "cmd.exe が curl/certutil でのダウンロードと実行を連結して実行しました。"
@@ -1157,7 +1319,7 @@
     },
     "SV.Discovery.Burst.AccountGroupEnum": {
       "title": "ローカルアカウント・特権・管理者グループの列挙",
-      "description": "whoami /priv・/all や net localgroup administrators による権限確認を検出しました。"
+      "description": "プロセスが whoami /priv、whoami /all、net localgroup administrators を実行し、自身の権限を調べました。グループへのアカウントの追加は別に報告されます。"
     },
     "SV.Discovery.Burst.SecurityToolQuery": {
       "title": "fltmc 等によるセキュリティフィルター・サービス列挙",
@@ -1166,6 +1328,22 @@
     "SV.Discovery.Burst.VaultCmdkeyList": {
       "title": "cmdkey /list による保存済み資格情報の一覧取得",
       "description": "cmdkey.exe /list による Windows 資格情報マネージャーの列挙を検出しました。"
+    },
+    "SV.Persist.LocalAccount.NetUserAdd": {
+      "title": "net user がローカルアカウントを作成",
+      "description": "Windows の net コマンドを使ってユーザーアカウントが作成されました。"
+    },
+    "SV.Persist.LocalAccount.PsUserAdd": {
+      "title": "PowerShell がローカルアカウントを作成",
+      "description": "ローカルユーザーアカウントを作成するコマンドを指定して PowerShell が起動されました。"
+    },
+    "SV.Persist.LocalAccount.NetAdminAdd": {
+      "title": "net localgroup が強い権限を持つグループにアカウントを追加",
+      "description": "Windows の net コマンドを使って、アカウントが Administrators または Remote Desktop Users に追加されました。"
+    },
+    "SV.Persist.LocalAccount.PsAdminAdd": {
+      "title": "PowerShell が強い権限を持つグループにアカウントを追加",
+      "description": "アカウントを Administrators または Remote Desktop Users に追加するコマンドを指定して PowerShell が起動されました。"
     },
     "SV.Discovery.Wmi.VmAntiAnalysis": {
       "title": "WMI による仮想環境・サンドボックス判定照会",
@@ -1270,6 +1448,14 @@
     "SV.Defense.Lockout.PairedToolsRestrict": {
       "title": "1 分以内の複数システム管理ツール連続無効化",
       "description": "同一プロセスが 60 秒以内に複数の管理ツール無効化ポリシーを連続設定しました。"
+    },
+    "SV.Defense.Masquerade.WindowsName": {
+      "title": "Windows プログラムと同じ名前のプログラムが別のフォルダーから実行",
+      "description": "svchost.exe や lsass.exe など Windows の中核プログラムと同じ名前のプログラムが、Windows フォルダー以外から起動されました。"
+    },
+    "SV.Defense.Masquerade.RenamedPowerShell": {
+      "title": "名前を変えた PowerShell が隠されたエンコード済みコマンドで起動",
+      "description": "PowerShell という名前ではないプログラムが、非表示ウィンドウとエンコード済みコマンドを指定する PowerShell のスイッチで起動されました。"
     },
     "SV.Observe.Persist.RunKeyWrite": {
       "title": "標準 Run / RunOnce キーへの書き込み",
@@ -1388,8 +1574,8 @@
       "description": "身代金告知に使われる一時・公共領域画像への Wallpaper レジストリ変更を検出しました。"
     },
     "SV.Ransomware.Rename.StopBackupDbService": {
-      "title": "データベース・バックアップ・VSS サービスの強制停止",
-      "description": "暗号化前のファイルロック解除を狙った DB・バックアップ・VSS サービス停止コマンドを検出しました。"
+      "title": "データベース・バックアップ・VSS サービスの停止・無効化・削除",
+      "description": "net、sc、taskkill、または PowerShell で SQL、Exchange、Veeam、VSS、バックアップのサービスが停止、無効化、または削除されました。暗号化の前にファイルのロックを解除する手口です。"
     },
     "SV.Ransomware.Note.MultiDirBurst": {
       "title": "複数ユーザーフォルダーへの身代金メモ一斉配置",
@@ -1447,6 +1633,14 @@
       "title": "ETW で lsass.exe への高権限アクセスを検出",
       "description": "非システムプロセスが lsass.exe へメモリ読取・全権限アクセスを要求しました。"
     },
+    "SV.Creds.Lsass.EtwReadDenied": {
+      "title": "LSASS のメモリを開く要求の拒否を Windows が記録",
+      "description": "サインイン情報を保持するプロセス LSASS のメモリの読み取りをプログラムが要求したことを、Windows カーネルが記録しました。要求は拒否されました。"
+    },
+    "SV.Creds.Lsass.HookReadDenied": {
+      "title": "プログラムが LSASS のメモリを開こうとして拒否された",
+      "description": "サインイン情報を保持するプロセス LSASS のメモリの読み取りを、プログラムが要求しました。Windows は拒否しましたが、これを要求するのはパスワード窃取プログラムかデバッグツールだけです。"
+    },
     "SV.Creds.Lsass.ProcdumpCmd": {
       "title": "ProcDump 等による LSASS メモリダンプ実行",
       "description": "lsass を対象とした procdump 等のメモリダンプコマンドを検出しました。"
@@ -1462,6 +1656,14 @@
     "SV.Creds.Lsass.SamFileRead": {
       "title": "SAM・SECURITY・RegBack ハイブファイルの直接読取",
       "description": "System32\\config または RegBack 配下の SAM/SECURITY ファイルが読み取られました。"
+    },
+    "SV.Creds.Lsass.ListedByHook": {
+      "title": "すべてのプロセスを一覧表示し、LSASS へのアクセスを拒否された",
+      "description": "プログラムが数秒の間に多くのプロセスを読み取り用に開きました。その中に LSASS が含まれ、Windows が拒否しました。"
+    },
+    "SV.Creds.Lsass.ListedByKernel": {
+      "title": "LSASS を含むプロセス一覧の取得を Windows が記録",
+      "description": "プログラムが数秒の間に多くのプロセスを読み取り用に開いたことを、Windows カーネルが記録しました。その中に LSASS が含まれ、拒否されました。"
     },
     "SV.Creds.Secrets.WdigestPlaintext": {
       "title": "WDigest 平文パスワードキャッシュ有効化（UseLogonCredential=1）",
@@ -1571,6 +1773,14 @@
       "title": "外部ドライブへの autorun.inf ワームファイル作成",
       "description": "D:〜Z: ドライブ直下に自動実行ワーム用の autorun.inf が作成されました。"
     },
+    "SV.Worm.ScriptHost.SmbProbe": {
+      "title": "スクリプトがプライベートアドレスのファイル共有に接続",
+      "description": "PowerShell またはスクリプトホストが、ローカルネットワーク内のアドレスのポート 445 に直接接続しました。"
+    },
+    "SV.Worm.ScriptHost.SmbInternet": {
+      "title": "スクリプトがインターネット上のファイル共有に接続",
+      "description": "PowerShell またはスクリプトホストが、インターネット上のアドレスのポート 445 に直接接続しました。ファイル共有は通常インターネット経由では使われません。"
+    },
     "SV.Worm.Lateral.RemoteScService": {
       "title": "sc.exe \\\\リモートホスト による遠隔サービス操作",
       "description": "sc.exe でリモートホスト上のサービス作成・変更・起動が行われました。"
@@ -1600,15 +1810,15 @@
       "description": "他ホストを対象とした schtasks /s /create または /run を検出しました。"
     },
     "SV.C2.Channel.PasteSiteFetch": {
-      "title": "非ブラウザープロセスによるペーストサイト参照",
-      "description": "C2 設定やペイロード配布に悪用される pastebin 等へ非ブラウザープロセスがアクセスしました。"
+      "title": "プログラムによるペーストサイト参照",
+      "description": "C2 設定やペイロード配布に悪用される pastebin 等へプログラムがアクセスしました。"
     },
     "SV.C2.Channel.WebhookExfil": {
       "title": "非チャットアプリによる Discord Webhook・Telegram API 通信",
       "description": "インフォスティーラーのデータ送信に多用される Telegram Bot API・Discord Webhook への通信を検出しました。"
     },
     "SV.C2.Channel.DynamicDns": {
-      "title": "非ブラウザープロセスによる Dynamic DNS（DDNS）解決",
+      "title": "プログラムによる Dynamic DNS（DDNS）解決",
       "description": "RAT 等が C2 に多用する duckdns・no-ip・ddns.net 等の DDNS 名が解決されました。"
     },
     "SV.C2.Channel.TorOnionProxy": {
@@ -1616,7 +1826,7 @@
       "description": "Tor SOCKS ポート接続または .onion・tor2web ドメイン参照を検出しました。"
     },
     "SV.C2.Channel.CloudTunnel": {
-      "title": "非ブラウザーによる公開トンネルサービス（ngrok 等）接続",
+      "title": "プログラムによる公開トンネルサービス（ngrok 等）接続",
       "description": "ngrok・trycloudflare・serveo・localtunnel 等の公開リバーストンネルへの通信を検出しました。"
     },
     "SV.C2.Channel.RawIpNonStdPort": {
@@ -1684,16 +1894,32 @@
       "description": "30 秒以内にマウント済み ライブ共有 共有から 25 件以上のファイルが読み取られました。"
     },
     "SV.C2.Rmm.AnyDeskTeamViewer": {
-      "title": "ユーザー領域からのポータブル AnyDesk・TeamViewer 起動",
-      "description": "Program Files 外の一時・ダウンロード領域から AnyDesk/TeamViewer が起動しました。"
+      "title": "AnyDesk または TeamViewer が起動しました",
+      "description": "AnyDesk または TeamViewer が起動しました。リモート操作ソフトであり、悪用されることがあります。"
     },
     "SV.C2.Rmm.RustDeskMeshAgent": {
-      "title": "RustDesk・MeshAgent 等の RMM エージェント起動",
-      "description": "RustDesk・MeshAgent・AnyViewer 等の遠隔管理エージェントが起動されました。"
+      "title": "RustDesk、MeshAgent などのソフトが起動しました",
+      "description": "RustDesk、MeshAgent、AnyViewer、Splashtop、Remote Utilities などのソフトが起動しました。リモート操作ソフトであり、悪用されることがあります。"
     },
     "SV.C2.Rmm.ScreenConnectAtera": {
-      "title": "ScreenConnect・Atera・SimpleHelp RMM クライアント起動",
-      "description": "ScreenConnect・Atera・SimpleHelp などの商用 RMM エージェント起動を検出しました。"
+      "title": "ScreenConnect、Atera、または SimpleHelp が起動しました",
+      "description": "ScreenConnect、Atera、または SimpleHelp が起動しました。リモート操作ソフトであり、悪用されることがあります。"
+    },
+    "SV.C2.Rmm.SilentInstall": {
+      "title": "リモート操作ソフトがサイレントまたはサービス用の指定で導入されました",
+      "description": "リモート操作ソフトのコマンドラインで、確認なしの導入、または常に動作するサービスの導入が指定されました。"
+    },
+    "SV.C2.Rmm.HiddenPackage": {
+      "title": "リモート操作ソフトがウィンドウを表示せずに導入または起動されました",
+      "description": "リモート操作ソフトに対して、サイレントの Windows インストーラーコマンドまたは非表示の PowerShell ウィンドウが使われました。"
+    },
+    "SV.C2.Rmm.PresetPassword": {
+      "title": "リモート操作ソフトに固定パスワードが設定されました",
+      "description": "リモート操作ソフトのコマンドラインで、以後の接続に使うパスワードが設定されました。"
+    },
+    "SV.C2.Rmm.PresetServer": {
+      "title": "リモート操作ソフトに固定のサーバーまたはアカウントが設定されました",
+      "description": "リモート操作ソフトのコマンドラインまたはファイル名に、接続先のサーバー、アカウント、設定がすでに含まれています。"
     },
     "SV.C2.Rmm.ChiselFrpSocks": {
       "title": "Chisel・FRP・Ligolo・Cloudflared リバーストンネル実行",
@@ -1947,6 +2173,30 @@
       "title": "非システムプロセスによる ControlTraceW / StopTraceW 実行",
       "description": "非システム呼び出し元が ETW トレースセッションの停止または変更を試みました。"
     },
+    "SV.Hook.AgentAccess.ProgramRead": {
+      "title": "プログラムが監視プロセスを参照",
+      "description": "プログラムが監視プロセスを開いたか、開こうとして拒否されました。停止・変更・制御の権限は得ていません。"
+    },
+    "SV.Hook.AgentAccess.ScriptRead": {
+      "title": "スクリプトまたはコマンドラインツールが監視プロセスを参照",
+      "description": "PowerShell やスクリプトホストなどのコマンドラインツールが監視プロセスを開いたか、開こうとして拒否されました。停止・変更・制御の権限は得ていません。"
+    },
+    "SV.Hook.AgentAccess.ProgramHandleCopyRight": {
+      "title": "プログラムが監視プロセスからハンドルを複製できる権限を取得",
+      "description": "プログラムが多数のプログラムを開く中で、監視プロセスからハンドルを複製できる権限を得ました。ハンドルは、プログラムが持つファイル、他のプログラム、デバイスへのアクセス権です。"
+    },
+    "SV.Hook.AgentAccess.ScriptHandleCopyRight": {
+      "title": "スクリプトまたはコマンドラインツールが監視プロセスからハンドルを複製できる権限を取得",
+      "description": "PowerShell やスクリプトホストなどのコマンドラインツールが多数のプログラムを開く中で、監視プロセスからハンドルを複製できる権限を得ました。ハンドルは、プログラムが持つファイル、他のプログラム、デバイスへのアクセス権です。"
+    },
+    "SV.Hook.AgentAccess.SystemRegistryScan": {
+      "title": "カウンターまたはサービスの一覧取得に監視サービスが含まれた",
+      "description": "プログラムがパフォーマンスカウンターやサービス一覧を読み取り、その中に監視サービスの項目が含まれていました。"
+    },
+    "SV.Hook.AgentAccess.MonitorSettingsRead": {
+      "title": "監視またはイベントトレース設定のレジストリ読み取り",
+      "description": "プログラムが監視サービスまたは Windows イベントトレースセッションの設定を読み取り専用で開きました。"
+    },
     "SV.Hook.Recovery.VssShadowDelete": {
       "title": "シャドウコピー削除 API 呼び出しを検出",
       "description": "VSS インターフェース経由のボリュームシャドウコピー削除要求を検出しました。"
@@ -1971,9 +2221,25 @@
       "title": "SAM・SECURITY レジストリハイブへの直接ハンドル取得",
       "description": "非システムプロセスが SAM・SECURITY・LSA Secrets キーへのハンドル取得を試みました。"
     },
+    "SV.Hook.Creds.SamKeyWithBackupPrivilege": {
+      "title": "プログラムがバックアップ権限を有効にし、SAM という名前のレジストリキーを開いた",
+      "description": "プログラムが 2 分以内にバックアップまたは復元の権限を有効にし、SAM という名前のレジストリキーを開きました。この 2 つを組み合わせると、保存されたローカルアカウントのパスワード情報をコピーできます。"
+    },
     "SV.Hook.Creds.SeDebugPrivilegeEnable": {
       "title": "NtAdjustPrivilegesToken による SeDebugPrivilege 等の有効化",
       "description": "非システムプロセスが自身のトークンで SeDebugPrivilege・SeLoadDriverPrivilege 等の特権を有効化しました。"
+    },
+    "SV.Hook.PrivEsc.DebugPrivilegeOnly": {
+      "title": "デバッグ権限だけを有効化",
+      "description": "管理者として動くプログラムが SeDebugPrivilege だけを有効にしました。他のユーザーのプロセスを開けるようになる権限です。"
+    },
+    "SV.Hook.PrivEsc.DebugPrivilegeMixed": {
+      "title": "デバッグ権限を一般的な権限と同時に有効化",
+      "description": "管理者として動くプログラムが 1 回の要求で SeDebugPrivilege と一般的な権限を有効にしました。ドライバー、バックアップ、OS を制御できる権限は含まれていません。"
+    },
+    "SV.Hook.PrivEsc.BackupPrivilege": {
+      "title": "バックアップまたは復元の権限を有効化",
+      "description": "管理者として動くプログラムが SeBackupPrivilege、SeRestorePrivilege、またはその両方を有効にしました。通常のアクセス確認を通さずにファイルを読み書きできる権限です。"
     },
     "SV.Hook.Creds.ChromiumAbeAttempt": {
       "title": "Chromium App-Bound Encryption（ABE）復号試行を検出",
@@ -1986,6 +2252,10 @@
     "SV.Hook.Creds.VaultEnumApi": {
       "title": "Windows 資格情報マネージャー・Vault の API 列挙",
       "description": "非ブラウザー・非システムプロセスが CredEnumerateW や VaultEnumerateItems 等で保存済み資格情報を列挙しました。"
+    },
+    "SV.Hook.Creds.SamKeyOpen": {
+      "title": "プログラムが SAM という名前のレジストリキーを開いた",
+      "description": "プログラムが SAM という名前のレジストリキーを開きました。Windows は同じ名前のキーにローカルアカウントの情報を保存しますが、キーを開くだけではパスワードは読み取られません。"
     },
     "SV.Hook.Creds.BrowserStoreOpenApi": {
       "title": "非所有プロセスが NtCreateFile でブラウザー認証情報 DB を参照",
@@ -2044,12 +2314,20 @@
       "description": "非システムプロセスが他プロセスへ NtDebugActiveProcess でデバッガー接続を試みました。"
     },
     "SV.Hook.PrivEsc.TokenImpersonation": {
-      "title": "トークン偽装・複製 API の呼び出し",
-      "description": "非システムプロセスが ImpersonateLoggedOnUser・SetThreadToken・DuplicateTokenEx で別権限の偽装を行いました。"
+      "title": "プログラムが別のアクセストークンで一部の処理を実行",
+      "description": "プログラムが自身のスレッドにアクセストークンを適用し、その処理をトークンの権限で実行しました。"
+    },
+    "SV.Hook.PrivEsc.TokenDuplicatePrimary": {
+      "title": "他のプログラムを起動できるアクセストークンを複製",
+      "description": "プログラムが、同じ権限で別のプログラムを起動するために必要な種類のアクセストークンを複製しました。"
     },
     "SV.Hook.PrivEsc.NamedPipeImpersonate": {
-      "title": "名前付きパイプクライアントのトークン偽装",
-      "description": "Potato 系権限昇格の核心手法である ImpersonateNamedPipeClient が非システムプロセスから呼ばれました。"
+      "title": "プログラムが名前付きパイプの接続相手になりすました",
+      "description": "プログラムが、自身の名前付きパイプに接続してきた相手の権限を借用しました。権限昇格ツールは Windows サービスを接続させ、SYSTEM として動作します。"
+    },
+    "SV.Hook.PrivEsc.OtherProcessToken": {
+      "title": "プログラムが別のプロセスのアクセストークンを使用",
+      "description": "プログラムが別のプロセスのアクセストークンを複製できる形で開き、その後、異なるトークンで自身の処理の一部を実行しました。"
     },
     "SV.Hook.PrivEsc.CreateProcessAsUser": {
       "title": "別トークンでのプロセス起動 API",
@@ -2084,8 +2362,8 @@
       "description": "侵害後ツールや SMB ビーコンに特徴的な名前付きパイプの作成・接続を検出しました。"
     },
     "SV.Hook.Service.ComElevatedMoniker": {
-      "title": "昇格 COM モニカーまたは高リスク DCOM CLSID の起動",
-      "description": "非システムプロセスが CoGetObject や CoCreateInstanceEx で昇格用 COM オブジェクトを起動しました。"
+      "title": "COM オブジェクトを使った管理者権限の取得または別のコンピューターでの実行",
+      "description": "プログラムが、昇格された COM オブジェクト、ユーザーアカウント制御の確認を省略できることで知られる COM オブジェクト、または別のコンピューター上の COM オブジェクトを要求しました。現在のユーザーとしてデスクトップシェル経由で開く操作は報告しません。"
     },
     "SV.Hook.Service.InProcessWmiExec": {
       "title": "WbemExecMethod によるプロセス内 WMI メソッド実行",
@@ -2332,8 +2610,8 @@
       "description": "シャドウコピーや復旧設定を無効化した後 5 分以内にユーザーフォルダーへ身代金メモを作成しました。"
     },
     "SV.Chain.Ransomware.StopServiceThenEncrypt": {
-      "title": "バックアップ・DB サービス停止後の文書改変",
-      "description": "バックアップや DB サービスを停止した後 3 分以内にユーザー文書の拡張子改変が発生しました。"
+      "title": "バックアップ・DB サービスの停止・無効化後の文書改変",
+      "description": "SQL、バックアップ、VSS のサービスを停止、無効化、または削除した後、3 分以内にユーザー文書が変更または名前変更されました。"
     },
     "SV.Chain.Ransomware.CryptoApiThenDocDelete": {
       "title": "暗号化 API 後のユーザー文書 5 件以上の削除",
@@ -2414,8 +2692,8 @@
       "description": "Office や PDF 閲覧アプリがリモート URL を指定した mshta・certutil・curl・PowerShell を起動しました。"
     },
     "SV.Chain.Dropper.ObfuscatedPsDownloadDrop": {
-      "title": "難読化 PowerShell による外部取得・実行体配置",
-      "description": "エンコード/非表示 PowerShell が外部接続後に一時領域へ実行ファイルを出力しました。"
+      "title": "エンコードまたはメモリ内実行の PowerShell がインターネットに接続しプログラムを書き込み",
+      "description": "PowerShell がエンコードされたコマンドを実行するか、ダウンロードしたコードを直接実行し、インターネットに接続してユーザーフォルダーにプログラムまたはスクリプトを書き込みました。"
     },
     "SV.Chain.Dropper.LnkRemovableWmiWorm": {
       "title": "リムーバブル媒体 LNK 起因の WMI・永続化チェーン",
@@ -2437,6 +2715,10 @@
       "title": "PowerShell による一時実行体の配置と起動",
       "description": "PowerShell が Temp/AppData に実行ファイルを書き込み 5 分以内に起動しました。"
     },
+    "SV.Chain.Dropper.PowerShellDownloadsProgram": {
+      "title": "PowerShell がインターネットに接続してプログラムを書き込み",
+      "description": "PowerShell が非表示ウィンドウ、スクリプト制限の解除、またはダウンロードコマンド付きで動作し、インターネットに接続してユーザーフォルダーにプログラムまたはスクリプトを書き込みました。Web インストーラーでも行われることがあります。"
+    },
     "SV.Chain.Dropper.ArchiveChildTempScript": {
       "title": "書庫参照スクリプトホストの子シェルが一時スクリプト出力",
       "description": "書庫を参照したスクリプトホストの子シェルが 2 分以内に一時スクリプトを書き込みました。"
@@ -2456,6 +2738,50 @@
     "SV.Chain.Dropper.DllDropAndRundll32": {
       "title": "ユーザー領域への DLL 配置と rundll32・regsvr32 実行",
       "description": "一時領域へ DLL を配置した 2 分以内に rundll32.exe または regsvr32.exe で実行されました。"
+    },
+    "SV.Chain.Persist.RunKeyUserScript": {
+      "title": "Run キーがユーザーの書き込めるフォルダーのスクリプトを起動",
+      "description": "Run または RunOnce のレジストリ値に、Temp、AppData、Public、ProgramData、Downloads 内のスクリプトファイルが設定されました。サインイン時に Windows が起動します。"
+    },
+    "SV.Chain.Persist.RunKeyScriptHost": {
+      "title": "Run キーがスクリプトホスト経由でユーザーの書き込めるフォルダーのスクリプトを起動",
+      "description": "Run または RunOnce のレジストリ値に、Temp、AppData、Public、ProgramData、Downloads 内のスクリプトを開くコマンドシェル、PowerShell、またはその他のスクリプトホストが設定されました。"
+    },
+    "SV.Chain.Persist.RunKeyToolScript": {
+      "title": "Run キーが Node.js スクリプトまたはパッケージマネージャーのコマンドを起動",
+      "description": "Run または RunOnce のレジストリ値に、Node.js が実行するスクリプト、または Chocolatey や Scoop が ProgramData に置いた起動ファイルが設定されました。"
+    },
+    "SV.Chain.Persist.StartupScriptCreated": {
+      "title": "Windows のスタートアップフォルダーにスクリプトを作成",
+      "description": "プログラムが、特定のユーザーまたは全ユーザーのスタートアップフォルダーにスクリプトを作成しました。サインイン時に、Windows はこのフォルダー内のすべてのファイルを開きます。"
+    },
+    "SV.Chain.Persist.StartupScriptWritten": {
+      "title": "Windows のスタートアップフォルダーのスクリプトに書き込み",
+      "description": "プログラムが、特定のユーザーまたは全ユーザーのスタートアップフォルダーにあるスクリプトに書き込みました。サインイン時に、Windows はこのフォルダー内のすべてのファイルを開きます。"
+    },
+    "SV.Chain.Persist.StartupScriptRenamed": {
+      "title": "スクリプトを Windows のスタートアップフォルダーに移動",
+      "description": "プログラムが、特定のユーザーまたは全ユーザーのスタートアップフォルダーにスクリプトを移動したか、そこにあるファイルをスクリプトの名前に変えました。サインイン時に、Windows はこのフォルダー内のすべてのファイルを開きます。"
+    },
+    "SV.Chain.Persist.RunKeyTempProgram": {
+      "title": "Run キーが Temp フォルダーのプログラムを起動",
+      "description": "Run のレジストリ値に Temp フォルダー内のプログラムまたはライブラリが設定されました。通常のアプリはプログラムをそこに置きません。"
+    },
+    "SV.Chain.Persist.RunKeyWindowsName": {
+      "title": "Run キーが Windows プログラムと同名のプログラムを起動",
+      "description": "Run または RunOnce のレジストリ値に、svchost.exe など Windows プログラムと同じ名前で、ユーザーフォルダーや一時フォルダーにあるファイルが設定されました。"
+    },
+    "SV.Chain.Persist.RunKeyHiddenCommand": {
+      "title": "Run キーが隠されたエンコード済みコマンドまたは Web のスクリプトを起動",
+      "description": "Run または RunOnce のレジストリ値に、エンコード済みコマンドを使う非表示ウィンドウ、またはインラインスクリプトや Web アドレスを指定した mshta が設定されました。"
+    },
+    "SV.Chain.Persist.AdminAccountCreated": {
+      "title": "1 つのプログラムがアカウントを作成し、管理者またはリモートデスクトップのアクセス権を付与",
+      "description": "同じプログラムまたはスクリプトが net コマンドを使ってアカウントを作成し、アカウントを Administrators または Remote Desktop Users に追加しました。"
+    },
+    "SV.Chain.Persist.AdminAccountPowerShell": {
+      "title": "1 つの PowerShell コマンドが管理者またはリモートデスクトップのアクセス権を持つアカウントを作成",
+      "description": "1 つの PowerShell コマンドがローカルアカウントを作成し、アカウントを Administrators または Remote Desktop Users に追加します。"
     },
     "SV.Chain.PrivEsc.MsSettingsFodhelper": {
       "title": "ms-settings 乗っ取り後の fodhelper 等自動昇格バイパス",

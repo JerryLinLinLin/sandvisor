@@ -701,7 +701,8 @@ internal sealed partial class SandboxTelemetryCoordinator : IDisposable
                 && _runtime.TryGetRunningSession(session.SandboxId, out ActiveSandboxSession? active)
                 && ReferenceEquals(active, session);
 
-            if (!IsSessionStillActive())
+            // A sandbox about to hibernate keeps its events and delivers them after the resume.
+            if (!IsSessionStillActive() || session.State == SandboxInstanceState.Draining)
             {
                 return;
             }

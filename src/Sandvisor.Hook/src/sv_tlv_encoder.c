@@ -266,6 +266,10 @@ __declspec(noinline) _Use_decl_annotations_ bool SvTlvAddUnicodeString(
     b->flags |= (uint16_t)kSvEventFlagBadPointerRecovered;
     return false;
   }
+  // The reader of the record stops at a NUL, but Windows uses the whole name.
+  for (size_t i = 0u; i < wide_chars && !trunc; ++i) {
+    trunc = wide_tmp[i] == 0u;
+  }
   if (trunc) {
     b->flags |= (uint16_t)kSvEventFlagTruncated;
   }

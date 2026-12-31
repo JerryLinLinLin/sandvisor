@@ -1217,10 +1217,12 @@ internal static unsafe partial class GuestSystemNative
             inheritHandle: false,
             (uint)processId);
 
-        if (handle.IsInvalid)
-        {
-            return null;
-        }
+        return handle.IsInvalid ? null : TryGetProcessCreationTimeUtc(handle);
+    }
+
+    internal static DateTimeOffset? TryGetProcessCreationTimeUtc(SafeKernelHandle handle)
+    {
+        ArgumentNullException.ThrowIfNull(handle);
 
         if (!GetProcessTimes(handle, out NativeFileTime creationTime, out _, out _, out _))
         {

@@ -384,7 +384,10 @@ public sealed partial class KernelTelemetryCollector
         }
 
         string normalized = NormalizeDevicePath(cleaned).Replace('/', '\\');
-        if (normalized.Length >= 2 && char.IsAsciiLetter(normalized[0]) && normalized[1] == ':')
+        if (normalized.Length >= 2
+            && char.IsAsciiLetter(normalized[0])
+            && normalized[1] == ':'
+            && !HasNameEndingInDotOrSpace(normalized))
         {
             try
             {
@@ -405,6 +408,24 @@ public sealed partial class KernelTelemetryCollector
         }
 
         return normalized;
+    }
+
+    /// <summary>
+    /// Whether a folder or file name in the path ends in a dot or a space. Path functions drop those, but they are
+    /// part of the name: any user can create <c>C:\Windows.\System32</c>, which must not be taken for the real one.
+    /// </summary>
+    private static bool HasNameEndingInDotOrSpace(ReadOnlySpan<char> path)
+    {
+        foreach (Range range in path.SplitAny('\\', '/'))
+        {
+            ReadOnlySpan<char> name = path[range];
+            if (!name.IsEmpty && name[^1] is '.' or ' ' && name is not ("." or ".."))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool IsDirectoryWatchPath(string rawTrimmed, string normalizedPath)

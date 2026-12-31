@@ -44,9 +44,11 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
 
     internal bool Partial => HasGap || _missing;
 
-    internal bool HasGap { get; private set; }
+    internal bool HasGap => GapCauses != OpenGapCauses.None;
 
-    internal void ClearBatchGap() => HasGap = false;
+    internal OpenGapCauses GapCauses { get; private set; }
+
+    internal void ClearBatchGap() => GapCauses = OpenGapCauses.None;
 
     internal int SearchSteps => ProcessAssignment.MaxSearchSteps - Math.Max(0, _budget);
 
@@ -119,9 +121,9 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
         }
     }
 
-    internal void Gap()
+    internal void Gap(OpenGapCauses causes)
     {
-        HasGap = true;
+        GapCauses |= causes;
         _domains.Clear();
         _writers.Clear();
         _windows.Clear();
@@ -196,7 +198,7 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
             Expire(queue, earliest);
             if (queue.Count == MaxCandidates)
             {
-                HasGap = true;
+                GapCauses |= OpenGapCauses.ActivityLimit;
                 Release(queue[0]);
                 queue.RemoveAt(0);
                 _entries--;
@@ -220,7 +222,7 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
 
             if (_entries >= MaxEntries)
             {
-                HasGap = true;
+                GapCauses |= OpenGapCauses.ActivityLimit;
                 continue;
             }
 
@@ -310,11 +312,16 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
     {
         if (lineage.Starts.TryGetValue(row.Key, out ProcessLifetime known))
         {
-            if (known.Pid != row.Pid
-                || row.Ticks < known.Started - MaxBoundedClockSkewTicks
+            if (known.Pid != row.Pid)
+            {
+                GapCauses |= OpenGapCauses.ProcessIdentity;
+                return false;
+            }
+
+            if (row.Ticks < known.Started - MaxBoundedClockSkewTicks
                 || row.Ticks > known.Exited + MaxBoundedClockSkewTicks)
             {
-                HasGap = true;
+                GapCauses |= OpenGapCauses.ProcessLifetime;
                 return false;
             }
         }
@@ -326,7 +333,11 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
     {
         if (_budget <= 0 || domains.Any(static domain => domain is null))
         {
-            HasGap |= _budget <= 0;
+            if (_budget <= 0)
+            {
+                GapCauses |= OpenGapCauses.SearchLimit;
+            }
+
             return null;
         }
 
@@ -364,7 +375,7 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
             Row candidate = choices[j];
             if (--_budget < 0)
             {
-                HasGap = true;
+                GapCauses |= OpenGapCauses.SearchLimit;
                 return false;
             }
 
@@ -453,6 +464,7 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
                     || !lineage.Starts.TryGetValue(forward ? y.Key : x.Key, out ProcessLifetime child))
                 {
                     _missing = true;
+                    lineage.NoteUnknownLink(forward ? y.Key : x.Key);
                     return false;
                 }
 
@@ -465,8 +477,17 @@ internal sealed class OpenActivityState(OpenSequenceState lineage)
                     32,
                     out bool truncated,
                     edge.Distance);
-                HasGap |= truncated || _budget < 0;
-                _missing |= !related.HasValue;
+                if (truncated || _budget < 0)
+                {
+                    GapCauses |= OpenGapCauses.SearchLimit;
+                }
+
+                if (!related.HasValue)
+                {
+                    _missing = true;
+                    lineage.NoteUnknownLink(child.Key);
+                }
+
                 if (related != true)
                 {
                     return false;

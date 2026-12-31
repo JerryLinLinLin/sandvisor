@@ -45,10 +45,20 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         ulong ProcessStartKey,
         long ExitedTimestamp);
 
+    private readonly record struct EndedProcess(ulong ProcessStartKey, string? Name, long EndedTimestamp);
+
     private readonly record struct ServiceClientAttribution(
         int ClientProcessId,
         ulong ClientProcessStartKey,
-        long Timestamp);
+        long Timestamp,
+        ServiceStartRequest FirstRequest);
+
+    // What was known when a tracked process first touched a service. A service host that is older than this
+    // cannot have been created for the request.
+    private readonly record struct ServiceStartRequest(
+        DateTimeOffset? RequestedAtUtc,
+        ulong RequesterStartKey,
+        ulong NewestProcessStartKey);
 
     private readonly record struct ScheduledTaskAttribution(
         int CreatorProcessId,
@@ -84,7 +94,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         long RegistryDropped,
         long NetworkDropped,
         long ApiDropped,
-        long SignalDropped);
+        long SignalDropped,
+        long ApiShed);
 
     private readonly record struct FileActionThrottleKey(
         int Pid,
@@ -204,6 +215,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private static readonly TimeSpan s_etwPruneRateLimit = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan s_remoteThreadChildSuppressionWindow = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_breakawayAttributionWindow = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan s_serviceRequestClockTolerance = TimeSpan.FromSeconds(1);
 
     private readonly string _sessionName;
     private readonly string _sysProcSessionName;
@@ -211,7 +223,6 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly string _watchdogSessionName;
     private readonly bool _enableEtwSession;
     private readonly int _currentProcessId;
-    private readonly string? _currentProcessFileName;
     private readonly ILogger<KernelTelemetryCollector>? _logger;
     private readonly Lock _stateLock = new();
     private readonly Lock _etwLifecycleLock = new();
@@ -227,6 +238,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly HashSet<int> _recentlyExitedHeadlessExecPids = [];
     private readonly Dictionary<int, ExitedTrackedParent> _recentlyExitedTrackedPids = [];
     private readonly Dictionary<ulong, long> _recentlyExitedStartKeys = [];
+
+    // Tracked processes that ended a moment ago, by process ID. Read without a lock for every file event.
+    private readonly ConcurrentDictionary<int, EndedProcess> _endedProcesses = new();
     private readonly HashSet<int> _stoppedPids = [];
     private readonly Queue<int> _stoppedPidOrder = new();
     private readonly HashSet<int> _explorerPids = [];
@@ -235,6 +249,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly Queue<int> _knownParentInsertionOrder = new();
     private readonly Dictionary<int, UntrackedProcessSnapshot> _knownUntrackedMetadata = [];
     private readonly Dictionary<int, long> _processStartTimestamps = [];
+    private ulong _newestProcessStartKey;
     private readonly Dictionary<string, int> _trackedPackageRefCounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ServiceClientAttribution> _trackedServiceClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ScheduledTaskAttribution> _trackedScheduledTasks = new(StringComparer.OrdinalIgnoreCase);
@@ -250,8 +265,12 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private readonly List<PendingPackageActivation> _pendingPackageActivations = [];
     private readonly ConcurrentDictionary<int, byte> _trackedPidSet = new();
     private readonly ConcurrentDictionary<int, long> _excludedInfraPids = new();
-    private readonly ConcurrentDictionary<string, byte> _excludedInfraProcessNames = new(StringComparer.OrdinalIgnoreCase);
+
+    // Sandvisor's own processes: file name, and the paths it may run from. No path means any folder.
+    private readonly ConcurrentDictionary<string, string[]> _excludedInfraProcessNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, string?> _processNameCache = new();
+    private readonly ApiEventShedPolicy.KnownProcesses _apiShedProcesses;
+    private readonly ProcessListingSampler _processListings = new();
     private readonly ConcurrentDictionary<string, string> _dnsCache = new(StringComparer.OrdinalIgnoreCase);
     private int _excludedInfraPidCount;
 
@@ -312,10 +331,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         _watchdogSessionName = string.Concat(sessionName, "_Watchdog");
         _enableEtwSession = enableEtwSession;
         _currentProcessId = Environment.ProcessId;
+        _apiShedProcesses = new ApiEventShedPolicy.KnownProcesses(_processNameCache, IsExcludedProcessId);
         string? processPath = Environment.ProcessPath;
-        _currentProcessFileName = string.IsNullOrWhiteSpace(processPath)
-            ? null
-            : Path.GetFileName(processPath);
         string? processDir = string.IsNullOrWhiteSpace(processPath)
             ? null
             : Path.GetDirectoryName(processPath);
@@ -324,10 +341,9 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             SetAgentDirectory(processDir);
         }
 
-        if (!string.IsNullOrWhiteSpace(_currentProcessFileName))
-        {
-            _excludedInfraProcessNames[_currentProcessFileName] = 0;
-        }
+        // Windows may know the agent by another form of the same path than the one it was started with.
+        AddExcludedInfraProcessName(processPath);
+        AddExcludedInfraProcessName(TryQueryLiveProcessImagePath(_currentProcessId));
     }
 
     public bool IsEtwSessionActive => Volatile.Read(ref _etwActive) != 0;
@@ -376,7 +392,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 if (_activeInstanceKeyByPid.TryGetValue(pid, out ulong instKey)
                     && _processesByInstanceKey.TryGetValue(instKey, out TelemetryProcessRecord? rec))
                 {
-                    if (!rec.IsAlive || IsNoisyOrInfraProcess(rec.ImageName))
+                    if (!rec.IsAlive || IsNoisyOrInfraProcess(rec.ImageName, rec.ImagePath))
                     {
                         continue;
                     }
@@ -962,11 +978,15 @@ public sealed partial class KernelTelemetryCollector : IDisposable
 
     public void Dispose()
     {
+        // Before the flag goes up, because no signal is recorded afterwards.
+        FlushHeldAgentOpens();
+
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
+        DisposeHeldAgentOpenTimer();
         Volatile.Write(ref _telemetryEnabled, 0);
 
         lock (_etwLifecycleLock)
@@ -1065,39 +1085,32 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             return;
         }
 
-        string fileName = Path.GetFileName(processNameOrPath.Trim().Trim('"'));
-        if (!string.IsNullOrWhiteSpace(fileName))
-        {
-            _excludedInfraProcessNames[fileName] = 0;
-        }
-    }
-
-    public void RemoveExcludedInfraProcessName(string? processNameOrPath)
-    {
-        if (string.IsNullOrWhiteSpace(processNameOrPath))
+        string candidate = processNameOrPath.Trim().Trim('"');
+        string fileName = Path.GetFileName(candidate);
+        if (string.IsNullOrWhiteSpace(fileName))
         {
             return;
         }
 
-        string fileName = Path.GetFileName(processNameOrPath.Trim().Trim('"'));
-        if (!string.IsNullOrWhiteSpace(fileName))
-        {
-            _ = _excludedInfraProcessNames.TryRemove(fileName, out _);
-        }
+        string[] paths = HasFolder(candidate) && TryNormalizeImagePath(candidate, out string fullPath) ? [fullPath] : [];
+        _ = _excludedInfraProcessNames.AddOrUpdate(
+            fileName,
+            paths,
+            (_, known) => known.Length == 0 || paths.Length == 0
+                ? []
+                : known.Contains(paths[0], StringComparer.OrdinalIgnoreCase) ? known : [.. known, .. paths]);
     }
 
-    internal bool IsExcludedInfraProcessName(string? fileName)
-    {
-        if (string.IsNullOrWhiteSpace(fileName))
-        {
-            return false;
-        }
-
-        string trimmed = fileName.Trim();
-        return (!string.IsNullOrWhiteSpace(_currentProcessFileName)
-                && string.Equals(trimmed, _currentProcessFileName, StringComparison.OrdinalIgnoreCase))
-            || _excludedInfraProcessNames.ContainsKey(trimmed);
-    }
+    /// <summary>
+    /// Whether this is one of Sandvisor's own processes. A program that only copies the name is not.
+    /// </summary>
+    internal bool IsExcludedInfraProcessName(string? fileName, string? imagePath = null) =>
+        !string.IsNullOrWhiteSpace(fileName)
+        && _excludedInfraProcessNames.TryGetValue(fileName.Trim(), out string[]? paths)
+        && (paths.Length == 0
+            || !HasFolder(imagePath)
+            || (TryNormalizeImagePath(imagePath, out string fullPath)
+                && paths.Contains(fullPath, StringComparer.OrdinalIgnoreCase)));
 
     internal bool IsExcludedProcessId(int processId)
     {
@@ -1211,11 +1224,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
         bool coalesce = false,
         ulong headerStartKey = 0)
     {
-        if (!IsTelemetryEnabled
-            || processId <= 0
-            || IsExcludedProcessId(processId)
-            || !_trackedPidSet.ContainsKey(processId)
-            || string.IsNullOrWhiteSpace(rawPath))
+        if (!IsTelemetryEnabled || !MayBeTrackedFileSource(processId) || string.IsNullOrWhiteSpace(rawPath))
         {
             return;
         }
@@ -1248,19 +1257,32 @@ public sealed partial class KernelTelemetryCollector : IDisposable
             && char.IsAsciiLetter(normalizedPath[0])
             && normalizedPath[1] == ':';
 
-        string? processName = ResolveProcessName(processId);
+        string? processName = IsTrackedFileSource(processId, headerStartKey)
+            ? ResolveFileSourceName(processId, headerStartKey)
+            : null;
         DateTimeOffset timestamp = timestampUtc ?? DateTimeOffset.UtcNow;
 
         int pending = 0;
         lock (_stateLock)
         {
-            if (!TryResolveEventStartKeyLocked(processId, headerStartKey, out ulong processStartKey))
+            ulong processStartKey = headerStartKey;
+            if (!TryFindEndedProcess(processId, headerStartKey, out EndedProcess ended)
+                && (!_trackedPidSet.ContainsKey(processId)
+                    || !TryResolveEventStartKeyLocked(processId, headerStartKey, out processStartKey)))
             {
+                // Start keys only grow. A higher one is a later process with the same ID, which is not tracked.
+                // Anything else may be a change made by a tracked process that is known no longer.
+                if (!isRead
+                    && ended.EndedTimestamp != 0L
+                    && (headerStartKey == 0ul || ended.ProcessStartKey == 0ul || headerStartKey < ended.ProcessStartKey))
+                {
+                    _fileMutationDroppedTotal++;
+                }
+
                 return;
             }
 
-            if (coalesce && !ShouldEmitFileActionLocked(
-                new FileActionThrottleKey(processId, processStartKey, action, normalizedPath, sizeBytes > 0),
+            if (coalesce && !ShouldEmitFileActionLocked(                new FileActionThrottleKey(processId, processStartKey, action, normalizedPath, sizeBytes > 0),
                 timestamp.UtcTicks))
             {
                 return;
@@ -1362,7 +1384,7 @@ public sealed partial class KernelTelemetryCollector : IDisposable
                 && (string.Equals(action, "CreateKey", StringComparison.Ordinal)
                     || string.Equals(action, "SetValue", StringComparison.Ordinal)))
             {
-                TryRecordBreakawayRegistryTouchLocked(processId, normalizedKey);
+                TryRecordBreakawayRegistryTouchLocked(processId, normalizedKey, timestamp);
             }
 
             long seq = ++_sequence;

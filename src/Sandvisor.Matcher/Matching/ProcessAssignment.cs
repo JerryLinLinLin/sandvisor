@@ -153,6 +153,13 @@ internal sealed class ProcessAssignment
         return witness.ToArray();
     }
 
+    /// <summary>
+    /// Whether a process that starts now could still complete a match with this one. Broad conditions are
+    /// written for the parent end of a link, so holding only that end does not count.
+    /// </summary>
+    internal bool AwaitsPartner(ulong key, long started, long now) =>
+        now - started <= _spanTicks && Array.Exists(_edges, link => _domains[link.Child].Contains(key));
+
     internal int RemoveActor(ulong key)
     {
         int removed = 0;
@@ -177,7 +184,7 @@ internal sealed class ProcessAssignment
         ref int budget)
     {
         int node = order[0];
-        foreach (ulong key in _domains[node])
+        foreach (ulong key in Candidates(starts, witness, node, ref budget))
         {
             if (--budget < 0)
             {
@@ -208,6 +215,67 @@ internal sealed class ProcessAssignment
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Only the ancestors of a chosen child can be its parent. They are far fewer than all processes that
+    /// meet a broad parent condition.
+    /// </summary>
+    private SortedSet<ulong> Candidates(
+        Dictionary<ulong, ProcessLifetime> starts,
+        ReadOnlySpan<ulong> witness,
+        int node,
+        ref int budget)
+    {
+        foreach (GraphEdge link in _edges)
+        {
+            if (link.Parent == node && witness[link.Child] != 0)
+            {
+                return Ancestors(starts, starts[witness[link.Child]], node, link, ref budget);
+            }
+        }
+
+        return _domains[node];
+    }
+
+    private SortedSet<ulong> Ancestors(
+        Dictionary<ulong, ProcessLifetime> starts,
+        ProcessLifetime child,
+        int node,
+        GraphEdge link,
+        ref int budget)
+    {
+        var ancestors = new SortedSet<ulong>();
+        ProcessLifetime current = child;
+        int limit = link.Transitive ? link.Distance ?? MaxParentLinks : 1;
+        for (int hop = 0; hop < limit; hop++)
+        {
+            if (current.ParentPid == 0 && current.ParentKey == 0)
+            {
+                return ancestors;
+            }
+
+            if (--budget < 0 || !ProcessLineage.TryGetParent(current, starts, out ProcessLifetime parent))
+            {
+                MissingLink = true;
+                return ancestors;
+            }
+
+            if (_domains[node].Contains(parent.Key))
+            {
+                ancestors.Add(parent.Key);
+            }
+
+            current = parent;
+        }
+
+        if (link is { Transitive: true, Distance: null } && current.ParentKey != 0)
+        {
+            Truncated = true;
+            MissingLink = true;
+        }
+
+        return ancestors;
     }
 
     private bool LinksMatch(

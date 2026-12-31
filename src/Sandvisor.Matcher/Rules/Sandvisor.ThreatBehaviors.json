@@ -909,8 +909,8 @@
     },
     {
       "id": "SV.Ransomware.Rename.StopBackupDbService",
-      "title": "Database, backup, or shadow-copy service forcibly stopped",
-      "description": "Net.exe, sc.exe, or taskkill stopped SQL, Exchange, Veeam, VSS, or backup services to unlock files for encryption.",
+      "title": "Database, backup, or shadow-copy service stopped, disabled, or deleted",
+      "description": "Net.exe, sc.exe, taskkill, or PowerShell stopped, disabled, or deleted SQL, Exchange, Veeam, VSS, or backup services, which unlocks files for encryption.",
       "group": "SV.Ransomware.Rename.Evasion",
       "groupTitle": "Ransomware extension renaming, evasion, and service stopping",
       "severity": "suspicious",
@@ -939,39 +939,83 @@
       "maliciousContext": "Detects known ransomware file extensions, .bak/.tmp rename evasion, password-encrypted archive deletion, ransom wallpaper changes, and database/backup service termination.",
       "event": "process.start",
       "where": {
-        "all": [
+        "any": [
           {
-            "field": "process",
-            "op": "equals",
-            "value": [
-              "net.exe",
-              "net1.exe",
-              "sc.exe",
-              "taskkill.exe"
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "value": [
+                  "net.exe",
+                  "net1.exe",
+                  "sc.exe",
+                  "taskkill.exe"
+                ]
+              },
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": [
+                  "delete",
+                  "stop",
+                  "/im"
+                ]
+              },
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": [
+                  "backup",
+                  "msexchange",
+                  "mssql",
+                  "mysql",
+                  "oracle",
+                  "sqlserver",
+                  "veeam",
+                  "vss",
+                  "wbengine"
+                ]
+              }
             ]
           },
           {
-            "field": "commandLine",
-            "op": "contains",
-            "value": [
-              "delete",
-              "stop",
-              "/im"
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "value": "sc.exe"
+              },
+              {
+                "field": "commandLine",
+                "op": "regex",
+                "value": "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+\\\\\\\\\\S+)?\\s+\"?config\"?\\s+(?:\"[^\"]*|\\S*)(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine).*\\s\"?start=\"?\\s*\"?disabled\\b"
+              }
             ]
           },
           {
-            "field": "commandLine",
-            "op": "contains",
-            "value": [
-              "backup",
-              "msexchange",
-              "mssql",
-              "mysql",
-              "oracle",
-              "sqlserver",
-              "veeam",
-              "vss",
-              "wbengine"
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "value": [
+                  "powershell.exe",
+                  "pwsh.exe"
+                ]
+              },
+              {
+                "field": "commandLine",
+                "op": "regex",
+                "value": [
+                  "\\b(?:stop-service|spsv)\\b[^;|}&\\r\\n]*[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)",
+                  "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)[^;\\r\\n]*\\|\\s*(?:stop-service|spsv)\\b",
+                  "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)[^;\\r\\n]*[|{][^;\\r\\n]*\\b(?:stop-service|spsv)\\b(?:\\s+-\\w+(?:[\\s:]+\\w+)?)*\\s(?:[\"'(]|-n\\w*:)?\\$",
+                  "\\bset-service\\b[^;|}&\\r\\n]*[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b",
+                  "\\bset-service\\b[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b[^;|}&\\r\\n]*[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)",
+                  "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)[^;\\r\\n]*\\|\\s*set-service\\b[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b",
+                  "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)[^;\\r\\n]*[|{][^;\\r\\n]*\\bset-service\\b(?:\\s+-\\w+(?:[\\s:]+\\w+)?)*\\s(?:[\"'(]|-n\\w*:)?\\$[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b",
+                  "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:backup|msexchange|mssql|mysql|oracle|sqlserver|veeam|vss|wbengine)[^;\\r\\n]*[|{][^;\\r\\n]*\\bset-service\\b[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b(?:\\s+-\\w+(?:[\\s:]+\\w+)?)*\\s(?:[\"'(]|-n\\w*:)?\\$"
+                ]
+              }
             ]
           }
         ]
@@ -1667,6 +1711,96 @@
       }
     },
     {
+      "id": "SV.Creds.Lsass.EtwReadDenied",
+      "title": "Windows recorded a refused attempt to open LSASS memory",
+      "description": "The Windows kernel recorded a program asking to read the memory of LSASS, the process that holds sign-in secrets. The request was refused.",
+      "group": "SV.Creds.Lsass.Dump",
+      "groupTitle": "LSASS memory dump and SAM/NTDS hive extraction",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1003.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 50,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.etw_lsass_read_denied"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Ordinary workstation software never writes to SAM hives, opens LSASS with memory-read rights, or runs procdump/comsvcs/reg save on credential stores.",
+      "maliciousContext": "High-severity credential dumping indicators targeting LSASS process memory, SAM/SYSTEM/SECURITY hives, or Active Directory NTDS databases.",
+      "event": "process.access",
+      "where": {
+        "targetProcess": "lsass.exe",
+        "tag": "lsass_read_denied"
+      },
+      "except": {
+        "process": [
+          "csrss.exe",
+          "lsass.exe",
+          "msmpeng.exe",
+          "services.exe",
+          "smss.exe",
+          "svchost.exe",
+          "taskmgr.exe",
+          "werfault.exe",
+          "wininit.exe",
+          "wmiprvse.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Creds.Lsass.HookReadDenied",
+      "title": "Program tried to open LSASS memory and was refused",
+      "description": "A program asked to read the memory of LSASS, the process that holds sign-in secrets. Windows refused, but only a password stealer or a debugging tool asks for this.",
+      "group": "SV.Creds.Lsass.Dump",
+      "groupTitle": "LSASS memory dump and SAM/NTDS hive extraction",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1003.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 50,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.lsass_read_denied"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Ordinary workstation software never writes to SAM hives, opens LSASS with memory-read rights, or runs procdump/comsvcs/reg save on credential stores.",
+      "maliciousContext": "High-severity credential dumping indicators targeting LSASS process memory, SAM/SYSTEM/SECURITY hives, or Active Directory NTDS databases.",
+      "event": "api.call",
+      "where": {
+        "api": "NtOpenProcess",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "lsass_read_denied"
+      }
+    },
+    {
       "id": "SV.Creds.Lsass.ProcdumpCmd",
       "title": "ProcDump or TaskMgr invoked to dump LSASS memory",
       "description": "ProcDump or similar dumper started with command-line flags targeting lsass.",
@@ -1875,6 +2009,96 @@
           "?:\\Windows\\System32\\config\\RegBack\\SECURITY",
           "?:\\Windows\\System32\\config\\SAM",
           "?:\\Windows\\System32\\config\\SECURITY"
+        ]
+      }
+    },
+    {
+      "id": "SV.Creds.Lsass.ListedByHook",
+      "title": "Program listed all processes and was refused access to LSASS",
+      "description": "A program opened many processes for reading within a few seconds. LSASS was one of them, and Windows refused it.",
+      "group": "SV.Creds.Lsass.ProcessList",
+      "groupTitle": "LSASS opened while listing all processes",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1057"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.lsass_in_process_list"
+        }
+      ],
+      "baseWeight": 6.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Task managers, monitoring tools, and scripts that list running processes open every process for reading, and Windows refuses that for LSASS.",
+      "maliciousContext": "An attacker can open many other processes first to hide an attempt on LSASS, so this stays visible as a small finding.",
+      "event": "api.call",
+      "where": {
+        "api": "NtOpenProcess",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "lsass_read_denied_scan"
+      }
+    },
+    {
+      "id": "SV.Creds.Lsass.ListedByKernel",
+      "title": "Windows recorded a process list that included LSASS",
+      "description": "The Windows kernel recorded a program opening many processes for reading within a few seconds. LSASS was one of them, and it was refused.",
+      "group": "SV.Creds.Lsass.ProcessList",
+      "groupTitle": "LSASS opened while listing all processes",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1057"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.etw_lsass_in_process_list"
+        }
+      ],
+      "baseWeight": 6.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Task managers, monitoring tools, and scripts that list running processes open every process for reading, and Windows refuses that for LSASS.",
+      "maliciousContext": "An attacker can open many other processes first to hide an attempt on LSASS, so this stays visible as a small finding.",
+      "event": "process.access",
+      "where": {
+        "targetProcess": "lsass.exe",
+        "tag": "lsass_read_denied_scan"
+      },
+      "except": {
+        "process": [
+          "csrss.exe",
+          "lsass.exe",
+          "msmpeng.exe",
+          "services.exe",
+          "smss.exe",
+          "svchost.exe",
+          "taskmgr.exe",
+          "werfault.exe",
+          "wininit.exe",
+          "wmiprvse.exe"
         ]
       }
     },
@@ -3139,6 +3363,123 @@
       }
     },
     {
+      "id": "SV.Worm.ScriptHost.SmbProbe",
+      "title": "Script connected to file sharing on a private address",
+      "description": "PowerShell or a script host connected directly to port 445 on an address in the local network.",
+      "group": "SV.Worm.ScriptHost.Smb",
+      "groupTitle": "Script opened a direct connection to a Windows file sharing port",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1046",
+        "T1021.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "worm",
+          "points": 20,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "worm.script_smb_private"
+        }
+      ],
+      "baseWeight": 8.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators sometimes test port 445 from PowerShell. Normal file sharing is handled by Windows itself, so a script rarely connects to this port directly.",
+      "maliciousContext": "Scripts that spread through a network or collect password hashes connect to port 445 by themselves, without using the Windows file sharing service.",
+      "event": "network.observe",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "cscript.exe",
+              "mshta.exe",
+              "powershell.exe",
+              "powershell_ise.exe",
+              "pwsh.exe",
+              "wscript.exe"
+            ]
+          },
+          {
+            "field": "port",
+            "op": "equals",
+            "value": "445"
+          },
+          {
+            "field": "isPrivateIp",
+            "op": "equals",
+            "value": "true"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Worm.ScriptHost.SmbInternet",
+      "title": "Script connected to file sharing on an internet address",
+      "description": "PowerShell or a script host connected directly to port 445 on an internet address. File sharing is not normally used over the internet.",
+      "group": "SV.Worm.ScriptHost.Smb",
+      "groupTitle": "Script opened a direct connection to a Windows file sharing port",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1046"
+      ],
+      "radarAxes": [
+        {
+          "axis": "worm",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "worm.script_smb_internet"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators sometimes test port 445 from PowerShell. Normal file sharing is handled by Windows itself, so a script rarely connects to this port directly.",
+      "maliciousContext": "Scripts that spread through a network or collect password hashes connect to port 445 by themselves, without using the Windows file sharing service.",
+      "event": "network.observe",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "cscript.exe",
+              "mshta.exe",
+              "powershell.exe",
+              "powershell_ise.exe",
+              "pwsh.exe",
+              "wscript.exe"
+            ]
+          },
+          {
+            "field": "port",
+            "op": "equals",
+            "value": "445"
+          },
+          {
+            "field": "isPrivateIp",
+            "op": "equals",
+            "value": "false"
+          }
+        ]
+      }
+    },
+    {
       "id": "SV.Worm.Lateral.RemoteScService",
       "title": "Remote Windows service created or started via sc.exe \\\\host",
       "description": "Sc.exe launched targeting a remote host (\\\\*) to create, configure, or start a service.",
@@ -3577,8 +3918,8 @@
     },
     {
       "id": "SV.C2.Channel.PasteSiteFetch",
-      "title": "Non-browser process accessed paste or raw text hosting site",
-      "description": "A non-browser process queried or connected to pastebin, paste.ee, rentry, hastebin, or dpaste commonly used for C2 staging.",
+      "title": "Program accessed paste or raw text hosting site",
+      "description": "A program queried or connected to pastebin, paste.ee, rentry, hastebin, or dpaste commonly used for C2 staging.",
       "group": "SV.C2.Channel.Abuse",
       "groupTitle": "Covert C2 web services, webhooks, DDNS, Tor, and raw-IP traffic",
       "severity": "suspicious",
@@ -3624,11 +3965,6 @@
           "pastetext.net",
           "rentry.co"
         ]
-      },
-      "except": {
-        "field": "process",
-        "op": "equals",
-        "list": "browserProcs"
       }
     },
     {
@@ -3696,8 +4032,8 @@
     },
     {
       "id": "SV.C2.Channel.DynamicDns",
-      "title": "Non-browser process resolved dynamic DNS (DDNS) hostname",
-      "description": "A non-browser process resolved a free dynamic DNS domain (duckdns, no-ip, ddns.net, hopto.org, dynu) frequently used by RATs.",
+      "title": "Program resolved dynamic DNS (DDNS) hostname",
+      "description": "A program resolved a free dynamic DNS domain (duckdns, no-ip, ddns.net, hopto.org, dynu) frequently used by RATs.",
       "group": "SV.C2.Channel.Abuse",
       "groupTitle": "Covert C2 web services, webhooks, DDNS, Tor, and raw-IP traffic",
       "severity": "suspicious",
@@ -3737,11 +4073,6 @@
           ".sytes.net",
           ".zapto.org"
         ]
-      },
-      "except": {
-        "field": "process",
-        "op": "equals",
-        "list": "browserProcs"
       }
     },
     {
@@ -3820,8 +4151,8 @@
     },
     {
       "id": "SV.C2.Channel.CloudTunnel",
-      "title": "Non-browser process connected to public reverse-tunnel service (ngrok/trycloudflare)",
-      "description": "A non-browser process resolved or connected to ngrok, trycloudflare, serveo, or localtunnel endpoints.",
+      "title": "Program connected to public reverse-tunnel service (ngrok/trycloudflare)",
+      "description": "A program resolved or connected to ngrok, trycloudflare, serveo, or localtunnel endpoints.",
       "group": "SV.C2.Channel.Abuse",
       "groupTitle": "Covert C2 web services, webhooks, DDNS, Tor, and raw-IP traffic",
       "severity": "suspicious",
@@ -3857,11 +4188,6 @@
           ".serveo.net",
           ".trycloudflare.com"
         ]
-      },
-      "except": {
-        "field": "process",
-        "op": "equals",
-        "list": "browserProcs"
       }
     },
     {
@@ -4484,13 +4810,8 @@
               },
               {
                 "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "\\AppData",
-                  "\\Desktop",
-                  "\\Documents",
-                  "\\Login Data"
-                ]
+                "op": "regex",
+                "value": "^\\s*(?:\"[^\"]*\"|\\S+)\\s.*\\\\(?:appdata|desktop|documents|login data)"
               }
             ]
           },
@@ -4815,10 +5136,10 @@
     },
     {
       "id": "SV.C2.Rmm.AnyDeskTeamViewer",
-      "title": "Portable AnyDesk or TeamViewer launched from user-writable directory",
-      "description": "AnyDesk or TeamViewer started from Temp, AppData, Downloads, or Public rather than Program Files.",
+      "title": "AnyDesk or TeamViewer was started",
+      "description": "AnyDesk or TeamViewer was started. This is remote-control software, which can be misused.",
       "group": "SV.C2.Rmm.Tools",
-      "groupTitle": "Remote monitoring/management (RMM) and reverse tunnel tools",
+      "groupTitle": "Remote-control software",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -4830,45 +5151,36 @@
       "radarAxes": [
         {
           "axis": "backdoor",
-          "points": 35,
+          "points": 15,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.rmm_tool"
         }
       ],
-      "baseWeight": 13.0,
+      "baseWeight": 6.0,
       "hardCeiling": 100,
       "isRedline": false,
-      "isLowConfidenceNoise": false,
-      "benignContext": "IT help-desk teams use AnyDesk, TeamViewer, ScreenConnect, or SSH tunnels during authorized remote support.",
-      "maliciousContext": "Attackers drop portable RMM agents, reverse proxies (chisel/frp/plink), or netcat shells inside Temp/AppData to establish hands-on-keyboard persistence.",
+      "isLowConfidenceNoise": true,
+      "benignContext": "Support teams, and people who help family members, use these programs to see and control a computer from a distance.",
+      "maliciousContext": "The same programs can be misused. Criminals ask victims to run them or install them quietly, because they give full control and look normal.",
       "event": "process.start",
       "where": {
         "all": [
           {
             "field": "process",
-            "op": "equals",
-            "value": [
-              "anydesk.exe",
-              "teamviewer.exe",
-              "teamviewer_service.exe"
-            ]
-          },
-          {
-            "field": "imagePath",
-            "op": "windowsPath",
-            "list": "userDropFolders"
+            "op": "regex",
+            "value": "^(?:anydesk|teamviewer)[^\\\\]*\\.exe$"
           }
         ]
       }
     },
     {
       "id": "SV.C2.Rmm.RustDeskMeshAgent",
-      "title": "RustDesk, MeshAgent, or Tactical RMM agent executed",
-      "description": "A portable or unattended remote-access agent (RustDesk, MeshAgent, AnyViewer, Splashtop) launched.",
+      "title": "RustDesk, MeshAgent, or similar software was started",
+      "description": "RustDesk, MeshAgent, AnyViewer, Splashtop, Remote Utilities, or similar software was started. This is remote-control software, which can be misused.",
       "group": "SV.C2.Rmm.Tools",
-      "groupTitle": "Remote monitoring/management (RMM) and reverse tunnel tools",
+      "groupTitle": "Remote-control software",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -4880,36 +5192,36 @@
       "radarAxes": [
         {
           "axis": "backdoor",
-          "points": 35,
+          "points": 15,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.rmm_tool"
         }
       ],
-      "baseWeight": 13.0,
+      "baseWeight": 6.0,
       "hardCeiling": 100,
       "isRedline": false,
-      "isLowConfidenceNoise": false,
-      "benignContext": "IT help-desk teams use AnyDesk, TeamViewer, ScreenConnect, or SSH tunnels during authorized remote support.",
-      "maliciousContext": "Attackers drop portable RMM agents, reverse proxies (chisel/frp/plink), or netcat shells inside Temp/AppData to establish hands-on-keyboard persistence.",
+      "isLowConfidenceNoise": true,
+      "benignContext": "Support teams, and people who help family members, use these programs to see and control a computer from a distance.",
+      "maliciousContext": "The same programs can be misused. Criminals ask victims to run them or install them quietly, because they give full control and look normal.",
       "event": "process.start",
       "where": {
-        "process": [
-          "anyviewer.exe",
-          "meshagent.exe",
-          "meshagent64.exe",
-          "rustdesk.exe",
-          "tacticalrmm.exe"
+        "all": [
+          {
+            "field": "process",
+            "op": "regex",
+            "value": "^(?:rustdesk|meshagent|anyviewer|tacticalrmm|tacticalagent|splashtop|srserver|rutserv|rfusclient|ultraviewer|supremo)[^\\\\]*\\.exe$"
+          }
         ]
       }
     },
     {
       "id": "SV.C2.Rmm.ScreenConnectAtera",
-      "title": "ScreenConnect, Atera, or SimpleHelp RMM client executed",
-      "description": "A commercial RMM client binary (ScreenConnect, AteraAgent, SimpleHelp, N-able) launched in the sandbox.",
+      "title": "ScreenConnect, Atera, or SimpleHelp was started",
+      "description": "ScreenConnect, Atera, or SimpleHelp was started. This is remote-control software, which can be misused.",
       "group": "SV.C2.Rmm.Tools",
-      "groupTitle": "Remote monitoring/management (RMM) and reverse tunnel tools",
+      "groupTitle": "Remote-control software",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -4921,26 +5233,27 @@
       "radarAxes": [
         {
           "axis": "backdoor",
-          "points": 35,
+          "points": 15,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.rmm_tool"
         }
       ],
-      "baseWeight": 13.0,
+      "baseWeight": 6.0,
       "hardCeiling": 100,
       "isRedline": false,
-      "isLowConfidenceNoise": false,
-      "benignContext": "IT help-desk teams use AnyDesk, TeamViewer, ScreenConnect, or SSH tunnels during authorized remote support.",
-      "maliciousContext": "Attackers drop portable RMM agents, reverse proxies (chisel/frp/plink), or netcat shells inside Temp/AppData to establish hands-on-keyboard persistence.",
+      "isLowConfidenceNoise": true,
+      "benignContext": "Support teams, and people who help family members, use these programs to see and control a computer from a distance.",
+      "maliciousContext": "The same programs can be misused. Criminals ask victims to run them or install them quietly, because they give full control and look normal.",
       "event": "process.start",
       "where": {
-        "process": [
-          "ateraagent.exe",
-          "screenconnect.clientservice.exe",
-          "screenconnect.windowsclient.exe",
-          "simplehelp.exe"
+        "all": [
+          {
+            "field": "process",
+            "op": "regex",
+            "value": "^(?:screenconnect|ateraagent|simplehelp)[^\\\\]*\\.exe$"
+          }
         ]
       }
     },
@@ -4948,8 +5261,8 @@
       "id": "SV.C2.Rmm.ChiselFrpSocks",
       "title": "Chisel, FRP, Ligolo, or Cloudflared reverse proxy tunnel executed",
       "description": "A tunneling tool (chisel, frpc, ligolo, cloudflared, ngrok) ran with reverse-proxy arguments.",
-      "group": "SV.C2.Rmm.Tools",
-      "groupTitle": "Remote monitoring/management (RMM) and reverse tunnel tools",
+      "group": "SV.C2.Tunnel.Tools",
+      "groupTitle": "Tunnel and remote shell tools",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -4973,8 +5286,8 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
-      "benignContext": "IT help-desk teams use AnyDesk, TeamViewer, ScreenConnect, or SSH tunnels during authorized remote support.",
-      "maliciousContext": "Attackers drop portable RMM agents, reverse proxies (chisel/frp/plink), or netcat shells inside Temp/AppData to establish hands-on-keyboard persistence.",
+      "benignContext": "Developers and administrators use tunnels to reach a test server or a service in a private network.",
+      "maliciousContext": "Attackers use tunnels and shell tools to reach a computer behind a firewall and send commands to it.",
       "event": "process.start",
       "where": {
         "any": [
@@ -5006,8 +5319,8 @@
       "id": "SV.C2.Rmm.PlinkNonInteractive",
       "title": "PuTTY Plink invoked with embedded password or batch port forwarding",
       "description": "Plink.exe ran with -pw and -R/-L/-D flags for automated headless SSH tunneling.",
-      "group": "SV.C2.Rmm.Tools",
-      "groupTitle": "Remote monitoring/management (RMM) and reverse tunnel tools",
+      "group": "SV.C2.Tunnel.Tools",
+      "groupTitle": "Tunnel and remote shell tools",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -5030,8 +5343,8 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
-      "benignContext": "IT help-desk teams use AnyDesk, TeamViewer, ScreenConnect, or SSH tunnels during authorized remote support.",
-      "maliciousContext": "Attackers drop portable RMM agents, reverse proxies (chisel/frp/plink), or netcat shells inside Temp/AppData to establish hands-on-keyboard persistence.",
+      "benignContext": "Developers and administrators use tunnels to reach a test server or a service in a private network.",
+      "maliciousContext": "Attackers use tunnels and shell tools to reach a computer behind a firewall and send commands to it.",
       "event": "process.start",
       "where": {
         "process": "plink.exe",
@@ -5046,8 +5359,8 @@
       "id": "SV.C2.Rmm.NetcatSocatShell",
       "title": "Netcat, Ncat, or Socat interactive shell execution",
       "description": "Nc.exe, ncat.exe, or socat.exe ran with -e/-c/EXEC shell-binding arguments.",
-      "group": "SV.C2.Rmm.Tools",
-      "groupTitle": "Remote monitoring/management (RMM) and reverse tunnel tools",
+      "group": "SV.C2.Tunnel.Tools",
+      "groupTitle": "Tunnel and remote shell tools",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -5070,8 +5383,8 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
-      "benignContext": "IT help-desk teams use AnyDesk, TeamViewer, ScreenConnect, or SSH tunnels during authorized remote support.",
-      "maliciousContext": "Attackers drop portable RMM agents, reverse proxies (chisel/frp/plink), or netcat shells inside Temp/AppData to establish hands-on-keyboard persistence.",
+      "benignContext": "Developers and administrators use tunnels to reach a test server or a service in a private network.",
+      "maliciousContext": "Attackers use tunnels and shell tools to reach a computer behind a firewall and send commands to it.",
       "event": "process.start",
       "where": {
         "process": [

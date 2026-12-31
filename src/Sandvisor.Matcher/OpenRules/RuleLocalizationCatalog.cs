@@ -213,6 +213,15 @@ public static class RuleLocalizationCatalog
         }
 
         string canonicalId = ruleId.Trim();
+        if (canonicalId.StartsWith(ActorExemption.FindingRuleIdPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            // A finding stored by a release whose entry has since been removed keeps its stored text.
+            text = ActorExemptionSet.BuiltIn.All
+                .FirstOrDefault(exemption => canonicalId.Equals(exemption.FindingRuleId, StringComparison.OrdinalIgnoreCase))
+                ?.GetText(locale);
+            return text is not null;
+        }
+
         if (RuleCatalogMetadata.TryResolveLegacyRuleId(canonicalId, out string? mappedId)
             && !string.IsNullOrWhiteSpace(mappedId))
         {

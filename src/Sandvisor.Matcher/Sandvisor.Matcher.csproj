@@ -5,12 +5,17 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Sandvisor.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Include="Rules\Sandvisor.BenignProfiles.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.BenignProfiles.json" />
     <EmbeddedResource Include="Rules\Sandvisor.WindowsBaseline.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.WindowsBaseline.json" />
     <EmbeddedResource Include="Rules\Sandvisor.ThreatBehaviors.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.ThreatBehaviors.json" />
     <EmbeddedResource Include="Rules\Sandvisor.ApiHooks.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.ApiHooks.json" />
     <EmbeddedResource Include="Rules\Sandvisor.KillChains.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.KillChains.json" />
     <EmbeddedResource Include="Rules\Sandvisor.HostIntegrity.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.HostIntegrity.json" />
+    <EmbeddedResource Include="Rules\Sandvisor.Exceptions.json" LogicalName="Sandvisor.Matcher.Rules.Sandvisor.Exceptions.json" />
   </ItemGroup>
 
   <ItemGroup>

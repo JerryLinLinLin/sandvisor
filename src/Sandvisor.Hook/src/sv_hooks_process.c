@@ -12,6 +12,7 @@
 #include "sv_atomics.h"
 #include "sv_caller.h"
 #include "sv_crt_runtime.h"
+#include "sv_dup_merge.h"
 #include "sv_module_hooks.h"
 #include "sv_ntapi.h"
 #include "sv_reentrancy.h"
@@ -31,6 +32,7 @@ enum {
   kSvRemoteDupHandleSlots = 32u,
   kSvWthTrackerSlots = 16u,
   kSvTrackerSpinLimit = 8192u,
+  kSvMaxPrivilegeEntries = 64u,  // Windows defines about 36 privileges
   kSvProcessInstrumentationCallbackClass = 40u,
   kSvAlpcAssociateCompletionPortClass = 2u,
   kSvJobObjectAssociateCompletionPortClass = 7u,
@@ -176,6 +178,8 @@ static volatile uint32_t g_ghost_cursor = 0u;
 static SvRemoteDupHandleEntry g_remote_dup_entries[kSvRemoteDupHandleSlots];
 static volatile uint32_t g_remote_dup_cursor = 0u;
 static volatile uint32_t g_remote_dup_write_lock = 0u;
+// Set once this process closed a handle inside another process that may be to one of these objects.
+static volatile uint32_t g_remote_source_closed = 0u;
 static SvWthTrackerEntry g_wth_entries[kSvWthTrackerSlots];
 static volatile uint32_t g_wth_cursor = 0u;
 static volatile uint32_t g_wth_write_lock = 0u;
@@ -334,8 +338,8 @@ static bool IsGhostSuspectPid(_In_ uint32_t pid) {
 
 // Queries the live kernel object type for a handle and maps strictly to the 5 kernel object types
 // abused by PoolParty (TpWorkerFactory, IoCompletion, IRTimer, Job, ALPC Port). Calling this at
-// both NtDuplicateObject record time AND PoolParty API check time defeats handle-value recycling
-// after CloseHandle without ever hooking NtClose.
+// both NtDuplicateObject record time AND PoolParty API check time detects a handle value that was
+// recycled for an object of another type after CloseHandle, without ever hooking NtClose.
 __declspec(noinline) static SvPoolPartyObjectType QueryPoolPartyObjectTypeTag(
     _In_opt_ HANDLE handle) {
   if (handle == NULL || handle == INVALID_HANDLE_VALUE) {
@@ -376,6 +380,23 @@ __declspec(noinline) static SvPoolPartyObjectType QueryPoolPartyObjectTypeTag(
   return kSvPoolPartyObjNone;
 }
 
+// The kernel ignores the two lowest bits of a handle, so they must not hide one from the table.
+static uint64_t RemoteDupKey(_In_opt_ HANDLE handle) {
+  return (uint64_t)(uintptr_t)handle & ~3ULL;
+}
+
+// The caller holds g_remote_dup_write_lock.
+static void WriteRemoteDupEntry(_Inout_ SvRemoteDupHandleEntry* entry, _In_ uint64_t key,
+                                _In_ SvPoolPartyObjectType object_type) {
+  const uint32_t seq = SvAtomicLoadU32(&entry->seq);
+  SvAtomicStoreU32(&entry->seq, seq + 1u);
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU64(&entry->raw_handle, key);
+  SvAtomicStoreU32(&entry->object_type, (uint32_t)object_type);
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU32(&entry->seq, seq + 2u);
+}
+
 static void RecordRemoteDupHandle(_In_opt_ HANDLE handle, _In_ SvPoolPartyObjectType object_type) {
   if (handle == NULL || handle == INVALID_HANDLE_VALUE || object_type == kSvPoolPartyObjNone) {
     return;
@@ -383,10 +404,10 @@ static void RecordRemoteDupHandle(_In_opt_ HANDLE handle, _In_ SvPoolPartyObject
   if (!TryAcquireBoundedTrackerLock(&g_remote_dup_write_lock)) {
     return;
   }
-  const uint64_t raw = (uint64_t)(uintptr_t)handle;
+  const uint64_t key = RemoteDupKey(handle);
   uint32_t target_idx = kSvRemoteDupHandleSlots;
   for (uint32_t i = 0u; i < kSvRemoteDupHandleSlots; ++i) {
-    if (SvAtomicLoadU64(&g_remote_dup_entries[i].raw_handle) == raw) {
+    if (SvAtomicLoadU64(&g_remote_dup_entries[i].raw_handle) == key) {
       target_idx = i;
       break;
     }
@@ -394,26 +415,35 @@ static void RecordRemoteDupHandle(_In_opt_ HANDLE handle, _In_ SvPoolPartyObject
   if (target_idx >= kSvRemoteDupHandleSlots) {
     target_idx = (SvAtomicIncrementU32(&g_remote_dup_cursor) - 1u) & (kSvRemoteDupHandleSlots - 1u);
   }
-  SvRemoteDupHandleEntry* entry = &g_remote_dup_entries[target_idx];
-  const uint32_t seq = SvAtomicLoadU32(&entry->seq);
-  SvAtomicStoreU32(&entry->seq, seq + 1u);
-  SvAtomicMemoryBarrier();
-  SvAtomicStoreU64(&entry->raw_handle, raw);
-  SvAtomicStoreU32(&entry->object_type, (uint32_t)object_type);
-  SvAtomicMemoryBarrier();
-  SvAtomicStoreU32(&entry->seq, seq + 2u);
+  WriteRemoteDupEntry(&g_remote_dup_entries[target_idx], key, object_type);
   ReleaseBoundedTrackerLock(&g_remote_dup_write_lock);
 }
 
-static bool IsRemoteDupHandleOfType(_In_opt_ HANDLE handle,
-                                    _In_ SvPoolPartyObjectType expected_type) {
-  if (handle == NULL || handle == INVALID_HANDLE_VALUE || expected_type == kSvPoolPartyObjNone) {
-    return false;
+static void ForgetRemoteDupHandle(_In_ HANDLE handle) {
+  if (!TryAcquireBoundedTrackerLock(&g_remote_dup_write_lock)) {
+    return;
   }
-  const uint64_t raw = (uint64_t)(uintptr_t)handle;
-  bool found_in_table = false;
+  const uint64_t key = RemoteDupKey(handle);
+  for (uint32_t i = 0u; i < kSvRemoteDupHandleSlots; ++i) {
+    if (SvAtomicLoadU64(&g_remote_dup_entries[i].raw_handle) == key) {
+      WriteRemoteDupEntry(&g_remote_dup_entries[i], 0u, kSvPoolPartyObjNone);
+    }
+  }
+  ReleaseBoundedTrackerLock(&g_remote_dup_write_lock);
+}
+
+// Returns the type recorded for `handle`, or kSvPoolPartyObjNone. Makes no system call. The entry
+// can be stale: nothing tells the table that a handle was closed.
+static SvPoolPartyObjectType LookUpRemoteDupHandle(_In_opt_ HANDLE handle) {
+  const uint64_t key = RemoteDupKey(handle);
+  if (key == 0u || handle == INVALID_HANDLE_VALUE || SvAtomicLoadU32(&g_remote_dup_cursor) == 0u) {
+    return kSvPoolPartyObjNone;
+  }
   for (uint32_t i = 0u; i < kSvRemoteDupHandleSlots; ++i) {
     SvRemoteDupHandleEntry* entry = &g_remote_dup_entries[i];
+    if (SvAtomicLoadU64(&entry->raw_handle) != key) {
+      continue;  // Spares the barriers below for every entry but one.
+    }
     for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
       const uint32_t seq1 = SvAtomicLoadU32(&entry->seq);
       if ((seq1 & 1u) != 0u) {
@@ -421,26 +451,83 @@ static bool IsRemoteDupHandleOfType(_In_opt_ HANDLE handle,
         continue;
       }
       SvAtomicMemoryBarrier();
-      const uint64_t entry_raw = SvAtomicLoadU64(&entry->raw_handle);
+      const uint64_t entry_key = SvAtomicLoadU64(&entry->raw_handle);
       const uint32_t entry_type = SvAtomicLoadU32(&entry->object_type);
       SvAtomicMemoryBarrier();
-      const uint32_t seq2 = SvAtomicLoadU32(&entry->seq);
-      if (seq1 == seq2) {
-        if (entry_raw == raw && entry_type == (uint32_t)expected_type) {
-          found_in_table = true;
+      if (SvAtomicLoadU32(&entry->seq) == seq1) {
+        if (entry_key == key) {
+          return (SvPoolPartyObjectType)entry_type;
         }
         break;
       }
     }
-    if (found_in_table) {
-      break;
-    }
   }
-  if (!found_in_table) {
+  return kSvPoolPartyObjNone;
+}
+
+// True when the recorded handle was closed and its value now names an object of this process. Such
+// an object has another type than the `tracked` one, or no handles but the `own_handles` ones that
+// the caller knows of, while the process a tracked object was taken from still holds one.
+//
+// If this process closed a handle there itself, the count proves nothing and is not used. A count
+// that cannot be read proves nothing either.
+//
+// Accepted limit: if the other process, or a third one, closed that handle before the object is
+// used, the tracked object looks like an own one and is missed. Without this check, every program
+// that copied such a handle once would sooner or later be reported for using its own thread pool.
+static bool IsValueReusedByOwnObject(_In_ HANDLE handle, _In_ SvPoolPartyObjectType tracked,
+                                     _In_ uint32_t own_handles) {
+  if (QueryPoolPartyObjectTypeTag(handle) != tracked) {
+    return true;
+  }
+  PUBLIC_OBJECT_BASIC_INFORMATION info = {0};
+  return SvAtomicLoadU32(&g_remote_source_closed) == 0u &&
+         NT_SUCCESS(
+             NtQueryObject(handle, ObjectBasicInformation, &info, (ULONG)sizeof(info), NULL)) &&
+         info.HandleCount <= own_handles;
+}
+
+// Makes system calls only when `handle` is in the table with the expected type.
+//
+// Ask before the call that uses the handle. That call can wake the other process, which may close
+// its own handle at once, and then the handle count makes the object look like one of this process.
+static bool IsRemoteDupHandleOfType(_In_opt_ HANDLE handle,
+                                    _In_ SvPoolPartyObjectType expected_type) {
+  if (handle == NULL || expected_type == kSvPoolPartyObjNone ||
+      LookUpRemoteDupHandle(handle) != expected_type) {
     return false;
   }
-  // Live NtQueryObject verification ensures a closed & recycled handle value never fires.
-  return QueryPoolPartyObjectTypeTag(handle) == expected_type;
+  if (IsValueReusedByOwnObject(handle, expected_type, 1u)) {
+    ForgetRemoteDupHandle(handle);
+    return false;
+  }
+  return true;
+}
+
+// Keeps the table right when this process copies one of its own handles, with rights, to `copy`.
+// Makes system calls only when one of the two values is in the table.
+__declspec(noinline) static void FollowOwnHandleCopy(_In_ HANDLE src_handle, _In_ HANDLE copy,
+                                                     _In_ bool closes_source) {
+  const SvPoolPartyObjectType tracked = LookUpRemoteDupHandle(src_handle);
+  if (tracked == kSvPoolPartyObjNone) {
+    // A new handle that has the value of an entry proves that the entry's handle was closed. `copy`
+    // was read from memory that other threads can write, so check that it is the new handle.
+    if (!closes_source && LookUpRemoteDupHandle(copy) != kSvPoolPartyObjNone &&
+        NtCompareObjects(copy, src_handle) == STATUS_SUCCESS) {
+      ForgetRemoteDupHandle(copy);
+    }
+    return;
+  }
+
+  if (closes_source) {
+    if (!IsValueReusedByOwnObject(copy, tracked, 1u)) {
+      RecordRemoteDupHandle(copy, tracked);
+    }
+  } else if (!IsValueReusedByOwnObject(src_handle, tracked, 2u)) {
+    RecordRemoteDupHandle(copy, tracked);
+  } else {
+    ForgetRemoteDupHandle(src_handle);
+  }
 }
 
 static void RecordWthContextRsp(_In_ uint32_t pid, _In_ uint64_t rsp) {
@@ -495,11 +582,12 @@ static bool IsWthStackWriteAddress(_In_ uint32_t pid, _In_ uint64_t write_addr) 
   return false;
 }
 
+// Sets *out_hollow_reasons to what was done to the target if that is enough for a signal, else 0.
 static void RequestHollowOrGhostResumeSnapshot(_In_opt_ HANDLE thread_handle,
                                                _In_ uint32_t target_pid,
                                                _In_ const SvCallerInfo* caller,
-                                               _Out_ bool* out_emit_direct_hollow_signal) {
-  *out_emit_direct_hollow_signal = false;
+                                               _Out_ uint32_t* out_hollow_reasons) {
+  *out_hollow_reasons = kSvHollowReasonNone;
   const uint32_t cur_pid = SvGetCurrentProcessId();
   if (target_pid != 0u && target_pid != cur_pid) {
     if (IsGhostSuspectPid(target_pid)) {
@@ -533,7 +621,9 @@ static void RequestHollowOrGhostResumeSnapshot(_In_opt_ HANDLE thread_handle,
       (void)SvRingRequestMemorySnapshot(target_pid, base_addr_slot, 0u,
                                         (uint32_t)kSvMemReasonHollowResumeDiff, snap_flags,
                                         aux_slot, 150u);
-      *out_emit_direct_hollow_signal = high_conf;
+      if (high_conf) {
+        *out_hollow_reasons = reason_mask;
+      }
       return;
     }
   } else if (target_pid == 0u && caller->trust_tier >= kSvCallerTrustApp &&
@@ -545,6 +635,37 @@ static void RequestHollowOrGhostResumeSnapshot(_In_opt_ HANDLE thread_handle,
             kSvSnapFlagLowConfidenceCheck,
         (uint64_t)(uintptr_t)thread_handle, 100u);
   }
+}
+
+// Publishes the hollowing signal with the steps that led to it, so a report shows whether code was
+// written or only mapped. The text stays free of technique names, like the rest of this DLL.
+__declspec(noinline) static void PublishHollowSignal(_In_ uint32_t reasons,
+                                                     _In_ const SvCallerInfo* caller,
+                                                     _In_ uint64_t aux) {
+  static const struct {
+    uint32_t reason;
+    const char* text;
+  } kSteps[] = {
+      {kSvHollowReasonRemoteUnmapImage, "image unmapped"},
+      {kSvHollowReasonRemoteSecImageMap, "executable view mapped"},
+      {kSvHollowReasonRemotePeWrite, "PE image written"},
+      {kSvHollowReasonRemoteProtExec, "memory made executable"},
+      {kSvHollowReasonRemoteSetContext, "thread context set"},
+  };
+  char text[192] = {0};
+  size_t len = SvAppendAscii(text, sizeof(text), 0u,
+                             "Another process was changed before its thread was resumed");
+  const char* separator = ": ";
+  for (size_t i = 0u; i < sizeof(kSteps) / sizeof(kSteps[0]); ++i) {
+    if ((reasons & kSteps[i].reason) != 0u) {
+      len = SvAppendAscii(text, sizeof(text), len, separator);
+      len = SvAppendAscii(text, sizeof(text), len, kSteps[i].text);
+      separator = ", ";
+    }
+  }
+  (void)SvRingPublishSecuritySignal(kSvSignalProcessHollowing, kSvSeverityCritical, 95u,
+                                    caller->trust_tier, caller->caller_rva, aux, text,
+                                    (uint16_t)len);
 }
 
 __declspec(noinline) static bool IsAddressUnbackedExec(_In_opt_ const void* addr) {
@@ -1254,6 +1375,8 @@ static NTSTATUS NTAPI HookNtTerminateProcess(_In_opt_ HANDLE process_handle,
     // Perform final integrity verification before terminating self (never inside
     // DLL_PROCESS_DETACH under Loader Lock).
     SvHookTriggerIntegrityCheckBeforeExit(&caller);
+    // After the check, whose flag stops further calls from being held.
+    SvDupMergeFlushAll();
   } else {
     const uint32_t target_pid = SvHookQueryPidFromProcessHandle(process_handle);
     if (target_pid != 0u && target_pid != SvGetCurrentProcessId()) {
@@ -2328,9 +2451,8 @@ static NTSTATUS NTAPI HookNtResumeThread(_In_opt_ HANDLE thread_handle,
   SvClassifyCallerAddress(ret_addr, &caller);
 
   // Fire hollowing/ghosting snapshot BEFORE orig() so we never race the newly resumed thread.
-  bool emit_direct_hollow_signal = false;
-  RequestHollowOrGhostResumeSnapshot(thread_handle, target_pid, &caller,
-                                     &emit_direct_hollow_signal);
+  uint32_t hollow_reasons = kSvHollowReasonNone;
+  RequestHollowOrGhostResumeSnapshot(thread_handle, target_pid, &caller, &hollow_reasons);
 
   const NTSTATUS status = orig(thread_handle, previous_suspend_count);
 
@@ -2348,9 +2470,8 @@ static NTSTATUS NTAPI HookNtResumeThread(_In_opt_ HANDLE thread_handle,
   SvHookPublishTlvWithCaller(kSvApiNtResumeThread, kSvApiCatProcess, 0u, (int32_t)status, &caller,
                              aux, &tlv);
 
-  if (NT_SUCCESS(status) && emit_direct_hollow_signal) {
-    (void)SvRingPublishSecuritySignal(kSvSignalProcessHollowing, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
+  if (NT_SUCCESS(status) && hollow_reasons != kSvHollowReasonNone) {
+    PublishHollowSignal(hollow_reasons, &caller, aux);
   }
 
   SvReentrancyLeave(slot);
@@ -2471,6 +2592,129 @@ static NTSTATUS NTAPI HookNtSuspendThread(_In_ HANDLE thread_handle,
   return status;
 }
 
+// A process with strict handle checks gets an exception instead of a status when a value that is no
+// handle is queried. NtDuplicateObject itself never does that for its source handle, so the
+// exception must not end the program.
+static LONG BadHandleSehFilter(_In_ DWORD code) {
+  return (code == EXCEPTION_INVALID_HANDLE) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+
+// True when `handle` is for a process or a thread. `*out_pid` is that process, or the one that the
+// thread belongs to, and 0 when the handle does not allow asking for it.
+__declspec(noinline) static bool QueryProcessBehindHandle(_In_ HANDLE handle,
+                                                          _Out_ uint32_t* out_pid) {
+  *out_pid = 0u;
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  __try {
+    // The type of the object is checked before the rights of the handle.
+    PROCESS_BASIC_INFORMATION process = {0};
+    status = NtQueryInformationProcess(handle, (PROCESSINFOCLASS)kSvProcessBasicInformationClass,
+                                       &process, (ULONG)sizeof(process), NULL);
+    if (NT_SUCCESS(status)) {
+      *out_pid = (uint32_t)process.UniqueProcessId;
+    } else if (status == STATUS_OBJECT_TYPE_MISMATCH) {
+      SvThreadBasicInformation thread = {0};
+      status = NtQueryInformationThread(handle, (THREADINFOCLASS)kSvThreadBasicInformationClass,
+                                        &thread, (ULONG)sizeof(thread), NULL);
+      if (NT_SUCCESS(status)) {
+        *out_pid = (uint32_t)(uintptr_t)thread.client_id.UniqueProcess;
+      }
+    }
+  } __except (BadHandleSehFilter(GetExceptionCode())) {
+    status = STATUS_INVALID_HANDLE;
+  }
+  return NT_SUCCESS(status) || status == STATUS_ACCESS_DENIED;
+}
+
+// What a copy of a handle of this process, into any process, adds to the rights of that handle.
+typedef struct SvRaisedRights {
+  // The handle has no rights at all. The kernel lets a copy have some for every object without a
+  // security descriptor of its own (unnamed ports, timers, jobs, worker factories, sections), so
+  // this turns a zero-access copy of another process's handle into a working one.
+  bool from_none;
+  // The handle is for a process or a thread and lacks a right that is asked for. The kernel then
+  // checks the target again, so this turns a handle that allows little into full control.
+  bool over_process;
+  uint32_t target_pid;  // Process behind that handle, 0 when unknown
+} SvRaisedRights;
+
+// Ask before the call: it can close the handle, and so can another thread as soon as it returns. A
+// copy that asks for nothing new costs one query, and one that keeps the rights costs none.
+__declspec(noinline) static void QueryRaisedRights(_In_ HANDLE src_process, _In_ HANDLE src_handle,
+                                                   _In_opt_ HANDLE dst_process,
+                                                   _In_ ACCESS_MASK desired_access,
+                                                   _In_ ULONG options,
+                                                   _Out_ SvRaisedRights* raised) {
+  memset(raised, 0, sizeof(*raised));
+  // The pseudo-handles have all rights, and are for this process.
+  if (desired_access == 0u || (options & DUPLICATE_SAME_ACCESS) != 0u || dst_process == NULL ||
+      src_handle == SV_NT_CURRENT_PROCESS || src_handle == SV_NT_CURRENT_THREAD) {
+    return;
+  }
+  ACCESS_MASK missing = 0u;
+  __try {
+    PUBLIC_OBJECT_BASIC_INFORMATION info = {0};
+    if (IsCurrentProcessHandle(src_process) &&
+        NT_SUCCESS(
+            NtQueryObject(src_handle, ObjectBasicInformation, &info, (ULONG)sizeof(info), NULL))) {
+      raised->from_none = info.GrantedAccess == 0u;
+      // Generic rights and MAXIMUM_ALLOWED are never among the granted ones, so they count as more.
+      missing = desired_access & ~info.GrantedAccess;
+    }
+  } __except (BadHandleSehFilter(GetExceptionCode())) {
+    missing = 0u;
+  }
+  if (missing != 0u) {
+    raised->over_process = QueryProcessBehindHandle(src_handle, &raised->target_pid);
+  }
+}
+
+// True when `process_handle`, whose process ID was queried as `pid`, is this process. A handle that
+// allows nothing but copying does not tell its ID (0), so that one is compared instead, which costs
+// a system call. If that fails too, the answer is no, so that the copy is tracked.
+static bool IsOwnProcess(_In_opt_ HANDLE process_handle, _In_ uint32_t pid) {
+  return (pid != 0u) ? pid == SvGetCurrentProcessId() : IsCurrentProcessHandle(process_handle);
+}
+
+// Remembers a handle to another process's object that `call` gave to this process, for the
+// PoolParty checks. A copy without rights is not remembered: every API they cover refuses it, and
+// by the time its value works again it names an unrelated local handle. The handle to remember is
+// the one it is raised to.
+static void TrackCopiedHandle(_In_ const SvDupObjectCall* call, _In_opt_ const HANDLE* dst_handle) {
+  const bool closes_source = (call->options & DUPLICATE_CLOSE_SOURCE) != 0u;
+  const bool copies_rights =
+      call->desired_access != 0u || (call->options & DUPLICATE_SAME_ACCESS) != 0u;
+  if (!copies_rights && !closes_source) {
+    return;
+  }
+  const bool from_self = call->raises_access || IsOwnProcess(call->src_process, call->src_pid);
+  if (from_self && !call->raises_access && SvAtomicLoadU32(&g_remote_dup_cursor) == 0u) {
+    return;  // Nothing is tracked, so there is nothing to follow.
+  }
+  HANDLE copy = NULL;
+  if (NT_SUCCESS(call->status) && dst_handle != NULL &&
+      IsOwnProcess(call->dst_process, call->dst_pid)) {
+    (void)SvSafeReadPtr(dst_handle, &copy);
+  }
+
+  if (from_self) {
+    if (call->raises_access) {
+      RecordRemoteDupHandle(copy, QueryPoolPartyObjectTypeTag(copy));
+    } else if (copies_rights && copy != NULL) {
+      FollowOwnHandleCopy(call->src_handle, copy, closes_source);
+    }
+    return;
+  }
+  const SvPoolPartyObjectType object_type = QueryPoolPartyObjectTypeTag(copy);
+  if (copies_rights) {
+    RecordRemoteDupHandle(copy, object_type);
+  }
+  // The kernel can close the source even when the copy fails.
+  if (closes_source && (copy == NULL || object_type != kSvPoolPartyObjNone)) {
+    SvAtomicStoreU32(&g_remote_source_closed, 1u);
+  }
+}
+
 static NTSTATUS NTAPI HookNtDuplicateObject(_In_ HANDLE src_process, _In_ HANDLE src_handle,
                                             _In_opt_ HANDLE dst_process,
                                             _Out_opt_ PHANDLE dst_handle,
@@ -2484,37 +2728,41 @@ static NTSTATUS NTAPI HookNtDuplicateObject(_In_ HANDLE src_process, _In_ HANDLE
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
+  SvRaisedRights raised;
+  QueryRaisedRights(src_process, src_handle, dst_process, desired_access, options, &raised);
   const NTSTATUS status = orig(src_process, src_handle, dst_process, dst_handle, desired_access,
                                handle_attributes, options);
 
   const bool cross_proc = (src_process != SV_NT_CURRENT_PROCESS) ||
                           (dst_process != NULL && dst_process != SV_NT_CURRENT_PROCESS);
-  if (cross_proc) {
-    const uint32_t src_pid = SvHookQueryPidFromProcessHandle(src_process);
-    const uint32_t dst_pid =
-        (dst_process != NULL) ? SvHookQueryPidFromProcessHandle(dst_process) : 0u;
-    const uint32_t cur_pid = SvGetCurrentProcessId();
-    if (NT_SUCCESS(status) && src_pid != 0u && src_pid != cur_pid &&
-        (dst_pid == cur_pid || dst_process == SV_NT_CURRENT_PROCESS) && dst_handle != NULL) {
-      HANDLE dup_h = NULL;
-      if (SvSafeReadPtr(dst_handle, &dup_h)) {
-        const SvPoolPartyObjectType obj_type = QueryPoolPartyObjectTypeTag(dup_h);
-        if (obj_type != kSvPoolPartyObjNone) {
-          RecordRemoteDupHandle(dup_h, obj_type);
-        }
-      }
+  SvDupObjectCall call = {0};
+  call.src_process = src_process;
+  call.src_handle = src_handle;
+  call.dst_process = dst_process;
+  // Neither query makes a system call for the pseudo-handle of this process.
+  call.src_pid = SvHookQueryPidFromProcessHandle(src_process);
+  call.dst_pid = (dst_process != NULL) ? SvHookQueryPidFromProcessHandle(dst_process) : 0u;
+  call.desired_access = (uint32_t)desired_access;
+  call.handle_attributes = (uint32_t)handle_attributes;
+  call.options = (uint32_t)options;
+  call.status = (int32_t)status;
+  if (NT_SUCCESS(status)) {
+    call.raises_access = raised.from_none;
+    call.raises_process_rights = raised.over_process;
+    call.target_pid = raised.target_pid;
+    HANDLE copy = NULL;
+    if (raised.over_process && raised.target_pid == 0u && IsOwnProcess(dst_process, call.dst_pid) &&
+        SvSafeReadPtr(dst_handle, &copy)) {
+      // The copy may allow what its source did not: asking which process this is.
+      (void)QueryProcessBehindHandle(copy, &call.target_pid);
     }
-    SvCallerInfo caller = {0};
-    SvClassifyCallerAddress(ret_addr, &caller);
-    SvTlvBuilder tlv;
-    SvTlvInit(&tlv);
-    (void)SvTlvAddHandlePid(&tlv, 0u, src_process, src_pid);
-    (void)SvTlvAddPtr(&tlv, 1u, src_handle);
-    (void)SvTlvAddHandlePid(&tlv, 2u, dst_process, dst_pid);
-    (void)SvTlvAddU32(&tlv, 3u, (uint32_t)desired_access);
-    (void)SvTlvAddU32(&tlv, 4u, (uint32_t)options);
-    SvHookPublishTlvWithCaller(kSvApiNtDuplicateObject, kSvApiCatProcess, 0u, (int32_t)status,
-                               &caller, (uint64_t)desired_access, &tlv);
+  }
+  TrackCopiedHandle(&call, dst_handle);
+  // More rights over this process itself give it nothing.
+  if (cross_proc || call.raises_access ||
+      (call.raises_process_rights && call.target_pid != SvGetCurrentProcessId())) {
+    SvClassifyCallerAddress(ret_addr, &call.caller);
+    SvDupMergeReport(&call);
   }
   SvReentrancyLeave(slot);
   return status;
@@ -2523,6 +2771,63 @@ static NTSTATUS NTAPI HookNtDuplicateObject(_In_ HANDLE src_process, _In_ HANDLE
 static bool IsHighValuePrivilegeLuid(_In_ uint32_t luid_low) {
   return luid_low == 20u || luid_low == 7u || luid_low == 10u || luid_low == 17u ||
          luid_low == 18u || luid_low == 9u || luid_low == 29u || luid_low == 3u;
+}
+
+typedef struct SvPrivilegeRequest {
+  uint32_t count;
+  uint32_t first_luid;  // First enabled high-value privilege, else first enabled one, else entry 0
+  uint32_t first_attrs;
+  uint32_t enabled_mask;  // Bit n: privilege n is being enabled. Privileges above 31 have no bit.
+  bool mask_known;
+} SvPrivilegeRequest;
+
+// Reads what an NtAdjustPrivilegesToken call asks for. `mask_known` is set only when every entry
+// was read, so a mask that is reported never hides a privilege. The caller can still change its
+// buffer between this read and the kernel's own.
+__declspec(noinline) static void ReadPrivilegeRequest(_In_opt_ const TOKEN_PRIVILEGES* new_state,
+                                                      _In_ bool disable_all,
+                                                      _Out_ SvPrivilegeRequest* request) {
+  memset(request, 0, sizeof(*request));
+  request->mask_known = disable_all;  // The kernel ignores the list then and enables nothing.
+  TOKEN_PRIVILEGES head = {0};
+  if (new_state == NULL || !SvSafeCopyBytes(&head, new_state, sizeof(head))) {
+    return;
+  }
+  request->count = head.PrivilegeCount;
+  if (head.PrivilegeCount == 0u) {
+    request->mask_known = true;
+    return;
+  }
+  request->first_luid = head.Privileges[0].Luid.LowPart;
+  request->first_attrs = head.Privileges[0].Attributes;
+  if (disable_all) {
+    return;
+  }
+
+  const uint32_t limit =
+      (request->count < kSvMaxPrivilegeEntries) ? request->count : kSvMaxPrivilegeEntries;
+  bool have_enabled = false;
+  bool have_high_value = false;
+  for (uint32_t i = 0u; i < limit; ++i) {
+    LUID_AND_ATTRIBUTES entry = {0};
+    if (!SvSafeCopyBytes(&entry, &new_state->Privileges[i], sizeof(entry))) {
+      return;
+    }
+    if ((entry.Attributes & (uint32_t)SE_PRIVILEGE_ENABLED) == 0u) {
+      continue;
+    }
+    if (entry.Luid.HighPart == 0 && entry.Luid.LowPart < 32u) {
+      request->enabled_mask |= 1u << entry.Luid.LowPart;
+    }
+    const bool is_high_value = IsHighValuePrivilegeLuid(entry.Luid.LowPart);
+    if (!have_enabled || (is_high_value && !have_high_value)) {
+      request->first_luid = entry.Luid.LowPart;
+      request->first_attrs = entry.Attributes;
+    }
+    have_enabled = true;
+    have_high_value = have_high_value || is_high_value;
+  }
+  request->mask_known = (limit == request->count);
 }
 
 static NTSTATUS NTAPI HookNtAdjustPrivilegesToken(_In_ HANDLE token_handle,
@@ -2539,59 +2844,24 @@ static NTSTATUS NTAPI HookNtAdjustPrivilegesToken(_In_ HANDLE token_handle,
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
-  uint32_t priv_count = 0u;
-  uint32_t first_luid = 0u;
-  uint32_t first_attrs = 0u;
-  if (new_state != NULL) {
-    TOKEN_PRIVILEGES tp = {0};
-    if (SvSafeCopyBytes(&tp, new_state, sizeof(tp))) {
-      priv_count = tp.PrivilegeCount;
-      if (priv_count > 0u) {
-        first_luid = tp.Privileges[0].Luid.LowPart;
-        first_attrs = tp.Privileges[0].Attributes;
-        if (!disable_all && priv_count > 1u) {
-          bool have_high_enabled =
-              ((first_attrs & (uint32_t)SE_PRIVILEGE_ENABLED) != 0u) &&
-              IsHighValuePrivilegeLuid(first_luid);
-          bool have_any_enabled = ((first_attrs & (uint32_t)SE_PRIVILEGE_ENABLED) != 0u);
-          const uint32_t limit = (priv_count < 16u) ? priv_count : 16u;
-          for (uint32_t i = 1u; i < limit && !have_high_enabled; ++i) {
-            LUID_AND_ATTRIBUTES entry = {0};
-            if (!SvSafeCopyBytes(&entry, &new_state->Privileges[i], sizeof(entry))) {
-              break;
-            }
-            const bool is_enabled = ((entry.Attributes & (uint32_t)SE_PRIVILEGE_ENABLED) != 0u);
-            if (!is_enabled) {
-              continue;
-            }
-            if (IsHighValuePrivilegeLuid(entry.Luid.LowPart)) {
-              first_luid = entry.Luid.LowPart;
-              first_attrs = entry.Attributes;
-              have_high_enabled = true;
-              have_any_enabled = true;
-            } else if (!have_any_enabled) {
-              first_luid = entry.Luid.LowPart;
-              first_attrs = entry.Attributes;
-              have_any_enabled = true;
-            }
-          }
-        }
-      }
-    }
-  }
+  SvPrivilegeRequest request;
+  ReadPrivilegeRequest(new_state, disable_all != FALSE, &request);
   const NTSTATUS status =
       orig(token_handle, disable_all, new_state, buffer_length, prev_state, return_length);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const uint64_t aux = ((uint64_t)priv_count << 32) | (uint64_t)first_luid;
+  const uint64_t aux = ((uint64_t)request.count << 32) | (uint64_t)request.first_luid;
   SvTlvBuilder tlv;
   SvTlvInit(&tlv);
   (void)SvTlvAddPtr(&tlv, 0u, token_handle);
   (void)SvTlvAddU32(&tlv, 1u, disable_all ? 1u : 0u);
-  (void)SvTlvAddU32(&tlv, 2u, priv_count);
-  (void)SvTlvAddU32(&tlv, 3u, first_luid);
-  (void)SvTlvAddU32(&tlv, 4u, first_attrs);
+  (void)SvTlvAddU32(&tlv, 2u, request.count);
+  (void)SvTlvAddU32(&tlv, 3u, request.first_luid);
+  (void)SvTlvAddU32(&tlv, 4u, request.first_attrs);
+  if (request.mask_known) {
+    (void)SvTlvAddU32(&tlv, 5u, request.enabled_mask);
+  }
   SvHookPublishTlvWithCaller(kSvApiNtAdjustPrivilegesToken, kSvApiCatProcess, 0u, (int32_t)status,
                              &caller, aux, &tlv);
   SvReentrancyLeave(slot);
@@ -2968,11 +3238,11 @@ static NTSTATUS NTAPI HookNtQueryInformationWorkerFactory(_In_ HANDLE worker_fac
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(worker_factory, kSvPoolPartyObjWorkerFactory);
   volatile NTSTATUS status = orig(worker_factory, info_class, info, length, ret_len);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(worker_factory, kSvPoolPartyObjWorkerFactory);
   const bool suspicious = remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec;
   if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
     const uint64_t aux = ((uint64_t)info_class << 32) | (uint64_t)length;
@@ -3002,11 +3272,11 @@ static NTSTATUS NTAPI HookNtSetInformationWorkerFactory(_In_ HANDLE worker_facto
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(worker_factory, kSvPoolPartyObjWorkerFactory);
   volatile NTSTATUS status = orig(worker_factory, info_class, info, length);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(worker_factory, kSvPoolPartyObjWorkerFactory);
   const bool suspicious = remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec;
   if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
     const uint64_t aux = ((uint64_t)info_class << 32) | (uint64_t)length;
@@ -3037,11 +3307,11 @@ static NTSTATUS NTAPI HookNtSetIoCompletion(_In_ HANDLE io_completion, _In_opt_ 
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(io_completion, kSvPoolPartyObjIoCompletion);
   volatile NTSTATUS status = orig(io_completion, key_ctx, apc_ctx, io_status, io_status_info);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(io_completion, kSvPoolPartyObjIoCompletion);
   const bool suspicious = remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec;
   if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
     SvTlvBuilder tlv;
@@ -3073,12 +3343,12 @@ static NTSTATUS NTAPI HookNtSetIoCompletionEx(_In_ HANDLE io_completion, _In_ HA
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(io_completion, kSvPoolPartyObjIoCompletion);
   volatile NTSTATUS status =
       orig(io_completion, reserve_handle, key_ctx, apc_ctx, io_status, io_status_info);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(io_completion, kSvPoolPartyObjIoCompletion);
   const bool suspicious = remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec;
   if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
     SvTlvBuilder tlv;
@@ -3144,12 +3414,12 @@ static NTSTATUS NTAPI HookNtAssociateWaitCompletionPacket(
     return passthrough_status;
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(io_completion, kSvPoolPartyObjIoCompletion);
   volatile NTSTATUS status = orig(wait_packet, io_completion, target_object, key_ctx, apc_ctx,
                                   io_status, io_status_info, already_signaled);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(io_completion, kSvPoolPartyObjIoCompletion);
   const bool suspicious = remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec;
   if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
     SvTlvBuilder tlv;
@@ -3217,12 +3487,12 @@ static NTSTATUS NTAPI HookNtAlpcSetInformation(_In_ HANDLE port_handle, _In_ ULO
       assoc_port = pair.completion_port;
     }
   }
+  const bool remote_dup = IsRemoteDupHandleOfType(assoc_port, kSvPoolPartyObjIoCompletion) ||
+                          IsRemoteDupHandleOfType(port_handle, kSvPoolPartyObjAlpcPort);
   volatile NTSTATUS status = orig(port_handle, info_class, port_info, length);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(assoc_port, kSvPoolPartyObjIoCompletion) ||
-                          IsRemoteDupHandleOfType(port_handle, kSvPoolPartyObjAlpcPort);
   const bool suspicious = (info_class == kSvAlpcAssociateCompletionPortClass) &&
                           (remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec);
   if (suspicious || info_class == kSvAlpcAssociateCompletionPortClass ||
@@ -3324,12 +3594,12 @@ static NTSTATUS NTAPI HookNtSetInformationJobObject(_In_ HANDLE job_handle, _In_
       assoc_port = pair.completion_port;
     }
   }
+  const bool remote_dup = IsRemoteDupHandleOfType(assoc_port, kSvPoolPartyObjIoCompletion) ||
+                          IsRemoteDupHandleOfType(job_handle, kSvPoolPartyObjJob);
   volatile NTSTATUS status = orig(job_handle, info_class, job_info, length);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(assoc_port, kSvPoolPartyObjIoCompletion) ||
-                          IsRemoteDupHandleOfType(job_handle, kSvPoolPartyObjJob);
   const bool suspicious = (info_class == kSvJobObjectAssociateCompletionPortClass) &&
                           (remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec);
   if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
@@ -3428,11 +3698,11 @@ static NTSTATUS NTAPI HookNtSetTimer2(_In_ HANDLE timer_handle, _In_ PLARGE_INTE
   if (period != NULL) {
     (void)SvSafeCopyBytes(&per, period, sizeof(per));
   }
+  const bool remote_dup = IsRemoteDupHandleOfType(timer_handle, kSvPoolPartyObjIrTimer);
   volatile NTSTATUS status = orig(timer_handle, due_time, period, params);
 
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
-  const bool remote_dup = IsRemoteDupHandleOfType(timer_handle, kSvPoolPartyObjIrTimer);
   const bool suspicious = remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec;
   if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
     SvTlvBuilder tlv;
@@ -3461,6 +3731,7 @@ static NTSTATUS NTAPI HookTpAllocIoCompletion(_Out_ PVOID* io_return, _In_ HANDL
     return orig(io_return, file_handle, callback, context, environ);
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(file_handle, kSvPoolPartyObjIoCompletion);
   SvReentrancyLeave(slot);
 
   const NTSTATUS status = orig(io_return, file_handle, callback, context, environ);
@@ -3469,7 +3740,6 @@ static NTSTATUS NTAPI HookTpAllocIoCompletion(_Out_ PVOID* io_return, _In_ HANDL
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     const bool unbacked_cb = IsAddressUnbackedExec(callback);
-    const bool remote_dup = IsRemoteDupHandleOfType(file_handle, kSvPoolPartyObjIoCompletion);
     const bool suspicious =
         remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec || unbacked_cb;
     if (suspicious || caller.trust_tier >= kSvCallerTrustApp) {
@@ -3500,6 +3770,7 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletion(_Out_ PVOID* alpc_return, _In_ H
     return orig(alpc_return, alpc_port, callback, context, environ);
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(alpc_port, kSvPoolPartyObjAlpcPort);
   SvReentrancyLeave(slot);
 
   const NTSTATUS status = orig(alpc_return, alpc_port, callback, context, environ);
@@ -3507,7 +3778,6 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletion(_Out_ PVOID* alpc_return, _In_ H
   if (SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    const bool remote_dup = IsRemoteDupHandleOfType(alpc_port, kSvPoolPartyObjAlpcPort);
     const bool unbacked_cb = IsAddressUnbackedExec(callback);
     const bool suspicious =
         remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec || unbacked_cb;
@@ -3539,6 +3809,7 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletionEx(_Out_ PVOID* alpc_return, _In_
     return orig(alpc_return, alpc_port, callback, context, environ);
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(alpc_port, kSvPoolPartyObjAlpcPort);
   SvReentrancyLeave(slot);
 
   const NTSTATUS status = orig(alpc_return, alpc_port, callback, context, environ);
@@ -3546,7 +3817,6 @@ static NTSTATUS NTAPI HookTpAllocAlpcCompletionEx(_Out_ PVOID* alpc_return, _In_
   if (SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    const bool remote_dup = IsRemoteDupHandleOfType(alpc_port, kSvPoolPartyObjAlpcPort);
     const bool unbacked_cb = IsAddressUnbackedExec(callback);
     const bool suspicious =
         remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec || unbacked_cb;
@@ -3578,6 +3848,7 @@ static NTSTATUS NTAPI HookTpAllocJobNotification(_Out_ PVOID* job_return, _In_ H
     return orig(job_return, job_handle, callback, context, environ);
   }
   const void* ret_addr = _ReturnAddress();
+  const bool remote_dup = IsRemoteDupHandleOfType(job_handle, kSvPoolPartyObjJob);
   SvReentrancyLeave(slot);
 
   const NTSTATUS status = orig(job_return, job_handle, callback, context, environ);
@@ -3585,7 +3856,6 @@ static NTSTATUS NTAPI HookTpAllocJobNotification(_Out_ PVOID* job_return, _In_ H
   if (SvReentrancyEnter(&slot)) {
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    const bool remote_dup = IsRemoteDupHandleOfType(job_handle, kSvPoolPartyObjJob);
     const bool unbacked_cb = IsAddressUnbackedExec(callback);
     const bool suspicious =
         remote_dup || caller.trust_tier == kSvCallerTrustUnbackedExec || unbacked_cb;
@@ -4042,9 +4312,8 @@ static NTSTATUS NTAPI HookNtAlertResumeThread(_In_opt_ HANDLE thread_handle,
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
 
-  bool emit_direct_hollow_signal = false;
-  RequestHollowOrGhostResumeSnapshot(thread_handle, target_pid, &caller,
-                                     &emit_direct_hollow_signal);
+  uint32_t hollow_reasons = kSvHollowReasonNone;
+  RequestHollowOrGhostResumeSnapshot(thread_handle, target_pid, &caller, &hollow_reasons);
 
   volatile NTSTATUS status = orig(thread_handle, previous_suspend_count);
 
@@ -4055,9 +4324,8 @@ static NTSTATUS NTAPI HookNtAlertResumeThread(_In_opt_ HANDLE thread_handle,
   (void)SvTlvAddU32(&tlv, 1u, target_tid);
   SvHookPublishTlvWithCaller(kSvApiNtAlertResumeThread, kSvApiCatProcess, 0u, (int32_t)status,
                              &caller, aux, &tlv);
-  if (NT_SUCCESS(status) && emit_direct_hollow_signal) {
-    (void)SvRingPublishSecuritySignal(kSvSignalProcessHollowing, kSvSeverityCritical, 95u,
-                                      caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
+  if (NT_SUCCESS(status) && hollow_reasons != kSvHollowReasonNone) {
+    PublishHollowSignal(hollow_reasons, &caller, aux);
   }
   SvReentrancyLeave(slot);
   return status;

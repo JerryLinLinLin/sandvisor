@@ -16,6 +16,11 @@ namespace Sandvisor.GuestAgent.Services;
 /// bounded SHA-256 Authentihash, deduplicated PKCS#7 certificate extraction, lightweight &lt;= 64 KiB
 /// static structural/capability hints (SVE2 Tag 12), and 3-state live <c>PEB-&gt;ImageBaseAddress</c>
 /// anti-TOCTOU verification (strictly for <see cref="GuestImageKind.ProcessExe"/>).
+/// <para>
+/// Main executables above <see cref="PeStaticInspector.MaxFileHashBytes"/> are hashed last, one at a time,
+/// from their own budget. When that budget is spent the file is reported as
+/// <see cref="PeStaticAnomalies.OversizedDigestSkipped"/>, which the Host never treats as trusted.
+/// </para>
 /// </summary>
 internal sealed class GuestImageSignatureWorker : IDisposable
 {
@@ -26,7 +31,8 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         ulong ProcessStartKey,
         string ImagePath,
         DateTimeOffset StartedAtUtc,
-        GuestImageKind ImageKind = GuestImageKind.ProcessExe);
+        GuestImageKind ImageKind = GuestImageKind.ProcessExe,
+        bool IsRecheck = false);
 
     private readonly record struct StaticFileCacheKey(
         string NormalizedPath,
@@ -37,9 +43,23 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         PeStaticInspectionResult Inspection,
         PeStaticInspector.LightweightStaticHints StaticHints);
 
+    private readonly record struct DiskFileIdentity(
+        string NormalizedPath,
+        long FileSizeBytes,
+        long LastWriteTimeUtcTicks,
+        uint VolumeSerialNumber,
+        ulong FileIndex);
+
+    private readonly record struct RunningImageInspection(
+        CachedStaticInspection Result,
+        int ProcessId,
+        ulong ProcessStartKey,
+        DateTimeOffset StartedAtUtc);
+
     private const int ChannelCapacity = 1024;
     private const int MaxCompletedQueueEntries = 2048;
     private const int MaxStaticFileCacheEntries = 1024;
+    private const int MaxRunningImageEntries = 128;
     private const int MaxTransmittedCertHashes = 4096;
     private const int LiveHeaderReadBytes = 4096;
     private const int Peb64ImageBaseAddressOffset = 0x10;
@@ -50,14 +70,19 @@ internal sealed class GuestImageSignatureWorker : IDisposable
     private readonly Func<int, ulong, DateTimeOffset, PeHeaderIdentity, GuestImageHeaderMatchState> _liveHeaderChecker;
     private readonly Channel<WorkItem> _workChannel;
     private readonly Channel<WorkItem> _moduleWorkChannel;
+    private readonly Channel<WorkItem> _largeProgramWorkChannel;
     private readonly AutoResetEvent _workAvailable = new(initialState: false);
     private readonly Lock _queueLock = new();
     private readonly Queue<GuestProcessImageSignatureEvent> _completedQueue = new();
     private readonly HashSet<string> _transmittedCertBlobHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<StaticFileCacheKey, CachedStaticInspection> _staticFileCache = [];
+    private readonly Dictionary<DiskFileIdentity, RunningImageInspection> _runningImages = [];
     private readonly Thread _workerThread;
+    private readonly long _largeProgramHashBudgetBytes;
 
+    private CancellationTokenSource _sessionCancellation = new();
     private long _remainingHashBudgetBytes = PeStaticInspector.DefaultSandboxHashBudgetBytes;
+    private long _remainingLargeProgramHashBudgetBytes;
     private long _remainingModuleHashBudgetBytes = DefaultModuleHashBudgetBytes;
     private int _completedCount;
     private int _sessionGeneration;
@@ -66,10 +91,13 @@ internal sealed class GuestImageSignatureWorker : IDisposable
 
     public GuestImageSignatureWorker(
         Action onItemCompleted,
-        Func<int, ulong, DateTimeOffset, PeHeaderIdentity, GuestImageHeaderMatchState>? liveHeaderChecker = null)
+        Func<int, ulong, DateTimeOffset, PeHeaderIdentity, GuestImageHeaderMatchState>? liveHeaderChecker = null,
+        long largeProgramHashBudgetBytes = PeStaticInspector.DefaultLargeProgramHashBudgetBytes)
     {
         ArgumentNullException.ThrowIfNull(onItemCompleted);
 
+        _largeProgramHashBudgetBytes = largeProgramHashBudgetBytes;
+        _remainingLargeProgramHashBudgetBytes = largeProgramHashBudgetBytes;
         _onItemCompleted = onItemCompleted;
         _liveHeaderChecker = liveHeaderChecker ?? CheckLiveProcessPeHeader;
         _workChannel = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(ChannelCapacity)
@@ -87,6 +115,15 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             AllowSynchronousContinuations = false,
         });
 
+        // Written only by the worker itself; a full queue makes it report the oversized result at once.
+        _largeProgramWorkChannel = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(ChannelCapacity)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleReader = true,
+            SingleWriter = true,
+            AllowSynchronousContinuations = false,
+        });
+
         _workerThread = new Thread(RunWorkerLoop)
         {
             IsBackground = true,
@@ -101,6 +138,8 @@ internal sealed class GuestImageSignatureWorker : IDisposable
     public long RemainingHashBudgetBytes => Interlocked.Read(ref _remainingHashBudgetBytes);
 
     public long RemainingModuleHashBudgetBytes => Interlocked.Read(ref _remainingModuleHashBudgetBytes);
+
+    public long RemainingLargeProgramHashBudgetBytes => Interlocked.Read(ref _remainingLargeProgramHashBudgetBytes);
 
     public bool Enqueue(int processId, ulong processStartKey, string imagePath, DateTimeOffset startedAtUtc) =>
         Enqueue(processId, processStartKey, imagePath, startedAtUtc, GuestImageKind.ProcessExe);
@@ -151,9 +190,16 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             return;
         }
 
+        // Swap the token before the generation so work enqueued after this call never sees the cancelled one.
+        using (CancellationTokenSource previous = Interlocked.Exchange(ref _sessionCancellation, new CancellationTokenSource()))
+        {
+            previous.Cancel();
+        }
+
         _ = Interlocked.Increment(ref _sessionGeneration);
         Interlocked.Exchange(ref _remainingHashBudgetBytes, PeStaticInspector.DefaultSandboxHashBudgetBytes);
         Interlocked.Exchange(ref _remainingModuleHashBudgetBytes, DefaultModuleHashBudgetBytes);
+        Interlocked.Exchange(ref _remainingLargeProgramHashBudgetBytes, _largeProgramHashBudgetBytes);
 
         // Drain any stale unstarted work items from pre-claim standby activity.
         while (_workChannel.Reader.TryRead(out _))
@@ -164,11 +210,16 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         {
         }
 
+        while (_largeProgramWorkChannel.Reader.TryRead(out _))
+        {
+        }
+
         lock (_queueLock)
         {
             _completedQueue.Clear();
             _transmittedCertBlobHashes.Clear();
             _staticFileCache.Clear();
+            _runningImages.Clear();
             Volatile.Write(ref _completedCount, 0);
         }
     }
@@ -270,6 +321,9 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         Volatile.Write(ref _stopRequested, 1);
         _ = _workChannel.Writer.TryComplete();
         _ = _moduleWorkChannel.Writer.TryComplete();
+        _ = _largeProgramWorkChannel.Writer.TryComplete();
+        CancellationTokenSource sessionCancellation = Volatile.Read(ref _sessionCancellation);
+        sessionCancellation.Cancel();
         SignalWorkAvailable();
 
         if (_workerThread.IsAlive && _workerThread != Thread.CurrentThread)
@@ -278,6 +332,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         }
 
         _workAvailable.Dispose();
+        sessionCancellation.Dispose();
     }
 
     private void SignalWorkAvailable()
@@ -295,17 +350,23 @@ internal sealed class GuestImageSignatureWorker : IDisposable
     {
         while (Volatile.Read(ref _stopRequested) == 0 && Volatile.Read(ref _disposed) == 0)
         {
-            // Strict two-tier priority: always drain main process EXE inspections ahead of
-            // lower-priority LoadedModule / KernelDriver inspections.
+            // Strict priority: ordinary main process EXE inspections first, then LoadedModule / KernelDriver,
+            // then large programs, whose hash takes long enough to hold up everything behind it.
             if (_workChannel.Reader.TryRead(out WorkItem exeItem))
             {
-                SafeProcessWorkItem(exeItem);
+                SafeProcessWorkItem(exeItem, isLargeProgramPass: false);
                 continue;
             }
 
             if (_moduleWorkChannel.Reader.TryRead(out WorkItem moduleItem))
             {
-                SafeProcessWorkItem(moduleItem);
+                SafeProcessWorkItem(moduleItem, isLargeProgramPass: false);
+                continue;
+            }
+
+            if (_largeProgramWorkChannel.Reader.TryRead(out WorkItem largeItem))
+            {
+                SafeProcessWorkItem(largeItem, isLargeProgramPass: true);
                 continue;
             }
 
@@ -320,11 +381,15 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         }
     }
 
-    private void SafeProcessWorkItem(WorkItem item)
+    private void SafeProcessWorkItem(WorkItem item, bool isLargeProgramPass)
     {
         try
         {
-            ProcessWorkItem(item);
+            ProcessWorkItem(item, isLargeProgramPass);
+        }
+        catch (OperationCanceledException)
+        {
+            // Session reset or shutdown while hashing; the result would be discarded anyway.
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -332,14 +397,26 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         }
     }
 
-    private void ProcessWorkItem(WorkItem item)
+    private void ProcessWorkItem(WorkItem item, bool isLargeProgramPass)
     {
         int startGen = Volatile.Read(ref _sessionGeneration);
+        CancellationToken cancellationToken = Volatile.Read(ref _sessionCancellation).Token;
         PeStaticInspectionResult diskResult = InspectDiskFileWithSessionCache(
-            item.ImagePath,
-            item.ImageKind,
-            out PeStaticInspector.LightweightStaticHints staticHints);
+            item,
+            isLargeProgramPass,
+            cancellationToken,
+            out PeStaticInspector.LightweightStaticHints staticHints,
+            out DiskFileIdentity? runningImageKey);
         if (!diskResult.IsPe && diskResult.Flags == PeStaticAnomalies.NotPe)
+        {
+            return;
+        }
+
+        if (!isLargeProgramPass
+            && item.ImageKind == GuestImageKind.ProcessExe
+            && diskResult.IsOversizedDigestSkipped
+            && diskResult.FileSizeBytes > PeStaticInspector.MaxFileHashBytes
+            && _largeProgramWorkChannel.Writer.TryWrite(item))
         {
             return;
         }
@@ -356,9 +433,55 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                 : GuestImageHeaderMatchState.PostExitOrPplSkipped)
             : GuestImageHeaderMatchState.NotChecked;
 
+        PeHeaderIdentity? mismatchedLiveHeader = null;
+        if (liveState == GuestImageHeaderMatchState.ToctouMismatch)
+        {
+            bool diskRead = TryReadDiskHeader(item.ImagePath, out PeHeaderIdentity diskHeader);
+            if (!diskRead
+                || !TryReadLiveHeader(item.ProcessId, item.ProcessStartKey, item.StartedAtUtc, out PeHeaderIdentity? liveHeader))
+            {
+                // One read alone proves nothing, neither a mismatch nor that the file is what is running.
+                liveState = GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                diskResult = diskResult with { Flags = diskResult.Flags | PeStaticAnomalies.InspectionReadFailed };
+            }
+            else if (liveHeader != diskHeader)
+            {
+                mismatchedLiveHeader = liveHeader;
+                diskResult = diskResult with { HeaderIdentity = diskHeader };
+            }
+            else if (diskHeader == diskResult.HeaderIdentity)
+            {
+                liveState = GuestImageHeaderMatchState.LiveHeaderMatched;
+            }
+            else if (!item.IsRecheck)
+            {
+                // The process runs the file that is there now, but another one was inspected.
+                lock (_queueLock)
+                {
+                    _staticFileCache.Clear();
+                    _runningImages.Clear();
+                }
+
+                ProcessWorkItem(item with { IsRecheck = true }, isLargeProgramPass);
+                return;
+            }
+            else
+            {
+                liveState = GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                diskResult = diskResult with { Flags = diskResult.Flags | PeStaticAnomalies.InspectionReadFailed };
+            }
+        }
+
         if (Volatile.Read(ref _sessionGeneration) != startGen || Volatile.Read(ref _disposed) != 0)
         {
             return;
+        }
+
+        if (runningImageKey is { } key
+            && liveState == GuestImageHeaderMatchState.LiveHeaderMatched
+            && item.ProcessStartKey != 0ul)
+        {
+            RememberRunningImage(key, item, new CachedStaticInspection(diskResult, staticHints));
         }
 
         var ev = new GuestProcessImageSignatureEvent(
@@ -385,7 +508,8 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             ArchitectureCode: staticHints.ArchitectureCode,
             MaxEntropyCenti: staticHints.MaxEntropyCenti,
             ImportCount: staticHints.ImportCount,
-            StaticMetricsFlags: staticHints.StaticMetricsFlags);
+            StaticMetricsFlags: staticHints.StaticMetricsFlags,
+            MismatchedLiveHeader: mismatchedLiveHeader);
 
         bool enqueued = false;
         lock (_queueLock)
@@ -409,19 +533,63 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         }
     }
 
-    private unsafe PeStaticInspectionResult InspectDiskFileWithSessionCache(
-        string imagePath,
-        GuestImageKind imageKind,
-        out PeStaticInspector.LightweightStaticHints staticHints)
+    private void RememberRunningImage(DiskFileIdentity key, WorkItem item, CachedStaticInspection result)
+    {
+        lock (_queueLock)
+        {
+            if (_runningImages.Count >= MaxRunningImageEntries && !_runningImages.ContainsKey(key))
+            {
+                _runningImages.Clear();
+            }
+
+            _runningImages[key] = new RunningImageInspection(
+                result,
+                item.ProcessId,
+                item.ProcessStartKey,
+                item.StartedAtUtc);
+        }
+    }
+
+    /// <summary>
+    /// Reuses the inspection of the same file for a further process while an earlier process started from it
+    /// is still running. Windows maps both from the one image section it created for the earlier process, so
+    /// the code they run is identical even if the file on disk has been changed in between.
+    /// </summary>
+    private bool TryGetRunningImage(DiskFileIdentity key, WorkItem item, out CachedStaticInspection result)
+    {
+        RunningImageInspection running;
+        lock (_queueLock)
+        {
+            if (!_runningImages.TryGetValue(key, out running))
+            {
+                result = default;
+                return false;
+            }
+        }
+
+        result = running.Result;
+        return running.ProcessStartKey < item.ProcessStartKey
+            && _liveHeaderChecker(
+                running.ProcessId,
+                running.ProcessStartKey,
+                running.StartedAtUtc,
+                result.Inspection.HeaderIdentity) == GuestImageHeaderMatchState.LiveHeaderMatched;
+    }
+
+    private PeStaticInspectionResult InspectDiskFileWithSessionCache(
+        WorkItem item,
+        bool isLargeProgramPass,
+        CancellationToken cancellationToken,
+        out PeStaticInspector.LightweightStaticHints staticHints,
+        out DiskFileIdentity? runningImageKey)
     {
         staticHints = default;
+        runningImageKey = null;
 
         if (!TryOpenPinnedDiskFileHandle(
-            imagePath,
+            item.ImagePath,
             out SafeFileHandle? handle,
-            out string normalizedCachePath,
-            out long fileLength,
-            out long lastWriteTicks)
+            out DiskFileIdentity identity)
             || handle is null)
         {
             return CreateReadFailedResult();
@@ -432,8 +600,11 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             // Restrict the metadata-keyed static file cache strictly to admin-protected OS/Program Files
             // roots so an unprivileged guest process can never poison cached Authenticode/Tag 12 results
             // in writable directories (e.g. C:\Temp) via in-place overwrite + SetFileTime.
-            bool allowStaticCache = IsProtectedStaticCachePath(normalizedCachePath);
-            var cacheKey = new StaticFileCacheKey(normalizedCachePath, fileLength, lastWriteTicks);
+            bool allowStaticCache = IsProtectedStaticCachePath(identity.NormalizedPath);
+            var cacheKey = new StaticFileCacheKey(
+                identity.NormalizedPath,
+                identity.FileSizeBytes,
+                identity.LastWriteTimeUtcTicks);
             if (allowStaticCache)
             {
                 lock (_queueLock)
@@ -446,34 +617,64 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                 }
             }
 
-            ref long targetBudget = ref (imageKind == GuestImageKind.ProcessExe
-                ? ref _remainingHashBudgetBytes
-                : ref _remainingModuleHashBudgetBytes);
+            bool allowRunningImageReuse = !allowStaticCache && item.ImageKind == GuestImageKind.ProcessExe;
+            if (allowRunningImageReuse && TryGetRunningImage(identity, item, out CachedStaticInspection reused))
+            {
+                staticHints = reused.StaticHints;
+                return reused.Inspection;
+            }
+
+            ref long targetBudget = ref (item.ImageKind != GuestImageKind.ProcessExe
+                ? ref _remainingModuleHashBudgetBytes
+                : ref (isLargeProgramPass
+                    ? ref _remainingLargeProgramHashBudgetBytes
+                    : ref _remainingHashBudgetBytes));
 
             long budgetSnapshot = Interlocked.Read(ref targetBudget);
             long localBudget = budgetSnapshot;
-            PeStaticInspectionResult inspected = PeStaticInspector.InspectHandle(
-                handle,
-                ref localBudget,
-                knownLength: fileLength,
-                yieldEvery1MiB: true);
-
-            long spent = Math.Max(0L, budgetSnapshot - localBudget);
-            if (spent > 0)
+            PeStaticInspectionResult inspected;
+            try
             {
-                _ = Interlocked.Add(ref targetBudget, -spent);
-                if (Interlocked.Read(ref targetBudget) < 0)
+                inspected = PeStaticInspector.InspectHandle(
+                    handle,
+                    ref localBudget,
+                    knownLength: identity.FileSizeBytes,
+                    yieldEvery1MiB: true,
+                    maxFileHashBytes: isLargeProgramPass
+                        ? PeStaticInspector.MaxMainProgramHashBytes
+                        : PeStaticInspector.MaxFileHashBytes,
+                    cancellationToken);
+            }
+            finally
+            {
+                long spent = Math.Max(0L, budgetSnapshot - localBudget);
+                if (spent > 0 && !cancellationToken.IsCancellationRequested)
                 {
-                    Interlocked.Exchange(ref targetBudget, 0L);
+                    _ = Interlocked.Add(ref targetBudget, -spent);
+                    if (Interlocked.Read(ref targetBudget) < 0)
+                    {
+                        Interlocked.Exchange(ref targetBudget, 0L);
+                    }
                 }
+            }
+
+            if (inspected.BytesHashed > 0 && !IsUnchangedSinceOpen(handle, identity))
+            {
+                // A digest over bytes from before and after a write proves nothing about either version.
+                return CreateReadFailedResult();
             }
 
             if (inspected.IsPe && (inspected.Flags & PeStaticAnomalies.InspectionReadFailed) == 0)
             {
                 staticHints = PeStaticInspector.ExtractLightweightStaticHints(
                     handle,
-                    knownLength: fileLength,
+                    knownLength: identity.FileSizeBytes,
                     existingMarker: inspected.VersionProfile.Marker);
+
+                if (allowRunningImageReuse && inspected.AuthentihashSha256Hex is not null)
+                {
+                    runningImageKey = identity;
+                }
 
                 if (allowStaticCache)
                 {
@@ -536,17 +737,18 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             || normalizedUpperPath.StartsWith(s_cachePf86Prefix, StringComparison.Ordinal);
     }
 
+    private static bool IsUnchangedSinceOpen(SafeFileHandle handle, DiskFileIdentity identity) =>
+        GuestSystemNative.GetFileInformationByHandle(handle, out GuestSystemNative.ByHandleFileInformation now)
+        && (((long)now.FileSizeHigh << 32) | now.FileSizeLow) == identity.FileSizeBytes
+        && now.LastWriteTime.ToInt64() == identity.LastWriteTimeUtcTicks;
+
     private static unsafe bool TryOpenPinnedDiskFileHandle(
         string imagePath,
         out SafeFileHandle? fileHandle,
-        out string normalizedCachePath,
-        out long fileLength,
-        out long lastWriteTicks)
+        out DiskFileIdentity identity)
     {
         fileHandle = null;
-        normalizedCachePath = string.Empty;
-        fileLength = 0;
-        lastWriteTicks = 0;
+        identity = default;
 
         if (string.IsNullOrWhiteSpace(imagePath))
         {
@@ -561,6 +763,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
         }
 
         string win32Path;
+        string normalizedCachePath;
         if (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
             // Require a local drive letter immediately after \\?\ so \\?\UNC\... and
@@ -698,8 +901,12 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             }
 
             fileHandle = handle;
-            fileLength = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
-            lastWriteTicks = info.LastWriteTime.ToInt64();
+            identity = new DiskFileIdentity(
+                normalizedCachePath,
+                ((long)info.FileSizeHigh << 32) | info.FileSizeLow,
+                info.LastWriteTime.ToInt64(),
+                info.VolumeSerialNumber,
+                ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow);
             return true;
         }
         catch
@@ -722,23 +929,61 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             EmbeddedPkcs7Der: null,
             VersionProfile: new PeStaticVersionProfile());
 
+    private static bool TryReadDiskHeader(string imagePath, out PeHeaderIdentity header)
+    {
+        header = default;
+        if (!TryOpenPinnedDiskFileHandle(imagePath, out SafeFileHandle? handle, out _) || handle is null)
+        {
+            return false;
+        }
+
+        using (handle)
+        {
+            long noHashBudget = 0;
+            PeStaticInspectionResult inspected = PeStaticInspector.InspectHandle(handle, ref noHashBudget);
+            header = inspected.HeaderIdentity;
+            return inspected.IsPe;
+        }
+    }
+
     /// <summary>
-    /// Performs the 3-state anti-TOCTOU live process PE header check:
-    /// opens with <c>PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ</c>, verifies
-    /// <c>ProcessStartKey</c> (or <c>CreateTime</c>) BEFORE reading <c>PEB-&gt;ImageBaseAddress</c>,
-    /// returns <see cref="GuestImageHeaderMatchState.PostExitOrPplSkipped"/> on process exit,
-    /// PID reuse, or PPL <c>ACCESS_DENIED</c>, and returns <see cref="GuestImageHeaderMatchState.ToctouMismatch"/>
-    /// ONLY when both live and disk PE headers were successfully read and explicitly diverge.
+    /// Performs the 3-state anti-TOCTOU live process PE header check: returns
+    /// <see cref="GuestImageHeaderMatchState.PostExitOrPplSkipped"/> on process exit, PID reuse, or PPL
+    /// <c>ACCESS_DENIED</c>, and <see cref="GuestImageHeaderMatchState.ToctouMismatch"/> ONLY when the live
+    /// PE header was successfully read and explicitly diverges from <paramref name="diskIdentity"/>.
     /// </summary>
-    internal static unsafe GuestImageHeaderMatchState CheckLiveProcessPeHeader(
+    internal static GuestImageHeaderMatchState CheckLiveProcessPeHeader(
         int processId,
         ulong expectedProcessStartKey,
         DateTimeOffset expectedStartedAtUtc,
         PeHeaderIdentity diskIdentity)
     {
-        if (processId <= 4 || sizeof(nint) != 8)
+        if (!TryReadLiveHeader(processId, expectedProcessStartKey, expectedStartedAtUtc, out PeHeaderIdentity? liveHeader))
         {
             return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+        }
+
+        return liveHeader == diskIdentity
+            ? GuestImageHeaderMatchState.LiveHeaderMatched
+            : GuestImageHeaderMatchState.ToctouMismatch;
+    }
+
+    /// <summary>
+    /// Opens the process with <c>PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ</c>, verifies
+    /// <c>ProcessStartKey</c> (or <c>CreateTime</c>) BEFORE reading <c>PEB-&gt;ImageBaseAddress</c>, and reads the
+    /// header there. Every failed or short read returns <see langword="false"/>. The header is
+    /// <see langword="null"/> when a 32-bit process has two different image addresses, which no header on disk matches.
+    /// </summary>
+    private static unsafe bool TryReadLiveHeader(
+        int processId,
+        ulong expectedProcessStartKey,
+        DateTimeOffset expectedStartedAtUtc,
+        out PeHeaderIdentity? header)
+    {
+        header = null;
+        if (processId <= 4 || sizeof(nint) != 8)
+        {
+            return false;
         }
 
         using SafeKernelHandle processHandle = GuestSystemNative.OpenProcess(
@@ -747,7 +992,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             (uint)processId);
         if (processHandle.IsInvalid)
         {
-            return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+            return false;
         }
 
         bool refAdded = false;
@@ -762,7 +1007,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                 ulong liveStartKey = ApiHookInjector.TryQueryProcessStartKey(rawHandle);
                 if (liveStartKey == 0ul || liveStartKey != expectedProcessStartKey)
                 {
-                    return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                    return false;
                 }
             }
             else
@@ -774,19 +1019,19 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                     out _,
                     out _))
                 {
-                    return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                    return false;
                 }
 
                 long fileTime = creationTime.ToInt64();
                 if (fileTime <= 0)
                 {
-                    return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                    return false;
                 }
 
                 DateTimeOffset liveCreatedUtc = DateTimeOffset.FromFileTime(fileTime).ToUniversalTime();
                 if (Math.Abs((liveCreatedUtc - expectedStartedAtUtc).TotalSeconds) > ProcessCreateTimeToleranceSeconds)
                 {
-                    return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                    return false;
                 }
             }
 
@@ -837,7 +1082,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                 {
                     if (imageBase64 != nint.Zero && (ulong)imageBase32 != (ulong)imageBase64)
                     {
-                        return GuestImageHeaderMatchState.ToctouMismatch;
+                        return true;
                     }
 
                     imageBase = (nint)imageBase32;
@@ -846,7 +1091,7 @@ internal sealed class GuestImageSignatureWorker : IDisposable
 
             if (imageBase == nint.Zero)
             {
-                return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                return false;
             }
 
             // Step 3: Read 4 KB PE header page from live mapped ImageBaseAddress.
@@ -865,25 +1110,20 @@ internal sealed class GuestImageSignatureWorker : IDisposable
                         out headerBytesRead);
                 }
 
-                if (headerReadStatus < 0 || headerBytesRead < 0x100u)
+                if (headerReadStatus < 0 || headerBytesRead != (nuint)LiveHeaderReadBytes)
                 {
-                    return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                    return false;
                 }
 
-                int readableLen = (int)Math.Min(headerBytesRead, (nuint)LiveHeaderReadBytes);
                 if (!PeStaticInspector.TryReadPeHeaderIdentity(
-                    headerBuf.AsSpan(0, readableLen),
+                    headerBuf.AsSpan(0, LiveHeaderReadBytes),
                     out PeHeaderIdentity liveIdentity))
                 {
-                    return GuestImageHeaderMatchState.PostExitOrPplSkipped;
+                    return false;
                 }
 
-                bool headerMatches = liveIdentity.TimeDateStamp == diskIdentity.TimeDateStamp
-                    && liveIdentity.SizeOfImage == diskIdentity.SizeOfImage
-                    && liveIdentity.CheckSum == diskIdentity.CheckSum;
-                return headerMatches
-                    ? GuestImageHeaderMatchState.LiveHeaderMatched
-                    : GuestImageHeaderMatchState.ToctouMismatch;
+                header = liveIdentity;
+                return true;
             }
             finally
             {

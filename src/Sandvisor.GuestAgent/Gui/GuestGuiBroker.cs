@@ -44,7 +44,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
 
     private readonly Action _onLeaseExpired;
     private readonly Action? _onLeaseRefreshed;
-    private readonly Action<int, string?> _attachLaunchedProcessToBusinessJob;
+    private readonly Action<int, string?, bool> _attachLaunchedProcessToBusinessJob;
     private readonly GuestPathInspector _pathInspector;
     private readonly string? _railTrackerPipeName;
     private readonly ILogger? _logger;
@@ -77,7 +77,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
 
     public GuestGuiBroker(
         Action onLeaseExpired,
-        Action<int, string?> attachLaunchedProcessToBusinessJob,
+        Action<int, string?, bool> attachLaunchedProcessToBusinessJob,
         GuestPathInspector pathInspector,
         string? railTrackerPipeName = null,
         ILogger? logger = null,
@@ -1467,7 +1467,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
                             desktopName: @"winsta0\default",
                             createNoWindow: false,
                             jobTracker: null,
-                            onProcessCreatedSuspended: pid => _attachLaunchedProcessToBusinessJob(pid, targetPath));
+                            onProcessCreatedSuspended: pid => _attachLaunchedProcessToBusinessJob(pid, targetPath, true));
 
                         procHandle.Dispose();
 
@@ -1623,7 +1623,7 @@ internal sealed class GuestGuiBroker : IAsyncDisposable
                 {
                     try
                     {
-                        _attachLaunchedProcessToBusinessJob(launchedPid, targetPath);
+                        _attachLaunchedProcessToBusinessJob(launchedPid, targetPath, false);
                     }
                     catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
                     {

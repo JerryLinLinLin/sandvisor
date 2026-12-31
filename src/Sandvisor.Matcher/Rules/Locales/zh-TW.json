@@ -77,10 +77,35 @@
       "benignContext": "辦公軟體在編輯文件時會建立鎖定檔（~$*）、執行暫存檔原子儲存、更新最近文件清單並提交列印佇列。",
       "maliciousContext": "惡意文件通常會偏離正常編輯模式，表現為啟動指令碼直譯器、命令列或載入遠端範本。"
     },
+    "SV.Benign.Installer.Components": {
+      "groupTitle": "安裝驅動程式、服務與共用元件",
+      "benignContext": "安裝程式和裝置工具會加入驅動程式、註冊背景服務，並安裝其他軟體所需的共用執行階段元件。",
+      "maliciousContext": "惡意軟體也能以同樣方式安裝自己的驅動程式或服務。此項目僅描述這個步驟，不代表該程式可信。"
+    },
+    "SV.Benign.Updater.Maintenance": {
+      "groupTitle": "程式更新自身檔案",
+      "benignContext": "會自動更新的程式會移走舊檔案、放入新版本，並設定定期更新檢查。",
+      "maliciousContext": "惡意軟體可能替換其他程式的檔案，或以「更新」命名的工作作掩護。此項目僅描述這個步驟，不代表該程式可信。"
+    },
+    "SV.Benign.Utility.DesktopApps": {
+      "groupTitle": "桌面應用程式的結構與啟動方式",
+      "benignContext": "許多桌面應用程式以內建瀏覽器引擎執行並使用多個輔助處理程序，系統匣應用程式則會在使用者登入時啟動。",
+      "maliciousContext": "惡意軟體也能使用同樣的應用程式框架，或在登入時自動啟動。此項目僅描述該程式，不代表其可信。"
+    },
+    "SV.Benign.Utility.DiskTools": {
+      "groupTitle": "磁碟映像工具",
+      "benignContext": "將磁碟映像寫入 USB 隨身碟的工具會讀取映像檔，然後在寫入前鎖定並卸載目標磁碟機。",
+      "maliciousContext": "磁碟抹除類惡意軟體同樣會鎖定並卸載磁碟區。此處僅依檔案名稱辨識工具，任何程式都能仿冒該名稱。"
+    },
+    "SV.Benign.Utility.RemoteControl": {
+      "groupTitle": "遠端控制軟體",
+      "benignContext": "遠端協助程式會連接兩部電腦並共用螢幕，讓他人查看和控制桌面。",
+      "maliciousContext": "遠端控制軟體可能遭到濫用。攻擊者和詐騙者也會安裝它來接管電腦，而且其檔案名稱很容易被仿冒。"
+    },
     "SV.Persist.Autostart.HighRisk": {
       "groupTitle": "高危登入與自啟動持久化",
       "benignContext": "企業群組原則或舊版管理指令碼偶爾會修改啟動原則機碼，但現代安裝程式通常僅使用常規 Run 機碼。",
-      "maliciousContext": "攻擊者常濫用原則 Run 機碼、Winlogon Load、Active Setup、RunOnceEx 或將指令碼重新命名移入啟動目錄以維持持久化。"
+      "maliciousContext": "攻擊者常濫用原則 Run 機碼、Winlogon Load、Active Setup、RunOnceEx 或將檔案重新命名移入啟動資料夾以維持持久化。"
     },
     "SV.Persist.Logon.Hijack": {
       "groupTitle": "Winlogon 外殼與登入元件劫持",
@@ -162,6 +187,16 @@
       "benignContext": "維運診斷指令碼或排障工具偶爾會連續呼叫多個系統資訊查詢命令。",
       "maliciousContext": "短時間內高頻連續執行多個偵察命令（whoami、net、ipconfig、nltest、tasklist 等）是入侵後環境摸排的典型特徵。"
     },
+    "SV.Persist.LocalAccount.Create": {
+      "groupTitle": "透過命令列建立本機使用者帳戶",
+      "benignContext": "一些安裝程式會為自己的服務建立帳戶，系統管理員也會為其他人建立帳戶。",
+      "maliciousContext": "攻擊者會建立帳戶以便日後再次進入，通常還會授予系統管理員權限或遠端桌面存取權。"
+    },
+    "SV.Persist.LocalAccount.Admin": {
+      "groupTitle": "透過命令列授予帳戶系統管理員或遠端桌面存取權",
+      "benignContext": "系統管理員在設定電腦時會這樣做，一般應用程式不需要。",
+      "maliciousContext": "攻擊者會把帳戶加入這些群組，以維持對電腦的完全控制或從遠端登入。"
+    },
     "SV.Discovery.Wmi.Recon": {
       "groupTitle": "反分析虛擬機探測與 WMI 列舉",
       "benignContext": "硬體資訊工具與軟體授權模組偶爾會透過 WMI 讀取主機板、BIOS 或系統屬性。",
@@ -181,6 +216,11 @@
       "groupTitle": "防火牆停用與系統管理工具鎖定",
       "benignContext": "正常應用不會全域關閉 Windows 防火牆，更不會停用使用者的工作管理員、登錄編輯程式或控制台。",
       "maliciousContext": "關閉防火牆暴露後門連接埠，而停用系統管理工具（常見於勒索或流氓軟體）用於阻止使用者中止惡意程序。"
+    },
+    "SV.Defense.Masquerade.Program": {
+      "groupTitle": "程式偽裝成其他程式",
+      "benignContext": "Windows 會把這些程式放在自己的資料夾中。除了測試環境和少數可攜式工具，其他位置很少出現同名複本。",
+      "maliciousContext": "惡意軟體會把自身或 PowerShell 改成 Windows 程式的名稱，在程序清單中顯得正常，並避開依名稱檢查 PowerShell 的規則。"
     },
     "SV.Observe.Persistence.Info": {
       "groupTitle": "常規持久化位置變動觀測（資訊級）",
@@ -227,6 +267,11 @@
       "benignContext": "常規桌面軟體絕不會寫入 SAM 檔案、以讀記憶體權限開啟 LSASS 或執行 procdump/comsvcs/reg save 匯出系統憑證。",
       "maliciousContext": "高危憑證傾印特徵，直指 LSASS 程序記憶體、SAM/SYSTEM/SECURITY 區段或 Active Directory NTDS 資料庫。"
     },
+    "SV.Creds.Lsass.ProcessList": {
+      "groupTitle": "列出所有程序時開啟了 LSASS",
+      "benignContext": "工作管理員、監控工具和列出程序的指令碼會以讀取權限開啟每個程序，而 Windows 會拒絕其中對 LSASS 的存取。",
+      "maliciousContext": "攻擊者可能先開啟許多其他程序，以掩飾對 LSASS 的嘗試，因此這裡仍會顯示為輕微發現。"
+    },
     "SV.Creds.Secrets.Harvest": {
       "groupTitle": "私鑰、DPAPI 主金鑰、加密錢包與聊天權杖採集",
       "benignContext": "開發 CLI、錢包軟體與聊天用戶端僅存取各自目錄，其他程式讀取這些敏感檔案屬於異常憑證採集。",
@@ -252,6 +297,11 @@
       "benignContext": "常規桌面軟體不會掃描內網網段、向遠端 ADMIN$/C$/IPC$ 寫入可執行酬載、觸發 PsExec/Impacket 模式或向行動磁碟自我複製。",
       "maliciousContext": "偵測區域網路橫向連接埠掃描、SMB 管理共用投遞、PsExec/Impacket 特徵及行動儲存蠕蟲傳播。"
     },
+    "SV.Worm.ScriptHost.Smb": {
+      "groupTitle": "指令碼直接連線至 Windows 檔案共用連接埠",
+      "benignContext": "系統管理員有時會用 PowerShell 測試 445 連接埠。正常的檔案共用由 Windows 本身處理，指令碼很少直接連線至這個連接埠。",
+      "maliciousContext": "透過網路散布或收集密碼雜湊的指令碼會自行連線至 445 連接埠，而不使用 Windows 檔案共用服務。"
+    },
     "SV.Worm.Lateral.Exec": {
       "groupTitle": "遠端服務、WinRM、RDP、SSH 與具名管道橫向移動",
       "benignContext": "伺服器維運人員會按需使用 WinRM、SSH 或 RDP，但沙盒中執行的一般程式發起遠端服務、WinRM 或 DCOM 橫向執行高度異常。",
@@ -273,9 +323,24 @@
       "maliciousContext": "偵測命令列上傳、rclone 雲端外傳、Temp 批次打包暫存、非瀏覽器大流量外發、BITS 遠端傳輸及批次讀取主機共用目錄。"
     },
     "SV.C2.Rmm.Tools": {
-      "groupTitle": "遠端維運工具（RMM）與反向代理通道",
-      "benignContext": "IT 支援團隊在授權遠端協助時會使用 AnyDesk 或 TeamViewer，但未知安裝套件靜默釋放可攜版 RMM 或內網穿透代理高度可疑。",
-      "maliciousContext": "攻擊者常在 Temp/AppData 投放可攜版 RMM 代理、chisel/frp/plink 反向通道或 netcat 反彈工具以長期控制主機。"
+      "groupTitle": "遠端控制軟體",
+      "benignContext": "技術支援人員以及協助家人的使用者會用這類程式從遠端檢視和控制電腦。",
+      "maliciousContext": "這類程式也可能遭到濫用。不法分子會誘導受害者執行或悄悄安裝它們，因為它們能完全控制電腦，看起來又很正常。"
+    },
+    "SV.C2.Rmm.SilentDeploy": {
+      "groupTitle": "未經詢問就安裝的遠端控制軟體",
+      "benignContext": "公司會用這種方式在自己的多台電腦上安裝支援軟體。",
+      "maliciousContext": "攻擊者在背景安裝遠端控制軟體，讓使用電腦的人察覺不到。"
+    },
+    "SV.C2.Rmm.PresetAccess": {
+      "groupTitle": "預先設定好存取方式的遠端控制軟體",
+      "benignContext": "公司在自己的電腦上部署支援軟體時，會預先設定伺服器和密碼。",
+      "maliciousContext": "預先設定密碼或伺服器後，攻擊者可以隨時連線，不需要電腦前的人同意。"
+    },
+    "SV.C2.Tunnel.Tools": {
+      "groupTitle": "通道和遠端命令工具",
+      "benignContext": "開發人員和系統管理員會用通道連到測試伺服器或私人網路中的服務。",
+      "maliciousContext": "攻擊者用通道和命令工具連到防火牆後面的電腦，並向它傳送命令。"
     },
     "SV.Office.Execution.Abuse": {
       "groupTitle": "Office 異常子程序、DDE 與漏洞利用執行",
@@ -322,6 +387,21 @@
       "benignContext": "商業加殼器、DRM 或反作弊元件偶爾會隱藏偵錯執行緒或修改執行階段診斷狀態。",
       "maliciousContext": "惡意程式碼常用反偵錯隱藏執行緒、程式碼區段重保護、呼叫堆疊偽造及停止追蹤來逃避安全偵測。"
     },
+    "SV.Hook.AgentAccess.Process": {
+      "groupTitle": "以唯讀方式查看沙盒監控程序",
+      "benignContext": "工作管理員、系統資訊工具以及其他會列出所有執行中程式的軟體，也會順帶查看沙盒監控程序，而且沒有取得任何可以變更它的權限。",
+      "maliciousContext": "惡意軟體可能會查看監控程序，以判斷自己是否正被監視。僅憑這一點，證據很薄弱。"
+    },
+    "SV.Hook.AgentAccess.HandleCopyRight": {
+      "groupTitle": "取得從沙盒監控程序複製控制代碼的權限",
+      "benignContext": "磁碟工具以及查看檔案被哪個程式佔用的工具，會以這種方式開啟所有執行中的程式，以便找出佔用檔案或磁碟的程式。",
+      "maliciousContext": "惡意軟體可能會從沙盒監控程序中複製控制代碼，藉此控制監控程序或使其停止。"
+    },
+    "SV.Hook.AgentAccess.Registry": {
+      "groupTitle": "以唯讀方式查看登錄中的監控設定",
+      "benignContext": "效能計數器、服務清單和系統資訊工具在大範圍讀取時會讀到這些設定，沒有變更任何內容。",
+      "maliciousContext": "惡意軟體可能會先讀取監控設定來識別沙盒，再決定是否行動。僅讀取並不能證明有惡意。"
+    },
     "SV.Hook.Recovery.Critical": {
       "groupTitle": "程序內復原與日誌破壞掛鉤",
       "benignContext": "企業備份軟體或磁碟管理工具在排程維護時偶爾會呼叫陰影複製或磁碟區控制介面。",
@@ -331,6 +411,16 @@
       "groupTitle": "LSASS 記憶體傾印與高危憑證權限掛鉤",
       "benignContext": "診斷傾印工具或授權安全產品偶爾會啟用 SeDebugPrivilege 或檢查系統程序。",
       "maliciousContext": "憑證竊取工具常透過開啟/讀取 LSASS 記憶體、呼叫 MiniDumpWriteDump 或提權來擷取帳戶雜湊與明文憑證。"
+    },
+    "SV.Hook.PrivEsc.RoutinePrivilege": {
+      "groupTitle": "以系統管理員身分執行的程式啟用了進階權限",
+      "benignContext": "許多以系統管理員身分執行的程式會在啟動時啟用其中一項權限，例如 PowerShell、Git for Windows、磁碟與 USB 工具、備份軟體和偵錯工具。僅憑這一點屬於正常情況。",
+      "maliciousContext": "竊取密碼或更動其他程式的工具需要先啟用其中一項權限。請留意程式接下來的行為，例如開啟 LSASS 或 SAM 登錄區。"
+    },
+    "SV.Hook.PrivEsc.TokenUse": {
+      "groupTitle": "程式切換或複製了存取權杖",
+      "benignContext": "PowerShell 在執行管理查詢時會這樣做，許多安裝程式也會藉此以目前登入使用者的身分執行某一步。",
+      "maliciousContext": "攻擊工具會用竊取的權杖做同樣的事。從其他程序取得權杖，或用它啟動程式，會另行回報且權重更高。"
     },
     "SV.Hook.Creds.Collection": {
       "groupTitle": "瀏覽器憑證、DPAPI 與憑證保存庫掛鉤",
@@ -436,6 +526,26 @@
       "groupTitle": "指令碼驅動酬載落地與持久化序列",
       "benignContext": "自動化安裝指令碼或系統管理員 PowerShell 偶爾會在暫存目錄釋放輔助工具或登錄工作。",
       "maliciousContext": "可疑的指令碼釋放執行、暫存指令碼排程工作或 DLL 側載執行序列，需結合簽章與上下文綜合研判。"
+    },
+    "SV.Chain.Persist.UserScript": {
+      "groupTitle": "每次登入時執行位於任意程式可寫入資料夾中的指令碼",
+      "benignContext": "部分管理員指令碼和個人小工具會在登入時啟動批次檔或 PowerShell 檔案。正常安裝的應用程式通常登記的是自己的程式檔。",
+      "maliciousContext": "惡意軟體會把指令碼放進 Temp、AppData 等資料夾，再加入 Run 登錄機碼，如此每次重新啟動後都會再次執行。"
+    },
+    "SV.Chain.Persist.StartupScript": {
+      "groupTitle": "Windows 啟動資料夾中放入了指令碼",
+      "benignContext": "部分管理員指令碼和個人小工具會在登入時啟動批次檔或 PowerShell 檔案。正常安裝的應用程式通常只在啟動資料夾中放一個捷徑。",
+      "maliciousContext": "惡意軟體會把指令碼放進某個使用者或所有使用者的啟動資料夾，如此每次重新啟動後都會再次執行。"
+    },
+    "SV.Chain.Persist.RunKeyProgram": {
+      "groupTitle": "可疑程式或隱藏命令被設為每次登入時執行",
+      "benignContext": "正常安裝的應用程式會登記 Program Files 或 AppData\\Local\\Programs 中自己的程式，很少從 Temp 啟動、使用 Windows 程式的名稱，或隱藏一條編碼命令。",
+      "maliciousContext": "惡意軟體會登記 Temp 中的程式、與 Windows 程式同名的複本，或一條隱藏的編碼命令，如此每次重新啟動後都會再次執行。"
+    },
+    "SV.Chain.Persist.AdminAccount": {
+      "groupTitle": "新帳戶擁有系統管理員或遠端桌面存取權",
+      "benignContext": "系統管理員手動設定電腦時可能會多建立一個系統管理員帳戶，安裝程式不會這樣做。",
+      "maliciousContext": "建立帳戶後立即授予完全或遠端存取權，是維持對電腦控制的常見手段。"
     },
     "SV.Chain.PrivEsc.Uac": {
       "groupTitle": "UAC 自動提權、權杖、服務與 BYOVD 提權鏈",
@@ -739,6 +849,54 @@
       "title": "辦公文件列印多工緩衝檔建立",
       "description": "辦公軟體或列印多工緩衝處理器建立了列印工作緩衝檔（.spl/.shd）。"
     },
+    "SV.Benign.Installer.DriverPackageInstall": {
+      "title": "Windows 驅動程式安裝工具加入了驅動程式套件",
+      "description": "Windows 內建的驅動程式安裝工具（pnputil 或 drvinst）執行以加入或設定驅動程式套件。"
+    },
+    "SV.Benign.Installer.ServiceInstall": {
+      "title": "註冊了位於 Program Files 的背景服務",
+      "description": "程式註冊了一個 Windows 服務，其執行檔位於 Program Files 中。"
+    },
+    "SV.Benign.Installer.RuntimeRedistributable": {
+      "title": "共用執行階段安裝程式啟動",
+      "description": "名稱類似 Microsoft Visual C++、.NET 或 DirectX 執行階段安裝套件的程式已啟動。僅憑名稱不能證明其來源。"
+    },
+    "SV.Benign.Installer.PerUserInstall": {
+      "title": "程式僅為目前使用者安裝",
+      "description": "程式在目前使用者的 Programs 資料夾中放入了多個執行檔，此操作不需要系統管理員權限。"
+    },
+    "SV.Benign.Updater.SelfUpdateSwap": {
+      "title": "已安裝的程式檔案被替換為其他版本",
+      "description": "處理程序重新命名了安裝目錄中的程式檔案，以移走舊版本或換上新版本。"
+    },
+    "SV.Benign.Updater.UpdateTaskRegister": {
+      "title": "註冊了以「更新」命名的排程工作",
+      "description": "註冊或變更了名稱中包含「update」的排程工作。工作名稱由建立它的程式自行決定。"
+    },
+    "SV.Benign.Utility.ChromiumAppHelper": {
+      "title": "以瀏覽器引擎建置的應用程式啟動了輔助處理程序",
+      "description": "一個並非已知網頁瀏覽器的桌面應用程式啟動了其內建 Chromium 引擎的輔助處理程序。"
+    },
+    "SV.Benign.Utility.InstalledAppAutostart": {
+      "title": "已安裝的應用程式設為登入時啟動",
+      "description": "為位於 Program Files 或使用者 Programs 資料夾中的程式加入了 Run 啟動項目。"
+    },
+    "SV.Benign.Utility.DiskToolVolumeLock": {
+      "title": "磁碟映像工具鎖定或卸載了磁碟機",
+      "description": "名稱與已知磁碟映像工具相符的程式鎖定或卸載了磁碟區，這是寫入磁碟機前的一般步驟。"
+    },
+    "SV.Benign.Utility.DiskToolImageRead": {
+      "title": "磁碟映像工具讀取了磁碟映像",
+      "description": "名稱與已知磁碟映像工具相符的程式讀取了 ISO、IMG、WIM 或虛擬磁碟檔案。"
+    },
+    "SV.Benign.Utility.RemoteControlTraffic": {
+      "title": "遠端控制程式使用了遠端工作階段連接埠",
+      "description": "名稱與已知遠端控制軟體相符的程式透過遠端工作階段常用連接埠進行了連線。"
+    },
+    "SV.Benign.Utility.RemoteControlScreenCapture": {
+      "title": "遠端控制程式擷取了螢幕",
+      "description": "名稱與已知遠端控制軟體相符的程式反覆複製螢幕內容，以便向對方顯示桌面。"
+    },
     "SV.Persist.Autostart.PolicyRunKey": {
       "title": "寫入 Explorer 原則啟動項（Policies\\Run）",
       "description": "程序向 Explorer\\Policies\\Run 登錄機碼寫入開機自啟項。"
@@ -748,8 +906,8 @@
       "description": "程序向 Windows NT\\CurrentVersion\\Windows 的 Load 或 Run 機碼值寫入隱匿自啟動項。"
     },
     "SV.Persist.Autostart.StartupScriptRename": {
-      "title": "將指令碼或可執行檔重新命名移入 Startup 啟動目錄",
-      "description": "程序透過重新命名將指令碼或可執行檔移入 Windows 啟動資料夾以實現持久化。"
+      "title": "將程式或捷徑重新命名移入 Windows 啟動資料夾",
+      "description": "某個程式將檔案移動或重新命名到啟動資料夾中，結果是一個程式或捷徑。使用者登入時，Windows 會開啟它。"
     },
     "SV.Persist.Autostart.TerminalInitialProgram": {
       "title": "設定終端機服務遠端工作階段初始啟動程式（InitialProgram）",
@@ -1051,6 +1209,10 @@
       "title": "PowerShell 以隱藏視窗且繞過執行原則方式啟動",
       "description": "PowerShell 同時攜帶隱藏視窗（-w hidden）與原則繞過（-ep bypass）參數執行。"
     },
+    "SV.Exec.LolBin.PowerShellHiddenEncoded": {
+      "title": "PowerShell 以隱藏視窗執行編碼命令",
+      "description": "PowerShell 啟動時隱藏了視窗，並使用編碼後的命令，使用者既看不到視窗，也看不懂命令內容。"
+    },
     "SV.Exec.LolBin.CmdChainedDownload": {
       "title": "cmd.exe 串聯 curl/certutil 下載並執行酬載",
       "description": "cmd.exe 命令列使用 && 串聯 curl 或 certutil 下載遠端酬載並立即啟動執行。"
@@ -1157,7 +1319,7 @@
     },
     "SV.Discovery.Burst.AccountGroupEnum": {
       "title": "列舉本機帳戶、特權權杖或管理員群組成員",
-      "description": "程序執行 whoami /priv、whoami /all 或 net localgroup administrators 評估目前權限層級。"
+      "description": "程序執行了 whoami /priv、whoami /all 或 net localgroup administrators，以查看自己擁有哪些權限。將帳戶加入群組會另行回報。"
     },
     "SV.Discovery.Burst.SecurityToolQuery": {
       "title": "透過 fltmc 或 tasklist 列舉安全微過濾驅動與服務",
@@ -1166,6 +1328,22 @@
     "SV.Discovery.Burst.VaultCmdkeyList": {
       "title": "透過 cmdkey /list 列舉本機儲存的憑證項目",
       "description": "cmdkey.exe 使用 /list 參數列出目前使用者的 Windows 憑證管理員項目。"
+    },
+    "SV.Persist.LocalAccount.NetUserAdd": {
+      "title": "net user 建立了本機帳戶",
+      "description": "使用 Windows 的 net 命令建立了使用者帳戶。"
+    },
+    "SV.Persist.LocalAccount.PsUserAdd": {
+      "title": "PowerShell 建立了本機帳戶",
+      "description": "PowerShell 啟動時帶有建立本機使用者帳戶的命令。"
+    },
+    "SV.Persist.LocalAccount.NetAdminAdd": {
+      "title": "net localgroup 將帳戶加入高權限群組",
+      "description": "使用 Windows 的 net 命令將帳戶加入了系統管理員群組或遠端桌面使用者群組。"
+    },
+    "SV.Persist.LocalAccount.PsAdminAdd": {
+      "title": "PowerShell 將帳戶加入高權限群組",
+      "description": "PowerShell 啟動時帶有將帳戶加入系統管理員群組或遠端桌面使用者群組的命令。"
     },
     "SV.Discovery.Wmi.VmAntiAnalysis": {
       "title": "透過 WMI 查詢 BIOS/磁碟/溫度類別以探測虛擬機環境",
@@ -1270,6 +1448,14 @@
     "SV.Defense.Lockout.PairedToolsRestrict": {
       "title": "1 分鐘內連續停用多項系統管理工具",
       "description": "同一程序在 60 秒內連續啟用至少 2 項系統工具停用原則，高度符合勒索或鎖定型惡意軟體特徵。"
+    },
+    "SV.Defense.Masquerade.WindowsName": {
+      "title": "程式使用 Windows 程式的名稱，但從其他資料夾執行",
+      "description": "某個與 Windows 核心程式同名的程式（例如 svchost.exe 或 lsass.exe）從 Windows 資料夾以外的位置啟動。"
+    },
+    "SV.Defense.Masquerade.RenamedPowerShell": {
+      "title": "改名後的 PowerShell 執行隱藏的編碼命令",
+      "description": "某個名稱不是 PowerShell 的程式啟動時使用了 PowerShell 的隱藏視窗和編碼命令參數。"
     },
     "SV.Observe.Persist.RunKeyWrite": {
       "title": "寫入常規 Run/RunOnce 開機啟動機碼",
@@ -1388,8 +1574,8 @@
       "description": "程序竄改 Desktop\\Wallpaper 指向 Temp/Public 目錄圖片，常見於勒索軟體展示勒索提示桌面。"
     },
     "SV.Ransomware.Rename.StopBackupDbService": {
-      "title": "強行停止資料庫、備份或陰影相關服務",
-      "description": "程序呼叫 net/sc/taskkill 停止 SQL、Veeam、VSS 或備份服務，常用於釋放加密鎖定的檔案。"
+      "title": "停止、停用或刪除資料庫、備份或陰影相關服務",
+      "description": "程序呼叫 net、sc、taskkill 或 PowerShell 停止、停用或刪除 SQL、Exchange、Veeam、VSS 或備份服務，常用於解除檔案占用以便加密。"
     },
     "SV.Ransomware.Note.MultiDirBurst": {
       "title": "在 3 個以上使用者目錄批次投放勒索說明檔",
@@ -1447,6 +1633,14 @@
       "title": "核心 ETW 擷取程序請求讀取 lsass.exe 記憶體權限",
       "description": "核心 ETW 偵測到非系統程序以 VM_READ 或 ALL_ACCESS 權限開啟 lsass.exe。"
     },
+    "SV.Creds.Lsass.EtwReadDenied": {
+      "title": "Windows 記錄到讀取 LSASS 記憶體的要求遭到拒絕",
+      "description": "Windows 核心記錄到某個程式要求讀取 LSASS 的記憶體，該程序保存登入憑證。要求已遭到拒絕。"
+    },
+    "SV.Creds.Lsass.HookReadDenied": {
+      "title": "程式嘗試讀取 LSASS 記憶體但遭到拒絕",
+      "description": "某個程式要求讀取 LSASS 的記憶體，該程序保存登入憑證。Windows 拒絕了要求，但只有密碼竊取程式或偵錯工具才會這麼做。"
+    },
     "SV.Creds.Lsass.ProcdumpCmd": {
       "title": "使用 ProcDump 等傾印工具命令列擷取 LSASS 記憶體",
       "description": "程序呼叫 procdump 或傾印工具並指定 lsass 作為傾印目標。"
@@ -1462,6 +1656,14 @@
     "SV.Creds.Lsass.SamFileRead": {
       "title": "讀取系統 SAM/SECURITY 或 RegBack 憑證區段",
       "description": "非系統程序讀取 System32\\config 或 RegBack 目錄中的 SAM/SECURITY 帳戶資料庫。"
+    },
+    "SV.Creds.Lsass.ListedByHook": {
+      "title": "程式列出所有程序，存取 LSASS 時遭到拒絕",
+      "description": "某個程式在幾秒內以讀取權限開啟了許多程序，其中包括 LSASS，但 Windows 拒絕了對它的存取。"
+    },
+    "SV.Creds.Lsass.ListedByKernel": {
+      "title": "Windows 記錄到包含 LSASS 的程序列表操作",
+      "description": "Windows 核心記錄到某個程式在幾秒內以讀取權限開啟了許多程序，其中包括 LSASS，但對它的存取遭到拒絕。"
     },
     "SV.Creds.Secrets.WdigestPlaintext": {
       "title": "開啟 WDigest 明文密碼記憶體快取（UseLogonCredential=1）",
@@ -1571,6 +1773,14 @@
       "title": "向行動儲存磁碟機寫入 autorun.inf 蠕蟲傳播檔案",
       "description": "程序在 D:-Z: 非系統磁碟區根目錄建立 autorun.inf，符合可移動媒體蠕蟲傳播特徵。"
     },
+    "SV.Worm.ScriptHost.SmbProbe": {
+      "title": "指令碼連線至內部網路位址的檔案共用連接埠",
+      "description": "PowerShell 或指令碼主控程式直接連線至區域網路中某個位址的 445 連接埠。"
+    },
+    "SV.Worm.ScriptHost.SmbInternet": {
+      "title": "指令碼連線至網際網路位址的檔案共用連接埠",
+      "description": "PowerShell 或指令碼主控程式直接連線至某個網際網路位址的 445 連接埠。檔案共用通常不會透過網際網路使用。"
+    },
     "SV.Worm.Lateral.RemoteScService": {
       "title": "透過 sc.exe \\\\遠端主機 建立或啟動遠端服務",
       "description": "sc.exe 指定遠端主機名稱（\\\\*）以建立、修改或啟動遠端 Windows 服務。"
@@ -1600,24 +1810,24 @@
       "description": "schtasks.exe 攜帶 /s 參數針對遠端主機執行工作建立或立即執行。"
     },
     "SV.C2.Channel.PasteSiteFetch": {
-      "title": "非瀏覽器程序存取公共貼上板站點（Pastebin 等）",
-      "description": "非瀏覽器程序解析或連線 pastebin、paste.ee、rentry 等常用於 C2 設定與指令碼投遞的站點。"
+      "title": "程式存取公共貼上板站點（Pastebin 等）",
+      "description": "程式解析或連線 pastebin、paste.ee、rentry 等常用於 C2 設定與指令碼投遞的站點。"
     },
     "SV.C2.Channel.WebhookExfil": {
       "title": "非聊天用戶端存取 Discord Webhook 或 Telegram Bot API",
       "description": "非瀏覽器非聊天軟體程序連線 api.telegram.org 或 Discord Webhook，是竊密木馬最常見的外傳通道。"
     },
     "SV.C2.Channel.DynamicDns": {
-      "title": "非瀏覽器程序解析動態網域（DDNS）",
-      "description": "非瀏覽器程序查詢 duckdns、no-ip、ddns.net、hopto.org 等遠控木馬高頻使用的免費動態網域。"
+      "title": "程式解析動態網域（DDNS）",
+      "description": "程式查詢 duckdns、no-ip、ddns.net、hopto.org 等遠控木馬高頻使用的免費動態網域。"
     },
     "SV.C2.Channel.TorOnionProxy": {
       "title": "偵測到 Tor 匿名代理連接埠（9050/9150）或 .onion 網域存取",
       "description": "程序連線 Tor 代理連接埠或解析 .onion / tor2web 暗網中繼網域。"
     },
     "SV.C2.Channel.CloudTunnel": {
-      "title": "非瀏覽器程序連線公共內網穿透通道（ngrok/trycloudflare 等）",
-      "description": "非瀏覽器程序存取 ngrok、trycloudflare、serveo 或 localtunnel 穿透網域。"
+      "title": "程式連線公共內網穿透通道（ngrok/trycloudflare 等）",
+      "description": "程式存取 ngrok、trycloudflare、serveo 或 localtunnel 穿透網域。"
     },
     "SV.C2.Channel.RawIpNonStdPort": {
       "title": "非瀏覽器程序直連公網裸 IP 的非標準連接埠",
@@ -1684,16 +1894,32 @@
       "description": "單一程序在 30 秒內連續讀取主機對應共用目錄中的 25 個以上不同檔案，疑似掃描竊取。"
     },
     "SV.C2.Rmm.AnyDeskTeamViewer": {
-      "title": "從使用者可寫目錄啟動可攜版 AnyDesk 或 TeamViewer",
-      "description": "AnyDesk 或 TeamViewer 從 Temp、AppData、Downloads 或 Public 目錄啟動，常見於無授權遠控植入。"
+      "title": "啟動了 AnyDesk 或 TeamViewer",
+      "description": "啟動了 AnyDesk 或 TeamViewer。這是遠端控制軟體，可能遭到濫用。"
     },
     "SV.C2.Rmm.RustDeskMeshAgent": {
-      "title": "執行 RustDesk、MeshAgent 等無人值守遠端維運代理",
-      "description": "偵測到 RustDesk、MeshAgent、AnyViewer 等常被惡意利用的遠控代理程序啟動。"
+      "title": "啟動了 RustDesk、MeshAgent 或同類軟體",
+      "description": "啟動了 RustDesk、MeshAgent、AnyViewer、Splashtop、Remote Utilities 或同類軟體。這是遠端控制軟體，可能遭到濫用。"
     },
     "SV.C2.Rmm.ScreenConnectAtera": {
-      "title": "執行 ScreenConnect、Atera 或 SimpleHelp 遠端管理用戶端",
-      "description": "沙盒內執行了 ScreenConnect、AteraAgent 或 SimpleHelp 商業 RMM 代理。"
+      "title": "啟動了 ScreenConnect、Atera 或 SimpleHelp",
+      "description": "啟動了 ScreenConnect、Atera 或 SimpleHelp。這是遠端控制軟體，可能遭到濫用。"
+    },
+    "SV.C2.Rmm.SilentInstall": {
+      "title": "使用無訊息或服務參數安裝了遠端控制軟體",
+      "description": "遠端控制軟體的命令列要求安裝時不詢問，或安裝為一直執行的服務。"
+    },
+    "SV.C2.Rmm.HiddenPackage": {
+      "title": "在不顯示視窗的情況下安裝或啟動了遠端控制軟體",
+      "description": "使用無訊息模式的 Windows Installer 命令或隱藏的 PowerShell 視窗來安裝或啟動遠端控制軟體。"
+    },
+    "SV.C2.Rmm.PresetPassword": {
+      "title": "為遠端控制軟體設定了固定密碼",
+      "description": "遠端控制軟體的命令列設定了日後連線時使用的密碼。"
+    },
+    "SV.C2.Rmm.PresetServer": {
+      "title": "為遠端控制軟體設定了固定伺服器或帳戶",
+      "description": "遠端控制軟體的命令列或檔案名稱中已包含它要連線的伺服器、帳戶或設定。"
     },
     "SV.C2.Rmm.ChiselFrpSocks": {
       "title": "執行 Chisel、FRP、Ligolo 或 Cloudflared 反向通道工具",
@@ -1947,6 +2173,30 @@
       "title": "非系統程序呼叫 ControlTraceW 或 StopTraceW",
       "description": "非系統呼叫端呼叫 ControlTraceW 或 StopTraceW 試圖停止或變更 Windows ETW 追蹤工作階段。"
     },
+    "SV.Hook.AgentAccess.ProgramRead": {
+      "title": "程式查看了沙盒監控程序",
+      "description": "某個程式開啟了沙盒監控程序，或嘗試開啟時遭到拒絕。它沒有取得停止、修改或控制監控程序的權限。"
+    },
+    "SV.Hook.AgentAccess.ScriptRead": {
+      "title": "指令碼或命令列工具查看了沙盒監控程序",
+      "description": "PowerShell、指令碼主控程式或其他命令列工具開啟了沙盒監控程序，或嘗試開啟時遭到拒絕。它沒有取得停止、修改或控制監控程序的權限。"
+    },
+    "SV.Hook.AgentAccess.ProgramHandleCopyRight": {
+      "title": "程式取得了從沙盒監控程序複製控制代碼的權限",
+      "description": "某個程式在開啟大量程式時，取得了從沙盒監控程序複製控制代碼的權限。控制代碼代表程式對檔案、其他程式或裝置的存取權。"
+    },
+    "SV.Hook.AgentAccess.ScriptHandleCopyRight": {
+      "title": "指令碼或命令列工具取得了從沙盒監控程序複製控制代碼的權限",
+      "description": "PowerShell、指令碼主控程式或其他命令列工具在開啟大量程式時，取得了從沙盒監控程序複製控制代碼的權限。控制代碼代表程式對檔案、其他程式或裝置的存取權。"
+    },
+    "SV.Hook.AgentAccess.SystemRegistryScan": {
+      "title": "計數器或服務掃描中包含沙盒監控服務",
+      "description": "某個程式讀取效能計數器或列出系統服務時，讀到了沙盒監控服務的項目。"
+    },
+    "SV.Hook.AgentAccess.MonitorSettingsRead": {
+      "title": "從登錄讀取監控或事件追蹤設定",
+      "description": "某個程式以唯讀方式開啟了沙盒監控服務或 Windows 事件追蹤工作階段的設定。"
+    },
     "SV.Hook.Recovery.VssShadowDelete": {
       "title": "掛鉤擷取陰影複製刪除介面呼叫",
       "description": "使用者模式掛鉤偵測到程序透過 VSS 介面直接請求刪除陰影複製。"
@@ -1971,9 +2221,25 @@
       "title": "非系統程序直接開啟 SAM/SECURITY 登錄檔控制代碼",
       "description": "非系統呼叫端透過 NtOpenKey 或 RegOpenKeyExW 直接請求開啟 SAM、SECURITY 或 LSA Secrets 敏感登錄項。"
     },
+    "SV.Hook.Creds.SamKeyWithBackupPrivilege": {
+      "title": "程式啟用備份權限並開啟名為 SAM 的登錄機碼",
+      "description": "某個程式在兩分鐘內啟用了備份或還原權限，並開啟了名為 SAM 的登錄機碼。兩者結合可用於複製系統保存的本機帳戶密碼資料。"
+    },
     "SV.Hook.Creds.SeDebugPrivilegeEnable": {
       "title": "非系統程序啟用 SeDebugPrivilege 等高危特權",
       "description": "非系統程序透過 NtAdjustPrivilegesToken 為自身權杖啟用了 SeDebugPrivilege、SeTcbPrivilege 或 SeLoadDriverPrivilege。"
+    },
+    "SV.Hook.PrivEsc.DebugPrivilegeOnly": {
+      "title": "僅啟用了偵錯權限",
+      "description": "某個以系統管理員身分執行的程式只啟用了 SeDebugPrivilege。這項權限允許它開啟屬於其他使用者的程序。"
+    },
+    "SV.Hook.PrivEsc.DebugPrivilegeMixed": {
+      "title": "同時啟用了偵錯權限和一般權限",
+      "description": "某個以系統管理員身分執行的程式在一次要求中啟用了 SeDebugPrivilege 和一些一般權限，其中沒有可控制驅動程式、備份或作業系統的權限。"
+    },
+    "SV.Hook.PrivEsc.BackupPrivilege": {
+      "title": "啟用了備份或還原權限",
+      "description": "某個以系統管理員身分執行的程式啟用了 SeBackupPrivilege、SeRestorePrivilege 或同時啟用兩者。這些權限允許它略過一般存取檢查來讀寫檔案。"
     },
     "SV.Hook.Creds.ChromiumAbeAttempt": {
       "title": "掛鉤攔截 Chromium 應用程式繫結加密（ABE）憑證請求",
@@ -1986,6 +2252,10 @@
     "SV.Hook.Creds.VaultEnumApi": {
       "title": "非系統程序透過 API 列舉憑證管理員或保存庫",
       "description": "非瀏覽器、非系統程序呼叫 CredEnumerateW、VaultEnumerateItems、VaultGetItem 或 CredReadDomainCredentialsW 讀取已存憑證。"
+    },
+    "SV.Hook.Creds.SamKeyOpen": {
+      "title": "程式開啟了名為 SAM 的登錄機碼",
+      "description": "某個程式開啟了名為 SAM 的登錄機碼。Windows 在同名的機碼下保存本機帳戶資料，但僅開啟該機碼並不會讀取密碼。"
     },
     "SV.Hook.Creds.BrowserStoreOpenApi": {
       "title": "非所屬程序透過 NtCreateFile 開啟瀏覽器憑證庫",
@@ -2044,12 +2314,20 @@
       "description": "非系統程序對其他程序呼叫 NtDebugActiveProcess，可能用於偵錯物件注入或記憶體竊取。"
     },
     "SV.Hook.PrivEsc.TokenImpersonation": {
-      "title": "非系統程序呼叫權杖模擬或複製介面",
-      "description": "非系統呼叫端呼叫 ImpersonateLoggedOnUser、SetThreadToken 或 DuplicateTokenEx 試圖竊取或模擬高權限安全內容。"
+      "title": "程式使用另一個存取權杖執行部分操作",
+      "description": "某個程式將存取權杖套用到自己的一個執行緒，使該部分操作以該權杖的權限執行。"
+    },
+    "SV.Hook.PrivEsc.TokenDuplicatePrimary": {
+      "title": "程式複製了可用於啟動其他程式的存取權杖",
+      "description": "某個程式複製了一個存取權杖，這類權杖可用於以相同權限啟動其他程式。"
     },
     "SV.Hook.PrivEsc.NamedPipeImpersonate": {
-      "title": "非系統程序呼叫具名管道用戶端權杖模擬",
-      "description": "非系統程序呼叫 ImpersonateNamedPipeClient，該介面是 Potato 等具名管道提權的核心原語。"
+      "title": "程式冒用了具名管道用戶端的身分",
+      "description": "某個程式冒用了連線到其具名管道的一方的身分。提權工具會誘使 Windows 服務連線，然後以 SYSTEM 身分執行操作。"
+    },
+    "SV.Hook.PrivEsc.OtherProcessToken": {
+      "title": "程式使用了其他程序的存取權杖",
+      "description": "某個程式以可複製的方式開啟了另一個程序的存取權杖，隨後使用不同的權杖執行了自己的部分操作。"
     },
     "SV.Hook.PrivEsc.CreateProcessAsUser": {
       "title": "非系統程序使用替代權杖啟動子程序",
@@ -2084,8 +2362,8 @@
       "description": "非系統程序建立或連線了符合常見後滲透框架或 SMB 遠控信標命名模式的具名管道。"
     },
     "SV.Hook.Service.ComElevatedMoniker": {
-      "title": "呼叫提權 COM 名字物件或高危 DCOM CLSID",
-      "description": "非系統程序透過 CoGetObject 或 CoCreateInstanceEx 啟用提權 COM 名字物件或遠端執行 CLSID。"
+      "title": "利用 COM 物件取得系統管理員權限或在其他電腦上執行",
+      "description": "程式要求了提升權限的 COM 物件、已知可略過使用者帳戶控制提示的 COM 物件，或其他電腦上的 COM 物件。以目前使用者身分透過桌面殼層開啟內容不會回報。"
     },
     "SV.Hook.Service.InProcessWmiExec": {
       "title": "程序內透過 WbemExecMethod 直接執行 WMI 方法",
@@ -2332,8 +2610,8 @@
       "description": "程序清除陰影複製或停用開機復原後，在 5 分鐘內於使用者目錄建立勒索解密說明檔。"
     },
     "SV.Chain.Ransomware.StopServiceThenEncrypt": {
-      "title": "停止資料庫或備份服務後修改/加密使用者文件",
-      "description": "程序停止 SQL、備份或陰影服務後，在 3 分鐘內批次修改或重新命名使用者文件。"
+      "title": "停止或停用資料庫或備份服務後修改/加密使用者文件",
+      "description": "程序停止、停用或刪除 SQL、備份或陰影服務後，在 3 分鐘內修改或重新命名使用者文件。"
     },
     "SV.Chain.Ransomware.CryptoApiThenDocDelete": {
       "title": "呼叫加密 API 後連續刪除 5 個使用者文件（加密拷貝刪除模式）",
@@ -2414,8 +2692,8 @@
       "description": "Office 或 PDF 閱讀器啟動 mshta、certutil、curl、bitsadmin 或 PowerShell 存取遠端下載 URL。"
     },
     "SV.Chain.Dropper.ObfuscatedPsDownloadDrop": {
-      "title": "混淆 PowerShell 外連下載並釋放可執行酬載",
-      "description": "PowerShell 以編碼/隱藏/繞過原則啟動後連線外部網路，並在 Temp/AppData 釋放可執行檔或指令碼。"
+      "title": "編碼或記憶體中執行的 PowerShell 連網並寫入程式",
+      "description": "PowerShell 執行了編碼命令，或直接執行下載的程式碼，隨後連線到網際網路，並在使用者資料夾中寫入程式或指令碼。"
     },
     "SV.Chain.Dropper.LnkRemovableWmiWorm": {
       "title": "行動媒體捷徑觸發指令碼/WMI 執行並植入持久化",
@@ -2437,6 +2715,10 @@
       "title": "PowerShell 向 Temp/AppData 寫入可執行檔並啟動",
       "description": "PowerShell 在 Temp 或 AppData 目錄產生可執行檔並在 5 分鐘內直接執行該檔案。"
     },
+    "SV.Chain.Dropper.PowerShellDownloadsProgram": {
+      "title": "PowerShell 連線到網際網路並寫入程式",
+      "description": "PowerShell 在隱藏視窗中執行、關閉了指令碼限制或帶有下載命令，連線到網際網路後在使用者資料夾中寫入程式或指令碼。一些網路安裝程式也會這麼做。"
+    },
     "SV.Chain.Dropper.ArchiveChildTempScript": {
       "title": "指令碼主機引用壓縮檔並衍生子 Shell 在 Temp 寫出指令碼",
       "description": "指令碼主機引用壓縮檔後衍生子命令列並在 2 分鐘內向 Temp 目錄寫入指令碼檔案。"
@@ -2456,6 +2738,50 @@
     "SV.Chain.Dropper.DllDropAndRundll32": {
       "title": "在使用者目錄釋放 DLL 後由 rundll32 或 regsvr32 載入執行",
       "description": "程序在 Temp/AppData/Public 釋放 DLL 後，2 分鐘內呼叫 rundll32.exe 或 regsvr32.exe 執行該目錄酬載。"
+    },
+    "SV.Chain.Persist.RunKeyUserScript": {
+      "title": "Run 登錄機碼啟動使用者可寫入資料夾中的指令碼",
+      "description": "某個 Run 或 RunOnce 登錄值被設為 Temp、AppData、Public、ProgramData 或 Downloads 中的指令碼檔案，Windows 會在登入時啟動它。"
+    },
+    "SV.Chain.Persist.RunKeyScriptHost": {
+      "title": "Run 登錄機碼透過指令碼主控程式啟動使用者可寫入資料夾中的指令碼",
+      "description": "某個 Run 或 RunOnce 登錄值被設為命令列、PowerShell 或其他指令碼主控程式，用來開啟 Temp、AppData、Public、ProgramData 或 Downloads 中的指令碼。"
+    },
+    "SV.Chain.Persist.RunKeyToolScript": {
+      "title": "Run 登錄機碼啟動 Node.js 指令碼或套件管理員命令",
+      "description": "某個 Run 或 RunOnce 登錄值被設為由 Node.js 執行的指令碼，或 Chocolatey、Scoop 放在 ProgramData 中的啟動檔案。"
+    },
+    "SV.Chain.Persist.StartupScriptCreated": {
+      "title": "在 Windows 啟動資料夾中建立了指令碼",
+      "description": "某個程式在某個使用者或所有使用者的啟動資料夾中建立了指令碼。使用者登入時，Windows 會開啟此資料夾中的所有檔案。"
+    },
+    "SV.Chain.Persist.StartupScriptWritten": {
+      "title": "在 Windows 啟動資料夾中寫入了指令碼",
+      "description": "某個程式寫入了某個使用者或所有使用者的啟動資料夾中的指令碼。使用者登入時，Windows 會開啟此資料夾中的所有檔案。"
+    },
+    "SV.Chain.Persist.StartupScriptRenamed": {
+      "title": "將指令碼移入 Windows 啟動資料夾",
+      "description": "某個程式將指令碼移入某個使用者或所有使用者的啟動資料夾，或將其中的檔案改名為指令碼。使用者登入時，Windows 會開啟此資料夾中的所有檔案。"
+    },
+    "SV.Chain.Persist.RunKeyTempProgram": {
+      "title": "Run 登錄機碼啟動 Temp 資料夾中的程式",
+      "description": "某個 Run 登錄值被設為 Temp 資料夾中的程式或程式庫檔案。正常安裝的應用程式不會把程式放在那裡。"
+    },
+    "SV.Chain.Persist.RunKeyWindowsName": {
+      "title": "Run 登錄機碼啟動與 Windows 程式同名的程式",
+      "description": "某個 Run 或 RunOnce 登錄值被設為名稱與 Windows 程式相同的檔案（例如 svchost.exe），但該檔案位於使用者資料夾或暫存資料夾中。"
+    },
+    "SV.Chain.Persist.RunKeyHiddenCommand": {
+      "title": "Run 登錄機碼啟動隱藏的編碼命令或網頁指令碼",
+      "description": "某個 Run 或 RunOnce 登錄值被設為帶有編碼命令的隱藏視窗，或透過 mshta 執行內嵌指令碼或網頁位址。"
+    },
+    "SV.Chain.Persist.AdminAccountCreated": {
+      "title": "同一程式建立帳戶並授予系統管理員或遠端桌面存取權",
+      "description": "同一個程式或指令碼使用 net 命令建立了帳戶，並將帳戶加入了系統管理員群組或遠端桌面使用者群組。"
+    },
+    "SV.Chain.Persist.AdminAccountPowerShell": {
+      "title": "一條 PowerShell 命令建立了擁有系統管理員或遠端桌面存取權的帳戶",
+      "description": "一條 PowerShell 命令建立了本機帳戶，並將帳戶加入系統管理員群組或遠端桌面使用者群組。"
     },
     "SV.Chain.PrivEsc.MsSettingsFodhelper": {
       "title": "劫持 ms-settings 登錄檔後啟動 fodhelper/computerdefaults 自動提權",

@@ -21,6 +21,14 @@ internal sealed partial class OpenExpression
     }
 
     private const int PatternCost = 64;
+
+    // The cost of a condition covers a text of this length. Longer ones take longer to search.
+    private const int CharsPerCost = 1_024;
+
+    // What the conditions compared by this thread have cost. A rule session evaluates a record on one thread.
+    [ThreadStatic]
+    private static int t_checks;
+
     private readonly Form _form;
     private readonly OpenExpression[] _children = [];
     private readonly Condition? _term;
@@ -99,6 +107,14 @@ internal sealed partial class OpenExpression
 
     internal Condition[]? LegacyTerms { get; }
 
+    /// <summary>Returns the cost of the conditions that this thread compared since the last call.</summary>
+    internal static int TakeChecks()
+    {
+        int checks = t_checks;
+        t_checks = 0;
+        return checks;
+    }
+
     internal static OpenExpression FromLegacy(Condition[] terms, string eventName) =>
         new(Form.Map, Array.ConvertAll(terms, term => new OpenExpression(eventName, term, legacy: true)), legacy: true);
 
@@ -158,6 +174,7 @@ internal sealed partial class OpenExpression
             : PathFields.File(
                 item.Fields.GetValueOrDefault(field.StartsWith("old", StringComparison.Ordinal) ? "oldPath" : "path"),
                 MaxFieldChars);
+        t_checks += (parts.FullPath?.Length ?? 0) / CharsPerCost;
         return field switch
         {
             "arguments" when item.Event == "process.start" => CommandBoundary.ArgumentTail(
@@ -187,9 +204,11 @@ internal sealed partial class OpenExpression
         string? value = ReadField(item, term.Field);
         if (value is null)
         {
+            t_checks++;
             return null;
         }
 
+        t_checks += Cost * (1 + (value.Length / CharsPerCost));
         if (term.Operator == "notEmpty")
         {
             return !string.IsNullOrWhiteSpace(value);

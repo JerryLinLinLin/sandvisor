@@ -86,7 +86,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
 
         if (!string.IsNullOrWhiteSpace(_defaultTunnelExecutablePath))
         {
-            _telemetryCollector?.AddExcludedInfraProcessName(Path.GetFileName(_defaultTunnelExecutablePath));
+            _telemetryCollector?.AddExcludedInfraProcessName(_defaultTunnelExecutablePath);
             string? vpnDir = Path.GetDirectoryName(_defaultTunnelExecutablePath);
             if (!string.IsNullOrWhiteSpace(vpnDir))
             {
@@ -271,7 +271,7 @@ public sealed partial class GuestVpnTunnelService : IAsyncDisposable
                         throw new DirectoryNotFoundException("VPN runtime binary path could not be resolved.");
                     }
 
-                    _telemetryCollector?.AddExcludedInfraProcessName(Path.GetFileName(resolvedTunnelExe));
+                    _telemetryCollector?.AddExcludedInfraProcessName(resolvedTunnelExe);
                     _telemetryCollector?.ConfigureReverseMonitoringIdentity(
                         serviceName: null,
                         railTrackerPipeName: null,
