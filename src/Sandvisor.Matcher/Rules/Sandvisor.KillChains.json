@@ -162,6 +162,79 @@
       "\\Policies\\Explorer\\Run",
       "\\Windows NT\\CurrentVersion\\Winlogon",
       "\\Image File Execution Options\\"
+    ],
+    "startupFolders": [
+      "?:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*",
+      "?:\\Users\\*\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\*"
+    ],
+    "startupScriptTypes": [
+      "bat",
+      "cmd",
+      "hta",
+      "js",
+      "jse",
+      "ps1",
+      "vbe",
+      "vbs",
+      "wsf",
+      "wsh"
+    ],
+    "switchedOn": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1"
+    ],
+    "toolLocked": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1",
+      "0x00000002 (2)",
+      "02000000",
+      "2"
+    ],
+    "temporaryOrShellProgram": [
+      "(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+      "(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+      "(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])[^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+      "^\\s*\"[^\"]*(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+      "^\\s*[^\\s\"]*(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+(?:[^\\\\/\":\\s]|\\s+(?:[^\\\\/\":\\s-]|-\\s))+\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\":\\s]+\\.com(?:[\\s,;']|$)",
+      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\":]+\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+      "^\\s*\"[^\"]*(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\"]+\"",
+      "^\\s*[^\\s\"]*(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/]\\w+)|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/]+[^\\\\/\\s\"]+(?:\\s+[-/][a-z]|\\s*$)",
+      "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/](?:te?mp|users[\\\\/]+public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
+      "^\\s*\"?%comspec%",
+      "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)"
+    ],
+    "windowsToolWithUserFile": [
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:forfiles|msiexec|pcalua|regsvr32|rundll32)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:forfiles|msiexec|pcalua|regsvr32|rundll32)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?rundll32(?:\\.exe)?\"?\\s+\"?(?:[^\\s\"]*[\\\\/]sys(?:tem32|wow64)[\\\\/])?\\w+(?:\\.dll)?\"?(?:,|\\s+)\\S+\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?rundll32(?:\\.exe)?\"?\\s+\"?(?:[^\\s\"]*[\\\\/]sys(?:tem32|wow64)[\\\\/])?\\w+(?:\\.dll)?\"?(?:,|\\s+)\\S+\\s+\"?(?:[^\\s\"-][^\\s\"]*)?%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"(?:[^\"-][^\"]*)?|(?:[^\\s\"-][^\\s\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"(?:[^\"-][^\"]*)?|(?:[^\\s\"-][^\\s\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?%(?:te?mp|public|\\w+(?:data|profile))%"
+    ],
+    "appDataProgram": [
+      "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])(?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+      "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])(?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+      "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])[^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+      "^\\s*\"[^\"]*(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])",
+      "^\\s*[^\\s\"]*(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])",
+      "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])"
     ]
   },
   "rules": [
@@ -2833,8 +2906,8 @@
     },
     {
       "id": "SV.Chain.Ransomware.StopServiceThenEncrypt",
-      "title": "Database or backup service stopped followed by user document encryption",
-      "description": "A process stopped SQL, backup, or Volume Shadow Copy services and then modified or renamed user documents within three minutes.",
+      "title": "Database or backup service stopped or disabled, followed by user document encryption",
+      "description": "A process stopped, disabled, or deleted SQL, backup, or Volume Shadow Copy services and then modified or renamed user documents within three minutes.",
       "group": "SV.Chain.Ransomware.Kill",
       "groupTitle": "Ransomware encryption and recovery-destruction kill chains",
       "severity": "malicious",
@@ -2866,30 +2939,77 @@
         {
           "event": "process.start",
           "where": {
-            "all": [
+            "any": [
               {
-                "field": "process",
-                "op": "equals",
-                "value": [
-                  "net.exe",
-                  "net1.exe",
-                  "sc.exe"
+                "all": [
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "value": [
+                      "net.exe",
+                      "net1.exe",
+                      "sc.exe"
+                    ]
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "contains",
+                    "value": "stop"
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "contains",
+                    "value": [
+                      "mssql",
+                      "sql",
+                      "veeam",
+                      "vss",
+                      "wbengine"
+                    ]
+                  }
                 ]
               },
               {
-                "field": "commandLine",
-                "op": "contains",
-                "value": "stop"
+                "all": [
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "value": "sc.exe"
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": [
+                      "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+\\\\\\\\\\S+)?\\s+\"?config\"?\\s+(?:\"[^\"]*|\\S*)(?:sql|veeam|vss|wbengine).*\\s\"?start=\"?\\s*\"?disabled\\b",
+                      "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+\\\\\\\\\\S+)?\\s+\"?delete\"?\\s+(?:\"[^\"]*|\\S*)(?:sql|veeam|vss|wbengine)"
+                    ]
+                  }
+                ]
               },
               {
-                "field": "commandLine",
-                "op": "contains",
-                "value": [
-                  "mssql",
-                  "sql",
-                  "veeam",
-                  "vss",
-                  "wbengine"
+                "all": [
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "value": [
+                      "powershell.exe",
+                      "pwsh.exe"
+                    ]
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": [
+                      "\\b(?:stop-service|spsv)\\b[^;|}&\\r\\n]*[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)",
+                      "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)[^;\\r\\n]*\\|\\s*(?:stop-service|spsv)\\b",
+                      "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)[^;\\r\\n]*[|{][^;\\r\\n]*\\b(?:stop-service|spsv)\\b(?:\\s+-\\w+(?:[\\s:]+\\w+)?)*\\s(?:[\"'(]|-n\\w*:)?\\$",
+                      "\\bset-service\\b[^;|}&\\r\\n]*[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b",
+                      "\\bset-service\\b[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b[^;|}&\\r\\n]*[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)",
+                      "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)[^;\\r\\n]*\\|\\s*set-service\\b[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b",
+                      "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)[^;\\r\\n]*[|{][^;\\r\\n]*\\bset-service\\b(?:\\s+-\\w+(?:[\\s:]+\\w+)?)*\\s(?:[\"'(]|-n\\w*:)?\\$[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b",
+                      "[\\s'\"(,:*](?:[\\w$*][\\w$*-]*)?(?:sql|veeam|vss|wbengine)[^;\\r\\n]*[|{][^;\\r\\n]*\\bset-service\\b[^;|}&\\r\\n]*\\s[-–—]s[tm]\\w*[\\s:]+['\"]?(?:disabled|4)\\b(?:\\s+-\\w+(?:[\\s:]+\\w+)?)*\\s(?:[\"'(]|-n\\w*:)?\\$"
+                    ]
+                  }
                 ]
               }
             ]
@@ -3071,7 +3191,7 @@
         {
           "axis": "ransomware",
           "points": 55,
-          "isStrong": false,
+          "isStrong": true,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "ransomware.note_lockout"
@@ -3109,12 +3229,26 @@
         {
           "event": "registry.set",
           "where": {
-            "key|contains": "\\Policies\\System",
-            "value": [
-              "DisableRegistryTools",
-              "DisableTaskMgr"
-            ],
-            "data|contains": "1"
+            "all": [
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\Policies\\System"
+              },
+              {
+                "field": "value",
+                "op": "equals",
+                "value": [
+                  "DisableRegistryTools",
+                  "DisableTaskMgr"
+                ]
+              },
+              {
+                "field": "data",
+                "op": "equals",
+                "list": "toolLocked"
+              }
+            ]
           }
         }
       ],
@@ -4283,8 +4417,8 @@
     },
     {
       "id": "SV.Chain.Dropper.ObfuscatedPsDownloadDrop",
-      "title": "Obfuscated PowerShell connected externally and dropped an executable",
-      "description": "PowerShell ran with encoded/hidden/bypass arguments, established an external connection, and wrote an executable in Temp or AppData.",
+      "title": "Encoded or in-memory PowerShell connected to the internet and wrote a program",
+      "description": "PowerShell ran an encoded command, or ran downloaded code directly, then connected to the internet and wrote a program or script to a user folder.",
       "group": "SV.Chain.Dropper.Workflow",
       "groupTitle": "Document, browser, archive, and LNK malware delivery chains",
       "severity": "malicious",
@@ -4329,24 +4463,26 @@
                 "any": [
                   {
                     "field": "commandLine",
-                    "op": "commandSwitch",
-                    "value": [
-                      "e",
-                      "ec",
-                      "enc",
-                      "enco",
-                      "encodedcommand",
-                      "ep",
-                      "executionpolicy",
-                      "w"
-                    ]
+                    "op": "regex",
+                    "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s+|:)[\"']?[a-z0-9+/=]{16}"
                   },
                   {
                     "field": "commandLine",
                     "op": "contains",
-                    "value": [
-                      "downloadstring",
-                      "invoke-webrequest"
+                    "value": "frombase64string"
+                  },
+                  {
+                    "all": [
+                      {
+                        "field": "commandLine",
+                        "op": "regex",
+                        "value": "download(?:string|file|data)|invoke-(?:webrequest|restmethod)|start-bitstransfer|\\b(?:iwr|irm|wget|curl)\\s[^|;]*https?:"
+                      },
+                      {
+                        "field": "commandLine",
+                        "op": "regex",
+                        "value": "\\b(?:iex|invoke-expression)\\b|scriptblock\\]?::create|invokescript|newscriptblock|assembly\\]::load\\s*\\("
+                      }
                     ]
                   }
                 ]
@@ -4386,14 +4522,22 @@
                 "op": "equals",
                 "value": [
                   "bat",
+                  "cmd",
+                  "com",
                   "dll",
                   "exe",
                   "msi",
                   "ps1",
+                  "scr",
                   "vbs"
                 ]
               }
             ]
+          },
+          "except": {
+            "field": "path",
+            "op": "regex",
+            "value": "\\\\Temp\\\\(?:__PSScriptPolicyTest_[^\\\\]*\\.ps1|[a-z0-9]{8}\\.dll)$"
           }
         }
       ],
@@ -4844,6 +4988,153 @@
       "withinSeconds": 300
     },
     {
+      "id": "SV.Chain.Dropper.PowerShellDownloadsProgram",
+      "title": "PowerShell connected to the internet and wrote a program",
+      "description": "PowerShell ran in a hidden window, with its script restrictions turned off, or with a download command. It connected to the internet and wrote a program or script to a user folder. Some web installers do this too.",
+      "group": "SV.Chain.Dropper.Soft",
+      "groupTitle": "Script-driven payload drop and persistence sequences",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1059.001",
+        "T1105"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.powershell_downloads_program"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Automated installers and administrative PowerShell scripts can occasionally write helper executables or scheduled tasks in Temp.",
+      "maliciousContext": "Suspicious script drop-and-execute, Temp task registration, or DLL sideloading chains needing process-trust context.",
+      "sequence": [
+        {
+          "event": "process.start",
+          "where": {
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "value": [
+                  "powershell.exe",
+                  "pwsh.exe"
+                ]
+              },
+              {
+                "any": [
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": "download(?:string|file|data)|invoke-(?:webrequest|restmethod)|start-bitstransfer|\\b(?:iwr|irm|wget|curl)\\s[^|;]*https?:"
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": "\\s[-/\\u2013\\u2014]e(?:p|x[a-z]*)(?:\\s+|:)[\"\\x27]?(?:bypass|unrestricted)(?:[\"\\x27\\s]|$)"
+                  }
+                ]
+              }
+            ]
+          },
+          "except": {
+            "any": [
+              {
+                "field": "commandLine",
+                "op": "regex",
+                "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s+|:)[\"']?[a-z0-9+/=]{16}"
+              },
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": "frombase64string"
+              },
+              {
+                "all": [
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": "download(?:string|file|data)|invoke-(?:webrequest|restmethod)|start-bitstransfer|\\b(?:iwr|irm|wget|curl)\\s[^|;]*https?:"
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": "\\b(?:iex|invoke-expression)\\b|scriptblock\\]?::create|invokescript|newscriptblock|assembly\\]::load\\s*\\("
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "event": "network.observe",
+          "where": {
+            "protocol": [
+              "HTTP",
+              "HTTPS",
+              "TCP",
+              "UDP"
+            ],
+            "isPrivateIp": "false"
+          },
+          "except": {
+            "endpoint|startsWith": [
+              "127.",
+              "::1"
+            ]
+          }
+        },
+        {
+          "event": "file.write",
+          "where": {
+            "all": [
+              {
+                "field": "path",
+                "op": "windowsPath",
+                "list": "userDropFolders"
+              },
+              {
+                "field": "extension",
+                "op": "equals",
+                "value": [
+                  "bat",
+                  "cmd",
+                  "com",
+                  "dll",
+                  "exe",
+                  "msi",
+                  "ps1",
+                  "scr",
+                  "vbs"
+                ]
+              }
+            ]
+          },
+          "except": {
+            "field": "path",
+            "op": "regex",
+            "value": "\\\\Temp\\\\(?:__PSScriptPolicyTest_[^\\\\]*\\.ps1|[a-z0-9]{8}\\.dll)$"
+          }
+        }
+      ],
+      "withinSeconds": 120
+    },
+    {
       "id": "SV.Chain.Dropper.ArchiveChildTempScript",
       "title": "Script host referenced archive path and child shell wrote script in Temp",
       "description": "A script host referencing a .zip/.rar/.7z archive spawned a child shell that wrote a script into Temp within two minutes.",
@@ -5222,6 +5513,1442 @@
       "withinSeconds": 120
     },
     {
+      "id": "SV.Chain.Persist.RunKeyUserScript",
+      "title": "Run key starts a script from a user-writable folder",
+      "description": "A Run or RunOnce registry value was set to a script file in Temp, AppData, Public, ProgramData, or Downloads. Windows will start it at sign-in.",
+      "group": "SV.Chain.Persist.UserScript",
+      "groupTitle": "Script set to run at every sign-in from a folder any program can write to",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 50,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.run_key_user_script"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some administrator scripts and hobby tools start a batch or PowerShell file at sign-in. Installed applications normally register their own program file instead.",
+      "maliciousContext": "Malware drops a script into Temp, AppData, or a similar folder and adds it to the Run key, so it starts again after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": [
+              "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+            ]
+          },
+          {
+            "any": [
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "^\\s*\"[^\"]*(?:[\\\\/](?:appdata|te?mp|programdata|progra~3|downloads|downlo~1|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|(?:local)?appdata|public|programdata|allusersprofile)[%\\\\/])[^\"]*\\.(?:bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:\"|$)",
+                  "^\\s*[^\\s\"]*(?:[\\\\/](?:appdata|te?mp|programdata|progra~3|downloads|downlo~1|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|(?:local)?appdata|public|programdata|allusersprofile)[%\\\\/])[^\\s\"]*\\.(?:bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:\\s|$)"
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "value": "^\\s*[^\"]*(?:[\\\\/](?:appdata|te?mp|programdata|progra~3|downloads|downlo~1|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|(?:local)?appdata|public|programdata|allusersprofile)[%\\\\/])[^\"]*\\.(?:bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:\\s|$)"
+                  },
+                  {
+                    "any": [
+                      {
+                        "not": {
+                          "field": "data",
+                          "op": "regex",
+                          "value": "\\.(?:exe|com)\\s"
+                        }
+                      },
+                      {
+                        "field": "data",
+                        "op": "regex",
+                        "value": "\\.(?:bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)\\s.*\\.(?:exe|com)\\s"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "regex",
+        "value": [
+          "^\\s*\"?(?:[^\"]*[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta|conhost|explorer|forfiles|rundll32|pcalua|wt)(?:\\.exe)?(?:[\"\\s]|$)",
+          "^\\s*\"?%comspec%",
+          "^\\s*node\\s+\"?[^\"]*\\.js(?:[\"\\s]|$)",
+          "^\\s*\"?(?:[a-z]:[\\\\/]programdata|%(?:programdata|allusersprofile)%)[\\\\/](?:chocolatey[\\\\/](?:bin|lib)|scoop[\\\\/](?:apps|shims))(?:[\\\\/]\\w[\\w.@+-]*)+\"?\\s*$"
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.RunKeyScriptHost",
+      "title": "Run key starts a script host with a script from a user-writable folder",
+      "description": "A Run or RunOnce registry value was set to a command shell, PowerShell, or another script host that opens a script in Temp, AppData, Public, ProgramData, or Downloads.",
+      "group": "SV.Chain.Persist.UserScript",
+      "groupTitle": "Script set to run at every sign-in from a folder any program can write to",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 50,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.run_key_script_host"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some administrator scripts and hobby tools start a batch or PowerShell file at sign-in. Installed applications normally register their own program file instead.",
+      "maliciousContext": "Malware drops a script into Temp, AppData, or a similar folder and adds it to the Run key, so it starts again after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": [
+              "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta|conhost|explorer|forfiles|rundll32|pcalua|wt)(?:\\.exe)?(?:[\"\\s]|$)",
+              "^\\s*\"?%comspec%"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "(?:[\\\\/](?:appdata|te?mp|programdata|progra~3|downloads|downlo~1|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|(?:local)?appdata|public|programdata|allusersprofile)[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"'\\s,;&|)]|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.RunKeyToolScript",
+      "title": "Run key starts a Node.js script or a package-manager command",
+      "description": "A Run or RunOnce registry value was set to a script that Node.js runs, or to a start file that Chocolatey or Scoop placed in ProgramData.",
+      "group": "SV.Chain.Persist.UserScript",
+      "groupTitle": "Script set to run at every sign-in from a folder any program can write to",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.run_key_tool_script"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Some administrator scripts and hobby tools start a batch or PowerShell file at sign-in. Installed applications normally register their own program file instead.",
+      "maliciousContext": "Malware drops a script into Temp, AppData, or a similar folder and adds it to the Run key, so it starts again after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": [
+              "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "(?:[\\\\/](?:appdata|te?mp|programdata|progra~3|downloads|downlo~1|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|(?:local)?appdata|public|programdata|allusersprofile)[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"'\\s,;&|)]|$)"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "^\\s*node\\s+\"?[^\"]*\\.js(?:[\"\\s]|$)",
+              "^\\s*\"?(?:[a-z]:[\\\\/]programdata|%(?:programdata|allusersprofile)%)[\\\\/](?:chocolatey[\\\\/](?:bin|lib)|scoop[\\\\/](?:apps|shims))(?:[\\\\/]\\w[\\w.@+-]*)+\"?\\s*$"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.StartupScriptCreated",
+      "title": "Script created in a Windows Startup folder",
+      "description": "A program created a script in the Startup folder of one user or of all users. Windows opens every file in this folder when the user signs in.",
+      "group": "SV.Chain.Persist.StartupScript",
+      "groupTitle": "Script placed in a Windows Startup folder",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 50,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.startup_folder_script"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some administrator scripts and hobby tools start a batch or PowerShell file at sign-in. Installed applications normally put a shortcut in the Startup folder instead.",
+      "maliciousContext": "Malware puts a script into the Startup folder of one user or of all users, so it starts again after every restart.",
+      "event": "file.create",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "startupFolders"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "startupScriptTypes"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.StartupScriptWritten",
+      "title": "Script written in a Windows Startup folder",
+      "description": "A program wrote to a script in the Startup folder of one user or of all users. Windows opens every file in this folder when the user signs in.",
+      "group": "SV.Chain.Persist.StartupScript",
+      "groupTitle": "Script placed in a Windows Startup folder",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 50,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.startup_folder_script"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some administrator scripts and hobby tools start a batch or PowerShell file at sign-in. Installed applications normally put a shortcut in the Startup folder instead.",
+      "maliciousContext": "Malware puts a script into the Startup folder of one user or of all users, so it starts again after every restart.",
+      "event": "file.write",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "startupFolders"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "startupScriptTypes"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.StartupScriptRenamed",
+      "title": "Script moved into a Windows Startup folder",
+      "description": "A program moved a script into the Startup folder of one user or of all users, or gave a file there the name of a script. Windows opens every file in this folder when the user signs in.",
+      "group": "SV.Chain.Persist.StartupScript",
+      "groupTitle": "Script placed in a Windows Startup folder",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 50,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.startup_folder_script"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some administrator scripts and hobby tools start a batch or PowerShell file at sign-in. Installed applications normally put a shortcut in the Startup folder instead.",
+      "maliciousContext": "Malware puts a script into the Startup folder of one user or of all users, so it starts again after every restart.",
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "list": "startupFolders"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "list": "startupScriptTypes"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.RunKeyTempProgram",
+      "title": "Run key starts a program from a Temp folder",
+      "description": "A Run registry value was set to a program or library in a Temp folder. Installed applications do not keep their program there.",
+      "group": "SV.Chain.Persist.RunKeyProgram",
+      "groupTitle": "Suspicious program or hidden command set to run at every sign-in",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.run_key_temp_program"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installed applications register their own program from Program Files or AppData\\Local\\Programs. They rarely start from Temp, use the name of a Windows program, or hide an encoded command.",
+      "maliciousContext": "Malware registers a program in Temp, a copy named like a Windows program, or a hidden encoded command, so it starts again after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": [
+              "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\Run"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])(?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:cpl|dll|exe|jar|msi|ocx|pif|pyw?|scr|sct)(?:[\"'\\s,;]|$)",
+              "(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])(?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+              "(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])[^\":]*\\.(?:com|cpl|dll|exe|jar|msi|ocx|pif|pyw?|scr|sct)\"",
+              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])",
+              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])",
+              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:[\\\\/]te?mp[\\\\/]|(?:%|env:)te?mp[%\\\\/])"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.RunKeyWindowsName",
+      "title": "Run key starts a program that uses the name of a Windows program",
+      "description": "A Run or RunOnce registry value was set to a file named like a Windows program, such as svchost.exe, but stored in a user or temporary folder.",
+      "group": "SV.Chain.Persist.RunKeyProgram",
+      "groupTitle": "Suspicious program or hidden command set to run at every sign-in",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001",
+        "T1036.005"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.run_key_windows_name"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installed applications register their own program from Program Files or AppData\\Local\\Programs. They rarely start from Temp, use the name of a Windows program, or hide an encoded command.",
+      "maliciousContext": "Malware registers a program in Temp, a copy named like a Windows program, or a hidden encoded command, so it starts again after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": [
+              "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "(?:[\\\\/](?:users|programdata|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|(?:local)?appdata|public|programdata|userprofile)[%\\\\/])(?:[^\":]*[\\\\/])?(?:csrss|dllhost|dwm|explorer|lsass|services|smss|spoolsv|svchost|taskhostw?|win(?:init|logon))\\.exe(?:[\"\\s]|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.RunKeyHiddenCommand",
+      "title": "Run key starts a hidden encoded command or a script from a web address",
+      "description": "A Run or RunOnce registry value was set to a hidden window with an encoded command, or to mshta with inline script or a web address.",
+      "group": "SV.Chain.Persist.RunKeyProgram",
+      "groupTitle": "Suspicious program or hidden command set to run at every sign-in",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547.001",
+        "T1027.010"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.run_key_hidden_command"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installed applications register their own program from Program Files or AppData\\Local\\Programs. They rarely start from Temp, use the name of a Windows program, or hide an encoded command.",
+      "maliciousContext": "Malware registers a program in Temp, a copy named like a Windows program, or a hidden encoded command, so it starts again after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": [
+              "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\Run",
+              "\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+            ]
+          },
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
+                  },
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s+|:)[\"']?[a-z0-9+/=]{16}"
+                  }
+                ]
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "value": "mshta(?:\\.exe)?[\"']?\\s+[\"']?(?:javascript|vbscript|https?|about):"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.ServiceTempProgram",
+      "title": "Service starts a command shell or a program from a temporary or personal folder",
+      "description": "A service was set to start a command shell, a program in Temp, AppData, the Public folder, or directly in ProgramData, or another program that runs a file from a user folder or ProgramData.",
+      "group": "SV.Chain.Persist.ServiceCode",
+      "groupTitle": "Windows service set to run code from a temporary or user folder",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1543.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.service_temp_program"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers put service programs in Program Files, System32, or their own folder in ProgramData. A support tool that runs once may register a service from Temp and remove it again.",
+      "maliciousContext": "Malware registers a service that starts its program from a user folder or through a command line, so it runs with full system rights after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ImagePath"
+          },
+          {
+            "any": [
+              {
+                "field": "data",
+                "op": "regex",
+                "list": "temporaryOrShellProgram"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "list": "windowsToolWithUserFile"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "list": "appDataProgram"
+              }
+            ]
+          }
+        ]
+      },
+      "except": {
+        "all": [
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "^\\s*\\\\(?:\\?\\?|systemroot)\\\\(?:[^\"]*[\\\\/])?[^\\\\/\\s\"]+\\.sys\\s*$"
+          },
+          {
+            "not": {
+              "field": "data",
+              "op": "regex",
+              "value": "\\.(?:bat|cmd|com|exe|pif|scr|sys)\\s+\\S"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.ServiceUserLibrary",
+      "title": "Shared Windows service loads a library from a user folder",
+      "description": "A shared Windows service was set to load its library from a folder that every user can write to, or through a path that leaves the folder it names.",
+      "group": "SV.Chain.Persist.ServiceCode",
+      "groupTitle": "Windows service set to run code from a temporary or user folder",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1543.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.service_user_library"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers put service programs in Program Files, System32, or their own folder in ProgramData. A support tool that runs once may register a service from Temp and remove it again.",
+      "maliciousContext": "Malware registers a service that starts its program from a user folder or through a command line, so it runs with full system rights after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ServiceDll"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+              "[\\\\/]\\.\\.[\\\\/]"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.DebuggerRedirect",
+      "title": "Start or end of a program runs a command shell or a program from a temporary folder",
+      "description": "The debugger or exit monitor of another program was set to a command shell, a Windows host process, a program in a temporary folder, or another program that runs a file from a user folder or ProgramData.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.012"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.debugger_redirect"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "Debugger"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Windows NT\\CurrentVersion\\SilentProcessExit\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "MonitorProcess"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "any": [
+              {
+                "field": "data",
+                "op": "regex",
+                "list": "temporaryOrShellProgram"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "list": "windowsToolWithUserFile"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "value": "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:regsvr32|rundll32|svchost)(?:\\.exe)?(?:[\"\\s]|$)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.WindowsToolRedirect",
+      "title": "Start of a sign-in screen tool or of Microsoft Defender redirected",
+      "description": "Another program was set to start in place of an accessibility tool of the sign-in screen or of a part of Microsoft Defender.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.008",
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.windows_tool_redirect"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Debugger"
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+          },
+          {
+            "field": "key",
+            "op": "regex",
+            "value": "\\\\(?:atbroker|displayswitch|magnify|mpcmdrun|mpdefendercoreservice|msmpeng|narrator|nissrv|osk|securityhealthservice|securityhealthsystray|sethc|smartscreen|utilman)\\.exe(?:\\\\|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.LibraryRedirect",
+      "title": "Other programs set to load code from a temporary folder or a script",
+      "description": "A component that other programs load was set to a program or library in a temporary folder, to a script, to a command shell, or to another program that runs a file from a user folder or ProgramData.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.010",
+        "T1546.015"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.library_redirect"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "any": [
+          {
+            "all": [
+              {
+                "field": "key",
+                "op": "startsWith",
+                "value": [
+                  "HKCU\\Software\\Classes\\CLSID\\",
+                  "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
+                ]
+              },
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\InprocServer32"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+                  "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\"]+\"?\\s*$",
+                  "(?:^|[\"\\\\/])scrobj(?:\\.dll)?[\"\\s]*$"
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "key",
+                "op": "startsWith",
+                "value": [
+                  "HKCU\\Software\\Classes\\CLSID\\",
+                  "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
+                ]
+              },
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\LocalServer32"
+              },
+              {
+                "any": [
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "list": "temporaryOrShellProgram"
+                  },
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "list": "windowsToolWithUserFile"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "key",
+                "op": "endsWith",
+                "value": "\\Windows NT\\CurrentVersion\\Windows"
+              },
+              {
+                "field": "value",
+                "op": "equals",
+                "value": "AppInit_DLLs"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+                  "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\"\\s,]+(?:[\"\\s,]|$)"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.ScriptedLibrary",
+      "title": "Script or command line registered a component from a user folder",
+      "description": "A script or a command line, not an installer, registered a component that other programs load, with a file in a user folder.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.015"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.scripted_library"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "startsWith",
+            "value": [
+              "HKCU\\Software\\Classes\\CLSID\\",
+              "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
+            ]
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\InprocServer32"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "cmd.exe",
+              "cscript.exe",
+              "mshta.exe",
+              "powershell.exe",
+              "pwsh.exe",
+              "reg.exe",
+              "wscript.exe"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.OutlookFolderPage",
+      "title": "Outlook folder set to show a web page",
+      "description": "An Outlook folder was set to open a web page. Code on that page can run each time the folder is opened.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1137.004"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.outlook_folder_page"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Outlook\\WebView\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "URL"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.AdminAccountCreated",
+      "title": "One program created an account and gave it administrator or remote desktop access",
+      "description": "The same program or script used the net command to create an account and to add an account to Administrators or Remote Desktop Users.",
+      "group": "SV.Chain.Persist.AdminAccount",
+      "groupTitle": "New account with administrator or remote desktop access",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1136.001",
+        "T1098"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 65,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.admin_account_created"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "An administrator who sets up a computer by hand may create an extra administrator account. Installers do not.",
+      "maliciousContext": "Creating an account and giving it full or remote access right away is a common way to keep control of a computer.",
+      "graph": {
+        "nodes": [
+          {
+            "where": {
+              "field": "process",
+              "op": "notEmpty"
+            }
+          },
+          {
+            "where": {
+              "all": [
+                {
+                  "field": "process",
+                  "op": "equals",
+                  "value": [
+                    "net.exe",
+                    "net1.exe"
+                  ]
+                },
+                {
+                  "field": "commandLine",
+                  "op": "regex",
+                  "value": "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+/\\S+)*\\s+\"?users?\"?(?:\\s|$)"
+                },
+                {
+                  "field": "commandLine",
+                  "op": "regex",
+                  "value": "/ad{1,2}(?:[\\s\"&|]|$)"
+                }
+              ]
+            }
+          },
+          {
+            "where": {
+              "all": [
+                {
+                  "field": "process",
+                  "op": "equals",
+                  "value": [
+                    "net.exe",
+                    "net1.exe"
+                  ]
+                },
+                {
+                  "field": "commandLine",
+                  "op": "regex",
+                  "value": "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+/\\S+)*\\s+\"?localgroup\"?\\s.*(?:administrat(?:ors|eurs|oren|orzy|orer|örer)|administradores|amministratori|администраторы|s-1-5-32-544|remote desktop users|s-1-5-32-555)"
+                },
+                {
+                  "field": "commandLine",
+                  "op": "regex",
+                  "value": "/ad{1,2}(?:[\\s\"&|]|$)"
+                }
+              ]
+            }
+          }
+        ],
+        "edges": [
+          {
+            "parent": 0,
+            "child": 1,
+            "relation": "descendant"
+          },
+          {
+            "parent": 0,
+            "child": 2,
+            "relation": "descendant"
+          }
+        ]
+      },
+      "withinSeconds": 600
+    },
+    {
+      "id": "SV.Chain.Persist.AdminAccountPowerShell",
+      "title": "One PowerShell command created an account with administrator or remote desktop access",
+      "description": "A single PowerShell command creates a local account and adds an account to Administrators or Remote Desktop Users.",
+      "group": "SV.Chain.Persist.AdminAccount",
+      "groupTitle": "New account with administrator or remote desktop access",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1136.001",
+        "T1098"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 65,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ps_admin_account_created"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "An administrator who sets up a computer by hand may create an extra administrator account. Installers do not.",
+      "maliciousContext": "Creating an account and giving it full or remote access right away is a common way to keep control of a computer.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": "new-localuser"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "add-localgroupmember\\b.*(?:administrat(?:ors|eurs|oren|orzy|orer|örer)|administradores|amministratori|администраторы|s-1-5-32-544|remote desktop users|s-1-5-32-555)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.C2.Rmm.SilentInstall",
+      "title": "Remote-control software was installed with a silent or service switch",
+      "description": "The command line of remote-control software asks for an installation without questions, or for a service that always runs.",
+      "group": "SV.C2.Rmm.SilentDeploy",
+      "groupTitle": "Remote-control software set up without asking",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1219"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.rmm_silent_install"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Companies install support software on many of their own computers this way.",
+      "maliciousContext": "An attacker installs remote-control software in the background, so that the person at the computer does not notice it.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "regex",
+            "value": "^(?:anydesk|teamviewer|rustdesk|meshagent|anyviewer|tacticalrmm|tacticalagent|splashtop|srserver|rutserv|rfusclient|ultraviewer|supremo|screenconnect|ateraagent|simplehelp)[^\\\\]*\\.exe$"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s(?:--?silent(?:-?install)?|/silent(?:install)?|/verysilent|/s|/qn|/quiet|--?install-service|-fullinstall)(?:\\s|=|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.C2.Rmm.HiddenPackage",
+      "title": "Remote-control software was installed or started without a window",
+      "description": "A quiet Windows Installer command or a hidden PowerShell window was used for remote-control software.",
+      "group": "SV.C2.Rmm.SilentDeploy",
+      "groupTitle": "Remote-control software set up without asking",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1219"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.rmm_hidden_package"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Companies install support software on many of their own computers this way.",
+      "maliciousContext": "An attacker installs remote-control software in the background, so that the person at the computer does not notice it.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "value": "msiexec.exe"
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": "\\s[/-]q(?:n|uiet)?(?:\\s|$)"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "process",
+                    "op": "equals",
+                    "value": [
+                      "powershell.exe",
+                      "pwsh.exe"
+                    ]
+                  },
+                  {
+                    "field": "commandLine",
+                    "op": "regex",
+                    "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\b(?:anydesk|teamviewer|rustdesk|meshagent|anyviewer|tacticalrmm|tacticalagent|splashtop|remoteutilities|ultraviewer|supremo|screenconnect|connectwisecontrol|atera|simplehelp)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.C2.Rmm.PresetPassword",
+      "title": "Remote-control software was given a fixed password",
+      "description": "The command line of remote-control software sets the password for later connections.",
+      "group": "SV.C2.Rmm.PresetAccess",
+      "groupTitle": "Remote-control software with access prepared in advance",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1219"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.rmm_preset_password"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Companies prepare the server and password when they set up support software on their own computers.",
+      "maliciousContext": "With a password or server chosen in advance, an attacker can connect at any time, and nobody at the computer has to agree.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "regex",
+            "value": "^(?:anydesk|teamviewer|rustdesk|meshagent|anyviewer|tacticalrmm|tacticalagent|splashtop|srserver|rutserv|rfusclient|ultraviewer|supremo|screenconnect|ateraagent|simplehelp)[^\\\\]*\\.exe$"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s(?:--?(?:set-)?password|--?passwd|/password)(?:\\s|=|$)"
+          }
+        ]
+      },
+      "except": {
+        "field": "commandLine",
+        "op": "regex",
+        "value": "\\.exe\\x22?\\s+--(?:connect|play|file-transfer|port-forward|rdp|view-camera|terminal)\\b"
+      }
+    },
+    {
+      "id": "SV.C2.Rmm.PresetServer",
+      "title": "Remote-control software was given a fixed server or account",
+      "description": "The command line or file name of remote-control software already contains the server, account, or settings that it connects with.",
+      "group": "SV.C2.Rmm.PresetAccess",
+      "groupTitle": "Remote-control software with access prepared in advance",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Command and Control",
+      "attackIds": [
+        "T1219"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.rmm_preset_server"
+        }
+      ],
+      "baseWeight": 12.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Companies prepare the server and password when they set up support software on their own computers.",
+      "maliciousContext": "With a password or server chosen in advance, an attacker can connect at any time, and nobody at the computer has to agree.",
+      "event": "process.start",
+      "where": {
+        "any": [
+          {
+            "all": [
+              {
+                "field": "process",
+                "op": "regex",
+                "value": "^(?:anydesk|teamviewer|rustdesk|meshagent|anyviewer|tacticalrmm|tacticalagent|splashtop|srserver|rutserv|rfusclient|ultraviewer|supremo|screenconnect|ateraagent|simplehelp)[^\\\\]*\\.exe$"
+              },
+              {
+                "field": "commandLine",
+                "op": "regex",
+                "value": "(?:\\s--?(?:config|relay|relay-server|api|auth)[\\s=]+\\S|\\s--option\\s+\\S*(?:server|relay|password)\\S*\\s+\\S|[?&]e=access\\b|\\sassignment\\s+--?id\\b|\\bdcode=)"
+              }
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "process",
+                "op": "regex",
+                "value": "^rustdesk-(?:.*(?:host|key|relay)=|-|licensed-)"
+              }
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "process",
+                "op": "equals",
+                "value": [
+                  "msiexec.exe",
+                  "ateraagent.exe"
+                ]
+              },
+              {
+                "field": "commandLine",
+                "op": "regex",
+                "value": "\\b(?:integratorlogin|customconfigid)=\\S"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": "SV.Chain.PrivEsc.MsSettingsFodhelper",
       "title": "ms-settings registry hijack followed by fodhelper or computerdefaults launch",
       "description": "A process wrote HKCU ms-settings shell open/DelegateExecute keys and spawned fodhelper.exe or computerdefaults.exe within sixty seconds.",
@@ -5440,15 +7167,52 @@
             {
               "event": "registry.set",
               "where": {
-                "key|contains": "\\CurrentControlSet\\Services\\",
-                "value": "ImagePath",
-                "data|contains": [
-                  "\\AppData\\",
-                  "\\ProgramData\\",
-                  "\\Temp\\",
-                  "\\Users\\Public\\",
-                  "cmd.exe",
-                  "powershell"
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\CurrentControlSet\\Services\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "ImagePath"
+                  },
+                  {
+                    "any": [
+                      {
+                        "field": "data",
+                        "op": "regex",
+                        "list": "temporaryOrShellProgram"
+                      },
+                      {
+                        "field": "data",
+                        "op": "regex",
+                        "list": "windowsToolWithUserFile"
+                      },
+                      {
+                        "field": "data",
+                        "op": "regex",
+                        "list": "appDataProgram"
+                      }
+                    ]
+                  }
+                ]
+              },
+              "except": {
+                "all": [
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "value": "^\\s*\\\\(?:\\?\\?|systemroot)\\\\(?:[^\"]*[\\\\/])?[^\\\\/\\s\"]+\\.sys\\s*$"
+                  },
+                  {
+                    "not": {
+                      "field": "data",
+                      "op": "regex",
+                      "value": "\\.(?:bat|cmd|com|exe|pif|scr|sys)\\s+\\S"
+                    }
+                  }
                 ]
               }
             },
@@ -5527,9 +7291,23 @@
         {
           "event": "registry.set",
           "where": {
-            "key|contains": "\\Policies\\Microsoft\\Windows\\Installer",
-            "value": "AlwaysInstallElevated",
-            "data|contains": "1"
+            "all": [
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\Policies\\Microsoft\\Windows\\Installer"
+              },
+              {
+                "field": "value",
+                "op": "equals",
+                "value": "AlwaysInstallElevated"
+              },
+              {
+                "field": "data",
+                "op": "equals",
+                "list": "switchedOn"
+              }
+            ]
           }
         },
         {
@@ -7041,9 +8819,23 @@
             {
               "event": "registry.set",
               "where": {
-                "key|contains": "\\Windows Defender\\Real-Time Protection",
-                "value": "DisableRealtimeMonitoring",
-                "data|contains": "1"
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Windows Defender\\Real-Time Protection"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "DisableRealtimeMonitoring"
+                  },
+                  {
+                    "field": "data",
+                    "op": "equals",
+                    "list": "switchedOn"
+                  }
+                ]
               }
             }
           ]

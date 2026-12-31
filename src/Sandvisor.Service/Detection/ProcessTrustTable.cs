@@ -1,4 +1,6 @@
 using System.Collections.Frozen;
+using System.Diagnostics;
+using System.Text.Json.Serialization;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.StaticAnalysis;
@@ -74,7 +76,47 @@ internal sealed record ProcessTrustSnapshot(
     PeInstallerRuntimeMarker Marker = PeInstallerRuntimeMarker.None,
     StaticCapabilityBits StaticCapabilityBits = StaticCapabilityBits.None,
     StaticStructuralAnomalies StaticStructuralFlags = StaticStructuralAnomalies.None,
-    StaticCapabilityProfile? StaticProfile = null);
+    StaticCapabilityProfile? StaticProfile = null,
+    bool IsVerdictPending = false,
+    bool IsSystemPathUnverified = false,
+    ProcessChainTrust ChainTrust = ProcessChainTrust.Unknown,
+    bool HasOwnInstallerPlugin = false,
+    string? OriginalFileName = null,
+    bool IsVerdictMissing = false,
+    bool IsInjectedByOther = false,
+    bool IsControlledByOther = false,
+    ProcessTrustTable.ModuleCheck ForeignModuleCheck = ProcessTrustTable.ModuleCheck.Passed,
+    bool IsStartPending = false)
+{
+    /// <summary>
+    /// Whether findings of this process count as those of an untrusted program. A Windows program that could not
+    /// be verified is neutral on its own, but not when an untrusted program put it to work.
+    /// </summary>
+    public bool IsUntrustedActor =>
+        IsLolBin
+        || Anomalies != HostAuthenticodeAnomalies.None
+        || TrustTier is ImageSignatureTrustTier.Unsigned
+            or ImageSignatureTrustTier.UntrustedRoot
+            or ImageSignatureTrustTier.Tampered
+            or ImageSignatureTrustTier.Revoked
+        || (IsSystemPathUnverified && ChainTrust == ProcessChainTrust.UntrustedAncestor);
+}
+
+/// <summary>
+/// Weakest-link trust of a process's ancestor chain, stopping at the OS shell or service launcher.
+/// Only ever tightens a decision: a clean chain earns nothing by itself.
+/// </summary>
+internal enum ProcessChainTrust : byte
+{
+    /// <summary>At least one ancestor is missing or has no completed verdict.</summary>
+    Unknown = 0,
+
+    /// <summary>Every known ancestor has an acceptable identity, and each line ends at a Windows launcher.</summary>
+    Clean = 1,
+
+    /// <summary>At least one ancestor is unsigned, untrusted, revoked, tampered, or mixed-trust.</summary>
+    UntrustedAncestor = 2,
+}
 
 /// <summary>
 /// Scoped Authenticode trust damping policy enforcing:
@@ -511,9 +553,7 @@ internal static class TrustDampingPolicy
         // Any unsigned kernel ModuleLoad outside protected OS directories and outside Program Files
         // (including custom root dirs like C:\Staging\evil.dat/.drv/.ax/.xll or extensionless PE)
         // or app-local to a signed process is sideload-prone.
-        bool isProgramFiles = normalized.StartsWith(@"C:\PROGRAM FILES\", StringComparison.Ordinal)
-            || normalized.StartsWith(@"C:\PROGRAM FILES (X86)\", StringComparison.Ordinal);
-        if (!isProgramFiles)
+        if (!IsInProgramFiles(normalized))
         {
             return true;
         }
@@ -526,11 +566,18 @@ internal static class TrustDampingPolicy
         return s_sideloadProneExtensions.Contains(ext) && IsShadowingSystem32DllName(fileName);
     }
 
-    private static bool IsProtectedWindowsSystemDirectory(string normalizedUpperPath) =>
+    internal static bool HasLoadableModuleExtension(string normalizedPath) =>
+        s_sideloadProneExtensions.Contains(Path.GetExtension(normalizedPath));
+
+    internal static bool IsProtectedWindowsSystemDirectory(string normalizedUpperPath) =>
         normalizedUpperPath.StartsWith(@"C:\WINDOWS\SYSTEM32\", StringComparison.Ordinal)
         || normalizedUpperPath.StartsWith(@"C:\WINDOWS\SYSWOW64\", StringComparison.Ordinal)
         || normalizedUpperPath.StartsWith(@"C:\WINDOWS\WINSXS\", StringComparison.Ordinal)
         || normalizedUpperPath.StartsWith(@"C:\WINDOWS\MICROSOFT.NET\", StringComparison.Ordinal);
+
+    internal static bool IsInProgramFiles(string normalizedUpperPath) =>
+        normalizedUpperPath.StartsWith(@"C:\PROGRAM FILES\", StringComparison.Ordinal)
+        || normalizedUpperPath.StartsWith(@"C:\PROGRAM FILES (X86)\", StringComparison.Ordinal);
 
     private static bool IsUserWritableOrSharedPath(string normalizedUpperPath) =>
         normalizedUpperPath.StartsWith(@"\\", StringComparison.Ordinal)
@@ -642,6 +689,18 @@ internal static class TrustDampingPolicy
             return new TrustDampingDecision(1.0, false, "SignatureNotCleanOrRevoked", tier, null);
         }
 
+        // A valid signature says who made this program, not who is using it.
+        if (processTrust.ChainTrust == ProcessChainTrust.UntrustedAncestor)
+        {
+            return new TrustDampingDecision(1.0, false, "UntrustedAncestor", tier, org);
+        }
+
+        // A setup program that runs its own unsigned plug-in is not suspicious for it, but not fully signed either.
+        if (processTrust.HasOwnInstallerPlugin)
+        {
+            return new TrustDampingDecision(1.0, false, "UnsignedInstallerPlugin", tier, org);
+        }
+
         // 3. NO unsigned-installer carve-out: ONLY verified signed tiers qualify.
         if (tier is not (ImageSignatureTrustTier.MicrosoftOs
             or ImageSignatureTrustTier.MicrosoftApp
@@ -742,7 +801,7 @@ internal static class TrustDampingPolicy
 /// parent damping revocation, scoped <see cref="TrustDampingPolicy"/> evaluation, and high-confidence
 /// <c>T1553.002</c> anomaly synthesis.
 /// </summary>
-internal sealed class ProcessTrustTable
+internal sealed partial class ProcessTrustTable
 {
     private readonly record struct ProcessKey(int ProcessId, ulong ProcessStartKey);
 
@@ -763,25 +822,52 @@ internal sealed class ProcessTrustTable
         public string? InvalidationReason { get; set; }
     }
 
-    private sealed class ProcessTrustRecord
+    internal sealed class ProcessTrustRecord
     {
         public int ProcessId;
         public ulong ProcessStartKey;
         public int ParentProcessId;
         public ulong ParentProcessStartKey;
+
+        /// <summary>The parent named by the process itself, set only when another process really created it.</summary>
+        public int DeclaredParentProcessId;
+        public ulong DeclaredParentProcessStartKey;
         public string? ImagePath;
         public string? NormalizedImagePath;
         public string? ImageName;
         public ImageSignatureTrustTier TrustTier = ImageSignatureTrustTier.Unknown;
         public bool SignatureValid;
         public string? VerifiedPublisherOrg;
+        public string? OriginalFileName;
         public bool IsHostPreVerified;
         public bool IsLolBin;
         public bool IsVerifiedLocalAppDataBrowser;
         public bool IsMixedTrustLineage;
+        public List<InjectionSource>? InjectionSources;
+        public List<ForeignModule>? ForeignModules;
         public bool HasPendingSideloadProneUnsignedModule;
         public bool HasMediumSuspiciousBehavior;
         public bool HasHighSeverityCrossTacticEvidence;
+
+        /// <summary>
+        /// The latest inspection ended without a verdict (too large, budget spent, or unreadable). Cancels
+        /// damping like <see cref="DampingRevoked"/> but, unlike it, is lifted by a later complete verdict.
+        /// </summary>
+        public bool HasIncompleteVerdict;
+
+        /// <summary>The guest has reported on this image, with or without a usable result.</summary>
+        public bool HasGuestVerdict;
+
+        /// <summary>
+        /// The start of this process has been reported, so its parent is known. A signature or an injection can be
+        /// reported before that.
+        /// </summary>
+        public bool HasStartRecord;
+
+        [JsonIgnore]
+        public long FirstSeenTimestamp;
+        public List<DroppedModule>? DroppedSystemModules;
+        public List<string>? InstallerPlugins;
         public bool DampingRevoked;
         public GuestImageHeaderMatchState LiveHeaderState = GuestImageHeaderMatchState.NotChecked;
         public HostAuthenticodeAnomalies Anomalies = HostAuthenticodeAnomalies.None;
@@ -789,36 +875,30 @@ internal sealed class ProcessTrustTable
         public StaticCapabilityBits StaticCapabilityBits = StaticCapabilityBits.None;
         public StaticStructuralAnomalies StaticStructuralFlags = StaticStructuralAnomalies.None;
         public StaticCapabilityProfile? StaticProfile;
-
-        public ProcessTrustSnapshot ToSnapshot() =>
-            new(
-                ProcessId,
-                ProcessStartKey,
-                ParentProcessId,
-                ParentProcessStartKey,
-                ImagePath,
-                ImageName,
-                TrustTier,
-                SignatureValid,
-                VerifiedPublisherOrg,
-                IsHostPreVerified,
-                IsLolBin,
-                IsVerifiedLocalAppDataBrowser,
-                IsMixedTrustLineage,
-                HasHighSeverityCrossTacticEvidence,
-                DampingRevoked,
-                LiveHeaderState,
-                Anomalies,
-                Marker,
-                StaticCapabilityBits,
-                StaticStructuralFlags,
-                StaticProfile);
     }
 
     private const int MaxPreSeededEntries = 1024;
     private const int MaxProcessEntries = 4096;
     private const int MaxStaticProfileEntries = 128;
     private const int MaxAncestorWalkDepth = 8;
+
+    /// <summary>
+    /// The programs through which Windows starts others for the user or the system, each at the only places where
+    /// Windows installs it.
+    /// </summary>
+    private static readonly FrozenSet<string> s_windowsLauncherPaths = new HashSet<string>(
+        [
+            @"C:\WINDOWS\EXPLORER.EXE",
+            @"C:\WINDOWS\SYSTEM32\RUNTIMEBROKER.EXE",
+            @"C:\WINDOWS\SYSTEM32\SERVICES.EXE",
+            @"C:\WINDOWS\SYSTEM32\SIHOST.EXE",
+            @"C:\WINDOWS\SYSTEM32\SVCHOST.EXE",
+            @"C:\WINDOWS\SYSTEM32\USERINIT.EXE",
+            @"C:\WINDOWS\SYSTEM32\WINLOGON.EXE",
+            @"C:\WINDOWS\SYSWOW64\SVCHOST.EXE",
+            @"C:\WINDOWS\SYSWOW64\USERINIT.EXE",
+        ],
+        StringComparer.Ordinal).ToFrozenSet(StringComparer.Ordinal);
 
     private readonly Lock _lock = new();
     private readonly Dictionary<string, PreSeededLaunchEntry> _preSeededByGuestPath =
@@ -831,6 +911,12 @@ internal sealed class ProcessTrustTable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _excludedInfrastructurePrefixes =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<long> _timestampProvider;
+
+    public ProcessTrustTable(Func<long>? timestampProvider = null)
+    {
+        _timestampProvider = timestampProvider ?? Stopwatch.GetTimestamp;
+    }
 
     /// <summary>
     /// Registers sandbox-owned guest infrastructure directory prefixes (e.g., per-sandbox randomized
@@ -886,13 +972,14 @@ internal sealed class ProcessTrustTable
     /// <summary>
     /// Resets per-boot tracked process trust state and clears writable pre-seeded launch entries
     /// (preserving only immutable read-only Plan 9 mount pre-seeds if re-booted in-place).
+    /// Files written to Windows folders are still there after a reboot, so that evidence is kept.
     /// </summary>
     public void ResetForNewBoot()
     {
         lock (_lock)
         {
-            _byProcessKey.Clear();
-            _latestKeyByPid.Clear();
+            _hasEarlierRun = true;
+            ClearBootStateLocked();
 
             List<string>? writableToRemove = null;
             foreach (KeyValuePair<string, PreSeededLaunchEntry> pair in _preSeededByGuestPath)
@@ -957,6 +1044,12 @@ internal sealed class ProcessTrustTable
 
         lock (_lock)
         {
+            // The guest does not report its agent's own writes, so a file copied in by the host is recorded here.
+            if (signature.IsWritableCopy)
+            {
+                RecordFileWriteLocked(normalized, action: null);
+            }
+
             if (_preSeededByGuestPath.Count >= MaxPreSeededEntries && !_preSeededByGuestPath.ContainsKey(normalized))
             {
                 return;
@@ -1028,7 +1121,8 @@ internal sealed class ProcessTrustTable
     /// without overwriting the hosting process's main EXE trust entry. Sets
     /// <see cref="ProcessTrustSnapshot.IsMixedTrustLineage"/> and revokes trust damping
     /// (<c>tau = 1.00x</c>) ONLY when <paramref name="kernelSignatureLevel"/> is <c>1</c>
-    /// AND <see cref="TrustDampingPolicy.IsSideloadProneModule"/> matches.
+    /// AND <see cref="TrustDampingPolicy.IsSideloadProneModule"/> matches, or when the module lies in a
+    /// protected Windows folder and was dropped there during the session (level <c>0</c> or <c>1</c>).
     /// </summary>
     public bool RecordLoadedModuleSignal(
         int processId,
@@ -1036,7 +1130,15 @@ internal sealed class ProcessTrustTable
         string? modulePath,
         byte kernelSignatureLevel)
     {
-        if (processId <= 4 || kernelSignatureLevel != 1 || string.IsNullOrWhiteSpace(modulePath))
+        if (processId <= 4 || kernelSignatureLevel > 1 || string.IsNullOrWhiteSpace(modulePath))
+        {
+            return false;
+        }
+
+        string normalizedModulePath = TrustDampingPolicy.NormalizePath(modulePath);
+        bool isForeignModule = IsForeignModulePath(normalizedModulePath);
+        bool isSystemModule = !isForeignModule && TrustDampingPolicy.IsProtectedWindowsSystemDirectory(normalizedModulePath);
+        if (kernelSignatureLevel != 1 && !isSystemModule && !isForeignModule)
         {
             return false;
         }
@@ -1049,38 +1151,51 @@ internal sealed class ProcessTrustTable
                 return false;
             }
 
-            if (IsExcludedInfrastructureModuleLocked(modulePath)
-                || !TrustDampingPolicy.IsSideloadProneModule(modulePath, rec.ImagePath))
+            if (IsExcludedInfrastructureModuleLocked(modulePath))
             {
                 return false;
             }
 
-            if (rec.SignatureValid)
+            if (isSystemModule)
             {
-                rec.IsMixedTrustLineage = true;
-                rec.DampingRevoked = true;
-                return true;
+                return RecordSystemModuleLocked(rec, normalizedModulePath, kernelSignatureLevel);
             }
 
-            if (rec.TrustTier == ImageSignatureTrustTier.Unknown)
+            _ = RecordForeignModuleLocked(rec, normalizedModulePath);
+            if (kernelSignatureLevel != 1)
             {
-                // Preserve sideload signal until async ProcessExe Tag 7 verification resolves.
-                rec.HasPendingSideloadProneUnsignedModule = true;
+                return false;
             }
 
-            return false;
+            if (TryAttachInstallerPlugin(rec, normalizedModulePath))
+            {
+                return HasUntrustedModuleLocked(rec, writerResults: []);
+            }
+
+            if (!TrustDampingPolicy.IsSideloadProneModule(modulePath, rec.ImagePath))
+            {
+                return false;
+            }
+
+            MarkSideloadedModule(rec);
+            return rec.SignatureValid;
         }
     }
 
     /// <summary>
     /// Invalidates a writable copied-in launch file entry on ANY guest <c>file.write</c>,
-    /// <c>file.create</c>, or <c>file.rename</c> targeting <paramref name="guestPath"/>.
+    /// <c>file.create</c>, or <c>file.rename</c> targeting <paramref name="guestPath"/>, and remembers writes
+    /// to protected Windows folders together with the process that made them.
     /// Read-only Plan 9 mapped files cannot be modified by the guest and remain valid unless
     /// invalidated by a conflicting Tag 7 Authentihash or <c>ToctouMismatch</c>.
     /// </summary>
-    public bool InvalidateWritablePath(string? guestPath, string? reason = null)
+    public bool InvalidateWritablePath(
+        string? guestPath,
+        string? reason = null,
+        int writerProcessId = 0,
+        ulong writerProcessStartKey = 0ul)
     {
-        string normalized = TrustDampingPolicy.NormalizePath(guestPath);
+        string normalized = MapAdminShareToLocalPath(TrustDampingPolicy.NormalizePath(guestPath));
         if (normalized.Length == 0)
         {
             return false;
@@ -1088,6 +1203,8 @@ internal sealed class ProcessTrustTable
 
         lock (_lock)
         {
+            RecordFileWriteLocked(normalized, reason, writerProcessId, writerProcessStartKey);
+
             string effectiveReason = string.IsNullOrWhiteSpace(reason) ? "GuestWritablePathMutated" : reason;
             List<string>? invalidatedPaths = null;
 
@@ -1175,14 +1292,20 @@ internal sealed class ProcessTrustTable
 
     /// <summary>
     /// Records process creation lineage and immediately attaches any active pre-Slice-0 host-verified
-    /// launch file trust record for <paramref name="imagePath"/>.
+    /// launch file trust record for <paramref name="imagePath"/>. <paramref name="parentProcessId"/> is the
+    /// process that really created this one; <paramref name="declaredParentProcessId"/> is given when the
+    /// process names a different parent. With <paramref name="isStartPending"/> only the parent that the process names
+    /// is known, and who really created it is reported later.
     /// </summary>
     public ProcessTrustSnapshot RecordProcessLineage(
         int processId,
         ulong processStartKey,
         int parentProcessId,
         ulong parentProcessStartKey,
-        string? imagePath)
+        string? imagePath,
+        int declaredParentProcessId = 0,
+        ulong declaredParentProcessStartKey = 0ul,
+        bool isStartPending = false)
     {
         string normalizedPath = TrustDampingPolicy.NormalizePath(imagePath);
         string imageName = TrustDampingPolicy.ExtractFileName(imagePath);
@@ -1191,14 +1314,27 @@ internal sealed class ProcessTrustTable
         lock (_lock)
         {
             ProcessTrustRecord rec = GetOrCreateRecordLocked(processId, processStartKey);
+            rec.HasStartRecord |= !isStartPending;
             if (parentProcessId > 0)
             {
+                // The creator can become known after the declared parent; its start key belongs to that parent only.
+                if (rec.ParentProcessId != parentProcessId)
+                {
+                    rec.ParentProcessStartKey = 0ul;
+                }
+
                 rec.ParentProcessId = parentProcessId;
             }
 
             if (parentProcessStartKey != 0ul)
             {
                 rec.ParentProcessStartKey = parentProcessStartKey;
+            }
+
+            if (declaredParentProcessId > 0)
+            {
+                rec.DeclaredParentProcessId = declaredParentProcessId;
+                rec.DeclaredParentProcessStartKey = declaredParentProcessStartKey;
             }
 
             if (!string.IsNullOrWhiteSpace(imagePath))
@@ -1233,7 +1369,7 @@ internal sealed class ProcessTrustTable
                 AttachStaticProfileToRecord(rec, matchedProfile);
             }
 
-            return rec.ToSnapshot();
+            return CreateSnapshotLocked(rec);
         }
     }
 
@@ -1257,19 +1393,22 @@ internal sealed class ProcessTrustTable
                 lock (_lock)
                 {
                     ProcessTrustRecord? hostProc = TryFindRecordLocked(guestEvent.ProcessId, guestEvent.ProcessStartKey);
-                    if (hostProc is not null
-                        && IsConfirmedUntrustedVerification(verification)
-                        && !IsExcludedInfrastructureModuleLocked(guestEvent.ImagePath)
-                        && TrustDampingPolicy.IsSideloadProneModule(guestEvent.ImagePath, hostProc.ImagePath))
+                    if (hostProc is not null && !IsExcludedInfrastructureModuleLocked(guestEvent.ImagePath))
                     {
-                        if (hostProc.SignatureValid)
+                        string normalizedModulePath = TrustDampingPolicy.NormalizePath(guestEvent.ImagePath);
+                        RecordForeignModuleVerdictLocked(hostProc, normalizedModulePath, verification);
+                        bool isUntrusted = IsConfirmedUntrustedVerification(verification);
+                        if (isUntrusted && TrustDampingPolicy.IsProtectedWindowsSystemDirectory(normalizedModulePath))
                         {
-                            hostProc.IsMixedTrustLineage = true;
-                            hostProc.DampingRevoked = true;
+                            // The Host has checked the file itself, which is as good as the kernel finding it unsigned.
+                            _ = RecordSystemModuleLocked(hostProc, normalizedModulePath, kernelSignatureLevel: 1);
                         }
-                        else if (hostProc.TrustTier == ImageSignatureTrustTier.Unknown)
+                        else if (isUntrusted
+                            && (verification.TrustTier != ImageSignatureTrustTier.Unsigned
+                                || !TryAttachInstallerPlugin(hostProc, normalizedModulePath))
+                            && TrustDampingPolicy.IsSideloadProneModule(guestEvent.ImagePath, hostProc.ImagePath))
                         {
-                            hostProc.HasPendingSideloadProneUnsignedModule = true;
+                            MarkSideloadedModule(hostProc);
                         }
                     }
                 }
@@ -1289,6 +1428,7 @@ internal sealed class ProcessTrustTable
         lock (_lock)
         {
             ProcessTrustRecord rec = GetOrCreateRecordLocked(guestEvent.ProcessId, guestEvent.ProcessStartKey);
+            rec.HasGuestVerdict = true;
             if (!string.IsNullOrWhiteSpace(guestEvent.ImagePath))
             {
                 rec.ImagePath = guestEvent.ImagePath;
@@ -1385,7 +1525,30 @@ internal sealed class ProcessTrustTable
             guestEvent.ProcessStartKey,
             guestEvent.ImagePath,
             effectiveVerification,
-            guestEvent.LiveHeaderState);
+            guestEvent.LiveHeaderState,
+            DescribeHeaderMismatch(guestEvent));
+    }
+
+    private static string? DescribeHeaderMismatch(GuestProcessImageSignatureEvent guestEvent)
+    {
+        if (guestEvent.MismatchedLiveHeader is not { } live)
+        {
+            return null;
+        }
+
+        var differences = new List<string>(3);
+        Compare(nameof(live.TimeDateStamp), guestEvent.TimeDateStamp, live.TimeDateStamp);
+        Compare(nameof(live.SizeOfImage), guestEvent.SizeOfImage, live.SizeOfImage);
+        Compare(nameof(live.CheckSum), guestEvent.CheckSum, live.CheckSum);
+        return $"The PE header in memory differed from the one on disk in two separate reads: {string.Join(", ", differences)}.";
+
+        void Compare(string field, uint onDisk, uint inMemory)
+        {
+            if (onDisk != inMemory)
+            {
+                differences.Add($"{field} 0x{onDisk:X8} on disk and 0x{inMemory:X8} in memory");
+            }
+        }
     }
 
     /// <summary>
@@ -1638,49 +1801,16 @@ internal sealed class ProcessTrustTable
         }
     }
 
-    private static bool IsOsShellLauncherBoundary(ProcessTrustRecord parent)
-    {
-        if (string.IsNullOrWhiteSpace(parent.ImageName) || string.IsNullOrWhiteSpace(parent.NormalizedImagePath))
-        {
-            return false;
-        }
-
-        string normPath = parent.NormalizedImagePath;
-        if (parent.ImageName.Equals("Sandvisor.GuestAgent.exe", StringComparison.OrdinalIgnoreCase))
-        {
-            // Only treat Sandvisor's exact legacy/admin-ACL GuestAgent install paths as a boundary
-            // (never arbitrary user-writable C:\ProgramData\* subdirectories).
-            return normPath.Equals(@"c:\programdata\sandvisor\sandvisor.guestagent.exe", StringComparison.OrdinalIgnoreCase)
-                || normPath.Equals(@"c:\program files\sandvisor\sandvisor.guestagent.exe", StringComparison.OrdinalIgnoreCase)
-                || normPath.Equals(@"c:\windows\system32\sandvisor.guestagent.exe", StringComparison.OrdinalIgnoreCase);
-        }
-
-        // Windows OS shell/service launchers must live at their canonical Windows OS path AND must NOT
-        // be a spoofed third-party/unsigned/tampered binary renamed to svchost.exe or explorer.exe.
-        if (parent.TrustTier is not (ImageSignatureTrustTier.MicrosoftOs or ImageSignatureTrustTier.Unknown))
-        {
-            return false;
-        }
-
-        if (parent.ImageName.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase))
-        {
-            return normPath.Equals(@"c:\windows\explorer.exe", StringComparison.OrdinalIgnoreCase);
-        }
-
-        bool isCanonicalSystem32 = normPath.StartsWith(@"c:\windows\system32\", StringComparison.OrdinalIgnoreCase)
-            || normPath.StartsWith(@"c:\windows\syswow64\", StringComparison.OrdinalIgnoreCase);
-        if (!isCanonicalSystem32)
-        {
-            return false;
-        }
-
-        return parent.ImageName.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase)
-            || parent.ImageName.Equals("services.exe", StringComparison.OrdinalIgnoreCase)
-            || parent.ImageName.Equals("sihost.exe", StringComparison.OrdinalIgnoreCase)
-            || parent.ImageName.Equals("userinit.exe", StringComparison.OrdinalIgnoreCase)
-            || parent.ImageName.Equals("winlogon.exe", StringComparison.OrdinalIgnoreCase)
-            || parent.ImageName.Equals("RuntimeBroker.exe", StringComparison.OrdinalIgnoreCase);
-    }
+    /// <summary>
+    /// Whether <paramref name="rec"/> is a Windows shell or service launcher. A renamed, replaced or planted
+    /// file does not qualify, and neither does one of these names in a folder below System32.
+    /// </summary>
+    private bool IsWindowsLauncherLocked(ProcessTrustRecord rec) =>
+        rec.NormalizedImagePath is { } path
+        && s_windowsLauncherPaths.Contains(path)
+        && !IsWrittenSystemFileLocked(path)
+        && (rec.TrustTier is ImageSignatureTrustTier.MicrosoftOs or ImageSignatureTrustTier.Unknown
+            || IsUnverifiedSystemProgramLocked(rec));
 
     private bool ApplyMixedTrustLineageToAncestorsLocked(ProcessTrustRecord child)
     {
@@ -1697,7 +1827,7 @@ internal sealed class ProcessTrustTable
                 break;
             }
 
-            if (IsOsShellLauncherBoundary(parent))
+            if (IsWindowsLauncherLocked(parent))
             {
                 break;
             }
@@ -1735,7 +1865,7 @@ internal sealed class ProcessTrustTable
     {
         lock (_lock)
         {
-            return TryFindRecordLocked(processId, processStartKey)?.ToSnapshot();
+            return TryFindRecordLocked(processId, processStartKey) is { } rec ? CreateSnapshotLocked(rec) : null;
         }
     }
 
@@ -1752,7 +1882,7 @@ internal sealed class ProcessTrustTable
             var snapshots = new List<ProcessTrustSnapshot>(Math.Min(_byProcessKey.Count, cap));
             foreach (ProcessTrustRecord rec in _byProcessKey.Values)
             {
-                snapshots.Add(rec.ToSnapshot());
+                snapshots.Add(CreateSnapshotLocked(rec));
                 if (snapshots.Count >= cap)
                 {
                     break;
@@ -1808,7 +1938,8 @@ internal sealed class ProcessTrustTable
         ulong processStartKey,
         string? imagePath,
         HostAuthenticodeVerificationResult verification,
-        GuestImageHeaderMatchState liveHeaderState = GuestImageHeaderMatchState.NotChecked)
+        GuestImageHeaderMatchState liveHeaderState = GuestImageHeaderMatchState.NotChecked,
+        string? headerMismatchDetail = null)
     {
         ArgumentNullException.ThrowIfNull(verification);
 
@@ -1888,7 +2019,7 @@ internal sealed class ProcessTrustTable
                 "HostSignatureToctouMismatch",
                 TelemetrySignalSeverity.Critical,
                 "Mapped PE image header diverges from on-disk PE header",
-                "Live PEB->ImageBaseAddress (TimeDateStamp, SizeOfImage, CheckSum) explicitly diverged from the on-disk binary.",
+                headerMismatchDetail ?? "Live PEB->ImageBaseAddress (TimeDateStamp, SizeOfImage, CheckSum) explicitly diverged from the on-disk binary.",
                 HostAuthenticodeAnomalies.ToctouMismatch);
         }
 
@@ -1958,9 +2089,11 @@ internal sealed class ProcessTrustTable
         {
             ProcessId = processId,
             ProcessStartKey = processStartKey,
+            FirstSeenTimestamp = _timestampProvider(),
         };
         _byProcessKey[key] = created;
         _latestKeyByPid[processId] = key;
+        AddRecentInjectionsLocked(created);
         return created;
     }
 
@@ -1974,8 +2107,21 @@ internal sealed class ProcessTrustTable
         var candidates = new List<(ProcessKey Key, int Priority, ulong Order)>(_byProcessKey.Count);
         foreach ((ProcessKey key, ProcessTrustRecord rec) in _byProcessKey)
         {
+            bool isUntrusted = rec.DampingRevoked
+                || rec.HasIncompleteVerdict
+                || rec.Anomalies != HostAuthenticodeAnomalies.None
+                || GetChainLinkTrustLocked(rec, writerResults: null) == ChainLinkTrust.Untrusted;
+            bool hasUntrustedAncestor =
+                GetChainTrustLocked(rec, writerResults: null) == ProcessChainTrust.UntrustedAncestor;
+
             int priority = 0;
-            if (rec.DampingRevoked || rec.IsMixedTrustLineage || rec.Anomalies != HostAuthenticodeAnomalies.None)
+            if (isUntrusted && !hasUntrustedAncestor)
+            {
+                // The top of an untrusted process tree. Without it everything it starts from now on looks clean,
+                // so it must outlast any number of its own children.
+                priority = 4;
+            }
+            else if (isUntrusted || hasUntrustedAncestor)
             {
                 priority = 3;
             }
@@ -2000,11 +2146,22 @@ internal sealed class ProcessTrustTable
         int limit = Math.Min(countToEvict, candidates.Count);
         for (int i = 0; i < limit; i++)
         {
-            ProcessKey victim = candidates[i].Key;
-            _byProcessKey.Remove(victim);
-            if (_latestKeyByPid.TryGetValue(victim.ProcessId, out ProcessKey latest) && latest == victim)
+            _byProcessKey.Remove(candidates[i].Key);
+        }
+
+        RebuildProcessIdIndexLocked();
+    }
+
+    /// <summary>Every process ID that has a record must be in the index: <see cref="FindParentLocked"/> relies on it.</summary>
+    private void RebuildProcessIdIndexLocked()
+    {
+        _latestKeyByPid.Clear();
+        foreach (ProcessKey key in _byProcessKey.Keys)
+        {
+            if (!_latestKeyByPid.TryGetValue(key.ProcessId, out ProcessKey latest)
+                || key.ProcessStartKey > latest.ProcessStartKey)
             {
-                _latestKeyByPid.Remove(victim.ProcessId);
+                _latestKeyByPid[key.ProcessId] = key;
             }
         }
     }
@@ -2044,13 +2201,21 @@ internal sealed class ProcessTrustTable
         rec.LiveHeaderState = liveHeaderState != GuestImageHeaderMatchState.NotChecked
             ? liveHeaderState
             : rec.LiveHeaderState;
-        rec.Anomalies |= verification.Anomalies;
+
+        // Skipping an oversized digest is a resource limit of one inspection, not a property of the file: the
+        // host copy path has a lower cap than the guest worker, whose complete verdict must be able to replace it.
+        rec.Anomalies = (rec.Anomalies & ~HostAuthenticodeAnomalies.OversizedDigestSkipped) | verification.Anomalies;
+        rec.HasIncompleteVerdict = !verification.SignatureValid
+            && verification.TrustTier == ImageSignatureTrustTier.Unknown;
         if (verification.Marker != PeInstallerRuntimeMarker.None)
         {
             rec.Marker = verification.Marker;
         }
 
         string normalizedOriginalName = TrustDampingPolicy.NormalizeOriginalFileName(verification.VersionOriginalFileName);
+        rec.OriginalFileName = verification.SignatureValid && normalizedOriginalName.Length > 0
+            ? normalizedOriginalName
+            : null;
         if (normalizedOriginalName.Length > 0 && TrustDampingPolicy.IsLolBin(normalizedOriginalName))
         {
             rec.IsLolBin = true;
@@ -2063,7 +2228,11 @@ internal sealed class ProcessTrustTable
             verification.VersionOriginalFileName,
             rec.IsLolBin);
 
-        if (!verification.SignatureValid || verification.Anomalies != HostAuthenticodeAnomalies.None)
+        // An unsigned program in a Windows folder is only "unsigned" if it was written during the session,
+        // which can become known later, so CreateSnapshotLocked decides that case.
+        if (!rec.HasIncompleteVerdict
+            && !IsUnsignedInShippedFolder(rec)
+            && (!verification.SignatureValid || verification.Anomalies != HostAuthenticodeAnomalies.None))
         {
             rec.DampingRevoked = true;
         }

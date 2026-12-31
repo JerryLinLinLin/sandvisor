@@ -13,7 +13,8 @@ public sealed record AstaBatchEvaluationResult(
     AstaEvaluationLane? FirstShedLane,
     IReadOnlyList<string> ShedPackIds,
     bool AnyPartial,
-    bool AnyHighPriorityPartial);
+    bool AnyHighPriorityPartial,
+    OpenGapCauses GapCauses);
 
 /// <summary>
 /// Evaluates active rule packs across one sandbox telemetry batch in strict priority order:
@@ -164,9 +165,15 @@ public sealed class AstaRuleBatchEvaluator
     /// </summary>
     public void GapAllGuest() => GapCategory(EventCategoryMask.AllGuest);
 
+    /// <param name="events">Records of this batch in evaluation order.</param>
+    /// <param name="preBatchGaps">Categories that lost records before this batch.</param>
+    /// <param name="apiRecordsDeclined">
+    /// The guest declined API records on purpose. It knows what the built-in rules need, but not what imported ones need.
+    /// </param>
     public AstaBatchEvaluationResult EvaluateBatch(
         IReadOnlyList<OpenEvent> events,
-        EventCategoryMask preBatchGaps = EventCategoryMask.None)
+        EventCategoryMask preBatchGaps = EventCategoryMask.None,
+        bool apiRecordsDeclined = false)
     {
         ArgumentNullException.ThrowIfNull(events);
 
@@ -174,6 +181,14 @@ public sealed class AstaRuleBatchEvaluator
         if (preBatchGaps != EventCategoryMask.None)
         {
             GapCategory(preBatchGaps);
+        }
+
+        if (apiRecordsDeclined)
+        {
+            for (int i = 0; i < _customSlots.Length; i++)
+            {
+                _customSlots[i].Session.GapCategory(EventCategoryMask.ApiCall, OpenGapCauses.DeclinedTelemetry);
+            }
         }
 
         if (events.Count == 0 || _allSlots.Length == 0)
@@ -371,7 +386,7 @@ public sealed class AstaRuleBatchEvaluator
         }
 
         totalChecksUsed = Math.Clamp(totalChecksUsed, 0, _maxChecksPerBatch);
-        ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial);
+        ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial, out OpenGapCauses gapCauses);
         ClearAllBatchGapFlags();
         return new AstaBatchEvaluationResult(
             matches,
@@ -381,14 +396,15 @@ public sealed class AstaRuleBatchEvaluator
             firstShedLane,
             shedPackIds.Count == 0 ? [] : shedPackIds.OrderBy(static id => id, StringComparer.OrdinalIgnoreCase).ToArray(),
             anyPartial,
-            anyHighPriorityPartial);
+            anyHighPriorityPartial,
+            gapCauses);
     }
 
     private AstaBatchEvaluationResult BuildEmptyResult()
     {
-        ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial);
+        ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial, out OpenGapCauses gapCauses);
         ClearAllBatchGapFlags();
-        return new AstaBatchEvaluationResult([], 0, 0, false, null, [], anyPartial, anyHighPriorityPartial);
+        return new AstaBatchEvaluationResult([], 0, 0, false, null, [], anyPartial, anyHighPriorityPartial, gapCauses);
     }
 
     private void ClearAllBatchGapFlags()
@@ -399,13 +415,18 @@ public sealed class AstaRuleBatchEvaluator
         }
     }
 
-    private void ComputePartialFlags(out bool anyPartial, out bool anyHighPriorityPartial)
+    private void ComputePartialFlags(
+        out bool anyPartial,
+        out bool anyHighPriorityPartial,
+        out OpenGapCauses gapCauses)
     {
         anyPartial = false;
         anyHighPriorityPartial = false;
+        gapCauses = OpenGapCauses.None;
         for (int i = 0; i < _allSlots.Length; i++)
         {
             PackSlot slot = _allSlots[i];
+            slot.Session.ReportLateJoins();
             if (!slot.Session.HasGap)
             {
                 continue;
@@ -419,6 +440,7 @@ public sealed class AstaRuleBatchEvaluator
             }
 
             anyPartial = true;
+            gapCauses |= slot.Session.GapCauses;
             if (slot.RuleSet.Layer is AstaRuleLayer.Specific or AstaRuleLayer.ApiHook)
             {
                 anyHighPriorityPartial = true;
@@ -489,9 +511,10 @@ public sealed class AstaRuleBatchEvaluator
                     return;
                 }
 
-                budget -= cost;
+                // The cost assumes that every condition of every rule is compared. Most rules stop at their first
+                // condition, and a process record that says nothing new is not evaluated, so charge only what was done.
                 IReadOnlyList<OpenHit> hits = slot.Session.ObserveLane(item, filter, splitBatchId);
-                budget -= slot.Session.LastSearchSteps;
+                budget -= slot.Session.LastChecks;
 
                 for (int h = 0; h < hits.Count; h++)
                 {

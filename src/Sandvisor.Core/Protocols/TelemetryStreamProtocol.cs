@@ -82,6 +82,8 @@ public static class TelemetryStreamProtocol
         ScriptAndAmsiBlobs = 11,
         ImageSignatureExtensions = 12,
         ImageSignatureStaticMetrics = 13,
+        ImageSignatureLiveHeaders = 14,
+        PendingProcessStarts = 15,
     }
 
     public const int ProtocolVersion = 1;
@@ -91,6 +93,7 @@ public static class TelemetryStreamProtocol
     public const int MaxDecompressedFrameBytes = 24 * 1024 * 1024;
     public const int MaxStringsPerBatch = 65_536;
     public const int MaxStringUtf8Bytes = 64 * 1024;
+    private const int MaxStringTableUtf8Bytes = 6 * 1024 * 1024;
     public const int MaxProcessesPerBatch = 4_000;
     public const int MaxEventsPerCategoryPerBatch = 16_000;
     public const int MaxSignalsPerBatch = 4_000;
@@ -691,6 +694,7 @@ public static class TelemetryStreamProtocol
 
         bool hasImageSignatureExtensions = false;
         bool hasImageSignatureStaticMetrics = false;
+        int liveHeaderCount = 0;
         if (hasImageSignatures)
         {
             int sigCheckCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
@@ -711,9 +715,15 @@ public static class TelemetryStreamProtocol
                 {
                     hasImageSignatureStaticMetrics = true;
                 }
+
+                if (sig.MismatchedLiveHeader is not null)
+                {
+                    liveHeaderCount++;
+                }
             }
         }
 
+        int pendingStartCount = processes.Count(static process => process.IsStartPending);
         int subBlockCount = (hasDropDelta ? 1 : 0)
             + (hasFileExtensions ? 1 : 0)
             + (hasRegistryStartKeys ? 1 : 0)
@@ -726,7 +736,9 @@ public static class TelemetryStreamProtocol
             + (hasStructuredEtw ? 1 : 0)
             + (hasScriptBlobs ? 1 : 0)
             + (hasImageSignatureExtensions ? 1 : 0)
-            + (hasImageSignatureStaticMetrics ? 1 : 0);
+            + (hasImageSignatureStaticMetrics ? 1 : 0)
+            + (liveHeaderCount > 0 ? 1 : 0)
+            + (pendingStartCount > 0 ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -738,13 +750,14 @@ public static class TelemetryStreamProtocol
             {
                 TelemetryCategoryDropDelta drops = batch.CategoryDropDelta!;
                 WriteByte(body, (byte)ExtensionSubBlockKind.CategoryDropDelta);
-                WriteInt32(body, 6 * sizeof(long));
+                WriteInt32(body, 7 * sizeof(long));
                 WriteInt64(body, drops.FileReadDropped);
                 WriteInt64(body, drops.FileMutationDropped);
                 WriteInt64(body, drops.RegistryDropped);
                 WriteInt64(body, drops.NetworkDropped);
                 WriteInt64(body, drops.ApiDropped);
                 WriteInt64(body, drops.SignalDropped);
+                WriteInt64(body, drops.ApiShed);
             }
 
             if (hasFileExtensions)
@@ -1053,23 +1066,65 @@ public static class TelemetryStreamProtocol
                     WriteUInt16(body, sig.ImportCount);
                 }
             }
-        }
 
-        // Assemble final output: string table + body.
-        WriteInt32(output, strings.Count);
-        for (int i = 0; i < strings.Count; i++)
-        {
-            int byteCount = Encoding.UTF8.GetByteCount(strings[i]);
-            WriteInt32(output, byteCount);
-            if (byteCount > 0)
+            if (liveHeaderCount > 0)
             {
-                Span<byte> dest = output.GetSpan(byteCount);
-                Encoding.UTF8.GetBytes(strings[i], dest);
-                output.Advance(byteCount);
+                WriteByte(body, (byte)ExtensionSubBlockKind.ImageSignatureLiveHeaders);
+                WriteInt32(body, sizeof(int) + (liveHeaderCount * (sizeof(int) + (3 * sizeof(uint)))));
+                WriteInt32(body, liveHeaderCount);
+                int sigCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
+                for (int i = 0; i < sigCount; i++)
+                {
+                    if (imageSignatures[i].MismatchedLiveHeader is { } liveHeader)
+                    {
+                        WriteInt32(body, i);
+                        WriteUInt32(body, liveHeader.TimeDateStamp);
+                        WriteUInt32(body, liveHeader.SizeOfImage);
+                        WriteUInt32(body, liveHeader.CheckSum);
+                    }
+                }
+            }
+
+            if (pendingStartCount > 0)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.PendingProcessStarts);
+                WriteInt32(body, sizeof(int) + (pendingStartCount * sizeof(int)));
+                WriteInt32(body, pendingStartCount);
+                for (int i = 0; i < processes.Count; i++)
+                {
+                    if (processes[i].IsStartPending)
+                    {
+                        WriteInt32(body, i);
+                    }
+                }
             }
         }
 
+        // Assemble final output: string table + body.
+        int maxStringBytes = GetMaxStringBytes(strings);
+        WriteInt32(output, strings.Count);
+        for (int i = 0; i < strings.Count; i++)
+        {
+            WriteLengthPrefixedUtf8(output, strings[i], maxStringBytes);
+        }
+
         WriteRawBytes(output, body.WrittenSpan);
+    }
+
+    /// <summary>
+    /// Returns the length at which to cut the texts of a frame. Programs choose many of them, such as paths and command
+    /// lines. A frame that exceeds a limit is lost as a whole and would be built again in the same way, so a program
+    /// could stop the telemetry with a few long texts.
+    /// </summary>
+    private static int GetMaxStringBytes(List<string> strings)
+    {
+        int maxBytes = MaxStringUtf8Bytes;
+        while (strings.Sum(value => (long)Math.Min(Encoding.UTF8.GetByteCount(value), maxBytes)) > MaxStringTableUtf8Bytes)
+        {
+            maxBytes /= 2;
+        }
+
+        return maxBytes;
     }
 
     private static (GuestTelemetryBatch Batch, TelemetryStreamBatchFlags Flags) DecodeBatchBinary(ReadOnlySpan<byte> data)
@@ -1303,7 +1358,9 @@ public static class TelemetryStreamProtocol
                             RegistryDropped: subReader.ReadInt64(),
                             NetworkDropped: subReader.ReadInt64(),
                             ApiDropped: subReader.ReadInt64(),
-                            SignalDropped: subReader.ReadInt64());
+                            SignalDropped: subReader.ReadInt64(),
+                            // Guests saved before ApiShed existed send a block that ends here.
+                            ApiShed: subReader.IsAtEnd ? 0L : subReader.ReadInt64());
                         break;
 
                     case ExtensionSubBlockKind.FileExtensions:
@@ -1672,6 +1729,47 @@ public static class TelemetryStreamProtocol
                                     ImportCount = importCount,
                                 };
                             }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.ImageSignatureLiveHeaders:
+                    {
+                        int sigAvail = imageSignatures?.Count ?? 0;
+                        int headerCount = subReader.ReadBoundedCount(sigAvail, "image_signature_live_headers");
+                        for (int i = 0; i < headerCount; i++)
+                        {
+                            int sigIndex = subReader.ReadInt32();
+                            if ((uint)sigIndex >= (uint)sigAvail)
+                            {
+                                throw new InvalidDataException($"Invalid image signature live header index {sigIndex}.");
+                            }
+
+                            imageSignatures![sigIndex] = imageSignatures[sigIndex] with
+                            {
+                                MismatchedLiveHeader = new PeHeaderIdentity(
+                                    subReader.ReadUInt32(),
+                                    subReader.ReadUInt32(),
+                                    subReader.ReadUInt32()),
+                            };
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.PendingProcessStarts:
+                    {
+                        int pendingCount = subReader.ReadBoundedCount(processes.Count, "pending_process_starts");
+                        for (int i = 0; i < pendingCount; i++)
+                        {
+                            int processIndex = subReader.ReadInt32();
+                            if ((uint)processIndex >= (uint)processes.Count)
+                            {
+                                throw new InvalidDataException($"Invalid pending process start index {processIndex}.");
+                            }
+
+                            processes[processIndex] = processes[processIndex] with { IsStartPending = true };
                         }
 
                         break;

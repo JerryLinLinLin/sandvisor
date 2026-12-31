@@ -38,6 +38,9 @@ extern "C" {
 #ifndef STATUS_ACCESS_DENIED
 #define STATUS_ACCESS_DENIED ((NTSTATUS)0xC0000022L)
 #endif
+#ifndef STATUS_OBJECT_TYPE_MISMATCH
+#define STATUS_OBJECT_TYPE_MISMATCH ((NTSTATUS)0xC0000024L)
+#endif
 #ifndef STATUS_OBJECT_NAME_NOT_FOUND
 #define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034L)
 #endif
@@ -71,6 +74,8 @@ typedef struct SvTebPrefix {
 _Static_assert(offsetof(SvTebPrefix, process_environment_block) ==
                    offsetof(TEB, ProcessEnvironmentBlock),
                "SvTebPrefix layout must match Windows SDK TEB");
+_Static_assert(offsetof(PEB, Reserved3) + sizeof(PVOID) == 2u * sizeof(PVOID),
+               "PEB ImageBaseAddress must be the second pointer-sized field");
 
 static inline uint32_t SvGetCurrentThreadId(void) {
   const SvTebPrefix* teb = (const SvTebPrefix*)NtCurrentTeb();
@@ -80,6 +85,12 @@ static inline uint32_t SvGetCurrentThreadId(void) {
 static inline uint32_t SvGetCurrentProcessId(void) {
   const SvTebPrefix* teb = (const SvTebPrefix*)NtCurrentTeb();
   return (uint32_t)(uintptr_t)teb->client_id.UniqueProcess;
+}
+
+// Where the executable that the process was started from is loaded.
+static inline PVOID SvGetMainImageBase(void) {
+  const SvTebPrefix* teb = (const SvTebPrefix*)NtCurrentTeb();
+  return teb->process_environment_block->Reserved3[1];
 }
 
 typedef enum SvMemoryInformationClass {
@@ -130,6 +141,7 @@ enum {
   kSvProcessWow64InformationClass = 26,
   kSvProcessImageFileNameClass = 27,
   kSvThreadBasicInformationClass = 0,
+  kSvPssQueryVaCloneInformation = 1,
   kSvLdrDllNotificationReasonLoaded = 1,
   kSvLdrDllNotificationReasonUnloaded = 2,
 };
@@ -281,6 +293,10 @@ NTSYSAPI NTSTATUS NTAPI NtQueryInformationToken(
 
 NTSYSAPI NTSTATUS NTAPI NtQueryPerformanceCounter(_Out_ PLARGE_INTEGER performance_counter,
                                                   _Out_opt_ PLARGE_INTEGER performance_frequency);
+
+NTSYSAPI NTSTATUS NTAPI PssNtQuerySnapshot(_In_ HANDLE snapshot_handle, _In_ ULONG info_class,
+                                           _Out_writes_bytes_(length) PVOID info,
+                                           _In_ ULONG length);
 
 NTSYSAPI PVOID NTAPI RtlPcToFileHeader(_In_ PVOID pc_value, _Out_ PVOID* base_of_image);
 

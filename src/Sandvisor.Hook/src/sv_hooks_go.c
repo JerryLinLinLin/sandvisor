@@ -126,8 +126,6 @@ _Static_assert(offsetof(SvGoRegSnapshot, rflags) == 0x80u,
                "SvGoRegSnapshot.rflags offset mismatch");
 _Static_assert(offsetof(NT_TIB, StackBase) == 0x08u && offsetof(NT_TIB, StackLimit) == 0x10u,
                "NT_TIB StackBase/StackLimit offsets must match sv_go_x64.asm");
-_Static_assert(offsetof(PEB, Reserved3) + sizeof(PVOID) == 0x10u,
-               "PEB ImageBaseAddress offset must match Windows x64 SDK PEB");
 
 // Go 1.18 - 1.25+ amd64 pcHeader binary layout (runtime/symtab.go).
 typedef struct SvGoPcHeader64 {
@@ -696,14 +694,8 @@ static bool ParseMainExeLayout(_Out_ SvGoImageLayout* out_img, _Out_ uint32_t* o
   *out_sec_table_rva = 0u;
   *out_num_sections = 0u;
 
-  const SvTebPrefix* teb = (const SvTebPrefix*)NtCurrentTeb();
-  const PPEB peb = (teb != NULL) ? teb->process_environment_block : NULL;
-  if (peb == NULL) {
-    return false;
-  }
-
-  PVOID image_base_ptr = NULL;
-  if (!SvSafeReadPtr(&peb->Reserved3[1], &image_base_ptr) || image_base_ptr == NULL) {
+  const PVOID image_base_ptr = SvGetMainImageBase();
+  if (image_base_ptr == NULL) {
     return false;
   }
 

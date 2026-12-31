@@ -524,6 +524,7 @@ $ownSources = @(
     "sv_seh.c",
     "sv_reentrancy.c",
     "sv_rate_limit.c",
+    "sv_dup_merge.c",
     "sv_tlv_encoder.c",
     "sv_ring.c",
     "sv_caller.c",
@@ -695,6 +696,8 @@ try {
         $nssObj = Join-Path $archObjDir "sv_test_nss.obj"
         $optAExe = Join-Path $OutDir "sv_test_option_a_$arch.exe"
         $optAObj = Join-Path $archObjDir "sv_test_option_a.obj"
+        $handlesExe = Join-Path $OutDir "sv_test_handles_tokens_$arch.exe"
+        $handlesObj = Join-Path $archObjDir "sv_test_handles_tokens.obj"
         $testOpt = if ($Configuration -eq "Release") { "/O2 /DNDEBUG" } else { "/Od /Zi /FS /Fd`"$testPdb`" /D_DEBUG" }
         $testArchLink = if ($arch -eq "x64") { "/HIGHENTROPYVA /GUARD:EHCONT" } else { "/SAFESEH" }
         $optALibs = if ($arch -eq "x64") {
@@ -708,6 +711,7 @@ try {
         $testSources.Add("`"$TestsDir\sv_test_nss.c`"")
         $testSources.Add("`"$TestsDir\sv_poc_target.c`"")
         $testSources.Add("`"$TestsDir\sv_test_option_a.c`"")
+        $testSources.Add("`"$TestsDir\sv_test_handles_tokens.c`"")
         if ($arch -eq "x64") {
             $testSources.Add("`"$TestsDir\sv_poc_injector.c`"")
         }
@@ -726,6 +730,9 @@ try {
         $lines.Add("if errorlevel 1 exit /b 1")
 
         $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$optAExe`" `"$optAObj`" $optALibs")
+        $lines.Add("if errorlevel 1 exit /b 1")
+
+        $lines.Add("link.exe /NOLOGO /DYNAMICBASE /NXCOMPAT /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /DEBUG:FULL $testArchLink /OUT:`"$handlesExe`" `"$handlesObj`" kernel32.lib user32.lib advapi32.lib")
         $lines.Add("if errorlevel 1 exit /b 1")
 
         if ($arch -eq "x64") {

@@ -31,7 +31,12 @@ public enum EventTrustLevel
 public enum RuleRole
 {
     Observation = 0,
+
+    /// <summary>Recognizes everyday activity. Two on one axis in one process tree earn a small risk discount.</summary>
     Profile = 1,
+
+    /// <summary>Only says what a program is or does. Never earns a discount and never affects the score.</summary>
+    Descriptor = 2,
 }
 
 /// <summary>

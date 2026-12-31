@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using Sandvisor.Core.Interop;
+using Sandvisor.GuestAgent.Services;
 
 namespace Sandvisor.GuestAgent.Hooks;
 
@@ -49,9 +50,10 @@ internal sealed unsafe class HookedProcessSession : IDisposable
     {
         Pid = pid;
         IsWow64 = isWow64;
-        ProcessStartKey = processStartKey;
         RingCapacity = ringCapacity;
         ImageName = string.IsNullOrWhiteSpace(imageName) ? null : imageName;
+        ProcessStartKey = processStartKey;
+        Evidence = new HookEvidence(isWow64, GuestTokenHelpers.MayRunAsSystem(processHandle));
 
         _processHandle = processHandle;
         _controlSectionHandle = controlSectionHandle;
@@ -90,6 +92,8 @@ internal sealed unsafe class HookedProcessSession : IDisposable
     public bool IsTampered { get; set; }
 
     public bool AbiHashMismatchLogged { get; set; }
+
+    public HookEvidence Evidence { get; }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 

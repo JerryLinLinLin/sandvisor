@@ -174,7 +174,9 @@
         { "slot": 1, "label": "srcHandle", "wire_type": "Ptr" },
         { "slot": 2, "label": "dst", "wire_type": "HandlePid" },
         { "slot": 3, "label": "access", "wire_type": "U32", "format": "hex" },
-        { "slot": 4, "label": "options", "wire_type": "U32", "format": "hex" }
+        { "slot": 4, "label": "options", "wire_type": "U32", "format": "hex" },
+        { "slot": 5, "label": "repeat", "wire_type": "U32" },
+        { "slot": 6, "label": "raises", "wire_type": "U32" }
       ]
     },
     {
@@ -188,7 +190,8 @@
         { "slot": 1, "label": "disableAll", "wire_type": "U32", "format": "bool" },
         { "slot": 2, "label": "privCount", "wire_type": "U32" },
         { "slot": 3, "label": "firstLuid", "wire_type": "U32" },
-        { "slot": 4, "label": "firstAttrs", "wire_type": "U32", "format": "hex" }
+        { "slot": 4, "label": "firstAttrs", "wire_type": "U32", "format": "hex" },
+        { "slot": 5, "label": "enabledPrivs", "wire_type": "U32", "format": "hex" }
       ]
     },
     {
@@ -779,7 +782,8 @@
       "params": [
         { "slot": 0, "label": "target", "wire_type": "HandlePid" },
         { "slot": 1, "label": "tid", "wire_type": "U32" },
-        { "slot": 2, "label": "token", "wire_type": "Ptr" }
+        { "slot": 2, "label": "token", "wire_type": "Ptr" },
+        { "slot": 3, "label": "sameLogon", "wire_type": "U32", "format": "bool" }
       ]
     }
   ]

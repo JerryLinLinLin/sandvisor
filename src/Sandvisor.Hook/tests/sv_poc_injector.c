@@ -106,6 +106,8 @@ typedef struct InjStats {
   uint64_t v4_url_download_a_events;
   uint64_t v4_internet_connect_a_events;
   uint64_t v4_http_send_req_a_events;
+  uint64_t raised_handle_events;
+  uint32_t raised_handle_pids[2];
   bool saw_grandchild_marker;
   bool saw_openssl_sni_value;
   bool saw_v4_unload_driver_path;
@@ -656,6 +658,16 @@ static bool ValidateAndConsumeRecord(const uint8_t* ring_view, uint32_t ring_cap
     case kSvApiNtProtectVirtualMemory:
       stats->nt_protect_vm_events++;
       break;
+    case kSvApiNtDuplicateObject: {
+      const uint32_t target_pid = (uint32_t)(rec->aux_value >> 32);
+      if (target_pid != 0u) {
+        if (stats->raised_handle_events < 2u) {
+          stats->raised_handle_pids[stats->raised_handle_events] = target_pid;
+        }
+        stats->raised_handle_events++;
+      }
+      break;
+    }
     case kSvApiNtCreateUserProcess:
       stats->nt_create_user_process_events++;
       break;
@@ -1535,10 +1547,16 @@ int wmain(int argc, wchar_t* argv[]) {
 
   const MonitoredProcess* root = &pool[0];
   int grandchild_count = 0;
+  bool raised_handles_match = false;
   InjStats gc_totals = {0};
   for (int i = 1; i < kMaxMonitoredProcesses; ++i) {
     if (pool[i].active) {
       grandchild_count++;
+      if (root->stats.raised_handle_events == 2u &&
+          root->stats.raised_handle_pids[0] == pool[i].pid &&
+          root->stats.raised_handle_pids[1] == pool[i].pid) {
+        raised_handles_match = true;
+      }
       gc_totals.total_events += pool[i].stats.total_events;
       gc_totals.hook_init_events += pool[i].stats.hook_init_events;
       gc_totals.nt_create_file_events += pool[i].stats.nt_create_file_events;
@@ -1646,7 +1664,7 @@ int wmain(int argc, wchar_t* argv[]) {
       "AntiVmRootSig=%llu IsDebuggerPresent=%llu AntiDbgSig=%llu\n"
       "  Unhook:   KnownDllsOpen=%llu KnownDllsSig=%llu HookTamperSig=%llu\n"
       "Grandchildren=%d TotalEvents=%llu HookInit=%llu NtCreateFile=%llu NtProtectVM=%llu "
-      "GetSystemMetrics=%llu SawMarker=%d\n",
+      "GetSystemMetrics=%llu SawMarker=%d RaisedHandles=%llu(matched=%d)\n",
       root->is_wow64 ? "x86-WoW64" : "x64", enable_cfg ? " + CFG-STRICT" : "",
       (unsigned long)root->pid, (unsigned long)root_exit, root_hooks,
       (unsigned long long)root_abi_hash, (int)abi_hash_match, (int)root->remote_block_freed,
@@ -1685,8 +1703,8 @@ int wmain(int argc, wchar_t* argv[]) {
       (unsigned long long)gc_totals.total_events, (unsigned long long)gc_totals.hook_init_events,
       (unsigned long long)gc_totals.nt_create_file_events,
       (unsigned long long)gc_totals.nt_protect_vm_events,
-      (unsigned long long)gc_totals.get_system_metrics_events,
-      (int)gc_totals.saw_grandchild_marker);
+      (unsigned long long)gc_totals.get_system_metrics_events, (int)gc_totals.saw_grandchild_marker,
+      (unsigned long long)root->stats.raised_handle_events, (int)raised_handles_match);
 
   const bool all_pass =
       (root_exit == 0u) && abi_hash_match && root->remote_block_freed && root->remote_stub_freed &&
@@ -1708,7 +1726,8 @@ int wmain(int argc, wchar_t* argv[]) {
       (root->stats.sig_known_dlls >= 1u) && (root->stats.sig_hook_tampered == 0u) &&
       (root->stats.bad_pointer_recoveries >= 2u) && (root->stats.pad_wraps >= 1u) &&
       (grandchild_count >= 1) && (gc_totals.hook_init_events >= 1u) &&
-      (gc_totals.saw_grandchild_marker) && (gc_totals.get_system_metrics_events >= 1u);
+      (gc_totals.saw_grandchild_marker) && (gc_totals.get_system_metrics_events >= 1u) &&
+      raised_handles_match;
 
   for (int i = 0; i < kMaxMonitoredProcesses; ++i) {
     if (pool[i].active) {

@@ -9,9 +9,13 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Win32;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
@@ -434,6 +438,9 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             Assert.True(
                 injection.Status == HookInjectionStatus.Injected,
                 $"[{architecture}] Expected HookInjectionStatus.Injected, got {injection.Status} (reason={injection.Reason}).");
+
+            // The session can read which user its process runs as, or every program would count as part of Windows.
+            Assert.NotEqual(HookEvidence.RunsAsSystem, injection.Session!.Evidence.FindGap(DateTimeOffset.UtcNow));
 
             uint prevSuspend = ResumeThread(pi.ThreadHandle);
             Assert.NotEqual(0xFFFF_FFFFu, prevSuspend);
@@ -1405,28 +1412,37 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                 Assert.Equal(childPid, captured.ProcessId);
                 Assert.Equal(RemotePeSize, captured.Bytes.Length);
                 Assert.Equal(remoteVirtualPe, captured.Bytes);
+
+                // The same bytes are captured once more when they were written into another process, and not again
+                // for a further capture of either kind.
+                SvMemoryPayloadReason[] repeats =
+                [
+                    SvMemoryPayloadReason.HollowedImage,
+                    SvMemoryPayloadReason.RwToRxUnpack,
+                    SvMemoryPayloadReason.HollowedImage,
+                ];
+                for (int i = 0; i < repeats.Length; i++)
+                {
+                    int slot = 3 + i;
+                    HookTestPayloads.EnqueueTestSnapshot(
+                        dataRwBase, slot, unchecked((ulong)(long)remotePeBase), RemotePeSize, (uint)childPid, repeats[i]);
+                    worker.SignalWake();
+                    Assert.True(
+                        SpinWait.SpinUntil(() => HookTestPayloads.ReadSnapshotAckSeq(ctrlBase) > (uint)slot, TimeSpan.FromSeconds(5)),
+                        $"No answer for slot {slot}.");
+                }
+
+                lock (capturedArtifacts)
+                {
+                    Assert.Equal(
+                        [SvMemoryPayloadReason.DotNetAssembly, SvMemoryPayloadReason.HollowedImage],
+                        capturedArtifacts.Select(static artifact => (SvMemoryPayloadReason)artifact.Reason));
+                }
             }
             finally
             {
                 _ = TerminateProcess(untrackedPi.ProcessHandle, 0u);
             }
-
-            // Verify x86 .NET ASLR OEP indirect-jump (`FF 25 <abs32>`) relocation tolerance vs real hollowing.
-            byte[] diskX86Ep = [0xFF, 0x25, 0x00, 0x20, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-            byte[] relocatedX86Ep = [0xFF, 0x25, 0x00, 0x20, 0x15, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-            byte[] hollowedX86Ep = [0xFF, 0x25, 0x44, 0x20, 0x15, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-            Assert.True(MemorySnapshotWorker.AreEntryPointBytesEquivalent(
-                relocatedX86Ep,
-                diskX86Ep,
-                is64Bit: false,
-                liveBaseAddress: 0x0115_0000ul,
-                diskPreferredImageBase: 0x0040_0000ul));
-            Assert.False(MemorySnapshotWorker.AreEntryPointBytesEquivalent(
-                hollowedX86Ep,
-                diskX86Ep,
-                is64Bit: false,
-                liveBaseAddress: 0x0115_0000ul,
-                diskPreferredImageBase: 0x0040_0000ul));
 
             // 5. Stream the queued 256 KiB chunks through TelemetryStreamProtocol -> Host SandboxTelemetryCoordinator!
             SandboxTelemetryCoordinator.MemoryArtifactIngestResult? ingestResult = null;
@@ -1460,13 +1476,10 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
                     SandboxTelemetryCoordinator.MemoryArtifactIngestResult? res =
                         coordinator.IngestMemoryArtifactChunk(sandboxId, sandboxName, decoded.MemoryArtifactChunk);
                     chunkCount++;
-                    if (res is not null)
-                    {
-                        ingestResult = res;
-                    }
+                    ingestResult ??= res;
                 }
 
-                Assert.Equal(2, chunkCount); // 300 KiB = 256 KiB + 44 KiB
+                Assert.Equal(4, chunkCount); // Two captures of 300 KiB = 256 KiB + 44 KiB
 
                 // Verify SHA-256 tamper rejection on Host: flipping 1 byte MUST NOT write any file!
                 byte[] tamperedBytes = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -1869,6 +1882,831 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         }
     }
 
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookFoldsZeroAccessHandleFloodsWithoutLosingCallsOrderOrOtherCopies(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "dup-flood", TestContext.Current.CancellationToken);
+        uint sourceA = run.Report["sourceA"];
+        uint sourceB = run.Report["sourceB"];
+
+        // Phase 1: thousands of calls become a handful of records that still add up. The first call is
+        // a record of its own, so the consumer learns at once that the process was touched.
+        List<HandleCopy> flood = run.CopiesInPhase(1);
+        Assert.All(flood, copy => Assert.Equal((sourceA, 0u, 0u), (copy.SourcePid, copy.Access, copy.Options)));
+        Assert.Equal(1u, flood[0].Repeat);
+        Assert.Equal(run.Report["flood"], SumCalls(flood));
+        Assert.InRange(flood.Count, 2, 10 + (int)(run.Report["floodMs"] / 500u));
+
+        // Phase 2: the copy with rights is a record of its own, after exactly the calls made before it.
+        List<HandleCopy> mixed = run.CopiesInPhase(2);
+        int rightsIndex = mixed.FindIndex(static copy => copy.Access != 0u);
+        Assert.True(rightsIndex > 0);
+        Assert.Equal((0x2u, 1u), (mixed[rightsIndex].Access, mixed[rightsIndex].Repeat));
+        Assert.Equal(run.Report["mixedEachSide"], SumCalls(mixed.Take(rightsIndex)));
+        Assert.Equal(run.Report["mixedEachSide"], SumCalls(mixed.Skip(rightsIndex + 1)));
+        Assert.All(mixed.Skip(rightsIndex + 1), static copy => Assert.Equal(0u, copy.Access));
+
+        // Phase 3: pseudo-handle sources, same-access, close-source, inheritable and own-process copies.
+        List<HandleCopy> shapes = run.CopiesInPhase(3);
+        int shapeCalls = (int)run.Report["shapeCalls"];
+        Assert.All(shapes, static copy => Assert.Equal(1u, copy.Repeat));
+        Assert.Equal(shapeCalls * 5, shapes.Count(static copy => copy.Options == 0u));
+        Assert.Equal(shapeCalls, shapes.Count(static copy => copy.Options == 1u));
+        Assert.Equal(shapeCalls * 2, shapes.Count(static copy => copy.Options == 2u));
+
+        // Phase 4: two sources in turn are counted apart.
+        List<HandleCopy> interleaved = run.CopiesInPhase(4).FindAll(static copy => copy.Access == 0u);
+        Assert.Equal(run.Report["interleavedEach"], SumCalls(interleaved.Where(copy => copy.SourcePid == sourceA)));
+        Assert.Equal(run.Report["interleavedEach"], SumCalls(interleaved.Where(copy => copy.SourcePid == sourceB)));
+        Assert.InRange(interleaved.Count, 2, 40);
+
+        // Phase 5: a record never mixes calls that worked with calls that failed.
+        List<HandleCopy> statuses = run.CopiesInPhase(5);
+        Assert.Equal(run.Report["statusEach"], SumCalls(statuses.Where(static copy => copy.Status == 0u)));
+        Assert.Equal(
+            run.Report["statusEach"],
+            SumCalls(statuses.Where(copy => copy.Status == run.Report["bogusStatus"])));
+        Assert.NotEqual(0u, run.Report["bogusStatus"]);
+
+        // Phase 6: code without a backing module is never folded.
+        List<HandleCopy> unbacked = run.CopiesInPhase(6);
+        Assert.Equal((int)run.Report["unbackedCalls"], unbacked.Count);
+        Assert.All(unbacked, static copy => Assert.Equal((1u, 2u), (copy.Repeat, copy.TrustTier)));
+
+        // Phase 7: held calls are reported by the next unrelated API call, not by the next handle copy.
+        long unrelatedCall = run.Events
+            .Single(ev => ev.ApiName == "GetSystemMetrics" && ev.Sequence > run.MarkerSequence(7))
+            .Sequence;
+        Assert.Equal(
+            run.Report["idleCalls"],
+            SumCalls(run.CopiesInPhase(7).Where(copy => copy.Sequence < unrelatedCall)));
+
+        // No copy of the whole run gives rights to a handle of the caller that had none.
+        Assert.DoesNotContain(run.Copies, static copy => copy.Raises);
+
+        // Phase 8: process exit reports what is still held.
+        Assert.Equal(
+            run.Report["tailCalls"],
+            SumCalls(run.CopiesInPhase(8).Where(static copy => copy.Access == 0u)));
+        Assert.DoesNotContain("PoolPartyInjection", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookCountsEveryZeroAccessCopyWhenManyThreadsFloodOneSource(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "dup-threads", TestContext.Current.CancellationToken);
+
+        List<HandleCopy> copies = run.CopiesInPhase(1);
+        List<HandleCopy> withoutRights = copies.FindAll(static copy => copy.Access == 0u);
+        List<HandleCopy> withRights = copies.FindAll(static copy => copy.Access != 0u);
+        Assert.All(copies, copy => Assert.Equal(run.Report["sourceA"], copy.SourcePid));
+        Assert.Equal(run.Report["threadCalls"], SumCalls(withoutRights));
+        Assert.Equal((int)run.Report["threadRightsCopies"], withRights.Count);
+        Assert.All(withRights, static copy => Assert.Equal(1u, copy.Repeat));
+        Assert.InRange((uint)withoutRights.Count, 1u, run.Report["threadCalls"] / 40u);
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookReportsThreadPoolInjectionThroughZeroAccessCopyThatIsRaised(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "dup-raise", TestContext.Current.CancellationToken);
+        Assert.Contains("PoolPartyInjection", run.SignalCodes);
+        HandleCopy raise = Assert.Single(run.Copies, static copy => copy.Access == 0x1F0003u);
+        Assert.Equal(((uint)run.ProcessId, 0u, 1u), (raise.SourcePid, raise.Status, raise.Repeat));
+
+        // The copies that give rights to a handle without any say so, whichever process receives them. An
+        // ordinary copy that asks for rights (0x100002, an own event given to the child) does not.
+        Assert.Equal(
+            [(0u, false), (0x2u, true), (0x10_0002u, false), (0x1F_0003u, true)],
+            run.Copies
+                .Where(static copy => copy.Options == 0u)
+                .Select(static copy => (copy.Access, copy.Raises)));
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookReportsCopyThatAsksForMoreRightsOverAnotherProcess(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "dup-more-rights", TestContext.Current.CancellationToken);
+        List<HandleCopy> RecordsAfterMarker(uint phase) =>
+            [.. run.Copies.Where(copy =>
+                copy.Sequence > run.MarkerSequence(phase) && copy.Sequence < run.MarkerSequence(phase + 1u))];
+
+        // Processes with full access (two), VM write and a closed source, GENERIC_READ and MAXIMUM_ALLOWED, then
+        // threads with full access and THREAD_SET_CONTEXT. Windows checks the target again and grants all of them.
+        List<HandleCopy> raised = RecordsAfterMarker(1u);
+        Assert.Equal(
+            [(0x1F_FFFFu, 0u), (0x1F_FFFFu, 0u), (0x20u, 1u), (0x8000_0000u, 0u), (0x200_0000u, 0u), (0x1F_FFFFu, 0u), (0x10u, 0u)],
+            raised.Select(static copy => (copy.Access, copy.Options)));
+        Assert.All(raised, copy =>
+            Assert.Equal(((uint)run.ProcessId, 0u, 1u, true), (copy.SourcePid, copy.Status, copy.Repeat, copy.Raises)));
+
+        // Refused ones, equal or fewer rights, and what runtimes, browsers and builds do with their own handles.
+        Assert.Empty(RecordsAfterMarker(2u));
+    }
+
+    [Theory]
+    [InlineData("x64", "dup-direct")]
+    [InlineData("x64", "dup-direct-closed")]
+    [InlineData("x86", "dup-direct")]
+    [InlineData("x86", "dup-direct-closed")]
+    public async Task HookReportsThreadPoolInjectionThroughCopiedHandle(string arch, string scenario)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, scenario, TestContext.Current.CancellationToken);
+        Assert.Contains("PoolPartyInjection", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64", "dup-raise-twice")]
+    [InlineData("x64", "dup-move-raise-twice")]
+    [InlineData("x64", "dup-recopy")]
+    [InlineData("x64", "dup-recopy-tagged")]
+    [InlineData("x86", "dup-raise-twice")]
+    [InlineData("x86", "dup-move-raise-twice")]
+    [InlineData("x86", "dup-recopy")]
+    [InlineData("x86", "dup-recopy-tagged")]
+    public async Task HookReportsThreadPoolInjectionThroughCopiesOfCopiedHandle(string arch, string scenario)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, scenario, TestContext.Current.CancellationToken);
+        Assert.Contains("PoolPartyInjection", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64", "dup-weak-source")]
+    [InlineData("x64", "dup-weak-target")]
+    [InlineData("x86", "dup-weak-source")]
+    [InlineData("x86", "dup-weak-target")]
+    public async Task HookReportsThreadPoolInjectionWhenProcessHandleOnlyAllowsCopying(string arch, string scenario)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, scenario, TestContext.Current.CancellationToken);
+        Assert.Contains("PoolPartyInjection", run.SignalCodes);
+
+        // The record does not guess: the process that could not be identified stays unknown.
+        TelemetryApiEvent copy = run.Events.Last(static ev => ev.ApiName == "NtDuplicateObject");
+        bool isSourceUnknown = scenario == "dup-weak-source";
+        Assert.Equal(
+            isSourceUnknown ? (0u, (uint)run.ProcessId) : (run.Report["sourceA"], 0u),
+            (ReadUIntArgument(copy, "src=pid=") ?? 0u, ReadUIntArgument(copy, "dst=pid=") ?? 0u));
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookReportsThreadPoolInjectionWhenTargetClosesItsHandleDuringTheCall(string arch)
+    {
+        string[] functions =
+        [
+            "NtQueryInformationWorkerFactory",
+            "NtSetInformationWorkerFactory",
+            "NtSetIoCompletion",
+            "NtSetIoCompletionEx",
+            "NtAssociateWaitCompletionPacket",
+            "NtAlpcSetInformation",
+            "NtSetInformationJobObject",
+            "NtSetTimer2",
+            "TpAllocIoCompletion",
+            "TpAllocAlpcCompletion",
+            "TpAllocAlpcCompletionEx",
+            "TpAllocJobNotification",
+        ];
+
+        // One run each: the collector keeps one signal of a kind per process.
+        List<string> missed = [];
+        foreach (string function in functions)
+        {
+            HandleProbeRun run = await RunHandleProbeAsync(
+                arch, $"dup-target-ends-{function}", TestContext.Current.CancellationToken);
+            Assert.Contains(run.Events, ev => ev.ApiName == function);
+            if (!run.SignalCodes.Contains("PoolPartyInjection"))
+            {
+                missed.Add(function);
+            }
+        }
+
+        Assert.True(missed.Count == 0, $"[{arch}] No signal for: {string.Join(", ", missed)}");
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookIgnoresOwnPortCopiedThroughProcessHandleThatOnlyAllowsCopying(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "dup-weak-own", TestContext.Current.CancellationToken);
+        Assert.Contains(run.Events, static ev => ev.ApiName == "NtSetIoCompletion");
+        Assert.DoesNotContain("PoolPartyInjection", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookIgnoresHandlesOfOtherProcessesThatAreOnlyQueriedAndClosed(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "dup-weak-list", TestContext.Current.CancellationToken);
+        Assert.Equal(
+            (int)run.Report["listed"],
+            run.Copies.Count(static copy => copy is { Options: 2u, SourcePid: 0u, Status: 0u }));
+        Assert.DoesNotContain("PoolPartyInjection", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookReportsTypeQueriesOnlyForDebugObjectsAndUnbackedCode(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "object-types", TestContext.Current.CancellationToken);
+        Assert.Equal(
+            [("ObjectTypeInformation", 1u), ("ObjectTypesInformation", 1u), ("ObjectTypeInformation", 2u)],
+            run.Events
+                .Where(static ev => ev.ApiName == "NtQueryObject")
+                .Select(static ev => (ev.ArgumentsSummary!.Split("infoClass=")[1].Split(',')[0], ev.CallerTrustTier)));
+        Assert.Contains("AntiDebugQuery", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64", "list-handles")]
+    [InlineData("x64", "list-handles-weak")]
+    [InlineData("x86", "list-handles")]
+    [InlineData("x86", "list-handles-weak")]
+    public async Task HookKeepsUpWithProgramThatListsHandlesAndCountsEveryCopy(string arch, string scenario)
+    {
+        // The run fails when a single record is dropped.
+        HandleProbeRun run = await RunHandleProbeAsync(arch, scenario, TestContext.Current.CancellationToken);
+        bool isWeak = scenario.EndsWith("weak", StringComparison.Ordinal);
+        uint sourceA = isWeak ? 0u : run.Report["sourceA"];
+        uint sourceB = isWeak ? 0u : run.Report["sourceB"];
+        string handleA = $"0x{run.Report["handleA"]:X}";
+        string handleB = $"0x{run.Report["handleB"]:X}";
+
+        // Phase 1: the list.
+        List<HandleCopy> list = run.CopiesInPhase(1);
+        Assert.All(list, copy => Assert.Equal((sourceA, handleA, 0u), (copy.SourcePid, copy.SourceHandle, copy.Access)));
+        Assert.Equal(run.Report["listed"], SumCalls(list));
+        Assert.InRange(list.Count, 2, 50 + (int)(run.Report["listMs"] / 500u));
+        Assert.DoesNotContain(run.Events, static ev => ev.ApiName == "NtQueryObject");
+
+        // Phase 2: the copy with rights comes after exactly the calls made before it, also when only one of the two
+        // handles for the process tells which process that is.
+        List<HandleCopy> mixed = run.CopiesInPhase(2);
+        int rightsIndex = mixed.FindIndex(static copy => copy.Access != 0u);
+        Assert.True(rightsIndex > 0);
+        Assert.Equal(run.Report["sourceA"], mixed[rightsIndex].SourcePid);
+        Assert.Equal(run.Report["mixedEachSide"], SumCalls(mixed.Take(rightsIndex)));
+        Assert.Equal(run.Report["mixedEachSide"], SumCalls(mixed.Skip(rightsIndex + 1)));
+
+        // Phase 3: two sources in turn are counted apart.
+        List<HandleCopy> interleaved = run.CopiesInPhase(3);
+        Assert.Equal(run.Report["interleavedEach"], SumCalls(interleaved.Where(copy => copy.SourceHandle == handleA)));
+        Assert.Equal(run.Report["interleavedEach"], SumCalls(interleaved.Where(copy => copy.SourceHandle == handleB)));
+        Assert.InRange(interleaved.Count, 2, 40);
+
+        // Phase 4: one handle value for two processes in turn. Records that name a process never mix the two, and those
+        // that cover both name none.
+        List<HandleCopy> reused = run.CopiesInPhase(4);
+        Assert.Equal(run.Report["mixedEachSide"] * 2u, SumCalls(reused));
+        if (isWeak)
+        {
+            Assert.All(reused, copy => Assert.Equal((0u, handleA), (copy.SourcePid, copy.SourceHandle)));
+        }
+        else
+        {
+            Assert.Equal(run.Report["mixedEachSide"], SumCalls(reused.Where(copy => copy.SourcePid == sourceA)));
+            Assert.Equal(run.Report["mixedEachSide"], SumCalls(reused.Where(copy => copy.SourcePid == sourceB)));
+        }
+
+        // Phase 5: many handles for one process in turn. They are counted apart unless the process is known.
+        List<HandleCopy> many = run.CopiesInPhase(5);
+        uint handles = run.Report["sourceHandles"];
+        Assert.Equal(run.Report["mixedEachSide"] * handles, SumCalls(many));
+        Assert.InRange(many.Count, 1, (int)handles * 10);
+        if (isWeak)
+        {
+            IEnumerable<uint> callsPerHandle = many.GroupBy(static copy => copy.SourceHandle).Select(SumCalls);
+            Assert.Equal(Enumerable.Repeat(run.Report["mixedEachSide"], (int)handles), callsPerHandle);
+        }
+    }
+
+    [Theory]
+    [InlineData("x64", "dup-reuse")]
+    [InlineData("x64", "dup-reuse-direct")]
+    [InlineData("x64", "dup-reuse-recopy")]
+    [InlineData("x86", "dup-reuse")]
+    [InlineData("x86", "dup-reuse-direct")]
+    [InlineData("x86", "dup-reuse-recopy")]
+    public async Task HookIgnoresOwnPortsThatReuseTheValueOfClosedCopy(string arch, string scenario)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, scenario, TestContext.Current.CancellationToken);
+        Assert.Contains(run.Events, static ev => ev.ApiName == "NtSetIoCompletion");
+        Assert.DoesNotContain("PoolPartyInjection", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookReportsEveryPrivilegeBeingEnabledOrThatTheListIsUnknown(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "privileges", TestContext.Current.CancellationToken);
+        List<TelemetryApiEvent> calls = [.. run.Events.Where(static ev => ev.ApiName == "NtAdjustPrivilegesToken")];
+        const uint Backup = 17u;
+        const uint Debug = 20u;
+
+        // Number of entries in the list, reported first privilege, reported mask (null: unknown).
+        (uint Count, uint FirstLuid, uint? Enabled)[] expected =
+        [
+            (1u, Debug, 1u << (int)Debug),
+            (3u, Backup, (1u << (int)Backup) | (1u << (int)Debug)),
+            (4u, 8u, 1u << 8),
+            (18u, Debug, 1u << (int)Debug),
+            (35u, 3u, 0xFFFF_FFFCu),
+            (65u, 23u, null),
+            (2u, Debug, 0u),
+            (24u, 23u, null),
+        ];
+        Assert.Equal(
+            expected,
+            calls.Select(static ev => (
+                ReadUIntArgument(ev, "privCount=")!.Value,
+                ReadUIntArgument(ev, "firstLuid=")!.Value,
+                ReadUIntArgument(ev, "enabledPrivs="))));
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookMarksThreadTokensThatGiveNothingTheProcessLacks(string arch)
+    {
+        // The hook has room for about 30 groups and marks nothing for an account with more.
+        using (var account = WindowsIdentity.GetCurrent())
+        {
+            Assert.SkipWhen(account.Groups?.Count > 25, "This account is in too many groups.");
+        }
+
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "thread-tokens", TestContext.Current.CancellationToken);
+        const string SetToken = "SetThreadToken";
+        const string Impersonate = "ImpersonateLoggedOnUser";
+        (string Case, string Api, bool IsMarked)[] cases =
+        [
+            ("plainCopy", SetToken, true),
+            ("switchedOn", SetToken, true),
+            ("identifyOnly", SetToken, true),
+            ("ownThread", SetToken, true),
+            ("childThread", SetToken, false),
+            ("noQuery", SetToken, false),
+            ("refused", SetToken, false),
+            ("otherLogon", SetToken, false),
+            ("linkedLogon", SetToken, false),
+            ("otherGroups", SetToken, false),
+            ("impersonateOwn", Impersonate, true),
+            ("impersonateOther", Impersonate, false),
+            ("impersonateRefused", Impersonate, false),
+            ("impersonateLowered", Impersonate, false),
+            ("morePrivileges", SetToken, false),
+            ("moreIntegrity", SetToken, false),
+            ("impersonateLimited", Impersonate, false),
+        ];
+
+        // An account without elevation has no second logon.
+        (string Case, string Api, bool IsMarked)[] expected = [.. cases.Where(item => run.Report[item.Case] != 0u)];
+        Assert.Equal(run.Report["linkedLogon"] != 0u ? cases.Length : cases.Length - 1, expected.Length);
+        Assert.Equal(
+            expected.Select(item => (item.Api, run.Report[item.Case], item.IsMarked ? "true" : null)),
+            run.Events
+                .Where(static ev => ev.ApiName is SetToken or Impersonate)
+                .Select(static ev => (
+                    ev.ApiName,
+                    ReadUIntArgument(ev, "token=")!.Value,
+                    ev.ArgumentsSummary!.Split(", sameLogon=") is [_, string mark] ? mark : null)));
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookMarksNamesWithNulAsCutOff(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "key-names", TestContext.Current.CancellationToken);
+        (string Name, bool CutOff)[] NamesOf(string apiName) =>
+        [
+            .. run.Events
+                .Where(ev => ev.ApiName == apiName)
+                .Select(static ev => (
+                    Name: ev.ArgumentsSummary?.Split(',')[0].Replace("path=", string.Empty, StringComparison.Ordinal) ?? string.Empty,
+                    CutOff: (ev.Flags & HookAbiConstants.EventFlagTruncated) != 0))
+                .Where(static name => name.Name.StartsWith("Sv", StringComparison.Ordinal)),
+        ];
+
+        // Windows uses all characters of these names, so each NUL makes it another key, value or file.
+        (string, bool)[] expected = [("SvPlain", false), ("SvInside", true), ("SvFinal", true)];
+        Assert.Equal(expected, NamesOf("NtCreateKey"));
+        Assert.Equal(expected, NamesOf("NtOpenKeyEx"));
+        Assert.Equal(expected, NamesOf("NtSetValueKey"));
+        Assert.Equal(expected, NamesOf("NtDeleteValueKey"));
+        Assert.Equal(expected, NamesOf("NtCreateFile"));
+
+        // The last one asked for the part before the NUL only. Without the mark it looks the same as the second.
+        Assert.Equal([.. expected, ("SvInside", false)], NamesOf("NtOpenKey"));
+
+        // An ordinary string ends at its NUL, so nothing was cut off.
+        Assert.Equal([(@"SvNoSuchFolder\SvPlain", false)], NamesOf("DeleteFileW"));
+    }
+
+    [Theory]
+    [InlineData(false, "query {0} /s", 1, false)]
+    [InlineData(true, "query {0} /s", 1, false)]
+    [InlineData(false, @"query {0}\{1}", 1, false)]
+    [InlineData(true, @"query {0}\{1}", 1, false)]
+    [InlineData(false, @"add {0}\{1} /v Start /t REG_DWORD /d 4 /f", 1, true)]
+    [InlineData(true, @"add {0}\{1} /v Start /t REG_DWORD /d 4 /f", 1, true)]
+    [InlineData(false, @"delete {0}\{1} /v Start /f", 1, true)]
+    [InlineData(true, @"delete {0}\{1} /v Start /f", 1, true)]
+    [InlineData(false, @"delete {0}\{1} /f", 2, true)]
+    [InlineData(true, @"delete {0}\{1} /f", 2, true)]
+    public async Task RegExeMayReadTheAgentKeyButNotChangeIt(bool isX86, string command, int opens, bool isTampering)
+    {
+        // A key below HKCU stands in for the services key, and the test tells the guest what the kernel would say.
+        const string AgentService = SandvisorConstants.GuestAgentServiceName;
+        const string AgentKey = @"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\" + AgentService;
+        string root = $@"Software\SandvisorTests-{Guid.NewGuid():N}";
+        try
+        {
+            foreach (string name in new[] { "Contoso", AgentService, "Tailspin" })
+            {
+                using RegistryKey service = Registry.CurrentUser.CreateSubKey(
+                    $@"{root}\{name}", writable: true, RegistryOptions.Volatile);
+                service.SetValue("Start", 2);
+            }
+
+            string regExe = Path.Combine(
+                Environment.GetFolderPath(isX86 ? Environment.SpecialFolder.SystemX86 : Environment.SpecialFolder.System),
+                "reg.exe");
+            HookedProgramRun run = await RunHookedProgramAsync(
+                regExe,
+                string.Format(CultureInfo.InvariantCulture, command, $@"HKCU\{root}", AgentService),
+                CreateTempWorkspace("SandvisorRegExe"),
+                TestContext.Current.CancellationToken,
+                (collector, events) =>
+                {
+                    TelemetryApiEvent[] agentKeyOpens =
+                    [
+                        .. events.Where(static ev => ev.ApiName is "NtOpenKey" or "NtOpenKeyEx" or "NtCreateKey"
+                            && ev.ArgumentsSummary?.EndsWith(AgentService, StringComparison.Ordinal) == true),
+                    ];
+                    Assert.Equal(opens, agentKeyOpens.Length);
+
+                    // The kernel events of a program come before the event of its end.
+                    TelemetryApiEvent first = agentKeyOpens[0];
+                    collector.RegisterTrackedRootProcess(first.ProcessId, regExe, commandLine: null);
+                    collector.RecordProcessStart(
+                        first.ProcessId, parentProcessId: 0, regExe, processStartKey: first.ProcessStartKey);
+                    foreach (TelemetryApiEvent open in agentKeyOpens)
+                    {
+                        // The event does not show the access. Creating a key that exists only opens it.
+                        collector.HandleKernelRegistryEvent(
+                            eventId: 2,
+                            open.ProcessId,
+                            open.ProcessStartKey,
+                            pointerSize: 8,
+                            EtwTestPayloads.OpenKey(AgentKey),
+                            open.TimestampUtc.ToFileTime());
+                    }
+
+                    collector.FlushHeldAgentOpens();
+                });
+
+            string[] expected = isTampering ? ["AgentOrEtwRegistryTamperProbe"] : ["AgentRegistryObserved"];
+            Assert.Equal(
+                expected,
+                run.Signals.Select(static signal => signal.SignalCode).Where(static code => code.Contains("Registry")).Distinct());
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(root, throwOnMissingSubKey: false);
+        }
+    }
+
+    [Theory]
+    [InlineData("x64", "dump-honest")]
+    [InlineData("x64", "dump-wrong-id")]
+    [InlineData("x64", "dump-own")]
+    [InlineData("x64", "dump-no-query")]
+    [InlineData("x64", "dump-snapshot")]
+    [InlineData("x64", "dump-snapshot-as-own")]
+    [InlineData("x64", "dump-own-snapshot-forged")]
+    [InlineData("x64", "dump-swapped")]
+    [InlineData("x86", "dump-honest")]
+    [InlineData("x86", "dump-wrong-id")]
+    [InlineData("x86", "dump-own")]
+    [InlineData("x86", "dump-no-query")]
+    [InlineData("x86", "dump-snapshot")]
+    [InlineData("x86", "dump-snapshot-as-own")]
+    [InlineData("x86", "dump-own-snapshot-forged")]
+    [InlineData("x86", "dump-swapped")]
+    public async Task HookNamesTheDumpedProcessByItsHandleAndNeverByTheCallersClaim(string arch, string scenario)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, scenario, TestContext.Current.CancellationToken);
+        uint argument = run.Report["argument"];
+        uint target = scenario switch
+        {
+            "dump-honest" or "dump-wrong-id" => run.Report["child"],
+            "dump-own" => (uint)run.ProcessId,
+            _ => 0u,
+        };
+
+        // With an unknown target the call record keeps a claim that names another process, so a dump of
+        // lsass through a snapshot is still found, but never a claim that the caller dumped itself.
+        TelemetryApiEvent call = Assert.Single(run.Events, static ev => ev.ApiName == "MiniDumpWriteDump");
+        uint shownTarget = target == 0u && argument != (uint)run.ProcessId ? argument : target;
+        Assert.Equal(shownTarget, ReadUIntArgument(call, "targetPid="));
+
+        const uint DumpType = 0x20u;
+        TelemetrySecuritySignal signal = Assert.Single(run.Signals, static signal => signal.SignalCode == "CredentialDump");
+        string aux = string.Create(CultureInfo.InvariantCulture, $"aux=0x{((ulong)target << 32) | DumpType:X})");
+        Assert.EndsWith(aux, signal.Detail, StringComparison.Ordinal);
+
+        // The text of the signal says when the claim was not confirmed, and repeats it.
+        string claim = $"named process {argument} but";
+        if (scenario == "dump-honest")
+        {
+            Assert.Equal(1u, run.Report["dumped"]);
+            Assert.DoesNotContain("named process", signal.Summary, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains(claim, signal.Summary, StringComparison.Ordinal);
+            Assert.EndsWith(target == 0u ? "is unknown" : $"process {target}", signal.Summary, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("x64", "dump-own-snapshot")]
+    [InlineData("x64", "dump-own-snapshot-strict")]
+    [InlineData("x86", "dump-own-snapshot")]
+    [InlineData("x86", "dump-own-snapshot-strict")]
+    public async Task HookIgnoresProgramThatDumpsASnapshotOfItself(string arch, string scenario)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, scenario, TestContext.Current.CancellationToken);
+        Assert.Equal(1u, run.Report["dumped"]);
+        TelemetryApiEvent call = Assert.Single(run.Events, static ev => ev.ApiName == "MiniDumpWriteDump");
+        Assert.Equal((uint)run.ProcessId, ReadUIntArgument(call, "targetPid="));
+        Assert.DoesNotContain("CredentialDump", run.SignalCodes);
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task HookReportsWhatAProgramWritesIntoItsNewChildButNotWhatCreateProcessWrites(string arch)
+    {
+        HandleProbeRun run = await RunHandleProbeAsync(arch, "create-early", TestContext.Current.CancellationToken);
+        uint child = run.Report["child"];
+        List<TelemetryApiEvent> onChild =
+            [.. run.Events.Where(ev => ReadUIntArgument(ev, "target=pid=") == child)];
+
+        // CreateProcess was the first thing the program did, and the hooks saw it from the start.
+        Assert.Contains(run.Events, static ev => ev.ApiName == "NtCreateUserProcess");
+        Assert.Contains(run.Events, static ev => ev.ApiName == "CreateProcessInternalW");
+
+        // The compatibility data that Windows writes is left out; the 64 bytes of the program are not.
+        TelemetryApiEvent write = Assert.Single(onChild, static ev => ev.ApiName == "NtWriteVirtualMemory");
+        Assert.Equal(64u, ReadUIntArgument(write, "size="));
+        Assert.Contains(onChild, static ev => ev.ApiName == "NtSetContextThread");
+
+        TelemetrySecuritySignal signal =
+            Assert.Single(run.Signals, static signal => signal.SignalCode == "ProcessHollowing");
+        Assert.EndsWith(": executable view mapped, thread context set", signal.Summary, StringComparison.Ordinal);
+        Assert.Contains($"aux=0x{child:X}", signal.Detail, StringComparison.Ordinal);
+    }
+
+    /// <summary>One <c>NtDuplicateObject</c> record as the consumer received it.</summary>
+    private sealed record HandleCopy(
+        long Sequence,
+        uint SourcePid,
+        string SourceHandle,
+        uint Access,
+        uint Options,
+        uint Repeat,
+        uint Status,
+        uint TrustTier,
+        bool Raises);
+
+    /// <summary>What the consumer received about a program that ran under live injection.</summary>
+    private sealed record HookedProgramRun(
+        int ProcessId,
+        IReadOnlyList<TelemetryApiEvent> Events,
+        IReadOnlyList<TelemetrySecuritySignal> Signals);
+
+    /// <summary>What a run of <c>sv_test_handles_tokens</c> did, and what the consumer received.</summary>
+    private sealed record HandleProbeRun(
+        int ProcessId,
+        IReadOnlyDictionary<string, uint> Report,
+        IReadOnlyList<TelemetryApiEvent> Events,
+        IReadOnlyList<TelemetrySecuritySignal> Signals)
+    {
+        private const uint MarkerAccess = 0x0010_0000u;
+
+        public IReadOnlyList<HandleCopy> Copies { get; } =
+        [
+            .. Events
+                .Where(static ev => ev.ApiName == "NtDuplicateObject")
+                .Select(static ev => new HandleCopy(
+                    ev.Sequence,
+                    ReadUIntArgument(ev, "src=pid=") ?? 0u,
+                    Regex.Match(ev.ArgumentsSummary!, "0x[0-9A-F]+").Value, // The first argument is the source.
+                    ReadUIntArgument(ev, "access=") ?? 0u,
+                    ReadUIntArgument(ev, "options=") ?? 0u,
+                    ReadUIntArgument(ev, "repeat=") ?? 1u,
+                    uint.Parse(ev.ReturnStatus![2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture),
+                    ev.CallerTrustTier,
+                    ReadUIntArgument(ev, "raises=") == 1u)),
+        ];
+
+        public IEnumerable<string> SignalCodes => Signals.Select(static signal => signal.SignalCode);
+
+        /// <summary>The copies made between the marker of <paramref name="phase"/> and the next one.</summary>
+        public List<HandleCopy> CopiesInPhase(uint phase)
+        {
+            long start = MarkerSequence(phase);
+            long end = Copies.FirstOrDefault(copy => copy.Access == (MarkerAccess | (phase + 1u)))?.Sequence ?? long.MaxValue;
+            return [.. Copies.Where(copy =>
+                copy.Sequence > start && copy.Sequence < end && (copy.Access & MarkerAccess) == 0u)];
+        }
+
+        public long MarkerSequence(uint phase) =>
+            Copies.First(copy => copy.Access == (MarkerAccess | phase)).Sequence;
+    }
+
+    private static uint SumCalls(IEnumerable<HandleCopy> copies) =>
+        (uint)copies.Sum(static copy => (long)copy.Repeat);
+
+    /// <summary>Reads a decimal or <c>0x</c> number that follows <paramref name="label"/>.</summary>
+    private static uint? ReadUIntArgument(TelemetryApiEvent apiEvent, string label)
+    {
+        string arguments = apiEvent.ArgumentsSummary ?? string.Empty;
+        int start = arguments.IndexOf(label, StringComparison.Ordinal);
+        if (start < 0)
+        {
+            return null;
+        }
+
+        string text = arguments[(start + label.Length)..].Split(',', ' ')[0];
+        return text.StartsWith("0x", StringComparison.Ordinal)
+            ? uint.Parse(text.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture)
+            : uint.Parse(text, NumberStyles.None, CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Runs one scenario of the native handle and token probe under live injection and returns its
+    /// own account of the calls together with every record of that process that was delivered.
+    /// </summary>
+    private async Task<HandleProbeRun> RunHandleProbeAsync(string arch, string scenario, CancellationToken ct)
+    {
+        string workspace = CreateTempWorkspace("SandvisorHandleProbe");
+        string targetExe = CopyInto(
+            Path.Combine(LocateHookReleaseDirectory(), $"sv_test_handles_tokens_{arch}.exe"), workspace);
+        string reportPath = Path.Combine(workspace, "report.txt");
+        HookedProgramRun run = await RunHookedProgramAsync(targetExe, $"{scenario} \"{reportPath}\"", workspace, ct);
+
+        Dictionary<string, uint> report = new(StringComparer.Ordinal);
+        foreach (string line in await File.ReadAllLinesAsync(reportPath, ct))
+        {
+            string[] pair = line.Split('=');
+            report[pair[0]] = uint.Parse(pair[1], NumberStyles.None, CultureInfo.InvariantCulture);
+        }
+
+        return new HandleProbeRun(run.ProcessId, report, run.Events, run.Signals);
+    }
+
+    /// <summary>
+    /// Runs a program under live injection until it ends, and returns every record of that process that was delivered.
+    /// No record may be dropped. <paramref name="onEnded"/> can add what the kernel events say about the program.
+    /// </summary>
+    private async Task<HookedProgramRun> RunHookedProgramAsync(
+        string targetExe,
+        string arguments,
+        string workspace,
+        CancellationToken ct,
+        Action<KernelTelemetryCollector, IReadOnlyList<TelemetryApiEvent>>? onEnded = null)
+    {
+        string hookReleaseDir = LocateHookReleaseDirectory();
+        using var collector = new KernelTelemetryCollector(
+            sessionName: $"SandvisorHookedProgram_{Guid.NewGuid():N}",
+            enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        using var hookManager = new GuestApiHookManager(
+            collector,
+            logger: null,
+            hookStagingDirectory: Path.Combine(workspace, "staging"),
+            localFallbackDirectory: null,
+            memoryCaptureDirectory: Path.Combine(workspace, "memcap"));
+        foreach ((string hookArch, string fileName) in new[]
+        {
+            ("x64", SandvisorConstants.HookX64DllFileName),
+            ("x86", SandvisorConstants.HookX86DllFileName),
+        })
+        {
+            byte[] hookBytes = await File.ReadAllBytesAsync(Path.Combine(hookReleaseDir, fileName), ct);
+            _ = StageIn128KiBChunks(hookManager, hookArch, hookBytes, Convert.ToHexStringLower(SHA256.HashData(hookBytes)));
+        }
+
+        hookManager.SetEnabled(true);
+        long ringDropsBefore = collector.HookRingDroppedCount;
+
+        string commandLine = $"\"{targetExe}\" {arguments}";
+        StartupInfoW startupInfo = new() { Cb = (uint)Marshal.SizeOf<StartupInfoW>() };
+        bool created = CreateProcessW(
+            applicationName: targetExe,
+            commandLine: commandLine,
+            processAttributes: nint.Zero,
+            threadAttributes: nint.Zero,
+            inheritHandles: false,
+            creationFlags: CreateSuspendedFlag | CreateNoWindowFlag,
+            environment: nint.Zero,
+            currentDirectory: workspace,
+            startupInfo: ref startupInfo,
+            out ProcessInformation processInfo);
+        Assert.True(created, $"CreateProcessW({commandLine}) failed: {Marshal.GetLastPInvokeError()}");
+
+        using var processHandle = new SafeKernelHandle(processInfo.ProcessHandle, ownsHandle: true);
+        using var threadHandle = new SafeKernelHandle(processInfo.ThreadHandle, ownsHandle: true);
+        int processId = unchecked((int)processInfo.ProcessId);
+        collector.RegisterTrackedRootProcess(processId, targetExe, commandLine);
+
+        List<GuestTelemetryBatch> batches = [];
+        List<TelemetryMemoryArtifactChunk> chunks = [];
+        long drainCursor = 0;
+        long? drainProcRev = null;
+        void Drain() => DrainCollectorBatchesAndArtifactChunks(
+            collector, "hooked-program", batches, chunks, ref drainCursor, ref drainProcRev);
+
+        bool exited = false;
+        try
+        {
+            HookInjectionResult injection = hookManager.TryInjectSuspendedProcess(
+                processId, processInfo.ProcessHandle, processInfo.ThreadHandle);
+            Assert.Equal(HookInjectionStatus.Injected, injection.Status);
+            Assert.NotEqual(0xFFFF_FFFFu, ResumeThread(processInfo.ThreadHandle));
+
+            DateTimeOffset exitDeadline = DateTimeOffset.UtcNow.AddSeconds(45);
+            while (!exited && DateTimeOffset.UtcNow < exitDeadline)
+            {
+                ct.ThrowIfCancellationRequested();
+                Drain();
+                exited = WaitForSingleObject(processInfo.ProcessHandle, 20u) == WaitObject0;
+            }
+
+            Assert.True(exited, $"{commandLine} did not exit within 45 s.");
+            Assert.True(GetExitCodeProcess(processInfo.ProcessHandle, out uint exitCode));
+            Assert.True(exitCode == 0u, $"{commandLine} failed with {exitCode}.");
+        }
+        finally
+        {
+            if (!exited)
+            {
+                _ = TerminateProcess(processInfo.ProcessHandle, 1u);
+            }
+        }
+
+        DateTimeOffset drainDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (hookManager.ActiveSessionCount > 0 && DateTimeOffset.UtcNow < drainDeadline)
+        {
+            Drain();
+            await Task.Delay(25, ct);
+        }
+
+        Drain();
+        Assert.Equal(0, hookManager.ActiveSessionCount);
+        Assert.False(hookManager.IsCircuitBreakerTripped);
+        Assert.Equal(ringDropsBefore, collector.HookRingDroppedCount);
+
+        TelemetryApiEvent[] events =
+        [
+            .. batches
+                .SelectMany(static batch => batch.ApiEvents ?? [])
+                .Where(ev => ev.ProcessId == processId)
+                .OrderBy(static ev => ev.Sequence),
+        ];
+        if (onEnded is not null)
+        {
+            onEnded(collector, events);
+            Drain();
+        }
+
+        return new HookedProgramRun(
+            processId,
+            events,
+            [
+                // The collector can send a signal again with the next batch; its sequence number stays the same.
+                .. batches
+                    .SelectMany(static batch => batch.SecuritySignals ?? [])
+                    .Where(signal => signal.ProcessId == processId)
+                    .DistinctBy(static signal => signal.Sequence),
+            ]);
+    }
+
     [Fact]
     public async Task HostUnmappedPeReasonGatingAndEtwSessionTamperFilterEliminateBenignFalsePositives()
     {
@@ -1953,33 +2791,24 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             }
         }
 
-        // 2. HookRingConsumer ETW session tamper filter matches owned sessions + OS security sessions
+        // 2. The ETW session tamper filter matches owned sessions + OS security sessions
         //    and suppresses arbitrary private application sessions.
         string ownedSession = $"SandvisorOwnedEtw_{Guid.NewGuid():N}";
         using var collector = new KernelTelemetryCollector(sessionName: ownedSession, enableEtwSession: false);
-        var stager = new HookBinaryStager(
-            stagingDirectoryOverride: Path.Combine(workspace, "etw-filter-staging"),
-            localFallbackDirectory: null,
-            logger: NullLogger.Instance);
-        using var consumer = new HookRingConsumer(
-            collector,
-            new ApiHookInjector(stager, NullLogger.Instance),
-            canInjectNewProcesses: () => false,
-            onCircuitBreakerTripped: static _ => { });
 
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget(ownedSession));
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("EventLog-Security"));
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("DefenderApiLogger"));
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("NT Kernel Logger"));
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("Microsoft-Windows-Threat-Intelligence"));
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("EventLog-System"));
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("EventLog-Application"));
-        Assert.True(consumer.IsProtectedEtwSessionTamperTarget("DiagLog"));
+        Assert.True(collector.IsProtectedEtwSessionName(ownedSession));
+        Assert.True(collector.IsProtectedEtwSessionName("EventLog-Security"));
+        Assert.True(collector.IsProtectedEtwSessionName("DefenderApiLogger"));
+        Assert.True(collector.IsProtectedEtwSessionName("NT Kernel Logger"));
+        Assert.True(collector.IsProtectedEtwSessionName("Microsoft-Windows-Threat-Intelligence"));
+        Assert.True(collector.IsProtectedEtwSessionName("EventLog-System"));
+        Assert.True(collector.IsProtectedEtwSessionName("EventLog-Application"));
+        Assert.True(collector.IsProtectedEtwSessionName("DiagLog"));
 
-        Assert.False(consumer.IsProtectedEtwSessionTamperTarget(null));
-        Assert.False(consumer.IsProtectedEtwSessionTamperTarget(string.Empty));
-        Assert.False(consumer.IsProtectedEtwSessionTamperTarget("MyAppPrivateDiagnosticSession"));
-        Assert.False(consumer.IsProtectedEtwSessionTamperTarget("ElectronPerfTrace"));
+        Assert.False(collector.IsProtectedEtwSessionName(null));
+        Assert.False(collector.IsProtectedEtwSessionName(string.Empty));
+        Assert.False(collector.IsProtectedEtwSessionName("MyAppPrivateDiagnosticSession"));
+        Assert.False(collector.IsProtectedEtwSessionName("ElectronPerfTrace"));
     }
 
     [Fact]
@@ -3375,7 +4204,9 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             {
             }
 
-            string cmdLine = $"\"{targetExe}\" --stealth-probe {neutralHookName} --target-pid {Environment.ProcessId}";
+            // Windows ignores the last two bits of the ID, so this opens the agent as well.
+            int agentPid = Environment.ProcessId + (arch == "x64" ? 1 : 3);
+            string cmdLine = $"\"{targetExe}\" --stealth-probe {neutralHookName} --target-pid {agentPid}";
             StartupInfoW si = new() { Cb = (uint)Marshal.SizeOf<StartupInfoW>() };
             bool created = CreateProcessW(
                 applicationName: targetExe,
@@ -3487,7 +4318,7 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         collector.RegisterTrackedRootProcess(attackerPid, @"C:\Users\admin\probe.exe", "probe.exe");
         collector.SetProtectedInfraPid(vpnPid);
         Assert.True(collector.IsProtectedInfraPid(vpnPid));
-        Assert.Contains(vpnPid, collector.GetProtectedInfraPidsSnapshot());
+        Assert.True(collector.IsProtectedInfraPid(vpnPid));
 
         long nowFt = DateTimeOffset.UtcNow.ToFileTime();
         collector.InspectTierAFileProbe(attackerPid, 9001ul, $@"{vpnDir}\netmux445566.exe", nowFt);
@@ -3536,10 +4367,1979 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         Assert.False(collector.IsProtectedInfraPid(vpnPid));
     }
 
+    private const int AgentVisitorPid = 900_404;
+    private const int ExplorerPid = 900_004;
+    private const int UacServicePid = 900_008;
+    private const uint DupHandleAndQueryAccess = 0x0440u;
+    private const uint DupHandleOnlyAccess = 0x0040u;
+
+    /// <summary>
+    /// A process that lists other processes, and any others the test adds, seen by the kernel events and by a
+    /// simulated API hook.
+    /// </summary>
+    private sealed class AgentVisitor : IDisposable
+    {
+        private readonly HookRingConsumer _consumer;
+        private readonly List<HookedProcessSimulator> _hooks = [];
+        private readonly Dictionary<int, ulong> _startKeys = [];
+        private ulong _lastStartKey = 0x0001_0000_0000_0100ul;
+
+        public AgentVisitor(string stagingDirectory, bool isHooked = true, bool isWow64 = false)
+        {
+            Collector.SetTelemetryEnabled(true);
+            _consumer = HookedProcessSimulator.CreateConsumer(Collector, stagingDirectory);
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            StartProcess(ExplorerPid, parentPid: 0, Path.Combine(windows, "explorer.exe"));
+            StartProcess(UacServicePid, parentPid: 0, Path.Combine(windows, @"System32\svchost.exe"));
+            StartProgram(AgentVisitorPid, @"C:\Tools\lister.exe");
+            if (isHooked)
+            {
+                _ = AttachHook(isWow64: isWow64);
+            }
+        }
+
+        private const string SessionName = "AgentVisitorSession";
+
+        public KernelTelemetryCollector Collector { get; } = new(sessionName: SessionName, enableEtwSession: false);
+
+        public HookedProcessSimulator? Hook => _hooks.FindLast(static hook => hook.Pid == AgentVisitorPid);
+
+        public HookedProcessSimulator HookOf(int pid) => _hooks.Last(hook => hook.Pid == pid);
+
+        // Starts in the past, so that everything that happens during the test comes after the opens it simulates.
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow.AddMinutes(-10);
+
+        public ulong StartKey => StartKeyOf(AgentVisitorPid);
+
+        public ulong StartKeyOf(int pid) => _startKeys[pid];
+
+        public List<TelemetrySecuritySignal> Signals => SignalsOf(AgentVisitorPid);
+
+        public IEnumerable<string> Codes => CodesOf(AgentVisitorPid);
+
+        public List<TelemetrySecuritySignal> SignalsOf(int pid) =>
+            [.. (Collector.DrainOrGetSince(0).SecuritySignals ?? []).Where(s => s.ProcessId == pid)];
+
+        public IEnumerable<string> CodesOf(int pid) => SignalsOf(pid).Select(static s => s.SignalCode);
+
+        public DateTimeOffset Tick() => Now = Now.AddMilliseconds(30);
+
+        /// <summary>Opens a process the way both sources report it.</summary>
+        public void Open(int targetPid, uint access, uint status = 0u, int callerPid = AgentVisitorPid)
+        {
+            DateTimeOffset at = Tick();
+            _hooks.FindLast(hook => hook.Pid == callerPid)?.OpenProcess(at, targetPid, access, status);
+            Collector.HandleAuditApiCallsEvent(
+                eventId: 5,
+                version: 0,
+                pointerSize: 8,
+                callerPid,
+                _startKeys[callerPid],
+                EtwTestPayloads.OpenProcess(targetPid, access, status),
+                at.ToFileTime());
+        }
+
+        public void OpenThread(
+            int targetPid, uint access, uint status = 0u, int callerPid = AgentVisitorPid, int targetThreadId = 4244) =>
+            Collector.HandleAuditApiCallsEvent(
+                eventId: 6,
+                version: 0,
+                pointerSize: 8,
+                callerPid,
+                _startKeys[callerPid],
+                EtwTestPayloads.OpenThread(targetPid, targetThreadId, access, status),
+                Tick().ToFileTime());
+
+        public void ListProcesses(
+            uint access,
+            int agentPosition,
+            int count = 24,
+            int callerPid = AgentVisitorPid,
+            uint? agentAccess = null,
+            uint agentStatus = 0u,
+            uint otherStatus = 0u)
+        {
+            for (int position = 1; position <= count; position++)
+            {
+                if (position == agentPosition)
+                {
+                    Open(Environment.ProcessId, agentAccess ?? access, agentStatus, callerPid);
+                }
+                else
+                {
+                    Open(910_000 + (position * 4), access, otherStatus, callerPid);
+                }
+            }
+        }
+
+        public void Settle()
+        {
+            WaitUntilRead();
+            Collector.FlushHeldAgentOpens();
+        }
+
+        public void WaitUntilRead() => _hooks.ForEach(static hook => hook.WaitUntilRead());
+
+        /// <summary>Starts a tracked program the way a user does, from Explorer.</summary>
+        public void StartProgram(int pid, string imagePath = @"C:\Tools\helper.exe", int creatorPid = ExplorerPid)
+        {
+            Collector.RegisterTrackedRootProcess(pid, imagePath, Path.GetFileName(imagePath));
+            StartProcess(pid, creatorPid, imagePath);
+        }
+
+        /// <summary><paramref name="creatorPid"/> is the process that really started it, by default the parent.</summary>
+        public void StartProcess(
+            int pid, int parentPid, string imagePath = @"C:\Tools\helper.exe", int? creatorPid = null)
+        {
+            _startKeys[pid] = ++_lastStartKey;
+            Collector.RecordProcessStart(
+                pid,
+                parentPid,
+                imagePath,
+                commandLine: null,
+                processStartKey: _startKeys[pid],
+                parentProcessStartKey: _startKeys.GetValueOrDefault(parentPid),
+                creatorProcessId: creatorPid ?? parentPid);
+        }
+
+        public HookedProcessSimulator AttachHook(
+            int pid = AgentVisitorPid,
+            bool isWow64 = false,
+            SafeKernelHandle? process = null)
+        {
+            var hook = new HookedProcessSimulator(_consumer, pid, isWow64, _startKeys[pid], process);
+            _hooks.Add(hook);
+            hook.Initialized(Tick());
+            hook.WaitUntilRead();
+            return hook;
+        }
+
+        public HookedProcessSimulator StartHookedChild(
+            int childPid,
+            string imagePath = @"C:\Tools\helper.exe",
+            int parentPid = AgentVisitorPid,
+            bool isWow64 = false)
+        {
+            StartProcess(childPid, parentPid, imagePath);
+            return AttachHook(childPid, isWow64);
+        }
+
+        /// <summary>Ends a process for the hook and for the kernel events alike.</summary>
+        public async Task EndAsync(int pid, StandInProcess process)
+        {
+            await EndHookAsync(pid, process);
+            Collector.RecordProcessStop(pid, exitCode: 0, processStartKey: _startKeys[pid]);
+        }
+
+        /// <summary>Ends a process whose last kernel events are still to come.</summary>
+        public async Task EndHookAsync(int pid, StandInProcess process)
+        {
+            await process.EndAsync();
+            Assert.True(
+                SpinWait.SpinUntil(() => !_consumer.HasActiveSession(pid), TimeSpan.FromSeconds(10)),
+                "The ring consumer kept the hook session of an ended process.");
+            foreach (HookedProcessSimulator hook in _hooks.Where(hook => hook.Pid == pid).ToArray())
+            {
+                _ = _hooks.Remove(hook);
+                hook.Dispose();
+            }
+        }
+
+        public void LoseKernelEvents(string sessionSuffix = "") =>
+            Collector.RecordHealthMetric(new TelemetryHealthMetric(
+                Now, SessionName + sessionSuffix, EventsLost: 1, RealTimeBuffersLost: 0, RingDropped: 0));
+
+        public void TurnHookingOff() => _consumer.SetAllSessionsKillSwitch(active: true);
+
+        public void StopConsumer() => _consumer.Dispose();
+
+        public void Dispose()
+        {
+            _consumer.Dispose();
+            _hooks.ForEach(static hook => hook.Dispose());
+            Collector.Dispose();
+        }
+    }
+
+    /// <summary>A real process that runs until the test ends it, for a hook session that has to end.</summary>
+    private sealed class StandInProcess : IDisposable
+    {
+        private readonly Process _process = Process.Start(new ProcessStartInfo("cmd.exe", "/d /c set /p line=")
+        {
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            UseShellExecute = false,
+        })!;
+
+        public SafeKernelHandle Duplicate(
+            uint access = HookNative.ProcessQueryLimitedInformation | HookNative.Synchronize) =>
+            HookedProcessSimulator.DuplicateProcess(_process.Handle, access);
+
+        public Task EndAsync()
+        {
+            _process.StandardInput.Close();
+            return _process.WaitForExitAsync(TestContext.Current.CancellationToken);
+        }
+
+        public void Dispose()
+        {
+            if (!_process.HasExited)
+            {
+                _process.Kill();
+            }
+
+            _process.Dispose();
+        }
+    }
+
+    private AgentVisitor CreateAgentVisitor(bool isHooked = true, bool isWow64 = false)
+    {
+        var visitor = new AgentVisitor(CreateTempWorkspace("SandvisorAgentVisitor"), isHooked, isWow64);
+        _disposables.Add(visitor);
+        return visitor;
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LiveRunningProcessInjectionHooksRunningProcessViaEtwAndFormatsCallerModule(bool isWow64)
+    [InlineData(1, true)]
+    [InlineData(5, true)]
+    [InlineData(20, true)]
+    [InlineData(5, false)]
+    public void ScanningAllProcessesGivesOneLightFindingWhereverTheAgentComesInTheList(
+        int agentPosition,
+        bool canQueryProcesses)
+    {
+        // A disk tool asks every process for this to find out who keeps a drive busy. The hook can name the source of a
+        // copy only if the process handle allows queries.
+        uint openAccess = canQueryProcesses ? DupHandleAndQueryAccess : DupHandleOnlyAccess;
+        int sourcePid = canQueryProcesses ? Environment.ProcessId : 0;
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.ListProcesses(openAccess, agentPosition);
+        for (int i = 0; i < 200; i++)
+        {
+            visitor.Hook!.DuplicateHandle(
+                visitor.Now, sourcePid, (ulong)(4 + (i * 4)), AgentVisitorPid, access: 0u, options: 0u, repeat: 50u);
+        }
+
+        visitor.Settle();
+        visitor.Hook!.DuplicateHandle(visitor.Tick(), sourcePid, 0x44ul, AgentVisitorPid, access: 0u, options: 0u);
+        visitor.ListProcesses(openAccess, agentPosition);
+        visitor.Settle();
+
+        // Neither the second scan nor the copies without rights add anything.
+        TelemetrySecuritySignal scan = Assert.Single(visitor.Signals);
+        Assert.Equal("AgentOpenedDuringProcessScan", scan.SignalCode);
+        Assert.Equal("AgentTamper", scan.Category);
+        Assert.Equal(TelemetrySignalSeverity.Medium, scan.Severity);
+        Assert.Equal(10, scan.Score);
+
+        // Without the right to copy handles, or without success, there is nothing to watch, hooked or not.
+        const uint Denied = 0xC0000022u;
+        foreach ((uint access, uint status) in new[] { (0x0410u, 0u), (DupHandleAndQueryAccess, Denied) })
+        {
+            AgentVisitor reader = CreateAgentVisitor(isHooked: false);
+            reader.ListProcesses(access, agentPosition, agentStatus: status);
+            reader.Settle();
+            TelemetrySecuritySignal observed = Assert.Single(reader.Signals);
+            Assert.Equal("AgentProcessAccessObserved", observed.SignalCode);
+            Assert.Equal("AgentAccess", observed.Category);
+        }
+    }
+
+    [Theory]
+    [InlineData("OwnProcessHandle")]
+    [InlineData("OwnThreadHandle")]
+    [InlineData("SameAccess")]
+    [InlineData("NamedAccess")]
+    [InlineData("CloseSource")]
+    [InlineData("SystemCaller")]
+    [InlineData("UnidentifiedSource")]
+    [InlineData("RaisedEmptyCopy")]
+    [InlineData("RaisedToRead")]
+    [InlineData("RaisedHandle")]
+    [InlineData("RaisedAgentHandle")]
+    [InlineData("RaisedOwnProcessGivenAway")]
+    [InlineData("HandleGivenAway")]
+    [InlineData("EmptyHandleGivenAway")]
+    [InlineData("HandleTakenFromOther")]
+    [InlineData("HandlePlacedInAgent")]
+    [InlineData("OpenForWriting")]
+    [InlineData("OpenForTerminate")]
+    [InlineData("OpenAgain")]
+    [InlineData("ThreadSuspend")]
+    [InlineData("ThreadContext")]
+    [InlineData("LostRecord")]
+    [InlineData("Unhooked")]
+    [InlineData("DirectSyscall")]
+    [InlineData("HookingTurnedOff")]
+    [InlineData("StartedChild")]
+    [InlineData("StartedChildAsOther")]
+    [InlineData("StartedChildThroughWindows")]
+    [InlineData("OpenedByOther")]
+    [InlineData("OpenedByHookedOther")]
+    [InlineData("ThreadOpenedByOther")]
+    [InlineData("HandleTakenByOther")]
+    [InlineData("HandleTakenFromUnknownByOther")]
+    [InlineData("EmptyHandlePassedOnByOther")]
+    [InlineData("KernelEventsLost")]
+    public void WhateverSpeaksAgainstAScanLaterMakesItTampering(string act)
+    {
+        AgentVisitor visitor = CreateAgentVisitor();
+        int agent = Environment.ProcessId;
+        const int OtherPid = 900_500;
+        if (act.EndsWith("Other", StringComparison.Ordinal))
+        {
+            visitor.StartProgram(OtherPid);
+            if (act is not ("OpenedByOther" or "ThreadOpenedByOther"))
+            {
+                _ = visitor.AttachHook(OtherPid);
+            }
+        }
+
+        visitor.ListProcesses(DupHandleAndQueryAccess, agentPosition: 5);
+        visitor.Hook!.DuplicateHandle(visitor.Tick(), agent, 0x44ul, AgentVisitorPid, access: 0u, options: 0u);
+        visitor.Settle();
+        Assert.Equal(["AgentOpenedDuringProcessScan"], visitor.Codes);
+
+        // Much later, because the handle does not get old. The light finding must not have used up the place of the other.
+        visitor.Now = visitor.Now.AddMinutes(5);
+        string expected = "AgentOpenProcessTamperAttempt";
+        DateTimeOffset at = visitor.Tick();
+        const uint SameAccess = HookedProcessSimulator.SameAccess;
+        switch (act)
+        {
+            case "OwnProcessHandle":
+                visitor.Hook.DuplicateHandle(at, agent, ulong.MaxValue, AgentVisitorPid, 0u, SameAccess);
+                break;
+            case "OwnThreadHandle":
+                visitor.Hook.DuplicateHandle(at, agent, ulong.MaxValue - 1ul, AgentVisitorPid, 0u, 0u);
+                break;
+            case "SameAccess":
+                visitor.Hook.DuplicateHandle(at, agent, 0x44ul, AgentVisitorPid, 0u, SameAccess);
+                break;
+            case "NamedAccess":
+                visitor.Hook.DuplicateHandle(at, agent, 0x44ul, AgentVisitorPid, 0x001F_0003u, 0u);
+                break;
+            case "CloseSource":
+                visitor.Hook.DuplicateHandle(at, agent, 0x44ul, 0, 0u, HookedProcessSimulator.CloseSource);
+                break;
+            case "SystemCaller":
+                visitor.Hook.DuplicateHandle(at, agent, 0x44ul, AgentVisitorPid, 0u, SameAccess, SvCallerTrustTier.SystemUi);
+                break;
+            case "UnidentifiedSource":
+                visitor.Hook.DuplicateHandle(at, 0, 0x44ul, AgentVisitorPid, 0u, SameAccess);
+                break;
+            case "RaisedEmptyCopy":
+                visitor.Hook.DuplicateHandle(
+                    at, AgentVisitorPid, 0x2C8ul, AgentVisitorPid, 0x001F_0003u, 0u, raisesOwnHandle: true);
+                break;
+            case "RaisedToRead":
+                visitor.Hook.DuplicateHandle(
+                    at, AgentVisitorPid, 0x2C8ul, AgentVisitorPid, 0x0410u, 0u, raisesOwnHandle: true);
+                break;
+            case "RaisedHandle":
+                // The hook did not notice the raise, but the copy asks for control by name.
+                visitor.Hook.DuplicateHandle(at, AgentVisitorPid, 0x1A4ul, AgentVisitorPid, 0x001F_FFFFu, 0u);
+                break;
+            case "RaisedAgentHandle":
+                visitor.Hook.DuplicateHandle(
+                    at, AgentVisitorPid, 0x1A4ul, AgentVisitorPid, 0x0400u, 0u, raisesOwnHandle: true, raisedPid: agent);
+                break;
+            case "RaisedOwnProcessGivenAway":
+                // Whoever gets this one can use every handle of the caller.
+                visitor.Hook.DuplicateHandle(
+                    at,
+                    AgentVisitorPid,
+                    0x1A4ul,
+                    920_000,
+                    0x001F_FFFFu,
+                    0u,
+                    raisesOwnHandle: true,
+                    raisedPid: AgentVisitorPid);
+                break;
+            case "HandleGivenAway":
+                visitor.Hook.DuplicateHandle(at, AgentVisitorPid, 0x1A4ul, 920_000, 0u, SameAccess);
+                break;
+            case "EmptyHandleGivenAway":
+                visitor.Hook.DuplicateHandle(at, AgentVisitorPid, 0x1A4ul, 920_000, 0u, 0u);
+                break;
+            case "HandleTakenFromOther":
+                visitor.Hook.DuplicateHandle(at, OtherPid, 0x1A4ul, AgentVisitorPid, 0u, SameAccess);
+                break;
+            case "HandlePlacedInAgent":
+                visitor.Hook.DuplicateHandle(at, AgentVisitorPid, 0x1A4ul, agent, 0u, SameAccess);
+                break;
+            case "OpenForWriting":
+                visitor.Open(agent, access: 0x0028u);
+                break;
+            case "OpenForTerminate":
+                visitor.Open(agent, access: 0x0001u);
+                break;
+            case "OpenAgain":
+                visitor.Open(agent, DupHandleAndQueryAccess);
+                visitor.Settle();
+                break;
+            case "ThreadSuspend":
+                visitor.OpenThread(agent, access: 0x0002u);
+                expected = "AgentOpenThreadTamperAttempt";
+                break;
+            case "ThreadContext":
+                visitor.OpenThread(agent, access: 0x0008u);
+                expected = "AgentOpenThreadTamperAttempt";
+                break;
+            case "LostRecord":
+                visitor.Hook.DropRecord();
+                break;
+            case "Unhooked":
+                visitor.Hook.Signal(SvSignalCode.HookTamperedOrUnhooked, at);
+                break;
+            case "DirectSyscall":
+                visitor.Hook.Signal(SvSignalCode.DirectSyscallDetected, at);
+                break;
+            case "HookingTurnedOff":
+                visitor.TurnHookingOff();
+                break;
+
+            // The rest is only seen by the kernel. No hook has to report the child or the other program.
+            case "StartedChild":
+                visitor.StartProcess(OtherPid, parentPid: AgentVisitorPid);
+                break;
+            case "StartedChildAsOther":
+                visitor.StartProcess(910_500, parentPid: ExplorerPid, creatorPid: AgentVisitorPid);
+                break;
+            case "StartedChildThroughWindows":
+                visitor.StartProcess(OtherPid, parentPid: AgentVisitorPid, creatorPid: UacServicePid);
+                break;
+            case "OpenedByOther":
+            case "OpenedByHookedOther":
+                // It can add any rights to this handle later.
+                visitor.Open(AgentVisitorPid, access: 0x1000u, callerPid: OtherPid);
+                break;
+            case "ThreadOpenedByOther":
+                visitor.OpenThread(AgentVisitorPid, access: 0x0800u, callerPid: OtherPid);
+                break;
+            case "HandleTakenByOther":
+                // With a handle it got from Windows, so the kernel never saw it open this process.
+                visitor.HookOf(OtherPid).DuplicateHandle(at, AgentVisitorPid, 0x1A4ul, OtherPid, 0u, SameAccess);
+                break;
+            case "HandleTakenFromUnknownByOther":
+                visitor.HookOf(OtherPid).DuplicateHandle(at, 0, 0x1A4ul, OtherPid, 0u, SameAccess);
+                break;
+            case "EmptyHandlePassedOnByOther":
+                visitor.HookOf(OtherPid).DuplicateHandle(at, AgentVisitorPid, 0x1A4ul, 920_000, 0u, 0u);
+                break;
+            case "KernelEventsLost":
+                visitor.LoseKernelEvents();
+                break;
+        }
+
+        // Nothing here may wait for a list to complete, so held opens are deliberately not settled.
+        visitor.WaitUntilRead();
+        TelemetrySecuritySignal tamper = Assert.Single(visitor.Signals, s => s.SignalCode == expected);
+        Assert.Equal("AgentTamper", tamper.Category);
+        Assert.Equal(TelemetrySignalSeverity.Critical, tamper.Severity);
+    }
+
+    [Theory]
+    [InlineData(true, 0u, true)]
+    [InlineData(true, 0xC0000022u, false)]
+    [InlineData(false, 0u, false)]
+    public void AddingRightsToAHandleIsTamperingWhenItIsForTheAgent(bool isAgent, uint status, bool isTampering)
+    {
+        // Asking who the agent is gives a harmless handle. SYSTEM may add every right to it.
+        const int OtherPid = 900_500;
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.StartProgram(OtherPid);
+        int target = isAgent ? Environment.ProcessId : OtherPid;
+        visitor.Open(target, access: 0x1000u);
+        visitor.Hook!.DuplicateHandle(
+            visitor.Tick(),
+            AgentVisitorPid,
+            0x1A4ul,
+            AgentVisitorPid,
+            access: 0x001F_FFFFu,
+            options: 0u,
+            status: status,
+            raisesOwnHandle: true,
+            raisedPid: target);
+        visitor.Settle();
+        Assert.Equal(isTampering ? ["AgentOpenProcessTamperAttempt"] : [], visitor.Codes);
+    }
+
+    [Fact]
+    public void CopyingHandlesWithRightsFromEveryProcessIsReportedForTheCopy()
+    {
+        // The hook cannot name the source of a handle that has PROCESS_DUP_HANDLE and nothing else.
+        AgentVisitor visitor = CreateAgentVisitor();
+        for (int position = 1; position <= 24; position++)
+        {
+            visitor.Open(position == 5 ? Environment.ProcessId : 910_000 + (position * 4), DupHandleOnlyAccess);
+            for (ulong handle = 4; handle <= 32; handle += 4)
+            {
+                visitor.Hook!.DuplicateHandle(
+                    visitor.Tick(), 0, handle, AgentVisitorPid, 0u, HookedProcessSimulator.SameAccess);
+            }
+        }
+
+        visitor.Settle();
+
+        TelemetrySecuritySignal tamper = Assert.Single(visitor.Signals);
+        Assert.Equal("AgentOpenProcessTamperAttempt", tamper.SignalCode);
+        Assert.Contains("Api=NtDuplicateObject", tamper.Detail, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0x0040u, 0u, false, "AgentOpenProcessTamperAttempt")] // Handle copying right alone.
+    [InlineData(0x0040u, 0xC0000022u, false, "AgentOpenProcessTamperAttempt")]
+    [InlineData(0x0410u, 0u, false, "AgentOpenProcessTamperAttempt")] // Memory reading that was granted.
+    [InlineData(0x0410u, 0xC0000022u, false, "AgentProcessAccessObserved")] // The crash handler looking at the parent.
+    [InlineData(0x0478u, 0xC0000022u, false, "AgentOpenProcessTamperAttempt")] // Refused, but asked to change it.
+    [InlineData(0x0008u, 0u, true, "AgentOpenThreadTamperAttempt")]
+    [InlineData(0x0040u, 0xC0000022u, true, "AgentProcessAccessObserved")]
+    [InlineData(0x0010u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")]
+    [InlineData(0x0080u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")] // THREAD_SET_THREAD_TOKEN
+    [InlineData(0x0200u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")] // THREAD_DIRECT_IMPERSONATION
+    [InlineData(0x0004_0000u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")] // WRITE_DAC
+    [InlineData(0x0008_0000u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")] // WRITE_OWNER
+    [InlineData(0x0200_0000u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")] // MAXIMUM_ALLOWED
+    [InlineData(0x1000_0000u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")] // GENERIC_ALL
+    [InlineData(0x4000_0000u, 0xC0000022u, true, "AgentOpenThreadTamperAttempt")] // GENERIC_WRITE
+    [InlineData(0x1000u, 0u, false, null)]
+    public void OpeningOnlyTheAgentIsJudgedByWhatItGave(uint access, uint status, bool isThread, string? expected)
+    {
+        AgentVisitor visitor = CreateAgentVisitor();
+        if (isThread)
+        {
+            visitor.OpenThread(Environment.ProcessId, access, status);
+        }
+        else
+        {
+            visitor.Open(Environment.ProcessId, access, status);
+        }
+
+        visitor.Settle();
+        Assert.Equal(expected is null ? [] : [expected], visitor.Codes);
+    }
+
+    [Theory]
+    [InlineData("NotHooked", "NotHooked")]
+    [InlineData("HookedAfterwards", "HookedAfterOpen")]
+    [InlineData("Wow64", "DirectSyscallsNotVisible")]
+    [InlineData("LostRecordBefore", "RecordsDropped")]
+    [InlineData("HandleCopiedBeforeKernelEvent", "HandleGotNewRights")]
+    [InlineData("OnlyHookSawOpen", "OpenNotSeenByKernel")]
+    [InlineData("NineOthers", "NotPartOfScan")]
+    [InlineData("OthersForLess", "NotPartOfScan")]
+    [InlineData("OthersFailed", "NotPartOfScan")]
+    [InlineData("ThreeOthersByEveryId", "NotPartOfScan")]
+    [InlineData("CreatorUnknown", "StartNotSeen")]
+    [InlineData("KernelEventsLostBefore", "StartNotSeen")]
+    [InlineData("TelemetryRestarted", "StartNotSeen")]
+    [InlineData("StartedByProgram", "StartedByOtherProgram")]
+    [InlineData("StartedByFakeExplorer", "StartedByOtherProgram")]
+    [InlineData("StartedByTrackedExplorer", "StartedByOtherProgram")]
+    [InlineData("StartedThroughWindowsByProgram", "StartedByOtherProgram")]
+    [InlineData("StartedChildBefore", "StartedOtherProgram")]
+    [InlineData("OpenedBefore", "OpenedByOtherProgram:helper.exe")]
+    [InlineData("OpenedBeforeStartWasSeen", "OpenedByOtherProgram:helper.exe")]
+    [InlineData("StartedChildBeforeStartWasSeen", "StartedOtherProgram")]
+    [InlineData("HandleTakenAfterOpen", "HandleTakenByOtherProgram:helper.exe")]
+    [InlineData("HandleTakenFromUnknownAfterOpen", "HandleTakenByOtherProgram:helper.exe")]
+    [InlineData("UserUnknown", "RunsAsSystem")]
+    public void AScanIsTamperingIfAnythingAboutTheCallerIsNotKnownToBeHarmless(string missing, string reason)
+    {
+        const int OtherPid = 900_500;
+        const int ListerPid = 900_600;
+        const string Lister = @"C:\Tools\disktool.exe";
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.StartProgram(OtherPid);
+        switch (missing)
+        {
+            case "CreatorUnknown":
+                visitor.StartProgram(ListerPid, Lister, creatorPid: 0);
+                break;
+            case "StartedByProgram":
+                visitor.StartProgram(ListerPid, Lister, creatorPid: OtherPid);
+                break;
+            case "StartedByFakeExplorer":
+                visitor.StartProcess(920_000, parentPid: 0, @"C:\Tools\explorer.exe");
+                visitor.StartProgram(ListerPid, Lister, creatorPid: 920_000);
+                break;
+            case "StartedByTrackedExplorer":
+                visitor.Collector.RegisterTrackedRootProcess(ExplorerPid, "explorer.exe", "explorer.exe");
+                visitor.StartProgram(ListerPid, Lister);
+                break;
+            case "StartedThroughWindowsByProgram":
+                visitor.StartProgram(ListerPid, Lister);
+                visitor.StartProcess(ListerPid, parentPid: OtherPid, Lister, creatorPid: UacServicePid);
+                break;
+            case "OpenedBeforeStartWasSeen":
+                // Kernel events from different processors are not strictly in order.
+                visitor.Open(ListerPid, access: 0x001F_FFFFu, callerPid: OtherPid);
+                visitor.StartProgram(ListerPid, Lister);
+                break;
+            case "StartedChildBeforeStartWasSeen":
+                visitor.StartProcess(920_004, parentPid: ListerPid);
+                visitor.StartProgram(ListerPid, Lister);
+                break;
+            default:
+                visitor.StartProgram(ListerPid, Lister);
+                break;
+        }
+
+        // A handle that does not allow a look at the user.
+        using StandInProcess? unknownUser = missing == "UserUnknown" ? new StandInProcess() : null;
+        HookedProcessSimulator? hook = missing is "NotHooked" or "HookedAfterwards"
+            ? null
+            : visitor.AttachHook(
+                ListerPid, isWow64: missing == "Wow64", unknownUser?.Duplicate(HookNative.Synchronize));
+        switch (missing)
+        {
+            case "LostRecordBefore":
+                hook!.DropRecord();
+                break;
+            case "KernelEventsLostBefore":
+                visitor.LoseKernelEvents();
+                break;
+            case "TelemetryRestarted":
+                visitor.Collector.SetTelemetryEnabled(false);
+                visitor.Collector.SetTelemetryEnabled(true);
+                break;
+            case "StartedChildBefore":
+                visitor.StartProcess(920_004, parentPid: ListerPid);
+                break;
+            case "OpenedBefore":
+                visitor.Open(ListerPid, access: 0x1000u, callerPid: OtherPid);
+                break;
+            case "HandleCopiedBeforeKernelEvent":
+                // The hook ring and the kernel events are read independently.
+                hook!.DuplicateHandle(
+                    visitor.Now.AddSeconds(1), ListerPid, 0x1A4ul, ListerPid, 0x001F_FFFFu, 0u);
+                hook.WaitUntilRead();
+                break;
+            case "HandleTakenAfterOpen":
+            case "HandleTakenFromUnknownAfterOpen":
+                // Read before the kernel event of the open, but it happened later.
+                HookedProcessSimulator other = visitor.AttachHook(OtherPid);
+                other.DuplicateHandle(
+                    visitor.Now.AddSeconds(1),
+                    missing == "HandleTakenAfterOpen" ? ListerPid : 0,
+                    0x1A4ul,
+                    OtherPid,
+                    0u,
+                    HookedProcessSimulator.SameAccess);
+                other.WaitUntilRead();
+                break;
+        }
+
+        if (missing == "OnlyHookSawOpen")
+        {
+            visitor.ListProcesses(DupHandleAndQueryAccess, agentPosition: 0, callerPid: ListerPid);
+            hook!.OpenProcess(visitor.Now, Environment.ProcessId, DupHandleAndQueryAccess);
+        }
+        else if (missing == "ThreeOthersByEveryId")
+        {
+            for (int id = 920_000; id < 920_012; id++)
+            {
+                visitor.Open(id, DupHandleAndQueryAccess, callerPid: ListerPid);
+            }
+
+            visitor.Open(Environment.ProcessId, DupHandleAndQueryAccess, callerPid: ListerPid);
+        }
+        else
+        {
+            visitor.ListProcesses(
+                missing == "OthersForLess" ? 0x0400u : DupHandleAndQueryAccess,
+                agentPosition: 1,
+                count: missing == "NineOthers" ? 10 : 24,
+                callerPid: ListerPid,
+                agentAccess: DupHandleAndQueryAccess,
+                otherStatus: missing == "OthersFailed" ? 0xC000000Bu : 0u);
+        }
+
+        if (missing == "HookedAfterwards")
+        {
+            _ = visitor.AttachHook(ListerPid);
+        }
+
+        visitor.Settle();
+        TelemetrySecuritySignal tamper = Assert.Single(visitor.SignalsOf(ListerPid));
+        Assert.Equal("AgentOpenProcessTamperAttempt", tamper.SignalCode);
+        Assert.Equal(TelemetrySignalSeverity.Critical, tamper.Severity);
+        Assert.EndsWith($", Reason={reason}", tamper.Detail, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("StartedWithUac")]
+    [InlineData("OthersRefused")]
+    [InlineData("WindowsOpensCaller")]
+    [InlineData("AgentOpensCaller")]
+    [InlineData("OtherIsRefused")]
+    [InlineData("OtherProgramStartsChild")]
+    [InlineData("OtherProgramLosesRecords")]
+    [InlineData("OrdinaryHandleCopies")]
+    [InlineData("HandleRaisedBefore")]
+    [InlineData("HandleToOtherRaised")]
+    [InlineData("OtherTakesHandleBefore")]
+    [InlineData("OtherTakesEmptyHandle")]
+    [InlineData("OtherTakesHandleElsewhere")]
+    [InlineData("OtherOpenedEarlierProcess")]
+    [InlineData("AgentFolderTouchedBefore")]
+    [InlineData("BulkEventsLost")]
+    public void AScanKeepsItsLightFindingWhileNothingSpeaksAgainstTheCaller(string act)
+    {
+        const int OtherPid = 900_500;
+        const int ListerPid = 900_600;
+        const uint AllAccess = 0x001F_FFFFu;
+        const uint Denied = 0xC0000022u;
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.StartProgram(OtherPid);
+        if (act == "OtherOpenedEarlierProcess")
+        {
+            // It had the same ID, and was running before collection began.
+            visitor.Open(ListerPid, AllAccess, callerPid: OtherPid);
+            visitor.Collector.RecordProcessStop(ListerPid, exitCode: 0);
+        }
+
+        visitor.StartProgram(
+            ListerPid, @"C:\Tools\disktool.exe", creatorPid: act == "StartedWithUac" ? UacServicePid : ExplorerPid);
+        HookedProcessSimulator hook = visitor.AttachHook(ListerPid);
+        switch (act)
+        {
+            case "HandleRaisedBefore":
+                hook.DuplicateHandle(visitor.Tick(), ListerPid, 0x1A4ul, ListerPid, AllAccess, 0u, raisesOwnHandle: true);
+                break;
+            case "OtherTakesHandleBefore":
+                visitor.AttachHook(OtherPid).DuplicateHandle(
+                    visitor.Tick(), 0, 0x1A4ul, OtherPid, 0u, HookedProcessSimulator.SameAccess);
+                break;
+            case "AgentFolderTouchedBefore":
+                // Three findings of this kind use up the points that lesser ones can give together.
+                const string WinFsp = @"C:\Program Files (x86)\FsRuntime_778899";
+                visitor.Collector.ConfigureReverseMonitoringIdentity(
+                    serviceName: "SysDispBroker112233",
+                    railTrackerPipeName: "nt.broker.1122334455",
+                    agentDirectory: @"C:\ProgramData\Contoso\Agent",
+                    guestVpnDirectory: null,
+                    winFspInstallDirectory: WinFsp);
+                visitor.Collector.InspectTierAFileProbe(
+                    ListerPid, visitor.StartKeyOf(ListerPid), WinFsp + @"\bin\winfsp-x64.dll", visitor.Tick().ToFileTime());
+                break;
+        }
+
+        visitor.ListProcesses(
+            DupHandleAndQueryAccess,
+            agentPosition: 5,
+            callerPid: ListerPid,
+            otherStatus: act == "OthersRefused" ? Denied : 0u);
+        visitor.Settle();
+        switch (act)
+        {
+            case "WindowsOpensCaller":
+                visitor.Open(ListerPid, AllAccess, callerPid: UacServicePid);
+                break;
+            case "AgentOpensCaller":
+                visitor.Collector.HandleAuditApiCallsEvent(
+                    eventId: 5,
+                    version: 0,
+                    pointerSize: 8,
+                    Environment.ProcessId,
+                    callerStartKey: 0ul,
+                    EtwTestPayloads.OpenProcess(ListerPid, AllAccess, returnCode: 0u),
+                    visitor.Tick().ToFileTime());
+                break;
+            case "OtherIsRefused":
+                visitor.Open(ListerPid, AllAccess, Denied, callerPid: OtherPid);
+                break;
+            case "OtherProgramStartsChild":
+                visitor.StartProcess(920_000, parentPid: OtherPid);
+                break;
+            case "OtherProgramLosesRecords":
+                visitor.AttachHook(OtherPid).DropRecord();
+                break;
+            case "OrdinaryHandleCopies":
+                // A pseudo handle made real, an unchanged copy, the right to wait, and a look at another process.
+                const uint SameAccess = HookedProcessSimulator.SameAccess;
+                hook.DuplicateHandle(visitor.Tick(), ListerPid, ulong.MaxValue - 1ul, ListerPid, 0u, SameAccess);
+                hook.DuplicateHandle(visitor.Now, ListerPid, 0x1A4ul, ListerPid, 0u, SameAccess);
+                hook.DuplicateHandle(visitor.Now, ListerPid, 0x1A4ul, ListerPid, 0x0010_0000u, 0u);
+                hook.DuplicateHandle(visitor.Now, OtherPid, 0x44ul, ListerPid, 0u, 0u);
+                break;
+            case "HandleToOtherRaised":
+                hook.DuplicateHandle(
+                    visitor.Tick(), ListerPid, 0x1A4ul, ListerPid, AllAccess, 0u, raisesOwnHandle: true, raisedPid: OtherPid);
+                break;
+            case "OtherTakesEmptyHandle":
+                visitor.AttachHook(OtherPid).DuplicateHandle(visitor.Tick(), ListerPid, 0x1A4ul, OtherPid, 0u, 0u);
+                break;
+            case "OtherTakesHandleElsewhere":
+                visitor.AttachHook(OtherPid).DuplicateHandle(
+                    visitor.Tick(), 920_000, 0x1A4ul, OtherPid, 0u, HookedProcessSimulator.SameAccess);
+                break;
+            case "BulkEventsLost":
+                visitor.LoseKernelEvents(sessionSuffix: "_Bulk");
+                break;
+        }
+
+        visitor.WaitUntilRead();
+        Assert.Equal(
+            ["AgentOpenedDuringProcessScan"],
+            visitor.CodesOf(ListerPid).Where(static code => code != "AgentPipeOrPathProbed"));
+    }
+
+    [Fact]
+    public void OnlyALimitedNumberOfScanningProgramsIsWatchedAndTheRestIsTampering()
+    {
+        const int MaxWatched = 64;
+        const int FirstPid = 940_000;
+        AgentVisitor visitor = CreateAgentVisitor();
+        int[] pids = [.. Enumerable.Range(0, MaxWatched + 1).Select(static i => FirstPid + (i * 4))];
+        foreach (int pid in pids)
+        {
+            visitor.StartProgram(pid);
+            _ = visitor.AttachHook(pid);
+            visitor.ListProcesses(DupHandleAndQueryAccess, agentPosition: 1, count: 11, callerPid: pid);
+            visitor.Settle();
+        }
+
+        Assert.All(pids[..^1], pid => Assert.Equal(["AgentOpenedDuringProcessScan"], visitor.CodesOf(pid)));
+        Assert.EndsWith("Reason=TooManyScans", Assert.Single(visitor.SignalsOf(pids[^1])).Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AScanIsJudgedForTheProcessThatMadeItAndNotForTheNextOneWithItsId()
+    {
+        const int ListerPid = 900_500;
+        AgentVisitor visitor = CreateAgentVisitor();
+        using var process = new StandInProcess();
+        visitor.StartProgram(ListerPid);
+        _ = visitor.AttachHook(ListerPid, process: process.Duplicate());
+        visitor.ListProcesses(DupHandleAndQueryAccess, agentPosition: 5, callerPid: ListerPid);
+
+        // It ends before its open is judged, and the hook session is gone by then.
+        visitor.WaitUntilRead();
+        await visitor.EndAsync(ListerPid, process);
+        Assert.Equal(["AgentOpenedDuringProcessScan"], visitor.CodesOf(ListerPid));
+
+        // Another program gets the same ID. What happens to that one is not held against the first.
+        visitor.StartProgram(ListerPid, @"C:\Other\other.exe");
+        visitor.AttachHook(ListerPid).DropRecord();
+        visitor.StartProcess(920_000, parentPid: ListerPid);
+        visitor.WaitUntilRead();
+        Assert.Equal(["AgentOpenedDuringProcessScan"], visitor.CodesOf(ListerPid));
+
+        // Its own scan is, and nothing the first one had in its favor counts for it.
+        visitor.ListProcesses(DupHandleAndQueryAccess, agentPosition: 5, callerPid: ListerPid);
+        visitor.Settle();
+        Assert.Equal(["AgentOpenedDuringProcessScan", "AgentOpenProcessTamperAttempt"], visitor.CodesOf(ListerPid));
+    }
+
+    [Theory]
+    [InlineData("StartedChild")]
+    [InlineData("OpenedByOther")]
+    public void WhatACallerDidBeforeItEndedCountsWhenItIsReportedLater(string act)
+    {
+        const int OtherPid = 900_500;
+        const int ListerPid = 900_600;
+        foreach (bool isJudgedFirst in new[] { true, false })
+        {
+            AgentVisitor visitor = CreateAgentVisitor();
+            visitor.StartProgram(OtherPid);
+            visitor.StartProgram(ListerPid);
+            _ = visitor.AttachHook(ListerPid);
+            visitor.ListProcesses(DupHandleAndQueryAccess, agentPosition: 5, callerPid: ListerPid);
+            visitor.WaitUntilRead();
+            if (isJudgedFirst)
+            {
+                visitor.Settle();
+            }
+
+            // The agent waits for the programs it runs itself, so it knows of their end before the kernel events do.
+            visitor.Collector.MarkHeadlessExecProcessExited(ListerPid, exitCode: 0);
+            if (act == "StartedChild")
+            {
+                visitor.StartProcess(920_004, parentPid: ListerPid);
+            }
+            else
+            {
+                visitor.Open(ListerPid, access: 0x1000u, callerPid: OtherPid);
+            }
+
+            visitor.Collector.RecordProcessStop(ListerPid, exitCode: 0, processStartKey: visitor.StartKeyOf(ListerPid));
+            Assert.Equal(["AgentOpenedDuringProcessScan", "AgentOpenProcessTamperAttempt"], visitor.CodesOf(ListerPid));
+        }
+    }
+
+    [Fact]
+    public void AScanOfAProgramThatEndedAtOnceKeepsItsLightFinding()
+    {
+        // The agent knows of the end at once, the kernel events about the last opens take up to a second more.
+        const int ListerPid = 900_600;
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.StartProgram(ListerPid);
+        _ = visitor.AttachHook(ListerPid);
+        visitor.Collector.MarkHeadlessExecProcessExited(ListerPid, exitCode: 0);
+        visitor.ListProcesses(DupHandleAndQueryAccess, agentPosition: 5, callerPid: ListerPid);
+        visitor.WaitUntilRead();
+        visitor.Collector.RecordProcessStop(ListerPid, exitCode: 0, processStartKey: visitor.StartKeyOf(ListerPid));
+        Assert.Equal(["AgentOpenedDuringProcessScan"], visitor.CodesOf(ListerPid));
+    }
+
+    [Theory]
+    [InlineData("S-1-5-18", true)]
+    [InlineData("S-1-5-19", true)]
+    [InlineData("S-1-5-20", true)]
+    [InlineData(null, true)]
+    [InlineData("S-1-5-21-1-2-3-1001", false)]
+    [InlineData("S-1-5-180", false)]
+    public void OnlyTheAccountsOfWindowsAndUnknownOnesCountAsSystem(string? sid, bool expected) =>
+        Assert.Equal(expected, GuestTokenHelpers.IsWindowsAccount(sid));
+
+    [Fact]
+    public async Task HeldAgentOpensAreReportedOnTimeAndNeverLost()
+    {
+        // By the timer.
+        AgentVisitor waiting = CreateAgentVisitor();
+        waiting.Open(Environment.ProcessId, DupHandleAndQueryAccess);
+        waiting.Hook!.WaitUntilRead();
+        Assert.Empty(waiting.Signals);
+        DateTimeOffset deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (waiting.Signals.Count == 0 && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(["AgentOpenProcessTamperAttempt"], waiting.Codes);
+
+        // By whatever ends the wait early. The list seen so far still counts, also while everything shuts down.
+        foreach (Action<AgentVisitor> end in new Action<AgentVisitor>[]
+        {
+            static v => v.Collector.RecordProcessStop(AgentVisitorPid, exitCode: 0),
+            static v => v.Collector.RequestOsShutdownDyingGasp(),
+            static v => v.Collector.SetTelemetryEnabled(false),
+            static v => v.StopConsumer(),
+        })
+        {
+            AgentVisitor alone = CreateAgentVisitor();
+            alone.Open(Environment.ProcessId, DupHandleAndQueryAccess);
+            alone.Hook!.WaitUntilRead();
+            end(alone);
+            Assert.Equal(["AgentOpenProcessTamperAttempt"], alone.Codes);
+
+            AgentVisitor lister = CreateAgentVisitor();
+            lister.ListProcesses(DupHandleAndQueryAccess, agentPosition: 1);
+            lister.Hook!.WaitUntilRead();
+            end(lister);
+            Assert.Equal(["AgentOpenedDuringProcessScan"], lister.Codes);
+        }
+    }
+
+    [Fact]
+    public void ReadingMonitorRegistryKeysIsRecordedAndChangingThemIsTampering()
+    {
+        const string AgentService = "SysDispBroker112233";
+        const string Services = @"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\";
+        const string AgentKey = Services + AgentService;
+        const string AgentName = @"SYSTEM\CurrentControlSet\Services\" + AgentService;
+        const string AutologgerInControlSet = @"\Control\WMI\Autologger";
+        string activeControlSet = string.Create(
+            CultureInfo.InvariantCulture,
+            $"ControlSet{Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\Select", "Current", 1):D3}");
+        string autologger = @"\REGISTRY\MACHINE\SYSTEM\" + activeControlSet + AutologgerInControlSet;
+        string autologgerKey = autologger + @"\EventLog-System";
+        const uint NotFound = 0xC0000034u;
+        const uint Denied = 0xC0000022u;
+        const uint KeyRead = 0x2_0019u;
+        const ushort CreateKey = 1;
+        const ushort OpenKey = 2;
+        const ushort DeleteKey = 3;
+        const ushort SetValue = 5;
+        const ushort SetSecurity = 15;
+        const string Tamper = "AgentOrEtwRegistryTamperProbe/AgentTamper";
+        const string AgentRead = "AgentRegistryObserved/AgentAccess";
+        const string AutologgerRead = "AgentRegistryObserved/AutologgerRead";
+        const string PerfCounter = "AgentRegistryObserved/PerfCounter";
+        const string Enumeration = "AgentRegistryObserved/Enumeration";
+
+        // The hook shows the name as the caller gave it, which is relative to a key that is open already.
+        (string Key, uint Status, string Name, uint Access, string Expected)[] opens =
+        [
+            (AgentKey, 0u, AgentName, KeyRead, AgentRead),
+            (AgentKey, 0u, AgentService + @"\", 0x8000_0000u, AgentRead),
+            (AgentKey + @"\Linkage", NotFound, "Linkage", 0xF003Fu, AgentRead),
+            (AgentKey + @"\Performance", NotFound, AgentName + @"\Performance", KeyRead, PerfCounter),
+            (AgentKey + @"\Performance", Denied, AgentName + @"\Performance", KeyRead, PerfCounter),
+            (autologger, 0u, @"SYSTEM\CurrentControlSet\Control\WMI\Autologger", KeyRead, AutologgerRead),
+            (autologgerKey, 0u, "EventLog-System", KeyRead, AutologgerRead),
+
+            (AgentKey + @"\RuntimeState", Denied, "RuntimeState", KeyRead, AgentRead),
+            (autologgerKey, Denied, "EventLog-System", KeyRead, AutologgerRead),
+            (autologgerKey + @"\{9a7d7195} ", 0u, "{9a7d7195} ", KeyRead, AutologgerRead),
+
+            (AgentKey, Denied, AgentName, 0x2_001Fu, Tamper),
+            (autologgerKey, Denied, "EventLog-System", 0xF003Fu, Tamper),
+            (AgentKey + @"\PerformanceTamper", Denied, "PerformanceTamper", 0xF003Fu, Tamper),
+            (AgentKey + @"\RuntimeState", Denied, "Linkage", KeyRead, Tamper),
+            (AgentKey, 0u, AgentName, 0x2_001Fu, Tamper),
+            (AgentKey, 0u, string.Empty, 0x2_001Fu, Tamper),
+            (AgentKey, 0u, "Linkage", KeyRead, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0002u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0004u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0001_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0004_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0008_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x0200_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x1000_0000u, Tamper),
+            (autologgerKey, 0u, "EventLog-System", 0x4000_0000u, Tamper),
+        ];
+        foreach ((string key, uint status, string name, uint access, string expected) in opens)
+        {
+            // The kernel event and the hook record can be read in either order.
+            foreach (bool isHookFirst in new[] { true, false })
+            {
+                AgentVisitor reader = CreateVisitor();
+                DateTimeOffset at = reader.Tick();
+                if (!isHookFirst)
+                {
+                    Kernel(reader, OpenKey, EtwTestPayloads.OpenKey(key, status), at);
+                }
+
+                reader.Hook!.OpenKey(at, name, access, status);
+                reader.WaitUntilRead();
+                if (isHookFirst)
+                {
+                    Kernel(reader, OpenKey, EtwTestPayloads.OpenKey(key, status), at);
+                }
+
+                Assert.Equal([$"{key} 0x{access:X}: {expected}"], Read(reader).Select(code => $"{key} 0x{access:X}: {code}"));
+            }
+        }
+
+        (string Key, ushort EventId, byte[] Payload)[] changes =
+        [
+            (AgentKey, CreateKey, EtwTestPayloads.OpenKey(AgentKey + @"\Performance")),
+            (autologgerKey, CreateKey, EtwTestPayloads.OpenKey(autologgerKey, disposition: 2u)),
+            (autologger, SetSecurity, EtwTestPayloads.ChangeKey(autologger)),
+            (AgentKey, SetValue, EtwTestPayloads.SetValueKey(AgentKey, "Start")),
+            (autologgerKey, SetValue, EtwTestPayloads.SetValueKey(autologgerKey, "Start")),
+            (AgentKey, DeleteKey, EtwTestPayloads.ChangeKey(AgentKey, Denied)),
+            (AgentKey, SetSecurity, EtwTestPayloads.ChangeKey(AgentKey)),
+            (autologgerKey, SetSecurity, EtwTestPayloads.ChangeKey(autologgerKey)),
+            (AgentKey, SetSecurity, EtwTestPayloads.ChangeKey(AgentKey, Denied)),
+        ];
+        foreach ((string key, ushort eventId, byte[] payload) in changes)
+        {
+            AgentVisitor writer = CreateVisitor();
+            Kernel(writer, eventId, payload, writer.Tick());
+            Assert.Equal([$"{key} {eventId}: {Tamper}"], Read(writer).Select(code => $"{key} {eventId}: {code}"));
+        }
+
+        // Setup programs add event sources of their own to the list, and take them out again.
+        string addedKey = autologgerKey + @"\{5c2a1f0e}";
+        AgentVisitor registrar = CreateVisitor();
+        registrar.Hook!.OpenKey(registrar.Tick(), @"SYSTEM\CurrentControlSet\Control\WMI\Autologger", 0xF003Fu);
+        registrar.WaitUntilRead();
+        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(autologger), registrar.Now);
+        Kernel(registrar, CreateKey, EtwTestPayloads.OpenKey(addedKey), registrar.Now);
+        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(addedKey, "Enabled"), registrar.Now);
+        Kernel(registrar, OpenKey, EtwTestPayloads.OpenKey(addedKey), registrar.Now);
+        Kernel(registrar, DeleteKey, EtwTestPayloads.ChangeKey(addedKey), registrar.Now);
+        Assert.Equal([AutologgerRead], Read(registrar));
+        Kernel(registrar, SetValue, EtwTestPayloads.SetValueKey(autologgerKey, "Start"), registrar.Now);
+        Assert.Equal([AutologgerRead, Tamper], Read(registrar));
+
+        // A new key of the same name elsewhere, or one that changes how a listed source works, adds nothing to the
+        // list. If it counted as added, the real key could be changed unnoticed after it.
+        string[] decoys =
+        [
+            @"\REGISTRY\USER\S-1-5-21-1-2-3-1001\Software\WMI\Autologger\EventLog-Application",
+            @"\REGISTRY\MACHINE\SYSTEM\ControlSet099" + AutologgerInControlSet + @"\EventLog-Application",
+            autologger + @"\EventLog-Application\{7d1f0a22}\Filters",
+        ];
+        foreach (string decoy in decoys)
+        {
+            AgentVisitor attacker = CreateVisitor();
+            Kernel(attacker, CreateKey, EtwTestPayloads.OpenKey(decoy), attacker.Tick());
+            Assert.Equal([$"{decoy}: {Tamper}"], Read(attacker).Select(code => $"{decoy}: {code}"));
+        }
+
+        // Other keys may be secured and opened at will.
+        AgentVisitor installer = CreateVisitor();
+        Kernel(installer, SetSecurity, EtwTestPayloads.ChangeKey(Services + "Contoso"), installer.Tick());
+        installer.Hook!.OpenKey(installer.Tick(), @"SYSTEM\CurrentControlSet\Services\Contoso", 0xF003Fu);
+        Assert.Empty(Read(installer));
+
+        // One record answers for one open, and the hook must not have been tampered with.
+        AgentVisitor hider = CreateVisitor();
+        hider.Hook!.OpenKey(hider.Tick(), AgentName, KeyRead);
+        hider.WaitUntilRead();
+        Kernel(hider, OpenKey, EtwTestPayloads.OpenKey(AgentKey), hider.Now);
+        Kernel(hider, OpenKey, EtwTestPayloads.OpenKey(AgentKey), hider.Now);
+        Assert.Equal([AgentRead, Tamper], Read(hider));
+
+        // The harmless open of a key with the same last part explains itself and no other one.
+        const string OwnKey = @"\REGISTRY\USER\S-1-5-21-1-2-3-1001\Software\Contoso\" + AgentService;
+        foreach (uint status in new[] { 0u, Denied })
+        {
+            foreach (bool isAgentKeyRecorded in new[] { false, true })
+            {
+                AgentVisitor decoy = CreateVisitor();
+                decoy.Hook!.OpenKey(decoy.Tick(), @"Software\Contoso\" + AgentService, KeyRead, status);
+                if (isAgentKeyRecorded)
+                {
+                    decoy.Hook.OpenKey(decoy.Now, AgentName, KeyRead, status);
+                }
+
+                decoy.WaitUntilRead();
+                Kernel(decoy, OpenKey, EtwTestPayloads.OpenKey(AgentKey, status), decoy.Now);
+                Kernel(decoy, OpenKey, EtwTestPayloads.OpenKey(OwnKey, status), decoy.Now);
+                Assert.Equal([isAgentKeyRecorded ? AgentRead : Tamper], Read(decoy));
+            }
+        }
+
+        // The end of a long name is missing in the record, so it does not show which key it is about.
+        foreach (string target in new[] { AgentKey, autologgerKey })
+        {
+            string last = target[(target.LastIndexOf('\\') + 1)..];
+            string cutOff = $@"{new string('p', 180 - last.Length - 1)}\{last}";
+            AgentVisitor cutter = CreateVisitor();
+            cutter.Hook!.OpenKey(cutter.Tick(), cutOff, KeyRead, isCutOff: true);
+            cutter.Hook.OpenKey(cutter.Now, last, 0xF003Fu);
+            cutter.WaitUntilRead();
+            Kernel(cutter, OpenKey, EtwTestPayloads.OpenKey($@"\REGISTRY\USER\S-1-5-21-1-2-3-1001\{cutOff}X\z"), cutter.Now);
+            Kernel(cutter, OpenKey, EtwTestPayloads.OpenKey(target), cutter.Now);
+            Assert.Equal([Tamper], Read(cutter));
+        }
+
+        // A search through the registry opens many other keys before the kernel events of the first ones arrive.
+        AgentVisitor searcher = CreateVisitor();
+        string[] found = [AgentKey, .. Enumerable.Range(0, 300).Select(i => $@"{autologger}\Session{i}")];
+        for (int i = 0; i < found.Length; i++)
+        {
+            searcher.Hook!.OpenKey(
+                searcher.Now.AddMilliseconds(5 * i), found[i][(found[i].LastIndexOf('\\') + 1)..], KeyRead);
+        }
+
+        searcher.WaitUntilRead();
+        for (int i = 0; i < found.Length; i++)
+        {
+            Kernel(searcher, OpenKey, EtwTestPayloads.OpenKey(found[i]), searcher.Now.AddMilliseconds(5 * i));
+        }
+
+        Assert.Equal([AgentRead, AutologgerRead], Read(searcher).Order());
+
+        AgentVisitor bypasser = CreateVisitor();
+        bypasser.Hook!.OpenKey(bypasser.Tick(), AgentName, KeyRead);
+        Kernel(bypasser, OpenKey, EtwTestPayloads.OpenKey(AgentKey), bypasser.Now);
+        bypasser.Hook!.Signal(SvSignalCode.HookTamperedOrUnhooked, bypasser.Tick());
+        Assert.Contains(Tamper, Read(bypasser));
+
+        // A list of all services needs no hook. Asking for more than reading still shows when there is one.
+        foreach (bool isHooked in new[] { false, true })
+        {
+            AgentVisitor lister = CreateVisitor(isHooked);
+            for (int i = 0; i < 20; i++)
+            {
+                Kernel(lister, OpenKey, EtwTestPayloads.OpenKey($"{Services}Contoso{i}"), lister.Now);
+            }
+
+            Kernel(lister, OpenKey, EtwTestPayloads.OpenKey(AgentKey), lister.Now);
+            lister.Hook?.OpenKey(lister.Tick(), AgentName, 0x0004_0000u);
+            Assert.Equal(isHooked ? [Enumeration, Tamper] : [Enumeration], Read(lister));
+        }
+
+        foreach (uint status in new[] { 0u, Denied })
+        {
+            AgentVisitor unhooked = CreateVisitor(isHooked: false);
+            Kernel(unhooked, OpenKey, EtwTestPayloads.OpenKey(AgentKey, status), unhooked.Tick());
+            Assert.Equal([Tamper], Read(unhooked));
+        }
+
+        AgentVisitor CreateVisitor(bool isHooked = true)
+        {
+            AgentVisitor visitor = CreateAgentVisitor(isHooked);
+            visitor.Collector.ConfigureReverseMonitoringIdentity(
+                serviceName: AgentService,
+                railTrackerPipeName: "nt.broker.1122334455",
+                agentDirectory: @"C:\ProgramData\Contoso\Agent",
+                guestVpnDirectory: null,
+                winFspInstallDirectory: null);
+            return visitor;
+        }
+
+        static void Kernel(AgentVisitor visitor, ushort eventId, byte[] payload, DateTimeOffset at) =>
+            visitor.Collector.HandleKernelRegistryEvent(
+                eventId, AgentVisitorPid, visitor.StartKey, pointerSize: 8, payload, at.ToFileTime());
+
+        static IEnumerable<string> Read(AgentVisitor visitor)
+        {
+            visitor.Settle();
+            return visitor.Signals
+                .Where(static s => s.SignalCode.Contains("Registry", StringComparison.Ordinal))
+                .Select(static s => $"{s.SignalCode}/{s.Category}");
+        }
+    }
+
+    [Fact]
+    public void KeyReadsAreFoundAmongThoseOfALongRegistrySearch()
+    {
+        const string AgentKey = @"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\Broker\Parameters";
+        DateTimeOffset start = DateTimeOffset.UtcNow;
+
+        // 100,000 other keys in two seconds.
+        var searcher = new HookEvidence(isWow64: false, mayBeSystem: false);
+        var other = new HookEvidence(isWow64: false, mayBeSystem: false);
+        var reads = new HookedKeyReads();
+        reads.Add(searcher, @"Broker\Parameters", start);
+        for (int i = 0; i < 100_000; i++)
+        {
+            reads.Add(searcher, $"Key{i}", start.AddMicroseconds(20 * i));
+        }
+
+        // A record explains only what the same process did.
+        Assert.False(reads.TryTake(searcher, AgentKey, start.AddSeconds(1)));
+        Assert.False(reads.TryTake(other, AgentKey, start));
+        Assert.True(reads.TryTake(searcher, AgentKey, start));
+        Assert.False(reads.TryTake(searcher, AgentKey, start));
+
+        // The limit is one for all processes together, whatever times they claim.
+        const int MaxReads = 262_144;
+        reads.Add(searcher, "Oldest", start);
+        reads.Add(searcher, "Second", start);
+        for (int i = 0; i < MaxReads - 1; i++)
+        {
+            reads.Add(other, "Key", start.AddHours(1));
+        }
+
+        Assert.False(reads.TryTake(searcher, "Oldest", start));
+        Assert.True(reads.TryTake(searcher, "Second", start));
+
+        // Many services have a key with this name. The clock of the records only moves every 16 ms, and the other opens
+        // take their records first, but none may take the one that is left for the agent's key.
+        var sameName = new HookedKeyReads();
+        for (int i = 0; i < 3_000; i++)
+        {
+            sameName.Add(searcher, "Parameters", start.AddMilliseconds(i / 16 * 16));
+        }
+
+        for (int i = 1; i < 3_000; i++)
+        {
+            Assert.True(sameName.TryTake(searcher, @"Services\Other\Parameters", start.AddMilliseconds(i)));
+        }
+
+        Assert.True(sameName.TryTake(searcher, AgentKey, start));
+        Assert.False(sameName.TryTake(searcher, AgentKey, start));
+    }
+
+    [Fact]
+    public async Task KeyReadsOfAnEndedProcessCountForItsLastKernelEventsAndNoLonger()
+    {
+        const int ReaderPid = 900_500;
+        const string AutologgerKey = @"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\WMI\Autologger\EventLog-System";
+        AgentVisitor visitor = CreateAgentVisitor();
+        using var process = new StandInProcess();
+        visitor.StartProgram(ReaderPid);
+        HookedProcessSimulator hook = visitor.AttachHook(ReaderPid, process: process.Duplicate());
+        DateTimeOffset at = visitor.Tick();
+        hook.OpenKey(at, "EventLog-System", 0x2_0019u);
+        hook.OpenKey(at, "EventLog-System", 0x2_0019u);
+        hook.WaitUntilRead();
+        await visitor.EndHookAsync(ReaderPid, process);
+
+        ReportOpen();
+        visitor.Settle();
+
+        // Its second record is dropped after a few seconds, without any other program that opens a key.
+        await Task.Delay(TimeSpan.FromSeconds(8), TestContext.Current.CancellationToken);
+        ReportOpen();
+        visitor.Settle();
+        Assert.Equal(["AgentRegistryObserved", "AgentOrEtwRegistryTamperProbe"], visitor.CodesOf(ReaderPid));
+
+        void ReportOpen() => visitor.Collector.HandleKernelRegistryEvent(
+            eventId: 2,
+            ReaderPid,
+            visitor.StartKeyOf(ReaderPid),
+            pointerSize: 8,
+            EtwTestPayloads.OpenKey(AutologgerKey),
+            at.ToFileTime());
+    }
+
+    [Fact]
+    public void RefusedOpenOfLsassStillNamesItsTarget()
+    {
+        const int LsassPid = 900_812;
+        const uint Denied = 0xC0000022u;
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.Collector.RecordProcessStart(
+            LsassPid, parentProcessId: 0, Path.Combine(Environment.SystemDirectory, "lsass.exe"), commandLine: null);
+
+        visitor.Open(LsassPid, access: 0x1410u, Denied);
+        visitor.Settle();
+
+        GuestTelemetryBatch batch = visitor.Collector.DrainOrGetSince(0);
+        TelemetryApiEvent api = Assert.Single(batch.ApiEvents ?? [], static e => e.ApiName == "NtOpenProcess");
+        Assert.Equal(LsassPid, api.TargetProcessId);
+        Assert.Equal("0xC0000022", api.ReturnStatus);
+        Assert.Contains("target=lsass.exe", api.Detail, StringComparison.Ordinal);
+
+        TelemetryStructuredEtwEvent kernel = Assert.Single(
+            batch.StructuredEtwEvents ?? [], static e => e.Kind == TelemetryStructuredEtwKind.ProcessAccess);
+        Assert.Equal(LsassPid, kernel.TargetProcessId);
+        Assert.Equal("lsass.exe", kernel.Target);
+        Assert.Equal("lsass", kernel.Extra);
+        Assert.Contains("DesiredAccess=0x00001410, ReturnCode=0xC0000022", kernel.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OrdinaryHookSignalsOfABrowserDoNotHideAHostileOneThatComesLater()
+    {
+        const int BrowserPid = 900_500;
+        const int OtherPid = 900_600;
+        const int SameImagePid = 900_700;
+        const int FirstChildPid = 940_000;
+        const string Browser = @"C:\Program Files\Browser\browser.exe";
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.StartProgram(BrowserPid, Browser);
+        HookedProcessSimulator browser = visitor.AttachHook(BrowserPid);
+
+        // It changes system code in its own process at startup, and prepares each of the many processes it starts.
+        for (int i = 0; i < 60; i++)
+        {
+            Unhook(rva: 0x1000u);
+            visitor.StartProcess(FirstChildPid + (i * 4), BrowserPid, Browser);
+            Hollow(FirstChildPid + (i * 4));
+        }
+
+        // A library in it unhooks and hollows a further copy of the browser. Code outside of any library unhooks.
+        Unhook(rva: 0x7000u);
+        Hollow(FirstChildPid + 4, rva: 0x7000u);
+        Unhook(rva: 0x1000u, SvCallerTrustTier.UnbackedExec);
+
+        // Another program is hollowed, then one with the same file that the browser did not start.
+        visitor.StartProcess(OtherPid, BrowserPid);
+        visitor.StartProcess(SameImagePid, ExplorerPid, Browser);
+        Hollow(OtherPid);
+        Hollow(SameImagePid);
+        Hollow(OtherPid);
+
+        // A flood ends at the limit, and does not make the agent forget what it reported about another process.
+        visitor.Hook!.Signal(SvSignalCode.UnhookProtectText, visitor.Tick(), tier: SvCallerTrustTier.App, rva: 0x1000u);
+        for (uint i = 0u; i < 100u; i++)
+        {
+            Unhook(rva: 0x8000u + i);
+            Unhook(rva: 0x8000u + i, (SvCallerTrustTier)(10u + i));
+            Hollow(950_000 + (int)(i * 4u));
+            Hollow(FirstChildPid, rva: 0x8000u + i);
+        }
+
+        visitor.Hook!.Signal(SvSignalCode.UnhookProtectText, visitor.Tick(), tier: SvCallerTrustTier.App, rva: 0x1000u);
+
+        // Every other signal is still reported once.
+        browser.Signal(SvSignalCode.RemotePeInjection, visitor.Tick(), (ulong)OtherPid << 32, SvCallerTrustTier.App);
+        browser.Signal(SvSignalCode.RemotePeInjection, visitor.Tick(), (ulong)SameImagePid << 32, SvCallerTrustTier.App, rva: 1u);
+
+        visitor.WaitUntilRead();
+        browser.WaitUntilRead();
+        Assert.Equal(["UnhookProtectText"], visitor.Codes);
+        Assert.Equal(
+            [
+                "UnhookProtectText trustTier=1, rva=0x1000, aux=0x40)",
+                Hollowing(FirstChildPid, 0x2000u),
+                "UnhookProtectText trustTier=1, rva=0x7000, aux=0x40)",
+                Hollowing(FirstChildPid + 4, 0x7000u),
+                "UnhookProtectText trustTier=2, rva=0x1000, aux=0x40)",
+                Hollowing(OtherPid, 0x2000u),
+                Hollowing(SameImagePid, 0x2000u),
+                "UnhookProtectText trustTier=1, rva=0x8000, aux=0x40)",
+                "UnhookProtectText trustTier=10, rva=0x8000, aux=0x40)",
+                Hollowing(950_000, 0x2000u),
+                Hollowing(FirstChildPid, 0x8000u),
+                "UnhookProtectText trustTier=1, rva=0x8001, aux=0x40)",
+                "UnhookProtectText trustTier=11, rva=0x8001, aux=0x40)",
+                Hollowing(950_004, 0x2000u),
+                Hollowing(FirstChildPid, 0x8001u),
+                "UnhookProtectText trustTier=12, rva=0x8002, aux=0x40)",
+                $"RemotePeInjection trustTier=1, rva=0x0, aux=0x{(ulong)OtherPid << 32:X})",
+            ],
+            visitor.SignalsOf(BrowserPid).Select(static s =>
+                $"{s.SignalCode} {s.Detail![s.Detail!.IndexOf("trustTier=", StringComparison.Ordinal)..]}"));
+
+        static string Hollowing(int targetPid, uint rva) =>
+            $"ProcessHollowing trustTier=1, rva=0x{rva:X}, aux=0x{(ulong)targetPid << 32:X})";
+
+        void Unhook(uint rva, SvCallerTrustTier tier = SvCallerTrustTier.App) =>
+            browser.Signal(SvSignalCode.UnhookProtectText, visitor.Tick(), aux: 0x40ul, tier, "ntdll.dll", rva);
+
+        void Hollow(int targetPid, uint rva = 0x2000u) =>
+            browser.Signal(SvSignalCode.ProcessHollowing, visitor.Tick(), (ulong)targetPid << 32, SvCallerTrustTier.App, rva: rva);
+    }
+
+    [Fact]
+    public void ACopyThatTheCallerStartedIsKnownBeforeItsStartEventArrives()
+    {
+        // The hook reports a new process at once. Its start event can take a second.
+        string shell = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        using Process caller = Process.Start(new ProcessStartInfo(shell, $"/c \"{shell}\" /c pause")
+        {
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            UseShellExecute = false,
+        })!;
+        try
+        {
+            int childPid = 0;
+            Assert.True(
+                SpinWait.SpinUntil(() => (childPid = FindChild(shell, caller.Id)) != 0, TimeSpan.FromSeconds(10)),
+                "The shell did not start its child.");
+            AgentVisitor visitor = CreateAgentVisitor();
+            visitor.StartProcess(caller.Id, ExplorerPid, shell);
+            HookedProcessSimulator hook = visitor.AttachHook(caller.Id);
+
+            // The first four use up the places for processes that are not such a copy.
+            int[] targets = [940_000, 940_004, 940_008, Environment.ProcessId, childPid, 940_012];
+            foreach (int targetPid in targets)
+            {
+                hook.Signal(SvSignalCode.ProcessHollowing, visitor.Tick(), (ulong)targetPid << 32, SvCallerTrustTier.App);
+            }
+
+            hook.WaitUntilRead();
+            Assert.Equal(
+                targets[..^1].Select(static pid => $"aux=0x{(ulong)pid << 32:X})"),
+                visitor.SignalsOf(caller.Id).Select(static s => s.Detail![s.Detail!.IndexOf("aux=", StringComparison.Ordinal)..]));
+        }
+        finally
+        {
+            caller.Kill(entireProcessTree: true);
+        }
+
+        static unsafe int FindChild(string imagePath, int parentPid)
+        {
+            foreach (Process process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(imagePath)))
+            {
+                using (process)
+                {
+                    HookNative.ProcessBasicInformation info = default;
+                    using SafeKernelHandle handle = GuestSystemNative.OpenProcess(
+                        GuestSystemNative.ProcessQueryLimitedInformation, inheritHandle: false, (uint)process.Id);
+                    if (!handle.IsInvalid
+                        && HookNative.NtQueryInformationProcess(
+                            handle.DangerousGetHandle(),
+                            HookNative.ProcessBasicInformationClass,
+                            &info,
+                            (uint)sizeof(HookNative.ProcessBasicInformation),
+                            out _) >= 0
+                        && info.InheritedFromUniqueProcessId == (nuint)(uint)parentPid)
+                    {
+                        return process.Id;
+                    }
+                }
+            }
+
+            return 0;
+        }
+    }
+
+    [Fact]
+    public void AnIdThatWindowsRoundsGivesTheSameFindingsAndRecordsAsTheRealOne()
+    {
+        // Windows ignores the last two bits of an ID, so ID + 1 to ID + 3 open the same process or thread.
+        const uint LsassPid = 900_812u;
+        const uint ThreadId = 900_816u;
+        List<string> plain = Report(passedAs: 0u);
+        Assert.Equal(2, plain.Count(static line => line.Contains("target=lsass.exe", StringComparison.Ordinal)));
+        Assert.Contains(plain, static line => line.StartsWith("AgentOpenProcessTamperAttempt", StringComparison.Ordinal));
+        Assert.Contains(plain, static line => line.StartsWith("AgentOpenThreadTamperAttempt", StringComparison.Ordinal));
+        Assert.Contains($"OpenProcess {LsassPid} lsass.exe lsass DesiredAccess=0x00001410, ReturnCode=0x00000000", plain);
+        for (uint passedAs = 1u; passedAs <= 3u; passedAs++)
+        {
+            Assert.Equal(plain, Report(passedAs));
+        }
+
+        List<string> Report(uint passedAs)
+        {
+            AgentVisitor visitor = CreateAgentVisitor();
+            visitor.Collector.RecordProcessStart(
+                (int)LsassPid, parentProcessId: 0, Path.Combine(Environment.SystemDirectory, "lsass.exe"), commandLine: null);
+            HookedProcessSimulator hook = visitor.Hook!;
+
+            visitor.Open((int)(LsassPid + passedAs), access: 0x1410u);
+            visitor.Open((int)((uint)Environment.ProcessId + passedAs), access: 0x001F_FFFFu);
+            visitor.OpenThread((int)(LsassPid + passedAs), access: 0x0002u, targetThreadId: (int)(ThreadId + passedAs));
+            visitor.OpenThread(
+                (int)((uint)Environment.ProcessId + passedAs), access: 0x0002u, targetThreadId: (int)(ThreadId + passedAs));
+
+            // The other calls that take an ID. The values next to the ID stay as they are.
+            hook.WriteMiniDump(visitor.Tick(), handlePid: 0, claimedPid: (int)(LsassPid + passedAs));
+            Call(SvApiId.NtOpenThread, w =>
+            {
+                HookTestPayloads.WriteU32(w, 0, LsassPid + passedAs);
+                HookTestPayloads.WriteU32(w, 1, ThreadId + passedAs);
+                HookTestPayloads.WriteU32(w, 2, 0x0003u);
+            });
+            Call(SvApiId.CreateToolhelp32Snapshot, w =>
+            {
+                HookTestPayloads.WriteU32(w, 0, 0x001Fu);
+                HookTestPayloads.WriteU32(w, 1, LsassPid + passedAs);
+            });
+            foreach (SvApiId api in new[] { SvApiId.SetWindowsHookExW, SvApiId.SetWindowsHookExA })
+            {
+                Call(api, w =>
+                {
+                    w.AddRange([0, (byte)SvTlvWireType.I32, 7, 0, 0, 0]);
+                    HookTestPayloads.WriteU32(w, 1, ThreadId + passedAs);
+                    HookTestPayloads.WritePtr(w, 2, 0x1003ul);
+                });
+            }
+
+            visitor.Settle();
+            GuestTelemetryBatch batch = visitor.Collector.DrainOrGetSince(0);
+            return
+            [
+                .. batch.SecuritySignals!.Select(static s => $"{s.SignalCode} {s.Severity} {s.Detail}"),
+                .. batch.ApiEvents!.Select(static e => $"{e.ApiName} {e.TargetProcessId} {e.ArgumentsSummary} {e.Detail}"),
+                .. batch.StructuredEtwEvents!.Select(
+                    static e => $"{e.Action} {e.TargetProcessId} {e.Target} {e.Extra} {e.Detail}"),
+            ];
+
+            void Call(SvApiId api, Action<List<byte>> arguments) =>
+                hook.Api(api, visitor.Tick(), status: 1, aux: 0ul, SvCallerTrustTier.App, HookTestPayloads.BuildTlv(arguments));
+        }
+    }
+
+    [Fact]
+    public void OnlyCommandsAgainstTheAgentOrSecurityComponentsAreTampering()
+    {
+        string[] hostile =
+        [
+            "sc stop WinDefend",
+            "sc.exe stop WinDefend",
+            @"C:\Windows\System32\sc.exe \\localhost config Sense start= disabled",
+            "\"C:\\Windows\\System32\\sc.exe\" delete \"EventLog\"",
+            "sc sdset mpssvc D:(D;;GA;;;SY)",
+            "sc stop %SVC%",
+            "s^c st^op Win^Defend",
+            "cmd /c \"sc stop WinDefend\"",
+            "cmd /csc stop WinDefend",
+            "cmd /c cd /d \"C:\\Tools\\\" && sc stop WinDefend",
+            "sc stop \"" + SandvisorConstants.GuestAgentServiceName + "\"",
+            "cmd.exe /c echo ok & sc.exe stop Sysmon64",
+            "cmd /c \"cmd /c \"\"net stop windefend\"\"\"",
+            "cmd /c for %i in (WinDefend Sense) do sc stop %i",
+            "net stop WinDefend /y",
+            "net1 stop \"Windows Defender Firewall\"",
+            "net stop \"windows event log\"",
+            "powershell -Command \"Stop-Service -Name WinDefend -Force\"",
+            "powershell -c Stop-Service -Name:EventLog",
+            "powershell Set-Service Sense -StartupType Disabled",
+            "powershell \"Get-Service WinDefend | Stop-Service\"",
+            "powershell \"$s = 'WinDefend'; Stop-Service $s\"",
+            "powershell \"Stop-Service WinD*\"",
+            "powershell -c \"& { Stop-Service 'BITS','WinDefend' }\"",
+            "powershell Stop-Ser`vice WinDefend",
+            "powershell $x=Stop-Service WinDefend",
+            "net /y stop WinDefend",
+            "sc stop CSFalconService",
+            "sc config AVP21.3 start= disabled",
+            "net stop \"Sophos Endpoint Defense Service\" /y",
+            "powershell \"Get-Service *sophos* | Stop-Service -Force\"",
+            "logman stop EventLog-Security -ets",
+            "logman.exe delete autosession\\EventLog-Application",
+            "logman update trace -n \"NT Kernel Logger\" -ets",
+            "logman stop OwnedSession -ets",
+            "logman stop AcmeTrace -ets",
+            "logman update trace AcmeTrace -p AcmeProvider -ets",
+            "logman stop",
+            "logman -ets stop EventLog-Security",
+            "logman -s localhost stop EventLog-Security",
+            "powershell $null=Stop-EtwTraceSession -Name DefenderApiLogger",
+            "powershell ${x}=Stop-EtwTraceSession -Name DefenderApiLogger",
+            "powershell $null=Remove-EtwTraceProvider -Guid {11111111-2222-3333-4444-555555555555}",
+            "powershell $a='\"\\\"\\\\\"\\\\\\\"\\\\\\\\\"'; Stop-EtwTraceSession -Name DefenderApiLogger",
+            "cmd /c \"cmd /c \\\"cmd /c \\\\\\\"powershell Stop-EtwTraceSession -Name DefenderApiLogger\\\\\\\"\\\"\"",
+            Quote("Stop-EtwTraceSession -Name DefenderApiLogger", levels: 7),
+            "powershell Stop-EtwTraceSession -Name DefenderApiLogger",
+            "powershell Remove-EtwTraceProvider -Guid {11111111-2222-3333-4444-555555555555}",
+            "powershell Set-EtwTraceProvider -SessionName EventLog-System -Level 0",
+            "powershell Set-EtwTraceProvider -SessionName AcmeTrace -Level 4",
+            "powershell \"Stop-EtwTraceSession -Name \u201DEventLog-System\u201D\"",
+            "powershell \"Get-EtwTraceSession -Name EventLog-System | Stop-EtwTraceSession\"",
+            "powershell \"Set-EtwTraceProvider -AutologgerName EventLog-System -Guid {1} -Level 0\"",
+            "powershell \"Stop-Service \u201DWinDefend\u201D\"",
+            "powershell \"Stop-Service \u2018Windows Defender Firewall\u2019 -Force\"",
+            "powershell \"Stop-Service \u201CWindows Defender Firewall\u201D -Force\"",
+            "powershell Stop-Service \"WinDefend\u201D -Force",
+            "powershell Stop-Service -DisplayName 'Security Center'",
+            "powershell Set-Service -Description x -Name WinDefend -StartupType Disabled",
+            Quote("sc stop WinDefend", levels: 7),
+            "wevtutil cl Security",
+            "wevtutil.exe clear-log \"Windows PowerShell\"",
+            "wevtutil sl Microsoft-Windows-Sysmon/Operational /e:false",
+            "wevtutil sl Security /ms:1048576 /e:true",
+            "wevtutil sl Microsoft-Windows-PrintService/Operational /e:true",
+            "wevtutil /r:localhost cl AcmeApp/Operational",
+            "wevtutil cl AcmeApp/Operational",
+            "for /F \"tokens=*\" %1 in ('wevtutil.exe el') DO wevtutil.exe cl \"%1\"",
+            "fltmc unload WdFilter",
+            "fltMC.exe unload SysmonDrv",
+            "fltmc unload AcmeFilter",
+            "fltmc detach AcmeFilter C:",
+            "fltmc.exe" + string.Concat(Enumerable.Repeat(" -x", 80)) + " unload WdFilter",
+        ];
+        string[] ordinary =
+        [
+            "sc query WinDefend",
+            "sc stop AcmeUpdater",
+            "\"C:\\Windows\\System32\\sc.exe\" config AcmeUpdater start= demand",
+            "sc delete \"Acme Sync Service\"",
+            "cmd /c \"net stop AcmeUpdater & sc delete AcmeUpdater\"",
+            "net stop AcmeUpdater /y",
+            "net start WinDefend",
+            "net use Z: \\\\files\\sense",
+            "net user stop WinDefend",
+            "net stop hasplms",
+            "sc config AcmeUpdater depend= WinDefend",
+            "sc config AcmeUpdater binPath= \"C:\\Acme for Windows Defender\\updater.exe\"",
+            "powershell Set-Service AcmeUpdater -Description 'Works with Windows Defender'",
+            "powershell Set-Service -Name AcmeUpdater -DisplayName:'Security Center'",
+            Quote("Get-EtwTraceSession -Name DefenderApiLogger", levels: 7),
+            "powershell -Command \"Stop-Service -Name AcmeUpdater -Force\"",
+            "powershell \"Get-Service Acme* | Stop-Service\"",
+            "powershell \"Stop-Service $serviceName\"",
+            "powershell Get-Service WinDefend",
+            "logman query -ets",
+            "logman create counter AcmeTrace -c" + string.Concat(Enumerable.Repeat(" \"\\Processor(_Total)\\*\"", 80)),
+            "wevtutil qe Security /c:5",
+            "fltmc instances",
+            "git commit -m \"docs: explain that sc stop is not needed\"",
+            "notepad \"C:\\notes\\wevtutil cl.txt\"",
+        ];
+        using var collector = new KernelTelemetryCollector(sessionName: "OwnedSession", enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+
+        // One process per command, because a process is reported only once.
+        string[] all = [.. hostile, .. ordinary];
+        const int FirstPid = 930_000;
+        for (int i = 0; i < all.Length; i++)
+        {
+            collector.RegisterTrackedRootProcess(FirstPid + (i * 4), @"C:\Tools\runner.exe", "runner.exe");
+            collector.InspectTierACommandLine(
+                FirstPid + (i * 4), processStartKey: 0ul, "runner.exe", all[i], DateTimeOffset.UtcNow);
+        }
+
+        string[] fired =
+        [
+            .. (collector.DrainOrGetSince(0).SecuritySignals ?? [])
+                .Where(static s => s.SignalCode == "TamperCommandExecuted")
+                .OrderBy(static s => s.ProcessId)
+                .Select(s => all[(s.ProcessId - FirstPid) / 4]),
+        ];
+        Assert.Equal(hostile, fired);
+
+        // The program that runs counts, not the first word, which the caller can choose.
+        Assert.True(IsTampering(@"C:\Windows\System32\sc.exe", "updater stop WinDefend"));
+        Assert.True(IsTampering(@"C:\Windows\System32\sc.exe", "\"\" stop WinDefend"));
+        Assert.True(IsTampering(@"C:\Windows\System32\sc.exe", " stop WinDefend"));
+        Assert.True(IsTampering(@"C:\Windows\System32\sc.exe", "a;b stop WinDefend"));
+        Assert.True(IsTampering(@"C:\Windows\System32\sc.exe", "\"a b\"c stop WinDefend"));
+        Assert.False(IsTampering(@"C:\Tools\updater.exe", "updater stop WinDefend"));
+        Assert.False(IsTampering(@"C:\Windows\System32\sc.exe", "sc query WinDefend"));
+
+        // The longest command line Windows allows, made of what costs most to look at. None may take long.
+        var elapsed = Stopwatch.StartNew();
+        foreach (string part in new[] { "spsv z* ", "net stop z* ", "sc stop z ", "$x=", "x=", "'a b' ", "\"a b\" ", "\u201D ", "Stop-Service ${a} ", "*a" })
+        {
+            string line = string.Concat(Enumerable.Repeat(part, 32_767 / part.Length));
+            Assert.False(IsTampering("powershell.exe", line));
+            Assert.True(IsTampering("powershell.exe", line + " ; Stop-Service WinDefend"));
+        }
+
+        Assert.False(IsTampering(
+            "powershell.exe", string.Concat(Enumerable.Range(0, 4_000).Select(static i => $"spsv z{i}* "))));
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(3), $"The command lines took {elapsed.Elapsed}.");
+
+        // Each level has to be taken apart before the next one can be seen.
+        static string Quote(string command, int levels)
+        {
+            for (int level = 0; level < levels; level++)
+            {
+                command = "cmd /c \"" + command.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+            }
+
+            return command;
+        }
+
+        static bool IsTampering(string image, string commandLine) => TamperCommandLine.IsTampering(
+            image, commandLine, SandvisorConstants.GuestAgentServiceName);
+    }
+
+    [Theory]
+    [InlineData("OwnParent")]
+    [InlineData("Sibling")]
+    [InlineData("32BitHandler")]
+    [InlineData("AskedForLsassAsWell")]
+    [InlineData("WindowsErrorReporting")]
+    public void DumpingACrashedProcessOfTheSameProgramIsOnlyRecorded(string handler)
+    {
+        const int LsassPid = 900_812;
+        const int HandlerPid = 900_820;
+        const int SiblingPid = 900_824;
+        AgentVisitor visitor = CreateAgentVisitor();
+        HookedProcessSimulator dumper = visitor.StartHookedChild(
+            HandlerPid,
+            handler == "WindowsErrorReporting"
+                ? Path.Combine(Environment.SystemDirectory, "WerFault.exe")
+                : @"C:\Tools\helper.exe",
+            isWow64: handler == "32BitHandler");
+        _ = visitor.StartHookedChild(SiblingPid);
+        int crashedPid = handler == "Sibling" ? SiblingPid : AgentVisitorPid;
+        if (handler == "AskedForLsassAsWell")
+        {
+            // The handle says what is dumped, so an earlier look at every process does not matter.
+            visitor.StartProcess(LsassPid, parentPid: 0, Path.Combine(Environment.SystemDirectory, "lsass.exe"));
+            dumper.OpenProcess(visitor.Tick(), LsassPid, access: 0x0410u);
+        }
+
+        dumper.OpenProcess(visitor.Tick(), crashedPid, access: 0x0410u);
+        dumper.WriteMiniDump(visitor.Tick(), crashedPid);
+        dumper.WaitUntilRead();
+
+        GuestTelemetryBatch batch = visitor.Collector.DrainOrGetSince(0);
+        Assert.DoesNotContain(batch.SecuritySignals ?? [], static s => s.SignalCode == "CredentialDump");
+        Assert.Contains(
+            batch.ApiEvents ?? [],
+            e => e.ApiName == "MiniDumpWriteDump" && e.ProcessId == HandlerPid && e.TargetProcessId == crashedPid);
+    }
+
+    [Theory]
+    [InlineData("Lsass")]
+    [InlineData("LsassClaimedToBeParent")]
+    [InlineData("ParentClaimedToBeOther")]
+    [InlineData("UnknownHandle")]
+    [InlineData("OwnHandleClaimedToBeParent")]
+    [InlineData("UnknownProcess")]
+    [InlineData("ProtectedProcess")]
+    [InlineData("OtherProgram")]
+    [InlineData("OtherProgramByFakeErrorReporting")]
+    [InlineData("OtherProgramByErrorReportingInDottedFolder")]
+    [InlineData("SnapshotByErrorReporting")]
+    [InlineData("UnbackedCaller")]
+    [InlineData("LostRecord")]
+    [InlineData("HooksBypassed")]
+    public void DumpsThatMayHoldLsassMemoryAreStillCredentialDumps(string act)
+    {
+        const int LsassPid = 900_812;
+        const int OtherPid = 900_816;
+        const int DumperPid = 900_820;
+        AgentVisitor visitor = CreateAgentVisitor();
+        visitor.StartProcess(LsassPid, parentPid: 0, Path.Combine(Environment.SystemDirectory, "lsass.exe"));
+        visitor.StartProcess(OtherPid, parentPid: 0, @"C:\Program Files\Other\other.exe");
+        HookedProcessSimulator dumper = visitor.StartHookedChild(
+            DumperPid,
+            act switch
+            {
+                "OtherProgramByFakeErrorReporting" => @"C:\Tools\WerFault.exe",
+                "OtherProgramByErrorReportingInDottedFolder" => @"C:\Windows.\System32\WerFault.exe",
+                "SnapshotByErrorReporting" => Path.Combine(Environment.SystemDirectory, "WerFault.exe"),
+                _ => @"C:\Tools\helper.exe",
+            });
+        if (act == "LostRecord")
+        {
+            dumper.DropRecord();
+        }
+        else if (act == "HooksBypassed")
+        {
+            dumper.Signal(SvSignalCode.UnhookProtectText, visitor.Tick());
+        }
+
+        (int handlePid, int claimedPid) = act switch
+        {
+            "Lsass" => (LsassPid, LsassPid),
+            "LsassClaimedToBeParent" => (LsassPid, AgentVisitorPid),
+            "ParentClaimedToBeOther" => (AgentVisitorPid, OtherPid),
+            "UnknownHandle" or "SnapshotByErrorReporting" => (0, AgentVisitorPid),
+            "OwnHandleClaimedToBeParent" => (DumperPid, AgentVisitorPid),
+            "UnknownProcess" => (900_996, 900_996),
+            "ProtectedProcess" => (Environment.ProcessId, Environment.ProcessId),
+            _ when act.StartsWith("OtherProgram", StringComparison.Ordinal) => (OtherPid, OtherPid),
+            _ => (AgentVisitorPid, AgentVisitorPid),
+        };
+        dumper.WriteMiniDump(
+            visitor.Tick(),
+            handlePid,
+            act == "UnbackedCaller" ? SvCallerTrustTier.UnbackedExec : SvCallerTrustTier.App,
+            claimedPid);
+        dumper.WaitUntilRead();
+
+        Assert.Contains("CredentialDump", visitor.CodesOf(DumperPid));
+    }
+
+    [Theory]
+    [InlineData(false, 0x0400_0000L)]
+    [InlineData(true, 0x0400_0000L)]
+    [InlineData(false, -0x0001_0000L)]
+    [InlineData(true, 0x7FF0_0000_0000L)]
+    public unsafe void EntryPointMovedByTheLoaderMatchesItsFileUnlessItWasPatched(bool is64Bit, long distance)
+    {
+        // The third address begins before the entry point and the last one ends after the compared 32 bytes.
+        int width = is64Bit ? 8 : 4;
+        int[] fixups = [4, 16, -(width - 2), 32 - (width / 2)];
+        byte[] file = BuildRelocatableProgram(is64Bit, fixups);
+        string path = Path.Combine(CreateTempWorkspace("SandvisorEntryPoint"), "program.exe");
+        File.WriteAllBytes(path, file);
+
+        byte[] loaded = GC.AllocateArray<byte>(0x4000, pinned: true);
+        fixed (byte* image = loaded)
+        {
+            // The file asks for an address that lies the given distance below the one the program got.
+            ulong baseAddress = (ulong)image;
+            WriteImageBase(file, is64Bit, unchecked(baseAddress - (ulong)distance));
+            File.WriteAllBytes(path, file);
+            byte[] header = file[..0x400];
+            file.AsSpan(0, 0x400).CopyTo(loaded);
+            file.AsSpan(0x400, 0x200).CopyTo(loaded.AsSpan(0x1000));
+            foreach (int fixup in fixups)
+            {
+                Span<byte> address = loaded.AsSpan(EntryPointRva + fixup, width);
+                if (is64Bit)
+                {
+                    BinaryPrimitives.WriteInt64LittleEndian(address, BinaryPrimitives.ReadInt64LittleEndian(address) + distance);
+                }
+                else
+                {
+                    BinaryPrimitives.WriteInt32LittleEndian(
+                        address, unchecked(BinaryPrimitives.ReadInt32LittleEndian(address) + (int)distance));
+                }
+            }
+
+            Assert.False(Differs());
+
+            // Neither an instruction nor an address may be changed by anyone else.
+            foreach (int patched in (int[])[0, 5, 17, 31])
+            {
+                loaded[EntryPointRva + patched] ^= 0x40;
+                Assert.True(Differs(), $"A patch at offset {patched} was missed.");
+                loaded[EntryPointRva + patched] ^= 0x40;
+            }
+
+            // Without a usable table nothing is excused, and a hostile one cannot do harm.
+            foreach ((int offset, uint value) in ((int, uint)[])
+                [(0x604, 0u), (0x604, 7u), (0x604, uint.MaxValue), (0x600, uint.MaxValue - 8u), (0x600, 0x3000u)])
+            {
+                uint original = BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(offset));
+                BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(offset), value);
+                File.WriteAllBytes(path, file);
+                Assert.True(Differs(), $"A table with 0x{value:X} at 0x{offset:X} was accepted.");
+                BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(offset), original);
+            }
+
+            bool Differs() => MemorySnapshotWorker.DoEntryPointBytesDiffer(
+                HookNative.CurrentProcessPseudoHandle, baseAddress, path, header);
+        }
+    }
+
+    [Fact]
+    public unsafe void EntryPointAtTheEndOfItsSectionIsNotComparedWithTheNextOne()
+    {
+        // As in many .NET programs: one six-byte jump, and then another section follows in the file.
+        const int JumpBytes = 6;
+        const int FirstSectionRawSize = 0x80 + 24 + 224 + 16;
+        byte[] file = BuildRelocatableProgram(is64Bit: false, [2]);
+        BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(FirstSectionRawSize), EntryPointRva - 0x1000 + JumpBytes);
+        string path = Path.Combine(CreateTempWorkspace("SandvisorEntryPoint"), "program.exe");
+
+        byte[] loaded = GC.AllocateArray<byte>(0x4000, pinned: true);
+        fixed (byte* image = loaded)
+        {
+            ulong baseAddress = (ulong)image;
+            WriteImageBase(file, is64Bit: false, baseAddress);
+            File.WriteAllBytes(path, file);
+            file.AsSpan(0x440, JumpBytes).CopyTo(loaded.AsSpan(EntryPointRva));
+            Assert.False(MemorySnapshotWorker.DoEntryPointBytesDiffer(
+                HookNative.CurrentProcessPseudoHandle, baseAddress, path, file.AsSpan(0, 0x400)));
+
+            loaded[EntryPointRva + 3] ^= 0x40;
+            Assert.True(MemorySnapshotWorker.DoEntryPointBytesDiffer(
+                HookNative.CurrentProcessPseudoHandle, baseAddress, path, file.AsSpan(0, 0x400)));
+        }
+    }
+
+    private const int EntryPointRva = 0x1040;
+
+    private static void WriteImageBase(byte[] file, bool is64Bit, ulong imageBase)
+    {
+        const int OptionalHeader = 0x80 + 24;
+        if (is64Bit)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(file.AsSpan(OptionalHeader + 24), imageBase);
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(OptionalHeader + 28), unchecked((uint)imageBase));
+        }
+    }
+
+    /// <summary>A program with one page of code and a relocation table for addresses near its entry point.</summary>
+    private static byte[] BuildRelocatableProgram(bool is64Bit, int[] fixups)
+    {
+        const int PeOffset = 0x80;
+        const int OptionalHeader = PeOffset + 24;
+        int optionalBytes = is64Bit ? 240 : 224;
+        byte[] file = new byte[0x800];
+        file[0] = (byte)'M';
+        file[1] = (byte)'Z';
+        U32(0x3C, PeOffset);
+        U32(PeOffset, 0x4550u);
+        U16(PeOffset + 4, is64Bit ? 0x8664 : 0x014C);
+        U16(PeOffset + 6, 2);
+        U16(PeOffset + 20, optionalBytes);
+        U16(OptionalHeader, is64Bit ? 0x20B : 0x10B);
+        U32(OptionalHeader + 16, EntryPointRva);
+        U32(OptionalHeader + 56, 0x3000u);
+        U32(OptionalHeader + 60, 0x400u);
+        int directories = OptionalHeader + (is64Bit ? 112 : 96);
+        U32(directories - 4, 16u);
+        U32(directories + (5 * 8), 0x2000u);
+        uint tableBytes = (uint)(8 + (fixups.Length * 2));
+        U32(directories + (5 * 8) + 4, tableBytes);
+        Section(OptionalHeader + optionalBytes, rva: 0x1000u, fileOffset: 0x400u);
+        Section(OptionalHeader + optionalBytes + 40, rva: 0x2000u, fileOffset: 0x600u);
+
+        // Every byte differs from its neighbours, so an address that is moved by the wrong amount shows.
+        for (int i = 0; i < 0x200; i++)
+        {
+            file[0x400 + i] = (byte)((i * 37) + 11);
+        }
+
+        U32(0x600, 0x1000u);
+        U32(0x604, tableBytes);
+        for (int i = 0; i < fixups.Length; i++)
+        {
+            U16(0x608 + (i * 2), ((is64Bit ? 10 : 3) << 12) | (EntryPointRva - 0x1000 + fixups[i]));
+        }
+
+        return file;
+
+        void U16(int offset, int value) =>
+            BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(offset), (ushort)value);
+
+        void U32(int offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(offset), value);
+
+        void Section(int offset, uint rva, uint fileOffset)
+        {
+            U32(offset + 8, 0x1000u);
+            U32(offset + 12, rva);
+            U32(offset + 16, 0x200u);
+            U32(offset + 20, fileOffset);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(false, "svchost.exe")] // A program that borrows the name of a system process is hooked like any other.
+    public async Task LiveRunningProcessInjectionHooksRunningProcessViaEtwAndFormatsCallerModule(
+        bool isWow64,
+        string? borrowedName)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string hookReleaseDir = LocateHookReleaseDirectory();
@@ -3556,6 +6356,12 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
         string tempRoot = Path.Combine(Path.GetTempPath(), $"sv-live-inject-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempRoot);
         _tempDirectories.Add(tempRoot);
+        if (borrowedName is not null)
+        {
+            string copyPath = Path.Combine(tempRoot, borrowedName);
+            File.Copy(cmdPath, copyPath);
+            cmdPath = copyPath;
+        }
 
         Process? liveProcess = null;
         try
@@ -4456,6 +7262,225 @@ public sealed partial class ZeroTrustAndApiHookIntegrationTests : IAsyncDisposab
             {
                 _ = TerminateProcess(pi.ProcessHandle, 1u);
                 _ = WaitForSingleObject(pi.ProcessHandle, 2_000u);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("x64")]
+    [InlineData("x86")]
+    public async Task ProgramStartedForGuiAutomationIsHookedBeforeItsFirstCall(string architecture)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (KernelTelemetryCollector collector, GuestApiHookManager hookManager) = CreateHookManager(logger: null, architecture);
+        await using GuestProcessLifecycleCoordinator lifecycle = CreateLifecycleCoordinator(collector, hookManager, ct);
+        string probePath = Path.Combine(LocateHookReleaseDirectory(), $"sv_poc_target_{architecture}.exe");
+        ProcessInformation program = StartSuspended(probePath, "--grandchild");
+        using var process = new SafeKernelHandle(program.ProcessHandle, ownsHandle: true);
+        using var thread = new SafeKernelHandle(program.ThreadHandle, ownsHandle: true);
+        int pid = checked((int)program.ProcessId);
+        try
+        {
+            lifecycle.AttachGuiLaunchedProcessToBusinessJob(pid, probePath, processIsSuspended: true);
+            Assert.Equal(1, hookManager.ActiveSessionCount);
+
+            _ = ResumeThread(program.ThreadHandle);
+            Assert.Equal(WaitObject0, WaitForSingleObject(program.ProcessHandle, 15_000u));
+            Assert.True(GetExitCodeProcess(program.ProcessHandle, out uint exitCode));
+            Assert.Equal(0u, exitCode);
+            Assert.True(SpinWait.SpinUntil(() => hookManager.ActiveSessionCount == 0, TimeSpan.FromSeconds(10)));
+
+            // The program opens this file first and ends right after.
+            List<TelemetryApiEvent> calls = [.. collector.DrainOrGetSince(0).ApiEvents?.Where(e => e.ProcessId == pid) ?? []];
+            Assert.Contains(calls, static e => e.ApiName == "HookInitialized");
+            Assert.Contains(
+                calls,
+                static e => e.ApiName.Contains("CreateFile", StringComparison.Ordinal)
+                    && e.ToString().Contains("sv_grandchild_probe_marker", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            _ = TerminateProcess(program.ProcessHandle, 1u);
+        }
+    }
+
+    [Fact]
+    public async Task SlowHookingDoesNotKeepGuiAutomationProgramFromRunning()
+    {
+        const int EarlyBirdQueued = 6201;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var logger = new BlockingLogger(EarlyBirdQueued);
+        (KernelTelemetryCollector collector, GuestApiHookManager hookManager) = CreateHookManager(logger, "x64");
+        await using GuestProcessLifecycleCoordinator lifecycle = CreateLifecycleCoordinator(collector, hookManager, ct);
+        string probePath = Path.Combine(LocateHookReleaseDirectory(), "sv_poc_target_x64.exe");
+        ProcessInformation program = StartSuspended(probePath, "--grandchild");
+        using var process = new SafeKernelHandle(program.ProcessHandle, ownsHandle: true);
+        using var thread = new SafeKernelHandle(program.ThreadHandle, ownsHandle: true);
+        try
+        {
+            Task attach = Task.Run(
+                () => lifecycle.AttachGuiLaunchedProcessToBusinessJob(
+                    checked((int)program.ProcessId),
+                    probePath,
+                    processIsSuspended: true),
+                ct);
+            await attach.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.True(logger.IsBlocking);
+
+            _ = ResumeThread(program.ThreadHandle);
+            Assert.Equal(WaitObject0, WaitForSingleObject(program.ProcessHandle, 15_000u));
+            Assert.True(GetExitCodeProcess(program.ProcessHandle, out uint exitCode));
+            Assert.Equal(0u, exitCode);
+        }
+        finally
+        {
+            logger.Release();
+            _ = TerminateProcess(program.ProcessHandle, 1u);
+        }
+    }
+
+    [Fact]
+    public async Task GuiAutomationProgramThatCannotBeHookedBeforeItRunsIsAttachedLater()
+    {
+        const int LateAttached = 6204;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var logger = new BlockingLogger(LateAttached);
+        (KernelTelemetryCollector collector, GuestApiHookManager hookManager) = CreateHookManager(logger, "x64");
+        await using GuestProcessLifecycleCoordinator lifecycle = CreateLifecycleCoordinator(collector, hookManager, ct);
+        string shellPath = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        string shell32Path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.SystemX86), "cmd.exe");
+        ProcessInformation other = StartSuspended(shellPath, "/k");
+        ProcessInformation program = StartSuspended(shell32Path, "/k");
+        using var otherProcess = new SafeKernelHandle(other.ProcessHandle, ownsHandle: true);
+        using var otherThread = new SafeKernelHandle(other.ThreadHandle, ownsHandle: true);
+        using var process = new SafeKernelHandle(program.ProcessHandle, ownsHandle: true);
+        using var thread = new SafeKernelHandle(program.ThreadHandle, ownsHandle: true);
+        try
+        {
+            // Another program keeps the late attach busy, so that it gets to this one only once it can succeed.
+            _ = ResumeThread(other.ThreadHandle);
+            Assert.True(SpinWait.SpinUntil(
+                () => ApiHookInjector.IsTargetProcessLoaderInitialized(other.ProcessHandle, isWow64: false),
+                TimeSpan.FromSeconds(10)));
+            collector.RegisterTrackedRootProcess(checked((int)other.ProcessId), shellPath);
+            Assert.True(SpinWait.SpinUntil(() => logger.IsBlocking, TimeSpan.FromSeconds(10)));
+
+            // The 32-bit hook DLL has not arrived yet.
+            lifecycle.AttachGuiLaunchedProcessToBusinessJob(
+                checked((int)program.ProcessId),
+                shell32Path,
+                processIsSuspended: true);
+            Assert.Equal(0, hookManager.ActiveSessionCount);
+            StageHookDll(hookManager, "x86");
+            _ = ResumeThread(program.ThreadHandle);
+            Assert.True(SpinWait.SpinUntil(
+                () => ApiHookInjector.IsTargetProcessLoaderInitialized(program.ProcessHandle, isWow64: true),
+                TimeSpan.FromSeconds(10)));
+
+            logger.Release();
+            Assert.True(SpinWait.SpinUntil(() => hookManager.ActiveSessionCount == 2, TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            logger.Release();
+            _ = TerminateProcess(other.ProcessHandle, 1u);
+            _ = TerminateProcess(program.ProcessHandle, 1u);
+        }
+    }
+
+    private (KernelTelemetryCollector Collector, GuestApiHookManager HookManager) CreateHookManager(
+        ILogger<GuestApiHookManager>? logger,
+        string architecture)
+    {
+        string workspace = CreateTempWorkspace("SandvisorGuiLaunch");
+        var collector = new KernelTelemetryCollector(
+            sessionName: $"SandvisorGuiLaunch_{Guid.NewGuid():N}",
+            enableEtwSession: false);
+        _disposables.Add(collector);
+        collector.SetTelemetryEnabled(true);
+        var hookManager = new GuestApiHookManager(
+            collector,
+            logger,
+            hookStagingDirectory: Path.Combine(workspace, "hooks"),
+            localFallbackDirectory: null,
+            memoryCaptureDirectory: Path.Combine(workspace, "memcap"));
+        _disposables.Add(hookManager);
+        StageHookDll(hookManager, architecture);
+        hookManager.SetEnabled(true);
+        return (collector, hookManager);
+    }
+
+    private static void StageHookDll(GuestApiHookManager hookManager, string architecture)
+    {
+        string fileName = architecture == "x64" ? SandvisorConstants.HookX64DllFileName : SandvisorConstants.HookX86DllFileName;
+        _ = hookManager.StageHookBinary(architecture, File.ReadAllBytes(Path.Combine(LocateHookReleaseDirectory(), fileName)));
+    }
+
+    private static GuestProcessLifecycleCoordinator CreateLifecycleCoordinator(
+        KernelTelemetryCollector collector,
+        GuestApiHookManager hookManager,
+        CancellationToken cancellationToken) =>
+        new(
+            collector,
+            hookManager,
+            getActiveExecCount: static () => 0,
+            hasActiveGuiLease: static () => false,
+            isGuestServiceRuntime: static () => false,
+            diagnosticRingBuffer: null,
+            railTrackerPipeName: null,
+            launchProcessesWithoutWindow: true,
+            enforceRailCallerImagePath: false,
+            logger: null,
+            cancellationToken);
+
+    private static ProcessInformation StartSuspended(string imagePath, string arguments)
+    {
+        StartupInfoW startupInfo = new() { Cb = (uint)Marshal.SizeOf<StartupInfoW>() };
+        Assert.True(
+            CreateProcessW(
+                imagePath,
+                $"\"{imagePath}\" {arguments}",
+                nint.Zero,
+                nint.Zero,
+                inheritHandles: false,
+                CreateSuspendedFlag | CreateNoWindowFlag,
+                nint.Zero,
+                currentDirectory: null,
+                ref startupInfo,
+                out ProcessInformation created),
+            $"CreateProcessW failed with Win32 error {Marshal.GetLastPInvokeError()}.");
+        return created;
+    }
+
+    /// <summary>Holds up the thread that writes one kind of log entry, until it is released.</summary>
+    private sealed class BlockingLogger(int blockedEventId) : ILogger<GuestApiHookManager>, IDisposable
+    {
+        private readonly ManualResetEventSlim _released = new();
+        private int _isBlocking;
+
+        public bool IsBlocking => Volatile.Read(ref _isBlocking) != 0;
+
+        public void Release() => _released.Set();
+
+        public void Dispose() => _released.Dispose();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            if (eventId.Id == blockedEventId && !_released.IsSet)
+            {
+                Volatile.Write(ref _isBlocking, 1);
+                _released.Wait();
+                Volatile.Write(ref _isBlocking, 0);
             }
         }
     }

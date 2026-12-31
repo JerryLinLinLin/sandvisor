@@ -432,7 +432,7 @@ internal static class HookMetadataGenerated
     private const int MaxTlvEntries = 32;
     private const byte MaxValidTlvSlotExclusive = 240;
 
-    public const ulong GeneratedAbiHash = 0x4751589FCFB2F2C3UL;
+    public const ulong GeneratedAbiHash = 0x0C9BB7CBF932785DUL;
     public const int SpecCategoryCount = 15;
     public const int SpecApiCount = 289;
     public const int SpecSignalCount = 38;
@@ -1559,6 +1559,16 @@ internal static class HookMetadataGenerated
                 formatKind = TlvFormatKind.Hex;
                 enumId = TlvEnumId.None;
                 return true;
+            case 0x10C05UL:
+                label = "repeat";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x10C06UL:
+                label = "raises";
+                formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
             case 0x10D00UL:
                 label = "token";
                 formatKind = TlvFormatKind.Default;
@@ -1581,6 +1591,11 @@ internal static class HookMetadataGenerated
                 return true;
             case 0x10D04UL:
                 label = "firstAttrs";
+                formatKind = TlvFormatKind.Hex;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x10D05UL:
+                label = "enabledPrivs";
                 formatKind = TlvFormatKind.Hex;
                 enumId = TlvEnumId.None;
                 return true;
@@ -2242,6 +2257,11 @@ internal static class HookMetadataGenerated
             case 0x14002UL:
                 label = "token";
                 formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0x14003UL:
+                label = "sameLogon";
+                formatKind = TlvFormatKind.Bool;
                 enumId = TlvEnumId.None;
                 return true;
             case 0x20100UL:
@@ -4472,6 +4492,11 @@ internal static class HookMetadataGenerated
             case 0xC0A00UL:
                 label = "token";
                 formatKind = TlvFormatKind.Default;
+                enumId = TlvEnumId.None;
+                return true;
+            case 0xC0A01UL:
+                label = "sameLogon";
+                formatKind = TlvFormatKind.Bool;
                 enumId = TlvEnumId.None;
                 return true;
             case 0xC0B00UL:

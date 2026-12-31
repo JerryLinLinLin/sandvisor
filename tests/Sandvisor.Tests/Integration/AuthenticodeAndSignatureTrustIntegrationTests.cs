@@ -1,15 +1,23 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Formats.Asn1;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Win32.SafeHandles;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
+using Sandvisor.Core.Storage;
+using Sandvisor.Core.Virtualization;
 using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.Service.Detection;
@@ -126,7 +134,10 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
         using var countingStream = new CountingReadStream(inner);
 
         long sandboxBudget = PeStaticInspector.DefaultSandboxHashBudgetBytes;
-        PeStaticInspectionResult inspected = PeStaticInspector.InspectStream(countingStream, ref sandboxBudget);
+        PeStaticInspectionResult inspected = PeStaticInspector.InspectStream(
+            countingStream,
+            ref sandboxBudget,
+            cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(inspected.IsPe);
         Assert.True(inspected.IsUnsigned);
@@ -840,7 +851,1414 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
         Assert.True(table.TryGetActivePreSeededLaunchFile(@"Z:\readonly_plan9_tool.exe", out _));
     }
 
+    [Fact]
+    public async Task LargeSignedMainProgramIsVerifiedWithoutRaisingModuleOrHostCopyLimits()
+    {
+        using var rootKey = RSA.Create(2048);
+        using X509Certificate2 rootCa = CreateTestRootCa(rootKey, "CN=Large Program Test Root");
+        using var leafKey = RSA.Create(2048);
+        using X509Certificate2 leaf = CreateIssuedCodeSigningCert(
+            leafKey,
+            "CN=Large Program Vendor, O=Large Program Vendor",
+            rootCa,
+            rootKey);
+
+        byte[] signedPe = EmbedAuthenticodeSignature(BuildMinimalPe32PlusImage(LargeProgramPayloadBytes), leaf, leafKey, [rootCa]);
+        Assert.True(signedPe.Length > PeStaticInspector.MaxFileHashBytes);
+        string signedPath = Path.Combine(_tempRoot, "large-app.exe");
+        await File.WriteAllBytesAsync(signedPath, signedPe, TestContext.Current.CancellationToken);
+        signedPe[signedPe.Length / 2] ^= 0xFF;
+        string patchedPath = Path.Combine(_tempRoot, "large-app-patched.exe");
+        await File.WriteAllBytesAsync(patchedPath, signedPe, TestContext.Current.CancellationToken);
+
+        // Host pre-verification while copying a file in keeps its present 64 MiB limit.
+        PeStaticInspectionResult hostCopyInspection = PeStaticInspector.InspectFile(signedPath);
+        Assert.True(hostCopyInspection.IsOversizedDigestSkipped);
+
+        using var completed = new SemaphoreSlim(0);
+        using var worker = new GuestImageSignatureWorker(
+            () => completed.Release(),
+            static (_, _, _, _) => GuestImageHeaderMatchState.LiveHeaderMatched);
+        GuestProcessImageSignatureEvent signedEvent = await InspectWithWorkerAsync(worker, completed, 7000, 70_000ul, signedPath);
+        GuestProcessImageSignatureEvent patchedEvent = await InspectWithWorkerAsync(worker, completed, 7001, 70_001ul, patchedPath);
+        Assert.Equal(PeStaticInspector.DefaultSandboxHashBudgetBytes, worker.RemainingHashBudgetBytes);
+        Assert.InRange(
+            worker.RemainingLargeProgramHashBudgetBytes,
+            PeStaticInspector.DefaultLargeProgramHashBudgetBytes - (2L * signedPe.Length),
+            PeStaticInspector.DefaultLargeProgramHashBudgetBytes - (2L * PeStaticInspector.MaxFileHashBytes));
+
+        // A module of the same size stays over the module cap.
+        GuestProcessImageSignatureEvent moduleEvent = await InspectWithWorkerAsync(
+            worker,
+            completed,
+            7000,
+            70_000ul,
+            signedPath,
+            GuestImageKind.LoadedModule);
+        Assert.NotEqual(PeStaticAnomalies.None, moduleEvent.StaticFlags & PeStaticAnomalies.OversizedDigestSkipped);
+        Assert.Equal(GuestImageSignatureWorker.DefaultModuleHashBudgetBytes, worker.RemainingModuleHashBudgetBytes);
+
+        // The host already holds an "oversized" launch record for the copied-in file. The complete verdict replaces it.
+        var verifier = new HostAuthenticodeVerifier(testCustomTrustRootsDer: [rootCa.RawData]);
+        var table = new ProcessTrustTable();
+        table.SeedHostVerifiedLaunchFile(new PreVerifiedLaunchFileSignature(
+            GuestPath: signedPath,
+            ExpectedSizeBytes: new FileInfo(signedPath).Length,
+            ExpectedAuthentihashSha256Hex: hostCopyInspection.AuthentihashSha256Hex,
+            IsWritableCopy: true,
+            VerificationResult: verifier.VerifyStaticInspection(hostCopyInspection),
+            VerifiedAtUtc: DateTimeOffset.UtcNow));
+        ProcessTrustSnapshot beforeVerdict = table.RecordProcessLineage(7000, 70_000ul, 0, 0ul, signedPath);
+        Assert.Equal(ImageSignatureTrustTier.Unknown, beforeVerdict.TrustTier);
+        Assert.True(beforeVerdict.DampingRevoked);
+
+        _ = table.RecordGuestImageSignature(signedEvent, verifier.VerifyGuestEvent(signedEvent));
+        ProcessTrustSnapshot verified = table.TryGetProcessTrust(7000, 70_000ul)!;
+        Assert.Equal(ImageSignatureTrustTier.TrustedVendor, verified.TrustTier);
+        Assert.True(verified.SignatureValid);
+        Assert.False(verified.DampingRevoked);
+        Assert.True(EvaluateInstallerNoise(table, 7000, 70_000ul, signedPath).IsDamped);
+
+        // Hostile twin: one changed byte in the middle of the large file is a hash mismatch, not "too large to tell".
+        _ = table.RecordProcessLineage(7001, 70_001ul, 0, 0ul, patchedPath);
+        IReadOnlyList<SignatureAnomalyDescriptor> anomalies =
+            table.RecordGuestImageSignature(patchedEvent, verifier.VerifyGuestEvent(patchedEvent));
+        Assert.Contains(anomalies, static a => a.AnomalyKind == HostAuthenticodeAnomalies.SignatureHashMismatch);
+        Assert.Equal(ImageSignatureTrustTier.Tampered, table.TryGetProcessTrust(7001, 70_001ul)!.TrustTier);
+        Assert.False(EvaluateInstallerNoise(table, 7001, 70_001ul, patchedPath).IsDamped);
+    }
+
+    [Fact]
+    public async Task SpentLargeProgramBudgetNeverEarnsTrustAndLeavesOrdinaryProgramsUnaffected()
+    {
+        using var rootKey = RSA.Create(2048);
+        using X509Certificate2 rootCa = CreateTestRootCa(rootKey, "CN=Budget Test Root");
+        using var leafKey = RSA.Create(2048);
+        using X509Certificate2 leaf = CreateIssuedCodeSigningCert(leafKey, "CN=Budget Vendor, O=Budget Vendor", rootCa, rootKey);
+
+        byte[] largePe = EmbedAuthenticodeSignature(BuildMinimalPe32PlusImage(LargeProgramPayloadBytes), leaf, leafKey, [rootCa]);
+        string firstLarge = Path.Combine(_tempRoot, "large-1.exe");
+        string secondLarge = Path.Combine(_tempRoot, "large-2.exe");
+        string ordinary = Path.Combine(_tempRoot, "ordinary.exe");
+        await File.WriteAllBytesAsync(firstLarge, largePe, TestContext.Current.CancellationToken);
+        await File.WriteAllBytesAsync(secondLarge, largePe, TestContext.Current.CancellationToken);
+        await File.WriteAllBytesAsync(
+            ordinary,
+            EmbedAuthenticodeSignature(BuildMinimalPe32PlusImage(4096), leaf, leafKey, [rootCa]),
+            TestContext.Current.CancellationToken);
+
+        bool firstStillRunning = true;
+        using var completed = new SemaphoreSlim(0);
+        using var worker = new GuestImageSignatureWorker(
+            () => completed.Release(),
+            (pid, _, _, _) => pid != 7100 || Volatile.Read(ref firstStillRunning)
+                ? GuestImageHeaderMatchState.LiveHeaderMatched
+                : GuestImageHeaderMatchState.PostExitOrPplSkipped,
+            largeProgramHashBudgetBytes: (LargeProgramPayloadBytes * 3L) / 2);
+
+        var verifier = new HostAuthenticodeVerifier(testCustomTrustRootsDer: [rootCa.RawData]);
+        var table = new ProcessTrustTable();
+
+        GuestProcessImageSignatureEvent first = await InspectWithWorkerAsync(worker, completed, 7100, 71_000ul, firstLarge);
+        long remainingAfterFirst = worker.RemainingLargeProgramHashBudgetBytes;
+        Assert.True(verifier.VerifyGuestEvent(first).SignatureValid);
+
+        // Further processes of the running program (helper and renderer processes) are answered without hashing again.
+        GuestProcessImageSignatureEvent helper = await InspectWithWorkerAsync(worker, completed, 7101, 71_001ul, firstLarge);
+        Assert.Equal(first.AuthentihashSha256Hex, helper.AuthentihashSha256Hex);
+        Assert.Equal(remainingAfterFirst, worker.RemainingLargeProgramHashBudgetBytes);
+
+        // A second large file no longer fits: no verdict, no trust, and nothing that a later step could read as clean.
+        GuestProcessImageSignatureEvent second = await InspectWithWorkerAsync(worker, completed, 7102, 71_002ul, secondLarge);
+        Assert.NotEqual(PeStaticAnomalies.None, second.StaticFlags & PeStaticAnomalies.OversizedDigestSkipped);
+        _ = table.RecordProcessLineage(7102, 71_002ul, 0, 0ul, secondLarge);
+        _ = table.RecordGuestImageSignature(second, verifier.VerifyGuestEvent(second));
+        ProcessTrustSnapshot unverified = table.TryGetProcessTrust(7102, 71_002ul)!;
+        Assert.Equal(ImageSignatureTrustTier.Unknown, unverified.TrustTier);
+        Assert.True(unverified.DampingRevoked);
+        Assert.Equal(HostAuthenticodeAnomalies.OversizedDigestSkipped, unverified.Anomalies);
+        Assert.False(EvaluateInstallerNoise(table, 7102, 71_002ul, secondLarge).IsDamped);
+
+        // Once the first process has exited, the file could have been replaced, so its result is not reused.
+        Volatile.Write(ref firstStillRunning, false);
+        GuestProcessImageSignatureEvent restarted = await InspectWithWorkerAsync(worker, completed, 7100, 71_500ul, firstLarge);
+        Assert.NotEqual(PeStaticAnomalies.None, restarted.StaticFlags & PeStaticAnomalies.OversizedDigestSkipped);
+
+        // Ordinary programs have their own budget.
+        GuestProcessImageSignatureEvent small = await InspectWithWorkerAsync(worker, completed, 7103, 71_003ul, ordinary);
+        Assert.True(verifier.VerifyGuestEvent(small).SignatureValid);
+    }
+
+    [Fact]
+    public async Task HashingInterruptedByWritesTruncationOrCancellationYieldsNoDigestButStillCostsBudget()
+    {
+        using var key = RSA.Create(2048);
+        using X509Certificate2 cert = CreateSelfSignedCodeSigningCert(key, "CN=Interrupted Hash Vendor");
+        byte[] signedPe = EmbedAuthenticodeSignature(BuildMinimalPe32PlusImage(LargeProgramPayloadBytes), cert, key);
+
+        // The file shrinks while it is being hashed.
+        using (var truncated = new InterruptingReadStream(signedPe, interruptAtOffset: 8L * 1024 * 1024, onInterrupt: null))
+        {
+            long budget = PeStaticInspector.DefaultLargeProgramHashBudgetBytes;
+            PeStaticInspectionResult result = PeStaticInspector.InspectStream(
+                truncated,
+                ref budget,
+                maxFileHashBytes: PeStaticInspector.MaxMainProgramHashBytes,
+                cancellationToken: TestContext.Current.CancellationToken);
+            Assert.Null(result.AuthentihashSha256Hex);
+            Assert.NotEqual(PeStaticAnomalies.None, result.Flags & PeStaticAnomalies.InspectionReadFailed);
+            Assert.True(budget <= PeStaticInspector.DefaultLargeProgramHashBudgetBytes - (7L * 1024 * 1024));
+        }
+
+        // Shutdown or session reset cancels a long hash instead of waiting for it.
+        using (var cancellation = new CancellationTokenSource())
+        using (var cancelled = new InterruptingReadStream(signedPe, 8L * 1024 * 1024, cancellation.Cancel))
+        {
+            long budget = PeStaticInspector.DefaultLargeProgramHashBudgetBytes;
+            _ = Assert.Throws<OperationCanceledException>(() => PeStaticInspector.InspectStream(
+                cancelled,
+                ref budget,
+                maxFileHashBytes: PeStaticInspector.MaxMainProgramHashBytes,
+                cancellationToken: cancellation.Token));
+            Assert.InRange(
+                budget,
+                PeStaticInspector.DefaultLargeProgramHashBudgetBytes - (10L * 1024 * 1024),
+                PeStaticInspector.DefaultLargeProgramHashBudgetBytes - (7L * 1024 * 1024));
+        }
+
+        // The file is written while the worker reads it.
+        string path = Path.Combine(_tempRoot, "written-while-hashed.exe");
+        await File.WriteAllBytesAsync(path, signedPe, TestContext.Current.CancellationToken);
+        using var completed = new SemaphoreSlim(0);
+        using var worker = new GuestImageSignatureWorker(
+            () => completed.Release(),
+            static (_, _, _, _) => GuestImageHeaderMatchState.LiveHeaderMatched);
+        using var stopWriting = new CancellationTokenSource();
+        Task writer = Task.Run(
+            () =>
+            {
+                while (!stopWriting.IsCancellationRequested)
+                {
+                    using var append = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    append.WriteByte(0);
+                }
+            },
+            TestContext.Current.CancellationToken);
+        GuestProcessImageSignatureEvent written = await InspectWithWorkerAsync(worker, completed, 7200, 72_000ul, path);
+        await stopWriting.CancelAsync();
+        await writer;
+        Assert.Null(written.AuthentihashSha256Hex);
+        Assert.NotEqual(PeStaticAnomalies.None, written.StaticFlags & PeStaticAnomalies.InspectionReadFailed);
+        Assert.False(new HostAuthenticodeVerifier().VerifyGuestEvent(written).SignatureValid);
+    }
+
+    [Fact]
+    public void WindowsProgramWithoutEmbeddedSignatureIsNeutralOnlyWhileItIsTheShippedCopy()
+    {
+        using TrustSession session = CreateTrustSession();
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+
+        string[] shippedPrograms =
+        [
+            @"C:\Windows\System32\shippedtool.exe",
+            @"C:\Windows\SysWOW64\shippedtool.exe",
+            @"C:\Windows\System32\wbem\shippedtool.exe",
+            @"C:\Windows\shippedtool.exe",
+        ];
+
+        // A copy on a file server says nothing about the local one.
+        TrustActor backup = session.StartSigned(7999, @"C:\Program Files\Vendor\backup.exe");
+        session.WriteFile(backup, @"\\fileserver\public\Windows\System32\shippedtool.exe");
+        for (int i = 0; i < shippedPrograms.Length; i++)
+        {
+            TrustActor shipped = session.Start(8000 + i, shippedPrograms[i]);
+            Assert.True(session.Trust(shipped).IsVerdictPending);
+
+            session.ReportImage(shipped, unsignedPe);
+            ProcessTrustSnapshot trust = session.Trust(shipped);
+            Assert.Equal(ImageSignatureTrustTier.Unknown, trust.TrustTier);
+            Assert.True(trust.IsSystemPathUnverified);
+            Assert.False(trust.IsVerdictPending);
+            Assert.False(trust.DampingRevoked);
+            Assert.False(session.IsDamped(shipped));
+        }
+
+        // Folders below the Windows folder that ordinary users or services can write to are not covered.
+        string[] writablePlaces =
+        [
+            @"C:\Windows\Temp\tool.exe",
+            @"C:\Windows\Tasks\tool.exe",
+            @"C:\Windows\System32\Tasks\tool.exe",
+            @"C:\Windows\System32\spool\drivers\color\tool.exe",
+            @"C:\Windows\System32\..\Temp\tool.exe",
+            @"C:\Windows\System32\shippedtool.exe:stream.exe",
+            @"C:\Windows \System32\shippedtool.exe",
+            @"\\127.0.0.1\C$\Windows\System32\shippedtool.exe",
+        ];
+        for (int i = 0; i < writablePlaces.Length; i++)
+        {
+            TrustActor planted = session.Start(8100 + i, writablePlaces[i]);
+            session.ReportImage(planted, unsignedPe);
+            AssertUnsigned(session.Trust(planted));
+        }
+
+        // An embedded signature that does not hold up stays what it is, wherever the file lies.
+        byte[] patched = session.SignAsVendor(unsignedPe);
+        patched[0x300] ^= 0xFF;
+        TrustActor tampered = session.Start(8200, @"C:\Windows\System32\shippedtool2.exe");
+        session.ReportImage(tampered, patched);
+        Assert.Equal(ImageSignatureTrustTier.Tampered, session.Trust(tampered).TrustTier);
+        Assert.False(session.Trust(tampered).IsSystemPathUnverified);
+
+        // Once file events were lost, "no write seen" is no longer evidence.
+        session.Send(files: null, drops: new TelemetryCategoryDropDelta(FileMutationDropped: 1));
+        TrustActor afterLoss = session.Start(8201, @"C:\Windows\System32\shippedtool3.exe");
+        session.ReportImage(afterLoss, unsignedPe);
+        AssertUnsigned(session.Trust(afterLoss));
+    }
+
+    [Theory]
+    [InlineData("Created", @"C:\Windows\System32\wbem\dropped.exe", null)]
+    [InlineData("Modified", @"C:\Windows\System32\wbem\dropped.exe", null)]
+    [InlineData("Renamed", @"C:\Windows\System32\wbem\dropped.exe", @"C:\Users\admin\Downloads\payload.exe")]
+    [InlineData("Renamed", @"C:\Windows\System32\wbem", @"C:\Users\admin\Downloads\folder")]
+    [InlineData("Created", @"C:\Windows\System32\wbem\DROPPE~1.EXE", null)]
+    [InlineData("Created", @"\\127.0.0.1\C$\Windows\System32\wbem\dropped.exe", null)]
+    [InlineData("Created", @"\\?\UNC\localhost\c$\Windows\System32\wbem\dropped.exe", null)]
+    [InlineData("Renamed", @"\\localhost\ADMIN$\System32\wbem\dropped.exe", @"\\localhost\ADMIN$\Temp\payload.exe")]
+    [InlineData("Created", @"\Device\Mup\127.0.0.1\C$\Windows\System32\wbem\dropped.exe", null)]
+    [InlineData("Created", @"\Device\Mup\;LanmanRedirector\;Z:0000000000012345\localhost\ADMIN$\System32\wbem\dropped.exe", null)]
+    public void UnsignedProgramWrittenToWindowsFolderDuringTheSessionStaysUnsigned(string action, string path, string? oldPath)
+    {
+        const string Image = @"C:\Windows\System32\wbem\dropped.exe";
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+
+        using TrustSession writeFirst = CreateTrustSession();
+        TrustActor dropper = writeFirst.Start(8300, @"C:\Users\admin\Downloads\dropper.exe");
+        writeFirst.WriteFile(dropper, path, action, oldPath);
+        TrustActor dropped = writeFirst.Start(8301, Image, dropper);
+        writeFirst.ReportImage(dropped, unsignedPe);
+        AssertUnsigned(writeFirst.Trust(dropped));
+
+        // File events and signature results come from different guest streams and can arrive the other way round.
+        using TrustSession verdictFirst = CreateTrustSession();
+        dropper = verdictFirst.Start(8300, @"C:\Users\admin\Downloads\dropper.exe");
+        dropped = verdictFirst.Start(8301, Image, dropper);
+        verdictFirst.ReportImage(dropped, unsignedPe);
+        Assert.True(verdictFirst.Trust(dropped).IsSystemPathUnverified);
+        verdictFirst.WriteFile(dropper, path, action, oldPath);
+        AssertUnsigned(verdictFirst.Trust(dropped));
+
+        // The dropped file is still there after the guest restarts.
+        verdictFirst.Table.ResetForNewBoot();
+        TrustActor autostarted = verdictFirst.Start(8400, Image);
+        verdictFirst.ReportImage(autostarted, unsignedPe);
+        AssertUnsigned(verdictFirst.Trust(autostarted));
+
+        // Files can also be moved into place while Windows starts, which the guest cannot report.
+        TrustActor neverSeenWritten = verdictFirst.Start(8401, @"C:\Windows\System32\shippedtool.exe");
+        verdictFirst.ReportImage(neverSeenWritten, unsignedPe);
+        AssertUnsigned(verdictFirst.Trust(neverSeenWritten));
+    }
+
+    [Fact]
+    public async Task WindowsProgramIsOnlyAssumedShippedDuringTheFirstRunOfASandbox()
+    {
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        var tool = new TrustActor(8450, 84_500ul, @"C:\Windows\System32\shippedtool.exe");
+        await using var host = new TelemetryHost(_tempRoot);
+
+        Assert.True(RunOnce("sbx-restarted", isResuming: false).IsSystemPathUnverified);
+        AssertUnsigned(RunOnce("sbx-restarted", isResuming: false));
+
+        // Resumed, but nothing was stored about the time before, as after an upgrade from an older version.
+        Assert.True(RunOnce("sbx-hibernated", isResuming: false).IsSystemPathUnverified);
+        AssertUnsigned(RunOnce("sbx-hibernated", isResuming: true));
+
+        Assert.True(RunOnce("sbx-service-restart", isResuming: false).IsSystemPathUnverified);
+        host.RestartService();
+        AssertUnsigned(RunOnce("sbx-service-restart", isResuming: false));
+
+        // An agent that was restarted while Windows kept running has missed something, too.
+        const string AgentRestart = "sbx-agent-restart";
+        var vmId = Guid.NewGuid();
+        host.Merge(AgentRestart, vmId, processes: [CreateProcessRecord(tool)], agentInstanceId: "agent-1");
+        host.Merge(AgentRestart, vmId, images: [InspectImage(tool, unsignedPe)], agentInstanceId: "agent-1");
+        Assert.True(host.Trust(AgentRestart, tool).IsSystemPathUnverified);
+        host.Merge(AgentRestart, vmId, agentInstanceId: "agent-2");
+        AssertUnsigned(host.Trust(AgentRestart, tool));
+
+        ProcessTrustSnapshot RunOnce(string sandboxId, bool isResuming)
+        {
+            host.Merge(
+                sandboxId,
+                Guid.NewGuid(),
+                isResuming,
+                processes: [CreateProcessRecord(tool)],
+                images: [InspectImage(tool, unsignedPe)]);
+            ProcessTrustSnapshot trust = host.Trust(sandboxId, tool);
+            host.Coordinator.MarkSandboxStopped(sandboxId);
+            return trust;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TrustSurvivesHibernationEvenWhenTheServiceIsRestarted(bool isServiceRestarted)
+    {
+        const string SandboxId = "sbx-hibernation";
+        const string AppPath = @"C:\Program Files\Vendor\app.exe";
+        const string DroppedModule = @"C:\Windows\System32\dropped.dll";
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        byte[] signedPe = File.ReadAllBytes(ResolveRealEmbeddedSignedWindowsBinary());
+        await using var host = new TelemetryHost(_tempRoot);
+
+        var explorer = new TrustActor(9500, 95_000ul, @"C:\Windows\explorer.exe");
+        var app = new TrustActor(9501, 95_010ul, AppPath);
+        var shippedTool = new TrustActor(9502, 95_020ul, @"C:\Windows\System32\shippedtool.exe");
+        var dropper = new TrustActor(9503, 95_030ul, @"C:\Users\admin\Downloads\dropper.exe");
+        var fromDropper = new TrustActor(9504, 95_040ul, AppPath);
+        var sideloaded = new TrustActor(9505, 95_050ul, AppPath);
+        var uncheckedWriter = new TrustActor(9506, 95_060ul, @"C:\Users\admin\Downloads\writer.exe");
+        var loader = new TrustActor(9507, 95_070ul, AppPath);
+        TelemetryProcessRecord[] processes =
+        [
+            CreateProcessRecord(explorer),
+            .. ((TrustActor[])[app, shippedTool, dropper, sideloaded, uncheckedWriter, loader])
+                .Select(process => CreateProcessRecord(process, explorer)),
+            CreateProcessRecord(fromDropper, dropper),
+        ];
+        TrustActor[] actors = [explorer, app, shippedTool, dropper, fromDropper, sideloaded, uncheckedWriter, loader];
+        host.Merge(SandboxId, Guid.NewGuid(), processes: processes);
+        host.Merge(
+            SandboxId,
+            vmId: null,
+            files: [CreateWriteEvent(uncheckedWriter, DroppedModule)],
+            etw:
+            [
+                CreateModuleLoad(sideloaded, @"C:\Users\admin\Downloads\version.dll", signatureLevel: 1),
+                CreateModuleLoad(loader, DroppedModule, signatureLevel: 0),
+            ],
+            images:
+            [
+                InspectImage(shippedTool, unsignedPe),
+                InspectImage(dropper, unsignedPe) with
+                {
+                    ArchitectureCode = 1,
+                    StaticStructuralAnomalies = StaticStructuralAnomalies.Tier2DirectSyscall,
+                },
+                .. ((TrustActor[])[app, fromDropper, sideloaded, loader]).Select(process => InspectImage(process, signedPe)),
+            ]);
+
+        ProcessTrustSnapshot[] before = [.. actors.Select(actor => host.Trust(SandboxId, actor))];
+        Assert.True(before[1] is { SignatureValid: true, ChainTrust: ProcessChainTrust.Clean, DampingRevoked: false });
+        Assert.True(before[2].IsSystemPathUnverified);
+        Assert.True(before[3].StaticProfile?.HasHighSpecificityMaliciousPrimitive);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, before[4].ChainTrust);
+        Assert.True(before[5].IsMixedTrustLineage);
+        Assert.False(before[7].IsMixedTrustLineage);
+
+        // The guest continues where it was. It reports its processes again, but not their signatures.
+        host.Coordinator.FlushDetectionStateForSaveState(SandboxId);
+        if (isServiceRestarted)
+        {
+            host.RestartService();
+        }
+
+        host.Merge(SandboxId, Guid.NewGuid(), isResuming: true, processes: processes);
+        for (int i = 0; i < actors.Length; i++)
+        {
+            ProcessTrustSnapshot after = host.Trust(SandboxId, actors[i]);
+            Assert.Equal(before[i] with { StaticProfile = null }, after with { StaticProfile = null });
+            Assert.Equal(
+                before[i].StaticProfile?.HasHighSpecificityMaliciousPrimitive,
+                after.StaticProfile?.HasHighSpecificityMaliciousPrimitive);
+        }
+
+        // What was still open before is decided by what arrives now: who dropped the module, and a later child.
+        host.Merge(SandboxId, vmId: null, isResuming: true, images: [InspectImage(uncheckedWriter, unsignedPe)]);
+        Assert.True(host.Trust(SandboxId, loader).IsMixedTrustLineage);
+        var laterChild = new TrustActor(9510, 95_100ul, AppPath);
+        host.Merge(
+            SandboxId,
+            vmId: null,
+            isResuming: true,
+            processes: [CreateProcessRecord(laterChild, dropper)],
+            images: [InspectImage(laterChild, signedPe)]);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, host.Trust(SandboxId, laterChild).ChainTrust);
+
+        // A program that was found bad stays bad, even if the guest now reports a good signature for it.
+        host.Merge(
+            SandboxId,
+            vmId: null,
+            isResuming: true,
+            images: [InspectImage(dropper, signedPe), InspectImage(sideloaded, signedPe)]);
+        Assert.True(host.Trust(SandboxId, dropper).DampingRevoked);
+        Assert.True(host.Trust(SandboxId, sideloaded) is { IsMixedTrustLineage: true, DampingRevoked: true });
+
+        // The saved state is discarded and Windows starts afresh: none of it may be carried over.
+        host.Coordinator.FlushDetectionStateForSaveState(SandboxId);
+        if (isServiceRestarted)
+        {
+            host.RestartService();
+        }
+
+        host.Merge(SandboxId, Guid.NewGuid(), processes: [CreateProcessRecord(app, explorer)]);
+        ProcessTrustSnapshot fresh = host.Trust(SandboxId, app);
+        Assert.False(fresh.SignatureValid);
+        Assert.True(fresh.IsVerdictPending);
+        Assert.Null(host.FindTrust(SandboxId, dropper));
+    }
+
+    [Fact]
+    public async Task SavedTrustIsDiscardedWhenTheGuestStillReportsAfterwards()
+    {
+        const string SandboxId = "sbx-late-batch";
+        byte[] signedPe = File.ReadAllBytes(ResolveRealEmbeddedSignedWindowsBinary());
+        var app = new TrustActor(9600, 96_000ul, @"C:\Program Files\Vendor\app.exe");
+        var tool = new TrustActor(9601, 96_010ul, @"C:\Windows\System32\shippedtool.exe");
+        await using var host = new TelemetryHost(_tempRoot);
+        host.Merge(
+            SandboxId,
+            Guid.NewGuid(),
+            processes: [CreateProcessRecord(app), CreateProcessRecord(tool)],
+            images: [InspectImage(app, signedPe), InspectImage(tool, BuildMinimalPe32PlusImage(4096))]);
+        host.Coordinator.FlushDetectionStateForSaveState(SandboxId);
+
+        // The app turns out to be sideloaded in a batch that is processed after the state was stored.
+        host.Merge(
+            SandboxId,
+            vmId: null,
+            etw: [CreateModuleLoad(app, @"C:\Users\admin\Downloads\version.dll", signatureLevel: 1)]);
+        Assert.True(host.Trust(SandboxId, app).IsMixedTrustLineage);
+        host.RestartService();
+        AssertResumesWithoutTrust(host, SandboxId, app, tool);
+    }
+
+    [Theory]
+    [InlineData("SystemFiles")]
+    [InlineData("HasEarlierRun")]
+    [InlineData("Processes.0.IsMixedTrustLineage")]
+    [InlineData("Processes.1")]
+    [InlineData("SystemFiles.0.HasUnidentifiedWriter")]
+    public async Task DamagedSavedTrustIsNotUsedInPart(string missingMember)
+    {
+        const string SandboxId = "sbx-damaged-state";
+        byte[] signedPe = File.ReadAllBytes(ResolveRealEmbeddedSignedWindowsBinary());
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        var app = new TrustActor(9610, 96_100ul, @"C:\Program Files\Vendor\app.exe");
+        var tool = new TrustActor(9611, 96_110ul, @"C:\Windows\System32\shippedtool.exe");
+        await using var host = new TelemetryHost(_tempRoot);
+        host.Merge(
+            SandboxId,
+            Guid.NewGuid(),
+            processes: [CreateProcessRecord(app), CreateProcessRecord(tool)],
+            images: [InspectImage(app, signedPe), InspectImage(tool, unsignedPe)]);
+        host.Merge(SandboxId, vmId: null, files: [CreateWriteEvent(tool, @"C:\Windows\System32\dropped.dll")]);
+        host.Coordinator.FlushDetectionStateForSaveState(SandboxId);
+        host.RestartService();
+
+        using (SandboxTelemetryDatabase database = host.OpenDatabase(SandboxId))
+        {
+            JsonNode state = JsonNode.Parse(database.TakeProcessTrustState()!)!;
+            string[] path = missingMember.Split('.');
+            JsonNode parent = path[..^1].Aggregate(state, static (node, name) =>
+                int.TryParse(name, CultureInfo.InvariantCulture, out int index) ? node[index]! : node[name]!);
+            if (parent is JsonArray list)
+            {
+                // The process that wrote the file is gone, so nothing says any more who that was.
+                list.RemoveAt(int.Parse(path[^1], CultureInfo.InvariantCulture));
+                state["TrackedProcessCount"] = list.Count;
+            }
+            else
+            {
+                Assert.True(parent.AsObject().Remove(path[^1]));
+            }
+
+            database.SaveProcessTrustState(state.ToJsonString());
+        }
+
+        AssertResumesWithoutTrust(host, SandboxId, app, tool);
+    }
+
+    /// <summary>
+    /// Resumes a sandbox that has a signed app and an unverified Windows tool. Neither may be trusted, and the tool
+    /// must count as unsigned, because it is not known who wrote to the Windows folders.
+    /// </summary>
+    private static void AssertResumesWithoutTrust(TelemetryHost host, string sandboxId, TrustActor app, TrustActor tool)
+    {
+        host.Merge(
+            sandboxId,
+            Guid.NewGuid(),
+            isResuming: true,
+            processes: [CreateProcessRecord(app), CreateProcessRecord(tool)]);
+        ProcessTrustSnapshot resumedApp = host.Trust(sandboxId, app);
+        Assert.False(resumedApp.SignatureValid);
+        Assert.Equal(ImageSignatureTrustTier.Unknown, resumedApp.TrustTier);
+
+        host.Merge(
+            sandboxId,
+            vmId: null,
+            isResuming: true,
+            images: [InspectImage(tool, BuildMinimalPe32PlusImage(4096))]);
+        AssertUnsigned(host.Trust(sandboxId, tool));
+    }
+
+    [Fact]
+    public void CredentialVaultIsOnlyOpenToVerifiedToolsAndGenuineWindowsProcesses()
+    {
+        const string VaultRule = "SV.Hook.Creds.VaultEnumApi";
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+
+        // Benign: a signed Git, and Windows brokers, for which the guest does not report a verdict.
+        using TrustSession session = CreateTrustSession();
+        TrustActor git = session.StartSigned(8470, @"C:\Program Files\Git\cmd\git.exe");
+        TrustActor service = session.Start(8471, @"C:\Windows\System32\svchost.exe");
+        TrustActor broker = session.Start(8472, @"C:\Windows\System32\RuntimeBroker.exe");
+        foreach (TrustActor benign in (TrustActor[])[git, service, broker])
+        {
+            Assert.DoesNotContain(VaultRule, session.EnumerateVault(benign));
+        }
+
+        // Hostile twin: the name of a known helper in a Windows folder, not signed, and no write to it was seen.
+        TrustActor planted = session.Start(8473, @"C:\Windows\System32\git.exe");
+        session.ReportImage(planted, unsignedPe);
+        Assert.True(session.Trust(planted).IsSystemPathUnverified);
+        Assert.Contains(VaultRule, session.EnumerateVault(planted));
+    }
+
+    [Fact]
+    public void ModuleDroppedIntoSystemFolderTaintsSignedProgramButShippedAndInstalledRuntimesDoNot()
+    {
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        const string DroppedModule = @"C:\Windows\System32\dropped.dll";
+
+        // Benign: a shipped module, and a shared runtime that a signed setup put into System32.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor app = session.StartSigned(8500, @"C:\Program Files\Vendor\app.exe");
+            session.LoadModule(app, @"C:\Windows\System32\shipped.dll", signatureLevel: 0);
+            TrustActor setup = session.StartSigned(8501, @"C:\Users\admin\Downloads\setup.exe");
+            session.WriteFile(setup, @"C:\Windows\System32\vendorruntime.dll");
+            session.LoadModule(app, @"C:\Windows\System32\vendorruntime.dll", signatureLevel: 0);
+            Assert.False(session.Trust(app).IsMixedTrustLineage);
+            Assert.True(session.IsDamped(app));
+        }
+
+        // Hostile twin: the same load, but an unsigned program put the file there.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor app = session.StartSigned(8500, @"C:\Program Files\Vendor\app.exe");
+            TrustActor dropper = session.Start(8501, @"C:\Users\admin\Downloads\dropper.exe");
+            session.ReportImage(dropper, unsignedPe);
+            session.WriteFile(dropper, DroppedModule);
+            session.LoadModule(app, DroppedModule, signatureLevel: 0);
+            Assert.True(session.Trust(app).IsMixedTrustLineage);
+            Assert.False(session.IsDamped(app));
+        }
+
+        // Load, write and the verdict on the writer arrive in the least helpful order.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor app = session.StartSigned(8500, @"C:\Program Files\Vendor\app.exe");
+            TrustActor dropper = session.Start(8501, @"C:\Users\admin\Downloads\dropper.exe");
+            session.LoadModule(app, DroppedModule, signatureLevel: 0);
+            session.WriteFile(dropper, DroppedModule);
+            Assert.True(session.IsDamped(app));
+            session.ReportImage(dropper, unsignedPe);
+            Assert.True(session.Trust(app).IsMixedTrustLineage);
+            Assert.False(session.IsDamped(app));
+        }
+
+        // The kernel itself found the dropped module unsigned: who wrote it no longer matters.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor app = session.StartSigned(8500, @"C:\Program Files\Vendor\app.exe");
+            TrustActor setup = session.StartSigned(8501, @"C:\Users\admin\Downloads\setup.exe");
+            session.WriteFile(setup, DroppedModule);
+            session.LoadModule(app, DroppedModule, signatureLevel: 1);
+            Assert.True(session.Trust(app).IsMixedTrustLineage);
+            Assert.False(session.IsDamped(app));
+        }
+    }
+
+    [Fact]
+    public void ModulesFromImplausiblyManyWritersCountAsUntrusted()
+    {
+        const int ModuleCount = 9;
+        const int WritersPerModule = 8;
+        foreach (bool hasManyWriters in (bool[])[false, true])
+        {
+            using TrustSession session = CreateTrustSession();
+            TrustActor app = session.StartSigned(8550, @"C:\Program Files\Vendor\app.exe");
+            for (int i = 0; i < ModuleCount * WritersPerModule; i++)
+            {
+                string module = $@"C:\Windows\System32\module{i / WritersPerModule}.dll";
+                int writerId = 8551 + (hasManyWriters ? i : i % WritersPerModule);
+                session.WriteFile(session.Start(writerId, @"C:\Users\admin\Downloads\setup.exe"), module);
+                session.LoadModule(app, module, signatureLevel: 0);
+            }
+
+            Assert.Equal(hasManyWriters, session.Trust(app).IsMixedTrustLineage);
+        }
+    }
+
+    [Fact]
+    public void VerdictIsPendingOnlyWhileTheGuestCanStillReportOne()
+    {
+        using TrustSession session = CreateTrustSession();
+        TrustActor app = session.Start(8600, @"C:\Users\admin\Downloads\app.exe");
+        TrustActor shell = session.Start(8601, @"C:\Windows\explorer.exe");
+        TrustActor fakeService = session.Start(8603, @"C:\Windows\System32\spool\drivers\color\svchost.exe");
+        Assert.True(session.Trust(app).IsVerdictPending);
+        Assert.False(session.Trust(shell).IsVerdictPending);
+        Assert.True(session.Trust(fakeService).IsVerdictPending);
+
+        // Too large to hash is a final answer: nothing better will follow.
+        TrustActor oversized = session.Start(8602, @"C:\Users\admin\Downloads\huge.exe");
+        Assert.True(session.Trust(oversized).IsVerdictPending);
+        session.ReportImage(oversized, session.SignAsVendor(BuildMinimalPe32PlusImage(4096)), hashBudgetBytes: 0);
+        Assert.Equal(ImageSignatureTrustTier.Unknown, session.Trust(oversized).TrustTier);
+        Assert.False(session.Trust(oversized).IsVerdictPending);
+
+        session.Advance(ProcessTrustTable.VerdictWaitLimit);
+        Assert.False(session.Trust(app).IsVerdictPending);
+    }
+
+    [Fact]
+    public void SignedProgramLosesDiscountUnderUntrustedAncestorButKeepsItWhenTheUserStartedIt()
+    {
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        const string ToolPath = @"C:\Users\admin\Downloads\vendor-tool.exe";
+        using TrustSession session = CreateTrustSession();
+        TrustActor explorer = session.Start(8700, @"C:\Windows\explorer.exe");
+
+        // Benign: started from the desktop, directly or through another signed or shipped program.
+        TrustActor fromDesktop = session.StartSigned(8701, ToolPath, explorer);
+        TrustActor fromSignedSetup = session.StartSigned(8702, ToolPath, fromDesktop);
+        TrustActor shippedTool = session.Start(8703, @"C:\Windows\System32\shippedtool.exe", explorer);
+        session.ReportImage(shippedTool, unsignedPe);
+        TrustActor fromShippedTool = session.StartSigned(8704, ToolPath, shippedTool);
+        foreach (TrustActor benign in (TrustActor[])[fromDesktop, fromSignedSetup, fromShippedTool])
+        {
+            Assert.Equal(ProcessChainTrust.Clean, session.Trust(benign).ChainTrust);
+            Assert.True(session.IsDamped(benign));
+        }
+
+        // An unknown parent neither helps nor hurts, and nor does a command shell, which may run any script.
+        TrustActor orphan = session.StartSigned(8705, ToolPath, new TrustActor(4242, 42_420ul, "gone.exe"));
+        TrustActor shell = session.Start(8706, @"C:\Windows\System32\cmd.exe", explorer);
+        session.ReportImage(shell, unsignedPe);
+        TrustActor fromShell = session.StartSigned(8707, ToolPath, shell);
+        foreach (TrustActor undetermined in (TrustActor[])[orphan, fromShell])
+        {
+            Assert.Equal(ProcessChainTrust.Unknown, session.Trust(undetermined).ChainTrust);
+            Assert.True(session.IsDamped(undetermined));
+        }
+
+        // Hostile: the same signed tool, started by an unsigned dropper, directly and through a shipped shell.
+        // The dropper's own verdict arrives after its children have started.
+        TrustActor dropper = session.Start(8710, @"C:\Users\admin\Downloads\dropper.exe", explorer);
+        TrustActor direct = session.StartSigned(8711, ToolPath, dropper);
+        TrustActor dropperShell = session.Start(8712, @"C:\Windows\System32\cmd.exe", dropper);
+        TrustActor viaShell = session.StartSigned(8713, ToolPath, dropperShell);
+        Assert.Equal(ProcessChainTrust.Unknown, session.Trust(direct).ChainTrust);
+        session.ReportImage(dropper, unsignedPe);
+        foreach (TrustActor hostile in (TrustActor[])[direct, viaShell])
+        {
+            ProcessTrustSnapshot trust = session.Trust(hostile);
+            Assert.True(trust.SignatureValid);
+            Assert.False(trust.IsMixedTrustLineage);
+            Assert.Equal(ProcessChainTrust.UntrustedAncestor, trust.ChainTrust);
+            Assert.False(session.IsDamped(hostile));
+        }
+
+        // A shipped Windows program is neutral until an untrusted program uses it. A shell never is.
+        TrustActor abusedTool = session.Start(8714, @"C:\Windows\System32\shippedtool.exe", dropperShell);
+        session.ReportImage(abusedTool, unsignedPe);
+        Assert.True(session.Trust(shippedTool).IsSystemPathUnverified);
+        Assert.True(session.Trust(abusedTool).IsSystemPathUnverified);
+        Assert.False(session.Trust(shippedTool).IsUntrustedActor);
+        Assert.True(session.Trust(abusedTool).IsUntrustedActor);
+        Assert.True(session.Trust(shell).IsUntrustedActor);
+
+        // A dropper padded beyond the size limit, so that it cannot be checked, does no better than an unsigned one.
+        TrustActor padded = session.Start(8720, @"C:\Users\admin\Downloads\padded.exe", explorer);
+        session.ReportImage(padded, session.SignAsVendor(unsignedPe), hashBudgetBytes: 0);
+        TrustActor fromPadded = session.StartSigned(8721, ToolPath, padded);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(fromPadded).ChainTrust);
+        Assert.False(session.IsDamped(fromPadded));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Windows\explorer.exe")]
+    [InlineData(@"C:\Windows\System32\svchost.exe")]
+    [InlineData(@"C:\Windows\System32\RuntimeBroker.exe")]
+    public void WindowsLauncherEndsTheChainUnlessAnUntrustedProgramStartedIt(string launcherPath)
+    {
+        const string ToolPath = @"C:\Users\admin\Downloads\vendor-tool.exe";
+        const string DropperPath = @"C:\Users\admin\Downloads\dropper.exe";
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        using TrustSession session = CreateTrustSession();
+
+        // Benign: started by another launcher, by a process the guest never reported, or by one that has ended
+        // and whose ID an unsigned program got later.
+        TrustActor services = session.Start(9300, @"C:\Windows\System32\services.exe");
+        TrustActor fromServices = session.Start(9301, launcherPath, services);
+        TrustActor fromUnreported = session.Start(9302, launcherPath, new TrustActor(4242, 42ul, "gone.exe"));
+        TrustActor fromReusedId = session.Start(9303, launcherPath, new TrustActor(4300, 0ul, "gone.exe"));
+        TrustActor laterProgram = session.Start(4300, DropperPath, startKey: 900_000ul);
+        session.ReportImage(laterProgram, unsignedPe);
+        TrustActor[] genuine = [fromServices, fromUnreported, fromReusedId];
+        for (int i = 0; i < genuine.Length; i++)
+        {
+            TrustActor tool = session.StartSigned(9310 + i, ToolPath, genuine[i]);
+            Assert.Equal(ProcessChainTrust.Clean, session.Trust(tool).ChainTrust);
+            Assert.True(session.IsDamped(tool));
+        }
+
+        // Without a start key nobody can say whether the unsigned program came first. No proof either way.
+        TrustActor withoutKey = session.Start(4301, DropperPath, startKey: 0ul);
+        session.ReportImage(withoutKey, unsignedPe);
+        TrustActor ambiguous = session.Start(9304, launcherPath, withoutKey);
+        TrustActor fromAmbiguous = session.StartSigned(9313, ToolPath, ambiguous);
+        Assert.Equal(ProcessChainTrust.Unknown, session.Trust(fromAmbiguous).ChainTrust);
+        Assert.True(session.IsDamped(fromAmbiguous));
+
+        // Hostile: the dropper starts the launcher to run its own code in it, directly, below a second launcher,
+        // and while naming a Windows process as the parent. The verdict on the dropper arrives last.
+        TrustActor dropper = session.Start(9320, DropperPath, fromServices);
+        TrustActor hollowed = session.Start(9321, launcherPath, dropper);
+        TrustActor belowHollowed = session.Start(9322, @"C:\Windows\System32\svchost.exe", hollowed);
+        TrustActor spoofed = session.Start(9323, launcherPath, services, dropper.ProcessId);
+        TrustActor[] abused = [hollowed, belowHollowed, spoofed];
+        for (int i = 0; i < abused.Length; i++)
+        {
+            abused[i] = session.StartSigned(9330 + i, ToolPath, abused[i]);
+        }
+
+        session.ReportImage(dropper, unsignedPe);
+        foreach (TrustActor tool in abused)
+        {
+            Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(tool).ChainTrust);
+            Assert.False(session.IsDamped(tool));
+        }
+    }
+
+    [Fact]
+    public void UntrustedProgramOutlastsItsOwnChildrenWhenTheTableIsFull()
+    {
+        const string ToolPath = @"C:\Users\admin\Downloads\vendor-tool.exe";
+        const string DropperPath = @"C:\Users\admin\Downloads\dropper.exe";
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        HostAuthenticodeVerificationResult unsigned = new HostAuthenticodeVerifier().VerifyGuestEvent(
+            InspectImage(new TrustActor(9400, 94_000ul, DropperPath), unsignedPe));
+
+        foreach (bool startsCopiesOfItself in (bool[])[false, true])
+        {
+            using TrustSession session = CreateTrustSession();
+            TrustActor explorer = session.Start(9399, @"C:\Windows\explorer.exe");
+            TrustActor dropper = session.Start(9400, DropperPath, explorer);
+            session.ReportImage(dropper, unsignedPe);
+            for (int i = 0; i < 5000; i++)
+            {
+                var child = new TrustActor(
+                    10_000 + i,
+                    1_000_000ul + (ulong)i,
+                    startsCopiesOfItself ? DropperPath : @"C:\Windows\System32\cmd.exe");
+                _ = session.Table.RecordProcessLineage(
+                    child.ProcessId, child.ProcessStartKey, dropper.ProcessId, dropper.ProcessStartKey, child.ImagePath);
+                if (startsCopiesOfItself)
+                {
+                    _ = session.Table.RecordGuestImageSignature(InspectImage(child, unsignedPe), unsigned);
+                }
+            }
+
+            Assert.Null(session.Table.TryGetProcessTrust(10_000, 1_000_000ul));
+            TrustActor tool = session.Start(90_000, ToolPath, dropper, startKey: 5_000_000ul);
+            session.ReportImage(tool, session.SignAsVendor(unsignedPe));
+            Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(tool).ChainTrust);
+            Assert.False(session.IsDamped(tool));
+        }
+    }
+
+    [Fact]
+    public void AncestorWalkResistsParentSpoofingElevationProcessIdReuseCyclesAndLongChains()
+    {
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        const string ToolPath = @"C:\Users\admin\Downloads\vendor-tool.exe";
+        using TrustSession session = CreateTrustSession();
+        TrustActor explorer = session.Start(8800, @"C:\Windows\explorer.exe", startKey: 100ul);
+        TrustActor elevationService = session.Start(8801, @"C:\Windows\System32\svchost.exe", startKey: 101ul);
+        TrustActor dropper = session.Start(8802, @"C:\Users\admin\Downloads\dropper.exe", explorer, startKey: 102ul);
+        session.ReportImage(dropper, unsignedPe);
+
+        // Elevation: a Windows service creates the process, the program that asked for it is the declared parent.
+        TrustActor elevatedByUser = session.StartSigned(8810, ToolPath, explorer, elevationService.ProcessId);
+        Assert.Equal(ProcessChainTrust.Clean, session.Trust(elevatedByUser).ChainTrust);
+        TrustActor elevatedByDropper = session.StartSigned(8811, ToolPath, dropper, elevationService.ProcessId);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(elevatedByDropper).ChainTrust);
+
+        // Spoofing: the dropper creates the process and declares Explorer as its parent.
+        TrustActor spoofed = session.StartSigned(8812, ToolPath, explorer, dropper.ProcessId);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(spoofed).ChainTrust);
+        Assert.False(session.IsDamped(spoofed));
+
+        // The ID of the creator is reused afterwards, once by an unsigned program and once by a signed one.
+        TrustActor launcher = session.StartSigned(8820, @"C:\Program Files\Vendor\launcher.exe", explorer);
+        TrustActor launched = session.StartSigned(8821, ToolPath, explorer, launcher.ProcessId);
+        TrustActor reusedByDropper = session.Start(launcher.ProcessId, @"C:\Users\admin\Downloads\other.exe", explorer, startKey: 900_000ul);
+        session.ReportImage(reusedByDropper, unsignedPe);
+        Assert.Equal(ProcessChainTrust.Clean, session.Trust(launched).ChainTrust);
+        Assert.True(session.IsDamped(launched));
+
+        _ = session.Start(dropper.ProcessId, @"C:\Windows\explorer.exe", startKey: 900_001ul);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(spoofed).ChainTrust);
+
+        // Two processes that name each other as parent.
+        TrustActor first = session.StartSigned(8830, ToolPath, new TrustActor(8831, 88_310ul, ToolPath));
+        TrustActor second = session.StartSigned(8831, ToolPath, first);
+        Assert.Equal(ProcessChainTrust.Unknown, session.Trust(first).ChainTrust);
+        Assert.Equal(ProcessChainTrust.Unknown, session.Trust(second).ChainTrust);
+        TrustActor belowLoop = session.StartSigned(8832, ToolPath, second);
+        Assert.Equal(ProcessChainTrust.Unknown, session.Trust(belowLoop).ChainTrust);
+
+        // A long row of shells does not put enough distance between the dropper and the signed tool.
+        TrustActor previous = dropper;
+        for (int i = 0; i < 100; i++)
+        {
+            previous = session.Start(9000 + i, @"C:\Windows\System32\cmd.exe", previous);
+        }
+
+        TrustActor farAway = session.StartSigned(9200, ToolPath, previous);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(farAway).ChainTrust);
+
+        // Only the real shell ends the walk, not a program that borrows its name or its place.
+        TrustActor fakeShell = session.Start(8840, @"C:\Users\Public\explorer.exe", explorer);
+        session.ReportImage(fakeShell, unsignedPe);
+        TrustActor fromFakeShell = session.StartSigned(8841, ToolPath, fakeShell);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(fromFakeShell).ChainTrust);
+        string[] borrowedNames =
+        [
+            @"C:\Windows\System32\spool\drivers\color\svchost.exe",
+            @"C:\Windows\System32\explorer.exe",
+            @"C:\ProgramData\Sandvisor\Sandvisor.GuestAgent.exe",
+        ];
+        for (int i = 0; i < borrowedNames.Length; i++)
+        {
+            TrustActor borrower = session.Start(8850 + i, borrowedNames[i], explorer);
+            TrustActor fromBorrower = session.StartSigned(8860 + i, ToolPath, borrower);
+            Assert.Equal(ProcessChainTrust.Unknown, session.Trust(fromBorrower).ChainTrust);
+            session.WriteFile(dropper, borrowedNames[i]);
+            session.ReportImage(borrower, unsignedPe);
+            Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(fromBorrower).ChainTrust);
+        }
+
+        TrustActor replacedService = session.Start(8842, @"C:\Windows\System32\sihost.exe", explorer);
+        TrustActor fromReplacedService = session.StartSigned(8843, ToolPath, replacedService);
+        Assert.Equal(ProcessChainTrust.Clean, session.Trust(fromReplacedService).ChainTrust);
+        session.WriteFile(dropper, @"C:\Windows\System32\sihost.exe");
+        session.ReportImage(replacedService, unsignedPe);
+        Assert.Equal(ProcessChainTrust.UntrustedAncestor, session.Trust(fromReplacedService).ChainTrust);
+    }
+
+    [Fact]
+    public void SignedSetupLoadingItsOwnUnsignedPluginLosesDiscountWithoutBeingTreatedAsSideloaded()
+    {
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        const string SetupPath = @"C:\Users\admin\Downloads\setup.exe";
+        const string NsisPlugin = @"C:\Users\admin\AppData\Local\Temp\nsk4A2B.tmp\System.dll";
+
+        // Benign: the module load, the write and the file check describe the same plug-in in any order.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor explorer = session.Start(8899, @"C:\Windows\explorer.exe");
+            TrustActor setup = session.StartSigned(8900, SetupPath, explorer, overlay: NsisOverlay);
+            Assert.True(session.IsDamped(setup));
+            session.LoadModule(setup, NsisPlugin, signatureLevel: 1);
+            Assert.True(session.Trust(setup).IsMixedTrustLineage);
+            session.WriteFile(setup, NsisPlugin);
+            session.ReportImage(setup, unsignedPe, modulePath: NsisPlugin);
+            AssertOwnPlugin(session, setup);
+
+            // Programs the setup starts are judged by their own signature.
+            TrustActor installed = session.StartSigned(8901, @"C:\Program Files\Vendor\app.exe", setup);
+            Assert.Equal(ProcessChainTrust.Clean, session.Trust(installed).ChainTrust);
+            Assert.True(session.IsDamped(installed));
+
+            // Neutral is not immunity: a serious finding still revokes trust for good.
+            _ = session.Table.RecordSuspiciousBehavior(setup.ProcessId, setup.ProcessStartKey, TelemetrySignalSeverity.High);
+            Assert.True(session.Trust(setup).DampingRevoked);
+        }
+
+        // Benign: an Inno Setup program unpacks its engine, which unpacks and loads the plug-in.
+        const string InnoEngine = @"C:\Users\admin\AppData\Local\Temp\is-0AB1C.tmp\setup.tmp";
+        const string InnoPlugin = @"C:\Users\admin\AppData\Local\Temp\is-7QX2D.tmp\helper.dll";
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor setup = session.StartSigned(8910, SetupPath, overlay: InnoOverlay);
+            TrustActor engine = session.StartSigned(8911, InnoEngine, setup);
+            session.WriteFile(engine, InnoPlugin);
+            session.LoadModule(engine, InnoPlugin, signatureLevel: 1);
+            AssertOwnPlugin(session, engine);
+
+            // Hostile twin: the same engine file, but not started by its setup program.
+            TrustActor looseEngine = session.StartSigned(8912, InnoEngine);
+            session.WriteFile(looseEngine, @"C:\Users\admin\AppData\Local\Temp\is-8RY3E.tmp\helper.dll");
+            session.LoadModule(looseEngine, @"C:\Users\admin\AppData\Local\Temp\is-8RY3E.tmp\helper.dll", signatureLevel: 1);
+            Assert.True(session.Trust(looseEngine).IsMixedTrustLineage);
+        }
+
+        // An unsigned setup gains nothing.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor unsignedSetup = session.Start(8920, SetupPath);
+            session.ReportImage(unsignedSetup, [.. unsignedPe, .. NsisOverlay]);
+            session.WriteFile(unsignedSetup, NsisPlugin);
+            session.LoadModule(unsignedSetup, NsisPlugin, signatureLevel: 1);
+            AssertUnsigned(session.Trust(unsignedSetup));
+            Assert.False(session.Trust(unsignedSetup).HasOwnInstallerPlugin);
+        }
+    }
+
+    [Theory]
+    [InlineData("Created", @"C:\Users\admin\AppData\Local\Temp\nsk4A2B.tmp\System.dll")]
+    [InlineData("Modified", @"C:\Users\admin\AppData\Local\Temp\nsk4A2B.tmp\System.dll")]
+    [InlineData("Renamed", @"C:\Users\admin\AppData\Local\Temp\nsk4A2B.tmp\System.dll")]
+    [InlineData("Renamed", @"C:\Users\admin\AppData\Local\Temp\nsk4A2B.tmp")]
+    [InlineData("Renamed", @"C:\Users\admin\AppData\Local\Temp")]
+    [InlineData("Created", @"C:\Users\admin\AppData\Local\Temp\NSK4A2~1.TMP\System.dll")]
+    public void SetupPluginTouchedByAnotherProcessIsStillSideloading(string action, string path)
+    {
+        const string Plugin = @"C:\Users\admin\AppData\Local\Temp\nsk4A2B.tmp\System.dll";
+        using TrustSession session = CreateTrustSession();
+        TrustActor setup = session.StartSigned(8950, @"C:\Users\admin\Downloads\setup.exe", overlay: NsisOverlay);
+        TrustActor other = session.Start(8951, @"C:\Users\admin\Downloads\dropper.exe");
+        session.WriteFile(setup, Plugin);
+        session.LoadModule(setup, Plugin, signatureLevel: 1);
+        AssertOwnPlugin(session, setup);
+
+        session.WriteFile(other, path, action, oldPath: action == "Renamed" ? @"C:\Users\Public\staged" : null);
+        Assert.True(session.Trust(setup).IsMixedTrustLineage);
+        Assert.True(session.Trust(setup).DampingRevoked);
+        Assert.False(session.Trust(setup).HasOwnInstallerPlugin);
+    }
+
+    [Fact]
+    public void UnsignedModuleOutsideTheSetupsOwnFolderIsStillSideloading()
+    {
+        byte[] unsignedPe = BuildMinimalPe32PlusImage(4096);
+        const string SetupPath = @"C:\Users\admin\Downloads\setup.exe";
+        const string NsisPlugin = @"C:\Users\admin\AppData\Local\Temp\nsk4A2B.tmp\System.dll";
+        string[] otherPlaces =
+        [
+            @"C:\Users\admin\Downloads\version.dll",
+            @"C:\Users\admin\AppData\Local\Temp\version.dll",
+            @"C:\Users\admin\AppData\Local\Temp\unpacked\System.dll",
+            @"C:\Users\admin\AppData\Local\Temp\unpacked\nsk4A2B.tmp\System.dll",
+            @"C:\Users\admin\AppData\Local\Temp\is-7QX2D.tmp\helper.dll",
+            @"C:\ProgramData\nsk4A2B.tmp\System.dll",
+        ];
+        foreach (string module in otherPlaces)
+        {
+            using TrustSession session = CreateTrustSession();
+            TrustActor setup = session.StartSigned(8960, SetupPath, overlay: NsisOverlay);
+            session.WriteFile(setup, module);
+            session.LoadModule(setup, module, signatureLevel: 1);
+            Assert.True(session.Trust(setup).IsMixedTrustLineage, module);
+        }
+
+        // A signed program that is no setup program does not become one by using such a folder.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor app = session.StartSigned(8961, @"C:\Users\admin\Downloads\vendor-tool.exe");
+            session.WriteFile(app, NsisPlugin);
+            session.LoadModule(app, NsisPlugin, signatureLevel: 1);
+            Assert.True(session.Trust(app).IsMixedTrustLineage);
+        }
+
+        // Patched signed code is worse than unsigned code.
+        using (TrustSession session = CreateTrustSession())
+        {
+            byte[] patched = session.SignAsVendor(unsignedPe);
+            patched[0x300] ^= 0xFF;
+            TrustActor setup = session.StartSigned(8962, SetupPath, overlay: NsisOverlay);
+            session.WriteFile(setup, NsisPlugin);
+            session.LoadModule(setup, NsisPlugin, signatureLevel: 1);
+            AssertOwnPlugin(session, setup);
+            session.ReportImage(setup, patched, modulePath: NsisPlugin);
+            Assert.True(session.Trust(setup).IsMixedTrustLineage);
+        }
+
+        // Without complete file events nobody can say who wrote the plug-in.
+        using (TrustSession session = CreateTrustSession())
+        {
+            TrustActor setup = session.StartSigned(8963, SetupPath, overlay: NsisOverlay);
+            session.WriteFile(setup, NsisPlugin);
+            session.LoadModule(setup, NsisPlugin, signatureLevel: 1);
+            session.Send(drops: new TelemetryCategoryDropDelta(FileMutationDropped: 1));
+            Assert.True(session.Trust(setup).IsMixedTrustLineage);
+        }
+    }
+
     // ---------- Helpers ----------
+
+    private static ReadOnlySpan<byte> NsisOverlay => "\0\0\0\0NullsoftInst"u8;
+
+    private static ReadOnlySpan<byte> InnoOverlay => "Inno Setup Setup Data (6"u8;
+
+    private static void AssertOwnPlugin(TrustSession session, TrustActor setup)
+    {
+        ProcessTrustSnapshot trust = session.Trust(setup);
+        Assert.True(trust.SignatureValid);
+        Assert.True(trust.HasOwnInstallerPlugin);
+        Assert.False(trust.IsMixedTrustLineage);
+        Assert.False(trust.DampingRevoked);
+        Assert.False(session.IsDamped(setup));
+    }
+
+    private static void AssertUnsigned(ProcessTrustSnapshot trust)
+    {
+        Assert.Equal(ImageSignatureTrustTier.Unsigned, trust.TrustTier);
+        Assert.False(trust.IsSystemPathUnverified);
+        Assert.True(trust.DampingRevoked);
+    }
+
+    private static TelemetryProcessRecord CreateProcessRecord(
+        TrustActor process,
+        TrustActor parent = default,
+        int creatorProcessId = 0) =>
+        new(
+            process.ProcessId,
+            parent.ProcessId,
+            Path.GetFileName(process.ImagePath),
+            process.ImagePath,
+            CommandLine: null,
+            DateTimeOffset.UtcNow,
+            ProcessStartKey: process.ProcessStartKey,
+            ParentProcessStartKey: parent.ProcessStartKey,
+            CreatorProcessId: creatorProcessId);
+
+    private static TelemetryFileEvent CreateWriteEvent(
+        TrustActor writer,
+        string path,
+        string action = "Created",
+        string? oldPath = null,
+        long sequence = 1) =>
+        new(
+            sequence,
+            DateTimeOffset.UtcNow,
+            action,
+            path,
+            Path.GetFileName(writer.ImagePath),
+            writer.ProcessId,
+            OldPath: oldPath,
+            ProcessStartKey: writer.ProcessStartKey);
+
+    private static TelemetryStructuredEtwEvent CreateModuleLoad(
+        TrustActor process,
+        string modulePath,
+        byte signatureLevel,
+        long sequence = 1) =>
+        new(
+            sequence,
+            DateTimeOffset.UtcNow,
+            TelemetryStructuredEtwKind.ModuleLoad,
+            process.ProcessId,
+            process.ProcessStartKey,
+            Path.GetFileName(process.ImagePath),
+            "ModuleLoad",
+            modulePath,
+            Detail: null,
+            SignatureLevel: signatureLevel);
+
+    private static GuestProcessImageSignatureEvent InspectImage(
+        TrustActor process,
+        byte[] peBytes,
+        string? modulePath = null,
+        long hashBudgetBytes = PeStaticInspector.DefaultSandboxHashBudgetBytes)
+    {
+        using var stream = new MemoryStream(peBytes, writable: false);
+        PeStaticInspectionResult inspected = PeStaticInspector.InspectStream(
+            stream,
+            ref hashBudgetBytes,
+            cancellationToken: TestContext.Current.CancellationToken);
+        return new GuestProcessImageSignatureEvent(
+            process.ProcessId,
+            process.ProcessStartKey,
+            modulePath ?? process.ImagePath,
+            inspected.FileSizeBytes,
+            inspected.HeaderIdentity.TimeDateStamp,
+            inspected.HeaderIdentity.SizeOfImage,
+            inspected.HeaderIdentity.CheckSum,
+            modulePath is null ? GuestImageHeaderMatchState.LiveHeaderMatched : GuestImageHeaderMatchState.NotChecked,
+            inspected.Flags,
+            inspected.VersionProfile.Marker,
+            inspected.AuthentihashSha256Hex,
+            inspected.CertBlobSha256Hex,
+            inspected.EmbeddedPkcs7Der,
+            inspected.VersionProfile.CompanyName,
+            inspected.VersionProfile.ProductName,
+            inspected.VersionProfile.OriginalFileName,
+            DateTimeOffset.UtcNow,
+            modulePath is null ? GuestImageKind.ProcessExe : GuestImageKind.LoadedModule);
+    }
+
+    private TrustSession CreateTrustSession() => new(Path.Combine(_tempRoot, Guid.NewGuid().ToString("N")));
+
+    private readonly record struct TrustActor(int ProcessId, ulong ProcessStartKey, string ImagePath);
+
+    /// <summary>
+    /// A detection pipeline fed with guest batches, one event at a time, so that arrival order is explicit.
+    /// Signature results are produced by inspecting real PE bytes and verified against a test root.
+    /// </summary>
+    private sealed class TrustSession : IDisposable
+    {
+        private readonly RSA _rootKey = RSA.Create(2048);
+        private readonly RSA _leafKey = RSA.Create(2048);
+        private readonly X509Certificate2 _rootCa;
+        private readonly X509Certificate2 _leaf;
+        private readonly ModelProtocolClients _clients = new();
+        private readonly SandboxDetectionPipeline _pipeline;
+        private long _timestamp = Stopwatch.Frequency;
+        private long _sequence;
+
+        public TrustSession(string root)
+        {
+            Directory.CreateDirectory(root);
+            _rootCa = CreateTestRootCa(_rootKey, "CN=Trust Session Root");
+            _leaf = CreateIssuedCodeSigningCert(_leafKey, "CN=Vendor, O=Vendor", _rootCa, _rootKey);
+            Table = new ProcessTrustTable(() => _timestamp);
+            _pipeline = new SandboxDetectionPipeline(
+                "trust-session",
+                "trust-session",
+                ownerSid: null,
+                new RulePackManager(root, NullLogger.Instance),
+                new ModelVaultStore(root, _clients, NullLogger.Instance),
+                _clients,
+                new NeroReportEngine(_clients),
+                NullLogger.Instance,
+                timestampProvider: () => _timestamp,
+                processTrustTable: Table,
+                authenticodeVerifier: new HostAuthenticodeVerifier(testCustomTrustRootsDer: [_rootCa.RawData]));
+        }
+
+        public ProcessTrustTable Table { get; }
+
+        public byte[] SignAsVendor(byte[] unsignedPe) => EmbedAuthenticodeSignature(unsignedPe, _leaf, _leafKey, [_rootCa]);
+
+        public void Advance(TimeSpan elapsed) => _timestamp += (long)(elapsed.TotalSeconds * Stopwatch.Frequency);
+
+        public TrustActor Start(
+            int processId,
+            string imagePath,
+            TrustActor parent = default,
+            int creatorProcessId = 0,
+            ulong? startKey = null)
+        {
+            var actor = new TrustActor(processId, startKey ?? (ulong)processId * 10ul, imagePath);
+            Send(processes: [CreateProcessRecord(actor, parent, creatorProcessId)]);
+            return actor;
+        }
+
+        public TrustActor StartSigned(
+            int processId,
+            string imagePath,
+            TrustActor parent = default,
+            int creatorProcessId = 0,
+            ReadOnlySpan<byte> overlay = default)
+        {
+            TrustActor actor = Start(processId, imagePath, parent, creatorProcessId);
+            ReportImage(actor, SignAsVendor([.. BuildMinimalPe32PlusImage(4096), .. overlay]));
+            Assert.Equal(ImageSignatureTrustTier.TrustedVendor, Trust(actor).TrustTier);
+            return actor;
+        }
+
+        public void WriteFile(TrustActor writer, string path, string action = "Created", string? oldPath = null) =>
+            Send(files: [CreateWriteEvent(writer, path, action, oldPath, ++_sequence)]);
+
+        public void LoadModule(TrustActor process, string modulePath, byte signatureLevel) =>
+            Send(etw: [CreateModuleLoad(process, modulePath, signatureLevel, ++_sequence)]);
+
+        public void ReportImage(
+            TrustActor process,
+            byte[] peBytes,
+            string? modulePath = null,
+            long hashBudgetBytes = PeStaticInspector.DefaultSandboxHashBudgetBytes) =>
+            Send(images: [InspectImage(process, peBytes, modulePath, hashBudgetBytes)]);
+
+        /// <summary>Lets <paramref name="process"/> list the credential vault and returns the rules that reported it.</summary>
+        public IReadOnlyList<string> EnumerateVault(TrustActor process) =>
+            Send(apis:
+            [
+                new TelemetryApiEvent(
+                    ++_sequence,
+                    DateTimeOffset.UtcNow,
+                    0x0509u,
+                    "CryptoTls",
+                    "VaultEnumerateItems",
+                    "vaultcli.dll",
+                    "vault=web",
+                    "0x0",
+                    Path.GetFileName(process.ImagePath),
+                    process.ProcessId,
+                    ThreadId: process.ProcessId + 1,
+                    process.ProcessStartKey,
+                    1u),
+            ]);
+
+        public ProcessTrustSnapshot Trust(TrustActor process)
+        {
+            ProcessTrustSnapshot? trust = Table.TryGetProcessTrust(process.ProcessId, process.ProcessStartKey);
+            Assert.NotNull(trust);
+            return trust;
+        }
+
+        public bool IsDamped(TrustActor process) =>
+            EvaluateInstallerNoise(Table, process.ProcessId, process.ProcessStartKey, process.ImagePath).IsDamped;
+
+        /// <summary>Returns the rules that matched.</summary>
+        public IReadOnlyList<string> Send(
+            IReadOnlyList<TelemetryProcessRecord>? processes = null,
+            IReadOnlyList<TelemetryFileEvent>? files = null,
+            IReadOnlyList<TelemetryStructuredEtwEvent>? etw = null,
+            IReadOnlyList<GuestProcessImageSignatureEvent>? images = null,
+            IReadOnlyList<TelemetryApiEvent>? apis = null,
+            TelemetryCategoryDropDelta? drops = null)
+        {
+            DetectionBatchOutput output = _pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(
+                ++_sequence,
+                processes ?? [],
+                files ?? [],
+                [],
+                [],
+                CategoryDropDelta: drops,
+                ProcessImageSignatures: images,
+                StructuredEtwEvents: etw,
+                ApiEvents: apis));
+            return [.. output.Findings.Select(static finding => finding.RuleId)];
+        }
+
+        public void Dispose()
+        {
+            _clients.Dispose();
+            _leaf.Dispose();
+            _rootCa.Dispose();
+            _leafKey.Dispose();
+            _rootKey.Dispose();
+        }
+    }
+
+    /// <summary>The telemetry side of the service over one data folder, which outlives a restart of the service.</summary>
+    private sealed class TelemetryHost : IAsyncDisposable
+    {
+        private readonly SandvisorConfigStore _configStore;
+        private readonly HcnNetworkManager _hcn = new();
+        private readonly WarmStandbyPool _standby;
+        private readonly GuestControlClient _guestClient = new();
+        private readonly SandboxRuntimeCoordinator _runtime;
+        private long _sequence;
+
+        public TelemetryHost(string root)
+        {
+            _configStore = new SandvisorConfigStore(root);
+            _configStore.EnsureDirectoryStructure();
+            var hcs = new HcsComputeManager();
+            var vhdx = new VhdxManager();
+            _standby = new WarmStandbyPool(_configStore, hcs, _hcn, vhdx);
+            _runtime = new SandboxRuntimeCoordinator(
+                _configStore, hcs, _hcn, vhdx, _standby, _guestClient, NullLogger.Instance);
+            Coordinator = new SandboxTelemetryCoordinator(_configStore, _guestClient, _runtime);
+        }
+
+        public SandboxTelemetryCoordinator Coordinator { get; private set; }
+
+        public SandboxTelemetryDatabase OpenDatabase(string sandboxId) =>
+            new(sandboxId, sandboxId, SandboxTelemetryDatabase.GetDatabasePath(_configStore.DataRootPath, sandboxId));
+
+        public void RestartService()
+        {
+            Coordinator.Dispose();
+            Coordinator = new SandboxTelemetryCoordinator(_configStore, _guestClient, _runtime);
+        }
+
+        public void Merge(
+            string sandboxId,
+            Guid? vmId,
+            bool isResuming = false,
+            IReadOnlyList<TelemetryProcessRecord>? processes = null,
+            IReadOnlyList<TelemetryFileEvent>? files = null,
+            IReadOnlyList<TelemetryStructuredEtwEvent>? etw = null,
+            IReadOnlyList<GuestProcessImageSignatureEvent>? images = null,
+            string? agentInstanceId = null) =>
+            Coordinator.MergeGuestBatch(
+                sandboxId,
+                sandboxId,
+                new GuestTelemetryBatch(
+                    ++_sequence,
+                    processes ?? [],
+                    files ?? [],
+                    [],
+                    [],
+                    AgentInstanceId: agentInstanceId,
+                    ProcessImageSignatures: images,
+                    StructuredEtwEvents: etw),
+                vmId,
+                isResumingSavedState: isResuming);
+
+        public ProcessTrustSnapshot? FindTrust(string sandboxId, TrustActor process) =>
+            Coordinator.TryGetProcessTrustTable(sandboxId, out ProcessTrustTable? table)
+                ? table!.TryGetProcessTrust(process.ProcessId, process.ProcessStartKey)
+                : null;
+
+        public ProcessTrustSnapshot Trust(string sandboxId, TrustActor process)
+        {
+            ProcessTrustSnapshot? trust = FindTrust(sandboxId, process);
+            Assert.NotNull(trust);
+            return trust;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Coordinator.Dispose();
+            await _standby.DisposeAsync();
+            _hcn.Dispose();
+            _configStore.Dispose();
+        }
+    }
+
+    // Just above the 64 MiB limit that applies to everything except main programs.
+    private const int LargeProgramPayloadBytes = 65 * 1024 * 1024;
+
+    private static async Task<GuestProcessImageSignatureEvent> InspectWithWorkerAsync(
+        GuestImageSignatureWorker worker,
+        SemaphoreSlim completed,
+        int processId,
+        ulong processStartKey,
+        string imagePath,
+        GuestImageKind imageKind = GuestImageKind.ProcessExe)
+    {
+        Assert.True(worker.Enqueue(processId, processStartKey, imagePath, DateTimeOffset.UtcNow, imageKind));
+        Assert.True(await completed.WaitAsync(TimeSpan.FromSeconds(60), TestContext.Current.CancellationToken));
+        List<GuestProcessImageSignatureEvent>? batch = worker.DrainCompletedBatch(16, 1024 * 1024);
+        Assert.NotNull(batch);
+        return Assert.Single(batch);
+    }
+
+    private static TrustDampingDecision EvaluateInstallerNoise(
+        ProcessTrustTable table,
+        int processId,
+        ulong processStartKey,
+        string imagePath) =>
+        table.EvaluateDamping(new TrustDampingContext(
+            processId,
+            processStartKey,
+            imagePath,
+            "Generic.Installer.TempDrop",
+            "InstallerTempDrop",
+            AstaRuleLayer.Generic,
+            TelemetrySignalSeverity.Low));
 
     private static string ResolveRealEmbeddedSignedWindowsBinary()
     {
@@ -1158,6 +2576,33 @@ public sealed class AuthenticodeAndSignatureTrustIntegrationTests : IAsyncDispos
         result[0] = 0; // CompressionNone
         rawBody.CopyTo(result, 1);
         return result;
+    }
+
+    /// <summary>Ends early, or runs a callback once, when reading reaches an offset.</summary>
+    private sealed class InterruptingReadStream(byte[] content, long interruptAtOffset, Action? onInterrupt)
+        : MemoryStream(content, writable: false)
+    {
+        private bool _interrupted;
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            // The certificate table at the end is read before hashing starts and must stay readable.
+            if (Position >= interruptAtOffset && Position < Length - (1024 * 1024))
+            {
+                if (onInterrupt is null)
+                {
+                    return 0;
+                }
+
+                if (!_interrupted)
+                {
+                    _interrupted = true;
+                    onInterrupt();
+                }
+            }
+
+            return base.Read(buffer, offset, count);
+        }
     }
 
     private sealed class CountingReadStream(Stream inner) : Stream

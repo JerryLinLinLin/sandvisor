@@ -457,6 +457,25 @@ internal sealed partial class SandboxTelemetryCoordinator
         }
 
         ClearDetectionRuntimeState(trimmedId);
+
+        lock (GetIngestLock(trimmedId))
+        {
+            if (TryGetProcessTrustTable(trimmedId, out ProcessTrustTable? trustTable)
+                && trustTable?.SerializeState() is { } trustState)
+            {
+                _ = TryExecuteWithDatabase(
+                    trimmedId,
+                    fallbackName: null,
+                    createIfMissing: false,
+                    preOpenGuard: null,
+                    db =>
+                    {
+                        db.SaveProcessTrustState(trustState);
+                        return true;
+                    },
+                    out _);
+            }
+        }
     }
 
     public void RecordForensicHold(string sandboxId, string? reason)
@@ -1164,6 +1183,17 @@ internal sealed partial class SandboxTelemetryCoordinator
 
         SandboxDetectionPipeline pipeline = GetOrCreatePipeline(sandboxId, sandboxName, ownerSid ?? db.OwnerSid);
         pipeline.EnsureHydrated(db);
+
+        // This batch changes the table, so a stored copy is outdated from here on. Without one, a resume after a
+        // service restart starts with no trust at all, which is safer than trust that misses the latest evidence.
+        string? savedTrustState = db.TakeProcessTrustState();
+        ProcessTrustTable trustTable = GetOrCreateProcessTrustTable(sandboxId);
+        if (!trustTable.IsFollowing(db.CurrentBootSeq))
+        {
+            trustTable.StartFollowing(db.CurrentBootSeq, isResumingSavedState, savedTrustState);
+        }
+
+        trustTable.RecordAgentInstance(batch.AgentInstanceId);
 
         // Run Asta + Julius in memory BEFORE SQLite write transaction.
         DetectionBatchOutput detectionOutput = pipeline.EvaluateGuestBatch(batch);
@@ -2629,8 +2659,12 @@ internal sealed partial class SandboxTelemetryCoordinator
                 coalescer.Dispose();
             }
 
+            DetectionBatchOutput? releasedMatches = null;
             if (_pipelines.TryRemove(sandboxId, out SandboxDetectionPipeline? removed))
             {
+                // Reboot, hibernation, and forensic hold detach the pipeline without a final evaluation.
+                // Matches still waiting for a process identity must be stored as findings, not dropped.
+                _ = removed.TryReleaseHeldMatches(DateTimeOffset.UtcNow, out releasedMatches);
                 removed.MarkFinalized();
             }
 
@@ -2639,6 +2673,21 @@ internal sealed partial class SandboxTelemetryCoordinator
             if (_pendingSliceFlushTimers.TryRemove(sandboxId, out PendingSliceFlushSlot? flushSlot))
             {
                 flushSlot.Dispose();
+            }
+
+            if (releasedMatches is not null)
+            {
+                _ = TryExecuteWithDatabase(
+                    sandboxId,
+                    fallbackName: null,
+                    createIfMissing: false,
+                    preOpenGuard: null,
+                    db =>
+                    {
+                        removed!.PersistBatchOutput(db, releasedMatches);
+                        return true;
+                    },
+                    out _);
             }
         }
     }

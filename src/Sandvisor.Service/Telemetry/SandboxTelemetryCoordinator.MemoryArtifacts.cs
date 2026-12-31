@@ -69,7 +69,7 @@ internal sealed partial class SandboxTelemetryCoordinator
     {
         public Lock SyncRoot { get; } = new();
         public Dictionary<string, InFlightMemoryArtifact> InFlight { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public HashSet<string> CompletedSha256 { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<(string Sha256Hex, bool IsRemoteWrite)> CompletedCaptures { get; } = [];
         public int CompletedCount;
         public long CompletedBytes;
         public int LowPriorityCompletedCount;
@@ -164,7 +164,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         {
             PurgeExpiredInFlightLocked(state, nowTimestamp);
 
-            if (state.CompletedSha256.Contains(chunk.Sha256Hex))
+            if (state.CompletedCaptures.Contains(GetCaptureKey(chunk.Sha256Hex, chunk.Reason)))
             {
                 if (state.InFlight.Remove(safeArtifactId, out InFlightMemoryArtifact? duplicateEntry))
                 {
@@ -291,7 +291,7 @@ internal sealed partial class SandboxTelemetryCoordinator
                 || (completedIsLowPriority
                     && (state.LowPriorityCompletedCount >= MaxLowPriorityMemoryArtifactsPerSandbox
                         || state.LowPriorityCompletedBytes + finalBytes.Length > MaxLowPriorityMemoryArtifactTotalBytesPerSandbox))
-                || !state.CompletedSha256.Add(actualRawSha256))
+                || !state.CompletedCaptures.Add(GetCaptureKey(actualRawSha256, completed.Reason)))
             {
                 return null;
             }
@@ -320,7 +320,7 @@ internal sealed partial class SandboxTelemetryCoordinator
             dotNetTag);
         if (string.IsNullOrWhiteSpace(hostFilePath))
         {
-            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length, completedIsLowPriority);
+            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, completed.Reason, finalBytes.Length, completedIsLowPriority);
             return null;
         }
 
@@ -356,7 +356,7 @@ internal sealed partial class SandboxTelemetryCoordinator
         if (!persisted)
         {
             TryDeleteFileBestEffort(hostFilePath);
-            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, finalBytes.Length, completedIsLowPriority);
+            RollbackCompletedMemoryArtifactQuota(state, actualRawSha256, completed.Reason, finalBytes.Length, completedIsLowPriority);
             return null;
         }
 
@@ -418,6 +418,16 @@ internal sealed partial class SandboxTelemetryCoordinator
         return result;
     }
 
+    /// <summary>
+    /// The same bytes are judged differently when they were written into another process, so a capture of such a
+    /// write does not stand in for one of memory that was made executable.
+    /// </summary>
+    private static (string Sha256Hex, bool IsRemoteWrite) GetCaptureKey(string sha256Hex, uint reason) =>
+        (sha256Hex.ToLowerInvariant(), IsRemoteWrite(reason));
+
+    /// <summary>The hook captures a remote write under this reason unless it is a whole program.</summary>
+    private static bool IsRemoteWrite(uint reason) => (SvMemoryPayloadReason)reason == SvMemoryPayloadReason.HollowedImage;
+
     private static StaticCapabilityProfile? AnalyzeReconstructedMemoryArtifactBestEffort(
         byte[] finalBytes,
         string hostFilePath,
@@ -445,7 +455,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                 Path.GetFileName(hostFilePath),
                 sourceKind,
                 linkedProcessId: processId > 0 ? processId : null,
-                linkedProcessStartKey: processStartKey);
+                linkedProcessStartKey: processStartKey,
+                isRemoteWrite: IsRemoteWrite(reason));
         }
         catch (Exception ex) when (ex is BadImageFormatException or IOException or InvalidDataException or ArgumentException)
         {
@@ -487,12 +498,13 @@ internal sealed partial class SandboxTelemetryCoordinator
     private static void RollbackCompletedMemoryArtifactQuota(
         SandboxMemoryArtifactState state,
         string rawSha256,
+        uint reason,
         int finalBytesLength,
         bool isLowPriority)
     {
         lock (state.SyncRoot)
         {
-            _ = state.CompletedSha256.Remove(rawSha256);
+            _ = state.CompletedCaptures.Remove(GetCaptureKey(rawSha256, reason));
             state.CompletedCount = Math.Max(0, state.CompletedCount - 1);
             state.CompletedBytes = Math.Max(0L, state.CompletedBytes - finalBytesLength);
             if (isLowPriority)

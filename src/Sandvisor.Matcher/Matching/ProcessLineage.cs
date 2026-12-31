@@ -48,11 +48,7 @@ internal static class ProcessLineage
                 return false;
             }
 
-            // Strictly decreasing starts reject cycles without a separate visited set.
-            if (--budget < 0 || current.ParentKey == 0
-                || !starts.TryGetValue(current.ParentKey, out ProcessLifetime owner)
-                || owner.Key != current.ParentKey || owner.Pid != current.ParentPid || owner.Pid <= 0
-                || owner.Pid == current.Pid || owner.Started >= current.Started || owner.Exited <= current.Started)
+            if (--budget < 0 || !TryGetParent(current, starts, out ProcessLifetime owner))
             {
                 return null;
             }
@@ -76,5 +72,18 @@ internal static class ProcessLineage
         // not a truncated search. A missing intermediate link above remains unknown.
         truncated = transitive && current.ParentKey != 0 && exactDistance != limit;
         return truncated ? null : false;
+    }
+
+    /// <summary>Strictly decreasing starts reject cycles without a separate visited set.</summary>
+    internal static bool TryGetParent(
+        in ProcessLifetime process,
+        IReadOnlyDictionary<ulong, ProcessLifetime> starts,
+        out ProcessLifetime parent)
+    {
+        parent = default;
+        return process.ParentKey != 0
+            && starts.TryGetValue(process.ParentKey, out parent)
+            && parent.Key == process.ParentKey && parent.Pid == process.ParentPid && parent.Pid > 0
+            && parent.Pid != process.Pid && parent.Started < process.Started && !(parent.Exited <= process.Started);
     }
 }

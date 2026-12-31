@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "identities": {
+    "chrome": { "names": ["chrome.exe"], "tier": ["TrustedVendor"], "signerOrg": ["Google LLC"] },
+    "edge": { "names": ["msedge.exe"], "tier": ["MicrosoftApp"], "signerOrg": ["Microsoft Corporation"] },
+    "firefox": { "names": ["firefox.exe"], "tier": ["TrustedVendor"], "signerOrg": ["Mozilla Corporation"] },
+    "brave": { "names": ["brave.exe"], "tier": ["TrustedVendor"], "signerOrg": ["Brave Software, Inc."] },
+    "opera": { "names": ["opera.exe"], "tier": ["TrustedVendor"], "signerOrg": ["Opera Norway AS"] },
+    "vivaldi": { "names": ["vivaldi.exe"], "tier": ["TrustedVendor"], "signerOrg": ["Vivaldi Technologies AS"] }
+  },
+  "exceptions": [
+    {
+      "id": "Browser.SiteLookup",
+      "rules": [
+        "SV.C2.Channel.PasteSiteFetch",
+        "SV.C2.Channel.DynamicDns",
+        "SV.C2.Channel.CloudTunnel"
+      ],
+      "actors": ["chrome", "edge", "firefox", "brave", "opera", "vivaldi"],
+      "scope": "action",
+      "behavior": { "dnsQueryType": ["1", "28", "65"] },
+      "owner": "detection",
+      "reviewBy": "2027-06-30",
+      "proof": {
+        "benign": "Signed Chrome looks up a paste site",
+        "hostile": "Unsigned program named chrome.exe looks up a paste site"
+      },
+      "title": "Signed browser looked up a paste, dynamic DNS, or tunnel site",
+      "reason": "Browsers look up whatever site a page or the user opens. This browser's signature was verified and it only made an ordinary address lookup.",
+      "i18n": {
+        "zh-CN": {
+          "title": "已验证签名的浏览器查询了粘贴板、动态域名或隧道站点",
+          "reason": "浏览器会查询用户或网页打开的任何网站。该浏览器的签名已通过验证，且只进行了普通的地址查询。"
+        },
+        "zh-TW": {
+          "title": "已驗證簽章的瀏覽器查詢了貼上板、動態網域或通道站點",
+          "reason": "瀏覽器會查詢使用者或網頁開啟的任何網站。此瀏覽器的簽章已通過驗證，且只進行了一般的位址查詢。"
+        },
+        "ja-JP": {
+          "title": "署名を確認済みのブラウザーがペースト、動的 DNS、またはトンネルのサイトを検索しました",
+          "reason": "ブラウザーは、ユーザーやページが開くサイトの名前を検索します。このブラウザーの署名は確認済みで、通常のアドレス検索のみを行いました。"
+        }
+      }
+    },
+    {
+      "id": "Firefox.ChildSetup",
+      "rules": [
+        "SV.Hook.Inject.RemoteSectionMap",
+        "SV.Hook.Inject.ProcessHollowing"
+      ],
+      "actors": ["firefox"],
+      "scope": "ownChild",
+      "behavior": { "api": ["NtMapViewOfSection", "NtMapViewOfSectionEx", "ProcessHollowing"] },
+      "owner": "detection",
+      "reviewBy": "2027-06-30",
+      "proof": {
+        "benign": "Installed Firefox prepares a Firefox process that it just started",
+        "hostile": "Unsigned program named firefox.exe prepares a copy of itself"
+      },
+      "title": "Firefox prepared one of its own new processes",
+      "reason": "Firefox places startup code in every process it starts from its own program file. The signature of both processes was verified, and no other program was changed.",
+      "i18n": {
+        "zh-CN": {
+          "title": "Firefox 准备了自己新启动的进程",
+          "reason": "Firefox 会在它用自身程序文件启动的每个进程中放入启动代码。两个进程的签名均已通过验证，且没有更改其他程序。"
+        },
+        "zh-TW": {
+          "title": "Firefox 準備了自己新啟動的處理程序",
+          "reason": "Firefox 會在它用自身程式檔案啟動的每個處理程序中放入啟動程式碼。兩個處理程序的簽章均已通過驗證，且沒有變更其他程式。"
+        },
+        "ja-JP": {
+          "title": "Firefox が自身の新しいプロセスを準備しました",
+          "reason": "Firefox は、自身のプログラムファイルから起動するすべてのプロセスに起動用のコードを配置します。両方のプロセスの署名は確認済みで、ほかのプログラムは変更されていません。"
+        }
+      }
+    },
+    {
+      "id": "Firefox.OwnHooks",
+      "rules": ["SV.Hook.Evasion.UnhookProtectText"],
+      "actors": ["firefox"],
+      "scope": "ownProcess",
+      "behavior": { "api": ["UnhookProtectText"] },
+      "owner": "detection",
+      "reviewBy": "2027-06-30",
+      "proof": {
+        "benign": "Installed Firefox changes system code inside its own process",
+        "hostile": "Unsigned program named firefox.exe changes system code inside its own process"
+      },
+      "title": "Firefox changed system code inside its own process",
+      "reason": "Firefox adjusts a few Windows functions inside its own processes to block harmful add-on libraries. Its signature was verified, and removing Sandvisor's own monitoring is reported separately.",
+      "i18n": {
+        "zh-CN": {
+          "title": "Firefox 更改了自身进程内的系统代码",
+          "reason": "Firefox 会在自身进程内调整少数 Windows 函数，以阻止有害的附加库。它的签名已通过验证；移除 Sandvisor 自身监控的行为会另行报告。"
+        },
+        "zh-TW": {
+          "title": "Firefox 變更了自身處理程序內的系統程式碼",
+          "reason": "Firefox 會在自身處理程序內調整少數 Windows 函式，以阻擋有害的附加程式庫。它的簽章已通過驗證；移除 Sandvisor 自身監控的行為會另行回報。"
+        },
+        "ja-JP": {
+          "title": "Firefox が自身のプロセス内のシステムコードを変更しました",
+          "reason": "Firefox は、有害な追加ライブラリをブロックするために、自身のプロセス内で一部の Windows 関数を調整します。署名は確認済みです。Sandvisor 自身の監視を取り除く動作は別に報告されます。"
+        }
+      }
+    }
+  ]
+}

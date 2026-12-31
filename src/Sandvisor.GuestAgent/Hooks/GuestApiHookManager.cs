@@ -81,7 +81,6 @@ public sealed class GuestApiHookManager : IDisposable
             onSnapshotRequestPending: () => Volatile.Read(ref workerRef)?.SignalWake(),
             onInlineMemoryArtifactCaptured: HandleCapturedMemoryArtifact,
             getHookArtifactNames: GetActiveHookArtifactNames,
-            getProtectedInfraPids: _telemetryCollector.GetProtectedInfraPidsSnapshot,
             tryInjectChildProcess: TryInjectChildProcessSynchronized);
         _snapshotWorker = new MemorySnapshotWorker(
             _telemetryCollector,
@@ -361,7 +360,7 @@ public sealed class GuestApiHookManager : IDisposable
 
                     string? imagePath = ApiHookInjector.TryQueryProcessImageName(rawQueryProc);
                     string? imageName = !string.IsNullOrWhiteSpace(imagePath) ? Path.GetFileName(imagePath) : null;
-                    if (_telemetryCollector.IsNoisyOrInfraProcess(imageName))
+                    if (_telemetryCollector.IsNoisyOrInfraProcess(imageName, imagePath))
                     {
                         RecordAttemptedLateAttachStartKey(observedStartKey);
                         return new HookInjectionResult(HookInjectionStatus.Skipped, null, "NoisyOrInfraProcess");
@@ -426,6 +425,18 @@ public sealed class GuestApiHookManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Hooks a suspended process that was registered with its late attach suppressed. If that does not work, the
+    /// process is queued for the late attach after all.
+    /// </summary>
+    internal void InjectSuspendedProcessOrAttachLate(int pid)
+    {
+        if (TryInjectSuspendedProcessByPid(pid).Status != HookInjectionStatus.Injected)
+        {
+            EnqueueLateAttachCandidate(pid, processStartKey: 0ul);
+        }
+    }
+
     internal unsafe HookInjectionResult TryInjectSuspendedProcessByPid(int pid)
     {
         if (!CanInjectNewProcesses || pid <= 4 || pid == Environment.ProcessId)
@@ -466,7 +477,7 @@ public sealed class GuestApiHookManager : IDisposable
 
                     string? imagePath = ApiHookInjector.TryQueryProcessImageName(rawProc);
                     string? imageName = !string.IsNullOrWhiteSpace(imagePath) ? Path.GetFileName(imagePath) : null;
-                    if (_telemetryCollector.IsNoisyOrInfraProcess(imageName))
+                    if (_telemetryCollector.IsNoisyOrInfraProcess(imageName, imagePath))
                     {
                         RecordAttemptedLateAttachStartKey(startKey);
                         return new HookInjectionResult(HookInjectionStatus.Skipped, null, "NoisyOrInfraProcess");

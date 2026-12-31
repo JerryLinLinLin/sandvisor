@@ -134,6 +134,38 @@
       "flow.launcher.exe",
       "listary.exe"
     ],
+    "diskImagingTools": [
+      "balenaetcher",
+      "diskgenius",
+      "etcher",
+      "imageusb",
+      "rpi-imager",
+      "rufus",
+      "usbimager",
+      "ventoy",
+      "win32diskimager"
+    ],
+    "remoteControlTools": [
+      "anydesk",
+      "anyviewer",
+      "dwagent",
+      "mstsc.exe",
+      "msrdc.exe",
+      "parsec",
+      "rustdesk",
+      "screenconnect",
+      "splashtop",
+      "sunloginclient",
+      "supremo",
+      "teamviewer",
+      "todesk",
+      "tvnserver",
+      "tvnviewer",
+      "ultraviewer",
+      "vncserver",
+      "vncviewer",
+      "winvnc"
+    ],
     "officeDocExts": [
       "doc",
       "docx",
@@ -1541,7 +1573,7 @@
       "groupTitle": "Developer workspace and diagnostics",
       "severity": "info",
       "enabled": true,
-      "role": "profile",
+      "role": "descriptor",
       "trust": "guest_reported",
       "primaryTactic": "Benign Profile",
       "attackIds": [],
@@ -1568,6 +1600,11 @@
             "field": "key",
             "op": "contains",
             "value": "\\SOFTWARE\\Microsoft\\PowerShell\\1\\ShellIds\\Microsoft.PowerShell"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ExecutionPolicy"
           },
           {
             "field": "data",
@@ -1993,7 +2030,7 @@
       "groupTitle": "Routine utility file and system operations",
       "severity": "info",
       "enabled": true,
-      "role": "profile",
+      "role": "descriptor",
       "trust": "guest_reported",
       "primaryTactic": "Benign Profile",
       "attackIds": [],
@@ -2055,7 +2092,7 @@
       "groupTitle": "Routine utility file and system operations",
       "severity": "info",
       "enabled": true,
-      "role": "profile",
+      "role": "descriptor",
       "trust": "guest_reported",
       "primaryTactic": "Benign Profile",
       "attackIds": [],
@@ -2679,6 +2716,694 @@
           }
         ]
       }
+    },
+    {
+      "id": "SV.Benign.Installer.DriverPackageInstall",
+      "title": "Windows driver installer added a driver package",
+      "description": "The built-in Windows driver installer (pnputil or drvinst) ran to add or set up a driver package.",
+      "group": "SV.Benign.Installer.Components",
+      "groupTitle": "Drivers, services, and shared components installed",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.driver_package"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Setup programs and device tools add drivers, register background services, and install shared runtimes that other software needs.",
+      "maliciousContext": "Malware can install its own driver or service in the same way. This entry only describes the step and does not vouch for the program.",
+      "event": "process.start",
+      "where": {
+        "any": [
+          {
+            "all": [
+              {
+                "field": "imagePath",
+                "op": "windowsPath",
+                "value": "?:\\Windows\\System32\\pnputil.exe"
+              },
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": [
+                  "/add-driver",
+                  "-add-driver",
+                  " -a "
+                ]
+              }
+            ]
+          },
+          {
+            "field": "imagePath",
+            "op": "windowsPath",
+            "value": "?:\\Windows\\System32\\drvinst.exe"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.ServiceInstall",
+      "title": "Background service registered from Program Files",
+      "description": "A program registered a Windows service whose executable is in Program Files.",
+      "group": "SV.Benign.Installer.Components",
+      "groupTitle": "Drivers, services, and shared components installed",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.service_install"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Setup programs and device tools add drivers, register background services, and install shared runtimes that other software needs.",
+      "maliciousContext": "Malware can install its own driver or service in the same way. This entry only describes the step and does not vouch for the program.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "CreateServiceW"
+          },
+          {
+            "field": "path",
+            "op": "startsWith",
+            "value": [
+              "C:\\Program Files\\",
+              "\"C:\\Program Files\\",
+              "C:\\Program Files (x86)\\",
+              "\"C:\\Program Files (x86)\\"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "field": "process",
+        "op": "equals",
+        "value": [
+          "cmd.exe",
+          "cscript.exe",
+          "mshta.exe",
+          "powershell.exe",
+          "pwsh.exe",
+          "rundll32.exe",
+          "wscript.exe"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.RuntimeRedistributable",
+      "title": "Shared runtime installer started",
+      "description": "A program named like a Microsoft Visual C++, .NET, or DirectX runtime installer started. The name alone does not prove its origin.",
+      "group": "SV.Benign.Installer.Components",
+      "groupTitle": "Drivers, services, and shared components installed",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.runtime_redist"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Setup programs and device tools add drivers, register background services, and install shared runtimes that other software needs.",
+      "maliciousContext": "Malware can install its own driver or service in the same way. This entry only describes the step and does not vouch for the program.",
+      "event": "process.start",
+      "where": {
+        "field": "process",
+        "op": "startsWith",
+        "value": [
+          "aspnetcore-runtime",
+          "dotnet-runtime",
+          "dxsetup.exe",
+          "ndp4",
+          "vc_redist",
+          "vcredist",
+          "windowsdesktop-runtime"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Installer.PerUserInstall",
+      "title": "Program installed for the current user only",
+      "description": "A program placed several executable files in the current user's Programs folder, which needs no administrator rights.",
+      "group": "SV.Benign.Installer.Components",
+      "groupTitle": "Drivers, services, and shared components installed",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "installer",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "installer.per_user"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Setup programs and device tools add drivers, register background services, and install shared runtimes that other software needs.",
+      "maliciousContext": "Malware can install its own driver or service in the same way. This entry only describes the step and does not vouch for the program.",
+      "event": "file.create",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": "?:\\Users\\*\\AppData\\Local\\Programs\\**\\*"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "dll",
+              "exe"
+            ]
+          }
+        ]
+      },
+      "count": 5,
+      "withinSeconds": 30,
+      "distinctBy": "path"
+    },
+    {
+      "id": "SV.Benign.Updater.SelfUpdateSwap",
+      "title": "Installed program files swapped for another version",
+      "description": "A process renamed program files in an install folder so that an old version was moved aside or a new one took its place.",
+      "group": "SV.Benign.Updater.Maintenance",
+      "groupTitle": "Program updating its own files",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.file_swap"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Programs that update themselves move old files aside, put the new version in place, and schedule regular update checks.",
+      "maliciousContext": "Malware can replace the files of another program or hide behind an update-themed task name. This entry only describes the step and does not vouch for the program.",
+      "event": "file.rename",
+      "where": {
+        "all": [
+          {
+            "field": "path",
+            "op": "windowsPath",
+            "value": [
+              "?:\\Program Files\\**\\*",
+              "?:\\Program Files (x86)\\**\\*",
+              "?:\\Users\\*\\AppData\\Local\\**\\*"
+            ]
+          },
+          {
+            "any": [
+              {
+                "field": "path",
+                "op": "endsWith",
+                "value": [
+                  ".dll.bak",
+                  ".dll.old",
+                  ".exe.bak",
+                  ".exe.old"
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "path",
+                    "op": "endsWith",
+                    "value": [
+                      ".dll",
+                      ".exe"
+                    ]
+                  },
+                  {
+                    "field": "oldPath",
+                    "op": "endsWith",
+                    "value": [
+                      ".new",
+                      ".tmp",
+                      ".update"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "except": {
+        "field": "path",
+        "op": "contains",
+        "value": "\\AppData\\Local\\Temp\\"
+      }
+    },
+    {
+      "id": "SV.Benign.Updater.UpdateTaskRegister",
+      "title": "Scheduled task with an update name registered",
+      "description": "A scheduled task whose name mentions updates was registered or changed. The program that creates a task chooses its name.",
+      "group": "SV.Benign.Updater.Maintenance",
+      "groupTitle": "Program updating its own files",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "updater",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "updater.update_task"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Programs that update themselves move old files aside, put the new version in place, and schedule regular update checks.",
+      "maliciousContext": "Malware can replace the files of another program or hide behind an update-themed task name. This entry only describes the step and does not vouch for the program.",
+      "event": "task.event",
+      "where": {
+        "all": [
+          {
+            "field": "action",
+            "op": "equals",
+            "value": [
+              "Register",
+              "Update"
+            ]
+          },
+          {
+            "field": "taskName",
+            "op": "contains",
+            "value": "update"
+          }
+        ]
+      },
+      "except": {
+        "field": "taskName",
+        "op": "startsWith",
+        "value": "Microsoft\\Windows\\"
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.ChromiumAppHelper",
+      "title": "App built on a browser engine started a helper process",
+      "description": "A desktop app that is not a known web browser started a helper process of its built-in Chromium engine.",
+      "group": "SV.Benign.Utility.DesktopApps",
+      "groupTitle": "Desktop app structure and startup",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.chromium_helper"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Many desktop apps run on a built-in browser engine with several helper processes, and tray apps start when the user signs in.",
+      "maliciousContext": "Malware can use the same app framework or start itself at sign-in. This entry only describes the program and does not vouch for it.",
+      "event": "process.start",
+      "where": {
+        "field": "commandLine",
+        "op": "contains",
+        "value": [
+          "--type=gpu-process",
+          "--type=renderer",
+          "--type=utility"
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "browserProcs"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": "msedgewebview2.exe"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.InstalledAppAutostart",
+      "title": "Installed app set to start at sign-in",
+      "description": "A Run key entry was added for a program in Program Files or the user's Programs folder.",
+      "group": "SV.Benign.Utility.DesktopApps",
+      "groupTitle": "Desktop app structure and startup",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.app_autostart"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Many desktop apps run on a built-in browser engine with several helper processes, and tray apps start when the user signs in.",
+      "maliciousContext": "Malware can use the same app framework or start itself at sign-in. This entry only describes the program and does not vouch for it.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": "\\Microsoft\\Windows\\CurrentVersion\\Run"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "^\\s*\"?(?:[a-z]:\\\\(?:program files(?: \\(x86\\))?|users\\\\[^\\\\\"]+\\\\appdata\\\\local\\\\programs)|%programfiles(?:\\(x86\\))?%|%localappdata%\\\\programs)\\\\"
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "contains",
+        "value": [
+          ".bat",
+          ".cmd",
+          ".hta",
+          ".js",
+          ".ps1",
+          ".vbs",
+          "cmd.exe",
+          "cscript",
+          "mshta",
+          "powershell",
+          "pwsh",
+          "regsvr32",
+          "rundll32",
+          "wscript"
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.DiskToolVolumeLock",
+      "title": "Disk imaging tool locked or dismounted a drive",
+      "description": "A program named like a known disk imaging tool locked or dismounted a volume, as it does before writing to a drive.",
+      "group": "SV.Benign.Utility.DiskTools",
+      "groupTitle": "Disk imaging tools",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.disk_tool_lock"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Tools that write a disk image to a USB drive read the image file, then lock and dismount the target drive before writing to it.",
+      "maliciousContext": "Disk wipers also lock and dismount volumes. The tool is recognized by file name only, which any program can copy.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "startsWith",
+            "list": "diskImagingTools"
+          },
+          {
+            "field": "trust",
+            "op": "equals",
+            "value": [
+              "app",
+              "other"
+            ]
+          },
+          {
+            "field": "tag",
+            "op": "equals",
+            "value": [
+              "volume_dismount",
+              "volume_lock"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.DiskToolImageRead",
+      "title": "Disk imaging tool read a disk image",
+      "description": "A program named like a known disk imaging tool read an ISO, IMG, WIM, or virtual disk file.",
+      "group": "SV.Benign.Utility.DiskTools",
+      "groupTitle": "Disk imaging tools",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.disk_tool_image"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Tools that write a disk image to a USB drive read the image file, then lock and dismount the target drive before writing to it.",
+      "maliciousContext": "Disk wipers also lock and dismount volumes. The tool is recognized by file name only, which any program can copy.",
+      "event": "file.read",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "startsWith",
+            "list": "diskImagingTools"
+          },
+          {
+            "field": "extension",
+            "op": "equals",
+            "value": [
+              "esd",
+              "ffu",
+              "img",
+              "iso",
+              "vhd",
+              "vhdx",
+              "wim"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.RemoteControlTraffic",
+      "title": "Remote-control program used a remote-session port",
+      "description": "A program named like known remote-control software connected on a port used for remote sessions.",
+      "group": "SV.Benign.Utility.RemoteControl",
+      "groupTitle": "Remote-control software",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.remote_control_net"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Remote-support programs connect two computers and share the screen so that someone else can see and control the desktop.",
+      "maliciousContext": "Remote-control software can be abused. Attackers and scammers also install it to take over a computer, and its file name is easy to copy.",
+      "event": "network.observe",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "startsWith",
+            "list": "remoteControlTools"
+          },
+          {
+            "field": "port",
+            "op": "equals",
+            "value": [
+              "3389",
+              "5500",
+              "5900",
+              "5901",
+              "5938",
+              "6568",
+              "7070",
+              "21114",
+              "21115",
+              "21116",
+              "21117",
+              "21118",
+              "21119"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Benign.Utility.RemoteControlScreenCapture",
+      "title": "Remote-control program captured the screen",
+      "description": "A program named like known remote-control software repeatedly copied the screen, as it does to show the desktop to the other side.",
+      "group": "SV.Benign.Utility.RemoteControl",
+      "groupTitle": "Remote-control software",
+      "severity": "info",
+      "enabled": true,
+      "role": "descriptor",
+      "trust": "guest_reported",
+      "primaryTactic": "Benign Profile",
+      "attackIds": [],
+      "radarAxes": [
+        {
+          "axis": "utility",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": true,
+          "featureId": "utility.remote_control_screen"
+        }
+      ],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Remote-support programs connect two computers and share the screen so that someone else can see and control the desktop.",
+      "maliciousContext": "Remote-control software can be abused. Attackers and scammers also install it to take over a computer, and its file name is easy to copy.",
+      "event": "api.call",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "startsWith",
+            "list": "remoteControlTools"
+          },
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "BitBlt"
+          },
+          {
+            "field": "trust",
+            "op": "equals",
+            "value": [
+              "app",
+              "other"
+            ]
+          },
+          {
+            "field": "tag",
+            "op": "equals",
+            "value": "screen_capture"
+          }
+        ]
+      },
+      "count": 8,
+      "withinSeconds": 30
     }
   ]
 }

@@ -1,8 +1,10 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Sandvisor.Core.Interop;
@@ -27,14 +29,16 @@ public sealed partial class KernelTelemetryCollector
         DateTimeOffset StartedAtUtc,
         long ReceivedTimestamp);
 
-    private readonly record struct SignalDedupeKey(ulong ProcessInstanceKey, string SignalCode) : IEquatable<SignalDedupeKey>
+    private readonly record struct SignalDedupeKey(ulong ProcessInstanceKey, string SignalCode, uint OriginKind = 0u)
+        : IEquatable<SignalDedupeKey>
     {
         public bool Equals(SignalDedupeKey other) =>
             ProcessInstanceKey == other.ProcessInstanceKey
+            && OriginKind == other.OriginKind
             && string.Equals(SignalCode, other.SignalCode, StringComparison.OrdinalIgnoreCase);
 
-        public override int GetHashCode() =>
-            HashCode.Combine(ProcessInstanceKey, StringComparer.OrdinalIgnoreCase.GetHashCode(SignalCode));
+        public override int GetHashCode() => HashCode.Combine(
+            ProcessInstanceKey, OriginKind, StringComparer.OrdinalIgnoreCase.GetHashCode(SignalCode));
     }
 
     private readonly record struct SignalCategoryKey(ulong ProcessInstanceKey, string Category) : IEquatable<SignalCategoryKey>
@@ -138,6 +142,9 @@ public sealed partial class KernelTelemetryCollector
     private const long MaxPendingMemoryArtifactBytes = 32L * 1024 * 1024;
     private const int MaxPendingJoinEntries = 4_096;
     private const int MaxSignalDedupeEntries = 8_192;
+
+    // So many different callers or targets of one signal are reported for a process, for each kind of them.
+    private const int MaxSignalOriginsPerKind = 4;
     private const int MaxCpuSampledProcessesPerSweep = 256;
     private const int MaxPendingProcessCpuDeltas = 512;
     private const int ProbingCategoryScoreCap = 40;
@@ -149,15 +156,8 @@ public sealed partial class KernelTelemetryCollector
     private const uint StatusObjectNameNotFound = 0xC0000034u;
     private const uint StatusAccessDeniedNt = 0xC0000022u;
 
-    private const uint HighSignalApiEventFlags =
-        HookAbiConstants.EventFlagAntiRdpProbe
-        | HookAbiConstants.EventFlagRootDeviceProbe
-        | HookAbiConstants.EventFlagUnhookSuspicious
-        | HookAbiConstants.EventFlagChildCreatedSuspended
-        | HookAbiConstants.EventFlagChildInjectTimedOut
-        | HookAbiConstants.EventFlagTlsSecretCaptured
-        | HookAbiConstants.EventFlagMemoryPayloadExtracted
-        | HookAbiConstants.EventFlagHwbpContext;
+    private static readonly SearchValues<char> s_powerShellQuotesAndEscape =
+        SearchValues.Create("'\"`\u2018\u2019\u201A\u201B\u201C\u201D\u201E");
 
     // Invasive / destructive Process access masks (never exempted for bulk process sweeps).
     internal const uint ProcessInvasiveTamperAccessMask =
@@ -198,8 +198,11 @@ public sealed partial class KernelTelemetryCollector
     }
 
     private readonly Lock _sweepTrackerLock = new();
-    private readonly Dictionary<int, RollingDistinctSweepWindow> _processOpenSweeps = [];
-    private readonly Dictionary<int, RollingDistinctSweepWindow> _serviceKeySweeps = [];
+    private readonly Dictionary<long, RollingDistinctSweepWindow> _processOpenSweeps = [];
+    private readonly Dictionary<long, RollingDistinctSweepWindow> _serviceKeySweeps = [];
+
+    // Per caller and exact rights, and only from kernel events.
+    private readonly Dictionary<long, RollingDistinctSweepWindow> _handleScans = [];
 
     internal void RecordCallerProcessEnumTarget(int callerPid, int targetPid, long timestampTicks)
     {
@@ -213,6 +216,26 @@ public sealed partial class KernelTelemetryCollector
 
     internal bool IsCallerDoingBulkProcessSweep(int callerPid, long nowTicks) =>
         IsCallerOverSweepThreshold(_processOpenSweeps, callerPid, nowTicks, BulkProcessSweepDistinctThreshold);
+
+    /// <summary>
+    /// Counts the processes a caller asked for the right to copy their handles, and for no other dangerous right.
+    /// </summary>
+    private void RecordHandleScanTarget(int callerPid, int targetPid, uint desiredAccess, uint status, long timestampTicks)
+    {
+        if (targetPid > 4
+            && targetPid != callerPid
+            && (desiredAccess & ProcessInvasiveTamperAccessMask) == ProcessDuplicateHandleAccessBit
+            && status is 0u or StatusAccessDeniedNt)
+        {
+            RecordSweepKey(_handleScans, GetHandleScanKey(callerPid, desiredAccess), targetPid, timestampTicks);
+        }
+    }
+
+    private bool IsCallerScanningForHandles(int callerPid, uint desiredAccess, long nowTicks) =>
+        IsCallerOverSweepThreshold(
+            _handleScans, GetHandleScanKey(callerPid, desiredAccess), nowTicks, BulkProcessSweepDistinctThreshold);
+
+    private static long GetHandleScanKey(int callerPid, uint desiredAccess) => ((long)desiredAccess << 32) | (uint)callerPid;
 
     private void RecordCallerServiceKeyEnum(int callerPid, string rawKeyPath, string? agentServiceName, long timestampTicks)
     {
@@ -260,19 +283,26 @@ public sealed partial class KernelTelemetryCollector
         {
             _ = _processOpenSweeps.Remove(callerPid);
             _ = _serviceKeySweeps.Remove(callerPid);
+            foreach (long key in _handleScans.Keys)
+            {
+                if (unchecked((int)key) == callerPid)
+                {
+                    _ = _handleScans.Remove(key);
+                }
+            }
         }
     }
 
     private void RecordSweepKey(
-        Dictionary<int, RollingDistinctSweepWindow> map,
-        int callerPid,
+        Dictionary<long, RollingDistinctSweepWindow> map,
+        long caller,
         long key,
         long timestampTicks)
     {
         long now = timestampTicks > 0 ? timestampTicks : DateTimeOffset.UtcNow.UtcTicks;
         lock (_sweepTrackerLock)
         {
-            if (!map.TryGetValue(callerPid, out RollingDistinctSweepWindow? window))
+            if (!map.TryGetValue(caller, out RollingDistinctSweepWindow? window))
             {
                 if (map.Count >= MaxSweepTrackedCallers)
                 {
@@ -280,7 +310,7 @@ public sealed partial class KernelTelemetryCollector
                 }
 
                 window = new RollingDistinctSweepWindow { WindowStartTicks = now };
-                map[callerPid] = window;
+                map[caller] = window;
             }
             else if (now - window.WindowStartTicks > s_sweepWindowTicks)
             {
@@ -311,20 +341,15 @@ public sealed partial class KernelTelemetryCollector
     }
 
     private bool IsCallerOverSweepThreshold(
-        Dictionary<int, RollingDistinctSweepWindow> map,
-        int callerPid,
+        Dictionary<long, RollingDistinctSweepWindow> map,
+        long caller,
         long nowTicks,
         int threshold)
     {
-        if (callerPid <= 4)
-        {
-            return false;
-        }
-
         long now = nowTicks > 0 ? nowTicks : DateTimeOffset.UtcNow.UtcTicks;
         lock (_sweepTrackerLock)
         {
-            if (!map.TryGetValue(callerPid, out RollingDistinctSweepWindow? window))
+            if (!map.TryGetValue(caller, out RollingDistinctSweepWindow? window))
             {
                 return false;
             }
@@ -604,7 +629,8 @@ public sealed partial class KernelTelemetryCollector
         if (path.Length < 4
             || !char.IsAsciiLetter(path[0])
             || path[1] != ':'
-            || path[2] != '\\')
+            || path[2] != '\\'
+            || HasNameEndingInDotOrSpace(path))
         {
             return false;
         }
@@ -697,22 +723,6 @@ public sealed partial class KernelTelemetryCollector
         "Win32_ComputerSystem",
     ];
 
-    private static readonly string[] s_tamperCommandMarkers =
-    [
-        "logman stop",
-        "logman delete",
-        "logman update",
-        "wevtutil cl",
-        "wevtutil sl",
-        "sc stop",
-        "sc delete",
-        "sc config",
-        "fltmc unload",
-        "Remove-EtwTraceProvider",
-        "Set-EtwTraceProvider",
-        "Stop-EtwTraceSession",
-    ];
-
     private static readonly string[] s_reconCommandMarkers =
     [
         "qwinsta",
@@ -737,7 +747,7 @@ public sealed partial class KernelTelemetryCollector
     private readonly Queue<TelemetryMemoryArtifactChunk> _pendingMemoryArtifactChunks = new();
     private readonly RingDeque<TelemetryProcessCpuDelta> _pendingProcessCpuDeltas = new(MaxPendingProcessCpuDeltas);
     private readonly Dictionary<ulong, CpuTimeSample> _lastCpuSamples = [];
-    private readonly HashSet<SignalDedupeKey> _hookSignalDedupe = [];
+    private readonly Dictionary<SignalDedupeKey, List<HookSignalOrigin>> _hookSignalDedupe = [];
 
     // Correlator-owned single-threaded join & reverse-monitoring tables (never touched from ETW callbacks).
     private readonly Dictionary<int, PendingSysProcCommandLine> _pendingSysProcCommandLines = [];
@@ -793,6 +803,7 @@ public sealed partial class KernelTelemetryCollector
     private long _registryDroppedTotal;
     private long _networkDroppedTotal;
     private long _apiDroppedTotal;
+    private long _apiShedTotal;
     private long _signalDroppedTotal;
     private DropCounterWatermark _sentDropWatermark;
     private DropCounterWatermark _ackedDropWatermark;
@@ -890,6 +901,7 @@ public sealed partial class KernelTelemetryCollector
             _registryDroppedTotal = 0L;
             _networkDroppedTotal = 0L;
             _apiDroppedTotal = 0L;
+            _apiShedTotal = 0L;
             _signalDroppedTotal = 0L;
             _sentDropWatermark = default;
             _ackedDropWatermark = default;
@@ -916,6 +928,7 @@ public sealed partial class KernelTelemetryCollector
             _lastCpuSamples.Clear();
         }
 
+        ForgetAgentOpens();
         Volatile.Read(ref _imageSignatureWorker)?.ResetForNewSession();
     }
 
@@ -1177,20 +1190,6 @@ public sealed partial class KernelTelemetryCollector
     internal bool IsProtectedInfraPid(int pid) =>
         pid == _currentProcessId || (pid > 4 && _protectedInfraPids.ContainsKey(pid));
 
-    internal IReadOnlyCollection<int> GetProtectedInfraPidsSnapshot()
-    {
-        List<int> snapshot = [_currentProcessId];
-        foreach (int pid in _protectedInfraPids.Keys)
-        {
-            if (pid > 4 && pid != _currentProcessId)
-            {
-                snapshot.Add(pid);
-            }
-        }
-
-        return snapshot;
-    }
-
     public void SetApiHookingEnabled(bool enabled)
     {
         Volatile.Write(ref _apiHookingEnabled, enabled ? 1 : 0);
@@ -1254,75 +1253,14 @@ public sealed partial class KernelTelemetryCollector
     private bool ShouldShedTier2Locked<T>(RingDeque<T> ring) =>
         IsStreamBackpressured || ((long)ring.Count * 100L >= (long)ring.MaxCapacity * Tier2HighWaterPercent);
 
-    internal static bool IsLowPriorityTier2ApiEvent(TelemetryApiEvent apiEvent)
-    {
-        if (apiEvent.CallerTrustTier >= (uint)SvCallerTrustTier.UnbackedExec
-            || (apiEvent.Flags & HighSignalApiEventFlags) != 0u)
-        {
-            return false;
-        }
-
-        if (apiEvent.CallerTrustTier == (uint)SvCallerTrustTier.SystemUi)
-        {
-            return true;
-        }
-
-        if (string.Equals(apiEvent.Category, "Info", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiEvent.Category, "ComWmi", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiEvent.Category, "Registry", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (string.Equals(apiEvent.Category, "File", StringComparison.OrdinalIgnoreCase))
-        {
-            return !IsHighPriorityFileApiName(apiEvent.ApiName);
-        }
-
-        if (string.Equals(apiEvent.Category, "CryptoTls", StringComparison.OrdinalIgnoreCase))
-        {
-            return !IsHighPriorityCryptoApiName(apiEvent.ApiName);
-        }
-
-        if (string.Equals(apiEvent.Category, "Network", StringComparison.OrdinalIgnoreCase))
-        {
-            return !IsHighPriorityNetworkApiName(apiEvent.ApiName);
-        }
-
-        return false;
-    }
-
-    private static bool IsHighPriorityFileApiName(string? apiName) =>
-        apiName is not null && (
-            string.Equals(apiName, "VssDeleteSnapshots", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "CreateVssBackupComponentsInternal", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "RmStartSession", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "RmRegisterResources", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "RmShutdown", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "URLDownloadToFileW", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "ShellExecuteExW", StringComparison.OrdinalIgnoreCase));
-
-    private static bool IsHighPriorityCryptoApiName(string? apiName) =>
-        apiName is not null && (
-            string.Equals(apiName, "CryptUnprotectData", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "NCryptDecrypt", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "CertAddEncodedCertificateToStore", StringComparison.OrdinalIgnoreCase));
-
-    private static bool IsHighPriorityNetworkApiName(string? apiName) =>
-        apiName is not null && (
-            string.Equals(apiName, "WSAConnect", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "connect", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "WinHttpConnect", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "InternetConnectW", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(apiName, "WinHttpSendRequest", StringComparison.OrdinalIgnoreCase));
-
     private bool HasPendingDropDeltaLocked() =>
         _fileReadDroppedTotal != _sentDropWatermark.FileReadDropped
         || _fileMutationDroppedTotal != _sentDropWatermark.FileMutationDropped
         || _registryDroppedTotal != _sentDropWatermark.RegistryDropped
         || _networkDroppedTotal != _sentDropWatermark.NetworkDropped
         || _apiDroppedTotal != _sentDropWatermark.ApiDropped
-        || _signalDroppedTotal != _sentDropWatermark.SignalDropped;
+        || _signalDroppedTotal != _sentDropWatermark.SignalDropped
+        || _apiShedTotal != _sentDropWatermark.ApiShed;
 
     private bool HasPendingCriticalDropDeltaLocked() =>
         _signalDroppedTotal != _sentDropWatermark.SignalDropped;
@@ -1335,8 +1273,9 @@ public sealed partial class KernelTelemetryCollector
         long dNetwork = _networkDroppedTotal - _sentDropWatermark.NetworkDropped;
         long dApi = _apiDroppedTotal - _sentDropWatermark.ApiDropped;
         long dSignal = _signalDroppedTotal - _sentDropWatermark.SignalDropped;
+        long dApiShed = _apiShedTotal - _sentDropWatermark.ApiShed;
 
-        if ((dFileRead | dFileMutation | dRegistry | dNetwork | dApi | dSignal) == 0L)
+        if ((dFileRead | dFileMutation | dRegistry | dNetwork | dApi | dSignal | dApiShed) == 0L)
         {
             newSentWatermark = _sentDropWatermark;
             return null;
@@ -1348,7 +1287,8 @@ public sealed partial class KernelTelemetryCollector
             _registryDroppedTotal,
             _networkDroppedTotal,
             _apiDroppedTotal,
-            _signalDroppedTotal);
+            _signalDroppedTotal,
+            _apiShedTotal);
         _sentDropWatermark = newSentWatermark;
 
         return new TelemetryCategoryDropDelta(
@@ -1357,7 +1297,8 @@ public sealed partial class KernelTelemetryCollector
             RegistryDropped: dRegistry,
             NetworkDropped: dNetwork,
             ApiDropped: dApi,
-            SignalDropped: dSignal);
+            SignalDropped: dSignal,
+            ApiShed: dApiShed);
     }
 
     private List<TelemetryProcessCpuDelta>? DrainPendingProcessCpuDeltasLocked()
@@ -1391,15 +1332,15 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        bool isTier2Info = IsLowPriorityTier2ApiEvent(apiEvent);
+        bool mayDecline = ApiEventShedPolicy.MayDecline(apiEvent, _apiShedProcesses);
         int pending = 0;
         lock (_stateLock)
         {
-            // Pre-sequence Tier 2 admission shedding: reject low-priority Info ApiEvents strictly
+            // Pre-sequence Tier 2 admission shedding: reject ApiEvents that no host consumer needs strictly
             // BEFORE assigning a global _sequence number so shedding never creates sequence gaps.
-            if (isTier2Info && ShouldShedTier2Locked(_apiEvents))
+            if (mayDecline && ShouldShedTier2Locked(_apiEvents) && !_processListings.Takes(apiEvent, Environment.TickCount64))
             {
-                _apiDroppedTotal++;
+                _apiShedTotal++;
                 return;
             }
 
@@ -1422,7 +1363,10 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
-    public void RecordSecuritySignal(TelemetrySecuritySignal signal, bool isUrgent = false)
+    public void RecordSecuritySignal(TelemetrySecuritySignal signal, bool isUrgent = false) =>
+        RecordSecuritySignal(signal, isUrgent, origin: default);
+
+    internal void RecordSecuritySignal(TelemetrySecuritySignal signal, bool isUrgent, HookSignalOrigin origin)
     {
         ArgumentNullException.ThrowIfNull(signal);
 
@@ -1432,6 +1376,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         bool triggerUrgent = isUrgent || signal.Severity == TelemetrySignalSeverity.Critical;
+        (uint originKind, origin) = SortOrigin(signal.ProcessId, origin);
 
         lock (_stateLock)
         {
@@ -1451,10 +1396,15 @@ public sealed partial class KernelTelemetryCollector
                         _hookSignalDedupe.Clear();
                     }
 
-                    if (!_hookSignalDedupe.Add(new SignalDedupeKey(instanceKey, signal.SignalCode)))
+                    ref List<HookSignalOrigin>? origins = ref CollectionsMarshal.GetValueRefOrAddDefault(
+                        _hookSignalDedupe, new SignalDedupeKey(instanceKey, signal.SignalCode, originKind), out _);
+                    origins ??= [];
+                    if (origins.Count >= MaxSignalOriginsPerKind || origins.Contains(origin))
                     {
                         return;
                     }
+
+                    origins.Add(origin);
                 }
             }
 
@@ -1474,6 +1424,27 @@ public sealed partial class KernelTelemetryCollector
         }
     }
 
+    /// <summary>
+    /// Sorts the origins of a signal by what the host can explain as harmless. Each kind has places of its own, so
+    /// however many processes a browser starts, it cannot use up the place of a call that changes another program.
+    /// For the copies of itself that a program starts, only the calling code counts. Otherwise the first few would
+    /// use up all places, and a library that was loaded into the browser could hollow the next one unseen.
+    /// </summary>
+    private (uint Kind, HookSignalOrigin Place) SortOrigin(int processId, HookSignalOrigin origin)
+    {
+        const uint OtherTarget = 0x100u;
+        const uint OwnCopy = 0x200u;
+        if (origin == default)
+        {
+            return (0u, origin);
+        }
+
+        uint callerTier = Math.Min(origin.CallerTier, (uint)SvCallerTrustTier.UnbackedExec);
+        return origin.TargetPid > 0 && IsStartedCopy(processId, origin.TargetPid)
+            ? (callerTier | OwnCopy, origin with { TargetPid = 0 })
+            : (callerTier | OtherTarget, origin);
+    }
+
     public void RecordHealthMetric(TelemetryHealthMetric metric)
     {
         ArgumentNullException.ThrowIfNull(metric);
@@ -1483,6 +1454,7 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
+        NoteLostKernelEvents(metric);
         lock (_stateLock)
         {
             _healthMetrics.Enqueue(metric);
@@ -1581,6 +1553,7 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
+        FlushHeldAgentOpens();
         Volatile.Write(ref _osShutdownDyingGaspPending, 1);
         Volatile.Write(ref _urgentStreamPending, 1);
         SignalStreamWakeup();
@@ -1755,7 +1728,7 @@ public sealed partial class KernelTelemetryCollector
             }
 
             long pageWatermark = _sequence;
-            pageWatermark = ComputeCategoryPageWatermark(_registryEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
+            pageWatermark = ComputeRegistryPageWatermarkLocked(afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_networkEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(_apiEvents, static e => e.Sequence, afterEventSequence, perCategoryCap, pageWatermark);
             pageWatermark = ComputeCategoryPageWatermark(
@@ -1926,7 +1899,8 @@ public sealed partial class KernelTelemetryCollector
                     RegistryDropped: Math.Min(_sentDropWatermark.RegistryDropped, Math.Max(_ackedDropWatermark.RegistryDropped, wm.RegistryDropped)),
                     NetworkDropped: Math.Min(_sentDropWatermark.NetworkDropped, Math.Max(_ackedDropWatermark.NetworkDropped, wm.NetworkDropped)),
                     ApiDropped: Math.Min(_sentDropWatermark.ApiDropped, Math.Max(_ackedDropWatermark.ApiDropped, wm.ApiDropped)),
-                    SignalDropped: Math.Min(_sentDropWatermark.SignalDropped, Math.Max(_ackedDropWatermark.SignalDropped, wm.SignalDropped)));
+                    SignalDropped: Math.Min(_sentDropWatermark.SignalDropped, Math.Max(_ackedDropWatermark.SignalDropped, wm.SignalDropped)),
+                    ApiShed: Math.Min(_sentDropWatermark.ApiShed, Math.Max(_ackedDropWatermark.ApiShed, wm.ApiShed)));
             }
             else
             {
@@ -3080,52 +3054,29 @@ public sealed partial class KernelTelemetryCollector
             case 5: // OpenProcess: TargetProcessId(4), DesiredAccess(4), ReturnCode(4)
             {
                 if (callerPid <= 4
-                    || !reader.TryReadUInt32(out uint rawTargetPid)
+                    || !TryReadPassedId(ref reader, out int targetPid)
                     || !reader.TryReadUInt32(out uint desiredAccess)
                     || !reader.TryReadUInt32(out uint returnCode))
                 {
                     return;
                 }
 
-                int targetPid = unchecked((int)rawTargetPid);
-                bool targetsProtectedInfra = IsProtectedInfraPid(targetPid);
-                bool hasInvasiveMask = (desiredAccess & ProcessInvasiveTamperAccessMask) != 0u;
                 bool hasAuditMask = (desiredAccess & ProcessAuditRecordAccessMask) != 0u;
 
-                if (!targetsProtectedInfra)
+                if (!IsProtectedInfraPid(targetPid))
                 {
                     RecordCallerProcessEnumTarget(callerPid, targetPid, timestamp.UtcTicks);
+                    RecordHandleScanTarget(callerPid, targetPid, desiredAccess, returnCode, timestamp.UtcTicks);
+                    NoteHandleToProcess(callerPid, callerName, targetPid, returnCode);
                 }
-
-                if (targetsProtectedInfra)
+                else if (IsUntrustedAgentCaller(callerPid, callerName))
                 {
-                    if (callerIsTracked
-                        || (!IsNoisySystemProcess(callerName) && !IsImmutableWindowsShellAppProcess(callerPid)))
-                    {
-                        bool isReadOnlyVmOrDenied = !hasInvasiveMask
-                            && ((desiredAccess & ProcessVmReadAccessBit) != 0u || returnCode == StatusAccessDeniedNt);
-                        if (hasInvasiveMask
-                            || (isReadOnlyVmOrDenied && !IsCallerDoingBulkProcessSweep(callerPid, timestamp.UtcTicks)))
-                        {
-                            bool targetsGuestAgent = targetPid == _currentProcessId;
-                            EmitTierASignal(
-                                callerPid,
-                                callerStartKey,
-                                callerName,
-                                signalCode: "AgentOpenProcessTamperAttempt",
-                                category: "AgentTamper",
-                                severity: TelemetrySignalSeverity.Critical,
-                                score: 95,
-                                summary: targetsGuestAgent
-                                    ? "Process requested invasive OpenProcess access to GuestAgent."
-                                    : "Process requested invasive OpenProcess access to protected guest infrastructure process.",
-                                detail: string.Create(
-                                    CultureInfo.InvariantCulture,
-                                    $"TargetPid={targetPid}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
-                                timestamp,
-                                isUrgent: true);
-                        }
-                    }
+                    InspectAgentOpen(new AgentOpenRequest(
+                        new AgentCaller(callerPid, callerStartKey, callerName, timestamp, TelemetrySource.LiveKernel),
+                        targetPid,
+                        TargetThreadId: null,
+                        desiredAccess,
+                        returnCode));
                 }
 
                 // For tracked callers, lift IsProtectedInfraPid gate on cross-process dangerous OpenProcess masks
@@ -3163,50 +3114,29 @@ public sealed partial class KernelTelemetryCollector
             case 6: // OpenThread: TargetProcessId(4), TargetThreadId(4), DesiredAccess(4), ReturnCode(4)
             {
                 if (callerPid <= 4
-                    || !reader.TryReadUInt32(out uint rawTargetPid)
-                    || !reader.TryReadUInt32(out uint targetThreadId)
+                    || !TryReadPassedId(ref reader, out int targetPid)
+                    || !TryReadPassedId(ref reader, out int targetThreadId)
                     || !reader.TryReadUInt32(out uint desiredAccess)
                     || !reader.TryReadUInt32(out uint returnCode))
                 {
                     return;
                 }
 
-                int targetPid = unchecked((int)rawTargetPid);
-                bool targetsProtectedInfra = IsProtectedInfraPid(targetPid);
                 bool hasDangerousMask = (desiredAccess & ThreadDangerousAccessMask) != 0u;
 
-                if (!targetsProtectedInfra)
+                if (!IsProtectedInfraPid(targetPid))
                 {
                     RecordCallerProcessEnumTarget(callerPid, targetPid, timestamp.UtcTicks);
+                    NoteHandleToProcess(callerPid, callerName, targetPid, returnCode);
                 }
-
-                if (targetsProtectedInfra)
+                else if (IsUntrustedAgentCaller(callerPid, callerName))
                 {
-                    if (callerIsTracked
-                        || (!IsNoisySystemProcess(callerName) && !IsImmutableWindowsShellAppProcess(callerPid)))
-                    {
-                        if (hasDangerousMask
-                            || (returnCode == StatusAccessDeniedNt && !IsCallerDoingBulkProcessSweep(callerPid, timestamp.UtcTicks)))
-                        {
-                            bool targetsGuestAgent = targetPid == _currentProcessId;
-                            EmitTierASignal(
-                                callerPid,
-                                callerStartKey,
-                                callerName,
-                                signalCode: "AgentOpenThreadTamperAttempt",
-                                category: "AgentTamper",
-                                severity: TelemetrySignalSeverity.Critical,
-                                score: 95,
-                                summary: targetsGuestAgent
-                                    ? "Process requested invasive OpenThread access to GuestAgent."
-                                    : "Process requested invasive OpenThread access to protected guest infrastructure process.",
-                                detail: string.Create(
-                                    CultureInfo.InvariantCulture,
-                                    $"TargetPid={targetPid}, TargetTid={targetThreadId}, DesiredAccess=0x{desiredAccess:X8}, ReturnCode=0x{returnCode:X8}"),
-                                timestamp,
-                                isUrgent: true);
-                        }
-                    }
+                    InspectAgentOpen(new AgentOpenRequest(
+                        new AgentCaller(callerPid, callerStartKey, callerName, timestamp, TelemetrySource.LiveKernel),
+                        targetPid,
+                        targetThreadId,
+                        desiredAccess,
+                        returnCode));
                 }
 
                 if (callerIsTracked && callerPid != targetPid && targetPid > 4 && hasDangerousMask)
@@ -3239,6 +3169,14 @@ public sealed partial class KernelTelemetryCollector
                 break;
             }
         }
+    }
+
+    /// <summary>Reads the ID of a process or thread as the caller passed it to Windows.</summary>
+    private static bool TryReadPassedId(ref EtwPayloadReader reader, out int id)
+    {
+        bool isRead = reader.TryReadUInt32(out uint passed);
+        id = unchecked((int)PassedId.Round(passed));
+        return isRead;
     }
 
     private string? ClassifyProcessAccessTargetTag(int targetPid, string? targetName)
@@ -3418,7 +3356,7 @@ public sealed partial class KernelTelemetryCollector
         if (eventId != 4104
             || headerPid <= 4
             || IsExcludedProcessId(headerPid)
-            || (!_trackedPidSet.ContainsKey(headerPid) && !_trackedPidBitmap.Contains(headerPid)))
+            || (!IsTrackedBulkSource(headerPid, headerStartKey) && !_trackedPidBitmap.Contains(headerPid)))
         {
             return;
         }
@@ -3450,6 +3388,7 @@ public sealed partial class KernelTelemetryCollector
                 scriptBlockId,
                 scriptPath,
                 scriptBlockText,
+                isWhole: messageTotal <= 1,
                 timestamp);
             return;
         }
@@ -3505,10 +3444,12 @@ public sealed partial class KernelTelemetryCollector
     private void FlushPowerShellAssembly(PowerShellBlockAssembly assembly)
     {
         var sb = new StringBuilder(Math.Min(assembly.TotalChars, MaxPowerShellAssemblyChars));
+        bool isWhole = true;
         for (int i = 0; i < assembly.Parts.Length; i++)
         {
             if (!string.IsNullOrEmpty(assembly.Parts[i]))
             {
+                isWhole &= i == 0 || assembly.Parts[i - 1] is not null;
                 sb.Append(assembly.Parts[i]);
             }
         }
@@ -3525,6 +3466,7 @@ public sealed partial class KernelTelemetryCollector
             assembly.ScriptBlockId,
             assembly.Path,
             sb.ToString(),
+            isWhole,
             assembly.FirstTimestampUtc);
     }
 
@@ -3602,7 +3544,7 @@ public sealed partial class KernelTelemetryCollector
         if (eventId != 1101
             || headerPid <= 4
             || IsExcludedProcessId(headerPid)
-            || (!_trackedPidSet.ContainsKey(headerPid) && !_trackedPidBitmap.Contains(headerPid)))
+            || (!IsTrackedBulkSource(headerPid, headerStartKey) && !_trackedPidBitmap.Contains(headerPid)))
         {
             return;
         }
@@ -3689,6 +3631,7 @@ public sealed partial class KernelTelemetryCollector
         string? scriptId,
         string? path,
         string rawContent,
+        bool isWhole,
         DateTimeOffset timestampUtc)
     {
         if (string.IsNullOrWhiteSpace(rawContent))
@@ -3696,7 +3639,8 @@ public sealed partial class KernelTelemetryCollector
             return;
         }
 
-        string compacted = CompactScriptCommentsAndWhitespace(rawContent);
+        // Without the text before it nobody can tell whether a # is part of a string.
+        string compacted = CompactScriptCommentsAndWhitespace(rawContent, stripPowerShellComments: isWhole);
         if (compacted.Length == 0)
         {
             return;
@@ -3835,7 +3779,8 @@ public sealed partial class KernelTelemetryCollector
 
         while (pos < len)
         {
-            int lineEnd = cleaned.IndexOf('\n', pos);
+            int lineEnd = cleaned.AsSpan(pos).IndexOfAny('\r', '\n');
+            lineEnd = lineEnd >= 0 ? pos + lineEnd : -1;
             int sliceEnd = lineEnd >= 0 ? lineEnd : len;
             ReadOnlySpan<char> line = cleaned.AsSpan(pos, sliceEnd - pos).Trim();
             pos = lineEnd >= 0 ? lineEnd + 1 : len;
@@ -3859,7 +3804,7 @@ public sealed partial class KernelTelemetryCollector
                     continue;
                 }
 
-                if (c is ' ' or '\t' or '\r')
+                if (c is ' ' or '\t')
                 {
                     if (!prevSpace)
                     {
@@ -3902,26 +3847,38 @@ public sealed partial class KernelTelemetryCollector
     /// <c># ...</c> single-line/inline comments strictly outside single-quoted strings,
     /// double-quoted strings, and here-strings (<c>@'...'@</c>, <c>@"..."@</c>), while handling
     /// PowerShell Unicode smart-quote delimiters, unquoted backtick escapes, token-boundary comment
-    /// rules, and nested <c>$(...)</c> subexpressions inside double-quoted strings.
+    /// rules, and <c>$(...)</c> subexpressions inside double-quoted strings, which are kept as they are.
     /// </summary>
+    /// <remarks>
+    /// Whether a <c>#</c> starts a comment can depend on how PowerShell parses the whole statement: it does in
+    /// <c>$a#b</c>, but not in <c>echo $a#b</c>. Where that is unclear the text is kept, because code that is cut out
+    /// here is never looked at.
+    /// </remarks>
     internal static string StripPowerShellCommentsLexical(string input)
     {
-        const int MaxSubexprDepth = 16;
-
         static bool IsSingleQuoteChar(char ch) =>
             ch is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B';
 
         static bool IsDoubleQuoteChar(char ch) =>
             ch is '"' or '\u201C' or '\u201D' or '\u201E';
 
-        static bool CanStartCommentAfter(char prev) =>
-            prev is '\0' or ' ' or '\t' or '\r' or '\n' or ';' or '{' or '}' or '(' or ')' or '|' or '&';
+        // A new token starts after these in every context.
+        static bool IsTokenBoundary(char prev) =>
+            prev is '\0' or ';' or '{' or '(' or '|' or '&' or ',' || char.IsWhiteSpace(prev);
 
-        // Stack tracks enclosing double-quoted string kind (false = regular "...", true = @"..."@)
-        // plus inner parenthesis balance when inside $(...) subexpressions.
-        Span<bool> subexprWasDoubleHere = stackalloc bool[MaxSubexprDepth];
-        Span<int> subexprParenDepth = stackalloc int[MaxSubexprDepth];
-        int subexprDepth = 0;
+        static bool IsLineEnd(char ch) => ch is '\r' or '\n';
+
+        // Whether it matters for the text that follows if this line is a comment or not.
+        static bool HasMeaningBeyondComment(ReadOnlySpan<char> line) =>
+            line.ContainsAny(s_powerShellQuotesAndEscape)
+            || line.Contains("${", StringComparison.Ordinal)
+            || line.Contains("$(", StringComparison.Ordinal)
+            || line.Contains("<#", StringComparison.Ordinal);
+
+        if (!input.Contains('#') || MayHaveVerbatimArguments(input))
+        {
+            return input;
+        }
 
         var sb = new StringBuilder(input.Length);
         int i = 0;
@@ -3932,6 +3889,7 @@ public sealed partial class KernelTelemetryCollector
         bool inDoubleHereString = false;
         bool atLineStart = true;
         char prevCodeChar = '\0';
+        int plainSubexpressionEnd = 0;
 
         while (i < len)
         {
@@ -3955,8 +3913,25 @@ public sealed partial class KernelTelemetryCollector
                 }
 
                 sb.Append(c);
-                atLineStart = c == '\n';
+                atLineStart = IsLineEnd(c);
                 i++;
+                continue;
+            }
+
+            if (!inSingleQuote && c == '$' && i + 1 < len && input[i + 1] is '$' or '{')
+            {
+                // $$ is a variable of its own, and the name in ${...} can contain anything, quotes and # included.
+                int nameEnd = input[i + 1] == '$' ? i + 1 : FindBracedNameEnd(input, i + 2);
+                if (nameEnd < 0)
+                {
+                    sb.Append(input, i, len - i);
+                    break;
+                }
+
+                sb.Append(input, i, nameEnd - i + 1);
+                i = nameEnd + 1;
+                atLineStart = false;
+                prevCodeChar = '$';
                 continue;
             }
 
@@ -3981,33 +3956,29 @@ public sealed partial class KernelTelemetryCollector
                         sb.Append(escaped);
                     }
 
-                    atLineStart = escaped == '\n';
+                    // An escaped line end belongs to the string, so "@ after it does not end the string.
+                    atLineStart = false;
                     i += 2;
                     continue;
                 }
 
                 if (c == '$' && i + 1 < len && input[i + 1] == '(')
                 {
-                    if (subexprDepth >= MaxSubexprDepth)
+                    int end = FindSubexpressionEnd(input, i + 2);
+                    if (end < 0)
                     {
-                        // Fail open on extreme nesting depth so executable payload is never stripped.
                         sb.Append(input, i, len - i);
                         break;
                     }
 
-                    subexprWasDoubleHere[subexprDepth] = true;
-                    subexprParenDepth[subexprDepth] = 1;
-                    subexprDepth++;
-                    inDoubleHereString = false;
-                    sb.Append("$(");
-                    i += 2;
+                    sb.Append(input, i, end - i + 1);
+                    i = end + 1;
                     atLineStart = false;
-                    prevCodeChar = '(';
                     continue;
                 }
 
                 sb.Append(c);
-                atLineStart = c == '\n';
+                atLineStart = IsLineEnd(c);
                 i++;
                 continue;
             }
@@ -4029,7 +4000,7 @@ public sealed partial class KernelTelemetryCollector
                     prevCodeChar = c;
                 }
 
-                atLineStart = c == '\n';
+                atLineStart = IsLineEnd(c);
                 i++;
                 continue;
             }
@@ -4045,27 +4016,24 @@ public sealed partial class KernelTelemetryCollector
                         sb.Append(escaped);
                     }
 
-                    atLineStart = escaped == '\n';
+                    // An escaped line end belongs to the string, so "@ after it does not end the string.
+                    atLineStart = false;
                     i += 2;
                     continue;
                 }
 
                 if (c == '$' && i + 1 < len && input[i + 1] == '(')
                 {
-                    if (subexprDepth >= MaxSubexprDepth)
+                    int end = FindSubexpressionEnd(input, i + 2);
+                    if (end < 0)
                     {
                         sb.Append(input, i, len - i);
                         break;
                     }
 
-                    subexprWasDoubleHere[subexprDepth] = false;
-                    subexprParenDepth[subexprDepth] = 1;
-                    subexprDepth++;
-                    inDoubleQuote = false;
-                    sb.Append("$(");
-                    i += 2;
+                    sb.Append(input, i, end - i + 1);
+                    i = end + 1;
                     atLineStart = false;
-                    prevCodeChar = '(';
                     continue;
                 }
 
@@ -4084,62 +4052,50 @@ public sealed partial class KernelTelemetryCollector
                     prevCodeChar = c;
                 }
 
-                atLineStart = c == '\n';
+                atLineStart = IsLineEnd(c);
                 i++;
                 continue;
+            }
+
+            // Inside a word $(...) can also be plain text, in which a # or a quote has no meaning.
+            if (c == '$'
+                && i + 1 < len
+                && input[i + 1] == '('
+                && i >= plainSubexpressionEnd
+                && !IsTokenBoundary(prevCodeChar))
+            {
+                plainSubexpressionEnd = FindSubexpressionEnd(input, i + 2);
+                if (plainSubexpressionEnd < 0
+                    || input.AsSpan(i, plainSubexpressionEnd - i).Contains('#')
+                    || input.AsSpan(i, plainSubexpressionEnd - i).ContainsAny(s_powerShellQuotesAndEscape))
+                {
+                    sb.Append(input, i, len - i);
+                    break;
+                }
             }
 
             // Unquoted backtick escape (e.g. Write-Output `" or Write-Output `') must NOT open a string.
             if (c == '`' && i + 1 < len)
             {
-                sb.Append(c);
                 char escaped = input[i + 1];
+                if (!IsTokenBoundary(prevCodeChar) && (IsSingleQuoteChar(escaped) || IsDoubleQuoteChar(escaped)))
+                {
+                    // Depending on the kind of word, the quote opens a string after all, as in -x`"a".
+                    sb.Append(input, i, len - i);
+                    break;
+                }
+
+                sb.Append(c);
                 if (escaped != '\0')
                 {
                     sb.Append(escaped);
                 }
 
-                atLineStart = escaped == '\n';
-                prevCodeChar = escaped == '\0' ? c : escaped;
+                // What was escaped is part of a word, so a # after it may be as well.
+                atLineStart = false;
+                prevCodeChar = c;
                 i += 2;
                 continue;
-            }
-
-            // Track closing ')' of a $(...) subexpression inside an enclosing double-quoted string.
-            if (subexprDepth > 0)
-            {
-                if (c == '(')
-                {
-                    subexprParenDepth[subexprDepth - 1]++;
-                    sb.Append(c);
-                    atLineStart = false;
-                    prevCodeChar = c;
-                    i++;
-                    continue;
-                }
-
-                if (c == ')')
-                {
-                    subexprParenDepth[subexprDepth - 1]--;
-                    sb.Append(c);
-                    atLineStart = false;
-                    prevCodeChar = c;
-                    i++;
-                    if (subexprParenDepth[subexprDepth - 1] == 0)
-                    {
-                        subexprDepth--;
-                        if (subexprWasDoubleHere[subexprDepth])
-                        {
-                            inDoubleHereString = true;
-                        }
-                        else
-                        {
-                            inDoubleQuote = true;
-                        }
-                    }
-
-                    continue;
-                }
             }
 
             // Here-string start: @' or @" (including Unicode smart quotes) followed by optional spaces/tabs and a newline.
@@ -4147,13 +4103,20 @@ public sealed partial class KernelTelemetryCollector
             {
                 char quote = input[i + 1];
                 int look = i + 2;
-                while (look < len && (input[look] is ' ' or '\t' or '\r'))
+                while (look < len && char.IsWhiteSpace(input[look]) && !IsLineEnd(input[look]))
                 {
                     look++;
                 }
 
-                if (look < len && input[look] == '\n')
+                if (look < len && IsLineEnd(input[look]))
                 {
+                    if (!IsTokenBoundary(prevCodeChar))
+                    {
+                        // Inside a word this would be a normal string.
+                        sb.Append(input, i, len - i);
+                        break;
+                    }
+
                     sb.Append(input, i, look - i + 1);
                     i = look + 1;
                     if (IsSingleQuoteChar(quote))
@@ -4191,13 +4154,12 @@ public sealed partial class KernelTelemetryCollector
                 continue;
             }
 
-            // Unquoted block comment <# ... #> (only valid at a PowerShell token boundary)
-            if (c == '<' && i + 1 < len && input[i + 1] == '#' && CanStartCommentAfter(prevCodeChar))
+            if (c == '<' && i + 1 < len && input[i + 1] == '#')
             {
                 int closeIdx = input.IndexOf("#>", i + 2, StringComparison.Ordinal);
-                if (closeIdx < 0)
+                if (closeIdx < 0 || !IsTokenBoundary(prevCodeChar))
                 {
-                    // Never discard remaining script content when <# has no matching #>.
+                    // Unfinished, or possibly just a part of a word.
                     sb.Append(input, i, len - i);
                     break;
                 }
@@ -4209,30 +4171,94 @@ public sealed partial class KernelTelemetryCollector
                 continue;
             }
 
-            // Unquoted single-line or inline comment '# ...' (only valid at a PowerShell token boundary)
-            // -> strip to end of line to neutralize 17 KiB comment-padding evasion without dropping mid-token '#'.
-            if (c == '#' && CanStartCommentAfter(prevCodeChar))
+            // Comments are cut up to the end of the line, so that nobody can fill a record with them.
+            if (c == '#')
             {
-                int lineEnd = input.IndexOf('\n', i);
-                if (lineEnd < 0)
+                int lineEnd = input.AsSpan(i).IndexOfAny('\r', '\n');
+                lineEnd = lineEnd < 0 ? len : i + lineEnd;
+                if (!IsTokenBoundary(prevCodeChar))
                 {
-                    break;
+                    if (HasMeaningBeyondComment(input.AsSpan(i, lineEnd - i)))
+                    {
+                        sb.Append(input, i, len - i);
+                        break;
+                    }
+
+                    sb.Append(input, i, lineEnd - i);
                 }
 
-                sb.Append('\n');
-                i = lineEnd + 1;
-                atLineStart = true;
-                prevCodeChar = '\n';
+                i = lineEnd;
+                atLineStart = false;
                 continue;
             }
 
             sb.Append(c);
-            atLineStart = c == '\n';
+            atLineStart = IsLineEnd(c);
             prevCodeChar = c;
             i++;
         }
 
         return sb.ToString();
+
+        // After --% PowerShell takes the rest of the line as it is, and quotes or backticks within the mark do not matter.
+        static bool MayHaveVerbatimArguments(string text)
+        {
+            int dashes = 0;
+            foreach (char ch in text)
+            {
+                if (ch == '%' && dashes >= 2)
+                {
+                    return true;
+                }
+
+                if (ch == '-')
+                {
+                    dashes++;
+                }
+                else if (!s_powerShellQuotesAndEscape.Contains(ch))
+                {
+                    dashes = 0;
+                }
+            }
+
+            return false;
+        }
+
+        // PowerShell looks for the end of $(...) before it reads what is inside, so quotes and comments do not matter.
+        static int FindSubexpressionEnd(string text, int start)
+        {
+            int depth = 1;
+            for (int index = start; index < text.Length; index++)
+            {
+                if (text[index] == '(')
+                {
+                    depth++;
+                }
+                else if (text[index] == ')' && --depth == 0)
+                {
+                    return index;
+                }
+            }
+
+            return -1;
+        }
+
+        static int FindBracedNameEnd(string text, int start)
+        {
+            for (int index = start; index < text.Length; index++)
+            {
+                if (text[index] == '`')
+                {
+                    index++;
+                }
+                else if (text[index] == '}')
+                {
+                    return index;
+                }
+            }
+
+            return -1;
+        }
     }
 
     internal static string SliceHeadTailUtf8(string text, int maxUtf8Bytes, out bool isTruncated)
@@ -4809,6 +4835,25 @@ public sealed partial class KernelTelemetryCollector
         _ = Task.Run(() => RecoverTamperedEtwSessionBestEffort(sessionName, disabledProviderId));
     }
 
+    /// <summary>One of the agent's own tracing sessions, or one that Windows security components rely on.</summary>
+    internal bool IsProtectedEtwSessionName(string? sessionName)
+    {
+        if (string.IsNullOrWhiteSpace(sessionName))
+        {
+            return false;
+        }
+
+        string trimmed = sessionName.Trim();
+        return IsOwnedEtwSessionName(trimmed)
+            || trimmed.StartsWith("EventLog-", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Defender", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("Sysmon", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "NT Kernel Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Circular Kernel Context Logger", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "Microsoft-Windows-Threat-Intelligence", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "DiagLog", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal bool IsOwnedEtwSessionName(string? sessionName)
     {
         if (string.IsNullOrWhiteSpace(sessionName))
@@ -4843,7 +4888,7 @@ public sealed partial class KernelTelemetryCollector
 
         ReadOnlySpan<char> rawSpan = rawFileName.AsSpan().Trim();
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
-        string? processName = ResolveProcessName(processId);
+        string? processName = ResolveBulkSourceName(processId, processStartKey);
 
         // 1. Direct probe against randomized GuestRailTrackerPipeName or GuestAgentDirectory.
         string railPipe = Volatile.Read(ref _railTrackerPipeName);
@@ -5073,7 +5118,8 @@ public sealed partial class KernelTelemetryCollector
         uint ntStatus,
         long rawTimestamp,
         ushort eventId = 2,
-        bool isMutation = false)
+        bool isMutation = false,
+        bool isNewKey = false)
     {
         if (string.IsNullOrWhiteSpace(rawKeyPath))
         {
@@ -5081,7 +5127,7 @@ public sealed partial class KernelTelemetryCollector
         }
 
         DateTimeOffset timestamp = ConvertFileTimeTimestamp(rawTimestamp);
-        string? processName = ResolveProcessName(processId);
+        string? processName = ResolveBulkSourceName(processId, processStartKey);
         string agentService = Volatile.Read(ref _agentServiceName);
 
         if (!isMutation && eventId == 2)
@@ -5093,46 +5139,72 @@ public sealed partial class KernelTelemetryCollector
         bool touchesAgentService = !string.IsNullOrEmpty(agentService)
             && rawKeyPath.Contains(@"\Services\", StringComparison.OrdinalIgnoreCase)
             && rawKeyPath.Contains(agentService, StringComparison.OrdinalIgnoreCase);
-        bool touchesAutologger = rawKeyPath.Contains(@"WMI\Autologger", StringComparison.OrdinalIgnoreCase);
+        bool touchesAutologger = rawKeyPath.Contains(AutologgerKeyPart, StringComparison.OrdinalIgnoreCase);
+        if (touchesAutologger && !touchesAgentService)
+        {
+            string? entry = GetActiveAutologgerEntry(rawKeyPath);
+            if (isNewKey)
+            {
+                RememberAddedAutologger(entry);
+            }
+
+            if (OnlyAddsToAutologgers(entry, isMutation))
+            {
+                if (eventId == 2)
+                {
+                    var visitor = new AgentCaller(processId, processStartKey, processName, timestamp, TelemetrySource.LiveKernel);
+                    ReportAgentKeyObserved(visitor, AutologgerReadCategory, rawKeyPath, ntStatus);
+                }
+
+                return;
+            }
+        }
 
         if (touchesAgentService || touchesAutologger)
         {
-            // Never suppress WMI\Autologger, CreateKey/SetValue/Delete mutations, or ACCESS_DENIED
-            // (which could indicate an elevated KEY_WRITE/KEY_ALL_ACCESS tamper attempt). Suppress
-            // only successful OpenKey (eventId == 2, status == 0) during a bulk \Services\* sweep.
-            bool isBenignServiceEnumRead = touchesAgentService
+            // Changing anything here is tampering, and so is asking for the right to. The event does not show the
+            // rights, so an open waits for the API hook to say that it was only for reading, also when it was
+            // refused: a list of all services runs into the agent's protected subkeys. One that found no key gives
+            // the caller nothing. Windows looks for a \Performance subkey below every service when a program lists
+            // performance counters.
+            bool isPerformanceKey = touchesAgentService
                 && !touchesAutologger
-                && !isMutation
-                && eventId == 2
-                && ntStatus == 0u
-                && IsCallerDoingBulkServiceKeySweep(processId, timestamp.UtcTicks);
-            if (isBenignServiceEnumRead)
+                && MatchesRegistrySubkeySegment(rawKeyPath, string.Concat(@"\Services\", agentService, @"\Performance"));
+            var caller = new AgentCaller(processId, processStartKey, processName, timestamp, TelemetrySource.LiveKernel);
+            if (isMutation || eventId != 2)
             {
+                ReportAgentKeyTamper(caller, touchesAgentService, isMutation, rawKeyPath, ntStatus);
                 return;
             }
 
-            EmitTierASignal(
-                processId,
-                processStartKey,
-                processName,
-                signalCode: "AgentOrEtwRegistryTamperProbe",
-                category: "AgentTamper",
-                severity: TelemetrySignalSeverity.Critical,
-                score: 95,
-                summary: touchesAgentService
-                    ? (isMutation
-                        ? "Tracked process modified or deleted GuestAgent service registry key."
-                        : "Tracked process accessed GuestAgent service registry key.")
-                    : "Tracked process accessed ETW WMI\\Autologger registry key.",
-                detail: string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Key={NormalizeRegistryPath(rawKeyPath)}, Status=0x{ntStatus:X8}"),
-                timestamp,
-                isUrgent: true);
-            return;
+            bool isRefused = ntStatus == StatusAccessDeniedNt;
+            string observedCategory = isPerformanceKey ? "PerfCounter"
+                : touchesAutologger ? AutologgerReadCategory
+                : IsCallerDoingBulkServiceKeySweep(processId, timestamp.UtcTicks) ? "Enumeration"
+                : AgentAccessCategory;
+            if ((ntStatus == 0u && observedCategory is AutologgerReadCategory or AgentAccessCategory)
+                || (isRefused && !isPerformanceKey))
+            {
+                HoldAgentOpen(
+                    new AgentOpenRequest(caller, TargetPid: 0, TargetThreadId: null, DesiredAccess: 0u, ntStatus)
+                    {
+                        KeyPath = rawKeyPath,
+                        KeyCategory = observedCategory,
+                    },
+                    givesHandleCopyRight: false);
+                return;
+            }
+
+            ReportAgentKeyObserved(caller, observedCategory, rawKeyPath, ntStatus);
         }
 
-        if (isMutation)
+        if (!isMutation && eventId == 2 && ntStatus is 0u or StatusAccessDeniedNt)
+        {
+            // Uses up the hook record of this open, so that it cannot explain another key with the same last part.
+            _ = Volatile.Read(ref _hookEvidence)?.TryConfirmKeyRead(processId, processStartKey, rawKeyPath, timestamp);
+        }
+
+        if (isMutation || touchesAgentService || touchesAutologger)
         {
             return;
         }
@@ -5278,24 +5350,21 @@ public sealed partial class KernelTelemetryCollector
             commandLine,
             timestampUtc);
 
-        for (int i = 0; i < s_tamperCommandMarkers.Length; i++)
+        if (TamperCommandLine.IsTampering(imageName, commandLine, Volatile.Read(ref _agentServiceName)))
         {
-            if (commandLine.Contains(s_tamperCommandMarkers[i], StringComparison.OrdinalIgnoreCase))
-            {
-                EmitTierASignal(
-                    processId,
-                    processStartKey,
-                    imageName ?? ResolveProcessName(processId),
-                    signalCode: "TamperCommandExecuted",
-                    category: "AgentTamper",
-                    severity: TelemetrySignalSeverity.Critical,
-                    score: 90,
-                    summary: "Tracked process executed a telemetry or service tampering command.",
-                    detail: commandLine.Length > 512 ? commandLine[..512] : commandLine,
-                    timestampUtc,
-                    isUrgent: true);
-                return;
-            }
+            EmitTierASignal(
+                processId,
+                processStartKey,
+                imageName ?? ResolveProcessName(processId),
+                signalCode: "TamperCommandExecuted",
+                category: "AgentTamper",
+                severity: TelemetrySignalSeverity.Critical,
+                score: 90,
+                summary: "Tracked process executed a telemetry or service tampering command.",
+                detail: commandLine.Length > 512 ? commandLine[..512] : commandLine,
+                timestampUtc,
+                isUrgent: true);
+            return;
         }
 
         for (int i = 0; i < s_reconCommandMarkers.Length; i++)
@@ -5330,7 +5399,9 @@ public sealed partial class KernelTelemetryCollector
         string summary,
         string? detail,
         DateTimeOffset timestampUtc,
-        bool isUrgent)
+        bool isUrgent,
+        TelemetrySource source = TelemetrySource.LiveKernel,
+        bool dedupePerCategory = false)
     {
         ulong effectiveKey = processStartKey != 0
             ? processStartKey
@@ -5345,7 +5416,9 @@ public sealed partial class KernelTelemetryCollector
                 _categoryScores.Clear();
             }
 
-            var dedupeKey = new SignalDedupeKey(effectiveKey, signalCode);
+            var dedupeKey = new SignalDedupeKey(
+                effectiveKey,
+                dedupePerCategory ? string.Concat(signalCode, "/", category) : signalCode);
             if (!_emittedSignals.Add(dedupeKey))
             {
                 return;
@@ -5353,7 +5426,8 @@ public sealed partial class KernelTelemetryCollector
 
             // Enforce per-category score cap of 40 points on probing/recon categories to eliminate spam loops,
             // while allowing direct Critical tamper attacks and preserving the first High signal's score.
-            if (severity < TelemetrySignalSeverity.Critical)
+            // An open of the agent that may still turn out to be an attack is not a probe and has to be seen.
+            if (severity < TelemetrySignalSeverity.Critical && signalCode != AgentOpenedDuringScanCode)
             {
                 var catKey = new SignalCategoryKey(effectiveKey, category);
                 _ = _categoryScores.TryGetValue(catKey, out int currentCatScore);
@@ -5390,7 +5464,7 @@ public sealed partial class KernelTelemetryCollector
                 ProcessName: processName,
                 ProcessId: processId,
                 ProcessStartKey: processStartKey,
-                Source: TelemetrySource.LiveKernel),
+                Source: source),
             isUrgent: isUrgent);
     }
 
@@ -5588,6 +5662,8 @@ public sealed partial class KernelTelemetryCollector
                     continue;
                 }
 
+                ulong startKey = _activeStartKeyByPid.GetValueOrDefault(pid);
+                RecordRecentlyExitedTrackedParentLocked(pid, startKey, endedAtUtc: now);
                 bool wasHeadless = _headlessExecTrackedPids.Remove(pid);
                 _ = _trackedPids.Remove(pid);
                 RemoveTrackedPid(pid);
@@ -5598,11 +5674,7 @@ public sealed partial class KernelTelemetryCollector
                 ulong instKey = _activeInstanceKeyByPid.Remove(pid, out ulong activeKey)
                     ? activeKey
                     : GetSyntheticInstanceKey(pid);
-                ulong startKey = _activeStartKeyByPid.Remove(pid, out ulong activeStart)
-                    ? activeStart
-                    : 0ul;
-
-                RecordRecentlyExitedTrackedParentLocked(pid, startKey);
+                _ = _activeStartKeyByPid.Remove(pid);
                 if (wasHeadless)
                 {
                     _recentlyExitedHeadlessExecPids.Add(pid);

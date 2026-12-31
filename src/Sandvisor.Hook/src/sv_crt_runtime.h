@@ -20,6 +20,8 @@ BOOL WINAPI SvDllMain(_In_ HINSTANCE instance, _In_ DWORD reason, _In_opt_ LPVOI
 // Zero-CRT bounded UTF-16LE to UTF-8 conversion.
 // Returns the number of UTF-8 bytes written (never exceeds dst_cap).
 // Does not append a NUL terminator unless space permits; length is explicit.
+// Stops at a NUL. *truncated is set when not all of src_chars were converted, for lack of space or
+// because of a NUL. For a terminated string, pass its length and not that of its buffer.
 size_t SvUtf16ToUtf8(_In_reads_(src_chars) const uint16_t* src, _In_ size_t src_chars,
                      _Out_writes_bytes_to_(dst_cap, return) char* dst, _In_ size_t dst_cap,
                      _Out_opt_ bool* truncated);
@@ -74,6 +76,10 @@ size_t SvFormatGuid(_In_ const GUID* guid, _Out_writes_bytes_to_(dst_cap, return
 // Formats an IPv4 address + host-order port as "a.b.c.d:port".
 size_t SvFormatIpv4Port(_In_reads_bytes_(4) const uint8_t ipv4[4], _In_ uint16_t port,
                         _Out_writes_bytes_to_(dst_cap, return) char* dst, _In_ size_t dst_cap);
+
+// Copies text to dst + pos, as much as fits, without a terminator. Returns the new end position.
+size_t SvAppendAscii(_Inout_updates_(dst_cap) char* dst, _In_ size_t dst_cap, _In_ size_t pos,
+                     _In_z_ const char* text);
 
 // Formats an unsigned 32-bit decimal integer into dst (returns bytes written).
 size_t SvFormatU32Dec(_In_ uint32_t value, _Out_writes_bytes_to_(dst_cap, return) char* dst,

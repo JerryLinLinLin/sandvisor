@@ -446,6 +446,22 @@ static int RunGrandchildMode(void) {
   return 0;
 }
 
+// Copies `handle` with the rights `from`, and that copy with the rights `to`, which it lacks.
+static bool RaiseHandleRights(HANDLE handle, DWORD from, DWORD to) {
+  const HANDLE self = GetCurrentProcess();
+  HANDLE weak = NULL;
+  HANDLE raised = NULL;
+  const bool succeeded = DuplicateHandle(self, handle, self, &weak, from, FALSE, 0u) &&
+                         DuplicateHandle(self, weak, self, &raised, to, FALSE, 0u);
+  if (raised != NULL) {
+    CloseHandle(raised);
+  }
+  if (weak != NULL) {
+    CloseHandle(weak);
+  }
+  return succeeded;
+}
+
 static bool LaunchAndWaitGrandchild(void) {
   wchar_t exe_path[MAX_PATH] = {0};
   if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) == 0u) {
@@ -462,6 +478,14 @@ static bool LaunchAndWaitGrandchild(void) {
   // Deliberately launch WITHOUT CREATE_SUSPENDED to verify B2 CsrClientCallServer safety.
   if (!CreateProcessW(exe_path, cmd_line, NULL, NULL, FALSE, 0u, NULL, NULL, &si, &pi)) {
     printf("[TARGET] CreateProcessW grandchild failed: err=%lu\n", (unsigned long)GetLastError());
+    return false;
+  }
+
+  // Only the raised copy of the first handle, and only the weak copy of the second one, can tell
+  // which process it is for.
+  if (!RaiseHandleRights(pi.hProcess, SYNCHRONIZE, PROCESS_ALL_ACCESS) ||
+      !RaiseHandleRights(pi.hThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME)) {
+    printf("[TARGET] Raising handle rights failed: err=%lu\n", (unsigned long)GetLastError());
     return false;
   }
 

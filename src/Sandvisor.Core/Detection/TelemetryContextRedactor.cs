@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using Sandvisor.Core.Diagnostics;
 
 namespace Sandvisor.Core.Detection;
@@ -16,7 +17,7 @@ namespace Sandvisor.Core.Detection;
 /// can never be escaped (<c>&lt;</c> and <c>&gt;</c> are unconditionally neutralized to <c>[</c>/<c>]</c>).
 /// </para>
 /// </summary>
-public static class TelemetryContextRedactor
+public static partial class TelemetryContextRedactor
 {
     private static readonly DiagnosticRedactor s_defaultRedactor = new();
 
@@ -190,6 +191,8 @@ public static class TelemetryContextRedactor
     /// angle brackets (<c>&lt;</c> -&gt; <c>[</c>, <c>&gt;</c> -&gt; <c>]</c>) SECOND so XML-like
     /// tag breakout from <c>&lt;untrusted_sandbox_context&gt;</c> is structurally impossible,
     /// and applies head+tail truncation THIRD to prevent prefix-padding evasion.
+    /// Fields that only the host may write (<c>class=</c>, <c>chain=</c> and the like) lose their equals
+    /// sign, so a file name or command line cannot pass for one.
     /// </summary>
     public static string RedactAndSanitizeForZone2(
         string? raw,
@@ -214,7 +217,7 @@ public static class TelemetryContextRedactor
         bool prevSpace = false;
         for (int i = 0; i < text.Length; i++)
         {
-            char c = text[i];
+            char c = FoldToAscii(text[i]);
             if (c is '\r' or '\n' or '\t' or ' ' or '\u2028' or '\u2029')
             {
                 if (!prevSpace && sb.Length > 0)
@@ -253,7 +256,7 @@ public static class TelemetryContextRedactor
             prevSpace = false;
         }
 
-        string cleaned = sb.ToString().Trim();
+        string cleaned = HostOnlyFieldRegex().Replace(sb.ToString().Trim(), "$1:");
         if (cleaned.Length == 0)
         {
             return string.Empty;
@@ -270,6 +273,17 @@ public static class TelemetryContextRedactor
             ? HeadTailTruncate(cleaned, limit)
             : cleaned[..limit];
     }
+
+    [GeneratedRegex(@"(class|chain|tier|trust|src|sev|org|mixed|signer_ok)\s*=|(?<=\[)(?<1>R)(?=\d)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HostOnlyFieldRegex();
+
+    /// <summary>Maps fullwidth characters and look-alike equals signs to the ASCII characters that they imitate.</summary>
+    private static char FoldToAscii(char c) => c switch
+    {
+        >= '\uFF01' and <= '\uFF5E' => (char)(c - 0xFEE0),
+        '\uFE66' or '\u207C' or '\u208C' or '\uA78A' => '=',
+        _ => c,
+    };
 
     public static string HeadTailTruncate(string text, int maxChars)
     {

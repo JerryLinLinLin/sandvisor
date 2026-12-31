@@ -13,6 +13,7 @@
 #include "sv_atomics.h"
 #include "sv_caller.h"
 #include "sv_crt_runtime.h"
+#include "sv_dup_merge.h"
 #include "sv_hooks_go.h"
 #include "sv_ntapi.h"
 #include "sv_reentrancy.h"
@@ -1511,6 +1512,7 @@ _Use_decl_annotations_ void SvHookPublishWithCaller(SvApiId api_id, SvApiCategor
                                                     const void* arg1, uint16_t arg1_len,
                                                     const void* arg2, uint16_t arg2_len,
                                                     const void* detail, uint16_t detail_len) {
+  SvDupMergeFlushExpired();
   const void* eff_detail = detail;
   uint16_t eff_detail_len = detail_len;
   if (eff_detail == NULL && caller->module_len > 0u) {
@@ -1528,6 +1530,7 @@ _Use_decl_annotations_ void SvHookPublishWithCaller(SvApiId api_id, SvApiCategor
 _Use_decl_annotations_ void SvHookPublishTlvWithCaller(
     SvApiId api_id, SvApiCategory category, uint16_t event_flags, int32_t ntstatus_or_ret,
     const SvCallerInfo* caller, uint64_t aux_value, const SvTlvBuilder* tlv) {
+  SvDupMergeFlushExpired();
   const void* eff_detail = (caller->module_len > 0u) ? caller->caller_module : NULL;
   const uint16_t eff_detail_len = (caller->module_len > 0u) ? caller->module_len : 0u;
   const uint16_t combined_flags = (uint16_t)(event_flags | tlv->flags | kSvEventFlagTlvPayload);

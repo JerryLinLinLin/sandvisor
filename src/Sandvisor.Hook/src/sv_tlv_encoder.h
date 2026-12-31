@@ -67,6 +67,7 @@ bool SvTlvAddWideString(_Inout_ SvTlvBuilder* b, _In_ uint8_t slot,
                         _In_opt_ const uint16_t* untrusted_wide, _In_ size_t max_chars);
 
 // Reads an untrusted UNICODE_STRING via SEH with the same 1-byte ASCII fast-path.
+// A NUL in it sets kSvEventFlagTruncated, because the reader of the record stops there.
 bool SvTlvAddUnicodeString(_Inout_ SvTlvBuilder* b, _In_ uint8_t slot,
                            _In_opt_ const UNICODE_STRING* untrusted_us, _In_ size_t max_chars);
 

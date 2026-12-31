@@ -346,6 +346,11 @@ size_t SvUtf16ToUtf8(_In_reads_(src_chars) const uint16_t* src, _In_ size_t src_
   for (size_t i = 0u; i < src_chars; ++i) {
     uint32_t cp = src[i];
     if (cp == 0u) {
+      // Windows uses every character of a counted name, so what follows the NUL is part of it. Even
+      // a NUL at the very end makes it another registry key.
+      if (truncated != NULL) {
+        *truncated = true;
+      }
       break;
     }
 
@@ -603,6 +608,14 @@ size_t SvFormatGuid(_In_ const GUID* guid, _Out_writes_bytes_to_(dst_cap, return
   }
   dst[p++] = '}';
   return p;
+}
+
+size_t SvAppendAscii(_Inout_updates_(dst_cap) char* dst, _In_ size_t dst_cap, _In_ size_t pos,
+                     _In_z_ const char* text) {
+  for (size_t i = 0u; text[i] != '\0' && pos < dst_cap; ++i) {
+    dst[pos++] = text[i];
+  }
+  return pos;
 }
 
 size_t SvFormatU32Dec(_In_ uint32_t value, _Out_writes_bytes_to_(dst_cap, return) char* dst,

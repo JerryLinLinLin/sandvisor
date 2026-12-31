@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Text;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Models;
@@ -63,7 +64,31 @@ internal sealed class DetectionEventAdapter
     private const int WfpLanBreachAttemptThreshold = 5;
     private const long WfpExfilBytesThreshold = 65_536L;
     private const int MaxFieldChars = 16_384;
+
+    // PROCESS_VM_READ, MAXIMUM_ALLOWED, GENERIC_ALL, and GENERIC_READ
+    private const uint ProcessReadAccessMask = 0x0010u | 0x0200_0000u | 0x1000_0000u | 0x8000_0000u;
+
+    // PROCESS_DUP_HANDLE. A program that gets it on LSASS can copy the handles LSASS holds, but a refused request
+    // for it is no attempt to read memory.
+    private const uint ProcessDuplicateHandleAccess = 0x0040u;
+
+    // TOKEN_DUPLICATE, TOKEN_IMPERSONATE, MAXIMUM_ALLOWED, and GENERIC_ALL
+    private const uint TokenTakeoverAccessMask = 0x0002u | 0x0004u | 0x0200_0000u | 0x1000_0000u;
+    private const string AccessDeniedCode = "0xC0000022";
+    private const string LsassDeniedTag = "lsass_read_denied";
+    private const string LsassDeniedScanTag = "lsass_read_denied_scan";
     private const int MaxApiPathChars = 512;
+
+    // Privileges in the hook's enabledPrivs mask, where bit n stands for privilege LUID n.
+    private const uint TcbPrivilegeMask = 1u << 7;
+    private const uint LoadDriverPrivilegeMask = 1u << 10;
+    private const uint BackupPrivilegeMask = 1u << 17;
+    private const uint RestorePrivilegeMask = 1u << 18;
+    private const uint DebugPrivilegeMask = 1u << 20;
+    private const uint HighValueAdministratorPrivilegeMask =
+        LoadDriverPrivilegeMask | BackupPrivilegeMask | RestorePrivilegeMask | DebugPrivilegeMask;
+    private const uint HighValuePrivilegeMask = TcbPrivilegeMask | HighValueAdministratorPrivilegeMask;
+
     private const uint ApiEventFlagHwbpContext = 0x0800u;
     private const double HostNetworkAttributionWindowMs = 3_000.0;
     private static readonly TimeSpan s_hookCoincidenceWindow = TimeSpan.FromMilliseconds(500);
@@ -84,9 +109,12 @@ internal sealed class DetectionEventAdapter
 
         public required DateTimeOffset StartedAtUtc { get; init; }
 
-        public required string ExecutionTreeGroup { get; init; }
+        public required string ExecutionTreeGroup { get; set; }
 
-        public required int Depth { get; init; }
+        public required int Depth { get; set; }
+
+        /// <summary>Whether only the parent that the process names is known, and not yet who created it.</summary>
+        public bool IsStartPending { get; set; }
 
         public required bool IsShellOrBrowserContainer { get; init; }
 
@@ -94,7 +122,7 @@ internal sealed class DetectionEventAdapter
 
         public bool IsAlive { get; set; }
 
-        public (int Pid, ulong Key)? ParentKey { get; init; }
+        public (int Pid, ulong Key)? ParentKey { get; set; }
 
         public int ChildCount { get; set; }
 
@@ -110,6 +138,7 @@ internal sealed class DetectionEventAdapter
 
     private readonly record struct GuestNetworkAttributionEntry(
         long ArrivalMonoTicks,
+        DateTimeOffset TimestampUtc,
         string Protocol,
         string DstIp,
         ushort DstPort,
@@ -316,6 +345,39 @@ internal sealed class DetectionEventAdapter
         @"C:\Program Files (x86)\Vivaldi\",
     ];
 
+    /// <summary>
+    /// Profile folder of one browser, the binaries that may read it, the machine-wide install folders those
+    /// binaries run from, and the per-user install folders where a host-verified signature is also required.
+    /// </summary>
+    private sealed record BrowserStoreOwner(
+        string StoreMarker,
+        HashSet<string> Binaries,
+        string[] MachineInstallRoots,
+        string[] UserInstallMarkers)
+    {
+        public bool IsInstallFolder(string normalizedImagePath, bool canBeUserInstall) =>
+            StartsWithAnyPrefix(normalizedImagePath, MachineInstallRoots)
+            || (canBeUserInstall
+                && Array.Exists(UserInstallMarkers, marker => normalizedImagePath.Contains(marker, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static readonly BrowserStoreOwner[] s_browserStoreOwners =
+    [
+        new(
+            @"\Microsoft\Edge\",
+            s_edgeCanonicalBinaries,
+            s_edgeCanonicalRoots,
+            [@"\AppData\Local\Microsoft\Edge\", @"\AppData\Local\Microsoft\EdgeWebView\", @"\AppData\Local\Microsoft\EdgeCore\"]),
+        new(@"\Google\Chrome\", s_chromeCanonicalBinaries, s_chromeCanonicalRoots, [@"\AppData\Local\Google\Chrome\"]),
+        new(@"\BraveSoftware\", s_braveCanonicalBinaries, s_braveCanonicalRoots, [@"\AppData\Local\BraveSoftware\"]),
+        new(@"\Opera Software\", s_operaCanonicalBinaries, s_operaCanonicalRoots, [@"\AppData\Local\Programs\Opera\"]),
+        new(@"\Vivaldi\", s_vivaldiCanonicalBinaries, s_vivaldiCanonicalRoots, [@"\AppData\Local\Vivaldi\Application\"]),
+        new(@"\Mozilla\Firefox\", s_firefoxCanonicalBinaries, s_firefoxCanonicalRoots, []),
+    ];
+
+    // A hook can stamp its first call a few milliseconds before the kernel stamps the process start.
+    private static readonly TimeSpan s_processStartClockTolerance = TimeSpan.FromMilliseconds(100);
+
     private static readonly HashSet<string> s_trustedVaultHelperBinaries = new(StringComparer.OrdinalIgnoreCase)
     {
         "git-credential-manager.exe",
@@ -472,11 +534,18 @@ internal sealed class DetectionEventAdapter
     private readonly Func<long> _timestampProvider;
     private readonly Dictionary<(int Pid, ulong Key), TrackedProcessNode> _processesByKey = [];
     private readonly Dictionary<int, TrackedProcessNode> _latestByPid = [];
+
+    // Programs that a record from before their start can still be on its way for.
+    private readonly Dictionary<(int Pid, ulong Key), (long ArrivedAt, OpenEvent Start)> _recentStarts = [];
     private readonly Dictionary<string, DroppedExecutableAttribution> _droppedExecTrees =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<int> _lsassPids = [];
+    private readonly ProcessScanTracker _processScans = new();
     private Func<int, ulong, string?, bool>? _isVerifiedLocalAppDataBrowser;
     private Func<int, ulong, bool>? _isProcessConfirmedUntrustedOrMixedTrust;
+    private Func<int, ulong, ProcessTrustSnapshot?>? _findProcessTrust;
+    private Action<int, ulong, int, ulong, bool>? _recordInjection;
+    private Func<string?, bool>? _canIdentityBeOpen;
     private readonly Queue<HookRingObservation> _hookCoincidenceRing = new();
     private readonly HashSet<(int Pid, ulong Key, string RuleId)> _coincidenceDedupe = [];
     private readonly Queue<WfpBlockedObservation> _wfpBlockedWindow = new();
@@ -522,8 +591,28 @@ internal sealed class DetectionEventAdapter
     public void AttachProcessUntrustedChecker(Func<int, ulong, bool>? checker) =>
         _isProcessConfirmedUntrustedOrMixedTrust = checker;
 
+    public void AttachProcessTrustLookup(Func<int, ulong, ProcessTrustSnapshot?>? lookup) =>
+        _findProcessTrust = lookup;
+
+    /// <summary>
+    /// Receives the source and the target of every observed change to another process, and whether the source can
+    /// run its own code there with it. A plain write does not do that.
+    /// </summary>
+    public void AttachInjectionRecorder(Action<int, ulong, int, ulong, bool>? recorder) =>
+        _recordInjection = recorder;
+
+    /// <summary>
+    /// Tells for a program name whether findings about such a program can be waiting for its signature. What it
+    /// does with its own data then also gets the reading for an impostor.
+    /// </summary>
+    public void AttachOpenIdentityChecker(Func<string?, bool>? checker) =>
+        _canIdentityBeOpen = checker;
+
     public string? TryGetTrackedProcessImagePath(int processId, ulong processStartKey) =>
         FindTrackedProcess(processId, processStartKey)?.ImagePath;
+
+    public (int Pid, ulong Key)? TryGetTrackedParent(int processId, ulong processStartKey) =>
+        FindTrackedProcess(processId, processStartKey)?.ParentKey;
 
     public static string ResolveMappedHostSignalCode(string? signalCode) => MapHostSignalCode(signalCode);
 
@@ -589,8 +678,10 @@ internal sealed class DetectionEventAdapter
         _bootSeq = Math.Max(1, bootSeq);
         _processesByKey.Clear();
         _latestByPid.Clear();
+        _recentStarts.Clear();
         _droppedExecTrees.Clear();
         _lsassPids.Clear();
+        _processScans.Clear();
         _hookCoincidenceRing.Clear();
         _coincidenceDedupe.Clear();
         _wfpBlockedWindow.Clear();
@@ -617,7 +708,7 @@ internal sealed class DetectionEventAdapter
     public void SeedProcessFromDb(TelemetryProcessRecord process)
     {
         ArgumentNullException.ThrowIfNull(process);
-        _ = TrackProcess(process);
+        _ = TrackProcess(process, out _, out _);
     }
 
     public EventCategoryMask ComputePreBatchGapMask(GuestTelemetryBatch batch)
@@ -736,6 +827,66 @@ internal sealed class DetectionEventAdapter
         return mask;
     }
 
+    /// <summary>Keeps what is known of a recent start by now. Returns whether it was not in the table yet.</summary>
+    private bool RememberStart((int, ulong) key, OpenEvent start, bool isRecent)
+    {
+        bool isKnown = _recentStarts.TryGetValue(key, out (long ArrivedAt, OpenEvent) known);
+        if (!isKnown && !isRecent)
+        {
+            return false;
+        }
+
+        if (!isKnown && _recentStarts.Count >= MaxTrackedProcesses)
+        {
+            _ = _recentStarts.Remove(_recentStarts.MinBy(static recent => recent.Value.ArrivedAt).Key);
+        }
+
+        _recentStarts[key] = (isKnown ? known.ArrivedAt : _timestampProvider(), start with
+        {
+            IsStartConfirmation = false,
+            HasOtherCreator = false,
+            IsRepeatedStart = true,
+        });
+        return !isKnown;
+    }
+
+    // The host's own clock decides, because a program in the sandbox can put any time on its records.
+    private void ForgetOldStarts()
+    {
+        long now = _timestampProvider();
+        foreach (((int, ulong) key, (long arrivedAt, _)) in _recentStarts)
+        {
+            if (Stopwatch.GetElapsedTime(arrivedAt, now) > OpenEvent.MaxDelay)
+            {
+                _ = _recentStarts.Remove(key);
+            }
+        }
+    }
+
+    /// <summary>
+    /// How many operations come before the point from which none is older than this time.
+    /// </summary>
+    /// <param name="oldestFrom">For each operation, the time of the oldest one from there on, so it never falls.</param>
+    private static int CountUntilNoneIsOlder(long[] oldestFrom, long ticks)
+    {
+        int low = 0;
+        int high = oldestFrom.Length;
+        while (low < high)
+        {
+            int middle = (low + high) / 2;
+            if (oldestFrom[middle] < ticks)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        return low;
+    }
+
     private static ulong ComputeMonotonicDelta(ulong current, ulong previous) =>
         current > previous ? current - previous : 0UL;
 
@@ -772,6 +923,8 @@ internal sealed class DetectionEventAdapter
         IReadOnlyList<TelemetryScriptBlobEvent>? scriptBlobs = batch.ScriptBlobs is { Count: > 0 }
             ? batch.ScriptBlobs
             : null;
+
+        RecordProcessMemoryOpens(apiEvents, structuredEtw);
 
         if (files is not null && scriptBlobs is not null)
         {
@@ -855,6 +1008,8 @@ internal sealed class DetectionEventAdapter
         }
 
         List<(long TimestampTicks, int Order, OpenEvent Event)>? orderedProcs = null;
+        var newStarts = new HashSet<(int Pid, ulong Key)>();
+        var confirmations = new HashSet<(int Pid, ulong Key)>();
         if (batch.Processes is { Count: > 0 } processes)
         {
             orderedProcs = new List<(long TimestampTicks, int Order, OpenEvent Event)>(processes.Count);
@@ -866,7 +1021,17 @@ internal sealed class DetectionEventAdapter
                     continue;
                 }
 
-                TrackedProcessNode node = TrackProcess(proc);
+                long newestKnown = _nextInsertionOrder;
+                TrackedProcessNode node = TrackProcess(proc, out bool isStartConfirmed, out bool hasOtherCreator);
+                if (isStartConfirmed)
+                {
+                    _ = confirmations.Add((node.ProcessId, node.ProcessStartKey));
+                }
+                else if (node.InsertionOrder > newestKnown)
+                {
+                    _ = newStarts.Add((node.ProcessId, node.ProcessStartKey));
+                }
+
                 TrackLatestTimestamp(ref latestGuestTimestamp, proc.StartedAtUtc);
                 if (proc.ExitedAtUtc.HasValue)
                 {
@@ -876,7 +1041,12 @@ internal sealed class DetectionEventAdapter
                 OpenEvent? procEvent = BuildProcessStartEvent(proc, node);
                 if (procEvent is not null)
                 {
-                    orderedProcs.Add((procEvent.TimestampUtc.UtcTicks, i, procEvent));
+                    orderedProcs.Add((procEvent.TimestampUtc.UtcTicks, i, procEvent with
+                    {
+                        IsStartPending = proc.IsStartPending,
+                        IsStartConfirmation = isStartConfirmed,
+                        HasOtherCreator = hasOtherCreator,
+                    }));
                 }
             }
 
@@ -1085,6 +1255,32 @@ internal sealed class DetectionEventAdapter
         int procCount = orderedProcs?.Count ?? 0;
         int opIndex = 0;
         int opCount = orderedOps?.Count ?? 0;
+
+        // Kernel sessions deliver separately, so a program is often known before the write of its own file. The rules look
+        // at its start again after the last operation from before it.
+        var oldestFrom = new long[opCount];
+        for (int i = opCount - 1; i >= 0; i--)
+        {
+            oldestFrom[i] = Math.Min(orderedOps![i].TimestampTicks, i + 1 < opCount ? oldestFrom[i + 1] : long.MaxValue);
+        }
+
+        var repeats = new PriorityQueue<(int Pid, ulong Key), (int AfterOperation, long Ticks)>();
+        ForgetOldStarts();
+        foreach (((int, ulong) key, (_, OpenEvent start)) in _recentStarts)
+        {
+            RepeatAfterOlderOperations(key, start);
+        }
+
+        void RepeatAfterOlderOperations((int, ulong) key, OpenEvent start)
+        {
+            long ticks = start.TimestampUtc.UtcTicks;
+            int last = CountUntilNoneIsOlder(oldestFrom, ticks) - 1;
+            if (last >= opIndex)
+            {
+                repeats.Enqueue(key, (last, ticks));
+            }
+        }
+
         int sigIndex = 0;
         int sigCount = orderedSignals?.Count ?? 0;
 
@@ -1097,7 +1293,17 @@ internal sealed class DetectionEventAdapter
             // Tie-break order on identical timestamp: process.start <= api.signal <= sequenced ops.
             if (procTicks <= sigTicks && procTicks <= opTicks)
             {
-                outputEvents.Add(orderedProcs![procIndex].Event);
+                OpenEvent start = orderedProcs![procIndex].Event;
+                outputEvents.Add(start);
+                (int, ulong) key = (start.ProcessId, start.ProcessStartKey);
+
+                // The guest sends its whole list again and again, so a start that is only known longer does not count.
+                bool isRecent = confirmations.Remove(key) || newStarts.Contains(key);
+                if (RememberStart(key, start, isRecent))
+                {
+                    RepeatAfterOlderOperations(key, start);
+                }
+
                 procIndex++;
             }
             else if (sigTicks <= opTicks)
@@ -1112,6 +1318,18 @@ internal sealed class DetectionEventAdapter
             else
             {
                 EmitOperationEntry(orderedOps![opIndex]);
+                while (repeats.TryPeek(out (int Pid, ulong Key) due, out (int AfterOperation, long) position)
+                    && position.AfterOperation == opIndex)
+                {
+                    _ = repeats.Dequeue();
+
+                    // A confirmation that comes next is a later look itself, and knows the creator.
+                    if (!confirmations.Contains(due) && _recentStarts.TryGetValue(due, out (long, OpenEvent Start) recent))
+                    {
+                        outputEvents.Add(recent.Start);
+                    }
+                }
+
                 opIndex++;
             }
         }
@@ -1180,18 +1398,10 @@ internal sealed class DetectionEventAdapter
                 if (TryAttributeHostNetworkToGuest(
                     netEvent,
                     arrivalMonoTicks,
-                    out int matchedPid,
-                    out ulong matchedStartKey,
-                    out string? matchedProcName,
+                    out GuestNetworkAttributionEntry match,
                     out bool ambiguousMultiTree))
                 {
-                    if (BuildNetworkEvent(
-                        netEvent,
-                        forceHostVerified: true,
-                        attributedPid: matchedPid,
-                        attributedStartKey: matchedStartKey,
-                        attributedProcessName: matchedProcName,
-                        unattributedByGuest: false) is { } attributedEv)
+                    if (BuildAttributedNetworkEvent(netEvent, match) is { } attributedEv)
                     {
                         outputEvents.Add(attributedEv);
                     }
@@ -1531,8 +1741,13 @@ internal sealed class DetectionEventAdapter
             ResolvedStartKey: fallbackKey);
     }
 
-    private TrackedProcessNode TrackProcess(TelemetryProcessRecord proc)
+    /// <param name="proc">The process as the guest reports it.</param>
+    /// <param name="isStartConfirmed">Whether the kernel now confirms a start that was reported before.</param>
+    /// <param name="hasOtherCreator">Whether that moved it to the process tree of another program.</param>
+    private TrackedProcessNode TrackProcess(TelemetryProcessRecord proc, out bool isStartConfirmed, out bool hasOtherCreator)
     {
+        isStartConfirmed = false;
+        hasOtherCreator = false;
         int pid = Math.Max(1, proc.ProcessId);
         DateTimeOffset started = proc.StartedAtUtc == default ? DateTimeOffset.UtcNow : proc.StartedAtUtc.ToUniversalTime();
         ulong startKey = SanitizeStartKey(proc.ProcessStartKey, pid, started.UtcTicks);
@@ -1562,6 +1777,15 @@ internal sealed class DetectionEventAdapter
 
             existing.IsAlive = isAlive;
             _latestByPid[pid] = existing;
+            if (existing.IsStartPending && !proc.IsStartPending)
+            {
+                existing.IsStartPending = false;
+                isStartConfirmed = true;
+                string namedGroup = existing.ExecutionTreeGroup;
+                AttachToConfirmedParent(existing, proc);
+                hasOtherCreator = existing.ExecutionTreeGroup != namedGroup;
+            }
+
             return existing;
         }
 
@@ -1571,18 +1795,7 @@ internal sealed class DetectionEventAdapter
             EvictOldestProcessNodes();
         }
 
-        TrackedProcessNode? parentNode = null;
-        if (proc.ParentProcessId > 0)
-        {
-            parentNode = FindTrackedProcess(proc.ParentProcessId, proc.ParentProcessStartKey);
-        }
-
-        // CreatorProcessId bridging for WMI/SCM/Task Scheduler breakaway launches.
-        TrackedProcessNode? creatorNode = null;
-        if (proc.CreatorProcessId > 0 && proc.CreatorProcessId != proc.ParentProcessId)
-        {
-            creatorNode = FindTrackedProcess(proc.CreatorProcessId, 0);
-        }
+        (TrackedProcessNode? parentNode, TrackedProcessNode? creatorNode) = FindParentAndCreator(proc);
 
         // If a real kernel ProcessStartKey arrives for an already-tracked synthetic pre-ETW snapshot
         // of the same PID, inherit its ExecutionTreeGroup so findings never duplicate across two trees.
@@ -1630,34 +1843,15 @@ internal sealed class DetectionEventAdapter
         }
         else
         {
-            // Prefer tracked non-system creatorNode when ETW CreatorProcessId differs from ParentProcessId
-            // (PPID spoofing / WMI breakaway) so spoofed parents cannot split the child out of the attacker tree.
-            bool preferCreatorOverParent = proc.CreatorProcessId > 4
-                && proc.CreatorProcessId != proc.ParentProcessId
-                && creatorNode is not null
-                && !ShouldSplitNewTreeFromParent(creatorNode);
-
-            if (preferCreatorOverParent)
+            attachedParent = SelectTreeParent(proc, parentNode, creatorNode);
+            if (attachedParent is not null)
             {
-                attachedParent = creatorNode;
-                treeGroup = creatorNode!.ExecutionTreeGroup;
-                depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
-            }
-            else if (parentNode is not null && !ShouldSplitNewTreeFromParent(parentNode))
-            {
-                attachedParent = parentNode;
-                treeGroup = parentNode.ExecutionTreeGroup;
-                depth = Math.Min(MaxExecutionTreeDepth, parentNode.Depth + 1);
-            }
-            else if (creatorNode is not null && !ShouldSplitNewTreeFromParent(creatorNode))
-            {
-                attachedParent = creatorNode;
-                treeGroup = creatorNode.ExecutionTreeGroup;
-                depth = Math.Min(MaxExecutionTreeDepth, creatorNode.Depth + 1);
+                treeGroup = attachedParent.ExecutionTreeGroup;
+                depth = Math.Min(MaxExecutionTreeDepth, attachedParent.Depth + 1);
             }
             else if (TryResolveDroppedExecutableTree(proc.ImagePath, started, out DroppedExecutableAttribution dropped))
             {
-                // Creation-time dropped-file attribution (ExecutionTreeGroup remains init-only and immutable).
+                // Creation-time dropped-file attribution.
                 treeGroup = dropped.ExecutionTreeGroup;
                 depth = Math.Min(MaxExecutionTreeDepth, dropped.Depth + 1);
             }
@@ -1696,6 +1890,7 @@ internal sealed class DetectionEventAdapter
             IsShellOrBrowserContainer = isContainer,
             InstanceKey = instanceKey,
             IsAlive = isAlive,
+            IsStartPending = proc.IsStartPending,
             ParentKey = parentKey,
             InsertionOrder = ++_nextInsertionOrder,
         };
@@ -1703,6 +1898,70 @@ internal sealed class DetectionEventAdapter
         _processesByKey[(pid, startKey)] = node;
         _latestByPid[pid] = node;
         return node;
+    }
+
+    private (TrackedProcessNode? Parent, TrackedProcessNode? Creator) FindParentAndCreator(TelemetryProcessRecord proc) =>
+        (proc.ParentProcessId > 0 ? FindTrackedProcess(proc.ParentProcessId, proc.ParentProcessStartKey) : null,
+            proc.CreatorProcessId > 0 && proc.CreatorProcessId != proc.ParentProcessId
+                ? FindTrackedProcess(proc.CreatorProcessId, 0)
+                : null);
+
+    /// <summary>
+    /// The process whose tree a new one belongs to. The creator goes first where it is not the parent that the process
+    /// names, so that a forged parent cannot take a program out of the tree of the one that started it.
+    /// </summary>
+    private static TrackedProcessNode? SelectTreeParent(
+        TelemetryProcessRecord proc, TrackedProcessNode? parent, TrackedProcessNode? creator)
+    {
+        TrackedProcessNode? usableCreator = creator is not null && !ShouldSplitNewTreeFromParent(creator) ? creator : null;
+        TrackedProcessNode? usableParent = parent is not null && !ShouldSplitNewTreeFromParent(parent) ? parent : null;
+        return proc.CreatorProcessId > 4 ? usableCreator ?? usableParent : usableParent ?? usableCreator;
+    }
+
+    /// <summary>
+    /// Moves a process, with everything it started, to the tree of the program that really created it. Until the
+    /// kernel confirmed the start, only the parent that the process names was known.
+    /// </summary>
+    private void AttachToConfirmedParent(TrackedProcessNode node, TelemetryProcessRecord proc)
+    {
+        (TrackedProcessNode? parent, TrackedProcessNode? creator) = FindParentAndCreator(proc);
+        if (SelectTreeParent(proc, parent, creator) is not { } confirmed
+            || confirmed == node
+            || node.ParentKey == (confirmed.ProcessId, confirmed.ProcessStartKey))
+        {
+            return;
+        }
+
+        string oldGroup = node.ExecutionTreeGroup;
+        TrackedProcessNode? oldParent = node.ParentKey is { } oldKey ? _processesByKey.GetValueOrDefault(oldKey) : null;
+        if (oldParent is null ? node.Depth > 0 : oldParent.ExecutionTreeGroup != oldGroup)
+        {
+            // Something stronger than the parent put it there: a program that injected into the parent or wrote its file.
+            return;
+        }
+
+        if (oldParent is not null)
+        {
+            oldParent.ChildCount = Math.Max(0, oldParent.ChildCount - 1);
+        }
+
+        confirmed.ChildCount++;
+        node.ParentKey = (confirmed.ProcessId, confirmed.ProcessStartKey);
+        var seen = new HashSet<TrackedProcessNode> { confirmed, node };
+        var moved = new Queue<(TrackedProcessNode Node, int Depth)>([(node, confirmed.Depth + 1)]);
+        while (moved.TryDequeue(out (TrackedProcessNode Node, int Depth) next))
+        {
+            next.Node.ExecutionTreeGroup = confirmed.ExecutionTreeGroup;
+            next.Node.Depth = Math.Min(MaxExecutionTreeDepth, next.Depth);
+            (int, ulong) key = (next.Node.ProcessId, next.Node.ProcessStartKey);
+            foreach (TrackedProcessNode child in _processesByKey.Values)
+            {
+                if (child.ParentKey == key && child.ExecutionTreeGroup == oldGroup && seen.Add(child))
+                {
+                    moved.Enqueue((child, next.Depth + 1));
+                }
+            }
+        }
     }
 
     private static bool ShouldSplitNewTreeFromParent(TrackedProcessNode parent) =>
@@ -1715,7 +1974,8 @@ internal sealed class DetectionEventAdapter
             return false;
         }
 
-        // Always allow OS shells (explorer.exe, svchost.exe, services.exe, etc.) when under SystemRoot or no path yet.
+        // OS shells (explorer.exe, svchost.exe, services.exe, etc.) count when they run from a folder that ships them,
+        // or while their path is unknown. Programs can write to other folders below C:\Windows, such as Temp.
         bool isBrowserName = s_edgeCanonicalBinaries.Contains(imageName)
             || s_chromeCanonicalBinaries.Contains(imageName)
             || s_braveCanonicalBinaries.Contains(imageName)
@@ -1729,8 +1989,7 @@ internal sealed class DetectionEventAdapter
                 return true;
             }
 
-            string normShell = imagePath.Trim().Replace('/', '\\');
-            return normShell.StartsWith(@"C:\Windows\", StringComparison.OrdinalIgnoreCase);
+            return ProcessTrustTable.IsInShippedProgramFolder(TrustDampingPolicy.NormalizePath(imagePath));
         }
 
         if (string.IsNullOrWhiteSpace(imagePath))
@@ -1938,9 +2197,11 @@ internal sealed class DetectionEventAdapter
             fields["process"] = SanitizeField(procName, 260);
         }
 
+        bool isOwnStoreRead = eventName == "file.read"
+            && ResolveBrowserStoreOwnership(pid, startKey, cleanPath, procName) == BrowserStoreOwnership.Owner;
         if (eventName == "file.read")
         {
-            fields["isOwningBrowser"] = IsOwningBrowserProcess(pid, startKey, cleanPath) ? "true" : "false";
+            fields["isOwningBrowser"] = isOwnStoreRead ? "true" : "false";
         }
 
         if (eventName is "file.create" or "file.write" or "file.rename" && pid > 0)
@@ -1972,7 +2233,7 @@ internal sealed class DetectionEventAdapter
             fields["sha256"] = SanitizeField(ev.Sha256, 128);
         }
 
-        return new OpenEvent(
+        var item = new OpenEvent(
             Event: eventName,
             Sequence: ++_nextEventSequence,
             TimestampUtc: NormalizeTimestamp(ev.TimestampUtc),
@@ -1982,6 +2243,23 @@ internal sealed class DetectionEventAdapter
         {
             TrustLevel = EventTrustLevel.GuestReported,
         };
+        return isOwnStoreRead && CanIdentityBeOpen(pid, startKey)
+            ? AddImpostorReading(item, new Dictionary<string, string>(StringComparer.Ordinal) { ["isOwningBrowser"] = "false" })
+            : item;
+    }
+
+    private bool CanIdentityBeOpen(int pid, ulong startKey) =>
+        _canIdentityBeOpen?.Invoke(FindTrackedProcess(pid, startKey)?.ImageName) == true;
+
+    private static OpenEvent AddImpostorReading(OpenEvent item, Dictionary<string, string> changedFields)
+    {
+        var fields = new Dictionary<string, string>(item.Fields, StringComparer.Ordinal);
+        foreach ((string field, string value) in changedFields)
+        {
+            fields[field] = value;
+        }
+
+        return item with { IfImpostor = item with { Fields = fields } };
     }
 
     private OpenEvent? BuildGuestRegistryEvent(TelemetryRegistryEvent ev)
@@ -2246,6 +2524,11 @@ internal sealed class DetectionEventAdapter
                 targetStartKey: 0UL,
                 timestampUtc: timestamp,
                 fromApiHook: true);
+            if (outcome != "failure")
+            {
+                bool takesControl = apiToken is not ("NtWriteVirtualMemory" or "WriteProcessMemory");
+                _recordInjection?.Invoke(pid, GetKernelStartKey(startKey), resolvedTargetPid, 0ul, takesControl);
+            }
         }
 
         if (parsedAsyncKeyVkey.HasValue)
@@ -2255,10 +2538,10 @@ internal sealed class DetectionEventAdapter
 
         TrackUnbackedSpawnedChildPrePass(api);
 
-        ExtractWhitelistedApiArguments(api, apiToken, outcome, fields);
+        ExtractWhitelistedApiArguments(api, apiToken, outcome, fields, out Dictionary<string, string>? impostorFields);
         EnsureAllApiFieldsValid(fields);
 
-        return new OpenEvent(
+        var item = new OpenEvent(
             Event: "api.call",
             Sequence: ++_nextEventSequence,
             TimestampUtc: timestamp,
@@ -2266,9 +2549,30 @@ internal sealed class DetectionEventAdapter
             ProcessStartKey: startKey,
             Fields: fields)
         {
+            TargetProcessId = isRemote ? resolvedTargetPid : 0,
+            IsCallerInModule = trust != "other",
             TrustLevel = EventTrustLevel.GuestReported,
         };
+        if (impostorFields is null)
+        {
+            return item;
+        }
+
+        EnsureAllApiFieldsValid(impostorFields);
+        return AddImpostorReading(item, impostorFields);
     }
+
+    /// <summary>
+    /// The hook reports the process that was changed in the upper half of the signal's extra value. The guest's
+    /// comparison of a process with its program file uses the hollowing signal without that value, so a proven
+    /// difference never gets a target here.
+    /// </summary>
+    private static int GetChangedProcessId(TelemetrySecuritySignal signal) =>
+        TryExtractNamedValue(signal.Detail ?? string.Empty, "aux=0x", out string? aux)
+        && ulong.TryParse(aux!.TrimEnd(')'), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong value)
+        && value >> 32 is > 4 and <= int.MaxValue
+            ? (int)(value >> 32)
+            : 0;
 
     private OpenEvent? BuildSecuritySignalEvent(TelemetrySecuritySignal signal, bool forceHostVerified)
     {
@@ -2391,6 +2695,25 @@ internal sealed class DetectionEventAdapter
             guestFields["category"] = categoryToken;
         }
 
+        string processToken = SanitizeApiIdentifier(ResolveProcessName(signal.ProcessName, pid, startKey));
+        if (processToken.Length > 0)
+        {
+            guestFields["process"] = processToken;
+        }
+
+        uint? callerTier = TryExtractNamedValue(signal.Detail ?? string.Empty, "trustTier=", out string? rawTier)
+            && TryParseUintToken(rawTier, out uint tier)
+                ? tier
+                : null;
+
+        // These writes run code without any further step: a whole program, a waiting thread's return address, or a
+        // function pointer that Windows calls during startup.
+        if (apiToken is "RemotePeInjection" or "WaitingThreadHijacking" or "EarlyCascadeInjection"
+            && callerTier >= 1u)
+        {
+            _recordInjection?.Invoke(pid, GetKernelStartKey(startKey), GetChangedProcessId(signal), 0ul, true);
+        }
+
         return new OpenEvent(
             Event: "api.signal",
             Sequence: ++_nextEventSequence,
@@ -2399,6 +2722,8 @@ internal sealed class DetectionEventAdapter
             ProcessStartKey: startKey,
             Fields: guestFields)
         {
+            TargetProcessId = apiToken is "ProcessHollowing" ? GetChangedProcessId(signal) : 0,
+            IsCallerInModule = callerTier is { } known && MapCallerTrustTier(known) != "other",
             TrustLevel = EventTrustLevel.GuestReported,
         };
     }
@@ -2588,6 +2913,33 @@ internal sealed class DetectionEventAdapter
         }
     }
 
+    /// <summary>
+    /// Whether the Windows library for WMI made this call. It turns on every privilege that an administrator has
+    /// before each query. Any library can have its name, so a process that loaded one from outside the system folders
+    /// of Windows is not believed until that one is checked.
+    /// </summary>
+    private bool IsWmiClientLibraryCall(TelemetryApiEvent api) =>
+        api.CallerModule?.StartsWith(ProcessTrustTable.WmiClientLibraryName + "+", StringComparison.OrdinalIgnoreCase) == true
+        && _findProcessTrust?.Invoke(api.ProcessId, api.ProcessStartKey)
+            is { ForeignModuleCheck: ProcessTrustTable.ModuleCheck.Passed };
+
+    /// <summary>
+    /// Whether PowerShell itself made this call. It turns on the debug privilege at every start with administrator
+    /// rights, before it runs any script, so this says nothing about the script. PowerShell 7 can be installed in any
+    /// folder, and its program names pwsh.dll as its original file.
+    /// </summary>
+    private bool IsPowerShell(TelemetryApiEvent api) =>
+        _findProcessTrust?.Invoke(api.ProcessId, api.ProcessStartKey) is { IsInjectedByOther: false } process
+        && (IsShippedPowerShell(process.ImagePath)
+            || (process is { SignatureValid: true, TrustTier: ImageSignatureTrustTier.MicrosoftApp }
+                && "pwsh.dll".Equals(process.OriginalFileName, StringComparison.OrdinalIgnoreCase)
+                && "pwsh.exe".Equals(Path.GetFileName(process.ImagePath), StringComparison.OrdinalIgnoreCase)));
+
+    private static bool IsShippedPowerShell(string? imagePath) =>
+        TrustDampingPolicy.NormalizePath(imagePath)
+            is @"C:\WINDOWS\SYSTEM32\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE"
+            or @"C:\WINDOWS\SYSWOW64\WINDOWSPOWERSHELL\V1.0\POWERSHELL.EXE";
+
     private static bool IsSelfTargetedApiCall(TelemetryApiEvent api)
     {
         // Authoritative structured TargetProcessId takes precedence over text heuristics so
@@ -2691,13 +3043,72 @@ internal sealed class DetectionEventAdapter
             && (protect & 0xF0u) != 0u;
     }
 
-    private static bool HasLsassMemoryReadAccess(TelemetryApiEvent api)
+    /// <summary>
+    /// Notes which processes were opened for reading, before any event of the batch is tagged. Windows also refuses
+    /// many opens of an ordinary process list, so those count. Any other failure does not show that the process exists.
+    /// </summary>
+    private void RecordProcessMemoryOpens(
+        IReadOnlyList<TelemetryApiEvent>? apiEvents,
+        IReadOnlyList<TelemetryStructuredEtwEvent>? structuredEtw)
     {
-        return HasLsassAccessToken(api.ArgumentsSummary)
-            || HasLsassAccessToken(api.Detail);
+        for (int i = 0; i < (apiEvents?.Count ?? 0); i++)
+        {
+            TelemetryApiEvent api = apiEvents![i];
+            if (string.Equals(api.ApiName, "NtOpenProcess", StringComparison.Ordinal)
+                && (IsAccessDeniedStatus(api.ReturnStatus) || MapReturnStatusOutcome(api.ApiName, api.ReturnStatus) == "success")
+                && ProcessScanTracker.TryParseAccess(api.ArgumentsSummary, out uint access)
+                && TryExtractTargetPidFromApi(api, out int targetPid))
+            {
+                _processScans.Record(api.ProcessId, targetPid, access, NormalizeTimestamp(api.TimestampUtc));
+            }
+        }
+
+        for (int i = 0; i < (structuredEtw?.Count ?? 0); i++)
+        {
+            TelemetryStructuredEtwEvent etw = structuredEtw![i];
+            if (IsOpenProcess(etw)
+                && (HasReturnCode(etw.Detail, "0x00000000") || HasReturnCode(etw.Detail, AccessDeniedCode)))
+            {
+                _processScans.Record(etw.ProcessId, etw.TargetProcessId, etw.Flags, NormalizeTimestamp(etw.TimestampUtc));
+            }
+        }
+
+        _processScans.RemoveExpired();
     }
 
-    private static bool HasLsassAccessToken(string? text)
+    private static bool IsOpenProcess(TelemetryStructuredEtwEvent etw) =>
+        etw.Kind == TelemetryStructuredEtwKind.ProcessAccess
+        && !string.Equals(etw.Action, "OpenThread", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDeniedLsassMemoryOpen(TelemetryStructuredEtwEvent etw, string? targetProcess, string detail) =>
+        IsOpenProcess(etw)
+        && (etw.Flags & ProcessReadAccessMask) != 0u
+        && string.Equals(targetProcess, "lsass.exe", StringComparison.OrdinalIgnoreCase)
+        && HasReturnCode(detail, AccessDeniedCode);
+
+    private static bool HasReturnCode(string? detail, string code) =>
+        detail?.Contains("ReturnCode=" + code, StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>Whether a refused open of LSASS was part of a list of the processes outside the caller's own tree.</summary>
+    private bool IsPartOfProcessList(int callerPid, ulong callerStartKey, int targetPid, uint access, DateTimeOffset timestamp)
+    {
+        string? callerTree = FindTrackedProcess(callerPid, callerStartKey)?.ExecutionTreeGroup;
+        return _processScans.IsScan(
+            callerPid,
+            targetPid,
+            access,
+            timestamp,
+            otherPid => callerTree is not null
+                && string.Equals(FindTrackedProcess(otherPid, startKey: 0UL)?.ExecutionTreeGroup, callerTree, StringComparison.Ordinal));
+    }
+
+    private static bool HasProcessAccess(TelemetryApiEvent api, uint accessMask)
+    {
+        return HasProcessAccessToken(api.ArgumentsSummary, accessMask)
+            || HasProcessAccessToken(api.Detail, accessMask);
+    }
+
+    private static bool HasProcessAccessToken(string? text, uint accessMask)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -2706,7 +3117,8 @@ internal sealed class DetectionEventAdapter
 
         if (text.Contains("PROCESS_VM_READ", StringComparison.OrdinalIgnoreCase)
             || text.Contains("PROCESS_ALL_ACCESS", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("PROCESS_DUP_HANDLE", StringComparison.OrdinalIgnoreCase)
+            || ((accessMask & ProcessDuplicateHandleAccess) != 0u
+                && text.Contains("PROCESS_DUP_HANDLE", StringComparison.OrdinalIgnoreCase))
             || text.Contains("GENERIC_ALL", StringComparison.OrdinalIgnoreCase)
             || text.Contains("GENERIC_READ", StringComparison.OrdinalIgnoreCase)
             || text.Contains("MAXIMUM_ALLOWED", StringComparison.OrdinalIgnoreCase))
@@ -2714,8 +3126,7 @@ internal sealed class DetectionEventAdapter
             return true;
         }
 
-        const uint LsassReadMask = 0x0010u | 0x0040u | 0x0200_0000u | 0x1000_0000u | 0x8000_0000u;
-        if (TryParseNamedHexUint(text, "access=", out uint mask) && (mask & LsassReadMask) != 0u)
+        if (TryParseNamedHexUint(text, "access=", out uint mask) && (mask & accessMask) != 0u)
         {
             return true;
         }
@@ -2738,7 +3149,7 @@ internal sealed class DetectionEventAdapter
 
                     if (hexEnd > hexStart
                         && uint.TryParse(text.AsSpan(hexStart, hexEnd - hexStart), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint partMask)
-                        && (partMask & LsassReadMask) != 0u)
+                        && (partMask & accessMask) != 0u)
                     {
                         return true;
                     }
@@ -2762,7 +3173,7 @@ internal sealed class DetectionEventAdapter
         }
 
         string trimmed = returnStatus.Trim();
-        return trimmed.Equals("0xC0000022", StringComparison.OrdinalIgnoreCase)
+        return trimmed.Equals(AccessDeniedCode, StringComparison.OrdinalIgnoreCase)
             || trimmed.Equals("STATUS_ACCESS_DENIED", StringComparison.OrdinalIgnoreCase)
             || trimmed.Equals("ERROR_ACCESS_DENIED", StringComparison.OrdinalIgnoreCase)
             || trimmed.Equals("5", StringComparison.Ordinal);
@@ -2925,8 +3336,10 @@ internal sealed class DetectionEventAdapter
         TelemetryApiEvent api,
         string apiToken,
         string outcome,
-        Dictionary<string, string> fields)
+        Dictionary<string, string> fields,
+        out Dictionary<string, string>? impostorFields)
     {
+        impostorFields = null;
         string summary = api.ArgumentsSummary ?? string.Empty;
         string detail = api.Detail ?? string.Empty;
 
@@ -3014,7 +3427,8 @@ internal sealed class DetectionEventAdapter
         }
 
         // 5. LSASS target tag for credential dump primitives (text OR tracked lsass.exe targetPid).
-        //    For NtOpenProcess, require memory-read/all/dup access and exclude benign ACCESS_DENIED.
+        //    For NtOpenProcess, require memory-read/all/dup access. Windows refuses that access while LSA
+        //    protection is on, so a refused open is an attempt and gets its own tag.
         if (apiToken is "NtOpenProcess" or "NtReadVirtualMemory" or "MiniDumpWriteDump")
         {
             bool isLsassTarget = summary.Contains("lsass", StringComparison.OrdinalIgnoreCase)
@@ -3023,11 +3437,24 @@ internal sealed class DetectionEventAdapter
                 || (TryExtractTargetPid(detail, out int detailTargetPid) && _lsassPids.Contains(detailTargetPid));
             if (isLsassTarget)
             {
-                bool allowTag = apiToken != "NtOpenProcess"
-                    || (!string.Equals(outcome, "failure", StringComparison.Ordinal)
-                        && !IsAccessDeniedStatus(api.ReturnStatus)
-                        && HasLsassMemoryReadAccess(api));
-                if (allowTag)
+                if (apiToken != "NtOpenProcess")
+                {
+                    fields["tag"] = "lsass_target";
+                }
+                else if (IsAccessDeniedStatus(api.ReturnStatus))
+                {
+                    if (HasProcessAccess(api, ProcessReadAccessMask))
+                    {
+                        fields["tag"] = ProcessScanTracker.TryParseAccess(summary, out uint access)
+                            && TryExtractTargetPidFromApi(api, out int lsassPid)
+                            && IsPartOfProcessList(
+                                api.ProcessId, api.ProcessStartKey, lsassPid, access, NormalizeTimestamp(api.TimestampUtc))
+                                ? LsassDeniedScanTag
+                                : LsassDeniedTag;
+                    }
+                }
+                else if (!string.Equals(outcome, "failure", StringComparison.Ordinal)
+                    && HasProcessAccess(api, ProcessReadAccessMask | ProcessDuplicateHandleAccess))
                 {
                     fields["tag"] = "lsass_target";
                 }
@@ -3143,10 +3570,12 @@ internal sealed class DetectionEventAdapter
             string? openedPath = ExtractNtCreateFileWindowsPath(summary) ?? ExtractNtCreateFileWindowsPath(detail);
             if (!string.IsNullOrEmpty(openedPath) && IsBrowserCredentialStorePath(openedPath))
             {
-                if (!IsOwningBrowserProcess(api.ProcessId, api.ProcessStartKey, openedPath))
+                bool isOwner = ResolveBrowserStoreOwnership(api.ProcessId, api.ProcessStartKey, openedPath, api.ProcessName) == BrowserStoreOwnership.Owner;
+                if (!isOwner || CanIdentityBeOpen(api.ProcessId, api.ProcessStartKey))
                 {
-                    fields["path"] = SanitizeField(openedPath, MaxApiPathChars);
-                    fields["tag"] = "browser_cred_open";
+                    Dictionary<string, string> target = isOwner ? impostorFields = new(StringComparer.Ordinal) : fields;
+                    target["path"] = SanitizeField(openedPath, MaxApiPathChars);
+                    target["tag"] = "browser_cred_open";
                 }
             }
         }
@@ -3169,9 +3598,11 @@ internal sealed class DetectionEventAdapter
         // 10. Windows Credential Manager / Vault enumeration by non-browser / non-Git credential helpers.
         if (apiToken is "CredEnumerateW" or "CredReadW" or "VaultEnumerateItems" or "VaultGetItem" or "CredReadDomainCredentialsW")
         {
-            if (!IsExcludedCredentialVaultCaller(api.ProcessId, api.ProcessStartKey))
+            bool isExcluded = IsExcludedCredentialVaultCaller(api.ProcessId, api.ProcessStartKey);
+            if (!isExcluded || CanIdentityBeOpen(api.ProcessId, api.ProcessStartKey))
             {
-                fields["tag"] = "cred_vault_access";
+                Dictionary<string, string> target = isExcluded ? impostorFields = new(StringComparer.Ordinal) : fields;
+                target["tag"] = "cred_vault_access";
             }
         }
 
@@ -3348,8 +3779,36 @@ internal sealed class DetectionEventAdapter
                 string? rawAttrs = ExtractNamedArgValue(summary, "firstAttrs=") ?? ExtractNamedArgValue(detail, "firstAttrs=");
                 bool hasEnableAttr = TryParseUintToken(rawAttrs, out uint privAttrs) && (privAttrs & 0x2u) != 0u;
                 bool isExactSuccess = IsExactStatusSuccess(api.ReturnStatus);
-                if (!isDisableAll && isExactSuccess && hasEnableAttr)
+                string? rawEnabledPrivs = ExtractNamedArgValue(summary, "enabledPrivs=") ?? ExtractNamedArgValue(detail, "enabledPrivs=");
+                if (TryParseUintToken(rawEnabledPrivs, out uint enabledPrivs))
                 {
+                    uint highValuePrivs = enabledPrivs & HighValuePrivilegeMask;
+                    if (!isDisableAll && isExactSuccess && highValuePrivs != 0u)
+                    {
+                        // Elevated tools and the Git for Windows shell turn on the debug privilege as routine, and
+                        // backup tools turn on the backup and restore privileges together, so each of these gets a
+                        // weak tag. The driver and operating system privileges, or debug together with backup or
+                        // restore, keep the heavy tag.
+                        uint privilegedCore = highValuePrivs & (TcbPrivilegeMask | LoadDriverPrivilegeMask);
+                        bool isForWmi = highValuePrivs == HighValueAdministratorPrivilegeMask && IsWmiClientLibraryCall(api);
+                        string? tag = isForWmi ? "debug_priv_mixed"
+                            : (highValuePrivs & ~(BackupPrivilegeMask | RestorePrivilegeMask)) == 0u ? "backup_priv"
+                            : highValuePrivs != DebugPrivilegeMask ? "priv_enabled"
+                            : enabledPrivs != DebugPrivilegeMask ? "debug_priv_mixed"
+                            : IsPowerShell(api) ? null
+                            : "debug_priv_only";
+                        if (tag is not null)
+                        {
+                            fields["tag"] = tag;
+                        }
+
+                        int namedLuid = BitOperations.TrailingZeroCount(privilegedCore != 0u ? privilegedCore : highValuePrivs);
+                        fields["privilegeName"] = NormalizePrivilegeLuidOrName(namedLuid.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+                else if (!isDisableAll && isExactSuccess && hasEnableAttr)
+                {
+                    // An older hook reports only the first privilege of the request.
                     fields["tag"] = "priv_enabled";
                 }
             }
@@ -3498,10 +3957,30 @@ internal sealed class DetectionEventAdapter
                 || summary.Contains("access=0xF01FF", StringComparison.OrdinalIgnoreCase);
             fields["tag"] = isHighRiskDup ? "token_duplicate_primary" : "token_duplicate";
         }
+        else if (apiToken == "OpenProcessToken")
+        {
+            // Only access that lets the caller copy or assume the token counts. Process lists just query it, and an
+            // elevated installer borrows the token of the desktop shell to do something with fewer rights.
+            if (TryExtractTargetPidFromApi(api, out int tokenOwnerPid)
+                && tokenOwnerPid != api.ProcessId
+                && TryParseNamedHexUint(summary, "access=", out uint tokenAccess)
+                && (tokenAccess & TokenTakeoverAccessMask) != 0u
+                && !IsDesktopShell(tokenOwnerPid))
+            {
+                fields["tag"] = "token_open_other";
+            }
+        }
         else if (apiToken is "SetThreadToken" or "ImpersonateLoggedOnUser")
         {
             fields["operation"] = apiToken == "SetThreadToken" ? "set_thread_token" : "impersonate_logged_on_user";
-            fields["tag"] = "token_impersonate";
+
+            // .NET and the Windows management library put a copy of the program's own token on a thread to switch on
+            // privileges for a moment. The hook marks a token that gives the thread nothing the process lacks. The mark
+            // only counts in the arguments, because the detail can hold the name of a library.
+            if (ExtractNamedArgValue(summary, "sameLogon=") != "true")
+            {
+                fields["tag"] = "token_impersonate";
+            }
         }
         else if (apiToken == "CreateProcessWithTokenW")
         {
@@ -3527,6 +4006,11 @@ internal sealed class DetectionEventAdapter
             if (IsSamOrSecurityHiveKeyPath(rawKey))
             {
                 fields["tag"] = "sam_security_hive";
+            }
+            else if (rawKey.Trim().Trim('"').Equals("SAM", StringComparison.OrdinalIgnoreCase))
+            {
+                // The hook reports only the subkey, so this may be HKLM\SAM or a key of the same name elsewhere.
+                fields["tag"] = "sam_key";
             }
         }
 
@@ -3788,75 +4272,123 @@ internal sealed class DetectionEventAdapter
             || leaf.Equals("key4.db", StringComparison.OrdinalIgnoreCase);
     }
 
-    private bool IsOwningBrowserProcess(int pid, ulong startKey, string path)
+    /// <summary>
+    /// Decides whether a process is the browser that owns the profile store at <paramref name="path"/>.
+    /// <paramref name="reportedProcessName"/> is a guest claim and can only rule a process out.
+    /// Pass <paramref name="observedAtUtc"/> when re-checking an earlier event, so that a browser which
+    /// later reuses the same process ID never vouches for the process that made the access.
+    /// </summary>
+    internal BrowserStoreOwnership ResolveBrowserStoreOwnership(
+        int pid,
+        ulong startKey,
+        string path,
+        string? reportedProcessName,
+        DateTimeOffset? observedAtUtc = null)
     {
         if (_isProcessConfirmedUntrustedOrMixedTrust?.Invoke(pid, startKey) == true)
         {
-            return false;
+            return BrowserStoreOwnership.NotOwner;
+        }
+
+        BrowserStoreOwner? owner = FindStoreOwner(path);
+        if (owner is null || pid <= 0)
+        {
+            return BrowserStoreOwnership.NotOwner;
         }
 
         TrackedProcessNode? node = FindTrackedProcess(pid, startKey);
+        bool hasKernelStartKey = startKey is > 0 and <= long.MaxValue && !IsSyntheticStartKey(startKey);
+        if (node is not null
+            && hasKernelStartKey
+            && node.ProcessStartKey != startKey
+            && !IsSyntheticStartKey(node.ProcessStartKey))
+        {
+            // The lookup fell back to an earlier process that had the same process ID.
+            node = null;
+        }
+
         string? imagePath = node?.ImagePath;
         if (string.IsNullOrWhiteSpace(imagePath))
         {
-            return false;
+            return string.IsNullOrWhiteSpace(reportedProcessName)
+                || reportedProcessName.StartsWith("pid-", StringComparison.OrdinalIgnoreCase)
+                || owner.Binaries.Contains(Path.GetFileName(reportedProcessName.Trim()))
+                    ? BrowserStoreOwnership.Unknown
+                    : BrowserStoreOwnership.NotOwner;
+        }
+
+        if (observedAtUtc is { } observedAt
+            && !hasKernelStartKey
+            && node!.StartedAtUtc > observedAt + s_processStartClockTolerance)
+        {
+            return BrowserStoreOwnership.NotOwner;
         }
 
         string normalizedImage = imagePath.Trim().Replace('/', '\\');
-        string leaf = Path.GetFileName(normalizedImage);
-        if (string.IsNullOrWhiteSpace(leaf))
+        if (!owner.Binaries.Contains(Path.GetFileName(normalizedImage)))
         {
-            return false;
+            return BrowserStoreOwnership.NotOwner;
         }
 
-        if (path.Contains(@"\Microsoft\Edge\", StringComparison.OrdinalIgnoreCase))
+        if (StartsWithAnyPrefix(normalizedImage, owner.MachineInstallRoots))
         {
-            return s_edgeCanonicalBinaries.Contains(leaf)
-                && (StartsWithAnyPrefix(normalizedImage, s_edgeCanonicalRoots)
-                    || ((normalizedImage.Contains(@"\AppData\Local\Microsoft\Edge\", StringComparison.OrdinalIgnoreCase)
-                            || normalizedImage.Contains(@"\AppData\Local\Microsoft\EdgeWebView\", StringComparison.OrdinalIgnoreCase)
-                            || normalizedImage.Contains(@"\AppData\Local\Microsoft\EdgeCore\", StringComparison.OrdinalIgnoreCase))
-                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
+            return BrowserStoreOwnership.Owner;
         }
 
-        if (path.Contains(@"\Google\Chrome\", StringComparison.OrdinalIgnoreCase))
+        for (int i = 0; i < owner.UserInstallMarkers.Length; i++)
         {
-            return s_chromeCanonicalBinaries.Contains(leaf)
-                && (StartsWithAnyPrefix(normalizedImage, s_chromeCanonicalRoots)
-                    || (normalizedImage.Contains(@"\AppData\Local\Google\Chrome\", StringComparison.OrdinalIgnoreCase)
-                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
+            if (!normalizedImage.Contains(owner.UserInstallMarkers[i], StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) == true)
+            {
+                return BrowserStoreOwnership.Owner;
+            }
+
+            return _findProcessTrust?.Invoke(pid, startKey) is { IsVerdictPending: true }
+                ? BrowserStoreOwnership.Unknown
+                : BrowserStoreOwnership.NotOwner;
         }
 
-        if (path.Contains(@"\BraveSoftware\", StringComparison.OrdinalIgnoreCase))
-        {
-            return s_braveCanonicalBinaries.Contains(leaf)
-                && (StartsWithAnyPrefix(normalizedImage, s_braveCanonicalRoots)
-                    || (normalizedImage.Contains(@"\AppData\Local\BraveSoftware\", StringComparison.OrdinalIgnoreCase)
-                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
-        }
+        return BrowserStoreOwnership.NotOwner;
+    }
 
-        if (path.Contains(@"\Opera Software\", StringComparison.OrdinalIgnoreCase))
-        {
-            return s_operaCanonicalBinaries.Contains(leaf)
-                && (StartsWithAnyPrefix(normalizedImage, s_operaCanonicalRoots)
-                    || (normalizedImage.Contains(@"\AppData\Local\Programs\Opera\", StringComparison.OrdinalIgnoreCase)
-                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
-        }
+    private static BrowserStoreOwner? FindStoreOwner(string path) =>
+        Array.Find(s_browserStoreOwners, owner => path.Contains(owner.StoreMarker, StringComparison.OrdinalIgnoreCase));
 
-        if (path.Contains(@"\Vivaldi\", StringComparison.OrdinalIgnoreCase))
-        {
-            return s_vivaldiCanonicalBinaries.Contains(leaf)
-                && (StartsWithAnyPrefix(normalizedImage, s_vivaldiCanonicalRoots)
-                    || (normalizedImage.Contains(@"\AppData\Local\Vivaldi\Application\", StringComparison.OrdinalIgnoreCase)
-                        && (_isVerifiedLocalAppDataBrowser?.Invoke(pid, startKey, normalizedImage) ?? false)));
-        }
+    /// <summary>
+    /// Whether a browser runs from a folder other than the one its installer uses. Anyone can copy a genuine
+    /// browser somewhere else and put their own library next to it. A per-user install also needs a verified
+    /// signature, and counts as one until that check is done. Programs that are not browsers return
+    /// <see langword="false"/>.
+    /// </summary>
+    /// <remarks>
+    /// Known limit: a portable browser never counts as installed, so it is reported like any other program that
+    /// reads a browser's passwords.
+    /// </remarks>
+    internal static bool IsBrowserOutsideInstallFolder(ProcessTrustSnapshot process)
+    {
+        string imagePath = (process.ImagePath ?? string.Empty).Trim().Replace('/', '\\');
+        string imageName = Path.GetFileName(imagePath);
+        bool canBeUserInstall = process.IsVerifiedLocalAppDataBrowser || process.IsVerdictPending;
+        BrowserStoreOwner[] candidates = Array.FindAll(s_browserStoreOwners, owner => owner.Binaries.Contains(imageName));
+        return candidates.Length > 0
+            && !Array.Exists(candidates, owner => owner.IsInstallFolder(imagePath, canBeUserInstall));
+    }
 
-        if (path.Contains(@"\Mozilla\Firefox\", StringComparison.OrdinalIgnoreCase))
-        {
-            return s_firefoxCanonicalBinaries.Contains(leaf) && StartsWithAnyPrefix(normalizedImage, s_firefoxCanonicalRoots);
-        }
-
-        return false;
+    /// <summary>
+    /// Whether a folder belongs to the browser that <paramref name="imagePath"/> is the program of: the folder of
+    /// that program or one above it, but still within the browser's install folder.
+    /// </summary>
+    internal static bool IsFolderOfBrowserInstall(string folder, string imagePath)
+    {
+        string imageName = Path.GetFileName(imagePath);
+        return imagePath.StartsWith(folder, StringComparison.OrdinalIgnoreCase)
+            && Array.Exists(
+                s_browserStoreOwners,
+                owner => owner.Binaries.Contains(imageName) && owner.IsInstallFolder(folder, canBeUserInstall: true));
     }
 
     private void RecordDroppedExecutableWrite(string path, int pid, ulong startKey, DateTimeOffset timestampUtc)
@@ -4186,6 +4718,10 @@ internal sealed class DetectionEventAdapter
         return _latestByPid.GetValueOrDefault(pid);
     }
 
+    private bool IsDesktopShell(int pid) =>
+        FindTrackedProcess(pid, startKey: 0UL) is { IsAlive: true, ImagePath: { } imagePath }
+        && imagePath.Trim().Replace('/', '\\').Equals(@"C:\Windows\explorer.exe", StringComparison.OrdinalIgnoreCase);
+
     private ulong ResolveEventStartKey(int pid, ulong rawStartKey)
     {
         if (rawStartKey is > 0 and <= long.MaxValue)
@@ -4227,8 +4763,10 @@ internal sealed class DetectionEventAdapter
         return node?.ImageName;
     }
 
-    private static bool IsSyntheticStartKey(ulong key) =>
+    internal static bool IsSyntheticStartKey(ulong key) =>
         (key & 0xF000_0000_0000_0000UL) == 0x2000_0000_0000_0000UL;
+
+    private static ulong GetKernelStartKey(ulong key) => IsSyntheticStartKey(key) ? 0ul : key;
 
     private static ulong SanitizeStartKey(ulong rawKey, int pid, long ticks)
     {
@@ -5285,7 +5823,13 @@ internal sealed class DetectionEventAdapter
                     fields["detail"] = cleanDetail;
                 }
 
-                if (cleanExtra.Length > 0)
+                if (IsDeniedLsassMemoryOpen(ev, resolvedTargetProc, cleanDetail))
+                {
+                    fields["tag"] = IsPartOfProcessList(pid, startKey, ev.TargetProcessId, ev.Flags, ts)
+                        ? LsassDeniedScanTag
+                        : LsassDeniedTag;
+                }
+                else if (cleanExtra.Length > 0)
                 {
                     fields["tag"] = SanitizeApiIdentifier(cleanExtra);
                 }
@@ -5321,6 +5865,15 @@ internal sealed class DetectionEventAdapter
                         targetStartKey: ev.TargetProcessStartKey,
                         timestampUtc: ts,
                         fromApiHook: false);
+                    if (ev.Flags == 0u)
+                    {
+                        _recordInjection?.Invoke(
+                            pid,
+                            GetKernelStartKey(startKey),
+                            ev.TargetProcessId,
+                            GetKernelStartKey(ev.TargetProcessStartKey),
+                            true);
+                    }
                 }
 
                 break;
@@ -5462,7 +6015,7 @@ internal sealed class DetectionEventAdapter
 
                 if (pid > 0 && cleanTarget.Length > 0)
                 {
-                    RecordGuestNetworkAttributionTuple("TCP", cleanTarget, ev.AuxPort, localPort, pid, startKey, procName);
+                    RecordGuestNetworkAttributionTuple("TCP", cleanTarget, ev.AuxPort, localPort, pid, startKey, procName, ev.TimestampUtc);
                 }
 
                 break;
@@ -5608,7 +6161,7 @@ internal sealed class DetectionEventAdapter
         if (normalized.EndsWith(".psd1", StringComparison.OrdinalIgnoreCase))
         {
             // Only benign declarative module manifests may be suppressed; any non-manifest tag
-            // (amsi_bypass, etw_bypass, obfuscation, credential_dump, reflective_load, shellcode_alloc,
+            // (download_cradle, amsi_bypass, etw_bypass, obfuscation, credential_dump, reflective_load, shellcode_alloc,
             // wmi_task_persistence, embedded_pe, etc.) or active command invocation is ALWAYS scanned.
             if (!OnlyManifestBenignableTags(contentTags)
                 || ContainsActiveScriptAttackIndicator(cleanContent)
@@ -5644,7 +6197,6 @@ internal sealed class DetectionEventAdapter
             int sep = remaining.IndexOf(',');
             ReadOnlySpan<char> token = (sep >= 0 ? remaining[..sep] : remaining).Trim();
             if (!token.IsEmpty
-                && !token.Equals("download_cradle", StringComparison.Ordinal)
                 && !token.Equals("security_tamper", StringComparison.Ordinal))
             {
                 return false;
@@ -5791,7 +6343,7 @@ internal sealed class DetectionEventAdapter
             return false;
         }
 
-        // 1. Download cradles
+        // 1. Download cradles. A manifest that only lists the names of these commands runs none of them.
         bool hasDownloader = ContainsAny(
             content,
             "DownloadString", "DownloadData", "DownloadFile", "Invoke-WebRequest", "Invoke-RestMethod",
@@ -5801,7 +6353,7 @@ internal sealed class DetectionEventAdapter
                 content,
                 "Invoke-Expression", "Start-Process", "scriptblock::Create",
                 "ADODB.Stream", "WScript.Shell", "Shell.Application", "eval(", "Execute(");
-        if (hasDownloader && hasExec)
+        if (hasDownloader && hasExec && !PowerShellDataFile.IsDataOnly(content))
         {
             AddTag(tags, "download_cradle");
         }
@@ -6114,7 +6666,8 @@ internal sealed class DetectionEventAdapter
             ev.SourcePort,
             ev.ProcessId,
             startKey,
-            procName);
+            procName,
+            ev.TimestampUtc);
     }
 
     private void RecordGuestNetworkAttributionTuple(
@@ -6124,7 +6677,8 @@ internal sealed class DetectionEventAdapter
         ushort srcPort,
         int pid,
         ulong startKey,
-        string? procName)
+        string? procName,
+        DateTimeOffset timestampUtc)
     {
         string normalizedIp = NormalizeAttributionIp(dstIp);
         if (normalizedIp.Length == 0 || pid <= 0)
@@ -6143,6 +6697,7 @@ internal sealed class DetectionEventAdapter
 
         _guestNetworkAttributionRing.Enqueue(new GuestNetworkAttributionEntry(
             ArrivalMonoTicks: nowMonoTicks,
+            TimestampUtc: timestampUtc,
             Protocol: protocol,
             DstIp: normalizedIp,
             DstPort: dstPort,
@@ -6173,14 +6728,10 @@ internal sealed class DetectionEventAdapter
     private bool TryAttributeHostNetworkToGuest(
         TelemetryNetworkEvent hostEvent,
         long hostArrivalMonoTicks,
-        out int matchedPid,
-        out ulong matchedStartKey,
-        out string? matchedProcName,
+        out GuestNetworkAttributionEntry match,
         out bool ambiguousMultiTree)
     {
-        matchedPid = 0;
-        matchedStartKey = 0UL;
-        matchedProcName = null;
+        match = default;
         ambiguousMultiTree = false;
 
         if (_guestNetworkAttributionRing.Count == 0)
@@ -6200,9 +6751,7 @@ internal sealed class DetectionEventAdapter
         bool requireSourcePort = hostEvent.IsBlocked && hostEvent.SourcePort > 0;
 
         string? uniqueTreeGroup = null;
-        int candidatePid = 0;
-        ulong candidateStartKey = 0UL;
-        string? candidateProcName = null;
+        GuestNetworkAttributionEntry candidate = default;
         double bestDeltaMs = double.MaxValue;
 
         foreach (GuestNetworkAttributionEntry entry in _guestNetworkAttributionRing)
@@ -6228,9 +6777,7 @@ internal sealed class DetectionEventAdapter
             if (uniqueTreeGroup is null)
             {
                 uniqueTreeGroup = entry.ExecutionTreeGroup;
-                candidatePid = entry.ProcessId;
-                candidateStartKey = entry.ProcessStartKey;
-                candidateProcName = entry.ProcessName;
+                candidate = entry;
                 bestDeltaMs = deltaMs;
             }
             else if (!string.Equals(uniqueTreeGroup, entry.ExecutionTreeGroup, StringComparison.Ordinal))
@@ -6242,23 +6789,30 @@ internal sealed class DetectionEventAdapter
             }
             else if (deltaMs < bestDeltaMs)
             {
-                candidatePid = entry.ProcessId;
-                candidateStartKey = entry.ProcessStartKey;
-                candidateProcName = entry.ProcessName;
+                candidate = entry;
                 bestDeltaMs = deltaMs;
             }
         }
 
-        if (uniqueTreeGroup is null || candidatePid <= 0)
+        if (uniqueTreeGroup is null || candidate.ProcessId <= 0)
         {
             return false;
         }
 
-        matchedPid = candidatePid;
-        matchedStartKey = candidateStartKey;
-        matchedProcName = candidateProcName;
+        match = candidate;
         return true;
     }
+
+    // The host and guest clocks can differ by seconds or more. Rules order a process's records by time,
+    // so a host record takes its place on the guest clock, next to the guest record it was matched with.
+    private OpenEvent? BuildAttributedNetworkEvent(TelemetryNetworkEvent hostEvent, in GuestNetworkAttributionEntry match) =>
+        BuildNetworkEvent(
+            hostEvent with { TimestampUtc = match.TimestampUtc },
+            forceHostVerified: true,
+            attributedPid: match.ProcessId,
+            attributedStartKey: match.ProcessStartKey,
+            attributedProcessName: match.ProcessName,
+            unattributedByGuest: false);
 
     private bool IsNonSystemRemovableVolumePath(string path) =>
         path.Length >= 3
@@ -6289,18 +6843,10 @@ internal sealed class DetectionEventAdapter
             if (TryAttributeHostNetworkToGuest(
                 pending.NetworkEvent,
                 pending.ArrivalMonoTicks,
-                out int matchedPid,
-                out ulong matchedStartKey,
-                out string? matchedProcName,
+                out GuestNetworkAttributionEntry match,
                 out bool ambiguousMultiTree))
             {
-                if (BuildNetworkEvent(
-                    pending.NetworkEvent,
-                    forceHostVerified: true,
-                    attributedPid: matchedPid,
-                    attributedStartKey: matchedStartKey,
-                    attributedProcessName: matchedProcName,
-                    unattributedByGuest: false) is { } attributedEv)
+                if (BuildAttributedNetworkEvent(pending.NetworkEvent, match) is { } attributedEv)
                 {
                     outputEvents.Add(attributedEv);
                 }

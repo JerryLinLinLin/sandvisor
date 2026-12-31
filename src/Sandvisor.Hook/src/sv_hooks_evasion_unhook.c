@@ -1966,6 +1966,9 @@ static BOOL WINAPI HookImpersonateLoggedOnUser(_In_ HANDLE token) {
       SvTlvBuilder tlv;
       SvTlvInit(&tlv);
       (void)SvTlvAddPtr(&tlv, 0u, token);
+      if (ok && SvHookIsOwnLogonToken(token)) {
+        (void)SvTlvAddU32(&tlv, 1u, 1u);
+      }
       SvHookPublishTlvWithCaller(kSvApiImpersonateLoggedOnUser, kSvApiCatService, 0u, ok ? 1 : 0,
                                  &caller, 0u, &tlv);
     }
@@ -2151,14 +2154,6 @@ static NTSTATUS NTAPI HookNtQueryObject(_In_opt_ HANDLE handle, _In_ ULONG info_
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
     if (caller.trust_tier >= kSvCallerTrustApp) {
-      SvTlvBuilder tlv;
-      SvTlvInit(&tlv);
-      (void)SvTlvAddPtr(&tlv, 0u, handle);
-      (void)SvTlvAddU32(&tlv, 1u, (uint32_t)info_class);
-      (void)SvTlvAddU32(&tlv, 2u, (uint32_t)object_info_len);
-      SvHookPublishTlvWithCaller(kSvApiNtQueryObject, kSvApiCatAntiEvasion, 0u, (int32_t)status,
-                                 &caller, (uint64_t)info_class, &tlv);
-
       bool is_debug_type = (info_class == kSvObjectTypesInformationClass);
       if (!is_debug_type && NT_SUCCESS(status) && object_info != NULL &&
           object_info_len >= (ULONG)sizeof(UNICODE_STRING)) {
@@ -2170,6 +2165,18 @@ static NTSTATUS NTAPI HookNtQueryObject(_In_opt_ HANDLE handle, _In_ ULONG info_
             SvWideStartsWithAsciiIgnoreCase(type_wide, type_chars, "DebugObject", 11u)) {
           is_debug_type = true;
         }
+      }
+      // A tool that lists handles asks for the type of every one of them, and a flood of such
+      // records would push out others. They tell something only when debug objects are involved, or
+      // when the caller is code without a module, whose calls the host counts whatever they are.
+      if (is_debug_type || caller.trust_tier >= kSvCallerTrustUnbackedExec) {
+        SvTlvBuilder tlv;
+        SvTlvInit(&tlv);
+        (void)SvTlvAddPtr(&tlv, 0u, handle);
+        (void)SvTlvAddU32(&tlv, 1u, (uint32_t)info_class);
+        (void)SvTlvAddU32(&tlv, 2u, (uint32_t)object_info_len);
+        SvHookPublishTlvWithCaller(kSvApiNtQueryObject, kSvApiCatAntiEvasion, 0u, (int32_t)status,
+                                   &caller, (uint64_t)info_class, &tlv);
       }
       if (is_debug_type) {
         (void)SvRingPublishSecuritySignal(kSvSignalAntiDebugQuery, kSvSeverityHigh, 82u,

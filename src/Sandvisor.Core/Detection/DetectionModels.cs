@@ -417,6 +417,27 @@ public sealed record JuliusAxisContribution(
     bool IsStrong = false,
     bool IsPrimary = false);
 
+/// <summary>Trust of the processes that started a process. Unknown never means clean.</summary>
+public enum JuliusChainTrust : byte
+{
+    Unknown = 0,
+    Clean = 1,
+    UntrustedAncestor = 2,
+}
+
+/// <summary>
+/// The process that caused a finding and what the host verified about its signature. Only
+/// <paramref name="IsSignedCleanActor"/> may weaken evidence: a script host or a program that an untrusted one
+/// started has a valid signature too.
+/// </summary>
+public sealed record JuliusFindingActor(
+    int ProcessId,
+    ulong ProcessStartKey,
+    string TrustTier,
+    bool IsSystemFileUnverified = false,
+    bool IsSignedCleanActor = false,
+    JuliusChainTrust ChainTrust = JuliusChainTrust.Unknown);
+
 public sealed record JuliusProcessContextSummary(
     string TrustTier,
     string? VerifiedPublisherOrg,
@@ -427,7 +448,11 @@ public sealed record JuliusProcessContextSummary(
     string? SignatureAnomalies = null,
     int ProcessId = 0,
     string? ClusterId = null,
-    IReadOnlyList<string>? StaticCapabilities = null);
+    IReadOnlyList<string>? StaticCapabilities = null,
+    bool IsSystemFileUnverified = false,
+    bool IsSignedCleanActor = false,
+    bool HasOwnInstallerPlugin = false,
+    JuliusChainTrust ChainTrust = JuliusChainTrust.Unknown);
 
 public sealed record JuliusUntrustedProcessEntry(
     int ProcessId,
@@ -531,7 +556,8 @@ public sealed record JuliusFindingInput(
     bool IsMixedTrustActor = false,
     bool IsUntrustedOrLolBinActor = false,
     int? HardCeilingCap = null,
-    string? PackId = null);
+    string? PackId = null,
+    JuliusFindingActor? Actor = null);
 
 public sealed record JuliusSliceInput(
     int SliceIndex,

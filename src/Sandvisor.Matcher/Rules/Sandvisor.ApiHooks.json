@@ -58,6 +58,18 @@
       "139",
       "445",
       "3389"
+    ],
+    "scriptAndCommandTools": [
+      "cmd.exe",
+      "cscript.exe",
+      "mshta.exe",
+      "powershell.exe",
+      "powershell_ise.exe",
+      "pwsh.exe",
+      "regsvr32.exe",
+      "rundll32.exe",
+      "wmic.exe",
+      "wscript.exe"
     ]
   },
   "rules": [
@@ -1100,6 +1112,240 @@
       }
     },
     {
+      "id": "SV.Hook.AgentAccess.ProgramRead",
+      "title": "Program looked at the sandbox monitor process",
+      "description": "A program opened the sandbox monitor process, or was refused when it tried. It got no right to stop, change, or control the monitor.",
+      "group": "SV.Hook.AgentAccess.Process",
+      "groupTitle": "Read-only look at the sandbox monitor process",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1057"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.monitor_process_read"
+        }
+      ],
+      "baseWeight": 4.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Task managers, system information tools, and other programs that list everything running also look at the sandbox monitor. They were not given any right that could change it.",
+      "maliciousContext": "Malware may look at the monitoring process to find out whether it is being watched. On its own this is weak evidence.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentProcessAccessObserved"
+      },
+      "except": {
+        "field": "process",
+        "op": "equals",
+        "list": "scriptAndCommandTools"
+      }
+    },
+    {
+      "id": "SV.Hook.AgentAccess.ScriptRead",
+      "title": "Script or command-line tool looked at the sandbox monitor process",
+      "description": "PowerShell, a script host, or another command-line tool opened the sandbox monitor process, or was refused when it tried. It got no right to stop, change, or control the monitor.",
+      "group": "SV.Hook.AgentAccess.Process",
+      "groupTitle": "Read-only look at the sandbox monitor process",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1057"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.monitor_process_read"
+        }
+      ],
+      "baseWeight": 5.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Task managers, system information tools, and other programs that list everything running also look at the sandbox monitor. They were not given any right that could change it.",
+      "maliciousContext": "Malware may look at the monitoring process to find out whether it is being watched. On its own this is weak evidence.",
+      "event": "api.signal",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "AgentProcessAccessObserved"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "scriptAndCommandTools"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.AgentAccess.ProgramHandleCopyRight",
+      "title": "Program got the right to copy handles from the sandbox monitor",
+      "description": "A program got the right to copy handles from the sandbox monitor while it opened many programs. A handle is the access a program holds to a file, another program, or a device.",
+      "group": "SV.Hook.AgentAccess.HandleCopyRight",
+      "groupTitle": "Right to copy handles from the sandbox monitor",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1057"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.monitor_handle_copy_right"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Disk tools and tools that show which program uses a file open every running program this way. They look for the program that keeps a file or drive in use.",
+      "maliciousContext": "Malware could copy a handle out of the sandbox monitor and use it to take control of the monitor or stop it.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentOpenedDuringProcessScan",
+        "category": "AgentTamper"
+      },
+      "except": {
+        "field": "process",
+        "op": "equals",
+        "list": "scriptAndCommandTools"
+      }
+    },
+    {
+      "id": "SV.Hook.AgentAccess.ScriptHandleCopyRight",
+      "title": "Script or command-line tool got the right to copy handles from the sandbox monitor",
+      "description": "PowerShell, a script host, or another command-line tool got the right to copy handles from the sandbox monitor while it opened many programs. A handle is the access a program holds to a file, another program, or a device.",
+      "group": "SV.Hook.AgentAccess.HandleCopyRight",
+      "groupTitle": "Right to copy handles from the sandbox monitor",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Discovery",
+      "attackIds": [
+        "T1057"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.monitor_handle_copy_right"
+        }
+      ],
+      "baseWeight": 12.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Disk tools and tools that show which program uses a file open every running program this way. They look for the program that keeps a file or drive in use.",
+      "maliciousContext": "Malware could copy a handle out of the sandbox monitor and use it to take control of the monitor or stop it.",
+      "event": "api.signal",
+      "where": {
+        "all": [
+          {
+            "field": "api",
+            "op": "equals",
+            "value": "AgentOpenedDuringProcessScan"
+          },
+          {
+            "field": "category",
+            "op": "equals",
+            "value": "AgentTamper"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "list": "scriptAndCommandTools"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.AgentAccess.SystemRegistryScan",
+      "title": "Counter or service scan included the sandbox monitor",
+      "description": "A program read performance counters or listed services, and the sandbox monitor entry was part of what it read.",
+      "group": "SV.Hook.AgentAccess.Registry",
+      "groupTitle": "Read-only look at monitoring settings in the registry",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Performance counters, service lists, and system information tools read these settings as part of a wider scan. Nothing was changed.",
+      "maliciousContext": "Malware may read monitoring settings to recognize the sandbox before it acts. Reading them does not prove bad intent.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentRegistryObserved",
+        "category": [
+          "PerfCounter",
+          "Enumeration"
+        ]
+      }
+    },
+    {
+      "id": "SV.Hook.AgentAccess.MonitorSettingsRead",
+      "title": "Monitor or event tracing settings read from the registry",
+      "description": "A program opened the settings of the sandbox monitor or of a Windows event tracing session for reading only.",
+      "group": "SV.Hook.AgentAccess.Registry",
+      "groupTitle": "Read-only look at monitoring settings in the registry",
+      "severity": "info",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Telemetry Observation",
+      "attackIds": [],
+      "radarAxes": [],
+      "baseWeight": 0.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Performance counters, service lists, and system information tools read these settings as part of a wider scan. Nothing was changed.",
+      "maliciousContext": "Malware may read monitoring settings to recognize the sandbox before it acts. Reading them does not prove bad intent.",
+      "event": "api.signal",
+      "where": {
+        "api": "AgentRegistryObserved",
+        "category": [
+          "AutologgerRead",
+          "AgentAccess"
+        ]
+      }
+    },
+    {
       "id": "SV.Hook.Recovery.VssShadowDelete",
       "title": "Shadow copy deletion API invoked",
       "description": "User-mode hook detected Volume Shadow Copy deletion via VssDeleteSnapshots or VSS COM backup components.",
@@ -1358,6 +1604,51 @@
       }
     },
     {
+      "id": "SV.Hook.Creds.SamKeyWithBackupPrivilege",
+      "title": "Program turned on the backup privilege and opened a registry key named SAM",
+      "description": "Within two minutes, a program turned on the backup or restore privilege and opened a registry key named SAM. Together these steps can copy the stored password data of local accounts.",
+      "group": "SV.Hook.Creds.Critical",
+      "groupTitle": "LSASS memory dump and sensitive credential privilege hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1003.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.sam_key_backup_priv"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Diagnostic crash dumpers and privileged security tools occasionally enable SeDebugPrivilege or inspect protected system processes.",
+      "maliciousContext": "Credential dumpers invoke LSASS process opens, memory reads, MiniDumpWriteDump, or SeDebugPrivilege escalation to extract account secrets.",
+      "event": "api.call",
+      "where": {
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": [
+          "backup_priv",
+          "sam_key"
+        ]
+      },
+      "count": 2,
+      "withinSeconds": 120,
+      "distinctBy": "tag"
+    },
+    {
       "id": "SV.Hook.Creds.SeDebugPrivilegeEnable",
       "title": "SeDebugPrivilege or SeLoadDriverPrivilege enabled via NtAdjustPrivilegesToken",
       "description": "A non-system process enabled SeDebugPrivilege, SeTcbPrivilege, or SeLoadDriverPrivilege on its process token.",
@@ -1410,6 +1701,220 @@
           "SeRestorePrivilege",
           "SeTcbPrivilege"
         ]
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.DebugPrivilegeOnly",
+      "title": "Debug privilege turned on, with no other privilege",
+      "description": "An elevated program turned on SeDebugPrivilege and nothing else. The privilege lets it open processes that belong to other users.",
+      "group": "SV.Hook.PrivEsc.RoutinePrivilege",
+      "groupTitle": "Powerful privilege turned on by an elevated program",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.debug_priv_only"
+        }
+      ],
+      "baseWeight": 9.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Many elevated programs turn on one of these privileges at startup, including Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
+      "maliciousContext": "Tools that steal passwords or tamper with other programs need one of these privileges first. Look for what the program does next, such as opening LSASS or the SAM registry hive.",
+      "event": "api.call",
+      "where": {
+        "api": "NtAdjustPrivilegesToken",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "debug_priv_only"
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.DebugPrivilegeMixed",
+      "title": "Debug privilege turned on together with ordinary privileges",
+      "description": "An elevated program turned on SeDebugPrivilege along with ordinary privileges in one request. None of the others gives control over drivers, backups, or the operating system, or the Windows library for WMI turned on all of them at once, as it does before every query.",
+      "group": "SV.Hook.PrivEsc.RoutinePrivilege",
+      "groupTitle": "Powerful privilege turned on by an elevated program",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 15,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.debug_priv_mixed"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Many elevated programs turn on one of these privileges at startup, including Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
+      "maliciousContext": "Tools that steal passwords or tamper with other programs need one of these privileges first. Look for what the program does next, such as opening LSASS or the SAM registry hive.",
+      "event": "api.call",
+      "where": {
+        "api": "NtAdjustPrivilegesToken",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "debug_priv_mixed"
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.BackupPrivilege",
+      "title": "Backup or restore privilege turned on",
+      "description": "An elevated program turned on SeBackupPrivilege, SeRestorePrivilege, or both. These privileges let it read or write files without the usual access checks.",
+      "group": "SV.Hook.PrivEsc.RoutinePrivilege",
+      "groupTitle": "Powerful privilege turned on by an elevated program",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 12,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.backup_priv"
+        }
+      ],
+      "baseWeight": 8.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Many elevated programs turn on one of these privileges at startup, including Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
+      "maliciousContext": "Tools that steal passwords or tamper with other programs need one of these privileges first. Look for what the program does next, such as opening LSASS or the SAM registry hive.",
+      "event": "api.call",
+      "where": {
+        "api": "NtAdjustPrivilegesToken",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "backup_priv"
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.TokenImpersonation",
+      "title": "Program ran part of its work under another access token",
+      "description": "A program applied an access token to one of its threads, so that work runs with the rights of that token.",
+      "group": "SV.Hook.PrivEsc.TokenUse",
+      "groupTitle": "Program switched or copied an access token",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 12,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.token_impersonate"
+        },
+        {
+          "axis": "backdoor",
+          "points": 10,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.token_impersonate"
+        }
+      ],
+      "baseWeight": 8.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Many installers do this to run a step as the signed-in user.",
+      "maliciousContext": "Attack tools do the same with a stolen token. Taking a token from another process, or starting a program with it, is reported separately and weighs more.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "ImpersonateLoggedOnUser",
+          "SetThreadToken"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "token_impersonate"
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.TokenDuplicatePrimary",
+      "title": "Program copied an access token that can start other programs",
+      "description": "A program made a copy of an access token of the kind that is needed to start another program with the same rights.",
+      "group": "SV.Hook.PrivEsc.TokenUse",
+      "groupTitle": "Program switched or copied an access token",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 12,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.token_duplicate_primary"
+        }
+      ],
+      "baseWeight": 8.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Many installers do this to run a step as the signed-in user.",
+      "maliciousContext": "Attack tools do the same with a stolen token. Taking a token from another process, or starting a program with it, is reported separately and weighs more.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "DuplicateTokenEx",
+          "NtDuplicateToken"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "token_duplicate_primary"
       }
     },
     {
@@ -1561,6 +2066,50 @@
           "other"
         ],
         "tag": "cred_vault_access"
+      }
+    },
+    {
+      "id": "SV.Hook.Creds.SamKeyOpen",
+      "title": "Program opened a registry key named SAM",
+      "description": "A program opened a registry key named SAM. Windows keeps local account data under a key of that name, but opening the key alone does not read a password.",
+      "group": "SV.Hook.Creds.Collection",
+      "groupTitle": "Browser credential, DPAPI, and vault access hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Credential Access",
+      "attackIds": [
+        "T1003.002"
+      ],
+      "radarAxes": [
+        {
+          "axis": "stealer",
+          "points": 12,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "stealer.sam_key_open"
+        }
+      ],
+      "baseWeight": 8.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": true,
+      "benignContext": "Browsers, cloud sync clients, and password managers legitimately access their own profiles, DPAPI secrets, or Windows Vault items.",
+      "maliciousContext": "Infostealers invoke DPAPI decryption bursts, Chromium ABE elevation, Credential Manager enumeration, and non-owning browser store opens.",
+      "event": "api.call",
+      "where": {
+        "api": [
+          "NtOpenKey",
+          "NtOpenKeyEx",
+          "RegOpenKeyExW"
+        ],
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "sam_key"
       }
     },
     {
@@ -2242,65 +2791,9 @@
       }
     },
     {
-      "id": "SV.Hook.PrivEsc.TokenImpersonation",
-      "title": "Process token impersonation or duplication API invoked",
-      "description": "A non-system caller invoked ImpersonateLoggedOnUser, SetThreadToken, or DuplicateTokenEx to assume another security context.",
-      "group": "SV.Hook.PrivEsc.TokenDriver",
-      "groupTitle": "Token impersonation, driver control, and account management hooks",
-      "severity": "suspicious",
-      "enabled": true,
-      "role": "observation",
-      "trust": "guest_reported",
-      "primaryTactic": "Privilege Escalation",
-      "attackIds": [
-        "T1134.001"
-      ],
-      "radarAxes": [
-        {
-          "axis": "loader",
-          "points": 35,
-          "isStrong": false,
-          "isPrimary": true,
-          "isBenign": false,
-          "featureId": "loader.token_impersonate"
-        },
-        {
-          "axis": "backdoor",
-          "points": 30,
-          "isStrong": false,
-          "isPrimary": false,
-          "isBenign": false,
-          "featureId": "backdoor.token_impersonate"
-        }
-      ],
-      "baseWeight": 18.0,
-      "hardCeiling": 100,
-      "isRedline": false,
-      "isLowConfidenceNoise": false,
-      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
-      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
-      "event": "api.call",
-      "where": {
-        "api": [
-          "ImpersonateLoggedOnUser",
-          "NtDuplicateToken",
-          "DuplicateTokenEx",
-          "SetThreadToken"
-        ],
-        "tag": [
-          "token_impersonate",
-          "token_duplicate_primary"
-        ],
-        "trust": [
-          "app",
-          "other"
-        ]
-      }
-    },
-    {
       "id": "SV.Hook.PrivEsc.NamedPipeImpersonate",
-      "title": "Named pipe client token impersonation invoked",
-      "description": "A non-system process created a named pipe and duplicated or impersonated a client token, a core primitive in Potato and named-pipe SYSTEM escalation.",
+      "title": "Program took over the identity of a named pipe client",
+      "description": "A program impersonated whoever connected to its named pipe. Privilege escalation tools trick a Windows service into connecting and then act as SYSTEM.",
       "group": "SV.Hook.PrivEsc.TokenDriver",
       "groupTitle": "Token impersonation, driver control, and account management hooks",
       "severity": "suspicious",
@@ -2327,47 +2820,82 @@
       "isLowConfidenceNoise": false,
       "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
       "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
+      "event": "api.call",
+      "where": {
+        "api": "NtFsControlFile",
+        "trust": [
+          "app",
+          "other"
+        ],
+        "tag": "pipe_impersonate"
+      }
+    },
+    {
+      "id": "SV.Hook.PrivEsc.OtherProcessToken",
+      "title": "Program used the access token of another process",
+      "description": "A program opened the access token of another process so that it could be copied, and then ran part of its own work with a different token.",
+      "group": "SV.Hook.PrivEsc.TokenDriver",
+      "groupTitle": "Token impersonation, driver control, and account management hooks",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Privilege Escalation",
+      "attackIds": [
+        "T1134.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.other_process_token"
+        },
+        {
+          "axis": "backdoor",
+          "points": 30,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.other_process_token"
+        }
+      ],
+      "baseWeight": 18.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrative tools, system services, and installer helpers legitimately adjust tokens, manage signed drivers, or administer local accounts.",
+      "maliciousContext": "Post-exploitation tools impersonate SYSTEM/pipe tokens, spawn elevated processes, load/unload kernel drivers, or add rogue administrator accounts.",
       "sequence": [
         {
           "event": "api.call",
           "where": {
-            "api": "NtCreateNamedPipeFile",
+            "api": "OpenProcessToken",
             "trust": [
               "app",
               "other"
-            ]
+            ],
+            "tag": "token_open_other"
           }
         },
         {
-          "anyOf": [
-            {
-              "event": "api.call",
-              "where": {
-                "api": [
-                  "ImpersonateLoggedOnUser",
-                  "SetThreadToken"
-                ],
-                "trust": [
-                  "app",
-                  "other"
-                ]
-              }
-            },
-            {
-              "event": "api.call",
-              "where": {
-                "api": "NtFsControlFile",
-                "tag": "pipe_impersonate",
-                "trust": [
-                  "app",
-                  "other"
-                ]
-              }
-            }
-          ]
+          "event": "api.call",
+          "where": {
+            "api": [
+              "ImpersonateLoggedOnUser",
+              "SetThreadToken"
+            ],
+            "trust": [
+              "app",
+              "other"
+            ],
+            "tag": "token_impersonate"
+          }
         }
       ],
-      "withinSeconds": 30
+      "withinSeconds": 120
     },
     {
       "id": "SV.Hook.PrivEsc.CreateProcessAsUser",
@@ -2766,8 +3294,8 @@
     },
     {
       "id": "SV.Hook.Service.ComElevatedMoniker",
-      "title": "Elevated COM moniker or sensitive DCOM CLSID activated",
-      "description": "A non-system process called CoGetObject or CoCreateInstanceEx with an Elevation moniker or sensitive execution CLSID.",
+      "title": "COM object used to gain administrator rights or run on another computer",
+      "description": "A program asked for an elevated COM object, a COM object known for skipping the User Account Control prompt, or a COM object on another computer. Opening something through the desktop shell as the current user is not reported.",
       "group": "SV.Hook.Service.AnsiPipe",
       "groupTitle": "Service control, named pipe, COM moniker, and in-process WMI hooks",
       "severity": "suspicious",
@@ -2838,7 +3366,6 @@
                 "op": "equals",
                 "value": [
                   "{3E5FC7F9-9A51-4367-9063-A120244FBEC7}",
-                  "{9BA05972-F6A8-11CF-A442-00A0C90A8F39}",
                   "{C08AFD90-F2A1-11D1-8455-00A0C91F3880}",
                   "{D2E7041B-2927-42FB-8E9F-7CE93B6DC937}"
                 ]

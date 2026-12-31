@@ -175,6 +175,7 @@ public sealed record PeStaticInspectionResult(
 /// Binary-only SVE2 Tag 7 payload event emitted by <c>Sandvisor.GuestAgent</c> for each tracked image.
 /// Tag 7 binary layout is frozen for <c>.vmrs</c> compatibility; trailing fields (<see cref="ImageKind"/>,
 /// <see cref="StaticStructuralAnomalies"/>, <see cref="StaticCapabilityBits"/>) travel in additive SVE2 Tag 12.
+/// <see cref="MismatchedLiveHeader"/> travels in Tag 14 and is only set for a mismatch with the header on disk.
 /// Never serialized over legacy JSON polling.
 /// </summary>
 public sealed record GuestProcessImageSignatureEvent(
@@ -201,7 +202,8 @@ public sealed record GuestProcessImageSignatureEvent(
     byte ArchitectureCode = 0,
     ushort MaxEntropyCenti = 0,
     ushort ImportCount = 0,
-    byte StaticMetricsFlags = 0);
+    byte StaticMetricsFlags = 0,
+    PeHeaderIdentity? MismatchedLiveHeader = null);
 
 /// <summary>
 /// Result of independent Host-side Authenticode PKCS#7, digest, timestamp, chain, and revocation verification.

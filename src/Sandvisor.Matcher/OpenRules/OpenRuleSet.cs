@@ -12,6 +12,9 @@ public sealed record OpenEvent(
     ulong ProcessStartKey,
     IReadOnlyDictionary<string, string> Fields)
 {
+    /// <summary>How long a record can take to arrive. The kernel hands out its buffers once a second.</summary>
+    public static readonly TimeSpan MaxDelay = TimeSpan.FromSeconds(5);
+
     // Scoped to this capture epoch. Zero means missing, never a wildcard.
     public int ParentProcessId { get; init; }
 
@@ -22,6 +25,43 @@ public sealed record OpenEvent(
     public ulong ArtifactId { get; init; }
 
     public ulong ArtifactVersion { get; init; }
+
+    /// <summary>The other process that this event acts on. Zero when there is none or it is not known.</summary>
+    public int TargetProcessId { get; init; }
+
+    /// <summary>Whether the code behind an API event belongs to a loaded module. False when that is not known.</summary>
+    public bool IsCallerInModule { get; init; }
+
+    /// <summary>
+    /// Whether the guest agent knows this process start before the kernel reports it. Its parent is then only the one that
+    /// the process names, and what came before the start can still be on its way.
+    /// </summary>
+    public bool IsStartPending { get; init; }
+
+    /// <summary>
+    /// Whether the kernel now confirms a start that was pending before. Rules look at such a start a second time.
+    /// </summary>
+    public bool IsStartConfirmation { get; init; }
+
+    /// <summary>
+    /// Whether records from before this start came after it, for example the write of the file that it runs. Rules then
+    /// look at the start again.
+    /// </summary>
+    public bool IsRepeatedStart { get; init; }
+
+    internal bool IsLookedAtAgain => IsStartConfirmation || IsRepeatedStart;
+
+    /// <summary>
+    /// Whether that confirmation put the process under another program than before. What its start showed is then
+    /// reported again, because the first report blames the parent that the process had named.
+    /// </summary>
+    public bool HasOtherCreator { get; init; }
+
+    /// <summary>
+    /// The same event as rules have to read it when the process turns out not to be the program it appears to be.
+    /// Null when that makes no difference. A match that needs this reading is <see cref="OpenHit.IsConditional"/>.
+    /// </summary>
+    public OpenEvent? IfImpostor { get; init; }
 
     /// <summary>Authoritative provenance boundary. Defaults to <see cref="EventTrustLevel.GuestReported"/>.</summary>
     public EventTrustLevel TrustLevel { get; init; } = EventTrustLevel.GuestReported;
@@ -58,6 +98,13 @@ public sealed record OpenHit(
     [JsonIgnore]
     public bool IsSingleEvent { get; init; }
 
+    /// <summary>
+    /// Whether the match holds only if a process in it is not the program it appears to be. The rule itself cannot
+    /// answer that. Single-event and sequence rules report such matches, all other rules ignore them.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsConditional { get; init; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ArtifactBinding { get; init; }
 
@@ -83,6 +130,8 @@ public sealed class OpenRuleSet
     internal sealed class EventPlan
     {
         internal bool UsesRates { get; set; }
+
+        internal int RateCost { get; set; }
 
         internal int Cost { get; set; }
 
@@ -302,7 +351,7 @@ public sealed class OpenRuleSet
             }
 
             Count++;
-            allEnabledProfiles &= rule.Role == RuleRole.Profile;
+            allEnabledProfiles &= rule.Role is RuleRole.Profile or RuleRole.Descriptor;
             allEnabledHostVerified &= rule.RequiredTrust == EventTrustLevel.HostVerified;
             UsedCategories |= categories;
             UsesHostAuditEvents |= rule.RequiredTrust == EventTrustLevel.HostVerified
@@ -318,7 +367,9 @@ public sealed class OpenRuleSet
             {
                 EventPlan ratePlan = Plan(rule.Event);
                 int perRuleRateCost = FileRates?.PerTrackPatternCost ?? 1;
-                ratePlan.Add(rule, ratePlan.UsesRates ? perRuleRateCost : Math.Max(8, perRuleRateCost));
+                int rateCost = ratePlan.UsesRates ? perRuleRateCost : Math.Max(8, perRuleRateCost);
+                ratePlan.Add(rule, rateCost);
+                ratePlan.RateCost += rateCost;
                 ratePlan.UsesRates = true;
                 if (fileRate.ExcludeCreatedInSession)
                 {
@@ -327,6 +378,7 @@ public sealed class OpenRuleSet
                     {
                         int createCost = Math.Max(1, FileRates?.CreateObserveCost ?? 1);
                         createPlan.UsesRates = true;
+                        createPlan.RateCost += createCost;
                         createPlan.Cost += createCost;
                         createPlan.SuspiciousCost += createCost;
                     }

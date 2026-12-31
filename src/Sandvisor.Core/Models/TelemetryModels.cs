@@ -75,6 +75,10 @@ public sealed record TelemetryStaticProfileDto(
     string? Sha256 = null,
     int SourceKind = 0);
 
+/// <param name="IsStartPending">
+/// The guest agent knows the process, but the kernel has not reported its start yet. Until then the parent is the one
+/// that the process names, which a program can forge, and the creator is unknown.
+/// </param>
 public sealed record TelemetryProcessRecord(
     int ProcessId,
     int ParentProcessId,
@@ -92,7 +96,8 @@ public sealed record TelemetryProcessRecord(
     int CreatorProcessId = 0,
     string? CreationMethod = null,
     int BootSeq = 1,
-    TelemetryStaticProfileDto? StaticProfile = null);
+    TelemetryStaticProfileDto? StaticProfile = null,
+    bool IsStartPending = false);
 
 public sealed record TelemetryArtifactRecord(
     string ItemKey,
@@ -238,13 +243,48 @@ public sealed record TelemetryProcessCpuDelta(
     long UserTicksDelta,
     int SampleWindowMs);
 
+/// <summary>
+/// Per-category telemetry loss since the last acknowledged batch.
+/// </summary>
+/// <remarks>
+/// The <c>*Dropped</c> counters are records the guest wanted to deliver and lost, so detection has a real
+/// coverage gap. <see cref="ApiShed"/> counts API records the guest declined on purpose under load because
+/// no detection rule consumes them; it is reported for diagnostics and is not a coverage gap.
+/// </remarks>
 public sealed record TelemetryCategoryDropDelta(
     long FileReadDropped = 0,
     long FileMutationDropped = 0,
     long RegistryDropped = 0,
     long NetworkDropped = 0,
     long ApiDropped = 0,
-    long SignalDropped = 0);
+    long SignalDropped = 0,
+    long ApiShed = 0);
+
+/// <summary>
+/// Bits of <see cref="TelemetryApiEvent.Flags"/> that say something about the program. The API hook sets
+/// further bits that only describe the record: structured, truncated, or rate-limited arguments, a pointer
+/// it could not read, and a TLS session key that it captured. Those are normal for ordinary programs, so
+/// never test the whole field against zero.
+/// </summary>
+public static class TelemetryApiEventFlags
+{
+    public const uint RemoteSessionProbe = 0x0001;
+    public const uint DeviceProbe = 0x0002;
+    public const uint HookTampering = 0x0004;
+    public const uint ChildCreatedSuspended = 0x0008;
+    public const uint ChildInjectTimedOut = 0x0010;
+    public const uint MemoryPayloadExtracted = 0x0100;
+    public const uint HardwareBreakpointContext = 0x0800;
+
+    /// <summary>Every bit that marks a call as suspicious.</summary>
+    public const uint Suspicious = RemoteSessionProbe
+        | DeviceProbe
+        | HookTampering
+        | ChildCreatedSuspended
+        | ChildInjectTimedOut
+        | MemoryPayloadExtracted
+        | HardwareBreakpointContext;
+}
 
 public sealed record TelemetryApiEvent(
     long Sequence,

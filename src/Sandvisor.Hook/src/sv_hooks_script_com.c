@@ -2971,33 +2971,132 @@ static HRESULT WINAPI HookRoGetActivationFactory(_In_opt_ PVOID activatable_clas
 // Credential Dump, Account & Lateral Movement Hooks
 // ---------------------------------------------------------------------------
 
+static LONG BadHandleSehFilter(_In_ DWORD code) {
+  return (code == EXCEPTION_INVALID_HANDLE) ? EXCEPTION_EXECUTE_HANDLER : ScriptComSehFilter(code);
+}
+
+// A process with strict handle checks gets an exception instead of a status for a value that is no
+// handle. The program did not make this call, so the exception must not end it.
+__declspec(noinline) static NTSTATUS QueryProcessOfDumpHandle(
+    _In_ HANDLE process, _Out_ PROCESS_BASIC_INFORMATION* info) {
+  memset(info, 0, sizeof(*info));
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  __try {
+    status = NtQueryInformationProcess(process, (PROCESSINFOCLASS)kSvProcessBasicInformationClass,
+                                       info, (ULONG)sizeof(*info), NULL);
+  } __except (BadHandleSehFilter(GetExceptionCode())) {
+    status = STATUS_INVALID_HANDLE;
+  }
+  return status;
+}
+
+// Returns the process that holds the memory of a process snapshot, or NULL if `snapshot` is none or
+// has no memory.
+__declspec(noinline) static HANDLE QuerySnapshotClone(_In_ HANDLE snapshot) {
+  HANDLE clone = NULL;
+  NTSTATUS status = STATUS_INVALID_HANDLE;
+  __try {
+    status = PssNtQuerySnapshot(snapshot, kSvPssQueryVaCloneInformation, &clone,
+                                (ULONG)sizeof(clone));
+  } __except (BadHandleSehFilter(GetExceptionCode())) {
+    status = STATUS_INVALID_HANDLE;
+  }
+  return NT_SUCCESS(status) ? clone : NULL;
+}
+
+// Returns the process that a dump handle belongs to, or 0 when it cannot be identified: the handle
+// is invalid, has no query rights, or is a snapshot of another process.
+//
+// A snapshot is a structure in the memory of the program, which can write to it. So it only says
+// which process to ask the kernel about. The parent of a clone is the process it was made from, and
+// both have their PEB at the same address. A child that was started has another PEB.
+static uint32_t QueryDumpTargetPid(_In_opt_ HANDLE process) {
+  if (process == NULL) {
+    return 0u;
+  }
+  PROCESS_BASIC_INFORMATION info = {0};
+  const NTSTATUS status = QueryProcessOfDumpHandle(process, &info);
+  if (status != STATUS_INVALID_HANDLE) {
+    return NT_SUCCESS(status) ? (uint32_t)info.UniqueProcessId : 0u;
+  }
+
+  const uint32_t own_pid = SvGetCurrentProcessId();
+  const HANDLE clone = QuerySnapshotClone(process);
+  const bool is_own_clone = clone != NULL && NT_SUCCESS(QueryProcessOfDumpHandle(clone, &info)) &&
+                            (uint32_t)(uintptr_t)info.Reserved3 /* parent */ == own_pid &&
+                            info.PebBaseAddress == NtCurrentTeb()->ProcessEnvironmentBlock;
+  return is_own_clone ? own_pid : 0u;
+}
+
+// Writes the signal text for a dump whose process ID argument was not confirmed by the handle.
+static uint16_t DescribeUnconfirmedDump(_In_ uint32_t handle_pid, _In_ uint32_t process_id,
+                                        _Out_writes_(cap) char* dst, _In_ size_t cap) {
+  memset(dst, 0, cap);
+  size_t pos = SvAppendAscii(dst, cap, 0u, "Process memory dump: the caller named process ");
+  pos += SvFormatU32Dec(process_id, dst + pos, cap - pos);
+  if (handle_pid != 0u) {
+    pos = SvAppendAscii(dst, cap, pos, " but passed a handle to process ");
+    pos += SvFormatU32Dec(handle_pid, dst + pos, cap - pos);
+  } else {
+    pos = SvAppendAscii(dst, cap, pos, " but the target of its handle is unknown");
+  }
+  return (uint16_t)pos;
+}
+
+// The handle decides what is dumped; `process_id` is only what the caller claims. The aux value of
+// both records carries the process ID of the handle, or 0 when it is unknown, and never falls back
+// to the claim. A signal has detail text exactly when the claim is not confirmed by the handle. An
+// unknown target is always signaled: a handle with nothing but PROCESS_VM_READ cannot be
+// identified, yet can be dumped.
 static BOOL WINAPI HookMiniDumpWriteDump(_In_ HANDLE process, _In_ DWORD process_id,
                                          _In_ HANDLE file, _In_ DWORD dump_type,
                                          _In_opt_ PVOID exc_param, _In_opt_ PVOID user_stream,
                                          _In_opt_ PVOID callback) {
   SvMiniDumpWriteDumpFn orig = (SvMiniDumpWriteDumpFn)g_orig_minidump_write_dump;
   const void* ret_addr = _ReturnAddress();
+  uint32_t slot = 0u;
+  uint32_t handle_pid = 0u;
+  if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    handle_pid = QueryDumpTargetPid(process);
+    SvReentrancyLeave(slot);
+  }
   const BOOL ok = orig(process, process_id, file, dump_type, exc_param, user_stream, callback);
 
-  uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
+    // The dump runs callbacks of the caller, which can put another process behind the same handle
+    // value. If the two answers differ, neither proves what was dumped.
+    if (QueryDumpTargetPid(process) != handle_pid) {
+      handle_pid = 0u;
+    }
     SvCallerInfo caller = {0};
     SvClassifyCallerAddress(ret_addr, &caller);
-    const uint64_t aux = ((uint64_t)process_id << 32) | (uint64_t)dump_type;
+    const uint64_t aux = ((uint64_t)handle_pid << 32) | (uint64_t)dump_type;
     SvTlvBuilder tlv;
     SvTlvInit(&tlv);
-    (void)SvTlvAddU32(&tlv, 0u, (uint32_t)process_id);
+    // The host looks for lsass in this field, so with an unknown handle a claim that names another
+    // process stays visible here: it can only add suspicion. A claim to be harmless (the caller
+    // itself) is dropped. The signal below says that the target is unknown.
+    uint32_t shown_pid = handle_pid;
+    if (handle_pid == 0u && (uint32_t)process_id != SvGetCurrentProcessId()) {
+      shown_pid = (uint32_t)process_id;
+    }
+    (void)SvTlvAddU32(&tlv, 0u, shown_pid);
     (void)SvTlvAddU32(&tlv, 1u, (uint32_t)dump_type);
     (void)SvTlvAddPtr(&tlv, 2u, file);
     SvHookPublishTlvWithCaller(kSvApiMiniDumpWriteDump, kSvApiCatComWmi, 0u, ok ? 1 : 0, &caller,
                                aux, &tlv);
-    const uint32_t current_pid = SvGetCurrentProcessId();
-    const uint32_t handle_pid = (process != NULL) ? SvHookQueryPidFromProcessHandle(process) : 0u;
-    const bool is_non_self = ((uint32_t)process_id != 0u && (uint32_t)process_id != current_pid) ||
-                             (handle_pid != 0u && handle_pid != current_pid);
-    if (is_non_self) {
+    // An ID of 0 names no process, so it does not contradict the handle.
+    const bool unconfirmed =
+        handle_pid == 0u || (process_id != 0u && (uint32_t)process_id != handle_pid);
+    if (unconfirmed || handle_pid != SvGetCurrentProcessId()) {
+      char detail[128];
+      const uint16_t detail_len =
+          unconfirmed
+              ? DescribeUnconfirmedDump(handle_pid, (uint32_t)process_id, detail, sizeof(detail))
+              : 0u;
       (void)SvRingPublishSecuritySignal(kSvSignalCredentialDump, kSvSeverityCritical, 95u,
-                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
+                                        caller.trust_tier, caller.caller_rva, aux,
+                                        unconfirmed ? detail : NULL, detail_len);
     }
     SvReentrancyLeave(slot);
   }

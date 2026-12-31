@@ -52,7 +52,7 @@ internal static partial class RailProcessLauncher
     private static readonly UTF8Encoding s_utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private static readonly TimeSpan s_pipeIoTimeout = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan s_suspendedHookAckTimeout = TimeSpan.FromMilliseconds(1500);
+    internal static readonly TimeSpan s_suspendedHookAckTimeout = TimeSpan.FromMilliseconds(1500);
     private static readonly TimeSpan s_pollInterval = TimeSpan.FromMilliseconds(350);
     private static readonly TimeSpan s_defaultStartupActivationGrace = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan s_directExeStartupActivationGrace = TimeSpan.FromSeconds(5);

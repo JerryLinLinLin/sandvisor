@@ -4,6 +4,24 @@
   "name": "Windows Behavior Baseline",
   "description": "Persistence, service and scheduled task control, LOLBins, scripting, WMI, discovery bursts, security tampering, and DLL hijacking.",
   "lists": {
+    "windowsToolWithUserFile": [
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:forfiles|msiexec|pcalua|regsvr32|rundll32)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:forfiles|msiexec|pcalua|regsvr32|rundll32)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*[a-z]:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/](?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)\\.exe(?:\\s+(?:[-/]\\S+(?:\\s+[^\\s\"/-]\\S*)?|\"[-/][^\"]*\"))*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|(?:[-/][^\\s\"]*)?\"(?:[^\"-][^\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?rundll32(?:\\.exe)?\"?\\s+\"?(?:[^\\s\"]*[\\\\/]sys(?:tem32|wow64)[\\\\/])?\\w+(?:\\.dll)?\"?(?:,|\\s+)\\S+\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?rundll32(?:\\.exe)?\"?\\s+\"?(?:[^\\s\"]*[\\\\/]sys(?:tem32|wow64)[\\\\/])?\\w+(?:\\.dll)?\"?(?:,|\\s+)\\S+\\s+\"?(?:[^\\s\"-][^\\s\"]*)?%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"(?:[^\"-][^\"]*)?|(?:[^\\s\"-][^\\s\"]*)?)[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"(?:[^\"-][^\"]*)?|(?:[^\\s\"-][^\\s\"]*)?)%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?%(?:te?mp|public|\\w+(?:data|profile))%",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?[\\\\/](?:users|progra(?:mdata|~3)|te?mp)[\\\\/]",
+      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?conhost(?:\\.exe)?\"?(?:\\s+(?:-\\S+|\\d+))*\\s+(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\")?(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?(?:\\s+[-/]\\S+)*\\s+\"?(?:[^\\s\"-][^\\s\"]*)?%(?:te?mp|public|\\w+(?:data|profile))%"
+    ],
     "userDropFolders": [
       "?:\\Users\\*\\AppData\\Local\\Temp\\**\\*",
       "?:\\Users\\*\\AppData\\Roaming\\**\\*",
@@ -48,6 +66,27 @@
       "powershell.exe",
       "pwsh.exe",
       "wscript.exe"
+    ],
+    "switchedOn": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1"
+    ],
+    "switchedOff": [
+      "0x00000000 (0)",
+      "0x0000000000000000 (0)",
+      "00000000",
+      "0"
+    ],
+    "toolLocked": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1",
+      "0x00000002 (2)",
+      "02000000",
+      "2"
     ]
   },
   "rules": [
@@ -80,7 +119,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer\\Run"
@@ -115,7 +154,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|endsWith": "\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows",
@@ -127,8 +166,8 @@
     },
     {
       "id": "SV.Persist.Autostart.StartupScriptRename",
-      "title": "Script or executable renamed into a Windows Startup folder",
-      "description": "A process renamed a file into a Startup folder as a script or executable to evade create-only monitors.",
+      "title": "Program or shortcut renamed into a Windows Startup folder",
+      "description": "A program moved or renamed a file into a Startup folder, and the result is a program or a shortcut. Windows opens it when the user signs in.",
       "group": "SV.Persist.Autostart.HighRisk",
       "groupTitle": "High-risk logon and startup persistence",
       "severity": "suspicious",
@@ -162,7 +201,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "file.rename",
       "where": {
         "all": [
@@ -175,15 +214,9 @@
             "field": "extension",
             "op": "equals",
             "value": [
-              "bat",
-              "cmd",
               "exe",
-              "hta",
-              "js",
               "lnk",
-              "ps1",
-              "scr",
-              "vbs"
+              "scr"
             ]
           }
         ]
@@ -218,7 +251,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Control\\Terminal Server\\WinStations\\RDP-Tcp",
@@ -254,7 +287,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Microsoft\\Active Setup\\Installed Components\\",
@@ -290,7 +323,7 @@
       "isRedline": false,
       "isLowConfidenceNoise": false,
       "benignContext": "Enterprise group policies or legacy administration scripts occasionally update startup policy keys, though modern installers prefer standard Run keys.",
-      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or renamed Startup scripts to establish resilient logon persistence.",
+      "maliciousContext": "Adversaries abuse policy Run keys, legacy Winlogon Load values, Active Setup, RunOnceEx, or files renamed into a Startup folder to establish resilient logon persistence.",
       "event": "registry.set",
       "where": {
         "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\RunOnceEx"
@@ -858,8 +891,8 @@
     },
     {
       "id": "SV.Persist.Service.UserPathImagePath",
-      "title": "Service ImagePath set to user-writable folder or command shell",
-      "description": "A process wrote a Services\\*\\ImagePath value pointing to Temp, AppData, Public, cmd.exe, or PowerShell.",
+      "title": "Service starts a program from a user folder or a command shell",
+      "description": "A service was set to start a program in a user folder, Temp, or ProgramData, or to start a command shell.",
       "group": "SV.Persist.Service.Suspicious",
       "groupTitle": "Suspicious Windows service creation or modification",
       "severity": "suspicious",
@@ -873,14 +906,14 @@
       "radarAxes": [
         {
           "axis": "backdoor",
-          "points": 35,
+          "points": 25,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.service_user_path"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 10.0,
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
@@ -888,23 +921,69 @@
       "maliciousContext": "Adversaries create or reconfigure services pointing to Temp/AppData, command shells, ServiceDll hijacks, failure recovery commands, or unsigned drivers.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\CurrentControlSet\\Services\\",
-        "value": "ImagePath",
-        "data|contains": [
-          "\\AppData\\",
-          "\\ProgramData\\",
-          "\\Temp\\",
-          "\\Users\\Public\\",
-          "cmd.exe",
-          "mshta",
-          "powershell"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ImagePath"
+          },
+          {
+            "any": [
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+                  "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+                  "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+                  "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/][^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+                  "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:(?:[^\\s\":]|\\s+[^\\s\":/-])*[\\\\/])?[^\\s\":\\\\/]+\\.com(?:[\\s,;']|$)",
+                  "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/][^\":]*\\.(?:bat|cmd|com|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])\"",
+                  "^\\s*\"[^\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+                  "^\\s*[^\\s\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+                  "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
+                  "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/]",
+                  "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
+                  "^\\s*\"?%comspec%",
+                  "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)",
+                  "[\\s\"'\\\\/](?:cmd|powershell|pwsh|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)"
+                ]
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "list": "windowsToolWithUserFile"
+              }
+            ]
+          }
+        ]
+      },
+      "except": {
+        "all": [
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "^\\s*\\\\(?:\\?\\?|systemroot)\\\\(?:[^\"]*[\\\\/])?[^\\\\/\\s\"]+\\.sys\\s*$"
+          },
+          {
+            "not": {
+              "field": "data",
+              "op": "regex",
+              "value": "\\.(?:bat|cmd|com|exe|pif|scr|sys)\\s+\\S"
+            }
+          }
         ]
       }
     },
     {
       "id": "SV.Persist.Service.KernelDriverType",
-      "title": "Kernel driver service Type or ImagePath registered",
-      "description": "A process registered a kernel-mode driver service pointing to a .sys binary outside standard signed flows.",
+      "title": "Driver registered from a user folder",
+      "description": "A driver was registered from a user folder, Temp, or ProgramData instead of the Windows driver folder.",
       "group": "SV.Persist.Service.Suspicious",
       "groupTitle": "Suspicious Windows service creation or modification",
       "severity": "suspicious",
@@ -934,14 +1013,22 @@
       "maliciousContext": "Adversaries create or reconfigure services pointing to Temp/AppData, command shells, ServiceDll hijacks, failure recovery commands, or unsigned drivers.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\CurrentControlSet\\Services\\",
-        "value": "ImagePath",
-        "data|endsWith": ".sys",
-        "data|contains": [
-          "\\AppData\\",
-          "\\ProgramData\\",
-          "\\Temp\\",
-          "\\Users\\"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ImagePath"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])[^\"]*\\.sys\"?\\s*$"
+          }
         ]
       }
     },
@@ -983,8 +1070,8 @@
     },
     {
       "id": "SV.Persist.Service.ServiceDllHijack",
-      "title": "Svchost ServiceDll parameter set to non-System32 path",
-      "description": "A process wrote a Services\\*\\Parameters\\ServiceDll value outside System32, enabling svchost DLL persistence.",
+      "title": "Service library set outside System32",
+      "description": "A shared Windows service was set to load a library that is not directly in the System32 folder.",
       "group": "SV.Persist.Service.Suspicious",
       "groupTitle": "Suspicious Windows service creation or modification",
       "severity": "suspicious",
@@ -1014,14 +1101,27 @@
       "maliciousContext": "Adversaries create or reconfigure services pointing to Temp/AppData, command shells, ServiceDll hijacks, failure recovery commands, or unsigned drivers.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\CurrentControlSet\\Services\\",
-        "value": "ServiceDll"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ServiceDll"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       },
       "except": {
-        "data|contains": [
-          "\\System32\\",
-          "%SystemRoot%\\System32\\"
-        ]
+        "field": "data",
+        "op": "regex",
+        "value": "^\\s*\"?(?:%(?:systemroot|windir)%|c:[\\\\/]windows)[\\\\/]system32[\\\\/][^\\\\/\":]+\"?\\s*$"
       }
     },
     {
@@ -1743,10 +1843,7 @@
                   {
                     "field": "data",
                     "op": "equals",
-                    "value": [
-                      "0x00000001 (1)",
-                      "1"
-                    ]
+                    "list": "switchedOn"
                   }
                 ]
               },
@@ -1760,10 +1857,7 @@
                   {
                     "field": "data",
                     "op": "equals",
-                    "value": [
-                      "0x00000000 (0)",
-                      "0"
-                    ]
+                    "list": "switchedOff"
                   }
                 ]
               }
@@ -1990,8 +2084,8 @@
     },
     {
       "id": "SV.Persist.DllHijack.ComInprocHkcu",
-      "title": "HKCU COM InprocServer32 or LocalServer32 hijacked to user folder",
-      "description": "A process registered an HKCU\\Software\\Classes\\CLSID COM server pointing to Temp, AppData, or Public.",
+      "title": "Component registered for one user from a user folder",
+      "description": "A component that programs load was registered for the current user with a file in a user folder, or was replaced by another component. Apps installed for one user do this too.",
       "group": "SV.Persist.DllHijack.Registry",
       "groupTitle": "Registry-based DLL injection and execution hijack",
       "severity": "suspicious",
@@ -2005,7 +2099,7 @@
       "radarAxes": [
         {
           "axis": "loader",
-          "points": 35,
+          "points": 10,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
@@ -2013,17 +2107,17 @@
         },
         {
           "axis": "backdoor",
-          "points": 30,
+          "points": 8,
           "isStrong": false,
           "isPrimary": false,
           "isBenign": false,
           "featureId": "backdoor.com_hijack"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 5.0,
       "hardCeiling": 100,
       "isRedline": false,
-      "isLowConfidenceNoise": false,
+      "isLowConfidenceNoise": true,
       "benignContext": "Debuggers and compatibility shims occasionally configure IFEO or AppVerifier during software troubleshooting.",
       "maliciousContext": "Writing AppInit_DLLs, KnownDLLs, IFEO Debugger, SilentProcessExit, BITS NotifyCmdLine, SIP providers, or HKCU COM InprocServer32 hijacks execution flow.",
       "event": "registry.set",
@@ -2032,25 +2126,43 @@
           {
             "field": "key",
             "op": "startsWith",
-            "value": "HKCU\\Software\\Classes\\CLSID\\"
-          },
-          {
-            "field": "key",
-            "op": "contains",
             "value": [
-              "\\InprocServer32",
-              "\\LocalServer32",
-              "\\TreatAs"
+              "HKCU\\Software\\Classes\\CLSID\\",
+              "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
             ]
           },
           {
-            "field": "data",
-            "op": "contains",
-            "value": [
-              "\\AppData\\",
-              "\\ProgramData\\",
-              "\\Temp\\",
-              "\\Users\\Public\\"
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": [
+                      "\\InprocServer32",
+                      "\\LocalServer32"
+                    ]
+                  },
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "value": "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\TreatAs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "notEmpty"
+                  }
+                ]
+              }
             ]
           }
         ]
@@ -2127,10 +2239,7 @@
                   {
                     "field": "data",
                     "op": "equals",
-                    "value": [
-                      "0x00000001 (1)",
-                      "1"
-                    ]
+                    "list": "switchedOn"
                   }
                 ]
               }
@@ -2349,14 +2458,14 @@
       "radarAxes": [
         {
           "axis": "loader",
-          "points": 35,
-          "isStrong": false,
+          "points": 50,
+          "isStrong": true,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "loader.always_install_elevated"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 24.0,
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
@@ -2364,9 +2473,23 @@
       "maliciousContext": "Classic Windows UAC bypass primitives targeting auto-elevating system binaries or elevated MSI installation policies.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Policies\\Microsoft\\Windows\\Installer",
-        "value": "AlwaysInstallElevated",
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Policies\\Microsoft\\Windows\\Installer"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "AlwaysInstallElevated"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
+        ]
       }
     },
     {
@@ -3460,6 +3583,11 @@
           " -encodedcommand ",
           "frombase64string"
         ]
+      },
+      "except": {
+        "field": "commandLine",
+        "op": "regex",
+        "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
       }
     },
     {
@@ -3585,6 +3713,97 @@
               "-ep bypass",
               "-exec bypass",
               "-executionpolicy bypass"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": [
+              " -e ",
+              " -ec ",
+              " -enc ",
+              " -encodedcommand ",
+              "frombase64string"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s|:)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Exec.LolBin.PowerShellHiddenEncoded",
+      "title": "PowerShell started in a hidden window with an encoded command",
+      "description": "PowerShell was started with a hidden window and a command that is encoded, so neither the window nor the command can be read by the user.",
+      "group": "SV.Exec.LolBin.ScriptHost",
+      "groupTitle": "Suspicious script interpreter command lines",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Execution",
+      "attackIds": [
+        "T1059.001",
+        "T1027.010",
+        "T1564.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.ps_hidden_encoded"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Automation scripts and enterprise logon scripts occasionally launch PowerShell, WScript, or CMD with non-interactive switches.",
+      "maliciousContext": "Encoded PowerShell, download cradles, hidden bypass invocations, user-Temp script execution, and headless conhost launches are core malware delivery techniques.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
+          },
+          {
+            "any": [
+              {
+                "field": "commandLine",
+                "op": "contains",
+                "value": [
+                  " -e ",
+                  " -ec ",
+                  " -enc ",
+                  " -encodedcommand ",
+                  "frombase64string"
+                ]
+              },
+              {
+                "field": "commandLine",
+                "op": "regex",
+                "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s|:)"
+              }
             ]
           }
         ]
@@ -3896,6 +4115,11 @@
       "event": "script.observe",
       "where": {
         "all": [
+          {
+            "field": "contentTags",
+            "op": "contains",
+            "value": "download_cradle"
+          },
           {
             "field": "content",
             "op": "contains",
@@ -4896,7 +5120,7 @@
     {
       "id": "SV.Discovery.Burst.AccountGroupEnum",
       "title": "Local account, privilege, or administrator group enumeration",
-      "description": "A process executed whoami /priv, whoami /all, or net localgroup administrators to assess privilege level.",
+      "description": "A process ran whoami /priv, whoami /all, or net localgroup administrators to see which rights it has. Adding an account to a group is reported separately.",
       "group": "SV.Discovery.Burst.System",
       "groupTitle": "System, account, and network reconnaissance bursts",
       "severity": "suspicious",
@@ -4971,6 +5195,11 @@
             ]
           }
         ]
+      },
+      "except": {
+        "field": "commandLine",
+        "op": "regex",
+        "value": "/ad{1,2}(?:[\\s\"&|]|$)"
       }
     },
     {
@@ -5083,6 +5312,212 @@
       }
     },
     {
+      "id": "SV.Persist.LocalAccount.NetUserAdd",
+      "title": "net user created a local account",
+      "description": "The Windows net command was used to create a user account.",
+      "group": "SV.Persist.LocalAccount.Create",
+      "groupTitle": "Local user account created from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1136.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.net_user_account"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some installers create an account for their own service, and administrators create accounts for other people.",
+      "maliciousContext": "An attacker creates an account to get back in later, usually together with administrator rights or remote desktop access.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "net.exe",
+              "net1.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+/\\S+)*\\s+\"?users?\"?(?:\\s|$)"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "/ad{1,2}(?:[\\s\"&|]|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Persist.LocalAccount.PsUserAdd",
+      "title": "PowerShell created a local account",
+      "description": "PowerShell was started with a command that creates a local user account.",
+      "group": "SV.Persist.LocalAccount.Create",
+      "groupTitle": "Local user account created from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1136.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 25,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ps_user_account"
+        }
+      ],
+      "baseWeight": 10.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Some installers create an account for their own service, and administrators create accounts for other people.",
+      "maliciousContext": "An attacker creates an account to get back in later, usually together with administrator rights or remote desktop access.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": "new-localuser"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Persist.LocalAccount.NetAdminAdd",
+      "title": "net localgroup added an account to a powerful group",
+      "description": "The Windows net command was used to add an account to Administrators or Remote Desktop Users.",
+      "group": "SV.Persist.LocalAccount.Admin",
+      "groupTitle": "Account given administrator or remote desktop access from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1098"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.net_admin_member"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators do this when they set up a computer. A normal application does not need it.",
+      "maliciousContext": "An attacker adds an account to these groups to keep full control of the computer or to sign in to it remotely.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "net.exe",
+              "net1.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "^\\s*(?:\"[^\"]*\"|\\S*)(?:\\s+/\\S+)*\\s+\"?localgroup\"?\\s.*(?:administrat(?:ors|eurs|oren|orzy|orer|örer)|administradores|amministratori|администраторы|s-1-5-32-544|remote desktop users|s-1-5-32-555)"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "/ad{1,2}(?:[\\s\"&|]|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Persist.LocalAccount.PsAdminAdd",
+      "title": "PowerShell added an account to a powerful group",
+      "description": "PowerShell was started with a command that adds an account to Administrators or Remote Desktop Users.",
+      "group": "SV.Persist.LocalAccount.Admin",
+      "groupTitle": "Account given administrator or remote desktop access from the command line",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1098"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 40,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.ps_admin_member"
+        }
+      ],
+      "baseWeight": 14.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators do this when they set up a computer. A normal application does not need it.",
+      "maliciousContext": "An attacker adds an account to these groups to keep full control of the computer or to sign in to it remotely.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "add-localgroupmember\\b.*(?:administrat(?:ors|eurs|oren|orzy|orer|örer)|administradores|amministratori|администраторы|s-1-5-32-544|remote desktop users|s-1-5-32-555)"
+          }
+        ]
+      }
+    },
+    {
       "id": "SV.Discovery.Wmi.VmAntiAnalysis",
       "title": "WMI virtualization and BIOS/hardware anti-analysis query",
       "description": "A non-utility process queried Win32_BIOS, Win32_ComputerSystem, Win32_DiskDrive, or MSAcpi_ThermalZoneTemperature to detect virtual machines.",
@@ -5141,6 +5576,7 @@
         "process": [
           "cpuz.exe",
           "hwinfo64.exe",
+          "systeminfo.exe",
           "wmiprvse.exe"
         ]
       }
@@ -5181,6 +5617,12 @@
         "wmiClass|contains": [
           "Win32_Process",
           "Win32_Service"
+        ]
+      },
+      "except": {
+        "process": [
+          "taskkill.exe",
+          "tasklist.exe"
         ]
       }
     },
@@ -5475,8 +5917,8 @@
     },
     {
       "id": "SV.Defense.Defender.RegistryDisable",
-      "title": "Windows Defender disabled or excluded via registry write",
-      "description": "A process wrote DisableAntiSpyware, DisableRealtimeMonitoring, or Defender Exclusions directly in the registry.",
+      "title": "Microsoft Defender settings changed in the registry",
+      "description": "A process wrote an exclusion, or a setting that decides whether Microsoft Defender protects the computer.",
       "group": "SV.Defense.Defender.Tamper",
       "groupTitle": "Windows Defender, SmartScreen, and HVCI tampering",
       "severity": "suspicious",
@@ -5517,7 +5959,7 @@
           {
             "field": "key",
             "op": "contains",
-            "value": "\\Microsoft\\Windows Defender\\"
+            "value": "\\Microsoft\\Windows Defender"
           },
           {
             "any": [
@@ -5595,17 +6037,21 @@
             "op": "equals",
             "value": [
               "EnableSmartScreen",
-              "ShellSmartScreenLevel",
               "SmartScreenEnabled"
             ]
           },
           {
-            "field": "data",
-            "op": "contains",
-            "value": [
-              "0",
-              "Off",
-              "Warn"
+            "any": [
+              {
+                "field": "data",
+                "op": "equals",
+                "list": "switchedOff"
+              },
+              {
+                "field": "data",
+                "op": "equals",
+                "value": "Off"
+              }
             ]
           }
         ]
@@ -5651,9 +6097,23 @@
       "maliciousContext": "Adding Defender exclusions, disabling real-time monitoring, turning off SmartScreen, HVCI, or the Vulnerable Driver Blocklist directly impairs host defenses.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
-        "value": "Enabled",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Enabled"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -5696,9 +6156,23 @@
       "maliciousContext": "Adding Defender exclusions, disabling real-time monitoring, turning off SmartScreen, HVCI, or the Vulnerable Driver Blocklist directly impairs host defenses.",
       "event": "registry.set",
       "where": {
-        "key|endsWith": "\\CurrentControlSet\\Control\\CI\\Config",
-        "value": "VulnerableDriverBlocklistEnable",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": "\\CurrentControlSet\\Control\\CI\\Config"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "VulnerableDriverBlocklistEnable"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -5916,9 +6390,23 @@
       "maliciousContext": "Clearing event logs via wevtutil, deleting .evtx files, disabling Sysmon/ETW channels, turning off PowerShell logging, or clearing audit policies blinds incident response.",
       "event": "registry.set",
       "where": {
-        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational",
-        "value": "Enabled",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Enabled"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6009,19 +6497,46 @@
       "maliciousContext": "Clearing event logs via wevtutil, deleting .evtx files, disabling Sysmon/ETW channels, turning off PowerShell logging, or clearing audit policies blinds incident response.",
       "event": "registry.set",
       "where": {
-        "any": [
+        "all": [
           {
-            "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin",
-            "value": "Enabled",
-            "data|contains": "0"
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "equals",
+                    "value": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "Enabled"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Control\\WMI\\Autologger\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": [
+                      "Enabled",
+                      "Start"
+                    ]
+                  }
+                ]
+              }
+            ]
           },
           {
-            "key|contains": "\\Control\\WMI\\Autologger\\",
-            "value": [
-              "Enabled",
-              "Start"
-            ],
-            "data|contains": "0"
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
           }
         ]
       }
@@ -6066,12 +6581,26 @@
       "maliciousContext": "Clearing event logs via wevtutil, deleting .evtx files, disabling Sysmon/ETW channels, turning off PowerShell logging, or clearing audit policies blinds incident response.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Policies\\Microsoft\\Windows\\PowerShell\\",
-        "value": [
-          "EnableModuleLogging",
-          "EnableScriptBlockLogging"
-        ],
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Policies\\Microsoft\\Windows\\PowerShell\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "EnableModuleLogging",
+              "EnableScriptBlockLogging"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6204,9 +6733,23 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\FirewallPolicy\\",
-        "value": "EnableFirewall",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\FirewallPolicy\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "EnableFirewall"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6241,9 +6784,23 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-        "value": "DisableTaskMgr",
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "DisableTaskMgr"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       }
     },
     {
@@ -6278,9 +6835,23 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-        "value": "DisableRegistryTools",
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "DisableRegistryTools"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       }
     },
     {
@@ -6315,25 +6886,39 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Policies\\Microsoft\\Windows\\System",
-          "\\Policies\\Explorer"
-        ],
-        "value": [
-          "DisableCMD",
-          "NoControlPanel",
-          "NoDesktop",
-          "NoRun"
-        ],
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Policies\\Microsoft\\Windows\\System",
+              "\\Policies\\Explorer"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableCMD",
+              "NoControlPanel",
+              "NoDesktop",
+              "NoRun"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       }
     },
     {
       "id": "SV.Defense.Lockout.PairedToolsRestrict",
-      "title": "Multiple system administration tools disabled within one minute",
-      "description": "A single process enabled at least two distinct operator lockout policies (TaskMgr, Regedit, CMD, ControlPanel) within sixty seconds.",
-      "group": "SV.Defense.Firewall.Lockout",
-      "groupTitle": "Firewall disabling and operator tool lockout",
+      "title": "Several system tools locked within one minute",
+      "description": "A process locked at least two of Task Manager, Registry Editor, and Command Prompt within one minute.",
+      "group": "SV.Defense.Policy.Weakened",
+      "groupTitle": "Protection or system tools switched off",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -6345,38 +6930,270 @@
       "radarAxes": [
         {
           "axis": "ransomware",
-          "points": 30,
-          "isStrong": false,
-          "isPrimary": false,
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
           "isBenign": false,
           "featureId": "ransomware.operator_lockout"
         }
       ],
-      "baseWeight": 13.0,
+      "baseWeight": 16.0,
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
-      "benignContext": "Network diagnostic tools rarely disable Windows Firewall globally, and normal software never locks users out of Task Manager or Registry Editor.",
-      "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
+      "benignContext": "Administrators of shared computers lock system tools, and people who use another antivirus program turn Microsoft Defender off themselves.",
+      "maliciousContext": "Malware turns off Microsoft Defender so that it is not found, and locks Task Manager and Registry Editor so that it cannot be stopped.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Policies\\Explorer",
-          "\\Policies\\Microsoft\\Windows\\System",
-          "\\Policies\\System"
-        ],
-        "value": [
-          "DisableCMD",
-          "DisableRegistryTools",
-          "DisableTaskMgr",
-          "NoControlPanel",
-          "NoDesktop"
-        ],
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Policies\\Microsoft\\Windows\\System",
+              "\\Policies\\System"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableCMD",
+              "DisableRegistryTools",
+              "DisableTaskMgr"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       },
       "count": 2,
       "withinSeconds": 60,
       "distinctBy": "value"
+    },
+    {
+      "id": "SV.Defense.Defender.ProtectionOff",
+      "title": "Microsoft Defender protection switched off in the registry",
+      "description": "A setting that turns off Microsoft Defender or one of its live protections was switched on.",
+      "group": "SV.Defense.Policy.Weakened",
+      "groupTitle": "Protection or system tools switched off",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.defender_protection_off"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators of shared computers lock system tools, and people who use another antivirus program turn Microsoft Defender off themselves.",
+      "maliciousContext": "Malware turns off Microsoft Defender so that it is not found, and locks Task Manager and Registry Editor so that it cannot be stopped.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Microsoft\\Windows Defender"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableAntiSpyware",
+              "DisableAntiVirus",
+              "DisableBehaviorMonitoring",
+              "DisableIOAVProtection",
+              "DisableOnAccessProtection",
+              "DisableRealtimeMonitoring",
+              "DisableScanOnRealtimeEnable"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Defense.Masquerade.WindowsName",
+      "title": "Program uses the name of a Windows program but runs from another folder",
+      "description": "A program named like a core Windows program, such as svchost.exe or lsass.exe, was started from outside the Windows folder.",
+      "group": "SV.Defense.Masquerade.Program",
+      "groupTitle": "Program disguised as something else",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1036.005"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.windows_name_elsewhere"
+        },
+        {
+          "axis": "backdoor",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.windows_name_elsewhere"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Windows keeps these programs in its own folders. A copy elsewhere is unusual, apart from test setups and a few portable tools.",
+      "maliciousContext": "Malware copies itself or PowerShell under the name of a Windows program, so it looks normal in a process list and avoids rules that check for PowerShell by name.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "csrss.exe",
+              "ctfmon.exe",
+              "dllhost.exe",
+              "dwm.exe",
+              "explorer.exe",
+              "fontdrvhost.exe",
+              "logonui.exe",
+              "lsass.exe",
+              "runtimebroker.exe",
+              "services.exe",
+              "sihost.exe",
+              "smss.exe",
+              "spoolsv.exe",
+              "svchost.exe",
+              "systeminfo.exe",
+              "taskhostw.exe",
+              "taskkill.exe",
+              "tasklist.exe",
+              "userinit.exe",
+              "wininit.exe",
+              "winlogon.exe"
+            ]
+          },
+          {
+            "field": "imagePath",
+            "op": "regex",
+            "value": "^(?:[a-z]:\\\\|\\\\\\\\[^\\\\?.])"
+          },
+          {
+            "any": [
+              {
+                "not": {
+                  "field": "imagePath",
+                  "op": "windowsPath",
+                  "value": "?:\\Windows\\**\\*"
+                }
+              },
+              {
+                "field": "imagePath",
+                "op": "windowsPath",
+                "value": [
+                  "?:\\Windows\\Tasks\\**\\*",
+                  "?:\\Windows\\Temp\\**\\*"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Defense.Masquerade.RenamedPowerShell",
+      "title": "Renamed PowerShell started with a hidden encoded command",
+      "description": "A program that is not named PowerShell was started with PowerShell switches for a hidden window and an encoded command.",
+      "group": "SV.Defense.Masquerade.Program",
+      "groupTitle": "Program disguised as something else",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1036.003",
+        "T1027.010"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 50,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.renamed_powershell"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Windows keeps these programs in its own folders. A copy elsewhere is unusual, apart from test setups and a few portable tools.",
+      "maliciousContext": "Malware copies itself or PowerShell under the name of a Windows program, so it looks normal in a process list and avoids rules that check for PowerShell by name.",
+      "event": "process.start",
+      "where": {
+        "all": [
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]w(?:i[a-z]*)?(?:\\s+|:)[\"']?(?:1|h[iden]*)(?:[\"'\\s]|$)"
+          },
+          {
+            "field": "commandLine",
+            "op": "regex",
+            "value": "\\s[-/\\u2013\\u2014]e(?:c|n(?:c(?:o(?:d(?:e(?:d[a-z]*)?)?)?)?)?)?(?:\\s+|:)[\"']?[a-z0-9+/=]{16}"
+          }
+        ]
+      },
+      "except": {
+        "any": [
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "powershell.exe",
+              "pwsh.exe"
+            ]
+          },
+          {
+            "field": "commandLine",
+            "op": "contains",
+            "value": [
+              "powershell",
+              "pwsh"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "SV.Observe.Persist.RunKeyWrite",

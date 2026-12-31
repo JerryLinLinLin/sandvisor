@@ -321,6 +321,35 @@ internal static class HookTestPayloads
         Volatile.Write(ref dataRwHdr->SnapHeadSeq, 3u);
     }
 
+    /// <summary>Asks for one more capture in a slot that <see cref="EnqueueTestSnapshotSlots"/> left free.</summary>
+    public static unsafe void EnqueueTestSnapshot(
+        nint dataRwBase,
+        int slotIndex,
+        ulong baseAddress,
+        ulong regionSize,
+        uint targetPid,
+        SvMemoryPayloadReason reason)
+    {
+        SvDataRingHeader* header = (SvDataRingHeader*)dataRwBase;
+        SvMemorySnapshotRequest* slot = HookAbiMetadata.GetSnapshotSlot(header, slotIndex);
+        slot->Seq = 1ul;
+        slot->BaseAddress = baseAddress;
+        slot->RegionSize = regionSize;
+        slot->AuxHandle = 0ul;
+        slot->TargetPid = targetPid;
+        slot->Reason = (uint)reason;
+        slot->Flags = HookAbiConstants.SnapFlagSyncWait;
+        slot->CallerTid = 1004u;
+        slot->TimestampFileTime = unchecked((ulong)DateTimeOffset.UtcNow.ToFileTime());
+        slot->Reserved0 = (ulong)slotIndex + 1ul;
+        Thread.MemoryBarrier();
+        Volatile.Write(ref slot->Seq, 2ul);
+        Volatile.Write(ref header->SnapHeadSeq, (uint)slotIndex + 1u);
+    }
+
+    public static unsafe uint ReadSnapshotAckSeq(nint ctrlBase) =>
+        Volatile.Read(ref ((SvControlPage*)ctrlBase)->SnapAckSeq);
+
     public static unsafe (ulong Claimed0, ulong Done0, ulong Claimed1, ulong Done1, ulong Claimed2, ulong Done2, uint AckSeq)
         ReadSnapshotCompletionState(nint ctrlBase)
     {

@@ -60,8 +60,12 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         ulong ImageBase,
         uint SizeOfImage,
         uint SizeOfHeaders,
-        int SectionTableOffset);
+        int SectionTableOffset,
+        uint RelocationTableRva,
+        uint RelocationTableBytes);
 
+    private const int EntryPointCompareBytes = 32;
+    private const uint MaxRelocationTableBytes = 16u * 1024 * 1024;
     private const int SweepIntervalMs = 5;
     private const int MaxConsecutiveZeroSleepSweeps = 8;
     private const int MaxSnapshotBytes = HookAbiConstants.MaxMemorySnapshotBytes; // 16 MiB
@@ -92,7 +96,9 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
 
     private readonly AutoResetEvent _wakeEvent = new(initialState: false);
     private readonly Dictionary<int, ProcessSnapshotBudget> _budgetsByPid = [];
-    private readonly HashSet<string> _seenArtifactHashes = new(StringComparer.OrdinalIgnoreCase);
+    // The host judges the same bytes differently when they were written into another process, so that capture
+    // does not stand in for one of memory that was made executable.
+    private readonly HashSet<(string Sha256Hex, bool IsRemoteWrite)> _seenArtifacts = [];
 
     private Thread? _workerThread;
     private int _started;
@@ -560,17 +566,18 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
             }
 
             string sha256Hex = Convert.ToHexStringLower(SHA256.HashData(captured));
-            if (_seenArtifactHashes.Contains(sha256Hex))
+            (string, bool) captureKey = (sha256Hex, req.Reason == (uint)SvMemoryPayloadReason.HollowedImage);
+            if (_seenArtifacts.Contains(captureKey))
             {
                 return;
             }
 
-            if (_seenArtifactHashes.Count >= MaxDedupHashes)
+            if (_seenArtifacts.Count >= MaxDedupHashes)
             {
-                _seenArtifactHashes.Clear();
+                _seenArtifacts.Clear();
             }
 
-            _ = _seenArtifactHashes.Add(sha256Hex);
+            _ = _seenArtifacts.Add(captureKey);
             pidBudget.DumpCount++;
             pidBudget.TotalBytes += captured.Length;
             _totalSandboxDumps++;
@@ -943,12 +950,11 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         bool entryBytesDiffer = false;
         if (!headersDiffer && livePe.AddressOfEntryPoint != 0u)
         {
-            entryBytesDiffer = CompareEntryPointBytes(
+            entryBytesDiffer = DoEntryPointBytesDiffer(
                 targetProcHandle,
                 baseAddress,
                 imagePath,
-                diskHeader.AsSpan(0, diskRead),
-                diskPe);
+                diskHeader.AsSpan(0, diskRead));
         }
 
         if (headersDiffer || entryBytesDiffer)
@@ -1018,69 +1024,36 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
             isUrgent: true);
     }
 
-    internal static bool AreEntryPointBytesEquivalent(
-        ReadOnlySpan<byte> liveSpan,
-        ReadOnlySpan<byte> diskSpan,
-        bool is64Bit,
-        ulong liveBaseAddress,
-        ulong diskPreferredImageBase)
-    {
-        if (liveSpan.Length != diskSpan.Length)
-        {
-            return false;
-        }
-
-        if (liveSpan.SequenceEqual(diskSpan))
-        {
-            return true;
-        }
-
-        // Tolerate exact 32-bit ASLR base relocation delta on x86 indirect-jump entry stubs
-        // (`FF 25 <abs32>`, standard for x86 .NET `_CorExeMain` executables).
-        if (!is64Bit
-            && liveSpan.Length >= 6
-            && liveSpan[0] == 0xFF
-            && liveSpan[1] == 0x25
-            && diskSpan[0] == 0xFF
-            && diskSpan[1] == 0x25
-            && liveBaseAddress != diskPreferredImageBase
-            && liveSpan[6..].SequenceEqual(diskSpan[6..]))
-        {
-            uint diskTarget = BinaryPrimitives.ReadUInt32LittleEndian(diskSpan.Slice(2, 4));
-            uint liveTarget = BinaryPrimitives.ReadUInt32LittleEndian(liveSpan.Slice(2, 4));
-            uint expectedDelta = unchecked((uint)(liveBaseAddress - diskPreferredImageBase));
-            if (unchecked(diskTarget + expectedDelta) == liveTarget)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool CompareEntryPointBytes(
+    /// <summary>
+    /// Compares the first code a process runs with its file. Windows changes addresses inside the code when the
+    /// program is not loaded where the file asks for, so the same change is made to the bytes from the file first.
+    /// </summary>
+    internal static bool DoEntryPointBytesDiffer(
         nint targetProcHandle,
         ulong baseAddress,
         string imagePath,
-        ReadOnlySpan<byte> diskHeader,
-        ParsedPeInfo diskPe)
+        ReadOnlySpan<byte> diskHeader)
     {
-        if (!TryRvaToFileOffset(diskHeader, diskPe, diskPe.AddressOfEntryPoint, out uint fileOffset))
+        ParsedPeInfo diskPe = ParsePeHeader(diskHeader);
+        if (!diskPe.IsValid
+            || !TryRvaToFileOffset(diskHeader, diskPe, diskPe.AddressOfEntryPoint, out uint fileOffset, out uint bytesLeft)
+            || bytesLeft == 0u)
         {
             return false;
         }
 
-        byte[] liveEp = new byte[32];
+        // The entry point of a .NET program is often the very end of its section. What follows it in the file is
+        // another section, which lies elsewhere in memory.
+        byte[] liveEp = new byte[Math.Min(EntryPointCompareBytes, bytesLeft)];
         int liveRead = ReadVirtualMemorySingleCall(
             targetProcHandle,
             baseAddress + diskPe.AddressOfEntryPoint,
             liveEp);
-        if (liveRead < 16)
+        if (liveRead < Math.Min(16, liveEp.Length))
         {
             return false;
         }
 
-        byte[] diskEp = new byte[liveRead];
         try
         {
             using var fs = new FileStream(
@@ -1093,24 +1066,48 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
                 return false;
             }
 
-            _ = fs.Seek(fileOffset, SeekOrigin.Begin);
-            int diskRead = fs.Read(diskEp, 0, liveRead);
-            if (diskRead < liveRead)
+            // An address can begin before the compared bytes or end after them.
+            int before = (int)Math.Min(Math.Min(fileOffset, diskPe.AddressOfEntryPoint), BaseRelocations.MaxFixupBytes);
+            byte[] disk = ReadFile(fs, fileOffset - before, before + liveRead + BaseRelocations.MaxFixupBytes);
+            if (disk.Length < before + liveRead)
             {
                 return false;
             }
+
+            ReadOnlySpan<byte> live = liveEp.AsSpan(0, liveRead);
+            Span<byte> expected = disk.AsSpan(before, liveRead);
+            if (live.SequenceEqual(expected))
+            {
+                return false;
+            }
+
+            ulong delta = unchecked(baseAddress - diskPe.ImageBase);
+            if (delta != 0ul
+                && diskPe.RelocationTableBytes is > 0u and <= MaxRelocationTableBytes
+                && TryRvaToFileOffset(diskHeader, diskPe, diskPe.RelocationTableRva, out uint tableOffset, out _))
+            {
+                BaseRelocations.Apply(
+                    disk,
+                    diskPe.AddressOfEntryPoint - (uint)before,
+                    ReadFile(fs, tableOffset, (int)diskPe.RelocationTableBytes),
+                    delta);
+            }
+
+            return !live.SequenceEqual(expected);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PathTooLongException)
         {
             return false;
         }
+    }
 
-        return !AreEntryPointBytesEquivalent(
-            liveEp.AsSpan(0, liveRead),
-            diskEp.AsSpan(0, liveRead),
-            diskPe.Is64Bit,
-            baseAddress,
-            diskPe.ImageBase);
+    /// <summary>Reads up to <paramref name="count"/> bytes, fewer when the file ends before.</summary>
+    private static byte[] ReadFile(FileStream file, long offset, int count)
+    {
+        byte[] bytes = new byte[Math.Clamp(file.Length - offset, 0L, count)];
+        _ = file.Seek(offset, SeekOrigin.Begin);
+        int read = file.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        return read == bytes.Length ? bytes : bytes[..read];
     }
 
     private static uint ResolveRemoteThreadOwnerPid(HookedProcessSession session, ulong rawThreadHandle)
@@ -1602,6 +1599,13 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         uint sizeOfHeaders = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(optOff + 60, 4));
         int secTableOff = optOff + optSize;
 
+        // The sixth data directory, when the file has that many.
+        const uint RelocationDirectoryIndex = 5u;
+        int directoriesOff = optOff + (is64 ? 112 : 96);
+        int relocationOff = directoriesOff + ((int)RelocationDirectoryIndex * 8);
+        bool hasRelocations = relocationOff + 8 <= secTableOff
+            && BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(directoriesOff - 4, 4)) > RelocationDirectoryIndex;
+
         info = new ParsedPeInfo(
             IsValid: true,
             Is64Bit: is64,
@@ -1611,7 +1615,9 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
             ImageBase: imageBase,
             SizeOfImage: sizeOfImage,
             SizeOfHeaders: sizeOfHeaders,
-            SectionTableOffset: secTableOff);
+            SectionTableOffset: secTableOff,
+            RelocationTableRva: hasRelocations ? BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(relocationOff, 4)) : 0u,
+            RelocationTableBytes: hasRelocations ? BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(relocationOff + 4, 4)) : 0u);
         return true;
     }
 
@@ -1619,12 +1625,15 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
         ReadOnlySpan<byte> header,
         ParsedPeInfo pe,
         uint rva,
-        out uint fileOffset)
+        out uint fileOffset,
+        out uint bytesLeft)
     {
         fileOffset = 0u;
+        bytesLeft = 0u;
         if (rva < pe.SizeOfHeaders)
         {
             fileOffset = rva;
+            bytesLeft = pe.SizeOfHeaders - rva;
             return true;
         }
 
@@ -1644,6 +1653,7 @@ internal sealed unsafe class MemorySnapshotWorker : IDisposable
             if (rva >= virtualAddress && (rva - virtualAddress) < span && (rva - virtualAddress) < rawSize)
             {
                 fileOffset = rawPtr + (rva - virtualAddress);
+                bytesLeft = rawSize - (rva - virtualAddress);
                 return true;
             }
         }

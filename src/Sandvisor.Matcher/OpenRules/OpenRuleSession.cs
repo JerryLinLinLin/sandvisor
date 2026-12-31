@@ -39,9 +39,17 @@ public sealed class OpenRuleSession
 
         internal int Fields { get; set; } = fields;
 
+        internal long? ExitTicks { get; set; }
+
         internal bool Restored { get; init; }
 
+        /// <summary>Higher for a process that was in a later snapshot, or 0 for a restored one that was in none.</summary>
+        internal long LastSeen { get; set; }
+
         internal BitArray? Pending { get; set; }
+
+        /// <summary>The rules that this start has matched, so that a second look at it reports none of them again.</summary>
+        internal HashSet<int>? Matched { get; set; }
 
         internal long CreatedInSplitBatchId { get; set; }
 
@@ -52,9 +60,11 @@ public sealed class OpenRuleSession
         internal bool LastSplitLineageOnly { get; set; }
     }
 
-    private sealed class Window(WindowKey key)
+    private sealed class Window(WindowKey key, long lengthTicks)
     {
         internal WindowKey Key { get; } = key;
+
+        internal long LengthTicks { get; } = lengthTicks;
 
         internal long LastTicks { get; set; }
 
@@ -66,6 +76,9 @@ public sealed class OpenRuleSession
     }
 
     private const int MaxStarts = 4_096;
+
+    // Looking at one entry of a process table takes far less time than comparing a condition.
+    private const int EvictionCost = MaxStarts / 32;
     private const int MaxWindows = 2_048;
     private const int MaxFieldsPerEvent = 32;
 
@@ -81,6 +94,7 @@ public sealed class OpenRuleSession
 
     private readonly OpenRuleSet _rules;
     private readonly Dictionary<(int Pid, ulong Key), StartState> _starts = [];
+    private long _startsSeen;
     private readonly HashSet<(int Pid, ulong Key)> _dirtyStarts = [];
     private readonly Dictionary<WindowKey, LinkedListNode<Window>> _windows = [];
     private readonly LinkedList<Window> _recent = [];
@@ -91,6 +105,8 @@ public sealed class OpenRuleSession
 
     private long _gapNumber;
     private const long MaxBoundedClockSkewTicks = 2L * TimeSpan.TicksPerSecond;
+    private long _windowCleanupTicks;
+    private int _windowsAddedSinceCleanup;
     private long _lastSequence;
     private long _lastInfoSequence;
     private long _lastSignalSequence;
@@ -98,8 +114,8 @@ public sealed class OpenRuleSession
     private long _lastCpuSequence;
     private long _lastInfoCpuSequence;
     private long _lastHostSequence;
-    private bool _hasCategoryGap;
-    private bool _hasRuntimeGap;
+    private OpenGapCauses _categoryGapCauses;
+    private OpenGapCauses _runtimeGapCauses;
     private bool _missingFields;
     private EventCategoryMask _gappedCategories;
 
@@ -118,23 +134,28 @@ public sealed class OpenRuleSession
 
     public bool HasDirtyStartMarkers => _dirtyStarts.Count > 0;
 
-    public int LastSearchSteps { get; private set; }
+    /// <summary>What the evaluation of the last record cost, in the unit of <see cref="OpenRuleSet.EvaluationCost(string)"/>.</summary>
+    public int LastChecks { get; private set; }
 
     public EventCategoryMask GappedCategories => _gappedCategories;
 
-    public bool HasRuntimeGap => _hasRuntimeGap || _sequences?.HasGap == true || _graphs?.HasGap == true
-        || _rates?.Partial == true || _activities?.HasGap == true;
+    public bool HasRuntimeGap => RuntimeGapCauses != OpenGapCauses.None;
+
+    /// <summary>Why this batch lost correlation state, for diagnostics.</summary>
+    public OpenGapCauses GapCauses => _categoryGapCauses | RuntimeGapCauses;
 
     public bool Partial => HasGap || _missingFields || _sequences?.Partial == true
         || _graphs?.Partial == true || _activities?.Partial == true;
 
-    public bool HasGap
-    {
-        get => _hasCategoryGap || HasRuntimeGap;
-        private set => _hasRuntimeGap = value;
-    }
+    public bool HasGap => GapCauses != OpenGapCauses.None;
 
     internal OpenRuleSet RuleSet => _rules;
+
+    private OpenGapCauses RuntimeGapCauses => _runtimeGapCauses
+        | (_sequences?.GapCauses ?? OpenGapCauses.None)
+        | (_graphs?.GapCauses ?? OpenGapCauses.None)
+        | (_rates?.GapCauses ?? OpenGapCauses.None)
+        | (_activities?.GapCauses ?? OpenGapCauses.None);
 
     private static int MaxStartMask => s_startFields.Length <= 31
         ? (int)((1U << s_startFields.Length) - 1U)
@@ -229,7 +250,9 @@ public sealed class OpenRuleSession
     /// For example, <see cref="EventCategoryMask.FileRead"/> shedding leaves process graphs,
     /// file-rate counters, hooks, network, registry, and <c>HOST_AUDIT</c> state completely untouched.
     /// </summary>
-    public void GapCategory(EventCategoryMask categories)
+    public void GapCategory(EventCategoryMask categories) => GapCategory(categories, OpenGapCauses.LostTelemetry);
+
+    internal void GapCategory(EventCategoryMask categories, OpenGapCauses causes)
     {
         // HOST_AUDIT / HostVerified / DiskDiff are always exempt from guest telemetry gaps.
         EventCategoryMask guestCategories = categories & EventCategoryMask.AllGuest;
@@ -245,7 +268,7 @@ public sealed class OpenRuleSession
         }
 
         _gappedCategories |= relevant;
-        _hasCategoryGap = true;
+        _categoryGapCauses |= causes;
 
         if ((guestCategories & EventCategoryMask.Process) != EventCategoryMask.None)
         {
@@ -260,18 +283,18 @@ public sealed class OpenRuleSession
                 }
             }
 
-            _graphs?.Gap();
+            _graphs?.Gap(causes);
         }
 
         if ((guestCategories & EventCategoryMask.FileMutation) != EventCategoryMask.None)
         {
-            _rates?.Gap();
+            _rates?.Gap(causes);
         }
 
         if (guestCategories == EventCategoryMask.AllGuest)
         {
-            _sequences?.Gap();
-            _activities?.Gap();
+            _sequences?.Gap(causes);
+            _activities?.Gap(causes);
         }
         else
         {
@@ -303,14 +326,16 @@ public sealed class OpenRuleSession
     /// <summary>Hook loss invalidates only correlations that consume hook evidence.</summary>
     public void GapApi() => GapCategory(EventCategoryMask.ApiCall | EventCategoryMask.ApiSignal);
 
+    internal void ReportLateJoins() => _sequences?.ReportLateJoins();
+
     /// <summary>
     /// Clears transient per-batch gap latches after the batch evaluator captures them so a
     /// single-slice drop does not permanently poison every subsequent clean slice.
     /// </summary>
     public void ClearBatchGapFlags()
     {
-        _hasCategoryGap = false;
-        _hasRuntimeGap = false;
+        _categoryGapCauses = OpenGapCauses.None;
+        _runtimeGapCauses = OpenGapCauses.None;
         _gappedCategories = EventCategoryMask.None;
         _sequences?.ClearBatchGap();
         _graphs?.ClearBatchGap();
@@ -320,20 +345,25 @@ public sealed class OpenRuleSession
 
     /// <summary>Signal IDs advance independently of operations. A signal can only satisfy a single event.</summary>
     public IReadOnlyList<OpenHit> ObserveSignal(OpenEvent item) =>
-        ObserveCore(item, RuleEvaluationFilter.All, splitBatchId: 0) ?? (IReadOnlyList<OpenHit>)[];
+        ObserveLane(item, RuleEvaluationFilter.All, splitBatchId: 0);
 
     public IReadOnlyList<OpenHit> Observe(OpenEvent item) =>
-        ObserveCore(item, RuleEvaluationFilter.All, splitBatchId: 0) ?? (IReadOnlyList<OpenHit>)[];
+        ObserveLane(item, RuleEvaluationFilter.All, splitBatchId: 0);
 
-    internal IReadOnlyList<OpenHit> ObserveLane(OpenEvent item, RuleEvaluationFilter filter, long splitBatchId) =>
-        ObserveCore(item, filter, splitBatchId) ?? (IReadOnlyList<OpenHit>)[];
+    internal IReadOnlyList<OpenHit> ObserveLane(OpenEvent item, RuleEvaluationFilter filter, long splitBatchId)
+    {
+        LastChecks = 1;
+        _ = OpenExpression.TakeChecks();
+        List<OpenHit>? hits = ObserveCore(item, filter, splitBatchId);
+        LastChecks += OpenExpression.TakeChecks();
+        return hits ?? (IReadOnlyList<OpenHit>)[];
+    }
 
     private List<OpenHit>? ObserveCore(OpenEvent item, RuleEvaluationFilter filter, long splitBatchId)
     {
-        LastSearchSteps = 0;
         if (item is null)
         {
-            Gap();
+            GapCategory(EventCategoryMask.AllGuest, OpenGapCauses.InvalidRecord);
             return null;
         }
 
@@ -347,7 +377,7 @@ public sealed class OpenRuleSession
             long sigCursor = filter == RuleEvaluationFilter.InfoOnly ? _lastInfoSignalSequence : _lastSignalSequence;
             if (!Valid(item, sigCursor))
             {
-                GapCategory(EventCategoryMask.ApiSignal);
+                GapCategory(EventCategoryMask.ApiSignal, OpenGapCauses.InvalidRecord);
                 return null;
             }
 
@@ -391,7 +421,7 @@ public sealed class OpenRuleSession
             long cpuCursor = filter == RuleEvaluationFilter.InfoOnly ? _lastInfoCpuSequence : _lastCpuSequence;
             if (!Valid(item, cpuCursor))
             {
-                GapCategory(EventCategoryMask.ProcessCpu);
+                GapCategory(EventCategoryMask.ProcessCpu, OpenGapCauses.InvalidRecord);
                 return null;
             }
 
@@ -417,7 +447,7 @@ public sealed class OpenRuleSession
         long cursor = filter == RuleEvaluationFilter.InfoOnly ? _lastInfoSequence : _lastSequence;
         if (!Valid(item, cursor))
         {
-            GapCategory(CategoryOf(item.Event));
+            GapCategory(CategoryOf(item.Event), OpenGapCauses.InvalidRecord);
             return null;
         }
 
@@ -465,6 +495,7 @@ public sealed class OpenRuleSession
         StartState? start = null;
         bool enrichment = false;
         bool lineageOnly = false;
+        bool isSecondLook = false;
 
         if (item.Event == "process.start")
         {
@@ -472,6 +503,14 @@ public sealed class OpenRuleSession
             int fields = StartFields(item.Fields);
             if (_starts.TryGetValue(identity, out start))
             {
+                start.ExitTicks = item.ProcessExitTicks ?? start.ExitTicks;
+                start.LastSeen = ++_startsSeen;
+                isSecondLook = item.IsLookedAtAgain && !start.Restored;
+                if (item.HasOtherCreator && runProcessTracking)
+                {
+                    start.Matched = null;
+                }
+
                 if (filter == RuleEvaluationFilter.InfoOnly && splitBatchId != 0
                     && (start.CreatedInSplitBatchId == splitBatchId || start.EnrichedInSplitBatchId == splitBatchId))
                 {
@@ -486,15 +525,15 @@ public sealed class OpenRuleSession
                     lineageOnly = start.GapNumber != _gapNumber || start.Restored;
                     bool newFields = (fields & ~start.Fields) != 0;
                     bool refresh = runProcessTracking && _graphs?.LifetimeChanged(item) == true;
-                    if (!refresh && !lateParent && (!newFields || start.GapNumber != _gapNumber
+                    if (!refresh && !lateParent && !isSecondLook && (!newFields || start.GapNumber != _gapNumber
                         || (start.Pending is null && _sequences is null && _graphs is null)))
                     {
                         return null;
                     }
 
-                    if (start.Ticks != item.TimestampUtc.UtcTicks || (!lineageOnly && (fields & start.Fields) != start.Fields))
+                    if (start.Ticks != item.TimestampUtc.UtcTicks)
                     {
-                        GapCategory(EventCategoryMask.Process);
+                        GapCategory(EventCategoryMask.Process, OpenGapCauses.ProcessIdentity);
                         return null;
                     }
 
@@ -503,7 +542,7 @@ public sealed class OpenRuleSession
                     if (newFields && start.GapNumber == _gapNumber)
                     {
                         StartRevision++;
-                        start.Fields = fields;
+                        start.Fields |= fields;
                         _dirtyStarts.Add(identity);
                     }
 
@@ -519,12 +558,17 @@ public sealed class OpenRuleSession
             {
                 if (_starts.Count >= MaxStarts)
                 {
-                    // Evict the oldest tracked process start so a 4,096-process fork storm can
-                    // never permanently blind subsequent process.start rules.
-                    EvictOldestStartEntry();
+                    // Evict a tracked process start so a 4,096-process fork storm can never permanently
+                    // blind subsequent process.start rules.
+                    EvictLeastRecentlySeenStart(item.TimestampUtc.UtcTicks);
+                    LastChecks += EvictionCost;
                 }
 
-                start = new StartState(item.TimestampUtc.UtcTicks, _gapNumber, fields);
+                start = new StartState(item.TimestampUtc.UtcTicks, _gapNumber, fields)
+                {
+                    ExitTicks = item.ProcessExitTicks,
+                    LastSeen = ++_startsSeen,
+                };
                 if (splitBatchId != 0 && filter == RuleEvaluationFilter.SuspiciousOrHigher)
                 {
                     start.CreatedInSplitBatchId = splitBatchId;
@@ -558,9 +602,12 @@ public sealed class OpenRuleSession
         _sequences?.Begin();
 
         List<OpenHit>? hits = null;
-        IReadOnlyList<Matching.RateTrigger>? rateHits = plan.UsesRates && runProcessTracking
-            ? _rates?.Observe(item)
-            : null;
+        IReadOnlyList<Matching.RateTrigger>? rateHits = null;
+        if (plan.UsesRates && runProcessTracking)
+        {
+            rateHits = _rates?.Observe(item);
+            LastChecks += plan.RateCost;
+        }
 
         EventTrustLevel effectiveTrust = _rules.Layer == AstaRuleLayer.Custom
             ? EventTrustLevel.GuestReported
@@ -578,18 +625,24 @@ public sealed class OpenRuleSession
             ulong[]? witnesses = null;
             long[]? sequenceNumbers = null;
             ulong[]? sequenceActors = null;
+            bool isConditional = false;
             bool match = rule switch
             {
-                { ActivityGraph: { } activity } => !enrichment
+                { ActivityGraph: { } activity } => (!enrichment || isSecondLook)
                     && (proof = _activities!.Observe(rule.Index, activity, rule.WithinSeconds, item)) is not null,
                 { FileRate: not null } => HasRateHit(rateHits, rule.Index),
                 { Graph: { } graph } => _graphs!.Observe(rule.Index, graph, rule.WithinSeconds, item, out witnesses, lineageOnly),
-                { Sequence: { } steps } => !enrichment
-                    && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item, out sequenceNumbers, out sequenceActors),
-                _ => Accept(rule, item, start, enrichment, lead: false)
+                { Sequence: { } steps } => (!enrichment || isSecondLook)
+                    && _sequences!.Observe(rule.Index, steps, rule.WithinSeconds, item, out sequenceNumbers, out sequenceActors, out isConditional),
+                _ => Accept(rule, item, start, enrichment && !(isSecondLook && rule.WithinSeconds == 0), lead: false)
                     && (rule.WithinSeconds == 0 || Correlate(rule, item, lead: false)),
             };
-            if (!match)
+            if (!match && item.IfImpostor is { } impostor && rule is { Where: not null, WithinSeconds: 0 })
+            {
+                match = isConditional = Accept(rule, impostor, start: null, enrichment: false, lead: false);
+            }
+
+            if (!match || (start is not null && !(start.Matched ??= []).Add(rule.Index)))
             {
                 continue;
             }
@@ -612,19 +665,19 @@ public sealed class OpenRuleSession
                 ActivitySequences = proof?.Sequences ?? sequenceNumbers,
                 ArtifactBinding = rule.ActivityGraph?.Identity,
                 IsSingleEvent = rule.Where is not null && rule.WithinSeconds == 0,
+                IsConditional = isConditional,
                 Group = rule.Group,
                 GroupTitle = rule.GroupTitle,
                 Description = rule.Description,
             });
         }
 
-        if (start is not null && _graphs is not null)
+        LastChecks += _sequences?.SearchSteps ?? 0;
+        if (runProcessTracking)
         {
-            LastSearchSteps = _graphs.SearchSteps;
+            LastChecks += _activities?.SearchSteps ?? 0;
+            LastChecks += start is null ? 0 : _graphs?.SearchSteps ?? 0;
         }
-
-        LastSearchSteps += _activities?.SearchSteps ?? 0;
-        LastSearchSteps += _sequences?.SearchSteps ?? 0;
 
         // A record must never serve as its own "after" prerequisite.
         foreach (Rule rule in leadRules)
@@ -852,31 +905,26 @@ public sealed class OpenRuleSession
         return !alreadyMet && entries.Count == rule.Count;
     }
 
-    private void EvictOldestStartEntry()
+    /// <summary>
+    /// Removes the process that has been missing from the snapshots for the longest time. A process that is
+    /// still in them would count as new again without its entry. The guest also leaves out running processes
+    /// when it tracks too many, so an entry without an end time does not tell whether that is the case.
+    /// </summary>
+    private void EvictLeastRecentlySeenStart(long now)
     {
-        if (_starts.Count == 0)
+        ((int Pid, ulong Key) identity, StartState state) = _starts.MinBy(static entry => entry.Value.LastSeen);
+
+        // Details that were still missing long after the end of a process will not arrive any more. A restored
+        // entry may belong to a process that ended while nobody was watching.
+        bool ended = state.ExitTicks.HasValue || state.Restored;
+        if (state.Pending is not null && state.GapNumber == _gapNumber
+            && (!ended || (state.ExitTicks ?? state.Ticks) > now - OpenSequenceState.RecentExitTicks))
         {
-            return;
+            _runtimeGapCauses |= OpenGapCauses.ProcessLimit;
         }
 
-        (int Pid, ulong Key) victim = default;
-        long oldestTicks = long.MaxValue;
-        bool found = false;
-        foreach (((int Pid, ulong Key) candidateKey, StartState candidateState) in _starts)
-        {
-            if (candidateState.Ticks < oldestTicks)
-            {
-                oldestTicks = candidateState.Ticks;
-                victim = candidateKey;
-                found = true;
-            }
-        }
-
-        if (found)
-        {
-            _starts.Remove(victim);
-            _dirtyStarts.Remove(victim);
-        }
+        _starts.Remove(identity);
+        _dirtyStarts.Remove(identity);
     }
 
     private bool Correlate(Rule rule, OpenEvent item, bool lead)
@@ -887,7 +935,7 @@ public sealed class OpenRuleSession
         bool hostAudit = item.IsHostAudit || rule.RequiredTrust == EventTrustLevel.HostVerified;
         if (!hostAudit && (item.ProcessId == 0 || item.ProcessStartKey == 0))
         {
-            HasGap = true;
+            _runtimeGapCauses |= OpenGapCauses.ProcessIdentity;
             return false;
         }
 
@@ -913,7 +961,14 @@ public sealed class OpenRuleSession
             hostAudit ? 0UL : item.ProcessStartKey,
             hostAudit);
         long now = item.TimestampUtc.UtcTicks;
-        long earliest = now - rule.WithinSeconds * TimeSpan.TicksPerSecond;
+        long length = rule.WithinSeconds * TimeSpan.TicksPerSecond;
+        if (!hostAudit && now < _windowCleanupTicks - MaxBoundedClockSkewTicks)
+        {
+            // A clean-up trusted a clock that ran ahead and may have dropped live windows.
+            _runtimeGapCauses |= OpenGapCauses.WindowLimit;
+            _windowCleanupTicks = 0;
+        }
+
         if (_windows.TryGetValue(key, out LinkedListNode<Window>? node))
         {
             _recent.Remove(node);
@@ -925,27 +980,27 @@ public sealed class OpenRuleSession
                     // Bounded cross-stream skew (ETW Bulk 1s flush vs immediate Hook/Critical):
                     // preserve the active temporal window and clamp to the high-water timestamp.
                     now = node.Value.LastTicks;
-                    earliest = now - rule.WithinSeconds * TimeSpan.TicksPerSecond;
                 }
                 else
                 {
                     // Genuine rollback > 2s invalidates this window and marks a gap.
                     if (!hostAudit)
                     {
-                        HasGap = true;
+                        _runtimeGapCauses |= OpenGapCauses.ClockRollback;
                     }
 
                     _windows.Remove(key);
                     node = null;
                 }
             }
-            else if (node.Value.LastTicks < earliest)
+            else if (node.Value.LastTicks < now - length)
             {
                 _windows.Remove(key);
                 node = null;
             }
         }
 
+        long earliest = now - length;
         if (node is not null)
         {
             _recent.AddLast(node);
@@ -969,7 +1024,7 @@ public sealed class OpenRuleSession
                 return false;
             }
 
-            if (_windows.Count >= MaxWindows)
+            if (_windows.Count >= MaxWindows && (hostAudit || !RemoveFinishedWindows(now)))
             {
                 // Prefer evicting non-HostAudit windows so guest floods cannot evict host-verified audit windows.
                 LinkedListNode<Window>? victim = _recent.First;
@@ -981,11 +1036,12 @@ public sealed class OpenRuleSession
                 victim ??= _recent.First!;
                 _windows.Remove(victim.Value.Key);
                 _recent.Remove(victim);
-                HasGap = true;
+                _runtimeGapCauses |= OpenGapCauses.WindowLimit;
             }
 
-            node = _recent.AddLast(new Window(key));
+            node = _recent.AddLast(new Window(key, length));
             _windows.Add(key, node);
+            _windowsAddedSinceCleanup++;
         }
 
         node.Value.LastTicks = now;
@@ -997,6 +1053,7 @@ public sealed class OpenRuleSession
 
         if (value is not null)
         {
+            LastChecks += rule.Count;
             return CountDistinct(node.Value, rule, now, earliest, value);
         }
 
@@ -1015,5 +1072,45 @@ public sealed class OpenRuleSession
 
         times.Enqueue(now);
         return !alreadyMet && times.Count == rule.Count;
+    }
+
+    /// <summary>
+    /// Frees guest windows that no later record can complete: their time is over or their process has ended.
+    /// The guest sets the time of its records, so <see cref="Correlate"/> checks later whether this clean-up
+    /// ran ahead of it, and the number of new windows limits how often it runs.
+    /// </summary>
+    private bool RemoveFinishedWindows(long now)
+    {
+        if (_windowsAddedSinceCleanup < MaxWindows / 8)
+        {
+            return false;
+        }
+
+        _windowsAddedSinceCleanup = 0;
+        int before = _windows.Count;
+        LinkedListNode<Window>? node = _recent.First;
+        while (node is not null)
+        {
+            LinkedListNode<Window>? next = node.Next;
+            Window window = node.Value;
+            if (!window.Key.IsHostAudit
+                && (window.LastTicks + window.LengthTicks < now - MaxBoundedClockSkewTicks
+                    || (_starts.TryGetValue((window.Key.Pid, window.Key.Key), out StartState? start)
+                        && start.ExitTicks < now - (2 * MaxBoundedClockSkewTicks))))
+            {
+                _windows.Remove(window.Key);
+                _recent.Remove(node);
+            }
+
+            node = next;
+        }
+
+        if (_windows.Count == before)
+        {
+            return false;
+        }
+
+        _windowCleanupTicks = Math.Max(_windowCleanupTicks, now);
+        return true;
     }
 }
