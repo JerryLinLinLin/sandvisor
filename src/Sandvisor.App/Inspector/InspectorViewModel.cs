@@ -173,7 +173,7 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             new InspectorColumnSpec(144, 100, 1.0),
             new InspectorColumnSpec(96, 76, 0));
 
-        SelectedTab = InspectorTab.Analysis;
+        SelectedTab = InspectorTab.Signals;
         IsOverviewMode = true;
         OverviewSearchText = string.Empty;
         GraphModel = BehaviorGraphModel.Empty;
@@ -2216,17 +2216,24 @@ public sealed partial class InspectorViewModel : ObservableObject, IDisposable
             CloseGlobalFilterDialog();
             ClearTelemetryViews();
 
-            // Entering or switching to a different sandbox instance resets to the first tab (Live Analysis);
+            // Entering or switching to a different sandbox instance resets to the first tab (Behavior Detections);
             // returning to the same instance preserves the user's last active tab.
             IsEndAnalysisConfirmOpen = false;
+            bool wasAlreadyDefaultTab = SelectedTab == InspectorTab.Signals;
             _suppressTabSwitchQuery = true;
             try
             {
-                SelectedTab = InspectorTab.Analysis;
+                SelectedTab = InspectorTab.Signals;
             }
             finally
             {
                 _suppressTabSwitchQuery = false;
+            }
+
+            if (wasAlreadyDefaultTab)
+            {
+                SyncActiveTabFilterState();
+                ResetTableScrollToTop(TelemetryPageTab.SecuritySignals);
             }
         }
 

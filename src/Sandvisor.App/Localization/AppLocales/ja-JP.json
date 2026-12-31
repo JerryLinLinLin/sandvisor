@@ -1413,7 +1413,7 @@
   "Inspector.EventsSubRegistry": "レジストリ",
   "Inspector.EventsSubNetwork": "ネットワーク",
   "Inspector.EventsSubApi": "API",
-  "Inspector.EventsSubSignals": "検出",
+  "Inspector.EventsSubSignals": "動作検出",
   "Inspector.AnalysisSafetyScore": "安全スコア",
   "Inspector.AnalysisSafetyScoreTip": "構造化された実行動作とルール一致からリアルタイムに評価します。リモート判定モデル未構成時やオフライン時は組み込み基準へ自動でフォールバックします。",
   "Inspector.AnalysisBehaviorProfile": "動作プロファイル",

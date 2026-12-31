@@ -40,6 +40,7 @@ public sealed partial class InspectorView : UserControl
         InitializeComponent();
         _primaryTabEntries =
         [
+            new(InspectorTab.Signals, TabSignalsButton, IconKind.Shield, () => Loc.Instance.InspectorEventsSubSignals),
             new(InspectorTab.Analysis, TabAnalysisButton, IconKind.Activity, () => Loc.Instance.InspectorTabAnalysis),
             new(InspectorTab.Report, TabReportButton, IconKind.FileText, () => Loc.Instance.InspectorTabReport),
             new(InspectorTab.Graph, TabGraphButton, IconKind.Network, () => Loc.Instance.InspectorTabGraph),
@@ -49,7 +50,6 @@ public sealed partial class InspectorView : UserControl
             new(InspectorTab.Registry, TabRegistryButton, IconKind.Layers, () => Loc.Instance.InspectorEventsSubRegistry),
             new(InspectorTab.Network, TabNetworkButton, IconKind.Globe, () => Loc.Instance.InspectorEventsSubNetwork),
             new(InspectorTab.Api, TabApiButton, IconKind.Code, () => Loc.Instance.InspectorEventsSubApi),
-            new(InspectorTab.Signals, TabSignalsButton, IconKind.Shield, () => Loc.Instance.InspectorEventsSubSignals),
         ];
 
         DataContextChanged += OnDataContextChanged;
@@ -554,7 +554,7 @@ public sealed partial class InspectorView : UserControl
         const double TabSpacing = 13.0;
         const double DividerWidth = 3.0; // 1px divider + 2px horizontal margin
         const double OverflowButtonMarginAndSlack = 10.0; // 8px left margin + 2px layout slack
-        const int GroupDividerBeforeIndex = 4; // Separates Analysis/Report/Graph/Artifacts from ProcessTree..Detections
+        const int GroupDividerBeforeIndex = 5; // Separates Behavior Detections/Analysis/Report/Graph/Artifacts from ProcessTree..API
 
         double[] itemWidths = new double[_primaryTabEntries.Length];
         double totalNeeded = 0;

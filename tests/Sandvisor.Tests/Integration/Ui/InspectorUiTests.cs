@@ -198,6 +198,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 .ToList();
             Assert.Equal(
                 [
+                    Loc.Instance.InspectorEventsSubSignals,
                     Loc.Instance.InspectorTabAnalysis,
                     Loc.Instance.InspectorTabReport,
                     Loc.Instance.InspectorTabGraph,
@@ -207,7 +208,6 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                     Loc.Instance.InspectorEventsSubRegistry,
                     Loc.Instance.InspectorEventsSubNetwork,
                     Loc.Instance.InspectorEventsSubApi,
-                    Loc.Instance.InspectorEventsSubSignals,
                 ],
                 inspectorTabLabels);
 
@@ -218,7 +218,8 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             });
 
             // 4. Graph Tab: nodes + edges, filter chips, reset layout, poll stability, zero-CPU idle timer vs active drag timer, node selection -> detail drawer + DumpProcessMemory + Light/Dark screenshots.
-            Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
+            Assert.NotEmpty(viewModel.Inspector.ActiveTabPresets);
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
 
@@ -2955,7 +2956,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 ProcessIconsBase64: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)));
 
             viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
-            Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+            Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
             await viewModel.Inspector.RefreshTelemetryAsync();
             viewModel.Inspector.SelectTabGraphCommand.Execute(null);
             PumpUi(window);
@@ -4896,7 +4897,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.False(viewModel.Inspector.HasOverviewSearchText);
                 Assert.Equal(8, viewModel.Inspector.OverviewSandboxes.Count);
 
-                // 4. Single-click specimen -> enters Level 2 Detail View (Analysis default) with Back button + Icon Dropdown.
+                // 4. Single-click specimen -> enters Level 2 Detail View (Behavior Detections default) with Back button + Icon Dropdown.
                 //    Graph physics timer stays false at idle (0% CPU at rest) and starts strictly during active drag/physics.
                 viewModel.Inspector.OpenSandboxDetailCommand.Execute(pdfOpt);
                 await viewModel.Inspector.RefreshTelemetryAsync();
@@ -4905,7 +4906,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 Assert.True(viewModel.Inspector.IsDetailMode);
                 Assert.True(viewModel.Inspector.ShowDetailStage);
                 Assert.Equal(pPdf.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
-                Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+                Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
                 Assert.Empty(inspectorView.GetVisualDescendants().OfType<BehaviorGraphCanvas>());
 
                 viewModel.Inspector.SelectTabGraphCommand.Execute(null);
@@ -4930,7 +4931,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 CaptureIfRequested(window, screenshotDir, "inspector-detail-with-back-light.png");
 
                 // 4b. Tab-memory rule: exiting to Overview and re-opening the SAME instance preserves the active tab (Graph);
-                //     opening a DIFFERENT instance resets back to the default first tab (Analysis).
+                //     opening a DIFFERENT instance resets back to the default first tab (Behavior Detections).
                 viewModel.Inspector.ReturnToOverviewCommand.Execute(null);
                 PumpUi(window);
                 Assert.True(viewModel.Inspector.IsOverviewMode);
@@ -4947,7 +4948,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 await viewModel.Inspector.RefreshTelemetryAsync();
                 PumpUi(window);
                 Assert.Equal(pFolder.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
-                Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+                Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
 
                 // Also verify promoted table tab preserves for same instance and resets for different instance.
                 viewModel.Inspector.SelectTabNetworkCommand.Execute(null);
@@ -4962,13 +4963,13 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 PumpUi(window);
                 Assert.Equal(InspectorTab.Network, viewModel.Inspector.SelectedTab);
 
-                // 5. Dropdown switches sandbox directly inside Level 2 without going back -> resets to Analysis.
+                // 5. Dropdown switches sandbox directly inside Level 2 without going back -> resets to Behavior Detections.
                 viewModel.Inspector.SelectedSandbox = appOpt;
                 await viewModel.Inspector.RefreshTelemetryAsync();
                 PumpUi(window);
                 Assert.True(viewModel.Inspector.IsDetailMode);
                 Assert.Equal(pApp.Id, viewModel.Inspector.SelectedSandbox?.SandboxId);
-                Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
+                Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
 
                 // Verify L4: Ctrl+Alt+Left must NOT trigger Alt+Left back navigation.
                 window.KeyPress(Key.Left, RawInputModifiers.Control | RawInputModifiers.Alt, PhysicalKey.ArrowLeft, null);
@@ -5154,9 +5155,14 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             PumpUi(window);
 
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
-            InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
 
-            // 1. Analysis Neutral State 2: Monitored with 0 events -> Waiting for data (NEVER false-safe Green 100).
+            // 1. Default landing tab is Behavior Detections; switching to Live Analysis verifies Neutral State 2:
+            //    Monitored with 0 events -> Waiting for data (NEVER false-safe Green 100).
+            Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
+            InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
             Assert.Equal(InspectorTab.Analysis, viewModel.Inspector.SelectedTab);
             Assert.True(viewModel.Inspector.ShowAnalysisWaitingData);
             Assert.False(viewModel.Inspector.ShowAnalysisActive);
@@ -5165,6 +5171,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             // 2. Analysis Neutral State 1: Unmonitored sandbox.
             viewModel.Inspector.SelectSandboxById(TriageSandboxId);
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
             Assert.True(viewModel.Inspector.ShowAnalysisUnmonitored);
@@ -5172,6 +5179,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
 
             // 3. Analysis Neutral State 3: Legacy v5 unscored stopped sandbox.
             viewModel.Inspector.SelectSandboxById(DevSandboxId);
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
             await viewModel.Inspector.RefreshTelemetryAsync();
             PumpUi(window);
             Assert.True(viewModel.Inspector.ShowAnalysisLegacyUnscored);
@@ -5276,6 +5284,7 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             backend.SetForensicHold(ReviewSandboxId, "Irreversible high-risk ransomware activity detected.");
 
             viewModel.Inspector.SelectSandboxById(ReviewSandboxId);
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
             await viewModel.Inspector.RefreshTelemetryActionCommand.ExecuteAsync(null);
             PumpUi(window);
 
@@ -6211,7 +6220,12 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
                 .Where(b => b.Classes.Contains("InspectorNavTab"))
                 .Select(b => b.GetVisualDescendants().OfType<TextBlock>().FirstOrDefault()?.Text ?? string.Empty)
                 .ToList();
-            Assert.Equal(["实时分析", "报告", "关系图", "衍生物", "进程树", "文件", "注册表", "网络", "API", "检测"], tabLabels);
+            Assert.Equal(["行为检测", "实时分析", "报告", "关系图", "衍生物", "进程树", "文件", "注册表", "网络", "API"], tabLabels);
+            Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
+
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
+            await viewModel.Inspector.RefreshTelemetryAsync();
+            PumpUi(window);
 
             // P2 check: zero "部分采集" text anywhere on Live Analysis!
             InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
@@ -6624,21 +6638,39 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.True(viewModel.Inspector.IsOverviewMode);
 
             // 2. Drill into sandbox while Summary + Analysis are slow -> arms _summarySkeletonGate BEFORE leaving Overview
-            //    (zero WaitingData flash), mounts ONLY Analysis tab, and shows Analysis skeleton.
+            //    (zero empty-state flash), mounts ONLY Behavior Detections (EventsTabHost -> SignalTableView), and shows table skeleton.
             summaryGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             analysisGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             InspectorSandboxOption reviewOpt = Assert.Single(viewModel.Inspector.Sandboxes, s => s.SandboxId == ReviewSandboxId);
             viewModel.Inspector.OpenSandboxDetailCommand.Execute(reviewOpt);
             Assert.True(viewModel.Inspector.IsSummaryPending);
-            Assert.False(viewModel.Inspector.ShowAnalysisWaitingData);
+            Assert.False(viewModel.Inspector.ShowNoPagedSignals);
             PumpUi(window);
 
-            Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorAnalysisView>());
+            Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
+            Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorEventsView>());
+            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorAnalysisView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorReportView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorGraphView>());
             Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorArtifactsView>());
-            Assert.Empty(inspectorView.GetVisualDescendants().OfType<InspectorEventsView>());
 
+            InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
+            Assert.Single(eventsView.GetVisualDescendants().OfType<InspectorEventsSignalTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsProcessTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsFileTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsRegistryTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsNetworkTableView>());
+            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsApiTableView>());
+
+            await WaitUntilAsync(() => viewModel.Inspector.ShowActiveTableSkeleton, window);
+            InspectorEventsSignalTableView signalTableView = FindSingleDescendant<InspectorEventsSignalTableView>(eventsView);
+            Assert.True(signalTableView.FindControl<StackPanel>("SignalTableSkeleton")!.IsVisible);
+            Assert.False(viewModel.Inspector.ShowNoPagedSignals);
+
+            // 2b. Switch to Live Analysis while Summary + Analysis are still slow -> lazy-mounts Analysis tab and shows Analysis skeleton.
+            viewModel.Inspector.SelectTabAnalysisCommand.Execute(null);
+            PumpUi(window);
+            Assert.Single(inspectorView.GetVisualDescendants().OfType<InspectorAnalysisView>());
             await WaitUntilAsync(() => viewModel.Inspector.ShowAnalysisSkeleton, window);
             InspectorAnalysisView analysisView = FindSingleDescendant<InspectorAnalysisView>(inspectorView);
             Assert.True(analysisView.FindControl<Grid>("AnalysisSkeletonPlaceholder")!.IsVisible);
@@ -6684,18 +6716,17 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             BehaviorGraphCanvas graphCanvas = FindSingleDescendant<BehaviorGraphCanvas>(inspectorView);
             Assert.True(graphCanvas.IsEffectivelyVisible);
 
-            // 5. Promoted table tabs: ProcessTree lazy-mounts ONLY ProcessTableView, then Files mounts FileTableView + table skeleton!
+            // 5. Promoted table tabs: ProcessTree lazy-mounts ProcessTableView (keeping Files/Registry/Network/API unmounted), then Files mounts FileTableView + table skeleton!
             viewModel.Inspector.SelectTabProcessTreeCommand.Execute(null);
             await viewModel.Inspector.WaitForPendingPageQueryAsync();
             PumpUi(window);
 
-            InspectorEventsView eventsView = FindSingleDescendant<InspectorEventsView>(inspectorView);
             Assert.Single(eventsView.GetVisualDescendants().OfType<InspectorEventsProcessTableView>());
             Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsFileTableView>());
             Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsRegistryTableView>());
             Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsNetworkTableView>());
             Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsApiTableView>());
-            Assert.Empty(eventsView.GetVisualDescendants().OfType<InspectorEventsSignalTableView>());
+            Assert.Single(eventsView.GetVisualDescendants().OfType<InspectorEventsSignalTableView>());
 
             pageGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             viewModel.Inspector.SelectTabFilesCommand.Execute(null);
@@ -7584,7 +7615,9 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             await WaitUntilAsync(() => viewModel.Inspector.AnalysisCurrentScore == 16, window);
             PumpUi(window);
 
-            // Option B: verify Detection badge count = 3, running contextual button = End Analysis (not Offline Forensics).
+            // Option B: verify Behavior Detections is the first active landing tab with badge count = 3 and presets ready immediately!
+            Assert.Equal(InspectorTab.Signals, viewModel.Inspector.SelectedTab);
+            Assert.Equal(2, viewModel.Inspector.ActiveTabPresets.Count);
             Assert.Equal(3, viewModel.Inspector.DetectionBadgeCount);
             Assert.True(viewModel.Inspector.HasDetectionBadgeCount);
             Assert.True(viewModel.Inspector.ShowEndAnalysisAction);
@@ -7798,24 +7831,40 @@ public sealed class InspectorUiTests : AvaloniaUiTestBase
             Assert.Equal(3, viewModel.Inspector.SelectedDetail.StaticCapabilities.Count);
             CaptureIfRequested(window, screenshotDir, "proposal-c-artifact-drawer-light.png");
 
-            // 6. Option B Smart Narrow Overflow: at 900px width with Detail Drawer open, trailing tabs collapse cleanly into "更多 (N) ▾"!
+            // 6. Option B Smart Narrow Overflow: at 900px width with Detail Drawer open, trailing tabs collapse cleanly into "更多 (N) ▾"
+            //    while Behavior Detections stays pinned first; when container width forces ProcessTree into overflow (visibleCount <= 5),
+            //    PrimaryTabsGroupDivider hides cleanly so no dangling divider appears.
             InspectorView inspectorView = FindSingleDescendant<InspectorView>(window);
+            Grid primaryTabsHost = inspectorView.FindControl<Grid>("PrimaryTabsBarHost")!;
+            Border groupDivider = inspectorView.FindControl<Border>("PrimaryTabsGroupDivider")!;
+            Button tabSignalsBtn = inspectorView.FindControl<Button>("TabSignalsButton")!;
             window.Width = 900;
             PumpUi(window);
             inspectorView.UpdatePrimaryTabsOverflow();
             PumpUi(window);
             Assert.NotEmpty(viewModel.Inspector.OverflowTabs);
+            Assert.True(tabSignalsBtn.IsVisible);
             Button overflowBtn = inspectorView.FindControl<Button>("PrimaryTabsOverflowButton")!;
             Assert.True(overflowBtn.IsVisible);
             CaptureIfRequested(window, screenshotDir, "option-b-narrow-overflow-light.png");
 
-            // Restore default width -> all 10 tabs visible, overflow button hidden again.
+            primaryTabsHost.MaxWidth = 360;
+            PumpUi(window);
+            inspectorView.UpdatePrimaryTabsOverflow();
+            PumpUi(window);
+            Assert.True(tabSignalsBtn.IsVisible);
+            Assert.Contains(viewModel.Inspector.OverflowTabs, t => t.Tab == InspectorTab.ProcessTree);
+            Assert.False(groupDivider.IsVisible);
+            primaryTabsHost.MaxWidth = double.PositiveInfinity;
+
+            // Restore default width -> all 10 tabs visible, divider visible, overflow button hidden again.
             window.Width = 1220;
             viewModel.Inspector.CloseDetailDrawerCommand.Execute(null);
             PumpUi(window);
             inspectorView.UpdatePrimaryTabsOverflow();
             PumpUi(window);
             Assert.Empty(viewModel.Inspector.OverflowTabs);
+            Assert.True(groupDivider.IsVisible);
             Assert.False(overflowBtn.IsVisible);
 
             // 7. Option B Contextual End Analysis Flow: Running ("结束分析") -> Modal Confirmation -> Esc cancels (before underlying Detail Drawer) -> Confirm executes EndSandboxAnalysis -> Stopped ("离线取证")!

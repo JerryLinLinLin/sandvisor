@@ -534,6 +534,20 @@
                           Orientation="Horizontal"
                           Spacing="13"
                           ClipToBounds="True">
+                <Button x:Name="TabSignalsButton"
+                        Classes="InspectorNavTab"
+                        Classes.Active="{Binding IsTabSignals}"
+                        Command="{Binding SelectTabSignalsCommand}">
+                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <controls:SvgIcon Kind="Shield" IconSize="13.5" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding InspectorEventsSubSignals, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
+                    <Border Classes="TabCountBadge"
+                            Classes.Warn="{Binding IsDetectionBadgeWarn}"
+                            IsVisible="{Binding HasDetectionBadgeCount}">
+                      <TextBlock Text="{Binding DetectionBadgeCountText}" />
+                    </Border>
+                  </StackPanel>
+                </Button>
                 <Button x:Name="TabAnalysisButton"
                         Classes="InspectorNavTab"
                         Classes.Active="{Binding IsTabAnalysis}"
@@ -623,20 +637,6 @@
                     <TextBlock Text="{Binding InspectorEventsSubApi, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
                   </StackPanel>
                 </Button>
-                <Button x:Name="TabSignalsButton"
-                        Classes="InspectorNavTab"
-                        Classes.Active="{Binding IsTabSignals}"
-                        Command="{Binding SelectTabSignalsCommand}">
-                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                    <controls:SvgIcon Kind="Shield" IconSize="13.5" VerticalAlignment="Center" />
-                    <TextBlock Text="{Binding InspectorEventsSubSignals, Source={x:Static loc:Loc.Instance}}" VerticalAlignment="Center" />
-                    <Border Classes="TabCountBadge"
-                            Classes.Warn="{Binding IsDetectionBadgeWarn}"
-                            IsVisible="{Binding HasDetectionBadgeCount}">
-                      <TextBlock Text="{Binding DetectionBadgeCountText}" />
-                    </Border>
-                  </StackPanel>
-                </Button>
               </StackPanel>
 
               <Button x:Name="PrimaryTabsOverflowButton"
@@ -663,31 +663,31 @@
             <Grid RowDefinitions="*,Auto">
               <!-- WORKSPACE STAGE (LAZY-MOUNTED MODULAR VIEWS) -->
               <Panel Grid.Row="0" ClipToBounds="True">
-                <!-- TAB 0: ANALYSIS -->
+                <!-- TAB 1: LIVE ANALYSIS -->
                 <ContentControl x:Name="AnalysisTabHost"
                                 IsVisible="{Binding IsTabAnalysis}"
                                 HorizontalContentAlignment="Stretch"
                                 VerticalContentAlignment="Stretch" />
 
-                <!-- TAB 1: REPORT -->
+                <!-- TAB 2: REPORT -->
                 <ContentControl x:Name="ReportTabHost"
                                 IsVisible="{Binding IsTabReport}"
                                 HorizontalContentAlignment="Stretch"
                                 VerticalContentAlignment="Stretch" />
 
-                <!-- TAB 2: BEHAVIOR GRAPH -->
+                <!-- TAB 3: BEHAVIOR GRAPH -->
                 <ContentControl x:Name="GraphTabHost"
                                 IsVisible="{Binding IsTabGraph}"
                                 HorizontalContentAlignment="Stretch"
                                 VerticalContentAlignment="Stretch" />
 
-                <!-- TAB 3: ARTIFACTS -->
+                <!-- TAB 4: ARTIFACTS -->
                 <ContentControl x:Name="ArtifactsTabHost"
                                 IsVisible="{Binding IsTabArtifacts}"
                                 HorizontalContentAlignment="Stretch"
                                 VerticalContentAlignment="Stretch" />
 
-                <!-- TABS 4-9: PROMOTED TABLE VIEWS (Process Tree, Files, Registry, Network, API, Detections) -->
+                <!-- TAB 0 & TABS 5-9: PROMOTED TABLE VIEWS (Behavior Detections, Process Tree, Files, Registry, Network, API) -->
                 <ContentControl x:Name="EventsTabHost"
                                 IsVisible="{Binding IsPromotedEventsTabActive}"
                                 HorizontalContentAlignment="Stretch"

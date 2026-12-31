@@ -1004,6 +1004,8 @@ public sealed partial class InspectorViewModel
                 TelemetryFilterLogic.And,
                 [new TelemetryFilterCondition("TrustLevel", TelemetryFilterOperator.Equals, "HostVerified")]),
         ];
+
+        SyncActiveTabFilterState();
     }
 
     private void RefreshFilteringLocalizedText()

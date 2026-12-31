@@ -1413,7 +1413,7 @@
   "Inspector.EventsSubRegistry": "注册表",
   "Inspector.EventsSubNetwork": "网络",
   "Inspector.EventsSubApi": "API",
-  "Inspector.EventsSubSignals": "检测",
+  "Inspector.EventsSubSignals": "行为检测",
   "Inspector.AnalysisSafetyScore": "安全评分",
   "Inspector.AnalysisSafetyScoreTip": "根据结构化行为特征与规则命中实时评估；未配置远端决策模型或离线时自动回落至内置离线基线。",
   "Inspector.AnalysisBehaviorProfile": "行为画像",
