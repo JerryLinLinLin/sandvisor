@@ -3271,9 +3271,18 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         const string Ifeo = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\";
         const string Policies = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\";
         const string App = @"C:\Users\u\AppData\Local\Contoso";
+        const string Run = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunOnce = @"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce";
 
         (string Name, (string Key, string Value, string? Data)[] Writes)[] cases =
         [
+            ("start and cleanup at the next sign-in", [
+                (Run, "Games", @"""C:\Program Files (x86)\Games\games.exe"" -silent"),
+                (Run, "Chat", $@"""{App}\Update.exe"" --processStart chat.exe"),
+                (RunOnce, "{0c1d2e3f-0000-4000-8000-000000000001}", @"""C:\ProgramData\Package Cache\{0c1d2e3f-0000-4000-8000-000000000001}\VC_redist.x64.exe"" /burn.runonce"),
+                (RunOnce, "wextract_cleanup0", @"rundll32.exe C:\Windows\system32\advpack.dll,DelNodeRunDLL32 ""C:\Users\u\AppData\Local\Temp\IXP000.TMP\"""),
+                (RunOnce, "Delete Cached Update Binary", $@"C:\Windows\system32\cmd.exe /q /c del /q ""{App}\Update\Setup.exe"""),
+                (RunOnce, "Uninstall 21.220", $@"C:\Windows\system32\cmd.exe /q /c rmdir /s /q ""{App}\21.220""")]),
             ("app for one user", [
                 (Classes + @"01}\InprocServer32", "", App + @"\overlay64.dll"),
                 (Classes + @"02}\InprocServer32", "", @"%LOCALAPPDATA%\Contoso\preview64.dll"),
