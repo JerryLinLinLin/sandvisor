@@ -4570,6 +4570,42 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Null(gap);
     }
 
+    [Fact]
+    public void RecordsInOrderAreNoCoverageGap()
+    {
+        // The script is written after the task, so no rule would have joined them in that order.
+        TelemetryProcessRecord setup = RuleStateProcess(10_000, 900, "setup.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord tasks = RuleStateProcess(10_100, setup.ProcessId, "schtasks.exe", 1) with { CommandLine = "schtasks.exe /create /tn Contoso /xml task.xml" };
+        TelemetryProcessRecord app = RuleStateProcess(10_200, setup.ProcessId, "app.exe", 2.5);
+        using var clients = new ModelProtocolClients();
+        Assert.Null(ReportedGap(CreateShedTestPipeline(clients).EvaluateGuestBatch(new GuestTelemetryBatch(
+            10,
+            [setup, tasks, app],
+            [FileEvent(1, "Modified", @"C:\Users\admin\AppData\Roaming\Contoso\update.ps1", setup, 1.8)],
+            Registry: [],
+            Network: []))));
+
+        // Hours of work: a browser with hundreds of processes, and a build tool that starts a shell each second.
+        SandboxDetectionPipeline pipeline = CreateShedTestPipeline(clients);
+        TelemetryProcessRecord browser = RuleStateProcess(1_000, 900, "msedge.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord build = RuleStateProcess(1_004, 900, "node.exe", 0) with { IsTrackedRoot = true };
+        TelemetryProcessRecord[] tabs = [.. Enumerable.Range(0, 400).Select(static i => RuleStateProcess(10_000 + (i * 4), 1_000, "msedge.exe", 1))];
+        Assert.Null(ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(1, [browser, build, .. tabs], [], [], Network: []))));
+        for (int batch = 0; batch < 90; batch++)
+        {
+            TelemetryProcessRecord[] shells =
+            [
+                .. Enumerable.Range(batch * 50, 50).Select(static i => RuleStateProcess(20_000 + (i * 4), 1_004, "cmd.exe", 10 + i) with
+                {
+                    ExitedAtUtc = s_ruleStateTime.AddSeconds(10.5 + i),
+                    IsAlive = false,
+                }),
+            ];
+            string? gap = ReportedGap(pipeline.EvaluateGuestBatch(new GuestTelemetryBatch(2 + batch, [browser, build, .. shells], [], [], Network: [])));
+            Assert.True(gap is null, $"batch {batch}: {gap}");
+        }
+    }
+
     [Theory]
     [InlineData(1_000)]
     [InlineData(1_100)]

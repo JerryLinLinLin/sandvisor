@@ -96,6 +96,9 @@ internal sealed class OpenSequenceState
     private const int MaxSkippedSteps = 4 * MaxStarts;
     private const int MaxLateSearchSteps = 1 << 18;
 
+    // How much later than another record of its process a start can arrive and still be compared with it.
+    private const long MaxStartDelayTicks = 60L * TimeSpan.TicksPerSecond;
+
     // No built-in guest sequence has a longer window.
     internal const long RecentExitTicks = 300L * TimeSpan.TicksPerSecond;
 
@@ -105,6 +108,9 @@ internal sealed class OpenSequenceState
 
     // Records that matched a step without an earlier one. A process start or parent that arrives later can still join them.
     private readonly Dictionary<SkippedStep, SkippedRecord> _skipped = [];
+
+    // The processes whose start or parent arrived in this batch and may belong before a skipped record.
+    private readonly HashSet<ulong> _lateStarts = [];
     private long _newestSkipped;
     private bool _hasLateLink;
     private bool _hasConflict;
@@ -203,9 +209,14 @@ internal sealed class OpenSequenceState
         _starts[key] = start;
 
         // A process that starts after every skipped record cannot join them.
-        _hasLateLink |= prior.Key == 0
+        if (prior.Key == 0
             ? start.Started <= _newestSkipped + MaxBoundedClockSkewTicks
-            : start.ParentKey != prior.ParentKey || start.Exited > prior.Exited;
+            : start.ParentKey != prior.ParentKey || start.Exited > prior.Exited)
+        {
+            _hasLateLink = true;
+            _ = _lateStarts.Add(key);
+        }
+
         return lateParent;
     }
 
@@ -220,8 +231,20 @@ internal sealed class OpenSequenceState
     {
         if (_skipped.Count >= MaxSkippedSteps)
         {
-            _skipped.Clear();
-            GapCauses |= OpenGapCauses.ProcessLimit;
+            foreach ((SkippedStep old, SkippedRecord record) in _skipped)
+            {
+                if (record.Ticks < _newestSkipped - MaxStartDelayTicks)
+                {
+                    _ = _skipped.Remove(old);
+                }
+            }
+
+            // Half of it has to be free, so that this search stays rare.
+            if (_skipped.Count > MaxSkippedSteps / 2)
+            {
+                _skipped.Clear();
+                GapCauses |= OpenGapCauses.ProcessLimit;
+            }
         }
 
         _skipped[step] = new SkippedRecord(relation, earliest, ticks);
@@ -244,18 +267,24 @@ internal sealed class OpenSequenceState
         int budget = MaxLateSearchSteps;
         foreach ((SkippedStep step, SkippedRecord record) in _skipped)
         {
-            if (WouldJoin(step, record, ref budget))
+            if (record.Ticks < _newestSkipped - MaxStartDelayTicks)
+            {
+                _ = _skipped.Remove(step);
+            }
+            else if (WouldJoin(step, record, ref budget))
             {
                 GapCauses |= OpenGapCauses.ProcessIdentity;
-                _skipped.Remove(step);
+                _ = _skipped.Remove(step);
             }
 
             if (budget < 0)
             {
                 GapCauses |= OpenGapCauses.SearchLimit;
-                return;
+                break;
             }
         }
+
+        _lateStarts.Clear();
     }
 
     private bool WouldJoin(SkippedStep step, SkippedRecord record, ref int budget)
@@ -263,7 +292,7 @@ internal sealed class OpenSequenceState
         Prefix target = step.Target;
         if (step.Ancestor != 0)
         {
-            return IsRelated(record.Relation, step.Ancestor, target.Key, ref budget);
+            return IsLinkedLate(target.Key, step.Ancestor, isDirect: false, ref budget);
         }
 
         if (!_pending.TryGetValue(step.Rule, out PartialMatches? paths))
@@ -271,12 +300,21 @@ internal sealed class OpenSequenceState
             return false;
         }
 
+        switch (record.Relation)
+        {
+            case "sameProcess":
+                return _lateStarts.Contains(target.Key) && HoldsEarlierStep(paths, target, record);
+            case "child" or "descendant":
+                return HasLateAncestor(paths, target, record);
+        }
+
         budget -= paths.Count;
         foreach ((Prefix source, Window prior) in paths)
         {
-            if (source.Next == target.Next && source.Artifact == target.Artifact && source.Version == target.Version
-                && prior.First >= record.Earliest && prior.Last <= record.Ticks + MaxBoundedClockSkewTicks
-                && IsRelated(record.Relation, source.Key, target.Key, ref budget))
+            if (IsEarlierStep(source, prior, target, record)
+                && (record.Relation == "anyProcess"
+                    ? _lateStarts.Contains(source.Key)
+                    : IsLinkedLate(source.Key, target.Key, record.Relation == "parent", ref budget)))
             {
                 return true;
             }
@@ -285,23 +323,88 @@ internal sealed class OpenSequenceState
         return false;
     }
 
-    private bool IsRelated(string relation, ulong earlier, ulong later, ref int budget)
+    private static bool IsEarlierStep(Prefix source, Window prior, Prefix target, SkippedRecord record) =>
+        source.Next == target.Next && source.Artifact == target.Artifact && source.Version == target.Version
+        && prior.First >= record.Earliest && prior.Last <= record.Ticks;
+
+    private static bool HoldsEarlierStep(PartialMatches paths, Prefix source, SkippedRecord record) =>
+        (paths.TryGetValue(source, out Window prior) && IsEarlierStep(source, prior, source, record))
+        || (paths.TryGetValue(source with { IsConditional = true }, out prior) && IsEarlierStep(source, prior, source, record));
+
+    /// <summary>Whether a program above this one holds the earlier step, and a late start is what links the two.</summary>
+    private bool HasLateAncestor(PartialMatches paths, Prefix target, SkippedRecord record)
     {
-        if (relation is "sameProcess" or "anyProcess")
+        ulong key = target.Key;
+        bool isLate = _lateStarts.Contains(key);
+        int hops = record.Relation == "child" ? 1 : MaxHops;
+        for (int hop = 0; hop < hops && TryStepUp(ref key, out int pid, out bool isDisputed); hop++)
         {
-            return relation == "anyProcess" || earlier == later;
+            if (isDisputed)
+            {
+                return paths.Any(path => IsEarlierStep(path.Key, path.Value, target, record));
+            }
+
+            isLate |= _lateStarts.Contains(key);
+            if (isLate && HoldsEarlierStep(paths, target with { Pid = pid, Key = key }, record))
+            {
+                return true;
+            }
         }
 
-        bool isAbove = relation is "child" or "descendant";
-        if (!_starts.TryGetValue(isAbove ? earlier : later, out ProcessLifetime ancestor)
-            || !_starts.TryGetValue(isAbove ? later : earlier, out ProcessLifetime descendant))
+        return false;
+    }
+
+    private bool IsLinkedLate(ulong descendant, ulong ancestor, bool isDirect, ref int budget)
+    {
+        ulong key = descendant;
+        bool isLate = _lateStarts.Contains(key);
+        int hops = isDirect ? 1 : MaxHops;
+        for (int hop = 0; hop < hops && TryStepUp(ref key, out _, out bool isDisputed); hop++)
+        {
+            budget--;
+            if (isDisputed)
+            {
+                return true;
+            }
+
+            isLate |= _lateStarts.Contains(key);
+            if (key == ancestor)
+            {
+                return isLate;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Goes from a process to the one that started it. Nobody can tell which one that is if snapshots disagree about
+    /// one of the two.
+    /// </summary>
+    private bool TryStepUp(ref ulong key, out int pid, out bool isDisputed)
+    {
+        pid = 0;
+        isDisputed = false;
+        if (!_starts.TryGetValue(key, out ProcessLifetime current))
         {
             return false;
         }
 
-        // A process that snapshots disagree about links nothing, so it can hide this join.
-        return ProcessLineage.IsAncestor(ancestor, descendant, relation is "descendant" or "ancestor", _starts, ref budget)
-            ?? _hasConflict;
+        if (current.Key == 0
+            || (current.ParentKey != 0 && _starts.TryGetValue(current.ParentKey, out ProcessLifetime owner) && owner.Key == 0))
+        {
+            isDisputed = true;
+            return true;
+        }
+
+        if (!ProcessLineage.TryGetParent(current, _starts, out ProcessLifetime parent))
+        {
+            return false;
+        }
+
+        key = parent.Key;
+        pid = parent.Pid;
+        return true;
     }
 
     private void EvictOldestStart(long now)
