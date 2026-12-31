@@ -2543,8 +2543,8 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                         continue;
                     }
 
-                    string[] keys = [.. Conditions(step, "key")];
-                    string[] valueNames = [.. Conditions(step, "value").DefaultIfEmpty("AnyName")];
+                    string[] keys = [.. Conditions(step, "key").SelectMany(Literals)];
+                    string[] valueNames = [.. Conditions(step, "value").SelectMany(Literals).DefaultIfEmpty("AnyName")];
                     Assert.NotEmpty(keys);
                     if (Array.Exists(keys, static key => key.StartsWith("HK", StringComparison.Ordinal)))
                     {
@@ -2563,7 +2563,7 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
             }
         }
 
-        Assert.Empty(notReadBack);
+        Assert.True(notReadBack.Count == 0, string.Join(Environment.NewLine, notReadBack));
         Assert.True(looks > 40, $"Only {looks} looks into registry values were found in the rules.");
 
         static IEnumerable<JsonElement> Objects(JsonElement element) =>
@@ -2574,11 +2574,13 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                 _ => [],
             };
 
-        // A condition is written as "field|operator": value or as { "field": ..., "op": ..., "value": ... }.
-        static IEnumerable<string> Conditions(JsonElement step, string field) =>
+        // A condition is written as "field|operator": value or as { "field": ..., "op": ..., "value": ... }, and a
+        // pattern only narrows down a key or a name that another condition gives.
+        static IEnumerable<JsonElement> Conditions(JsonElement step, string field) =>
             Objects(step).SelectMany(o => o.TryGetProperty("field", out JsonElement name)
-                ? name.GetString() == field ? Literals(o.TryGetProperty("value", out JsonElement value) ? value : default) : []
-                : o.EnumerateObject().Where(p => p.Name.Split('|')[0] == field).SelectMany(static p => Literals(p.Value)));
+                ? name.GetString() != field || (field != "data" && o.GetProperty("op").GetString() == "regex") ? []
+                    : [o.TryGetProperty("value", out JsonElement value) ? value : default]
+                : o.EnumerateObject().Where(p => p.Name.Split('|')[0] == field).Select(static p => p.Value));
 
         static IEnumerable<string> Literals(JsonElement element) =>
             element.ValueKind switch

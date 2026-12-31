@@ -871,10 +871,10 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. All 6 embedded v4 rule packs load & validate cleanly with zero cross-pack collisions (606 total rules).
+        // 1. All 6 embedded v4 rule packs load & validate cleanly with zero cross-pack collisions (614 total rules).
         BuiltInRulePackRegistry.ValidateAll();
         Assert.Equal(6, BuiltInRulePackRegistry.AllDescriptors.Count);
-        Assert.Equal(606, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
+        Assert.Equal(614, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
         Assert.True(BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.Count) >= 500);
 
         // 2. Sliding-ring FileRateState resists sleep-past-origin and recovers post-gap!
