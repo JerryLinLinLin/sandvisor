@@ -2796,7 +2796,7 @@
     },
     "SV.Chain.Persist.ServiceTempProgram": {
       "title": "サービスがコマンドシェル、または一時フォルダーや個人フォルダーのプログラムを起動",
-      "description": "サービスが、コマンドシェル、または Temp、AppData、パブリックフォルダー、ProgramData 直下のプログラムを起動するように設定されました。"
+      "description": "サービスが、コマンドシェル、Temp、AppData、パブリックフォルダー、ProgramData 直下のプログラム、またはユーザーフォルダーや ProgramData のファイルを実行する Windows ツールを起動するように設定されました。"
     },
     "SV.Chain.Persist.ServiceUserLibrary": {
       "title": "共有 Windows サービスがユーザーフォルダーのライブラリを読み込み",
@@ -2812,7 +2812,7 @@
     },
     "SV.Chain.Persist.LibraryRedirect": {
       "title": "他のプログラムが一時フォルダーのコードやスクリプトを読み込む設定",
-      "description": "他のプログラムが読み込むコンポーネントに、一時フォルダーのライブラリ、スクリプト、またはコマンドシェルが設定されました。"
+      "description": "他のプログラムが読み込むコンポーネントに、一時フォルダーのプログラムやライブラリ、スクリプト、またはコマンドシェルが設定されました。"
     },
     "SV.Chain.Persist.ScriptedLibrary": {
       "title": "スクリプトまたはコマンドラインがユーザーフォルダーのコンポーネントを登録",

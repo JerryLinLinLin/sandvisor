@@ -918,23 +918,38 @@
             "field": "data",
             "op": "regex",
             "value": [
-              "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+              "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+              "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:[^\\s\":]|:[^\\s\"\\\\/]|\\s+(?:[^\\s\":/-]|-\\s))*\\.(?:bat|cmd|cpl|dll|exe|hta|jar|jse?|msi|ocx|pif|ps1|pyw?|scr|sct|vb[se]|ws[fh])(?:[\"'\\s,;]|$)",
+              "[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/](?:[^\\s\":]*\\.com(?:[\\s,;']|$)|[^\":]*\\.com\")",
+              "(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/](?:[^\\s\":]*\\.com(?:[\\s,;']|$)|[^\":]*\\.com\")",
               "^\\s*\"[^\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
               "^\\s*[^\\s\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+              "(?:^|[\\s\"\\\\/])(?:conhost|forfiles|msiexec|pcalua|regsvr32|rundll32)(?:\\.exe)?\"?\\s.*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+              "(?:^|[\\s\"\\\\/])(?:cmstp|installutil|msbuild|odbcconf|regasm|regsvcs)(?:\\.exe)?\"?\\s.*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]",
+              "^\\s*\"?(?:[^\"]*[\\\\/])?(?:dotnet|javaw?|node|perl|php|pyw?|pythonw?|ruby)(?:\\.exe)?\"?(?:\\s+-\\S+)*\\s+(?:\"?(?:[^\\s\"-][^\\s\"]*)?|\"[^\"-][^\"]*)(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/]",
               "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
               "^\\s*\"?%comspec%",
-              "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"\\'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)",
-              "[\\s\"\\'\\\\/](?:cmd|powershell|pwsh|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)"
+              "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)",
+              "[\\s\"'\\\\/](?:cmd|powershell|pwsh|mshta)(?:\\.exe)?(?:[\"'\\s,]|$)"
             ]
           }
         ]
       },
       "except": {
-        "field": "data",
-        "op": "regex",
-        "value": [
-          "^\\S*\\.sys\"?\\s*$",
-          "^\\s*\"?(?:\\\\\\?\\?\\\\)?[a-z]:[\\\\/]users[\\\\/][^\\\\/\"]+[\\\\/]\\S*\\.sys\"?\\s*$"
+        "all": [
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "^\\s*\\\\(?:\\?\\?|systemroot)\\\\(?:[^\"]*[\\\\/])?[^\\\\/\\s\"]+\\.sys\\s*$"
+          },
+          {
+            "not": {
+              "field": "data",
+              "op": "regex",
+              "value": "\\.(?:bat|cmd|com|exe|pif|scr|sys)\\s+\\S"
+            }
+          }
         ]
       }
     },
@@ -1079,7 +1094,7 @@
       "except": {
         "field": "data",
         "op": "regex",
-        "value": "^\\s*\"?(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/]system32[\\\\/][^\\\\/\"]+\"?\\s*$"
+        "value": "^\\s*\"?(?:%(?:systemroot|windir)%|c:[\\\\/]windows)[\\\\/]system32[\\\\/][^\\\\/\":]+\"?\\s*$"
       }
     },
     {

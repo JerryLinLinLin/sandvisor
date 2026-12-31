@@ -3182,6 +3182,9 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             (Tool, MachineRun, @"""C:\Windows\System32\cmd.exe"" /c start /min %APPDATA%\x.bat", [Host]),
             (Tool, UserRun, @"mshta C:/ProgramData/x.hta", [Host]),
             (Tool, UserRun, @"""C:\Users\u\AppData\Local\Temp\agent.exe"" /quiet", [TempProgram]),
+            (Tool, UserRun, @"%TEMP%\agent.com -k", [TempProgram]),
+            (Tool, UserRun, @"rundll32.exe C:\Users\u\AppData\Local\Temp\agent.dat,Run", [TempProgram]),
+            (Tool, UserRun, @"javaw -jar C:\Users\u\AppData\Local\Temp\agent.jar", [TempProgram]),
             (Reg, UserRun, @"C:\Users\u\AppData\Roaming\Service\svchost.exe", [WindowsName]),
             (Reg, UserRun, @"%TEMP%\svchost.exe -w hidden -enc VwByAGkAdABlAC0ASABvAHMAdAA=", [TempProgram, WindowsName, HiddenCommand]),
             (Reg, UserRun, "powershell -NoP -W Hidden -EncodedCommand VwByAGkAdABlAC0ASABvAHMAdAA=", [HiddenCommand]),
@@ -3194,11 +3197,12 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             (Tool, MachineRun, @"C:\ProgramData\chocolatey-lib\start.cmd", [Script]),
 
             // Ordinary startup entries: the application's own program, its settings file, a script passed to that
-            // program, a cleanup command, an installer that resumes after a restart, Explorer opening a folder,
-            // and a script in a folder only an administrator can write to.
+            // program, a server name after a folder in Temp, a cleanup command, an installer that resumes after a
+            // restart, Explorer opening a folder, and a script in a folder only an administrator can write to.
             (Tool, UserRun, @"""C:\Users\u\AppData\Local\Programs\Contoso\contoso.exe"" --background", []),
             (Tool, UserRun, @"C:\Users\u\AppData\Local\Contoso\contoso.exe --config C:\Users\u\AppData\Roaming\Contoso\settings.json", []),
             (Tool, UserRun, @"C:\Users\u\AppData\Local\Contoso\contoso.exe --plugin C:\Users\u\AppData\Roaming\Contoso\main.js", []),
+            (Tool, UserRun, @"""C:\Program Files\Contoso\contoso.exe"" --cache C:\Users\u\AppData\Local\Temp\contoso --server relay.example.com", []),
             (Tool, UserRunOnce, @"C:\Windows\system32\cmd.exe /q /c rmdir /s /q ""C:\Users\u\AppData\Local\Contoso\19.0.1""", []),
             (Tool, UserRunOnce, @"""C:\Users\u\AppData\Local\Temp\{0a1b}\setup.exe"" -resume", []),
             (Tool, UserRun, @"C:\Windows\explorer.exe C:\Users\u\Documents", []),
@@ -3299,6 +3303,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                 (Classes + @"01}\InprocServer32", "", App + @"\overlay64.dll"),
                 (Classes + @"02}\InprocServer32", "", @"%LOCALAPPDATA%\Contoso\preview64.dll"),
                 (Classes + @"03}\LocalServer32", "", $@"""{App}\contoso.exe"" -ToastActivated"),
+                (Classes + @"04}\LocalServer32", "", @"""C:\Program Files\Contoso\contoso.exe"" -Embedding --log C:\Users\u\AppData\Local\Temp\contoso.log"),
                 (@"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "Contoso", $@"""{App}\contoso.exe"" /background"),
                 (@"HKCU\Software\Microsoft\Office\Excel\Addins\Contoso.Addin", "LoadBehavior", "0x00000003 (3)")]),
             ("file sync client", [.. Enumerable.Range(10, 30).Select(static id =>
@@ -3312,6 +3317,10 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                 (Services + @"ContosoNet\Parameters", "ServiceDll", @"%SystemRoot%\System32\contosonet.dll"),
                 (Services + @"ContosoWeb\Parameters", "ServiceDll", @"C:\Program Files\Contoso\web.dll")]),
             ("hardware monitor", [(Services + "hwmon154", "ImagePath", @"\??\C:\Users\u\AppData\Local\Temp\hwmon154_x64.sys")]),
+            ("driver of a tool that was opened inside an archive", [
+                (Services + "diskio", "ImagePath", @"\??\C:\Users\u\AppData\Local\Temp\Temp1_Disk Tool 2.zip\diskio.sys")]),
+            ("driver in ProgramData", [(Services + "ContosoDrv", "ImagePath", @"C:\ProgramData\Contoso\contoso64.sys")]),
+            ("service in Java", [(Services + "ContosoJobs", "ImagePath", @"""C:\Program Files\Java\bin\java.exe"" -jar C:\ProgramData\Contoso\jobs.jar")]),
             ("editor and debugger", [
                 (Ifeo + "notepad.exe", "Debugger", @"""C:\Program Files\Contoso Editor\contoso.exe"" /z"),
                 (Ifeo + "contoso.exe", "Debugger", @"C:\Windows\System32\vsjitdebugger.exe")]),
@@ -3341,6 +3350,32 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             Assert.True(session.Score >= JuliusScoringEngine.SafeThreshold, $"{name}: score {session.Score}, {string.Join(", ", session.RuleIds)}");
             Assert.True(session.StrongFindingIds.Count == 0, $"{name}: {string.Join(", ", session.StrongFindingIds)}");
         }
+
+        // Drivers and programs in their usual folders are no finding at all, in whatever form the path is written and
+        // whatever folder or server the arguments name.
+        string[] usual =
+        [
+            @"system32\drivers\contoso.sys",
+            @"\SystemRoot\System32\DriverStore\FileRepository\contoso.inf_amd64_0123\contoso.sys",
+            @"%SystemRoot%\System32\drivers\contoso.sys",
+            @"C:\Program Files\Contoso Tools\contoso.sys",
+            @"C:\Windows\System32\msiexec.exe /V",
+            @"""C:\Program Files\MySQL\bin\mysqld.exe"" --defaults-file=C:\ProgramData\MySQL\my.ini MySQL80",
+            @"""C:\Program Files\Java\bin\java.exe"" -Djava.io.tmpdir=C:\Windows\Temp\contoso -jar ""C:\Program Files\Contoso\jobs.jar""",
+            @"""C:\Program Files\Contoso\svc.exe"" --cache C:\Windows\Temp\contoso --server relay.example.com",
+            @"""C:\Program Files\Contoso\svc.exe"" --data C:\ProgramData\Contoso --module core.dll",
+        ];
+        using var quiet = new GuestSession(_tempRoot);
+        quiet.Start(Pid, @"C:\Users\u\Downloads\setup.exe", "setup.exe");
+        for (int i = 0; i < usual.Length; i++)
+        {
+            quiet.Registry(Pid, $"{Services}Contoso{i}", "ImagePath", usual[i]);
+        }
+
+        quiet.Flush();
+        quiet.Api(Pid, "Service", "StartServiceW", "service=Contoso1");
+        quiet.Flush();
+        Assert.DoesNotContain(quiet.RuleIds, static id => id.Contains(".Persist.", StringComparison.Ordinal) || id.Contains(".PrivEsc.", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -3350,6 +3385,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         const string Setup = @"C:\Users\u\Downloads\setup.exe";
         const string ServiceProgram = "SV.Chain.Persist.ServiceTempProgram";
         const string ServiceLibrary = "SV.Chain.Persist.ServiceUserLibrary";
+        const string ServiceStart = "SV.Chain.PrivEsc.ServiceBinPathAndStart";
         const string DebuggerRedirect = "SV.Chain.Persist.DebuggerRedirect";
         const string WindowsToolRedirect = "SV.Chain.Persist.WindowsToolRedirect";
         const string LibraryRedirect = "SV.Chain.Persist.LibraryRedirect";
@@ -3363,15 +3399,37 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         const string Temp = @"C:\Users\u\AppData\Local\Temp\";
         const string On = "0x00000001 (1)";
 
+        string[] services =
+        [
+            Temp + "x.exe",
+            @"%PUBLIC%\x.tmp -k",
+            @"C:\ProgramData\x.exe",
+            @"C:\ProgramData\x.com -k",
+            @"C:\Users\u\AppData\Roaming\Contoso\x.exe",
+            @"C:\Windows\System32\conhost.exe cmd.exe /c x",
+            @"%COMSPEC% /c echo x > \\.\pipe\y",
+            "powershell.exe -nop -w hidden -enc VwByAGkAdABlAC0ASABvAHMAdAA=",
+            @"C:\Program Files\Contoso\svc.exe C:\Users\Public\x.com",
+
+            // Programs that only look like a driver.
+            @"""C:\Users\Public\x.exe"".sys",
+            @"C:\Users\Public\x.sys",
+            @"\??\C:\Users\Public\x.exe a\b.sys",
+            @"\??\C:\Users\Public\x a.sys",
+
+            // Programs that run a file whatever its extension is.
+            @"rundll32.exe C:\Users\Public\x.dat,Run",
+            @"%SystemRoot%\System32\rundll32.exe ""C:\ProgramData\Contoso\x.dat"",Run",
+            @"regsvr32.exe /s C:\Users\Public\x.ocx",
+            @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe C:\Users\Public\x.csproj",
+            @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\InstallUtil.exe /U C:\Users\Public\x.txt",
+            @"msiexec /i C:\Users\Public\x.msi /qn",
+            @"python -u ""C:\Users\Public\x.txt""",
+            @"java -jar C:\Users\Public\x.jar",
+        ];
         (string Rule, (string Key, string Value, string? Data)[] Writes)[] cases =
         [
-            (ServiceProgram, [(Service, "ImagePath", Temp + "x.exe")]),
-            (ServiceProgram, [(Service, "ImagePath", @"%PUBLIC%\x.tmp -k")]),
-            (ServiceProgram, [(Service, "ImagePath", @"C:\ProgramData\x.exe")]),
-            (ServiceProgram, [(Service, "ImagePath", @"C:\Users\u\AppData\Roaming\Contoso\x.exe")]),
-            (ServiceProgram, [(Service, "ImagePath", @"C:\Windows\System32\conhost.exe cmd.exe /c x")]),
-            (ServiceProgram, [(Service, "ImagePath", @"%COMSPEC% /c echo x > \\.\pipe\y")]),
-            (ServiceProgram, [(Service, "ImagePath", "powershell.exe -nop -w hidden -enc VwByAGkAdABlAC0ASABvAHMAdAA=")]),
+            .. services.Select(static path => (ServiceProgram, new (string, string, string?)[] { (Service, "ImagePath", path) })),
             (ServiceLibrary, [(TermService, "ServiceDll", @"C:\Windows\System32\..\Temp\x.dll")]),
             (ServiceLibrary, [(TermService, "ServiceDll", @"C:\Users\Public\System32\x.dll")]),
 
@@ -3379,11 +3437,15 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             (WindowsToolRedirect, [(Ifeo + "utilman.exe", "Debugger", null)]),
             (WindowsToolRedirect, [(Ifeo + "MsMpEng.exe", "Debugger", "ntsd -d")]),
             (DebuggerRedirect, [(Ifeo + "contoso-agent.exe", "Debugger", "svchost.exe")]),
+            (DebuggerRedirect, [(Ifeo + "contoso-agent.exe", "Debugger", @"msbuild.exe C:\Users\Public\x.xml")]),
             (DebuggerRedirect, [(WindowsNt + @"SilentProcessExit\notepad.exe", "MonitorProcess", Temp + "x.exe")]),
             (LibraryRedirect, [(@"HKCU\Software\Classes\WOW6432Node" + Class + "InprocServer32", "", Temp + "x.dll")]),
             (LibraryRedirect, [(@"HKCU\Software\Classes" + Class + "InprocServer32", "", @"C:\Windows\System32\scrobj.dll")]),
+            (LibraryRedirect, [(@"HKCU\Software\Classes" + Class + "InprocServer32", "", @"C:\Users\u\AppData\Roaming\x.dat")]),
             (LibraryRedirect, [(@"HKCU\Software\Classes" + Class + "LocalServer32", "", "powershell.exe -w hidden -c x")]),
+            (LibraryRedirect, [(@"HKCU\Software\Classes" + Class + "LocalServer32", "", $@"""{Temp}x.tmp"" -Embedding")]),
             (LibraryRedirect, [(WindowsNt + "Windows", "AppInit_DLLs", Temp + "x.dll")]),
+            (LibraryRedirect, [(WindowsNt + "Windows", "AppInit_DLLs", @"C:\PROGRA~1\a.dll,C:\ProgramData\x.dat")]),
             ("SV.Chain.Persist.OutlookFolderPage", [(@"HKCU\Software\Microsoft\Office\16.0\Outlook\WebView\Calendar", "URL", "https://x.example/a.html")]),
             ("SV.Creds.Secrets.WdigestPlaintext", [(@"HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest", "UseLogonCredential", On)]),
             ("SV.PrivEsc.Uac.AlwaysInstallElevated", [(@"HKLM\" + InstallerPolicy, "AlwaysInstallElevated", On), (@"HKCU\" + InstallerPolicy, "AlwaysInstallElevated", On)]),
@@ -3409,11 +3471,22 @@ public sealed class DetectionV4IntegrationTests : IDisposable
         Assert.Contains("SV.Chain.Persist.ScriptedLibrary", scripted.RuleIds);
         Assert.True(scripted.Score < JuliusScoringEngine.SafeThreshold, $"score {scripted.Score}");
 
-        // Starting the service right away makes it worse.
-        using GuestSession started = Run(Setup, [(Service, "ImagePath", Temp + "x.exe")], isSigned: true);
-        started.Api(Pid, "Service", "StartServiceW", "service=Updater");
-        started.Flush();
-        Assert.Contains("SV.Chain.PrivEsc.ServiceBinPathAndStart", started.StrongFindingIds);
+        // Starting the service right away makes it worse. Programs that install a service leave its registry key to Windows.
+        foreach (string path in services)
+        {
+            using GuestSession started = Run(Setup, [(Service, "ImagePath", path)], isSigned: true);
+            started.Api(Pid, "Service", "StartServiceW", "service=Updater");
+            started.Flush();
+            Assert.True(started.StrongFindingIds.Contains(ServiceStart), $"{path}: {string.Join(", ", started.RuleIds)}");
+            Assert.True(started.Score < JuliusScoringEngine.SuspiciousThreshold, $"{path}: score {started.Score}");
+        }
+
+        // A shared service has its library directly in the Windows folder, not in a copy of it or behind another file.
+        foreach (string library in (string[])[@"D:\Windows\System32\x.dll", @"C:\Windows\System32\x.txt:x.dll"])
+        {
+            using GuestSession shared = Run(Setup, [(TermService, "ServiceDll", library)], isSigned: false);
+            Assert.True(shared.RuleIds.Contains("SV.Persist.Service.ServiceDllHijack"), library);
+        }
 
         GuestSession Run(string writer, (string Key, string Value, string? Data)[] writes, bool isSigned)
         {
