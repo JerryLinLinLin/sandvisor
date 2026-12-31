@@ -522,7 +522,7 @@ public sealed partial class KernelTelemetryCollector
                     chars = chars[..terminator];
                 }
 
-                return TruncatePreview(new string(chars));
+                return new string(chars[..Math.Min(chars.Length, MaxRegistryValueChars)]);
             }
 
             case RegTypeMultiSz:
@@ -551,7 +551,7 @@ public sealed partial class KernelTelemetryCollector
                     }
 
                     builder.Append(segment);
-                    if (builder.Length >= MaxRegistryValuePreviewChars || nextNull < 0)
+                    if (builder.Length >= MaxRegistryValueChars || nextNull < 0)
                     {
                         break;
                     }
@@ -559,7 +559,7 @@ public sealed partial class KernelTelemetryCollector
                     start += nextNull + 1;
                 }
 
-                return TruncatePreview(builder.ToString());
+                return builder.ToString(0, Math.Min(builder.Length, MaxRegistryValueChars));
             }
 
             case RegTypeDword when data.Length >= sizeof(uint):
@@ -586,9 +586,9 @@ public sealed partial class KernelTelemetryCollector
 
     private static string TruncatePreview(string value)
     {
-        return value.Length <= MaxRegistryValuePreviewChars
+        return value.Length <= MaxPreviewChars
             ? value
-            : value[..MaxRegistryValuePreviewChars];
+            : value[..MaxPreviewChars];
     }
 
     private static DateTimeOffset ConvertFileTimeTimestamp(long rawTimestamp)

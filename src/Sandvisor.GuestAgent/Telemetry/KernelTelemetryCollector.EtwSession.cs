@@ -2207,17 +2207,12 @@ public sealed partial class KernelTelemetryCollector
                 _ = reader.TryReadUnicodeString(out string keyName);
                 _ = reader.TryReadUnicodeString(out string valueName);
 
-                string? valueData = null;
-                if (reader.TryReadUInt16(out ushort capturedSize)
-                    && capturedSize > 0
-                    && reader.TryReadBytes(capturedSize, out ReadOnlySpan<byte> capturedData))
-                {
-                    valueData = FormatRegistryValueData(valueType, capturedData);
-                }
-
                 string resolvedKey = ResolveRegistryKeyPath(keyObject, keyName);
                 if (!string.IsNullOrEmpty(resolvedKey))
                 {
+                    string? valueData = IsInspectedRegistryValue(NormalizeRegistryPath(resolvedKey), valueName)
+                        ? ReadWrittenRegistryValue(resolvedKey, valueName, valueType, dataSize)
+                        : null;
                     InspectTierARegistryProbe(headerPid, processStartKey, resolvedKey, status, rawTimestamp, eventId: 5, isMutation: true);
                     RecordRegistryEvent(
                         "SetValue",

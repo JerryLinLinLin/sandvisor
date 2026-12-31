@@ -211,7 +211,8 @@ public sealed partial class KernelTelemetryCollector : IDisposable
     private const int MaxBreakawayTrackingEntries = 256;
     private const int MaxSeededPersistenceTargets = 256;
     private const int MaxEarlyBootBreakawayRecords = 256;
-    private const int MaxRegistryValuePreviewChars = 512;
+    private const int MaxPreviewChars = 512;
+    private const int MaxRegistryValueChars = 4096;
     private const long MaxValidFileTimeTicks = 2_650_467_743_999_999_999L;
 
     private static readonly TimeSpan s_exitedParentGracePeriod = TimeSpan.FromSeconds(10);

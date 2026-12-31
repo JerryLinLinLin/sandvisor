@@ -104,13 +104,14 @@ internal static class EtwTestPayloads
         });
 
     // Microsoft-Windows-Kernel-Registry event 5: KeyObject, Status, Type, DataSize, KeyName, ValueName, CapturedDataSize.
-    public static byte[] SetValueKey(string keyPath, string valueName, uint status = 0u) =>
+    public static byte[] SetValueKey(
+        string keyPath, string valueName, uint status = 0u, uint type = 4u, uint sizeBytes = 4u) =>
         Build(writer =>
         {
             writer.Write(0x1000ul);
             writer.Write(status);
-            writer.Write(4u);
-            writer.Write(4u);
+            writer.Write(type);
+            writer.Write(sizeBytes);
             WriteUnicodeZ(writer, keyPath);
             WriteUnicodeZ(writer, valueName);
             writer.Write((ushort)0);

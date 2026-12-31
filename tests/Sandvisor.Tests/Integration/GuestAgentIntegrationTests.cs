@@ -24,6 +24,7 @@ using Sandvisor.GuestAgent;
 using Sandvisor.GuestAgent.Hooks;
 using Sandvisor.GuestAgent.Services;
 using Sandvisor.GuestAgent.WinFsp;
+using Sandvisor.Matcher.OpenRules;
 using Sandvisor.Service.Detection;
 using Sandvisor.Service.Orchestration;
 using Sandvisor.Tests.Helpers;
@@ -2463,6 +2464,129 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
                     .Where(file => file.ProcessStartKey == startKey)
                     .Select(static file => (file.Action, file.Path, file.ProcessName));
         }
+    }
+
+    [Fact]
+    public void WrittenRegistryValuesAreReadBackOnlyWhereARuleLooksAtThem()
+    {
+        const int WriterPid = 900_945;
+        const ulong WriterKey = 0x0001_0000_0000_0240ul;
+        const ushort SetValue = 5;
+        const uint String = 1u;
+        const uint Dword = 4u;
+        const string Command = @"wscript.exe //B C:\Users\Public\update.vbs";
+        string testRoot = $@"Software\SandvisorTest\RegistryValues_{Guid.NewGuid():N}";
+        string kernelRoot = $@"\REGISTRY\USER\{WindowsIdentity.GetCurrent().User!.Value}\{testRoot}";
+        const string RunKey = @"Microsoft\Windows\CurrentVersion\Run";
+        const string WinlogonKey = @"Microsoft\Windows NT\CurrentVersion\Winlogon";
+
+        using var collector = new KernelTelemetryCollector(enableEtwSession: false);
+        collector.SetTelemetryEnabled(true);
+        collector.RegisterTrackedRootProcess(WriterPid, @"C:\Tools\writer.exe", "writer.exe");
+        collector.RecordProcessStart(
+            WriterPid, parentProcessId: 0, @"C:\Tools\writer.exe", commandLine: null, processStartKey: WriterKey);
+        try
+        {
+            using (RegistryKey run = Registry.CurrentUser.CreateSubKey($@"{testRoot}\{RunKey}", writable: true))
+            using (RegistryKey winlogon = Registry.CurrentUser.CreateSubKey($@"{testRoot}\{WinlogonKey}", writable: true))
+            {
+                run.SetValue("Updater", Command, RegistryValueKind.String);
+                run.SetValue("Flag", 1, RegistryValueKind.DWord);
+                winlogon.SetValue("DefaultPassword", "example", RegistryValueKind.String);
+            }
+
+            uint commandBytes = (uint)((Command.Length + 1) * sizeof(char));
+            Report(RunKey, "Updater", String, commandBytes);
+            Report(RunKey, "Flag", Dword, sizeof(uint));
+
+            // Written again with other content since then, gone, and of no interest to any rule.
+            Report(RunKey, "Updater", String, commandBytes - sizeof(char));
+            Report(RunKey, "Flag", String, sizeof(uint));
+            Report(RunKey, "Removed", String, commandBytes);
+            Report(WinlogonKey, "DefaultPassword", String, 16u);
+
+            Assert.Equal(
+                [("Updater", Command), ("Flag", "0x00000001 (1)"), ("Updater", null), ("Flag", null), ("Removed", null), ("DefaultPassword", null)],
+                collector.DrainOrGetSince(0).Registry.Select(static written => (written.ValueName, written.ValueData)));
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testRoot, throwOnMissingSubKey: false);
+        }
+
+        void Report(string key, string valueName, uint type, uint sizeBytes) =>
+            collector.HandleKernelRegistryEvent(
+                SetValue,
+                WriterPid,
+                WriterKey,
+                pointerSize: 8,
+                EtwTestPayloads.SetValueKey($@"{kernelRoot}\{key}", valueName, type: type, sizeBytes: sizeBytes),
+                DateTimeOffset.UtcNow.ToFileTime());
+    }
+
+    [Fact]
+    public void EveryRegistryValueThatARuleLooksIntoIsReadBack()
+    {
+        int looks = 0;
+        List<string> notReadBack = [];
+        foreach (RulePackDescriptor pack in BuiltInRulePackRegistry.AllDescriptors)
+        {
+            using Stream stream = typeof(BuiltInRulePackRegistry).Assembly.GetManifestResourceStream(pack.ResourceName)!;
+            using JsonDocument document = JsonDocument.Parse(stream);
+            foreach (JsonElement rule in document.RootElement.GetProperty("rules").EnumerateArray())
+            {
+                foreach (JsonElement step in Objects(rule).Where(static o =>
+                    o.TryGetProperty("event", out JsonElement name) && Literals(name).Contains("registry.set")))
+                {
+                    if (!Conditions(step, "data").Any())
+                    {
+                        continue;
+                    }
+
+                    string[] keys = [.. Conditions(step, "key")];
+                    string[] valueNames = [.. Conditions(step, "value").DefaultIfEmpty("AnyName")];
+                    Assert.NotEmpty(keys);
+                    if (Array.Exists(keys, static key => key.StartsWith("HK", StringComparison.Ordinal)))
+                    {
+                        // The other parts only narrow down the key that is written in full.
+                        keys = Array.FindAll(keys, static key => key.StartsWith("HK", StringComparison.Ordinal));
+                    }
+
+                    foreach (string key in keys)
+                    {
+                        looks++;
+                        notReadBack.AddRange(valueNames
+                            .Where(valueName => !KernelTelemetryCollector.IsInspectedRegistryValue(key, valueName))
+                            .Select(valueName => $"{rule.GetProperty("id").GetString()}: {key} -> {valueName}"));
+                    }
+                }
+            }
+        }
+
+        Assert.Empty(notReadBack);
+        Assert.True(looks > 40, $"Only {looks} looks into registry values were found in the rules.");
+
+        static IEnumerable<JsonElement> Objects(JsonElement element) =>
+            element.ValueKind switch
+            {
+                JsonValueKind.Object => element.EnumerateObject().SelectMany(static p => Objects(p.Value)).Prepend(element),
+                JsonValueKind.Array => element.EnumerateArray().SelectMany(Objects),
+                _ => [],
+            };
+
+        // A condition is written as "field|operator": value or as { "field": ..., "op": ..., "value": ... }.
+        static IEnumerable<string> Conditions(JsonElement step, string field) =>
+            Objects(step).SelectMany(o => o.TryGetProperty("field", out JsonElement name)
+                ? name.GetString() == field ? Literals(o.TryGetProperty("value", out JsonElement value) ? value : default) : []
+                : o.EnumerateObject().Where(p => p.Name.Split('|')[0] == field).SelectMany(static p => Literals(p.Value)));
+
+        static IEnumerable<string> Literals(JsonElement element) =>
+            element.ValueKind switch
+            {
+                JsonValueKind.String => [element.GetString()!],
+                JsonValueKind.Array => element.EnumerateArray().SelectMany(Literals),
+                _ => [],
+            };
     }
 
     [Fact]
