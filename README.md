@@ -64,7 +64,7 @@
         <img src="docs/images/feature-behavior-monitor-light.png" alt="Sandvisor Live Analysis page showing the safety score, behavior profile, score timeline, and MITRE ATT&amp;CK techniques of a running sandbox">
       </picture>
       <p><strong>Real-Time Threat Detection &amp; Behavior Monitoring</strong></p>
-      <p>Watch what untrusted software does as it runs. Built-in detection rules map its behavior to MITRE ATT&amp;CK and keep a live safety score and verdict. Everything stays offline unless you connect your own AI models. For each finding, you can look up the related processes, file changes, registry edits, and network connections in searchable tables or a relationship graph. Optional deep API tracing adds decrypted content and programs found in memory. After shutdown, read the analysis report, review disk changes, and safely extract generated artifacts back to your PC.</p>
+      <p>Watch what untrusted software does as it runs. Built-in detection rules map its behavior to MITRE ATT&amp;CK and keep a live safety score and verdict. For each finding, you can look up the related processes, file changes, registry edits, and network connections in searchable tables or a relationship graph. Optional deep API tracing adds decrypted content and programs found in memory. After shutdown, read the analysis report, review disk changes, and safely extract generated artifacts back to your PC.</p>
     </td>
   </tr>
   <tr>
@@ -92,41 +92,22 @@
 | Feature | Sandvisor | Windows Sandbox | Sandboxie-Plus | Full VM (Hyper-V / VMware) |
 | :--- | :---: | :---: | :---: | :---: |
 | Hardware-level isolation & security | ✅ | ✅ | ❌ | ✅ |
-| Full Windows OS & kernel-mode drivers | ✅ | ⚠️¹ | ❌ | ✅ |
-| Works on Windows 11 Home | ✅ | ❌ | ✅ | ⚠️² |
-| Launches in seconds | ✅ | ⚠️³ | ✅ | ❌ |
-| Auto-clean ephemeral & persistent modes | ✅ | ⚠️⁴ | ✅ | ⚠️⁵ |
+| Full Windows OS & kernel-mode drivers | ✅ | ⚠️[^1] | ❌ | ✅ |
+| Works on Windows 11 Home | ✅ | ❌ | ✅ | ⚠️[^2] |
+| Launches in seconds | ✅ | ⚠️[^3] | ✅ | ❌ |
+| Auto-clean ephemeral & persistent modes | ✅ | ⚠️[^4] | ✅ | ⚠️[^5] |
 | One-click right-click & drag-and-drop launch | ✅ | ❌ | ✅ | ❌ |
-| Native desktop windows with isolation borders | ✅ | ❌ | ✅ | ⚠️⁶ |
-| Isolated GPU acceleration & multi-GPU selection | ✅ | ⚠️⁷ | ❌ | ⚠️⁸ |
+| Native desktop windows with isolation borders | ✅ | ❌ | ✅ | ⚠️[^6] |
+| Isolated GPU acceleration & multi-GPU selection | ✅ | ⚠️[^7] | ❌ | ⚠️[^8] |
 | Real-time behavior monitoring, threat detection & safety score | ✅ | ❌ | ❌ | ❌ |
-| Post-shutdown disk change review & safe artifact extraction | ✅ | ❌ | ⚠️⁹ | ❌ |
-| Offline / Internet-only / Bridge / Custom networks | ✅ | ⚠️¹⁰ | ⚠️¹¹ | ✅ |
-| Host VPN adapter routing & automatic kill switch | ✅ | ❌ | ⚠️¹² | ❌ |
-| Per-sandbox shared folders, clipboard & live controls | ✅ | ⚠️¹³ | ⚠️¹⁴ | ⚠️¹⁵ |
-| Reusable software templates & shared base OS | ✅ | ❌ | ❌ | ⚠️¹⁶ |
+| Post-shutdown disk change review & safe artifact extraction | ✅ | ❌ | ⚠️[^9] | ❌ |
+| Offline / Internet-only / Bridge / Custom networks | ✅ | ⚠️[^10] | ⚠️[^11] | ✅ |
+| Host VPN adapter routing & automatic kill switch | ✅ | ❌ | ⚠️[^12] | ❌ |
+| Per-sandbox shared folders, clipboard & live controls | ✅ | ⚠️[^13] | ⚠️[^14] | ⚠️[^15] |
+| Reusable software templates & shared base OS | ✅ | ❌ | ❌ | ⚠️[^16] |
 | Built-in Software Store & one-click template app updates | ✅ | ❌ | ❌ | ❌ |
 | Disk snapshots & hibernation saved states | ✅ | ❌ | ❌ | ✅ |
-| Scriptable CLI, headless runs & AI GUI automation | ✅ | ❌ | ⚠️¹⁷ | ⚠️¹⁸ |
-
-¹ Windows Sandbox runs a stripped-down Windows image missing Microsoft Store and optional system components, and discards all installed drivers and OS changes once closed.<br>
-² Hyper-V requires Windows 11 Pro or higher, while third-party hypervisors such as VMware run on Home.<br>
-³ Windows Sandbox starts fresh each time, typically taking 5 to 15 seconds.<br>
-⁴ Windows Sandbox only supports disposable sessions and discards all changes on close, with no persistent workspace mode.<br>
-⁵ Full VMs keep state persistently by default; disposable auto-clean runs require creating and restoring snapshots manually.<br>
-⁶ Full VMs open in a separate desktop window by default; individual app windows require extra guest tools and manual setup, without color-coded isolation borders.<br>
-⁷ Windows Sandbox provides only a single default virtual graphics switch, without per-sandbox toggles or multi-GPU selection.<br>
-⁸ Full VMs typically rely on emulated 3D graphics by default, while using your PC's dedicated GPU requires complex manual setup.<br>
-⁹ Sandboxie-Plus lets you browse its sandbox folder and recover user files, without full-system disk change verification.<br>
-¹⁰ Windows Sandbox only toggles networking on or off, without isolating your PC and local network while online.<br>
-¹¹ Sandboxie-Plus filters connections with rules on your PC's existing network, without an isolated virtual network.<br>
-¹² Sandboxie-Plus binds individual apps to a network adapter, which can be bypassed and lacks a system-wide disconnect kill switch.<br>
-¹³ Windows Sandbox runs a single disposable session with basic clipboard on/off only (no one-way mode); runtime toggles (Windows 11 24H2+) cover only folder sharing and basic devices, with no live network, VPN, or monitoring controls.<br>
-¹⁴ Sandboxie-Plus controls folder and clipboard access through rules on your host OS, without full peripheral and environment isolation.<br>
-¹⁵ Full VMs support shared folders and clipboard, while changing network isolation, VPN routing, or device access typically requires manual reconfiguration or a restart.<br>
-¹⁶ Full VMs support reusable templates, though base OS images must be prepared and maintained manually.<br>
-¹⁷ Sandboxie-Plus provides basic command-line launch flags without headless VM execution, structured JSON output, or built-in GUI automation.<br>
-¹⁸ Full VMs expose VM lifecycle commands, while headless execution, file transfer, and GUI or AI automation require third-party guest tooling and manual setup.
+| Scriptable CLI, headless runs & AI GUI automation | ✅ | ❌ | ⚠️[^17] | ⚠️[^18] |
 
 ## System Requirements
 
@@ -137,6 +118,10 @@
 | Memory | 8 GB RAM minimum (16 GB or more recommended) |
 | Storage | SSD with at least 20 GB of free space |
 | Windows 11 ISO | Official Windows 11 multi-edition ISO containing Pro, Enterprise, or Education (x64) for one-time initial setup, including on Windows 11 Home PCs (Home editions inside the ISO omit desktop window streaming components) |
+
+## User Guide
+
+The [User Guide](https://github.com/JerryLinLinLin/sandvisor/wiki) shows how to install Sandvisor and use each feature.
 
 ## CLI & AI Agent Skills
 
@@ -191,3 +176,22 @@ Copyright © 2026 Hai Lin. Sandvisor is licensed under the [Apache License 2.0](
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=JerryLinLinLin/sandvisor&type=Date)](https://star-history.com/#JerryLinLinLin/sandvisor&Date)
+
+[^1]: Windows Sandbox runs a stripped-down Windows image missing Microsoft Store and optional system components, and discards all installed drivers and OS changes once closed.
+[^2]: Hyper-V requires Windows 11 Pro or higher, while third-party hypervisors such as VMware run on Home.
+[^3]: Windows Sandbox starts fresh each time, typically taking 5 to 15 seconds.
+[^4]: Windows Sandbox only supports disposable sessions and discards all changes on close, with no persistent workspace mode.
+[^5]: Full VMs keep state persistently by default; disposable auto-clean runs require creating and restoring snapshots manually.
+[^6]: Full VMs open in a separate desktop window by default; individual app windows require extra guest tools and manual setup, without color-coded isolation borders.
+[^7]: Windows Sandbox provides only a single default virtual graphics switch, without per-sandbox toggles or multi-GPU selection.
+[^8]: Full VMs typically rely on emulated 3D graphics by default, while using your PC's dedicated GPU requires complex manual setup.
+[^9]: Sandboxie-Plus lets you browse its sandbox folder and recover user files, without full-system disk change verification.
+[^10]: Windows Sandbox only toggles networking on or off, without isolating your PC and local network while online.
+[^11]: Sandboxie-Plus filters connections with rules on your PC's existing network, without an isolated virtual network.
+[^12]: Sandboxie-Plus binds individual apps to a network adapter, which can be bypassed and lacks a system-wide disconnect kill switch.
+[^13]: Windows Sandbox runs a single disposable session with basic clipboard on/off only (no one-way mode); runtime toggles (Windows 11 24H2+) cover only folder sharing and basic devices, with no live network, VPN, or monitoring controls.
+[^14]: Sandboxie-Plus controls folder and clipboard access through rules on your host OS, without full peripheral and environment isolation.
+[^15]: Full VMs support shared folders and clipboard, while changing network isolation, VPN routing, or device access typically requires manual reconfiguration or a restart.
+[^16]: Full VMs support reusable templates, though base OS images must be prepared and maintained manually.
+[^17]: Sandboxie-Plus provides basic command-line launch flags without headless VM execution, structured JSON output, or built-in GUI automation.
+[^18]: Full VMs expose VM lifecycle commands, while headless execution, file transfer, and GUI or AI automation require third-party guest tooling and manual setup.
