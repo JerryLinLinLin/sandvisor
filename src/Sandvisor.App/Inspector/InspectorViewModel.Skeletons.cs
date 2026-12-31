@@ -6,8 +6,6 @@ public sealed partial class InspectorViewModel
     private DelayedSkeletonGate _summarySkeletonGate = null!;
     private DelayedSkeletonGate _analysisSkeletonGate = null!;
     private DelayedSkeletonGate _reportSkeletonGate = null!;
-    private DelayedSkeletonGate _timelineFullSkeletonGate = null!;
-    private DelayedSkeletonGate _timelineEventsSkeletonGate = null!;
     private DelayedSkeletonGate _tableSkeletonGate = null!;
     private DelayedSkeletonGate _drawerEvidenceSkeletonGate = null!;
 
@@ -17,8 +15,6 @@ public sealed partial class InspectorViewModel
         _summarySkeletonGate = new DelayedSkeletonGate(NotifySummarySkeletonChanged);
         _analysisSkeletonGate = new DelayedSkeletonGate(NotifyAnalysisSkeletonChanged);
         _reportSkeletonGate = new DelayedSkeletonGate(NotifyReportSkeletonChanged);
-        _timelineFullSkeletonGate = new DelayedSkeletonGate(NotifyTimelineSkeletonChanged);
-        _timelineEventsSkeletonGate = new DelayedSkeletonGate(NotifyTimelineSkeletonChanged);
         _tableSkeletonGate = new DelayedSkeletonGate(NotifyTableSkeletonChanged);
         _drawerEvidenceSkeletonGate = new DelayedSkeletonGate(NotifyDrawerEvidenceSkeletonChanged);
     }
@@ -31,8 +27,6 @@ public sealed partial class InspectorViewModel
             _summarySkeletonGate,
             _analysisSkeletonGate,
             _reportSkeletonGate,
-            _timelineFullSkeletonGate,
-            _timelineEventsSkeletonGate,
             _tableSkeletonGate,
             _drawerEvidenceSkeletonGate,
         ];
@@ -50,8 +44,6 @@ public sealed partial class InspectorViewModel
         _summarySkeletonGate.Reset();
         _analysisSkeletonGate.Reset();
         _reportSkeletonGate.Reset();
-        _timelineFullSkeletonGate.Reset();
-        _timelineEventsSkeletonGate.Reset();
         _tableSkeletonGate.Reset();
         _drawerEvidenceSkeletonGate.Reset();
     }
@@ -61,8 +53,6 @@ public sealed partial class InspectorViewModel
         _summarySkeletonGate.Reset();
         _analysisSkeletonGate.Reset();
         _reportSkeletonGate.Reset();
-        _timelineFullSkeletonGate.Reset();
-        _timelineEventsSkeletonGate.Reset();
         _tableSkeletonGate.Reset();
         _drawerEvidenceSkeletonGate.Reset();
     }
@@ -73,8 +63,6 @@ public sealed partial class InspectorViewModel
         _summarySkeletonGate.Dispose();
         _analysisSkeletonGate.Dispose();
         _reportSkeletonGate.Dispose();
-        _timelineFullSkeletonGate.Dispose();
-        _timelineEventsSkeletonGate.Dispose();
         _tableSkeletonGate.Dispose();
         _drawerEvidenceSkeletonGate.Dispose();
     }
@@ -111,23 +99,7 @@ public sealed partial class InspectorViewModel
     public bool ShowReportSkeleton => HasSelectedSandbox
         && (_summarySkeletonGate.IsSkeletonVisible || _reportSkeletonGate.IsSkeletonVisible);
 
-    // ---------- Timeline ----------
-
-    public bool IsTimelineFullPending => IsSummaryPending || _timelineFullSkeletonGate.IsPending;
-
-    public bool ShowTimelineFullSkeleton => _summarySkeletonGate.IsSkeletonVisible || _timelineFullSkeletonGate.IsSkeletonVisible;
-
-    public bool ShowTimelineWorkspace => !ShowTimelineFullSkeleton;
-
-    public bool IsTimelineEventsPending => IsTimelineFullPending || _timelineEventsSkeletonGate.IsPending;
-
-    public bool ShowTimelineEventsSkeleton => !ShowTimelineFullSkeleton && _timelineEventsSkeletonGate.IsSkeletonVisible;
-
-    public bool ShowTimelineEventsList => HasTimelineEvents && !ShowTimelineFullSkeleton && !ShowTimelineEventsSkeleton;
-
-    public bool ShowTimelineEmptyState => HasNoTimelineEvents && !IsTimelineEventsPending;
-
-    // ---------- Artifacts & Events 6 Tables ----------
+    // ---------- Artifacts & Promoted Telemetry Tables ----------
 
     public bool IsActiveTablePending => IsSummaryPending || _tableSkeletonGate.IsPending;
 
@@ -157,9 +129,9 @@ public sealed partial class InspectorViewModel
 
     public bool ShowNoPagedApiEvents => HasNoPagedApiEvents && !IsActiveTablePending;
 
-    public bool ShowPagedSignalsList => HasPagedSignals && !ShowActiveTableSkeleton;
+    public bool ShowPagedSignalsList => HasDetectionListRows && !ShowActiveTableSkeleton;
 
-    public bool ShowNoPagedSignals => HasNoPagedSignals && !IsActiveTablePending;
+    public bool ShowNoPagedSignals => HasNoDetectionListRows && !IsActiveTablePending;
 
     // ---------- Detail Drawer Raw Records ----------
 
@@ -186,7 +158,6 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(ShowGraphEmptyState));
         NotifyAnalysisSkeletonChanged();
         NotifyReportSkeletonChanged();
-        NotifyTimelineSkeletonChanged();
         NotifyTableSkeletonChanged();
     }
 
@@ -205,17 +176,6 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(ShowReportReady));
         OnPropertyChanged(nameof(ShowReportWaitingInterim));
         OnPropertyChanged(nameof(ShowReportWaitingPersistent));
-    }
-
-    private void NotifyTimelineSkeletonChanged()
-    {
-        OnPropertyChanged(nameof(IsTimelineFullPending));
-        OnPropertyChanged(nameof(ShowTimelineFullSkeleton));
-        OnPropertyChanged(nameof(ShowTimelineWorkspace));
-        OnPropertyChanged(nameof(IsTimelineEventsPending));
-        OnPropertyChanged(nameof(ShowTimelineEventsSkeleton));
-        OnPropertyChanged(nameof(ShowTimelineEventsList));
-        OnPropertyChanged(nameof(ShowTimelineEmptyState));
     }
 
     private void NotifyTableSkeletonChanged()

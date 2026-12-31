@@ -66,6 +66,7 @@ internal static class HookAbiConstants
     public const ushort EventFlagMemoryPayloadExtracted = 0x0100;
     public const ushort EventFlagRateLimited = 0x0200;
     public const ushort EventFlagTlvPayload = 0x0400;
+    public const ushort EventFlagHwbpContext = 0x0800;
 }
 
 internal enum SvHookProfileTier : uint

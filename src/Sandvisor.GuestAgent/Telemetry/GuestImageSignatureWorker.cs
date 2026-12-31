@@ -381,7 +381,11 @@ internal sealed class GuestImageSignatureWorker : IDisposable
             ObservedAtUtc: DateTimeOffset.UtcNow,
             ImageKind: item.ImageKind,
             StaticStructuralAnomalies: staticHints.StructuralAnomalies,
-            StaticCapabilityBits: staticHints.CapabilityBits);
+            StaticCapabilityBits: staticHints.CapabilityBits,
+            ArchitectureCode: staticHints.ArchitectureCode,
+            MaxEntropyCenti: staticHints.MaxEntropyCenti,
+            ImportCount: staticHints.ImportCount,
+            StaticMetricsFlags: staticHints.StaticMetricsFlags);
 
         bool enqueued = false;
         lock (_queueLock)

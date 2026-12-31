@@ -4574,6 +4574,9 @@
       "event": "wmi.subscription",
       "where": {
         "wmiClass|contains": "__EventFilter"
+      },
+      "except": {
+        "tag": "wmi_inbox_scm_eventlog"
       }
     },
     {
@@ -4679,6 +4682,9 @@
       "event": "wmi.subscription",
       "where": {
         "wmiClass|contains": "FilterToConsumerBinding"
+      },
+      "except": {
+        "tag": "wmi_inbox_scm_eventlog"
       }
     },
     {

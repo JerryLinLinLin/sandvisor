@@ -50,7 +50,7 @@
                  PlaceholderText="{Binding InspectorSearchPlaceholder, Source={x:Static loc:Loc.Instance}}"
                  Text="{Binding ArtifactSearchText}" />
         <Button x:Name="ArtifactFilterButton"
-                Classes="BtnSecondary"
+                Classes="BtnSecondary InspectorToolbarBtn"
                 Command="{Binding OpenGlobalFilterDialogCommand}">
           <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
             <controls:SvgIcon Kind="Filter" IconSize="13.5" VerticalAlignment="Center" />
@@ -76,7 +76,7 @@
 
       <Button x:Name="ExportAllArtifactsButton"
               Grid.Column="1"
-              Classes="BtnPrimary"
+              Classes="BtnPrimary InspectorToolbarBtn"
               VerticalAlignment="Center"
               IsEnabled="{Binding CanExtractAllArtifacts}"
               Command="{Binding ExtractAllArtifactsCommand}"

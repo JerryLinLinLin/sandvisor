@@ -38,6 +38,8 @@ public sealed partial class InspectorViewModel
 
     public BulkObservableCollection<InspectorReportFindingRow> FilteredReportFindings { get; } = [];
 
+    public ObservableCollection<InspectorReportPackTabItem> ReportRulePackTabs { get; } = [];
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowReportWaitingPersistent))]
     [NotifyPropertyChangedFor(nameof(ShowReportWaitingInterim))]
@@ -55,12 +57,17 @@ public sealed partial class InspectorViewModel
     public partial AiModelOptionItem? SelectedReportAnalysisModel { get; set; }
 
     [ObservableProperty]
+    public partial string SelectedReportRulePackId { get; set; } = "all";
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsReportRuleFilterAll))]
     [NotifyPropertyChangedFor(nameof(IsReportRuleFilterSpecific))]
     [NotifyPropertyChangedFor(nameof(IsReportRuleFilterApiHook))]
     [NotifyPropertyChangedFor(nameof(IsReportRuleFilterGeneric))]
     [NotifyPropertyChangedFor(nameof(IsReportRuleFilterCustom))]
     public partial ReportRuleLayerFilter SelectedReportRuleFilter { get; set; }
+
+    public bool HasReportRulePackTabs => ReportRulePackTabs.Count > 1;
 
     public bool IsReportRuleFilterAll => SelectedReportRuleFilter == ReportRuleLayerFilter.All;
 
@@ -262,15 +269,67 @@ public sealed partial class InspectorViewModel
         ReportAnalysisModelChanged?.Invoke(value.ProfileId);
     }
 
+    partial void OnSelectedReportRulePackIdChanged(string value)
+    {
+        for (int i = 0; i < ReportRulePackTabs.Count; i++)
+        {
+            ReportRulePackTabs[i].IsActive = string.Equals(ReportRulePackTabs[i].PackId, value, StringComparison.OrdinalIgnoreCase);
+        }
+
+        ApplyReportRuleFilter();
+    }
+
     partial void OnSelectedReportRuleFilterChanged(ReportRuleLayerFilter value)
     {
-        ApplyReportRuleFilter();
+        string mappedPack = value switch
+        {
+            ReportRuleLayerFilter.Specific => "kill-chains",
+            ReportRuleLayerFilter.ApiHook => "api-hooks",
+            ReportRuleLayerFilter.Generic => "windows-baseline",
+            ReportRuleLayerFilter.Custom => "custom",
+            _ => "all",
+        };
+        if (!string.Equals(SelectedReportRulePackId, mappedPack, StringComparison.OrdinalIgnoreCase))
+        {
+            SelectedReportRulePackId = mappedPack;
+        }
+        else
+        {
+            ApplyReportRuleFilter();
+        }
+    }
+
+    [RelayCommand]
+    private void SelectReportRulePack(string? packId)
+    {
+        SelectedReportRulePackId = string.IsNullOrWhiteSpace(packId) ? "all" : packId.Trim().ToLowerInvariant();
     }
 
     [RelayCommand]
     private void SetReportRuleFilter(string? filterName)
     {
-        if (Enum.TryParse(filterName, ignoreCase: true, out ReportRuleLayerFilter parsed))
+        if (string.IsNullOrWhiteSpace(filterName))
+        {
+            SelectedReportRulePackId = "all";
+            return;
+        }
+
+        string trimmed = filterName.Trim();
+        if (string.Equals(trimmed, "All", StringComparison.OrdinalIgnoreCase))
+        {
+            SelectedReportRulePackId = "all";
+            SelectedReportRuleFilter = ReportRuleLayerFilter.All;
+            return;
+        }
+
+        if (trimmed.Contains('-', StringComparison.Ordinal)
+            || string.Equals(trimmed, "custom", StringComparison.OrdinalIgnoreCase))
+        {
+            SelectedReportRulePackId = trimmed.ToLowerInvariant();
+            return;
+        }
+
+        if (Enum.TryParse(trimmed, ignoreCase: true, out ReportRuleLayerFilter parsed))
         {
             SelectedReportRuleFilter = parsed;
         }
@@ -649,22 +708,65 @@ public sealed partial class InspectorViewModel
         {
             _allReportFindings.Add(new InspectorReportFindingRow(ordered[i]));
         }
+
+        RebuildReportRulePackTabs();
+    }
+
+    private void RebuildReportRulePackTabs()
+    {
+        HashSet<string> activePacks = new(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < _allReportFindings.Count; i++)
+        {
+            activePacks.Add(_allReportFindings[i].PackId);
+        }
+
+        if (!string.Equals(SelectedReportRulePackId, "all", StringComparison.OrdinalIgnoreCase)
+            && !activePacks.Contains(SelectedReportRulePackId))
+        {
+            SelectedReportRulePackId = "all";
+        }
+
+        ReportRulePackTabs.Clear();
+        if (activePacks.Count == 0)
+        {
+            OnPropertyChanged(nameof(HasReportRulePackTabs));
+            return;
+        }
+
+        ReportRulePackTabs.Add(new InspectorReportPackTabItem(
+            packId: "all",
+            shortLabelFactory: static () => Loc.Instance.InspectorFilterAll,
+            tooltipFactory: static () => Loc.Instance.InspectorFilterAll,
+            isActive: string.Equals(SelectedReportRulePackId, "all", StringComparison.OrdinalIgnoreCase)));
+
+        for (int i = 0; i < CanonicalRulePackOrder.Length; i++)
+        {
+            string packId = CanonicalRulePackOrder[i];
+            if (!activePacks.Contains(packId))
+            {
+                continue;
+            }
+
+            string capturedPackId = packId;
+            ReportRulePackTabs.Add(new InspectorReportPackTabItem(
+                packId: capturedPackId,
+                shortLabelFactory: () => FormatRulePackShortLabel(capturedPackId),
+                tooltipFactory: () => FormatRulePackTooltip(capturedPackId),
+                isActive: string.Equals(SelectedReportRulePackId, capturedPackId, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        OnPropertyChanged(nameof(HasReportRulePackTabs));
     }
 
     private void ApplyReportRuleFilter()
     {
+        string activePack = string.IsNullOrWhiteSpace(SelectedReportRulePackId) ? "all" : SelectedReportRulePackId;
         var filtered = new List<InspectorReportFindingRow>(_allReportFindings.Count);
         for (int i = 0; i < _allReportFindings.Count; i++)
         {
             InspectorReportFindingRow item = _allReportFindings[i];
-            bool match = SelectedReportRuleFilter switch
-            {
-                ReportRuleLayerFilter.Specific => item.Layer == AstaRuleLayer.Specific,
-                ReportRuleLayerFilter.ApiHook => item.Layer == AstaRuleLayer.ApiHook,
-                ReportRuleLayerFilter.Generic => item.Layer == AstaRuleLayer.Generic,
-                ReportRuleLayerFilter.Custom => item.Layer == AstaRuleLayer.Custom,
-                _ => true,
-            };
+            bool match = string.Equals(activePack, "all", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.PackId, activePack, StringComparison.OrdinalIgnoreCase);
 
             if (match)
             {
@@ -692,7 +794,9 @@ public sealed partial class InspectorViewModel
             StopReportCooldownTimer();
             IsGeneratingReport = false;
             ReportCooldownSeconds = 0;
+            SelectedReportRulePackId = "all";
             SelectedReportRuleFilter = ReportRuleLayerFilter.All;
+            ReportRulePackTabs.Clear();
             ReportSummaryParagraphs.Clear();
             ReportSections.Clear();
             ReportRecommendedActions.Clear();
@@ -793,6 +897,11 @@ public sealed partial class InspectorViewModel
             _allReportFindings[i].RefreshLocalizedText();
         }
 
+        for (int i = 0; i < ReportRulePackTabs.Count; i++)
+        {
+            ReportRulePackTabs[i].RefreshLocalizedText();
+        }
+
         NotifyReportPropertiesChanged();
     }
 
@@ -825,6 +934,7 @@ public sealed partial class InspectorViewModel
         OnPropertyChanged(nameof(HasReportRecommendedActions));
         OnPropertyChanged(nameof(HasReportFindings));
         OnPropertyChanged(nameof(HasAnyReportFindings));
+        OnPropertyChanged(nameof(HasReportRulePackTabs));
         OnPropertyChanged(nameof(FilteredReportFindingsCountText));
     }
 

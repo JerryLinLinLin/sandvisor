@@ -128,6 +128,15 @@ internal static unsafe partial class HookNative
         public int BasePriority;
     }
 
+    [StructLayout(LayoutKind.Explicit, Size = 56)]
+    internal struct PublicObjectBasicInformation
+    {
+        [FieldOffset(0)] public uint Attributes;
+        [FieldOffset(4)] public uint GrantedAccess;
+        [FieldOffset(8)] public uint HandleCount;
+        [FieldOffset(12)] public uint PointerCount;
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     internal struct ProcessTelemetryIdInformation
     {
@@ -187,17 +196,24 @@ internal static unsafe partial class HookNative
     internal const uint Synchronize = 0x00100000u;
 
     internal const uint ProcessAllAccess = 0x001FFFFFu;
+    internal const uint ProcessCreateThread = 0x0002u;
     internal const uint ProcessVmRead = 0x0010u;
+    internal const uint ProcessVmWrite = 0x0020u;
     internal const uint ProcessDupHandle = 0x0040u;
+    internal const uint ProcessSetInformation = 0x0200u;
     internal const uint ProcessQueryLimitedInformation = 0x1000u;
     internal const uint ThreadAllAccess = 0x001FFFFFu;
+    internal const uint ThreadSuspendResume = 0x0002u;
+    internal const uint ThreadSetContext = 0x0010u;
     internal const uint ThreadQueryLimitedInformation = 0x0800u;
 
     internal const uint DuplicateCloseSource = 0x00000001u;
+    internal const uint DuplicateSameAccess = 0x00000002u;
 
     internal const uint TokenQuery = 0x0008u;
     internal const int TokenIsAppContainerClass = 29;
 
+    internal const int ObjectBasicInformationClass = 0;
     internal const int ProcessBasicInformationClass = 0;
     internal const int ProcessDynamicCodePolicy = 2;
     internal const int ProcessSignaturePolicy = 8;
@@ -205,6 +221,7 @@ internal static unsafe partial class HookNative
     internal const int ProcessProtectionInformationClass = 61;
     internal const int ProcessTelemetryIdInformationClass = 64;
     internal const int ThreadBasicInformationClass = 0;
+    internal const int ThreadSuspendCountInformationClass = 35;
 
     internal const nuint CfgCallTargetValid = 0x00000001u;
 
@@ -408,11 +425,30 @@ internal static unsafe partial class HookNative
         ref ObjectAttributes objectAttributes,
         ref ClientId clientId);
 
+    [LibraryImport("ntdll.dll", EntryPoint = "NtQueryObject")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    internal static partial int NtQueryObject(
+        nint handle,
+        int objectInformationClass,
+        void* objectInformation,
+        uint objectInformationLength,
+        out uint returnLength);
+
     [LibraryImport("ntdll.dll", EntryPoint = "NtClose")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     internal static partial int NtClose(nint handle);
 
     // ---------- kernel32.dll ----------
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetProcessTimes", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetProcessTimes(
+        nint processHandle,
+        out long creationTime,
+        out long exitTime,
+        out long kernelTime,
+        out long userTime);
 
     [LibraryImport("kernel32.dll", EntryPoint = "DuplicateHandle", SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]

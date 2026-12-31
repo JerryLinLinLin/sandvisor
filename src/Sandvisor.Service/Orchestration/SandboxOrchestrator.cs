@@ -763,6 +763,15 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     await HandleSaveUserAiPreferencesAsync(requestId, request.SaveUserAiPreferences, caller, isAdmin, cancellationToken).ConfigureAwait(false),
                 "RUNOFFLINEDISKSCAN" =>
                     await _telemetryCoordinator.HandleRunOfflineDiskScanAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
+                "ENDSANDBOXANALYSIS" =>
+                    await _runtimeCoordinator.HandleEndSandboxAnalysisAsync(
+                        requestId,
+                        request.SandboxId,
+                        caller,
+                        _telemetryCoordinator.RunOfflineDiskScanForTeardownSessionAsync,
+                        (reqId, sbxId, c, ct) => _telemetryCoordinator.HandleRunOfflineDiskScanAsync(reqId, sbxId, c, ct),
+                        (reqId, sbxId, c, ct) => _telemetryCoordinator.HandleGetSandboxTelemetrySummaryAsync(reqId, sbxId, c, ct),
+                        cancellationToken).ConfigureAwait(false),
                 "EXTRACTARTIFACTS" =>
                     await _telemetryCoordinator.HandleExtractArtifactsAsync(requestId, request.ExtractArtifacts, caller, cancellationToken).ConfigureAwait(false),
                 "DUMPPROCESSMEMORY" =>
@@ -1793,6 +1802,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             or "COMPACTSANDBOXDISK"
             or "UPDATENETWORKACL"
             or "RUNOFFLINEDISKSCAN"
+            or "ENDSANDBOXANALYSIS"
             or "EXTRACTARTIFACTS"
             or "DUMPPROCESSMEMORY"
             or "EXECCOMMAND"

@@ -945,6 +945,116 @@ internal sealed partial class SandboxRuntimeCoordinator
         }
     }
 
+    public async Task<IpcResponse> HandleEndSandboxAnalysisAsync(
+        string requestId,
+        string? sandboxId,
+        CallerIdentityInfo caller,
+        Func<ActiveSandboxSession, CancellationToken, Task> runPreTeardownOfflineScanAsync,
+        Func<string, string, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> runStoppedOfflineScanFallbackAsync,
+        Func<string, string, CallerIdentityInfo, CancellationToken, Task<IpcResponse>> buildStoppedSummaryResponseAsync,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(runPreTeardownOfflineScanAsync);
+        ArgumentNullException.ThrowIfNull(runStoppedOfflineScanFallbackAsync);
+        ArgumentNullException.ThrowIfNull(buildStoppedSummaryResponseAsync);
+
+        if (string.IsNullOrWhiteSpace(sandboxId))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.MissingPayload"));
+        }
+
+        string trimmedId = sandboxId.Trim();
+        if (!ResourceIdValidator.IsValidId(trimmedId))
+        {
+            return ServiceRequestHelpers.InvalidResourceIdResponse(requestId, trimmedId);
+        }
+
+        bool wasRunning = false;
+        Exception? offlineScanError = null;
+
+        using (IDisposable sandboxLock = await AcquireSandboxLockWithRebootDrainAsync(
+            trimmedId,
+            caller,
+            cancellationToken,
+            canCancelReboot: static session => !session.IsTemplateMaintenance)
+            .ConfigureAwait(false))
+        {
+            if (_runningSessions.TryGetValue(trimmedId, out ActiveSandboxSession? runningSession))
+            {
+                if (!IsAuthorizedForSession(caller, runningSession))
+                {
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                }
+
+                if (runningSession.IsTemplateMaintenance)
+                {
+                    return new IpcResponse(
+                        requestId,
+                        Success: false,
+                        ErrorMessage: SandvisorLocalizer.Get("ServiceErr.SandboxCannotRestartMaintenance"),
+                        ErrorCode: IpcErrorCodes.PreconditionFailed);
+                }
+
+                wasRunning = true;
+                bool skipCustomScan = runningSession.IsForensicHoldActive;
+
+                // Complete terminal teardown even if caller cancels mid-drain so no zombie session remains.
+                CancellationToken teardownToken = runningSession.IsExternalStopRequested
+                    ? CancellationToken.None
+                    : cancellationToken;
+
+                await StopSandboxLockedAsync(
+                    trimmedId,
+                    caller,
+                    teardownToken,
+                    beforeStoppedTelemetryFinalizationAsync: skipCustomScan
+                        ? null
+                        : async (stoppedSession, ct) =>
+                        {
+                            try
+                            {
+                                await runPreTeardownOfflineScanAsync(stoppedSession, ct).ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is not OutOfMemoryException)
+                            {
+                                offlineScanError = ex;
+                                LogShutdownCleanupError(_logger, stoppedSession.SandboxId, ex);
+                            }
+                        }).ConfigureAwait(false);
+            }
+            else
+            {
+                SandboxProfile? persisted = await _configStore.GetSandboxAsync(trimmedId, cancellationToken).ConfigureAwait(false);
+                if (persisted is not null && !IsAuthorizedForSandbox(caller, persisted.OwnerSid))
+                {
+                    return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+                }
+            }
+        }
+
+        if (!wasRunning)
+        {
+            return await runStoppedOfflineScanFallbackAsync(requestId, trimmedId, caller, cancellationToken).ConfigureAwait(false);
+        }
+
+        IpcResponse summaryResp = await buildStoppedSummaryResponseAsync(requestId, trimmedId, caller, cancellationToken).ConfigureAwait(false);
+        if (offlineScanError is not null)
+        {
+            return new IpcResponse(
+                RequestId: requestId,
+                Success: false,
+                ErrorMessage: offlineScanError.Message,
+                TelemetrySummary: summaryResp.TelemetrySummary);
+        }
+
+        return summaryResp.Success
+            ? summaryResp
+            : new IpcResponse(requestId, Success: true);
+    }
+
     public async Task<IpcResponse> HandleRestartSandboxAsync(
         string requestId,
         string? sandboxId,

@@ -557,6 +557,52 @@
       }
     },
     {
+      "id": "SV.Host.Agent.SilentArtifactMismatch",
+      "title": "Host-verified offline disk artifacts missing from live telemetry",
+      "description": "Offline VHDX disk diff discovered dropped executables, scripts, or persistence files that were never reported by live guest telemetry.",
+      "group": "SV.Host.Agent.Tamper",
+      "groupTitle": "Host-verified monitoring agent tamper",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 85,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.host_silent_artifact_mismatch"
+        },
+        {
+          "axis": "backdoor",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": false,
+          "isBenign": false,
+          "featureId": "backdoor.host_silent_artifact_mismatch"
+        }
+      ],
+      "baseWeight": 55.0,
+      "hardCeiling": 30,
+      "isRedline": true,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Normal user software never modifies, terminates, or corrupts Sandvisor's guest monitoring agent, service configuration, or hook transport.",
+      "maliciousContext": "Directly confirms adversarial anti-sandbox tampering attempting to blind host-side telemetry collection.",
+      "coversHostSignal": [
+        "SilentArtifactMismatchTampering"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": "SilentArtifactMismatchTampering"
+      }
+    },
+    {
       "id": "SV.Host.Memory.UnmappedPePayload",
       "title": "Host-verified unmapped PE image extracted from guest memory",
       "description": "Host memory capture extracted a reflective or unbacked PE executable from guest process memory.",
@@ -1602,6 +1648,44 @@
           "?:\\Windows\\System32\\Tasks\\Microsoft\\Office\\**\\*",
           "?:\\Windows\\System32\\Tasks\\MicrosoftEdgeUpdateTask*"
         ]
+      }
+    },
+    {
+      "id": "SV.Host.Disk.OfflinePersistenceMismatch",
+      "title": "Host-verified offline registry persistence missing from live telemetry",
+      "description": "Offline Windows registry hive comparison uncovered persistence changes that were never observed by live guest ETW monitoring.",
+      "group": "SV.Host.Disk.Persistence",
+      "groupTitle": "Host-verified offline persistence artifacts",
+      "severity": "malicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "host_verified",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1547"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 80,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.host_offline_persistence_mismatch"
+        }
+      ],
+      "baseWeight": 46.0,
+      "hardCeiling": 45,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Standard installers occasionally register services or startup entries, but do not leave unsigned kernel drivers or high-risk Winlogon/IFEO hijacks.",
+      "maliciousContext": "Offline VHDX and registry hive diffing confirmed persistent boot, logon, service, or task implants that survive sandbox reboots.",
+      "coversHostSignal": [
+        "OfflinePersistenceMismatch"
+      ],
+      "event": "host.signal",
+      "where": {
+        "signal": "OfflinePersistenceMismatch"
       }
     },
     {

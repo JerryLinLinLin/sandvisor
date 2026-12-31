@@ -68,7 +68,8 @@ public sealed record RuleCatalogEntry(
     bool IsRedline = false,
     bool IsLowConfidenceNoise = false,
     string? BenignContext = null,
-    string? MaliciousContext = null);
+    string? MaliciousContext = null,
+    string? PackId = null);
 
 /// <summary>
 /// Zero-codegen authoritative rule catalog assembled directly from
@@ -172,6 +173,87 @@ public static class RuleCatalogMetadata
 
         entry = null;
         return false;
+    }
+
+    public static bool TryGetPackId(string? ruleId, out string? packId)
+    {
+        if (TryGet(ruleId, out RuleCatalogEntry? entry)
+            && entry is not null
+            && !string.IsNullOrWhiteSpace(entry.PackId))
+        {
+            packId = entry.PackId;
+            return true;
+        }
+
+        packId = null;
+        return false;
+    }
+
+    /// <summary>
+    /// Resolves the canonical built-in rule pack identifier (matching Settings Detection Rules)
+    /// or <c>"custom"</c> for user-imported packs. Handles synthetic host/hook rules and legacy
+    /// SQLite rows that predate persisted <c>pack_id</c>.
+    /// </summary>
+    public static string ResolveCanonicalPackId(string? ruleId, AstaRuleLayer layer, string? explicitPackId = null)
+    {
+        if (layer == AstaRuleLayer.Custom)
+        {
+            return "custom";
+        }
+
+        if (!string.IsNullOrWhiteSpace(explicitPackId))
+        {
+            string trimmed = explicitPackId.Trim();
+            if (BuiltInRulePackRegistry.TryGetDescriptor(trimmed, out RulePackDescriptor? desc) && desc is not null)
+            {
+                return desc.PackId;
+            }
+
+            if (BuiltInRulePackRegistry.TryMapLegacyPackId(trimmed, out string? mapped) && !string.IsNullOrWhiteSpace(mapped))
+            {
+                return mapped;
+            }
+        }
+
+        if (TryGetPackId(ruleId, out string? catalogPack) && !string.IsNullOrWhiteSpace(catalogPack))
+        {
+            return catalogPack;
+        }
+
+        if (!string.IsNullOrWhiteSpace(ruleId))
+        {
+            string id = ruleId.Trim();
+            if (id.StartsWith("HostSignature.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("HostAudit.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Host.", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuiltInRulePackRegistry.HostIntegrityPackId;
+            }
+
+            if (id.StartsWith("HookCoincidence.", StringComparison.OrdinalIgnoreCase)
+                || id.StartsWith("SV.Hook.", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuiltInRulePackRegistry.ApiHooksPackId;
+            }
+
+            if (id.StartsWith("SV.Benign.", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuiltInRulePackRegistry.BenignProfilesPackId;
+            }
+
+            if (id.StartsWith("SV.Chain.", StringComparison.OrdinalIgnoreCase))
+            {
+                return BuiltInRulePackRegistry.KillChainsPackId;
+            }
+        }
+
+        return layer switch
+        {
+            AstaRuleLayer.Specific => BuiltInRulePackRegistry.KillChainsPackId,
+            AstaRuleLayer.ApiHook => BuiltInRulePackRegistry.ApiHooksPackId,
+            AstaRuleLayer.Custom => "custom",
+            _ => BuiltInRulePackRegistry.WindowsBaselinePackId,
+        };
     }
 
     /// <summary>
@@ -366,7 +448,8 @@ public static class RuleCatalogMetadata
                     IsRedline: rule.IsRedline,
                     IsLowConfidenceNoise: rule.IsLowConfidenceNoise,
                     BenignContext: rule.BenignContext,
-                    MaliciousContext: rule.MaliciousContext);
+                    MaliciousContext: rule.MaliciousContext,
+                    PackId: ruleSets[s].PackId);
 
                 if (!entries.TryAdd(entry.RuleId, entry))
                 {
@@ -419,7 +502,8 @@ public static class RuleCatalogMetadata
             IsRedline: true,
             IsLowConfidenceNoise: false,
             BenignContext: "Rarely seen in legitimate debuggers, crash-reporting injection agents, or accessibility instrumentation that attach to another running process.",
-            MaliciousContext: "Classic cross-process code injection used by loaders, stealers, and C2 implants to execute shellcode or reflective payloads inside trusted host processes.");
+            MaliciousContext: "Classic cross-process code injection used by loaders, stealers, and C2 implants to execute shellcode or reflective payloads inside trusted host processes.",
+            PackId: BuiltInRulePackRegistry.ApiHooksPackId);
 
         entries.Add(coincidenceEntry.RuleId, coincidenceEntry);
         mappedAttackCount++;

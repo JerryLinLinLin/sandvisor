@@ -607,15 +607,195 @@ public sealed record InspectorSignalBadge(
     bool IsDanger,
     bool IsWarn);
 
-public sealed record InspectorDetailSignalItem(
-    TelemetrySecuritySignal Signal,
+public sealed record InspectorStaticAnomalyBadge(
     string Label,
-    string AttackId,
-    string Summary,
+    bool IsDanger,
+    bool IsWarn);
+
+public sealed record InspectorStaticCapabilityItem(
+    IconKind Icon,
+    string Title,
+    string AttckId,
+    bool IsHighRisk)
+{
+    public bool HasAttckId => !string.IsNullOrWhiteSpace(AttckId);
+}
+
+public sealed record InspectorDetailDetectionItem(
+    DetectionFindingDto Finding,
+    string Title,
+    string PackLabel,
+    string AttckId,
     bool IsDanger,
     bool IsWarn)
 {
-    public bool HasAttackId => !string.IsNullOrWhiteSpace(AttackId);
+    public bool HasAttckId => !string.IsNullOrWhiteSpace(AttckId);
+
+    public bool HasCount => Finding.Occurrences > 1;
+
+    public string CountText => string.Create(CultureInfo.InvariantCulture, $"×{Finding.Occurrences}");
+}
+
+public sealed partial class InspectorReportPackTabItem : ObservableObject
+{
+    public InspectorReportPackTabItem(string packId, Func<string> shortLabelFactory, Func<string> tooltipFactory, bool isActive)
+    {
+        PackId = packId;
+        _shortLabelFactory = shortLabelFactory;
+        _tooltipFactory = tooltipFactory;
+        IsActive = isActive;
+    }
+
+    private readonly Func<string> _shortLabelFactory;
+    private readonly Func<string> _tooltipFactory;
+
+    public string PackId { get; }
+
+    public string ShortLabel => _shortLabelFactory();
+
+    public string FullTooltip => _tooltipFactory();
+
+    [ObservableProperty]
+    public partial bool IsActive { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(ShortLabel));
+        OnPropertyChanged(nameof(FullTooltip));
+    }
+}
+
+public enum InspectorDetectionRowKind
+{
+    FindingParent = 0,
+    FindingChildEvidence = 1,
+}
+
+public sealed partial class InspectorDetectionListRow : ObservableObject, IInspectorSelectableRow
+{
+    public InspectorDetectionListRow(
+        InspectorDetectionRowKind kind,
+        string rowKey,
+        DetectionFindingDto? finding = null,
+        string? primaryText = null,
+        string? secondaryText = null,
+        string? processDisplay = null,
+        string? attckId = null,
+        string? packId = null,
+        string? timeDisplay = null,
+        bool isDanger = false,
+        bool isWarn = false,
+        bool isExpandable = false,
+        bool isExpanded = false,
+        int childCount = 0,
+        Bitmap? iconBitmap = null)
+    {
+        Kind = kind;
+        RowKey = rowKey;
+        Finding = finding;
+        PrimaryText = primaryText ?? string.Empty;
+        SecondaryText = secondaryText ?? string.Empty;
+        ProcessDisplay = processDisplay ?? string.Empty;
+        AttckId = attckId ?? string.Empty;
+        PackId = packId ?? string.Empty;
+        TimeDisplay = timeDisplay ?? string.Empty;
+        IsDanger = isDanger;
+        IsWarn = isWarn;
+        IsExpandable = isExpandable;
+        IsExpanded = isExpanded;
+        ChildCount = childCount;
+        IconBitmap = iconBitmap;
+    }
+
+    public InspectorDetectionRowKind Kind { get; }
+
+    public string RowKey { get; }
+
+    public DetectionFindingDto? Finding { get; }
+
+    public string PrimaryText { get; }
+
+    public string SecondaryText { get; }
+
+    public string ProcessDisplay { get; }
+
+    public string AttckId { get; }
+
+    public string PackId { get; }
+
+    public string TimeDisplay { get; }
+
+    public bool IsDanger { get; }
+
+    public bool IsWarn { get; }
+
+    public bool IsNeutral => !IsDanger && !IsWarn;
+
+    public bool HasSeverityBar => IsFindingParent && (IsDanger || IsWarn);
+
+    public bool IsExpandable { get; }
+
+    public bool IsExpanded { get; }
+
+    public int ChildCount { get; }
+
+    public Bitmap? IconBitmap { get; }
+
+    public bool HasIcon => IconBitmap is not null;
+
+    public bool HasNoIcon => IconBitmap is null;
+
+    public bool IsFindingParent => Kind == InspectorDetectionRowKind.FindingParent;
+
+    public bool IsFindingChild => Kind == InspectorDetectionRowKind.FindingChildEvidence;
+
+    public bool IsFindingChildEvidence => Kind == InspectorDetectionRowKind.FindingChildEvidence;
+
+    public IconKind ChevronIcon => IsExpanded ? IconKind.ChevronDown : IconKind.ChevronRight;
+
+    public string ChevronTooltip => IsExpanded
+        ? Loc.Instance.InspectorDetectionsCollapseTooltip
+        : Loc.Instance.InspectorDetectionsExpandTooltip;
+
+    public IconKind RowIcon => Kind switch
+    {
+        InspectorDetectionRowKind.FindingParent => InspectorViewModel.FormatRulePackIcon(PackId),
+        _ => IconKind.Code,
+    };
+
+    public string PackLabel => string.IsNullOrWhiteSpace(PackId)
+        ? string.Empty
+        : InspectorViewModel.FormatRulePackShortLabel(PackId);
+
+    public string PackTooltip => string.IsNullOrWhiteSpace(PackId)
+        ? string.Empty
+        : InspectorViewModel.FormatRulePackTooltip(PackId);
+
+    public bool HasPackLabel => IsFindingParent && !string.IsNullOrWhiteSpace(PackLabel);
+
+    public bool IsAccentPack => InspectorViewModel.IsAccentRulePack(PackId);
+
+    public bool HasAttckId => !string.IsNullOrWhiteSpace(AttckId);
+
+    public bool HasProcessDisplay => !string.IsNullOrWhiteSpace(ProcessDisplay);
+
+    public bool HasSecondaryText => !string.IsNullOrWhiteSpace(SecondaryText);
+
+    public bool HasOccurrenceCount => Finding is { Occurrences: > 1 };
+
+    public string OccurrenceCountText => Finding is { Occurrences: > 1 }
+        ? string.Create(CultureInfo.InvariantCulture, $"×{Finding.Occurrences}")
+        : string.Empty;
+
+    [ObservableProperty]
+    public partial bool IsSelected { get; set; }
+
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(PackLabel));
+        OnPropertyChanged(nameof(PackTooltip));
+        OnPropertyChanged(nameof(ChevronTooltip));
+    }
 }
 
 public sealed partial class UnifiedSourceFilterOption : ObservableObject
@@ -689,6 +869,7 @@ internal interface IInspectorSelectableRow
 public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSelectableRow
 {
     private readonly IReadOnlyList<TelemetrySecuritySignal> _signals;
+    private readonly IReadOnlyList<DetectionFindingDto> _findings;
 
     public InspectorProcessRow(
         TelemetryProcessRecord record,
@@ -701,7 +882,8 @@ public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSe
         bool isCollapsed = false,
         int hiddenDescendantCount = 0,
         bool showTreeToggleSlot = false,
-        IReadOnlyList<TelemetrySecuritySignal>? signals = null)
+        IReadOnlyList<TelemetrySecuritySignal>? signals = null,
+        IReadOnlyList<DetectionFindingDto>? findings = null)
     {
         Record = record;
         Depth = depth;
@@ -716,10 +898,24 @@ public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSe
         HiddenDescendantCount = hiddenDescendantCount;
         ShowTreeToggleSlot = showTreeToggleSlot;
         _signals = signals ?? [];
+        _findings = findings ?? [];
+        RebuildSignatureBadge();
         RebuildSignalBadges();
     }
 
     public TelemetryProcessRecord Record { get; }
+
+    public bool HasSignatureBadge { get; private set; }
+
+    public string SignatureBadgeLabel { get; private set; } = string.Empty;
+
+    public string SignatureBadgeTooltip { get; private set; } = string.Empty;
+
+    public bool IsSignatureTrusted { get; private set; }
+
+    public bool IsSignatureDanger { get; private set; }
+
+    public bool IsSignatureWarn { get; private set; }
 
     public InspectorSignalBadge? SignalBadge1 { get; private set; }
 
@@ -747,6 +943,38 @@ public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSe
 
     public bool HasSeverityBar => HasCriticalSignal || HasWarnSignal;
 
+    private void RebuildSignatureBadge()
+    {
+        HasSignatureBadge = false;
+        SignatureBadgeLabel = string.Empty;
+        SignatureBadgeTooltip = string.Empty;
+        IsSignatureTrusted = false;
+        IsSignatureDanger = false;
+        IsSignatureWarn = false;
+
+        TelemetryStaticProfileDto? sp = Record.StaticProfile;
+        if (sp is null)
+        {
+            return;
+        }
+
+        if (InspectorViewModel.TryFormatProcessSignatureBadge(
+                sp,
+                out string label,
+                out string tooltip,
+                out bool isTrusted,
+                out bool isDanger,
+                out bool isWarn))
+        {
+            HasSignatureBadge = true;
+            SignatureBadgeLabel = label;
+            SignatureBadgeTooltip = tooltip;
+            IsSignatureTrusted = isTrusted;
+            IsSignatureDanger = isDanger;
+            IsSignatureWarn = isWarn;
+        }
+    }
+
     private void RebuildSignalBadges()
     {
         SignalBadge1 = null;
@@ -754,47 +982,72 @@ public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSe
         OverflowSignalCount = 0;
         OverflowSignalTooltip = string.Empty;
         TotalSignalCount = 0;
-        HasCriticalSignal = false;
-        HasWarnSignal = false;
-
-        if (_signals.Count == 0)
-        {
-            return;
-        }
+        HasCriticalSignal = IsSignatureDanger;
+        HasWarnSignal = !IsSignatureDanger && IsSignatureWarn;
 
         List<InspectorSignalBadge> grouped = [];
         HashSet<string> seenGroups = new(StringComparer.OrdinalIgnoreCase);
 
-        for (int i = 0; i < _signals.Count; i++)
+        // Synced Detection v4 findings are the sole source of Process Tree detection badges
+        // (zero raw AntiDebugQuery / sensor noise). Deduplicate HostSignature.* findings when
+        // the inline Signature anomaly badge already communicates that state (Say It Once).
+        for (int i = 0; i < _findings.Count; i++)
         {
-            TelemetrySecuritySignal sig = _signals[i];
-            InspectorSignalTaxonomy.SignalPresentation pres = InspectorSignalTaxonomy.ClassifySignal(sig);
-            if (pres.IsInformational || string.IsNullOrWhiteSpace(pres.Label))
+            DetectionFindingDto f = _findings[i];
+            if (f.Severity == TelemetrySignalSeverity.Info)
             {
                 continue;
             }
 
+            if ((IsSignatureDanger || IsSignatureWarn)
+                && (f.RuleId.StartsWith("HostSignature.", StringComparison.OrdinalIgnoreCase)
+                    || f.GroupKey.StartsWith("HostSignature", StringComparison.OrdinalIgnoreCase)))
+            {
+                TotalSignalCount++;
+                if (f.Severity >= TelemetrySignalSeverity.High)
+                {
+                    HasCriticalSignal = true;
+                }
+                else if (f.Severity == TelemetrySignalSeverity.Medium)
+                {
+                    HasWarnSignal = true;
+                }
+
+                continue;
+            }
+
             TotalSignalCount++;
-            if (pres.IsDanger)
+            bool isDanger = f.Severity >= TelemetrySignalSeverity.High;
+            bool isWarn = f.Severity == TelemetrySignalSeverity.Medium;
+            if (isDanger)
             {
                 HasCriticalSignal = true;
             }
-            else if (pres.IsWarn)
+            else if (isWarn)
             {
                 HasWarnSignal = true;
             }
 
-            if (seenGroups.Add(pres.GroupKey))
+            string dedupKey = !string.IsNullOrWhiteSpace(f.GroupKey) ? f.GroupKey : f.RuleId;
+            if (seenGroups.Add(dedupKey))
             {
-                string tip = string.IsNullOrWhiteSpace(pres.AttackId)
-                    ? sig.Summary
-                    : $"{pres.Label} ({pres.AttackId}) — {sig.Summary}";
-                grouped.Add(new InspectorSignalBadge(pres.Label, tip, pres.IsDanger, pres.IsWarn));
+                string rawLabel = !string.IsNullOrWhiteSpace(f.GroupTitle) ? f.GroupTitle : f.Title;
+                string compactLabel = rawLabel.Length > 20 ? string.Concat(rawLabel.AsSpan(0, 19), "…") : rawLabel;
+                string attck = f.AttckIds is { Count: > 0 } ? $" ({f.AttckIds[0]})" : string.Empty;
+                string tip = string.IsNullOrWhiteSpace(f.Detail)
+                    ? $"{f.Title}{attck}"
+                    : $"{f.Title}{attck}: {f.Detail}";
+                grouped.Add(new InspectorSignalBadge(compactLabel, tip, isDanger, isWarn));
             }
         }
 
         if (grouped.Count == 0)
         {
+            if (HasCriticalSignal)
+            {
+                HasWarnSignal = false;
+            }
+
             return;
         }
 
@@ -927,7 +1180,14 @@ public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSe
 
     public void RefreshLocalizedText()
     {
+        RebuildSignatureBadge();
         RebuildSignalBadges();
+        OnPropertyChanged(nameof(HasSignatureBadge));
+        OnPropertyChanged(nameof(SignatureBadgeLabel));
+        OnPropertyChanged(nameof(SignatureBadgeTooltip));
+        OnPropertyChanged(nameof(IsSignatureTrusted));
+        OnPropertyChanged(nameof(IsSignatureDanger));
+        OnPropertyChanged(nameof(IsSignatureWarn));
         OnPropertyChanged(nameof(SignalBadge1));
         OnPropertyChanged(nameof(HasSignalBadge1));
         OnPropertyChanged(nameof(SignalBadge2));
@@ -936,6 +1196,9 @@ public sealed partial class InspectorProcessRow : ObservableObject, IInspectorSe
         OnPropertyChanged(nameof(HasOverflowSignals));
         OnPropertyChanged(nameof(OverflowSignalCountText));
         OnPropertyChanged(nameof(OverflowSignalTooltip));
+        OnPropertyChanged(nameof(HasCriticalSignal));
+        OnPropertyChanged(nameof(HasWarnSignal));
+        OnPropertyChanged(nameof(HasSeverityBar));
         OnPropertyChanged(nameof(StatusText));
         OnPropertyChanged(nameof(TreeToggleTooltip));
         OnPropertyChanged(nameof(CollapsedDescendantsTooltip));
@@ -1434,7 +1697,23 @@ public sealed partial class InspectorApiRow : ObservableObject, IInspectorSelect
     }
 }
 
-public sealed record InspectorDetailField(string Label, string Value, bool IsMonospace = false);
+public sealed record InspectorDetailField(
+    string Label,
+    string Value,
+    bool IsMonospace = false,
+    IconKind? Icon = null,
+    bool IsAccent = false,
+    bool IsDanger = false,
+    bool IsWarn = false,
+    bool IsMuted = false,
+    string? Tooltip = null)
+{
+    public bool HasIcon => Icon.HasValue;
+
+    public IconKind ResolvedIcon => Icon ?? IconKind.Info;
+
+    public bool HasTooltip => !string.IsNullOrWhiteSpace(Tooltip);
+}
 
 public sealed class InspectorDetailViewModel
 {
@@ -1452,9 +1731,17 @@ public sealed class InspectorDetailViewModel
 
     public required IReadOnlyList<InspectorDetailField> Metadata { get; init; }
 
-    public IReadOnlyList<InspectorDetailSignalItem> Signals { get; init; } = [];
+    public IReadOnlyList<InspectorStaticAnomalyBadge> StaticAnomalies { get; init; } = [];
 
-    public bool HasSignals => Signals.Count > 0;
+    public bool HasStaticAnomalies => StaticAnomalies.Count > 0;
+
+    public IReadOnlyList<InspectorStaticCapabilityItem> StaticCapabilities { get; init; } = [];
+
+    public bool HasStaticCapabilities => StaticCapabilities.Count > 0;
+
+    public IReadOnlyList<InspectorDetailDetectionItem> Detections { get; init; } = [];
+
+    public bool HasDetections => Detections.Count > 0;
 
     public IReadOnlyList<InspectorDetailField> ParsedArguments { get; init; } = [];
 
@@ -1606,22 +1893,34 @@ public sealed class InspectorDetailViewModel
             }
         }
 
-        if (HasSignals)
+        if (HasStaticCapabilities)
+        {
+            sb.AppendLine();
+            sb.AppendLine(Loc.Instance.InspectorDetailStaticCapabilitiesSection);
+            for (int i = 0; i < StaticCapabilities.Count; i++)
+            {
+                InspectorStaticCapabilityItem cap = StaticCapabilities[i];
+                sb.Append("- ").Append(cap.Title);
+                if (cap.HasAttckId)
+                {
+                    sb.Append(" (").Append(cap.AttckId).Append(')');
+                }
+
+                sb.AppendLine();
+            }
+        }
+
+        if (HasDetections)
         {
             sb.AppendLine();
             sb.AppendLine(Loc.Instance.InspectorDetailSignalsSection);
-            for (int i = 0; i < Signals.Count; i++)
+            for (int i = 0; i < Detections.Count; i++)
             {
-                InspectorDetailSignalItem s = Signals[i];
-                sb.Append("- ").Append(s.Label);
-                if (s.HasAttackId)
+                InspectorDetailDetectionItem det = Detections[i];
+                sb.Append("- ").Append(det.Title);
+                if (det.HasAttckId)
                 {
-                    sb.Append(" (").Append(s.AttackId).Append(')');
-                }
-
-                if (!string.IsNullOrWhiteSpace(s.Summary))
-                {
-                    sb.Append(": ").Append(s.Summary);
+                    sb.Append(" (").Append(det.AttckId).Append(')');
                 }
 
                 sb.AppendLine();
@@ -2048,9 +2347,11 @@ public sealed partial class InspectorAnalysisDriverRow : ObservableObject
 
     public DetectionFindingDto? MatchedFinding { get; }
 
-    public string Title => !string.IsNullOrWhiteSpace(MatchedFinding?.Title)
-        ? MatchedFinding.Title
-        : (!string.IsNullOrWhiteSpace(Driver.Title) ? Driver.Title : Driver.RuleId);
+    public string Title => IsModelDriver && string.Equals(Driver.RuleId, "Model.Probabilities", StringComparison.OrdinalIgnoreCase)
+        ? FormatLocalizedModelProbabilitySummary(Driver.Title)
+        : (!string.IsNullOrWhiteSpace(MatchedFinding?.Title)
+            ? MatchedFinding.Title
+            : (!string.IsNullOrWhiteSpace(Driver.Title) ? Driver.Title : Driver.RuleId));
 
     public string RuleId => Driver.RuleId;
 
@@ -2066,7 +2367,11 @@ public sealed partial class InspectorAnalysisDriverRow : ObservableObject
 
     public bool HasMaliciousContext => !string.IsNullOrWhiteSpace(MaliciousContext);
 
-    public string LayerLabel => InspectorViewModel.FormatRuleLayerLabel(Driver.Layer);
+    public string PackId => InspectorViewModel.ResolveCanonicalPackId(Driver.RuleId, Driver.Layer, Driver.PackId ?? MatchedFinding?.PackId);
+
+    public bool IsModelDriver => string.Equals(PackId, DetectionSliceDriverPacks.DecisionModel, StringComparison.OrdinalIgnoreCase);
+
+    public string LayerLabel => InspectorViewModel.FormatRulePackLabel(PackId);
 
     public string AttckId => MatchedFinding?.AttckIds is { Count: > 0 } ids ? ids[0] : string.Empty;
 
@@ -2076,23 +2381,78 @@ public sealed partial class InspectorAnalysisDriverRow : ObservableObject
 
     public bool IsWarn => Driver.Severity == TelemetrySignalSeverity.Medium;
 
-    public bool IsHeavyDrop => Driver.WeightDelta >= 15.0 || IsDanger;
+    public bool IsPositiveRescue => IsModelDriver && Driver.WeightDelta > 0.05;
 
-    public string DeltaText => Driver.WeightDelta > 0.05
-        ? string.Create(CultureInfo.InvariantCulture, $"-{Math.Round(Driver.WeightDelta):0}")
-        : "0";
+    public bool IsHeavyDrop => IsModelDriver
+        ? Driver.WeightDelta <= -10.0
+        : (Driver.WeightDelta >= 15.0 || IsDanger);
 
-    public IconKind Icon => Driver.Layer switch
+    public bool IsWarnDrop => IsModelDriver && Driver.WeightDelta < -0.05 && Driver.WeightDelta > -10.0;
+
+    public bool IsNeutralDelta => !IsPositiveRescue && !IsHeavyDrop && !IsWarnDrop;
+
+    public string DeltaText => FormatDriverDeltaText(Driver.WeightDelta, IsModelDriver);
+
+    internal static string FormatDriverDeltaText(double weightDelta, bool isModelDriver)
     {
-        AstaRuleLayer.ApiHook => IconKind.Code,
-        AstaRuleLayer.Specific => IconKind.Shield,
-        AstaRuleLayer.Custom => IconKind.Sliders,
-        _ => IconKind.Activity,
-    };
+        int rounded = (int)Math.Round(weightDelta, MidpointRounding.AwayFromZero);
+        if (isModelDriver)
+        {
+            return rounded > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"+{rounded}")
+                : (rounded < 0 ? rounded.ToString(CultureInfo.InvariantCulture) : "0");
+        }
+
+        return rounded > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"-{rounded}")
+            : "0";
+    }
+
+    public IconKind Icon => InspectorViewModel.FormatRulePackIcon(PackId);
 
     public void RefreshLocalizedText()
     {
+        OnPropertyChanged(nameof(Title));
         OnPropertyChanged(nameof(LayerLabel));
+    }
+
+    internal static string FormatLocalizedModelProbabilitySummary(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return Loc.Instance.AiModelsRoleDecisionShort;
+        }
+
+        string[] segments = raw.Split('·', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var formatted = new List<string>(segments.Length);
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string seg = segments[i];
+            int spaceIdx = seg.IndexOf(' ');
+            if (spaceIdx <= 0)
+            {
+                formatted.Add(seg);
+                continue;
+            }
+
+            string token = seg[..spaceIdx].Trim().ToLowerInvariant();
+            string rest = seg[(spaceIdx + 1)..].Trim();
+            string localizedToken = token switch
+            {
+                "benign" => Loc.Instance.InspectorVerdictSafe,
+                "low_risk" => Loc.Instance.InspectorSeverityLow,
+                "suspicious" => Loc.Instance.InspectorVerdictSuspicious,
+                "malicious" => Loc.Instance.InspectorVerdictMalicious,
+                _ => InspectorViewModel.FormatRadarAxisLabel(token),
+            };
+            if (string.Equals(localizedToken, token, StringComparison.Ordinal))
+            {
+                localizedToken = seg[..spaceIdx].Trim();
+            }
+            formatted.Add(string.Concat(localizedToken, " ", rest));
+        }
+
+        return formatted.Count > 0 ? string.Join(" · ", formatted) : raw;
     }
 }
 
@@ -2116,113 +2476,48 @@ public sealed partial class InspectorAttckHitRow : ObservableObject
     public bool IsWarn => Hit.MaxSeverity == TelemetrySignalSeverity.Medium;
 }
 
-public sealed partial class InspectorTimelineProcessRow : ObservableObject
+public sealed partial class InspectorOverflowTabItem : ObservableObject
 {
-    public InspectorTimelineProcessRow(
-        TimelineProcessSpanDto span,
-        double startSeconds,
-        double endSeconds,
-        double durationSeconds,
-        double viewFromSeconds,
-        double viewToSeconds,
-        bool isSelected)
+    private readonly Func<string> _labelSelector;
+
+    public InspectorOverflowTabItem(
+        InspectorTab tab,
+        IconKind icon,
+        Func<string> labelSelector,
+        bool isActive,
+        int badgeCount = 0,
+        bool isBadgeWarn = false)
     {
-        Span = span;
-        StartSeconds = startSeconds;
-        EndSeconds = endSeconds;
-        DurationSeconds = durationSeconds;
-        ViewFromSeconds = viewFromSeconds;
-        ViewToSeconds = viewToSeconds;
-        IsSelected = isSelected;
+        Tab = tab;
+        Icon = icon;
+        _labelSelector = labelSelector;
+        IsActive = isActive;
+        BadgeCount = badgeCount;
+        IsBadgeWarn = isBadgeWarn;
     }
 
-    public TimelineProcessSpanDto Span { get; }
+    public InspectorTab Tab { get; }
 
-    public string InstanceKey => Span.InstanceKey;
+    public IconKind Icon { get; }
 
-    public int ProcessId => Span.ProcessId;
-
-    public ulong ProcessStartKey => Span.ProcessStartKey;
-
-    public string DisplayName => Span.ImageName;
-
-    public string PidText => string.Create(CultureInfo.InvariantCulture, $"PID {Span.ProcessId}");
-
-    public double StartSeconds { get; }
-
-    public double EndSeconds { get; }
-
-    public double DurationSeconds { get; }
+    public string Label => _labelSelector();
 
     [ObservableProperty]
-    public partial double ViewFromSeconds { get; set; }
+    public partial bool IsActive { get; set; }
 
     [ObservableProperty]
-    public partial double ViewToSeconds { get; set; }
-
-    public TelemetrySignalSeverity MaxSeverity => Span.MaxSeverity;
-
-    public bool IsAlive => Span.IsAlive;
-
-    public bool IsExited => !Span.IsAlive;
-
-    public bool HasSignals => Span.SignalCount > 0;
-
-    public string SignalCountText => Span.SignalCount.ToString(CultureInfo.InvariantCulture);
-
-    public Thickness IndentMargin => new(Math.Min(Math.Max(0, Span.Depth), 5) * 10.0, 0, 0, 0);
+    [NotifyPropertyChangedFor(nameof(HasBadge))]
+    [NotifyPropertyChangedFor(nameof(BadgeText))]
+    public partial int BadgeCount { get; set; }
 
     [ObservableProperty]
-    public partial bool IsSelected { get; set; }
-}
+    public partial bool IsBadgeWarn { get; set; }
 
-public sealed partial class InspectorTimelineEventRow : ObservableObject, IInspectorSelectableRow
-{
-    public InspectorTimelineEventRow(TimelineEventDto record)
-    {
-        Record = record;
-    }
+    public bool HasBadge => BadgeCount > 0;
 
-    public TimelineEventDto Record { get; }
+    public string BadgeText => BadgeCount.ToString(CultureInfo.InvariantCulture);
 
-    public long Sequence => Record.Sequence;
-
-    public string TimeDisplay => Record.TimestampUtc.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-
-    public string Category => Record.Category;
-
-    public string CategoryDisplay => InspectorViewModel.FormatTimelineCategoryLabel(Record.Category);
-
-    public IconKind CategoryIcon => Record.Category.ToUpperInvariant() switch
-    {
-        "FILE" or "FILES" => IconKind.File,
-        "REGISTRY" => IconKind.Lock,
-        "NETWORK" => IconKind.Globe,
-        "API" => IconKind.Code,
-        "SIGNAL" or "SIGNALS" or "SECURITYSIGNAL" => IconKind.Shield,
-        _ => IconKind.Activity,
-    };
-
-    public string ActionDisplay => Record.Action;
-
-    public string Target => Record.Target;
-
-    public string ProcessDisplay => InspectorViewModel.FormatSourceProcess(Record.ProcessName, Record.ProcessId, Record.Source);
-
-    public bool IsDanger => Record.Severity >= TelemetrySignalSeverity.High;
-
-    public bool IsWarn => Record.Severity == TelemetrySignalSeverity.Medium;
-
-    public bool HasSeverityBar => IsDanger || IsWarn;
-
-    [ObservableProperty]
-    public partial bool IsSelected { get; set; }
-
-    public void RefreshLocalizedText()
-    {
-        OnPropertyChanged(nameof(CategoryDisplay));
-        OnPropertyChanged(nameof(ProcessDisplay));
-    }
+    public void RefreshLocalizedText() => OnPropertyChanged(nameof(Label));
 }
 
 public sealed partial class InspectorReportFindingRow : ObservableObject
@@ -2258,9 +2553,11 @@ public sealed partial class InspectorReportFindingRow : ObservableObject
 
     public string CountText => string.Create(CultureInfo.InvariantCulture, $"×{Finding.Occurrences}");
 
-    public string LayerLabel => InspectorViewModel.FormatRuleLayerLabel(Finding.Layer);
+    public string PackId => InspectorViewModel.ResolveCanonicalPackId(Finding.RuleId, Finding.Layer, Finding.PackId);
 
-    public bool IsAccentLayer => Finding.Layer is AstaRuleLayer.Specific or AstaRuleLayer.ApiHook;
+    public string LayerLabel => InspectorViewModel.FormatRulePackLabel(PackId);
+
+    public bool IsAccentLayer => InspectorViewModel.IsAccentRulePack(PackId);
 
     public string PrimaryAttckId => Finding.AttckIds is { Count: > 0 } ids ? ids[0] : string.Empty;
 
@@ -2272,13 +2569,7 @@ public sealed partial class InspectorReportFindingRow : ObservableObject
 
     public bool IsNeutral => Finding.Severity <= TelemetrySignalSeverity.Low;
 
-    public IconKind Icon => Finding.Layer switch
-    {
-        AstaRuleLayer.ApiHook => IconKind.Code,
-        AstaRuleLayer.Specific => IconKind.Shield,
-        AstaRuleLayer.Custom => IconKind.Sliders,
-        _ => IsDanger ? IconKind.AlertTriangle : IconKind.Activity,
-    };
+    public IconKind Icon => InspectorViewModel.FormatRulePackIcon(PackId);
 
     public void RefreshLocalizedText()
     {

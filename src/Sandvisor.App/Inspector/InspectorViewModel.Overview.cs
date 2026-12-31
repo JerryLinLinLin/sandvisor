@@ -236,6 +236,7 @@ public sealed partial class InspectorViewModel
     {
         CloseColumnFilterPopover();
         CloseGlobalFilterDialog();
+        IsEndAnalysisConfirmOpen = false;
         SelectedDetail = null;
         _selectedDetailSourceRecord = null;
         SelectedGraphNodeId = null;

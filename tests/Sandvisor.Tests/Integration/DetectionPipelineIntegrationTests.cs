@@ -14,6 +14,7 @@ using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.GuestAgent.Services;
@@ -265,13 +266,13 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 Assert.Equal("NtCreateUserProcess", Assert.Single(procApiPage.ApiEvents!).ApiName);
             }
 
-            // Verify raw SQLite state: schema_version='7', user_version=7, sandbox_counters backfilled, legacy category_code=0.
+            // Verify raw SQLite state: schema_version='8', user_version=8, sandbox_counters backfilled, legacy category_code=0.
             using (var verify = new SqliteConnection(v5Builder.ToString()))
             {
                 verify.Open();
                 using SqliteCommand cmd = verify.CreateCommand();
                 cmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("7", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("8", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             using (var verify = new SqliteConnection(v5Builder.ToString()))
@@ -279,7 +280,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 verify.Open();
                 using SqliteCommand cmd = verify.CreateCommand();
                 cmd.CommandText = "PRAGMA user_version;";
-                Assert.Equal(7L, Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal(8L, Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             using (var verify = new SqliteConnection(v5Builder.ToString()))
@@ -304,7 +305,7 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 }
             }
 
-            // 3. Future v8 schema downgrade guard must fail closed without touching sentinel rows.
+            // 3. Future v9 schema downgrade guard must fail closed without touching sentinel rows.
             var v7Builder = new SqliteConnectionStringBuilder
             {
                 DataSource = v7DbPath,
@@ -317,25 +318,25 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 v7Conn.Open();
                 using SqliteCommand cmd = v7Conn.CreateCommand();
                 cmd.CommandText = """
-                    PRAGMA user_version = 8;
+                    PRAGMA user_version = 9;
                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-                    INSERT INTO meta (key, value) VALUES ('schema_version', '8'), ('sandbox_name', 'Future V8');
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '9'), ('sandbox_name', 'Future V9');
                     CREATE TABLE sentinel (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
-                    INSERT INTO sentinel VALUES (1, 'INTACT_V7');
+                    INSERT INTO sentinel VALUES (1, 'INTACT_V9');
                     """;
                 cmd.ExecuteNonQuery();
             }
 
             SqliteException ex = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v8", "Future V8", v7DbPath, NullLogger.Instance));
-            Assert.Contains("8", ex.Message, StringComparison.Ordinal);
+                () => _ = new SandboxTelemetryDatabase("sbx-v9", "Future V9", v7DbPath, NullLogger.Instance));
+            Assert.Contains("9", ex.Message, StringComparison.Ordinal);
 
             using (var checkV7 = new SqliteConnection(v7Builder.ToString()))
             {
                 checkV7.Open();
                 using SqliteCommand cmd = checkV7.CreateCommand();
                 cmd.CommandText = "SELECT val FROM sentinel WHERE id = 1;";
-                Assert.Equal("INTACT_V7", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("INTACT_V9", Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
         }
         finally
@@ -856,10 +857,10 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
 
-        // 1. All 6 embedded v4 rule packs load & validate cleanly with zero cross-pack collisions (544 total rules).
+        // 1. All 6 embedded v4 rule packs load & validate cleanly with zero cross-pack collisions (552 total rules).
         BuiltInRulePackRegistry.ValidateAll();
         Assert.Equal(6, BuiltInRulePackRegistry.AllDescriptors.Count);
-        Assert.Equal(544, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
+        Assert.Equal(552, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
         Assert.True(BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.Count) >= 500);
 
         // 2. Sliding-ring FileRateState resists sleep-past-origin and recovers post-gap!
@@ -1422,8 +1423,13 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal("decision_model", backfilled.UpdatedSlices[0].Source);
         Assert.Equal("posterior_carry", backfilled.UpdatedSlices[1].Source);
         Assert.Equal("posterior_carry", backfilled.UpdatedSlices[2].Source);
-        Assert.True(backfilled.UpdatedSlices[0].SafetyScore < backfilled.UpdatedSlices[1].SafetyScore);
-        Assert.True(backfilled.UpdatedSlices[1].SafetyScore < backfilled.UpdatedSlices[2].SafetyScore);
+        // Julius v4.1 Asymmetric Posterior Carry: 0-day malicious verdict (pMal >= 0.45 / score < 40) NEVER rehabilitates on quiet trailing slices!
+        Assert.True(backfilled.UpdatedSlices[0].SafetyScore < JuliusScoringEngine.SuspiciousThreshold);
+        Assert.Equal(backfilled.UpdatedSlices[0].SafetyScore, backfilled.UpdatedSlices[1].SafetyScore);
+        Assert.Equal(backfilled.UpdatedSlices[1].SafetyScore, backfilled.UpdatedSlices[2].SafetyScore);
+        Assert.Contains(
+            backfilled.UpdatedSlices[0].Drivers ?? [],
+            static d => string.Equals(d.PackId, DetectionSliceDriverPacks.DecisionModel, StringComparison.OrdinalIgnoreCase));
         Assert.Equal(backfilled.UpdatedSlices[0].SafetyScore - 100, backfilled.UpdatedSlices[0].SafetyDelta);
         Assert.Equal(backfilled.UpdatedSlices[1].SafetyScore - backfilled.UpdatedSlices[0].SafetyScore, backfilled.UpdatedSlices[1].SafetyDelta);
         Assert.Equal(backfilled.UpdatedSlices[2].SafetyScore - backfilled.UpdatedSlices[1].SafetyScore, backfilled.UpdatedSlices[2].SafetyDelta);
@@ -4101,6 +4107,400 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
             }
 
             _cts.Dispose();
+        }
+    }
+
+    [Fact]
+    public void DetectionV4FalsePositiveRegressionsSuppressBenignAndDetectTrueMalicious()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"sandvisor-fp-reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var rulePacks = new RulePackManager(tempDir, NullLogger.Instance);
+            using var clients = new ModelProtocolClients();
+            var vault = new ModelVaultStore(tempDir, clients, NullLogger.Instance);
+            var nero = new NeroReportEngine(clients);
+            var pipeline = new SandboxDetectionPipeline(
+                "sbx-fp-reg",
+                "FP Regression Lab",
+                ownerSid: null,
+                rulePacks,
+                vault,
+                clients,
+                nero,
+                NullLogger.Instance);
+
+            DateTimeOffset t0 = DateTimeOffset.UtcNow;
+
+            // 1. Benign batch:
+            //    - Magpie/Argos CLR+Go VEH registration from app module (handlerTrust=App) + normal NtSetContextThread (flags=0)
+            //      + CreateProcessInternalW SystemUi (CallerTrustTier=0) write + GetAsyncKeyState modifier polls (0x10/0x11/0x01)
+            //      + repeated polls of a single key (0x41 x 15) + Windows inbox WMI SCM Event Log Consumer
+            var benignApis = new List<TelemetryApiEvent>
+            {
+                new(1, t0, 0x0410u, "Evasion", "RtlAddVectoredExceptionHandler", "ntdll.dll", "first=1, handlerTrust=App, handlerModule=clr.dll", "0x1", "Magpie.exe", 5100, 5104, 51001ul, 1u, "Magpie.exe", 0u, null, TelemetrySource.UserApiHook),
+                new(2, t0.AddMilliseconds(20), 0x0109u, "Process", "NtSetContextThread", "ntdll.dll", "targetPid=5100, ctxFlags=0x10000B", "0x00000000", "Magpie.exe", 5100, 5104, 51001ul, 1u, "Magpie.exe", 0u, null, TelemetrySource.UserApiHook, TargetProcessId: 5100),
+                new(3, t0.AddMilliseconds(40), 0x0104u, "Process", "NtWriteVirtualMemory", "ntdll.dll", "targetPid=5110, size=1024", "0x00000000", "Magpie.exe", 5100, 5104, 51001ul, 0u, "kernelbase.dll", 0u, null, TelemetrySource.UserApiHook, TargetProcessId: 5110),
+            };
+            long seq = 4;
+            uint[] benignModifiers = [0x01u, 0x02u, 0x10u, 0x11u, 0x12u, 0xA0u, 0xA2u, 0xA4u];
+            for (int i = 0; i < 24; i++)
+            {
+                uint vk = benignModifiers[i % benignModifiers.Length];
+                benignApis.Add(new(seq++, t0.AddMilliseconds(100 + (i * 15)), 0x0B02u, "Input", "GetAsyncKeyState", "user32.dll", $"vkey=0x{vk:X2}", "0x0", "Magpie.exe", 5100, 5104, 51001ul, 1u, "Magpie.exe", 0u, null, TelemetrySource.UserApiHook));
+            }
+
+            // Polling one single printable key 15 times must NOT trigger distinct-key keylogger burst.
+            for (int i = 0; i < 15; i++)
+            {
+                benignApis.Add(new(seq++, t0.AddMilliseconds(600 + (i * 15)), 0x0B02u, "Input", "GetAsyncKeyState", "user32.dll", "vkey=0x41", "0x0", "Magpie.exe", 5100, 5104, 51001ul, 1u, "Magpie.exe", 0u, null, TelemetrySource.UserApiHook));
+            }
+
+            var benignBatch = new GuestTelemetryBatch(
+                LastSequence: seq,
+                Processes:
+                [
+                    new(5100, 1000, "Magpie.exe", @"C:\Apps\Magpie\Magpie.exe", "Magpie.exe", t0, IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 51001ul),
+                    new(5110, 5100, "conhost.exe", @"C:\Windows\System32\conhost.exe", "conhost.exe", t0.AddMilliseconds(10), IsAlive: true, ProcessStartKey: 51101ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: [],
+                ApiEvents: benignApis,
+                StructuredEtwEvents:
+                [
+                    new(100, t0.AddMilliseconds(800), TelemetryStructuredEtwKind.WmiSubscription, 5100, 51001ul, "svchost.exe", "EventFilter", @"root\cimv2", "SELECT * FROM MSFT_SCMEventLogEvent"),
+                    new(101, t0.AddMilliseconds(810), TelemetryStructuredEtwKind.WmiSubscription, 5100, 51001ul, "svchost.exe", "PermanentSubscription", @"//./root/cimv2::SCM Event Log Filter", "NTEventLogEventConsumer=\"SCM Event Log Consumer\""),
+                ]);
+
+            DetectionBatchOutput benignOut = pipeline.EvaluateGuestBatch(benignBatch);
+            Assert.DoesNotContain(benignOut.Findings, f => f.RuleId is "SV.Chain.Inject.VehBpThenInjectOrBypass"
+                or "SV.Hook.Inject.VehHardwareBreakpoint"
+                or "SV.Hook.Input.AsyncKeyStateBurst"
+                or "SV.Wmi.Persist.EventFilter"
+                or "SV.Wmi.Persist.FilterToConsumerBinding");
+
+            // 2. Malicious batch:
+            //    - True HWBP (NtSetContextThread with EventFlagHwbpContext = 0x0800) + AmsiTampered signal -> fires VEH/HWBP chain + hook rule
+            //    - 12 distinct printable keys polled via GetAsyncKeyState -> fires SV.Hook.Input.AsyncKeyStateBurst
+            //    - Spoofed CommandLineEventConsumer named "SCM Event Log Consumer" -> STILL fires SV.Wmi.Persist.FilterToConsumerBinding (no bypass!)
+            DateTimeOffset t1 = t0.AddSeconds(2);
+            var malApis = new List<TelemetryApiEvent>
+            {
+                new(200, t1, 0x0109u, "Process", "NtSetContextThread", "ntdll.dll", "targetPid=6200, ctxFlags=0x100010", "0x00000000", "evil.exe", 6200, 6204, 62001ul, 1u, "evil.exe", 0x0800u, null, TelemetrySource.UserApiHook, TargetProcessId: 6200),
+            };
+            for (int k = 0; k < 12; k++)
+            {
+                uint vk = (uint)(0x41 + k); // 'A'..'L'
+                malApis.Add(new(201 + k, t1.AddMilliseconds(50 + (k * 20)), 0x0B02u, "Input", "GetAsyncKeyState", "user32.dll", $"vkey=0x{vk:X2}", "0x0", "evil.exe", 6200, 6204, 62001ul, 1u, "evil.exe", 0u, null, TelemetrySource.UserApiHook));
+            }
+
+            var malBatch = new GuestTelemetryBatch(
+                LastSequence: 250,
+                Processes:
+                [
+                    new(6200, 1000, "evil.exe", @"C:\Users\admin\Downloads\evil.exe", "evil.exe", t1, IsAlive: true, IsTrackedRoot: true, ProcessStartKey: 62001ul),
+                ],
+                Files: [],
+                Registry: [],
+                Network: [],
+                ApiEvents: malApis,
+                SecuritySignals:
+                [
+                    new(300, t1.AddMilliseconds(30), "AmsiTampered", "Integrity", TelemetrySignalSeverity.Critical, TelemetryTrustLevel.GuestReported, 95, "AMSI patched", null, "evil.exe", 6200, 62001ul, TelemetrySource.UserApiHook),
+                ],
+                StructuredEtwEvents:
+                [
+                    new(301, t1.AddMilliseconds(400), TelemetryStructuredEtwKind.WmiSubscription, 6200, 62001ul, "evil.exe", "PermanentSubscription", @"root\cimv2::SCM Event Log Filter", "CommandLineEventConsumer=\"SCM Event Log Consumer\""),
+                ]);
+
+            DetectionBatchOutput malOut = pipeline.EvaluateGuestBatch(malBatch);
+            Assert.Contains(malOut.Findings, f => f.RuleId == "SV.Chain.Inject.VehBpThenInjectOrBypass");
+            Assert.Contains(malOut.Findings, f => f.RuleId == "SV.Hook.Inject.VehHardwareBreakpoint");
+            Assert.Contains(malOut.Findings, f => f.RuleId == "SV.Hook.Input.AsyncKeyStateBurst");
+            Assert.Contains(malOut.Findings, f => f.GroupKey == "SV.Wmi.Persist.Subscription" && f.PackId == "windows-baseline");
+            Assert.All(malOut.Findings, f => Assert.False(string.IsNullOrWhiteSpace(f.PackId)));
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void TelemetryDatabaseV8ReadOnlyV7CompatibilityMigrationStaticProfilesAndWithSignalsSync()
+    {
+        string dbPath = Path.Combine(Path.GetTempPath(), $"sandvisor-v8-static-{Guid.NewGuid():N}.db");
+        try
+        {
+            // 1. Seed a genuine v7 database without static_profiles or detection_findings.pack_id.
+            var connBuilder = new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                Pooling = false,
+            };
+            using (var seedConn = new SqliteConnection(connBuilder.ToString()))
+            {
+                seedConn.Open();
+                using SqliteCommand cmd = seedConn.CreateCommand();
+                cmd.CommandText = """
+                    PRAGMA user_version = 7;
+                    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '7'), ('sandbox_name', 'Legacy V7 Archive'), ('current_boot_seq', '1');
+                    CREATE TABLE process_icons (image_path TEXT PRIMARY KEY COLLATE NOCASE, icon_png BLOB NOT NULL);
+                    CREATE TABLE processes (
+                        instance_key TEXT PRIMARY KEY, process_id INTEGER NOT NULL, parent_process_id INTEGER NOT NULL,
+                        process_start_key INTEGER NOT NULL DEFAULT 0, parent_process_start_key INTEGER NOT NULL DEFAULT 0,
+                        creator_process_id INTEGER NOT NULL DEFAULT 0, creation_method TEXT, image_name TEXT NOT NULL,
+                        image_path TEXT, command_line TEXT, started_at_ticks INTEGER NOT NULL, exited_at_ticks INTEGER,
+                        exit_code INTEGER, is_alive INTEGER NOT NULL, is_tracked_root INTEGER NOT NULL, source INTEGER NOT NULL,
+                        boot_seq INTEGER NOT NULL DEFAULT 1
+                    );
+                    CREATE TABLE artifacts (
+                        normalized_path TEXT PRIMARY KEY COLLATE NOCASE, file_name TEXT NOT NULL, initial_action TEXT NOT NULL,
+                        first_sequence INTEGER NOT NULL, latest_sequence INTEGER NOT NULL, last_write_utc TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL, sha256 TEXT, process_name TEXT, process_id INTEGER NOT NULL,
+                        can_extract INTEGER NOT NULL, source INTEGER NOT NULL, is_from_disk_scan INTEGER NOT NULL,
+                        is_host_verified INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE file_events (sequence INTEGER PRIMARY KEY, timestamp_utc TEXT NOT NULL, action TEXT NOT NULL, path TEXT NOT NULL, process_name TEXT, process_id INTEGER NOT NULL, size_bytes INTEGER NOT NULL, sha256 TEXT, can_extract INTEGER NOT NULL, source INTEGER NOT NULL, old_path TEXT, process_start_key INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE registry_events (sequence INTEGER PRIMARY KEY, timestamp_utc TEXT NOT NULL, action TEXT NOT NULL, key_path TEXT NOT NULL, value_name TEXT, value_data TEXT, process_name TEXT, process_id INTEGER NOT NULL, is_persistence INTEGER NOT NULL, source INTEGER NOT NULL, process_start_key INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE network_events (sequence INTEGER PRIMARY KEY, timestamp_utc TEXT NOT NULL, protocol TEXT NOT NULL, remote_endpoint TEXT NOT NULL, domain_name TEXT, remote_port INTEGER NOT NULL, process_name TEXT, process_id INTEGER NOT NULL, is_blocked INTEGER NOT NULL, bytes_sent INTEGER NOT NULL, source INTEGER NOT NULL, process_start_key INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE api_events (sequence INTEGER PRIMARY KEY, timestamp_utc TEXT NOT NULL, api_id INTEGER NOT NULL, category TEXT NOT NULL, api_name TEXT NOT NULL, module_name TEXT, arguments_summary TEXT, return_status TEXT, process_name TEXT, process_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, process_start_key INTEGER NOT NULL, caller_trust_tier INTEGER NOT NULL, caller_module TEXT, flags INTEGER NOT NULL, detail TEXT, source INTEGER NOT NULL, category_code INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE security_signals (sequence INTEGER PRIMARY KEY, timestamp_utc TEXT NOT NULL, signal_code TEXT NOT NULL, category TEXT NOT NULL, severity INTEGER NOT NULL, trust_level INTEGER NOT NULL, score INTEGER NOT NULL, summary TEXT NOT NULL, detail TEXT, process_name TEXT, process_id INTEGER NOT NULL, process_start_key INTEGER NOT NULL, source INTEGER NOT NULL);
+                    CREATE TABLE telemetry_health_metrics (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_utc TEXT NOT NULL, session_name TEXT NOT NULL, events_lost INTEGER NOT NULL, rt_buffers_lost INTEGER NOT NULL, ring_dropped INTEGER NOT NULL, hook_ring_dropped INTEGER NOT NULL, bulk_shedding_active INTEGER NOT NULL, detail TEXT);
+                    CREATE TABLE copied_in_files (normalized_path TEXT PRIMARY KEY COLLATE NOCASE, size_bytes INTEGER NOT NULL, last_write_utc_ticks INTEGER NOT NULL, recorded_at_utc TEXT NOT NULL, sha256 TEXT);
+                    CREATE TABLE sandbox_counters (metric TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                    CREATE TABLE process_signal_rollups (instance_key TEXT PRIMARY KEY, max_severity INTEGER NOT NULL, total_count INTEGER NOT NULL, top_badges_json TEXT);
+                    CREATE TABLE asta_process_markers (boot_seq INTEGER NOT NULL, process_start_key INTEGER NOT NULL, pid INTEGER NOT NULL, started_ticks INTEGER NOT NULL, field_mask INTEGER NOT NULL, pending_blob BLOB, PRIMARY KEY (boot_seq, process_start_key));
+                    CREATE TABLE detection_session_state (boot_seq INTEGER PRIMARY KEY, active_elapsed_sec REAL NOT NULL DEFAULT 0, persist_risk REAL NOT NULL DEFAULT 0, burst_risk REAL NOT NULL DEFAULT 0, hard_ceiling INTEGER NOT NULL DEFAULT 100, benign_discount_applied INTEGER NOT NULL DEFAULT 0, irreversible_red_peak_hit INTEGER NOT NULL DEFAULT 0, lowest_safety_score INTEGER NOT NULL DEFAULT 100, lowest_safety_score_elapsed_sec REAL NOT NULL DEFAULT 0, last_model_score REAL, last_model_conf REAL, last_model_slice_index INTEGER, decision_calls_used INTEGER NOT NULL DEFAULT 0, current_radar_benign_json TEXT, current_radar_malicious_json TEXT, group_hit_counts_json TEXT);
+                    CREATE TABLE detection_slices (boot_seq INTEGER NOT NULL, slice_index INTEGER NOT NULL, start_utc TEXT NOT NULL, end_utc TEXT NOT NULL, active_elapsed_sec REAL NOT NULL, safety_score INTEGER NOT NULL, safety_delta INTEGER NOT NULL, is_partial INTEGER NOT NULL DEFAULT 0, gap_reason TEXT, source TEXT NOT NULL, drivers_json TEXT, PRIMARY KEY (boot_seq, slice_index));
+                    CREATE TABLE detection_findings (finding_id TEXT PRIMARY KEY, boot_seq INTEGER NOT NULL, layer INTEGER NOT NULL, rule_id TEXT NOT NULL, group_key TEXT NOT NULL, execution_tree_group TEXT NOT NULL DEFAULT '', severity INTEGER NOT NULL, trust_level INTEGER NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL, attck_ids_json TEXT, occurrences INTEGER NOT NULL DEFAULT 1, first_utc TEXT NOT NULL, last_utc TEXT NOT NULL, lead_actor TEXT, lead_pid INTEGER NOT NULL DEFAULT 0, evidence_json TEXT, UNIQUE(boot_seq, layer, group_key, execution_tree_group));
+                    CREATE TABLE detection_reports (report_id INTEGER PRIMARY KEY AUTOINCREMENT, boot_seq INTEGER NOT NULL, generated_utc TEXT NOT NULL, is_interim INTEGER NOT NULL DEFAULT 0, is_stale_after_offline_scan INTEGER NOT NULL DEFAULT 0, model_profile_id TEXT, model_display_name TEXT, is_deterministic_fallback INTEGER NOT NULL DEFAULT 0, fallback_reason TEXT, final_safety_score INTEGER NOT NULL, lowest_safety_score INTEGER NOT NULL, verdict TEXT NOT NULL, kpi_json TEXT, summary_paragraphs_json TEXT, cited_finding_ids_json TEXT);
+                    CREATE TABLE timeline_density_1s (epoch_sec INTEGER PRIMARY KEY, file_count INTEGER NOT NULL DEFAULT 0, registry_count INTEGER NOT NULL DEFAULT 0, network_count INTEGER NOT NULL DEFAULT 0, api_count INTEGER NOT NULL DEFAULT 0, signal_count INTEGER NOT NULL DEFAULT 0, max_severity INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE unified_events (unified_seq INTEGER PRIMARY KEY, timestamp_utc_ticks INTEGER NOT NULL, timestamp_utc TEXT NOT NULL, domain INTEGER NOT NULL, subcategory TEXT, sources_mask INTEGER NOT NULL, linked_count INTEGER NOT NULL DEFAULT 1, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT, process_id INTEGER NOT NULL DEFAULT 0, process_start_key INTEGER NOT NULL DEFAULT 0, process_name TEXT, severity INTEGER NOT NULL DEFAULT 0, trust_level INTEGER NOT NULL DEFAULT 1, is_highlighted INTEGER NOT NULL DEFAULT 0, api_name TEXT, return_status TEXT, size_or_bytes INTEGER NOT NULL DEFAULT 0, can_extract INTEGER NOT NULL DEFAULT 0, sha256 TEXT, old_path TEXT, value_name TEXT, value_data TEXT, is_persistence INTEGER NOT NULL DEFAULT 0, protocol TEXT, remote_port INTEGER NOT NULL DEFAULT 0, domain_name TEXT, is_blocked INTEGER NOT NULL DEFAULT 0, module_name TEXT, caller_module TEXT, caller_trust_tier INTEGER NOT NULL DEFAULT 0, thread_id INTEGER NOT NULL DEFAULT 0, anchor_table TEXT NOT NULL, anchor_seq INTEGER NOT NULL, match_key TEXT);
+                    CREATE TABLE unified_event_links (unified_seq INTEGER NOT NULL, source_table TEXT NOT NULL, source_seq INTEGER NOT NULL, source_kind INTEGER NOT NULL, PRIMARY KEY (unified_seq, source_table, source_seq));
+                    INSERT INTO processes (instance_key, process_id, parent_process_id, process_start_key, image_name, image_path, started_at_ticks, is_alive, is_tracked_root, source, boot_seq)
+                    VALUES ('b:1:k:77001', 7700, 1000, 77001, 'legacy.exe', 'C:\Apps\legacy.exe', 638700000000000000, 1, 1, 0, 1);
+                    INSERT INTO detection_findings (finding_id, boot_seq, layer, rule_id, group_key, execution_tree_group, severity, trust_level, title, detail, occurrences, first_utc, last_utc, lead_actor, lead_pid)
+                    VALUES ('f:1:1:Hook:g1', 1, 1, 'SV.Hook.Evasion.DirectSyscall', 'Hook', 'g1', 3, 1, 'Direct syscall', 'Detail', 1, '2026-01-01T00:00:00.0000000Z', '2026-01-01T00:00:00.0000000Z', 'legacy.exe', 7700);
+                    INSERT INTO process_signal_rollups (instance_key, max_severity, total_count) VALUES ('b:1:k:77001', 3, 1);
+                    INSERT INTO sandbox_counters (metric, value) VALUES ('processes', 1), ('detection_findings', 1), ('detection_alerts', 1);
+                    """;
+                cmd.ExecuteNonQuery();
+            }
+
+            // 2. Read-only open on v7 archive must succeed without mutating schema and resolve canonical PackId fallback.
+            using (var roDb = new SandboxTelemetryDatabase("sbx-v8", "Legacy V7 Archive", dbPath, NullLogger.Instance, readOnly: true))
+            {
+                Assert.False(roDb.HasStaticProfilesTable);
+                Assert.False(roDb.HasFindingsPackIdColumn);
+                TelemetryPageResponse procPage = roDb.QueryPage(new TelemetryPageQueryRequest("sbx-v8", TelemetryPageTab.ProcessTree, FilterKey: "WithSignals"));
+                Assert.Single(procPage.Processes!);
+                DetectionAnalysisResponse analysis = roDb.GetDetectionAnalysis(new DetectionAnalysisRequest("sbx-v8"));
+                DetectionFindingDto f = Assert.Single(analysis.Findings);
+                Assert.Equal("api-hooks", f.PackId);
+            }
+
+            // 3. Read-write open upgrades v7 -> v8, creates static_profiles & pack_id, and supports non-downgrading upsert + TOCTOU override.
+            using (var rwDb = new SandboxTelemetryDatabase("sbx-v8", "Legacy V7 Archive", dbPath, NullLogger.Instance))
+            {
+                Assert.True(rwDb.HasStaticProfilesTable);
+                Assert.True(rwDb.HasFindingsPackIdColumn);
+
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                rwDb.MergeGuestBatch(
+                    "Legacy V7 Archive",
+                    new GuestTelemetryBatch(
+                        LastSequence: 10,
+                        Processes:
+                        [
+                            new(7800, 1000, "clean.exe", @"C:\Apps\clean.exe", "clean.exe", now, IsAlive: true, ProcessStartKey: 78001ul),
+                            new(7900, 1000, "tampered.exe", @"C:\Apps\tampered.exe", "tampered.exe", now, IsAlive: true, ProcessStartKey: 79001ul),
+                        ],
+                        Files:
+                        [
+                            new(10, now, "Created", @"C:\Apps\tampered.exe", "tampered.exe", 7900, 8192, "deadbeef", CanExtract: true, Source: TelemetrySource.LiveKernel),
+                        ],
+                        Registry: [],
+                        Network: [],
+                        SecuritySignals:
+                        [
+                            // Raw-only signal on clean.exe (NOT in process_signal_rollups) must NOT match WithSignals!
+                            new(1, now, "AntiDebugQuery", "Evasion", TelemetrySignalSeverity.Medium, TelemetryTrustLevel.GuestReported, 40, "PEB read", null, "clean.exe", 7800, 78001ul, TelemetrySource.UserApiHook),
+                        ]));
+
+                long revBefore = rwDb.ProcessRevision;
+                // Write HostVerified profile (source_kind = 3)
+                rwDb.UpsertStaticProfiles(
+                [
+                    new StaticProfileDbRecord(
+                        ProfileKey: "proc:k:78001",
+                        SubjectKind: StaticProfileSubjectKind.Process,
+                        SourceKind: StaticProfileSourcePriority.HostVerified,
+                        ProcessStartKey: 78001ul,
+                        NormalizedPath: @"C:\APPS\CLEAN.EXE",
+                        SignatureTrustTier: ImageSignatureTrustTier.MicrosoftApp,
+                        SignatureValid: true,
+                        VerifiedPublisherOrg: "Microsoft Corporation",
+                        SignatureAnomalies: HostAuthenticodeAnomalies.None,
+                        IsLolBin: false,
+                        IsMixedTrustLineage: false,
+                        InstallerMarker: PeInstallerRuntimeMarker.None,
+                        FormatKind: (int)StaticArtifactFormatKind.PeNative,
+                        Architecture: "x64",
+                        FileSizeBytes: 102400,
+                        MaxEntropy: 6.12,
+                        OverlaySizeBytes: 0,
+                        OverlayEntropy: null,
+                        ImportCount: 142,
+                        ExportCount: 4,
+                        ImphashMd5: "0123456789abcdef0123456789abcdef",
+                        PackerOrRuntimeTag: "MSVC",
+                        StructuralFlags: 0u,
+                        CapabilityBits: (ulong)StaticCapabilityBits.GuiApp,
+                        Capabilities: [new TelemetryStaticCapabilityDto("cap.gui", "host-interaction/gui", "Create GUI window", ["T1059"])],
+                        AttckIds: ["T1059"],
+                        Sha256: "abc123",
+                        UpdatedUtc: now),
+                    new StaticProfileDbRecord(
+                        ProfileKey: "art:C:\\APPS\\TAMPERED.EXE",
+                        SubjectKind: StaticProfileSubjectKind.Artifact,
+                        SourceKind: StaticProfileSourcePriority.HostVerified,
+                        ProcessStartKey: 0ul,
+                        NormalizedPath: @"C:\APPS\TAMPERED.EXE",
+                        SignatureTrustTier: ImageSignatureTrustTier.TrustedVendor,
+                        SignatureValid: true,
+                        VerifiedPublisherOrg: "Trusted Corp",
+                        SignatureAnomalies: HostAuthenticodeAnomalies.None,
+                        IsLolBin: false,
+                        IsMixedTrustLineage: false,
+                        InstallerMarker: PeInstallerRuntimeMarker.None,
+                        FormatKind: (int)StaticArtifactFormatKind.PeNative,
+                        Architecture: "x64",
+                        FileSizeBytes: 8192,
+                        MaxEntropy: 7.58,
+                        OverlaySizeBytes: 0,
+                        OverlayEntropy: null,
+                        ImportCount: 12,
+                        ExportCount: 0,
+                        ImphashMd5: null,
+                        PackerOrRuntimeTag: "UPX",
+                        StructuralFlags: (uint)(StaticStructuralAnomalies.PackedHighEntropy | StaticStructuralAnomalies.RwxSection),
+                        CapabilityBits: (ulong)StaticCapabilityBits.ProcessInjection,
+                        Capabilities: null,
+                        AttckIds: ["T1055"],
+                        Sha256: "deadbeef",
+                        UpdatedUtc: now),
+                ]);
+                Assert.True(rwDb.ProcessRevision > revBefore);
+
+                // Subsequent GuestHint (source_kind = 1) — even carrying non-security OversizedDigestSkipped —
+                // must NOT downgrade clean.exe's HostVerified signature/PE metrics or match WithSignals!
+                rwDb.UpsertStaticProfiles(
+                [
+                    new StaticProfileDbRecord(
+                        ProfileKey: "proc:k:78001",
+                        SubjectKind: StaticProfileSubjectKind.Process,
+                        SourceKind: StaticProfileSourcePriority.GuestHint,
+                        ProcessStartKey: 78001ul,
+                        NormalizedPath: @"C:\APPS\CLEAN.EXE",
+                        SignatureTrustTier: ImageSignatureTrustTier.Unknown,
+                        SignatureValid: false,
+                        VerifiedPublisherOrg: null,
+                        SignatureAnomalies: HostAuthenticodeAnomalies.OversizedDigestSkipped,
+                        IsLolBin: false,
+                        IsMixedTrustLineage: false,
+                        InstallerMarker: PeInstallerRuntimeMarker.None,
+                        FormatKind: 0,
+                        Architecture: null,
+                        FileSizeBytes: 0,
+                        MaxEntropy: 0.0,
+                        OverlaySizeBytes: 0,
+                        OverlayEntropy: null,
+                        ImportCount: 0,
+                        ExportCount: 0,
+                        ImphashMd5: null,
+                        PackerOrRuntimeTag: null,
+                        StructuralFlags: 0u,
+                        CapabilityBits: 0ul,
+                        Capabilities: null,
+                        AttckIds: null,
+                        Sha256: null,
+                        UpdatedUtc: now.AddSeconds(1)),
+                    // Live TOCTOU tamper on tampered.exe (even at GuestHint source_kind) MUST flag signature_anomalies!
+                    new StaticProfileDbRecord(
+                        ProfileKey: "proc:k:79001",
+                        SubjectKind: StaticProfileSubjectKind.Process,
+                        SourceKind: StaticProfileSourcePriority.GuestHint,
+                        ProcessStartKey: 79001ul,
+                        NormalizedPath: @"C:\APPS\TAMPERED.EXE",
+                        SignatureTrustTier: ImageSignatureTrustTier.Tampered,
+                        SignatureValid: false,
+                        VerifiedPublisherOrg: null,
+                        SignatureAnomalies: HostAuthenticodeAnomalies.ToctouMismatch,
+                        IsLolBin: false,
+                        IsMixedTrustLineage: false,
+                        InstallerMarker: PeInstallerRuntimeMarker.None,
+                        FormatKind: 0,
+                        Architecture: null,
+                        FileSizeBytes: 0,
+                        MaxEntropy: 0.0,
+                        OverlaySizeBytes: 0,
+                        OverlayEntropy: null,
+                        ImportCount: 0,
+                        ExportCount: 0,
+                        ImphashMd5: null,
+                        PackerOrRuntimeTag: null,
+                        StructuralFlags: 0u,
+                        CapabilityBits: 0ul,
+                        Capabilities: null,
+                        AttckIds: null,
+                        Sha256: null,
+                        UpdatedUtc: now.AddSeconds(1)),
+                ]);
+
+                // Query ProcessTree (All): verify HostVerified metrics survived on clean.exe AND artifact metrics merged on tampered.exe!
+                TelemetryPageResponse allProcs = rwDb.QueryPage(new TelemetryPageQueryRequest("sbx-v8", TelemetryPageTab.ProcessTree));
+                TelemetryProcessRecord cleanProc = Assert.Single(allProcs.Processes!, p => p.ProcessId == 7800);
+                Assert.NotNull(cleanProc.StaticProfile);
+                Assert.True(cleanProc.StaticProfile!.SignatureValid);
+                Assert.Equal("Microsoft Corporation", cleanProc.StaticProfile.VerifiedPublisherOrg);
+                Assert.Equal(142, cleanProc.StaticProfile.ImportCount);
+                Assert.Equal(6.12, cleanProc.StaticProfile.MaxEntropy, precision: 2);
+
+                TelemetryProcessRecord tamperedProc = Assert.Single(allProcs.Processes!, p => p.ProcessId == 7900);
+                Assert.NotNull(tamperedProc.StaticProfile);
+                Assert.False(tamperedProc.StaticProfile!.SignatureValid);
+                Assert.Equal((uint)HostAuthenticodeAnomalies.ToctouMismatch, tamperedProc.StaticProfile.SignatureAnomalies);
+                Assert.Equal(7.58, tamperedProc.StaticProfile.MaxEntropy, precision: 2);
+                Assert.Equal(12, tamperedProc.StaticProfile.ImportCount);
+
+                // Query Artifacts: verify StaticProfile attached to artifact!
+                TelemetryPageResponse artPage = rwDb.QueryPage(new TelemetryPageQueryRequest("sbx-v8", TelemetryPageTab.Artifacts));
+                TelemetryArtifactRecord art = Assert.Single(artPage.Artifacts!);
+                Assert.NotNull(art.StaticProfile);
+                Assert.Equal(7.58, art.StaticProfile!.MaxEntropy, precision: 2);
+
+                // Query ProcessTree ("WithSignals"): matches legacy.exe (rollup) + tampered.exe (signature_anomalies), EXCLUDES clean.exe (raw AntiDebugQuery only)!
+                TelemetryPageResponse withDetections = rwDb.QueryPage(new TelemetryPageQueryRequest("sbx-v8", TelemetryPageTab.ProcessTree, FilterKey: "WithSignals"));
+                Assert.Equal(2, withDetections.TotalCount);
+                Assert.Contains(withDetections.Processes!, p => p.ProcessId == 7700);
+                Assert.Contains(withDetections.Processes!, p => p.ProcessId == 7900);
+                Assert.DoesNotContain(withDetections.Processes!, p => p.ProcessId == 7800);
+            }
+        }
+        finally
+        {
+            SandboxTelemetryDatabase.DeleteDatabaseFiles(dbPath);
         }
     }
 }

@@ -105,6 +105,7 @@ enum {
   kSvEventFlagMemoryPayloadExtracted = 0x0100u,
   kSvEventFlagRateLimited = 0x0200u,
   kSvEventFlagTlvPayload = 0x0400u,
+  kSvEventFlagHwbpContext = 0x0800u,
 };
 
 enum {

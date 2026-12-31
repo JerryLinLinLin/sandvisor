@@ -1147,14 +1147,14 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.True(migratedChild.IsAlive);
             }
 
-            // Inspect migrated SQLite table directly to confirm schema_version='7' (v1->v7) and synthesized instance_key values.
+            // Inspect migrated SQLite table directly to confirm schema_version='8' (v1->v8) and synthesized instance_key values.
             using (var verifyConn = new SqliteConnection(legacyConnBuilder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand verCmd = verifyConn.CreateCommand())
                 {
                     verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("7", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("8", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 Dictionary<int, string> keysByPid = [];
@@ -1390,7 +1390,7 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyConn.Open();
                 using SqliteCommand verCmd = verifyConn.CreateCommand();
                 verCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("7", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("8", Convert.ToString(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
             // 2. Run VhdxOfflineDiffer with the copied_in_files baseline:
@@ -3426,20 +3426,20 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                         ]));
             }
 
-            // Verify meta.schema_version == "7", PRAGMA user_version == 7, and PRAGMA mmap_size == 0.
+            // Verify meta.schema_version == "8", PRAGMA user_version == 8, and PRAGMA mmap_size == 0.
             using (var verifyConn = new SqliteConnection(v4Builder.ToString()))
             {
                 verifyConn.Open();
                 using (SqliteCommand schemaCmd = verifyConn.CreateCommand())
                 {
                     schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("7", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("8", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand userVerCmd = verifyConn.CreateCommand())
                 {
                     userVerCmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(7L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal(8L, Convert.ToInt64(userVerCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
 
                 using (SqliteCommand mmapCmd = verifyConn.CreateCommand())
@@ -3624,11 +3624,11 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                     verifyV5.Open();
                     using SqliteCommand schemaCmd = verifyV5.CreateCommand();
                     schemaCmd.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                    Assert.Equal("7", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal("8", Convert.ToString(schemaCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
 
                     using SqliteCommand uvCmd = verifyV5.CreateCommand();
                     uvCmd.CommandText = "PRAGMA user_version;";
-                    Assert.Equal(7L, Convert.ToInt64(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
+                    Assert.Equal(8L, Convert.ToInt64(uvCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
                 }
             }
             finally
@@ -3650,9 +3650,9 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 v7Conn.Open();
                 using SqliteCommand cmd = v7Conn.CreateCommand();
                 cmd.CommandText = """
-                    PRAGMA user_version = 8;
+                    PRAGMA user_version = 9;
                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-                    INSERT INTO meta (key, value) VALUES ('schema_version', '8'), ('sandbox_name', 'Future V8 Box');
+                    INSERT INTO meta (key, value) VALUES ('schema_version', '9'), ('sandbox_name', 'Future V9 Box');
                     CREATE TABLE future_sentinel (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
                     INSERT INTO future_sentinel (id, payload) VALUES (1, 'DO_NOT_WIPE_V7_DATA');
                     """;
@@ -3661,8 +3661,8 @@ public sealed partial class BehaviorTelemetryEndToEndTests
 
             long v7LengthBefore = new FileInfo(v6DbPath).Length;
             SqliteException v7Ex = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v8-future", "Future V8 Box", v6DbPath, NullLogger.Instance));
-            Assert.Contains("8", v7Ex.Message, StringComparison.Ordinal);
+                () => _ = new SandboxTelemetryDatabase("sbx-v9-future", "Future V9 Box", v6DbPath, NullLogger.Instance));
+            Assert.Contains("9", v7Ex.Message, StringComparison.Ordinal);
 
             // Confirm file was NOT truncated/wiped and sentinel row survived intact.
             Assert.True(new FileInfo(v6DbPath).Length >= v7LengthBefore);
@@ -3671,18 +3671,18 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 verifyV7.Open();
                 using SqliteCommand checkVer = verifyV7.CreateCommand();
                 checkVer.CommandText = "PRAGMA user_version;";
-                Assert.Equal(8L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal(9L, Convert.ToInt64(checkVer.ExecuteScalar(), CultureInfo.InvariantCulture));
 
                 using SqliteCommand checkMeta = verifyV7.CreateCommand();
                 checkMeta.CommandText = "SELECT value FROM meta WHERE key = 'schema_version';";
-                Assert.Equal("8", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
+                Assert.Equal("9", Convert.ToString(checkMeta.ExecuteScalar(), CultureInfo.InvariantCulture));
 
                 using SqliteCommand checkSentinel = verifyV7.CreateCommand();
                 checkSentinel.CommandText = "SELECT payload FROM future_sentinel WHERE id = 1;";
                 Assert.Equal("DO_NOT_WIPE_V7_DATA", Convert.ToString(checkSentinel.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
-            // Also refuse when ONLY PRAGMA user_version = 8 is set (even without meta table).
+            // Also refuse when ONLY PRAGMA user_version = 9 is set (even without meta table).
             var v7UserVerBuilder = new SqliteConnectionStringBuilder
             {
                 DataSource = v6UserVerOnlyDbPath,
@@ -3694,12 +3694,12 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             {
                 v7UvConn.Open();
                 using SqliteCommand cmd = v7UvConn.CreateCommand();
-                cmd.CommandText = "PRAGMA user_version = 8; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
+                cmd.CommandText = "PRAGMA user_version = 9; CREATE TABLE keep_me (id INTEGER PRIMARY KEY); INSERT INTO keep_me VALUES (42);";
                 cmd.ExecuteNonQuery();
             }
 
             _ = Assert.Throws<SqliteException>(
-                () => _ = new SandboxTelemetryDatabase("sbx-v8-uv", "Future V8 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
+                () => _ = new SandboxTelemetryDatabase("sbx-v9-uv", "Future V9 UV", v6UserVerOnlyDbPath, NullLogger.Instance));
         }
         finally
         {
@@ -4972,6 +4972,31 @@ public sealed partial class BehaviorTelemetryEndToEndTests
         GuestTelemetryBatch exactDirBatch = collector.DrainOrGetSince(0);
         Assert.NotNull(exactDirBatch.SecuritySignals);
         Assert.Contains(exactDirBatch.SecuritySignals, s => s.SignalCode == "AgentPipeOrPathProbed" && s.ProcessId == 5003);
+
+        // Out-of-order cross-stream timestamps (HookRing draining slightly ahead of ETW by 150ms)
+        // must NOT wipe the rolling bulk-sweep window, while file mutations must NEVER be suppressed.
+        const int sweeperPid = 5004;
+        long hookTicks = DateTimeOffset.UtcNow.UtcTicks;
+        for (int targetPid = 6000; targetPid < 6012; targetPid++)
+        {
+            collector.RecordCallerProcessEnumTarget(sweeperPid, targetPid, hookTicks);
+        }
+
+        long earlierEtwTicks = hookTicks - TimeSpan.FromMilliseconds(150).Ticks;
+        Assert.True(collector.IsCallerDoingBulkProcessSweep(sweeperPid, earlierEtwTicks));
+        collector.RecordCallerProcessEnumTarget(sweeperPid, 6099, earlierEtwTicks);
+        Assert.True(collector.IsCallerDoingBulkProcessSweep(sweeperPid, hookTicks));
+
+        long earlierEtwFileTime = DateTimeOffset.FromFileTime(nowFileTime).AddMilliseconds(-150).ToFileTime();
+        collector.InspectTierAFileProbe(sweeperPid, 70004UL, @"C:\ProgramData\Svc_Rand999\agent.exe", earlierEtwFileTime, createOptions: 1u << 24, eventId: 12, isMutation: false);
+        GuestTelemetryBatch sweepReadBatch = collector.DrainOrGetSince(exactDirBatch.LastSequence);
+        Assert.DoesNotContain(sweepReadBatch.SecuritySignals ?? [], s => s.ProcessId == sweeperPid);
+
+        // Mutation or FILE_SUPERSEDE (disposition=0) must still alert even during an active bulk sweep.
+        collector.InspectTierAFileProbe(sweeperPid, 70004UL, @"C:\ProgramData\Svc_Rand999\agent.exe", earlierEtwFileTime, createOptions: 0u, eventId: 12, isMutation: false);
+        GuestTelemetryBatch supersedeBatch = collector.DrainOrGetSince(exactDirBatch.LastSequence);
+        Assert.NotNull(supersedeBatch.SecuritySignals);
+        Assert.Contains(supersedeBatch.SecuritySignals, s => s.SignalCode == "AgentPipeOrPathProbed" && s.ProcessId == sweeperPid);
     }
 
     [Fact]
@@ -5168,13 +5193,28 @@ public sealed partial class BehaviorTelemetryEndToEndTests
             Assert.False(forgedFileEvent.CanExtract);
             Assert.True(verifiedFileEvent.CanExtract);
 
-            // 3. Offline scan on destroyed-disk archived record returns PreconditionFailed.
+            // 3. Offline scan & EndSandboxAnalysis fallback on destroyed-disk archived record return PreconditionFailed;
+            //    unauthorized caller is denied with ElevationRequired.
             IpcResponse scanResp = await orchestrator.HandleRequestAsync(
                 new IpcRequest("scan-1", IpcCommandNames.RunOfflineDiskScan, SandboxId: ephId),
                 ownerCaller,
                 ct);
             Assert.False(scanResp.Success);
             Assert.Equal(IpcErrorCodes.PreconditionFailed, scanResp.ErrorCode);
+
+            IpcResponse endAnalysisResp = await orchestrator.HandleRequestAsync(
+                new IpcRequest("end-analysis-1", IpcCommandNames.EndSandboxAnalysis, SandboxId: ephId),
+                ownerCaller,
+                ct);
+            Assert.False(endAnalysisResp.Success);
+            Assert.Equal(IpcErrorCodes.PreconditionFailed, endAnalysisResp.ErrorCode);
+
+            IpcResponse endAnalysisDenied = await orchestrator.HandleRequestAsync(
+                new IpcRequest("end-analysis-denied", IpcCommandNames.EndSandboxAnalysis, SandboxId: ephId),
+                otherStandardCaller,
+                ct);
+            Assert.False(endAnalysisDenied.Success);
+            Assert.Equal(IpcErrorCodes.ElevationRequired, endAnalysisDenied.ErrorCode);
 
             // 4. ExtractArtifacts succeeds on archived record by staging the host memcapture file!
             string extractZip = Path.Combine(exportDir, "mem-extract.zip");
@@ -5750,14 +5790,16 @@ public sealed partial class BehaviorTelemetryEndToEndTests
                 Assert.Equal(6L, Convert.ToInt64(verCmd.ExecuteScalar(), CultureInfo.InvariantCulture));
             }
 
-            // Now verify RW open migrates v6 -> v7 cleanly, backfills unified_events + timeline_density_1s,
+            // Now verify RW open migrates v6 -> v8 cleanly, backfills unified_events + timeline_density_1s + static_profiles,
             // and MarkArchived converts journal_mode WAL -> DELETE!
             using (var rwDb = new SandboxTelemetryDatabase(legacyId, "Legacy Stopped V6", legacyDbPath, readOnly: false))
             {
                 Assert.False(rwDb.IsReadOnly);
-                Assert.Equal(7, rwDb.LoadedSchemaVersion);
+                Assert.Equal(8, rwDb.LoadedSchemaVersion);
                 Assert.True(rwDb.HasUnifiedEventsTable);
                 Assert.True(rwDb.HasTimelineDensityTable);
+                Assert.True(rwDb.HasStaticProfilesTable);
+                Assert.True(rwDb.HasFindingsPackIdColumn);
 
                 UnifiedBehaviorPageResponse upgradedFiles = rwDb.QueryUnifiedBehaviorPage(
                     new UnifiedBehaviorPageRequest(legacyId, UnifiedBehaviorDomain.Files));

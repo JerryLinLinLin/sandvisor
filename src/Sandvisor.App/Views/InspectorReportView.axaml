@@ -494,7 +494,7 @@
           </StackPanel>
         </Border>
 
-        <!-- Key Findings Header + R2 Segmented Rule-Layer Filter -->
+        <!-- Key Findings Header + Dynamic Synced Rule-Pack SegTrack (Shows Only Packs with Hits) -->
         <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding HasAnyReportFindings}">
           <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
             <TextBlock Text="{Binding InspectorReportSectionFindings, Source={x:Static loc:Loc.Instance}}"
@@ -502,34 +502,24 @@
                        FontWeight="SemiBold"
                        Foreground="{DynamicResource InkSecondaryBrush}"
                        VerticalAlignment="Center" />
-            <Border Classes="SegTrack">
-              <StackPanel Orientation="Horizontal" Spacing="2">
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsReportRuleFilterAll}"
-                        Command="{Binding SetReportRuleFilterCommand}"
-                        CommandParameter="All"
-                        Content="{Binding InspectorFilterAll, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsReportRuleFilterSpecific}"
-                        Command="{Binding SetReportRuleFilterCommand}"
-                        CommandParameter="Specific"
-                        Content="{Binding InspectorReportRuleLayerSpecific, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsReportRuleFilterApiHook}"
-                        Command="{Binding SetReportRuleFilterCommand}"
-                        CommandParameter="ApiHook"
-                        Content="{Binding InspectorReportRuleLayerApiHook, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsReportRuleFilterGeneric}"
-                        Command="{Binding SetReportRuleFilterCommand}"
-                        CommandParameter="Generic"
-                        Content="{Binding InspectorReportRuleLayerGeneric, Source={x:Static loc:Loc.Instance}}" />
-                <Button Classes="SegBtn"
-                        Classes.Active="{Binding IsReportRuleFilterCustom}"
-                        Command="{Binding SetReportRuleFilterCommand}"
-                        CommandParameter="Custom"
-                        Content="{Binding InspectorReportRuleLayerCustom, Source={x:Static loc:Loc.Instance}}" />
-              </StackPanel>
+            <Border Classes="SegTrack" IsVisible="{Binding HasReportRulePackTabs}">
+              <ItemsControl x:Name="ReportRulePackSegItems" ItemsSource="{Binding ReportRulePackTabs}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <StackPanel Orientation="Horizontal" Spacing="2" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="vm:InspectorReportPackTabItem">
+                    <Button Classes="SegBtn"
+                            Classes.Active="{Binding IsActive}"
+                            Command="{Binding #ReportRoot.((vm:InspectorViewModel)DataContext).SelectReportRulePackCommand}"
+                            CommandParameter="{Binding PackId}"
+                            Content="{Binding ShortLabel}"
+                            ToolTip.Tip="{Binding FullTooltip}" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
             </Border>
           </StackPanel>
           <TextBlock Grid.Column="1"

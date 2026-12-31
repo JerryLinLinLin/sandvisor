@@ -81,6 +81,7 @@ public static class TelemetryStreamProtocol
         StructuredEtwEvents = 10,
         ScriptAndAmsiBlobs = 11,
         ImageSignatureExtensions = 12,
+        ImageSignatureStaticMetrics = 13,
     }
 
     public const int ProtocolVersion = 1;
@@ -689,6 +690,7 @@ public static class TelemetryStreamProtocol
         bool hasScriptBlobs = scriptBlobs is { Count: > 0 };
 
         bool hasImageSignatureExtensions = false;
+        bool hasImageSignatureStaticMetrics = false;
         if (hasImageSignatures)
         {
             int sigCheckCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
@@ -700,7 +702,14 @@ public static class TelemetryStreamProtocol
                     || sig.StaticCapabilityBits != StaticCapabilityBits.None)
                 {
                     hasImageSignatureExtensions = true;
-                    break;
+                }
+
+                if (sig.ArchitectureCode != 0
+                    || sig.MaxEntropyCenti != 0
+                    || sig.ImportCount != 0
+                    || sig.StaticMetricsFlags != 0)
+                {
+                    hasImageSignatureStaticMetrics = true;
                 }
             }
         }
@@ -716,7 +725,8 @@ public static class TelemetryStreamProtocol
             + (hasRegistryExtensions ? 1 : 0)
             + (hasStructuredEtw ? 1 : 0)
             + (hasScriptBlobs ? 1 : 0)
-            + (hasImageSignatureExtensions ? 1 : 0);
+            + (hasImageSignatureExtensions ? 1 : 0)
+            + (hasImageSignatureStaticMetrics ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -1025,6 +1035,22 @@ public static class TelemetryStreamProtocol
                     WriteByte(body, (byte)sig.ImageKind);
                     WriteUInt32(body, (uint)sig.StaticStructuralAnomalies);
                     WriteUInt64(body, (ulong)sig.StaticCapabilityBits);
+                }
+            }
+
+            if (hasImageSignatureStaticMetrics)
+            {
+                int sigCount = Math.Min(imageSignatures!.Count, MaxImageSignaturesPerBatch);
+                WriteByte(body, (byte)ExtensionSubBlockKind.ImageSignatureStaticMetrics);
+                WriteInt32(body, sizeof(int) + (sigCount * (sizeof(byte) + sizeof(byte) + sizeof(ushort) + sizeof(ushort))));
+                WriteInt32(body, sigCount);
+                for (int i = 0; i < sigCount; i++)
+                {
+                    GuestProcessImageSignatureEvent sig = imageSignatures[i];
+                    WriteByte(body, sig.ArchitectureCode);
+                    WriteByte(body, sig.StaticMetricsFlags);
+                    WriteUInt16(body, sig.MaxEntropyCenti);
+                    WriteUInt16(body, sig.ImportCount);
                 }
             }
         }
@@ -1619,6 +1645,31 @@ public static class TelemetryStreamProtocol
                                     ImageKind = imgKind,
                                     StaticStructuralAnomalies = structuralFlags,
                                     StaticCapabilityBits = capBits,
+                                };
+                            }
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.ImageSignatureStaticMetrics:
+                    {
+                        int sigAvail = imageSignatures?.Count ?? 0;
+                        int metricsCount = subReader.ReadBoundedCount(sigAvail, "image_signature_static_metrics");
+                        for (int i = 0; i < metricsCount; i++)
+                        {
+                            byte archCode = subReader.ReadByte();
+                            byte metricsFlags = subReader.ReadByte();
+                            ushort maxEntropyCenti = subReader.ReadUInt16();
+                            ushort importCount = subReader.ReadUInt16();
+                            if (archCode != 0 || metricsFlags != 0 || maxEntropyCenti != 0 || importCount != 0)
+                            {
+                                imageSignatures![i] = imageSignatures[i] with
+                                {
+                                    ArchitectureCode = archCode,
+                                    StaticMetricsFlags = metricsFlags,
+                                    MaxEntropyCenti = maxEntropyCenti,
+                                    ImportCount = importCount,
                                 };
                             }
                         }

@@ -64,6 +64,7 @@ internal sealed class DetectionEventAdapter
     private const long WfpExfilBytesThreshold = 65_536L;
     private const int MaxFieldChars = 16_384;
     private const int MaxApiPathChars = 512;
+    private const uint ApiEventFlagHwbpContext = 0x0800u;
     private const double HostNetworkAttributionWindowMs = 3_000.0;
     private static readonly TimeSpan s_hookCoincidenceWindow = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan s_wfpBurstWindow = TimeSpan.FromSeconds(60);
@@ -502,6 +503,8 @@ internal sealed class DetectionEventAdapter
     private DateTimeOffset? _lastWfpBurstSignalUtc;
     private DateTimeOffset? _lastWfpBreachSignalUtc;
     private bool _guestAgentDiskTamperSignalEmitted;
+    private readonly HashSet<string> _mutatedModuleMetadataPaths = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxMutatedModuleMetadataPaths = 1024;
 
     public DetectionEventAdapter(int bootSeq = 1, Func<long>? timestampProvider = null)
     {
@@ -770,6 +773,27 @@ internal sealed class DetectionEventAdapter
             ? batch.ScriptBlobs
             : null;
 
+        if (files is not null && scriptBlobs is not null)
+        {
+            for (int i = 0; i < files.Count; i++)
+            {
+                TelemetryFileEvent f = files[i];
+                string? evName = MapFileActionToEventName(f.Action);
+                if (evName is "file.create" or "file.write" or "file.rename")
+                {
+                    if (!string.IsNullOrWhiteSpace(f.Path))
+                    {
+                        RecordMutatedModuleMetadataPath(SanitizeField(f.Path, MaxFieldChars));
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(f.OldPath))
+                    {
+                        RecordMutatedModuleMetadataPath(SanitizeField(f.OldPath, MaxFieldChars));
+                    }
+                }
+            }
+        }
+
         // Pre-seed dropped-executable writes by already-tracked writers (Files + BITS FileTransfer)
         // so same-batch breakaway launches inherit the dropper's immutable ExecutionTreeGroup at creation time.
         if (batch.Processes is { Count: > 0 })
@@ -784,11 +808,17 @@ internal sealed class DetectionEventAdapter
                         && f.ProcessId > 0
                         && !string.IsNullOrWhiteSpace(f.Path))
                     {
+                        string sanitizedPath = SanitizeField(f.Path, MaxFieldChars);
                         RecordDroppedExecutableWrite(
-                            SanitizeField(f.Path, MaxFieldChars),
+                            sanitizedPath,
                             f.ProcessId,
                             ResolveEventStartKey(f.ProcessId, f.ProcessStartKey),
                             NormalizeTimestamp(f.TimestampUtc));
+                        RecordMutatedModuleMetadataPath(sanitizedPath);
+                        if (!string.IsNullOrWhiteSpace(f.OldPath))
+                        {
+                            RecordMutatedModuleMetadataPath(SanitizeField(f.OldPath, MaxFieldChars));
+                        }
                     }
                 }
             }
@@ -1916,6 +1946,11 @@ internal sealed class DetectionEventAdapter
         if (eventName is "file.create" or "file.write" or "file.rename" && pid > 0)
         {
             RecordDroppedExecutableWrite(cleanPath, pid, startKey, NormalizeTimestamp(ev.TimestampUtc));
+            RecordMutatedModuleMetadataPath(cleanPath);
+            if (!string.IsNullOrWhiteSpace(ev.OldPath))
+            {
+                RecordMutatedModuleMetadataPath(SanitizeField(ev.OldPath, MaxFieldChars));
+            }
         }
 
         if (eventName == "file.rename" && !string.IsNullOrWhiteSpace(ev.OldPath))
@@ -2138,6 +2173,25 @@ internal sealed class DetectionEventAdapter
             return null;
         }
 
+        // Defense-in-depth for GetAsyncKeyState: ignore UI mouse buttons and modifier/lock keys
+        // (matching native C17 sv_hooks_evasion_unhook.c filter) so desktop apps/scalers polling
+        // shift/ctrl/alt/mouse never feed keylogger burst rules.
+        uint? parsedAsyncKeyVkey = null;
+        if (string.Equals(apiToken, "GetAsyncKeyState", StringComparison.Ordinal))
+        {
+            string? rawVkey = ExtractNamedArgValue(api.ArgumentsSummary ?? string.Empty, "vkey=")
+                ?? ExtractNamedArgValue(api.Detail ?? string.Empty, "vkey=");
+            if (TryParseUintToken(rawVkey, out uint vkeyVal))
+            {
+                if (IsBenignUiMouseOrModifierVkey(vkeyVal))
+                {
+                    return null;
+                }
+
+                parsedAsyncKeyVkey = vkeyVal & 0xFFu;
+            }
+        }
+
         int pid = api.ProcessId;
         ulong startKey = ResolveEventStartKey(pid, api.ProcessStartKey);
         if (startKey == 0)
@@ -2182,7 +2236,8 @@ internal sealed class DetectionEventAdapter
 
         // API-Hook container taint propagation: record cross-process injection targeting a container
         // and unbacked process spawns originating from an already-tainted container.
-        if (isRemote && IsRemoteInjectionApi(apiToken, api))
+        // Never taint on OS SystemUi (CallerTrustTier == 0) internal process creation writes.
+        if (isRemote && api.CallerTrustTier >= 1u && IsRemoteInjectionApi(apiToken, api))
         {
             RecordTaintedContainerEdge(
                 injectorPid: pid,
@@ -2191,6 +2246,11 @@ internal sealed class DetectionEventAdapter
                 targetStartKey: 0UL,
                 timestampUtc: timestamp,
                 fromApiHook: true);
+        }
+
+        if (parsedAsyncKeyVkey.HasValue)
+        {
+            fields["operation"] = string.Create(CultureInfo.InvariantCulture, $"vk_0x{parsedAsyncKeyVkey.Value:X2}");
         }
 
         TrackUnbackedSpawnedChildPrePass(api);
@@ -2292,16 +2352,27 @@ internal sealed class DetectionEventAdapter
         }
 
         // Guest-reported security signals (both UserApiHook AND LiveKernel Tier-A signals).
-        int pid = signal.ProcessId;
-        if (pid <= 0)
-        {
-            return null;
-        }
-
         string apiToken = SanitizeApiIdentifier(signal.SignalCode);
         if (apiToken.Length == 0)
         {
             return null;
+        }
+
+        string categoryToken = SanitizeApiIdentifier(signal.Category);
+        int pid = signal.ProcessId;
+        if (pid <= 0)
+        {
+            bool allowSystemEtwTamper = string.Equals(categoryToken, "EtwTamper", StringComparison.Ordinal)
+                || string.Equals(apiToken, "EtwSessionStoppedExternally", StringComparison.Ordinal)
+                || string.Equals(apiToken, "EtwProviderSilentlyBlinded", StringComparison.Ordinal);
+            if (!allowSystemEtwTamper)
+            {
+                return null;
+            }
+
+            // Preserve unattributed kernel/system ETW watchdog tamper signals using PID 4 (System)
+            // so OpenRuleSession accepts api.signal and matches SV.Hook.Integrity.WatchdogEtwTamper.
+            pid = 4;
         }
 
         ulong startKey = ResolveEventStartKey(pid, signal.ProcessStartKey);
@@ -2315,7 +2386,6 @@ internal sealed class DetectionEventAdapter
             ["api"] = apiToken,
         };
 
-        string categoryToken = SanitizeApiIdentifier(signal.Category);
         if (categoryToken.Length > 0)
         {
             guestFields["category"] = categoryToken;
@@ -3382,7 +3452,14 @@ internal sealed class DetectionEventAdapter
             }
         }
 
-        // 21. Vectored Exception Handler registration trust (RtlAddVectoredExceptionHandler).
+        // 21. Vectored Exception Handler registration trust (RtlAddVectoredExceptionHandler)
+        //     and hardware-breakpoint debug register writes (NtSetContextThread / RtlWow64SetThreadContext).
+        if (apiToken is "NtSetContextThread" or "RtlWow64SetThreadContext"
+            && (api.Flags & ApiEventFlagHwbpContext) != 0u)
+        {
+            fields["tag"] = "hwbp_dr_set";
+        }
+
         if (apiToken == "RtlAddVectoredExceptionHandler")
         {
             string? rawHandlerTrust = ExtractNamedArgValue(summary, "handlerTrust=")
@@ -3415,11 +3492,15 @@ internal sealed class DetectionEventAdapter
             string? rawTokenType = ExtractNamedArgValue(summary, "tokenType=") ?? ExtractNamedArgValue(detail, "tokenType=");
             string safeOp = SanitizeApiIdentifier(rawTokenType);
             fields["operation"] = safeOp.Length > 0 ? safeOp : "token_duplicate";
-            fields["tag"] = "token_duplicate";
+            bool isHighRiskDup = string.Equals(safeOp, "TokenPrimary", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("access=0x2000000", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("access=0x02000000", StringComparison.OrdinalIgnoreCase)
+                || summary.Contains("access=0xF01FF", StringComparison.OrdinalIgnoreCase);
+            fields["tag"] = isHighRiskDup ? "token_duplicate_primary" : "token_duplicate";
         }
-        else if (apiToken == "SetThreadToken")
+        else if (apiToken is "SetThreadToken" or "ImpersonateLoggedOnUser")
         {
-            fields["operation"] = "set_thread_token";
+            fields["operation"] = apiToken == "SetThreadToken" ? "set_thread_token" : "impersonate_logged_on_user";
             fields["tag"] = "token_impersonate";
         }
         else if (apiToken == "CreateProcessWithTokenW")
@@ -4925,6 +5006,11 @@ internal sealed class DetectionEventAdapter
                     fields["commandLine"] = cleanDetail;
                 }
 
+                if (IsInboxWindowsScmEventLogSubscription(cleanAction, cleanTarget, cleanDetail, cleanExtra, subClass))
+                {
+                    fields["tag"] = "wmi_inbox_scm_eventlog";
+                }
+
                 break;
             }
 
@@ -5435,6 +5521,10 @@ internal sealed class DetectionEventAdapter
         }
 
         string contentTags = ComputeScriptContentTags(cleanContent);
+        if (IsUnmodifiedWindowsBuiltInPowerShellModuleMetadata(blob, cleanContent, contentTags))
+        {
+            return null;
+        }
         var fields = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["scriptKind"] = scriptKind,
@@ -5474,6 +5564,201 @@ internal sealed class DetectionEventAdapter
         {
             TrustLevel = EventTrustLevel.GuestReported,
         };
+    }
+
+    private void RecordMutatedModuleMetadataPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || _mutatedModuleMetadataPaths.Count >= MaxMutatedModuleMetadataPaths)
+        {
+            return;
+        }
+
+        string normalized = path.Trim().Replace('/', '\\');
+        if (IsWindowsBuiltInPowerShellModuleMetadataPath(normalized))
+        {
+            _mutatedModuleMetadataPaths.Add(normalized);
+        }
+    }
+
+    private bool IsUnmodifiedWindowsBuiltInPowerShellModuleMetadata(
+        TelemetryScriptBlobEvent blob,
+        string cleanContent,
+        string contentTags)
+    {
+        if (blob.Kind != TelemetryScriptBlobKind.AmsiBuffer)
+        {
+            return false;
+        }
+
+        string? candidatePath = IsWindowsBuiltInPowerShellModuleMetadataPath(blob.ScriptId)
+            ? blob.ScriptId
+            : (IsWindowsBuiltInPowerShellModuleMetadataPath(blob.PathOrAppName) ? blob.PathOrAppName : null);
+        if (candidatePath is null)
+        {
+            return false;
+        }
+
+        string normalized = candidatePath.Trim().Replace('/', '\\');
+        if (_mutatedModuleMetadataPaths.Contains(normalized))
+        {
+            return false;
+        }
+
+        string trimmed = cleanContent.TrimStart();
+        if (normalized.EndsWith(".psd1", StringComparison.OrdinalIgnoreCase))
+        {
+            // Only benign declarative module manifests may be suppressed; any non-manifest tag
+            // (amsi_bypass, etw_bypass, obfuscation, credential_dump, reflective_load, shellcode_alloc,
+            // wmi_task_persistence, embedded_pe, etc.) or active command invocation is ALWAYS scanned.
+            if (!OnlyManifestBenignableTags(contentTags)
+                || ContainsActiveScriptAttackIndicator(cleanContent)
+                || !StartsWithDeclarativePsd1Header(trimmed))
+            {
+                return false;
+            }
+
+            return cleanContent.Contains("ModuleVersion", StringComparison.OrdinalIgnoreCase)
+                || cleanContent.Contains("GUID", StringComparison.OrdinalIgnoreCase)
+                || cleanContent.Contains("CmdletsToExport", StringComparison.OrdinalIgnoreCase)
+                || cleanContent.Contains("FunctionsToExport", StringComparison.OrdinalIgnoreCase)
+                || cleanContent.Contains("RootModule", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // For .cdxml / .ps1xml: must be leading XML markup with zero detected threat tags and no <ScriptBlock>.
+        return trimmed.StartsWith('<')
+            && contentTags.Length == 0
+            && !ContainsActiveScriptAttackIndicator(cleanContent)
+            && !cleanContent.Contains("<ScriptBlock", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool OnlyManifestBenignableTags(string contentTags)
+    {
+        if (string.IsNullOrEmpty(contentTags))
+        {
+            return true;
+        }
+
+        ReadOnlySpan<char> remaining = contentTags.AsSpan();
+        while (!remaining.IsEmpty)
+        {
+            int sep = remaining.IndexOf(',');
+            ReadOnlySpan<char> token = (sep >= 0 ? remaining[..sep] : remaining).Trim();
+            if (!token.IsEmpty
+                && !token.Equals("download_cradle", StringComparison.Ordinal)
+                && !token.Equals("security_tamper", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (sep < 0)
+            {
+                break;
+            }
+
+            remaining = remaining[(sep + 1)..];
+        }
+
+        return true;
+    }
+
+    private static bool StartsWithDeclarativePsd1Header(string trimmed)
+    {
+        // Allow optional leading '#' comment lines before '@{', but reject any code statement before '@{'.
+        int pos = 0;
+        while (pos < trimmed.Length)
+        {
+            while (pos < trimmed.Length && char.IsWhiteSpace(trimmed[pos]))
+            {
+                pos++;
+            }
+
+            if (pos >= trimmed.Length)
+            {
+                return false;
+            }
+
+            if (trimmed[pos] == '#')
+            {
+                int nl = trimmed.IndexOf('\n', pos);
+                if (nl < 0)
+                {
+                    return false;
+                }
+
+                pos = nl + 1;
+                continue;
+            }
+
+            return trimmed.AsSpan(pos).StartsWith("@{", StringComparison.Ordinal);
+        }
+
+        return false;
+    }
+
+    private static bool ContainsActiveScriptAttackIndicator(string content) =>
+        content.Contains('|')
+        || content.Contains("New-Object", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Net.WebClient", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("DownloadString", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("DownloadData", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("DownloadFile", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("FromBase64String", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("AmsiUtils", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("AmsiScanBuffer", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("VirtualAlloc", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("scriptblock::Create", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Add-MpPreference -", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Set-MpPreference -", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Invoke-WebRequest -", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Invoke-RestMethod -", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Invoke-Expression ", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Invoke-Expression(", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("IEX ", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("IEX(", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Start-Process ", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("wevtutil", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("netsh ", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Clear-EventLog", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Remove-EventLog", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("-ExclusionPath", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("DisableRealtimeMonitoring", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("DisableBehaviorMonitoring", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("DisableIOAVProtection", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("Invoke-Mimikatz", StringComparison.OrdinalIgnoreCase)
+        || content.Contains("MiniDumpWriteDump", StringComparison.OrdinalIgnoreCase)
+        || content.Contains(" -EncodedCommand", StringComparison.OrdinalIgnoreCase)
+        || content.Contains(" -enc ", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsWindowsBuiltInPowerShellModuleMetadataPath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string normalizedPath = rawPath.Trim().Replace('/', '\\');
+        if (normalizedPath.Length < 40
+            || normalizedPath.Contains("..", StringComparison.Ordinal)
+            || !char.IsAsciiLetter(normalizedPath[0])
+            || normalizedPath[1] != ':')
+        {
+            return false;
+        }
+
+        // Only static module metadata files (.psd1 / .cdxml / .ps1xml) — NEVER executable .psm1/.ps1 code.
+        bool isMetadataExt = normalizedPath.EndsWith(".psd1", StringComparison.OrdinalIgnoreCase)
+            || normalizedPath.EndsWith(".cdxml", StringComparison.OrdinalIgnoreCase)
+            || normalizedPath.EndsWith(".ps1xml", StringComparison.OrdinalIgnoreCase);
+        if (!isMetadataExt)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> afterDrive = normalizedPath.AsSpan(2);
+        return afterDrive.StartsWith(@"\Windows\System32\WindowsPowerShell\v1.0\Modules\", StringComparison.OrdinalIgnoreCase)
+            || afterDrive.StartsWith(@"\Windows\SysWOW64\WindowsPowerShell\v1.0\Modules\", StringComparison.OrdinalIgnoreCase)
+            || afterDrive.StartsWith(@"\Program Files\WindowsPowerShell\Modules\", StringComparison.OrdinalIgnoreCase)
+            || afterDrive.StartsWith(@"\Program Files (x86)\WindowsPowerShell\Modules\", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static string ComputeScriptContentTags(string? content)
@@ -6571,6 +6856,123 @@ internal sealed class DetectionEventAdapter
         }
 
         return string.Empty;
+    }
+
+    private static bool IsBenignUiMouseOrModifierVkey(uint vkey)
+    {
+        uint code = vkey & 0xFFu;
+        if (code is >= 0x01u and <= 0x06u)
+        {
+            return true;
+        }
+
+        if (code is >= 0x10u and <= 0x14u)
+        {
+            return true;
+        }
+
+        if (code is 0x5Bu or 0x5Cu or 0x90u or 0x91u)
+        {
+            return true;
+        }
+
+        return code is >= 0xA0u and <= 0xA5u;
+    }
+
+    private static bool IsInboxWindowsScmEventLogSubscription(
+        string action,
+        string target,
+        string detail,
+        string extra,
+        string wmiClass)
+    {
+        if (wmiClass.Contains("CommandLineEventConsumer", StringComparison.OrdinalIgnoreCase)
+            || wmiClass.Contains("ActiveScriptEventConsumer", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string combined = string.Concat(target, " ", detail, " ", extra);
+        if (combined.Contains("CommandLineEventConsumer", StringComparison.OrdinalIgnoreCase)
+            || combined.Contains("ActiveScriptEventConsumer", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string ns = target;
+        int sep = ns.IndexOf("::", StringComparison.Ordinal);
+        if (sep >= 0)
+        {
+            ns = ns[..sep];
+        }
+
+        string normNs = ns.Trim().Replace('/', '\\');
+        while (normNs.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            normNs = normNs[4..];
+        }
+
+        if (!string.Equals(normNs, @"root\cimv2", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string trimmedDetail = detail.Trim();
+        if (string.Equals(action, "EventFilter", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(action, "TempSubscription", StringComparison.OrdinalIgnoreCase))
+        {
+            string collapsed = CollapseAsciiWhitespace(trimmedDetail);
+            return string.Equals(collapsed, "SELECT * FROM MSFT_SCMEventLogEvent", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (string.Equals(action, "PermanentSubscription", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Equals(
+                trimmedDetail,
+                "NTEventLogEventConsumer=\"SCM Event Log Consumer\"",
+                StringComparison.OrdinalIgnoreCase)
+                || string.Equals(
+                    trimmedDetail,
+                    "NTEventLogEventConsumer.Name=\"SCM Event Log Consumer\"",
+                    StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
+
+    private static string CollapseAsciiWhitespace(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(input.Length);
+        bool prevSpace = false;
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (char.IsWhiteSpace(c))
+            {
+                if (!prevSpace && sb.Length > 0)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(c);
+                prevSpace = false;
+            }
+        }
+
+        if (sb.Length > 0 && sb[^1] == ' ')
+        {
+            sb.Length--;
+        }
+
+        return sb.ToString();
     }
 
     private static string ClassifyWmiSubscriptionClass(string action, string combinedText)

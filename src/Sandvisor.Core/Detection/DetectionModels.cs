@@ -104,12 +104,18 @@ public sealed record DetectionAnalysisRequest(
     int MaxFindings = 512,
     string? LanguageCode = null);
 
+public static class DetectionSliceDriverPacks
+{
+    public const string DecisionModel = "decision-model";
+}
+
 public sealed record DetectionSliceDriverDto(
     string RuleId,
     AstaRuleLayer Layer,
     TelemetrySignalSeverity Severity,
     double WeightDelta,
-    string? Title = null);
+    string? Title = null,
+    string? PackId = null);
 
 public sealed record DetectionSliceDto(
     int SliceIndex,
@@ -144,7 +150,8 @@ public sealed record DetectionFindingDto(
     IReadOnlyList<string>? EvidenceSummaries = null,
     string? GroupTitle = null,
     string? BenignContext = null,
-    string? MaliciousContext = null);
+    string? MaliciousContext = null,
+    string? PackId = null);
 
 public sealed record DetectionAttckHitDto(
     string TechniqueId,
@@ -441,7 +448,8 @@ public sealed record JuliusUntrustedContextDigest(
     IReadOnlyList<string>? NetworkEndpoints = null,
     IReadOnlyList<string>? NotableFiles = null,
     IReadOnlyList<string>? PersistenceWrites = null,
-    IReadOnlyList<string>? ScriptTokens = null);
+    IReadOnlyList<string>? ScriptTokens = null,
+    IReadOnlyList<string>? SuspiciousApiCalls = null);
 
 public sealed record JuliusSemanticDeltaSummary(
     int NewUntrustedOrLolBinProcesses = 0,
@@ -454,7 +462,8 @@ public sealed record JuliusSemanticDeltaSummary(
     int NewApiSuspiciousEvents = 0,
     int NewNonCacheFileMutations = 0,
     int NewFindingOccurrences = 0,
-    long HostEgressBytesInLast60s = 0);
+    long HostEgressBytesInLast60s = 0,
+    int NewUnsignedOnlyProcesses = 0);
 
 public enum JuliusDecisionCallTier : byte
 {
@@ -521,7 +530,8 @@ public sealed record JuliusFindingInput(
     bool IsBrowserActor = false,
     bool IsMixedTrustActor = false,
     bool IsUntrustedOrLolBinActor = false,
-    int? HardCeilingCap = null);
+    int? HardCeilingCap = null,
+    string? PackId = null);
 
 public sealed record JuliusSliceInput(
     int SliceIndex,
@@ -550,7 +560,14 @@ public sealed record JuliusSliceInput(
     long HostEgressTotalBytes = 0,
     long HostEgressDeltaBytes = 0,
     bool StrictRedaction = false,
-    bool HasActiveTrackedUserWorkload = false);
+    bool HasActiveTrackedUserWorkload = false,
+    int DeltaNewRulesSinceLastModel = 0,
+    int DeltaProcSinceLastModel = 0,
+    int DeltaFileSinceLastModel = 0,
+    int DeltaPersistSinceLastModel = 0,
+    int DeltaNetSinceLastModel = 0,
+    int DeltaApiSuspSinceLastModel = 0,
+    int DeltaBlockedNetSinceLastModel = 0);
 
 public sealed record JuliusStateSnapshot(
     int BootSeq = 1,
@@ -591,7 +608,14 @@ public sealed record JuliusStateSnapshot(
     IReadOnlyDictionary<string, JuliusClusterRiskState>? ClusterStates = null,
     IReadOnlyDictionary<string, string>? ClusterAliases = null,
     int SemanticMilestoneStreak = 0,
-    double? LastSemanticMilestoneElapsedSec = null);
+    double? LastSemanticMilestoneElapsedSec = null,
+    int? LastModelDetScore = null,
+    int? BenignFastDecayStartNonQuietCount = null);
+
+public sealed record JuliusModelReason(
+    string Code,
+    IReadOnlyList<string> Anchors,
+    string Summary);
 
 public sealed record JuliusModelAnswer(
     double BenignProbability,
@@ -599,7 +623,10 @@ public sealed record JuliusModelAnswer(
     double SuspiciousProbability,
     double MaliciousProbability,
     IReadOnlyDictionary<string, double> BenignAxisProbabilities,
-    IReadOnlyDictionary<string, double> MaliciousAxisProbabilities);
+    IReadOnlyDictionary<string, double> MaliciousAxisProbabilities,
+    IReadOnlyList<JuliusModelReason>? Reasons = null,
+    bool IsGenerativeLlm = false,
+    string? ModelDisplayName = null);
 
 public sealed record JuliusDecisionResult(
     JuliusStateSnapshot State,
@@ -612,7 +639,8 @@ public sealed record JuliusDecisionResult(
     string? ModelTriggerReason,
     bool IsReservedBudgetTrigger,
     IReadOnlyList<DetectionRadarAxisDto> BenignRadarAxes,
-    IReadOnlyList<DetectionRadarAxisDto> MaliciousRadarAxes);
+    IReadOnlyList<DetectionRadarAxisDto> MaliciousRadarAxes,
+    bool HasNewSuspiciousFinding = false);
 
 public sealed record JuliusBackfillSliceRecord(
     int SliceIndex,
@@ -627,7 +655,9 @@ public sealed record JuliusBackfillSliceRecord(
     string? WorstClusterId = null,
     bool HadStrongSpecificApiOrHost = false,
     bool HadCriticalSpecificOrHost = false,
-    int NonQuietSliceCount = 0);
+    int NonQuietSliceCount = 0,
+    bool HasNewSuspiciousFinding = false,
+    bool HasSemanticMilestone = false);
 
 public sealed record JuliusBackfillResult(
     JuliusStateSnapshot UpdatedState,
@@ -933,6 +963,26 @@ internal sealed record NeroLlmResponseWire(
     [property: JsonPropertyName("cited_finding_ids")] IReadOnlyList<string>? CitedFindingIds = null,
     [property: JsonPropertyName("recommended_actions")] IReadOnlyList<string>? RecommendedActions = null);
 
+internal sealed record LlmDecisionReasonWire(
+    [property: JsonPropertyName("code")] string? Code,
+    [property: JsonPropertyName("anchors")] IReadOnlyList<string>? Anchors = null,
+    [property: JsonPropertyName("summary")] string? Summary = null);
+
+internal sealed record LlmDecisionRiskWire(
+    [property: JsonPropertyName("benign")] double Benign,
+    [property: JsonPropertyName("low_risk")] double LowRisk,
+    [property: JsonPropertyName("suspicious")] double Suspicious,
+    [property: JsonPropertyName("malicious")] double Malicious);
+
+internal sealed record LlmDecisionAxisWire(
+    [property: JsonPropertyName("axis")] string? Axis,
+    [property: JsonPropertyName("score")] double Score);
+
+internal sealed record LlmDecisionResponseWire(
+    [property: JsonPropertyName("reasons")] IReadOnlyList<LlmDecisionReasonWire>? Reasons = null,
+    [property: JsonPropertyName("risk")] LlmDecisionRiskWire? Risk = null,
+    [property: JsonPropertyName("axes")] IReadOnlyList<LlmDecisionAxisWire>? Axes = null);
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -997,6 +1047,9 @@ internal sealed record NeroLlmResponseWire(
 [JsonSerializable(typeof(Dictionary<string, double>))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(IReadOnlyList<string>))]
+[JsonSerializable(typeof(TelemetryStaticCapabilityDto))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetryStaticCapabilityDto>))]
+[JsonSerializable(typeof(TelemetryStaticProfileDto))]
 [JsonSerializable(typeof(List<double>))]
 [JsonSerializable(typeof(IReadOnlyList<double>))]
 public sealed partial class DetectionJsonContext : JsonSerializerContext;
@@ -1014,4 +1067,8 @@ public sealed partial class DetectionJsonContext : JsonSerializerContext;
 [JsonSerializable(typeof(GeminiGenerateContentRequestWire))]
 [JsonSerializable(typeof(NeroRedactedTelemetryWire))]
 [JsonSerializable(typeof(NeroLlmResponseWire))]
+[JsonSerializable(typeof(LlmDecisionReasonWire))]
+[JsonSerializable(typeof(LlmDecisionRiskWire))]
+[JsonSerializable(typeof(LlmDecisionAxisWire))]
+[JsonSerializable(typeof(LlmDecisionResponseWire))]
 internal sealed partial class DetectionWireJsonContext : JsonSerializerContext;

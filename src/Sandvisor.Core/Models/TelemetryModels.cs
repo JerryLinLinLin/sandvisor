@@ -43,6 +43,38 @@ public enum TelemetrySignalSeverity
     Critical = 4,
 }
 
+public sealed record TelemetryStaticCapabilityDto(
+    string CapabilityId,
+    string Namespace,
+    string Title,
+    IReadOnlyList<string> AttckIds,
+    bool IsHighSpecificityMalicious = false);
+
+public sealed record TelemetryStaticProfileDto(
+    string SignatureTrustTier,
+    bool SignatureValid,
+    string? VerifiedPublisherOrg = null,
+    uint SignatureAnomalies = 0,
+    bool IsLolBin = false,
+    bool IsMixedTrustLineage = false,
+    string? InstallerMarker = null,
+    string? FormatKind = null,
+    string? Architecture = null,
+    long FileSizeBytes = 0,
+    double MaxEntropy = 0,
+    long OverlaySizeBytes = 0,
+    double? OverlayEntropy = null,
+    int ImportCount = 0,
+    int ExportCount = 0,
+    string? ImphashMd5 = null,
+    string? PackerOrRuntimeTag = null,
+    uint StructuralFlags = 0,
+    ulong CapabilityBits = 0,
+    IReadOnlyList<TelemetryStaticCapabilityDto>? Capabilities = null,
+    IReadOnlyList<string>? AttckIds = null,
+    string? Sha256 = null,
+    int SourceKind = 0);
+
 public sealed record TelemetryProcessRecord(
     int ProcessId,
     int ParentProcessId,
@@ -59,7 +91,8 @@ public sealed record TelemetryProcessRecord(
     ulong ParentProcessStartKey = 0,
     int CreatorProcessId = 0,
     string? CreationMethod = null,
-    int BootSeq = 1);
+    int BootSeq = 1,
+    TelemetryStaticProfileDto? StaticProfile = null);
 
 public sealed record TelemetryArtifactRecord(
     string ItemKey,
@@ -75,7 +108,8 @@ public sealed record TelemetryArtifactRecord(
     int ProcessId,
     bool CanExtract,
     TelemetrySource Source,
-    bool IsFromDiskScan);
+    bool IsFromDiskScan,
+    TelemetryStaticProfileDto? StaticProfile = null);
 
 public sealed record TelemetryFileEvent(
     long Sequence,
@@ -660,4 +694,7 @@ public sealed record BehaviorReportDocument(
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(BehaviorReportDocument))]
+[JsonSerializable(typeof(TelemetryStaticCapabilityDto))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetryStaticCapabilityDto>))]
+[JsonSerializable(typeof(TelemetryStaticProfileDto))]
 public sealed partial class BehaviorReportJsonContext : JsonSerializerContext;

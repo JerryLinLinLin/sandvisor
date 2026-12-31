@@ -1382,10 +1382,6 @@ static DWORD WINAPI HookRmRegisterResources(_In_ DWORD session_handle, _In_ UINT
     const uint64_t aux = ((uint64_t)session_handle << 32) | (uint64_t)num_files;
     SvHookPublishTlvWithCaller(kSvApiRmRegisterResources, kSvApiCatFile, 0u, (int32_t)res, &caller,
                                aux, &tlv);
-    if (res == 0u && num_files > 0u && caller.trust_tier >= kSvCallerTrustApp) {
-      (void)SvRingPublishSecuritySignal(kSvSignalRansomwareRestartManager, kSvSeverityMedium, 65u,
-                                        caller.trust_tier, caller.caller_rva, aux, NULL, 0u);
-    }
     SvReentrancyLeave(slot);
   }
   return res;

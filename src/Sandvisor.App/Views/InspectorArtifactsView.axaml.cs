@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
@@ -26,6 +27,17 @@ public sealed partial class InspectorArtifactsView : UserControl
             ArtifactItemsList,
             TelemetryPageTab.Artifacts);
         ArtifactItemsList.ContextRequested += OnArtifactListContextRequested;
+        ArtifactItemsList.AddHandler(InputElement.PointerPressedEvent, OnArtifactPointerPressedTunnel, RoutingStrategies.Tunnel);
+    }
+
+    private static void OnArtifactPointerPressedTunnel(object? sender, PointerPressedEventArgs e)
+    {
+        if (e.GetCurrentPoint(null).Properties.IsRightButtonPressed)
+        {
+            // Prevent Avalonia ListBox from selecting the row on right-click (which would open
+            // the workspace-dimming floating detail sheet behind the context menu).
+            e.Handled = true;
+        }
     }
 
     public void ScrollToRow(int rowIndexOnPage)
@@ -58,7 +70,8 @@ public sealed partial class InspectorArtifactsView : UserControl
             return;
         }
 
-        ArtifactItemsList.SelectedItem = row;
+        // Do not mutate ArtifactItemsList.SelectedItem on right-click; mutating selection opens
+        // the workspace-dimming floating detail overlay behind the open context menu.
 
         var items = new List<object>(4)
         {

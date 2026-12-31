@@ -1213,9 +1213,16 @@ public sealed partial class KernelTelemetryCollector
                 isCurrentActiveInstance = hasActive || activeStartKey == 0;
             }
 
+            if (!hasActive || isCurrentActiveInstance)
+            {
+                // Always evict _processNameCache and bulk-sweep trackers on ProcessStop (including
+                // untracked processes) so subsequent PID reuse never inherits a stale name or exemption.
+                _ = _processNameCache.TryRemove(processId, out _);
+                EvictProcessSweepTrackers(processId);
+            }
+
             if (isCurrentActiveInstance)
             {
-                _ = _processNameCache.TryRemove(processId, out _);
                 _ = _aliveTrackedPids.Remove(processId);
                 bool wasHeadlessExec = _headlessExecTrackedPids.Remove(processId);
                 bool wasTracked = _trackedPids.Remove(processId);

@@ -1971,21 +1971,44 @@ internal static partial class KernelTelemetryLog
 
 public sealed partial class KernelTelemetryCollector
 {
-    internal (string? ProcessName, ulong ProcessStartKey) TryGetHookProcessContext(int processId)
+    internal (string? ProcessName, ulong ProcessStartKey) TryGetHookProcessContext(
+        int processId,
+        ulong expectedStartKey = 0ul)
     {
         if (processId <= 0 || Volatile.Read(ref _disposed) != 0)
         {
             return (null, 0ul);
         }
 
-        string? processName = ResolveProcessName(processId);
-        ulong startKey = 0ul;
+        ulong activeStartKey = 0ul;
+        string? knownNameByStartKey = null;
         lock (_stateLock)
         {
-            _ = _activeStartKeyByPid.TryGetValue(processId, out startKey);
+            _ = _activeStartKeyByPid.TryGetValue(processId, out activeStartKey);
+            if (expectedStartKey != 0ul
+                && _processesByInstanceKey.TryGetValue(expectedStartKey, out TelemetryProcessRecord? procRec)
+                && !string.IsNullOrWhiteSpace(procRec.ImageName))
+            {
+                knownNameByStartKey = procRec.ImageName;
+            }
         }
 
-        return (processName, startKey);
+        if (expectedStartKey != 0ul)
+        {
+            if (knownNameByStartKey is not null)
+            {
+                return (knownNameByStartKey, expectedStartKey);
+            }
+
+            if (activeStartKey != 0ul && activeStartKey != expectedStartKey)
+            {
+                // PID was reused by a different process incarnation; do not return the other incarnation's cached name.
+                return (null, expectedStartKey);
+            }
+        }
+
+        string? processName = ResolveProcessName(processId);
+        return (processName, activeStartKey != 0ul ? activeStartKey : expectedStartKey);
     }
 
     internal void RecordHookCapturedFileEvent(

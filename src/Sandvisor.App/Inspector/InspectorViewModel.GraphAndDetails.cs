@@ -1,9 +1,12 @@
 using System.Globalization;
 using System.Text;
+using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using Sandvisor.App.Controls;
 using Sandvisor.App.Localization;
 using Sandvisor.Core.Detection;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.UI.Controls;
 
 namespace Sandvisor.App.ViewModels;
@@ -114,26 +117,54 @@ public sealed partial class InspectorViewModel
                     || string.Equals(proc.CreationMethod, "ScheduledTask", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(proc.CreationMethod, "PersistenceScheduledTask", StringComparison.OrdinalIgnoreCase);
 
-                IReadOnlyList<TelemetrySecuritySignal> procSignals = GetSignalsForProcess(proc);
+                IReadOnlyList<DetectionFindingDto> procFindings = GetFindingsForProcess(proc);
                 int alertSignalCount = 0;
                 bool hasDangerSignal = false;
                 bool hasWarnSignal = false;
-                for (int s = 0; s < procSignals.Count; s++)
+                for (int f = 0; f < procFindings.Count; f++)
                 {
-                    InspectorSignalTaxonomy.SignalPresentation pres = InspectorSignalTaxonomy.ClassifySignal(procSignals[s]);
-                    if (pres.IsInformational || string.IsNullOrWhiteSpace(pres.Label))
+                    DetectionFindingDto finding = procFindings[f];
+                    if (finding.Severity == TelemetrySignalSeverity.Info)
                     {
                         continue;
                     }
 
                     alertSignalCount++;
-                    if (pres.IsDanger)
+                    if (finding.Severity >= TelemetrySignalSeverity.High)
                     {
                         hasDangerSignal = true;
                     }
-                    else if (pres.IsWarn)
+                    else if (finding.Severity == TelemetrySignalSeverity.Medium)
                     {
                         hasWarnSignal = true;
+                    }
+                }
+
+                string graphSubLabel = string.Create(CultureInfo.InvariantCulture, $"PID {proc.ProcessId}");
+                if (proc.StaticProfile is { } sp
+                    && TryFormatProcessSignatureBadge(sp, out string sigLabel, out _, out bool isTrusted, out bool isSigDanger, out bool isSigWarn))
+                {
+                    if (isSigDanger)
+                    {
+                        hasDangerSignal = true;
+                        if (alertSignalCount == 0)
+                        {
+                            alertSignalCount = 1;
+                        }
+                    }
+                    else if (isSigWarn)
+                    {
+                        hasWarnSignal = true;
+                        if (alertSignalCount == 0)
+                        {
+                            alertSignalCount = 1;
+                        }
+                    }
+
+                    if (isTrusted || isSigDanger || isSigWarn)
+                    {
+                        string compact = string.Create(CultureInfo.InvariantCulture, $"{sigLabel} ({proc.ProcessId})");
+                        graphSubLabel = compact.Length <= 20 ? compact : graphSubLabel;
                     }
                 }
 
@@ -145,7 +176,7 @@ public sealed partial class InspectorViewModel
                     id: id,
                     kind: BehaviorGraphNodeKind.Process,
                     label: proc.ImageName,
-                    subLabel: $"PID {proc.ProcessId}",
+                    subLabel: graphSubLabel,
                     isRoot: proc.IsTrackedRoot,
                     isWarning: isWarnCreation || (!hasDangerSignal && hasWarnSignal),
                     isDanger: isSuspiciousCreation || hasDangerSignal,
@@ -378,6 +409,8 @@ public sealed partial class InspectorViewModel
                 IsMonospace: true));
         }
 
+        AppendStaticProfileMetadataFields(fields, proc.StaticProfile);
+
         var monoSb = new StringBuilder();
         if (!string.IsNullOrWhiteSpace(proc.ImagePath))
         {
@@ -394,44 +427,52 @@ public sealed partial class InspectorViewModel
             monoSb.Append(proc.CommandLine);
         }
 
-        IReadOnlyList<TelemetrySecuritySignal> rawSignals = GetSignalsForProcess(proc);
-        List<InspectorDetailSignalItem> signalItems = [];
-        bool hasDangerSignal = false;
-        bool hasWarnSignal = false;
-        for (int i = 0; i < rawSignals.Count; i++)
+        IReadOnlyList<DetectionFindingDto> procFindings = GetFindingsForProcess(proc);
+        List<InspectorDetailDetectionItem> detectionItems = [];
+        bool hasDangerFinding = false;
+        bool hasWarnFinding = false;
+        for (int i = 0; i < procFindings.Count; i++)
         {
-            TelemetrySecuritySignal sig = rawSignals[i];
-            InspectorSignalTaxonomy.SignalPresentation pres = InspectorSignalTaxonomy.ClassifySignal(sig);
-            if (pres.IsInformational || string.IsNullOrWhiteSpace(pres.Label))
+            DetectionFindingDto f = procFindings[i];
+            if (f.Severity == TelemetrySignalSeverity.Info)
             {
                 continue;
             }
 
-            if (pres.IsDanger)
-            {
-                hasDangerSignal = true;
-            }
-            else if (pres.IsWarn)
-            {
-                hasWarnSignal = true;
-            }
-
-            signalItems.Add(new InspectorDetailSignalItem(
-                sig,
-                pres.Label,
-                pres.AttackId,
-                sig.Summary,
-                pres.IsDanger,
-                pres.IsWarn));
+            bool isDanger = f.Severity >= TelemetrySignalSeverity.High;
+            bool isWarn = f.Severity == TelemetrySignalSeverity.Medium;
+            hasDangerFinding |= isDanger;
+            hasWarnFinding |= isWarn;
+            string packId = ResolveCanonicalPackId(f.RuleId, f.Layer, f.PackId);
+            detectionItems.Add(new InspectorDetailDetectionItem(
+                Finding: f,
+                Title: f.Title,
+                PackLabel: FormatRulePackShortLabel(packId),
+                AttckId: f.AttckIds is { Count: > 0 } ids ? ids[0] : string.Empty,
+                IsDanger: isDanger,
+                IsWarn: isWarn));
         }
 
-        StatusIconState processIconState = hasDangerSignal
+        bool hasSigDanger = proc.StaticProfile is { } sp
+            && TryFormatProcessSignatureBadge(sp, out _, out _, out _, out bool sd, out bool sw)
+            && sd;
+        bool hasSigWarn = !hasSigDanger
+            && proc.StaticProfile is { } sp2
+            && TryFormatProcessSignatureBadge(sp2, out _, out _, out _, out _, out bool sw2)
+            && sw2;
+
+        StatusIconState processIconState = (hasDangerFinding || hasSigDanger)
             ? StatusIconState.Error
-            : hasWarnSignal
+            : (hasWarnFinding || hasSigWarn)
                 ? StatusIconState.Warning
                 : proc.IsAlive
                     ? StatusIconState.Active
                     : StatusIconState.Neutral;
+
+        ExtractStaticProfilePresentation(
+            proc.StaticProfile,
+            out List<InspectorStaticAnomalyBadge> staticAnomalies,
+            out List<InspectorStaticCapabilityItem> staticCapabilities);
 
         SelectedGraphNodeId = setGraphSelection ? key : null;
         SelectedDetail = new InspectorDetailViewModel
@@ -443,7 +484,9 @@ public sealed partial class InspectorViewModel
             HeaderIcon = IconKind.Activity,
             IconState = processIconState,
             Metadata = fields,
-            Signals = signalItems,
+            StaticAnomalies = staticAnomalies,
+            StaticCapabilities = staticCapabilities,
+            Detections = detectionItems,
             MonospaceLabel = string.IsNullOrWhiteSpace(proc.CommandLine)
                 ? Loc.Instance.InspectorDetailImagePathLabel
                 : Loc.Instance.InspectorDetailCommandLineLabel,
@@ -527,13 +570,22 @@ public sealed partial class InspectorViewModel
 
         fields.Add(new(Loc.Instance.InspectorColSize, artifact.SizeBytes > 0 ? FormatByteSize(artifact.SizeBytes) : "—", IsMonospace: true));
         fields.Add(new(Loc.Instance.InspectorColArtifact, artifact.CanExtract ? Loc.Instance.InspectorArtifactExtractable : Loc.Instance.InspectorArtifactUnavailable));
+        AppendStaticProfileMetadataFields(fields, artifact.StaticProfile);
+
+        ExtractStaticProfilePresentation(
+            artifact.StaticProfile,
+            out List<InspectorStaticAnomalyBadge> staticAnomalies,
+            out List<InspectorStaticCapabilityItem> staticCapabilities);
 
         var monoSb = new StringBuilder(artifact.NormalizedPath);
-        if (!string.IsNullOrWhiteSpace(artifact.Sha256))
+        string? effectiveSha = !string.IsNullOrWhiteSpace(artifact.Sha256)
+            ? artifact.Sha256
+            : artifact.StaticProfile?.Sha256;
+        if (!string.IsNullOrWhiteSpace(effectiveSha))
         {
             monoSb.AppendLine();
             monoSb.AppendLine();
-            monoSb.Append("SHA-256: ").Append(artifact.Sha256);
+            monoSb.Append("SHA-256: ").Append(effectiveSha);
         }
 
         SelectedGraphNodeId = null;
@@ -545,6 +597,8 @@ public sealed partial class InspectorViewModel
             Title = artifact.FileName,
             HeaderIcon = IconKind.File,
             Metadata = fields,
+            StaticAnomalies = staticAnomalies,
+            StaticCapabilities = staticCapabilities,
             MonospaceLabel = Loc.Instance.InspectorDetailPathAndHashLabel,
             MonospaceText = monoSb.ToString(),
             CanExtractArtifact = artifact.CanExtract,
@@ -983,10 +1037,11 @@ public sealed partial class InspectorViewModel
     private void OpenFindingDetail(DetectionFindingDto finding)
     {
         _selectedDetailSourceRecord = finding;
+        string packId = ResolveCanonicalPackId(finding.RuleId, finding.Layer, finding.PackId);
+        string packLabel = FormatRulePackLabel(packId);
         List<InspectorDetailField> fields =
         [
             new(Loc.Instance.InspectorColSignalSeverity, FormatSeverityLabel(finding.Severity)),
-            new(Loc.Instance.InspectorDetailRuleLayerLabel, FormatRuleLayerLabel(finding.Layer)),
             new(Loc.Instance.InspectorColSignalTrust, finding.TrustLevel == TelemetryTrustLevel.HostVerified ? Loc.Instance.InspectorTrustHostVerified : Loc.Instance.InspectorTrustGuestReported),
             new(Loc.Instance.InspectorColTime, finding.FirstUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), IsMonospace: true),
             new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(finding.LeadActor, finding.LeadPid)),
@@ -999,7 +1054,7 @@ public sealed partial class InspectorViewModel
             ItemKey = $"finding:{finding.FindingId}",
             HeaderTitle = Loc.Instance.InspectorDetailFindingTitle,
             Title = finding.Title,
-            HeaderIcon = IconKind.Shield,
+            HeaderIcon = FormatRulePackIcon(packId),
             IconState = finding.Severity >= TelemetrySignalSeverity.High
                 ? StatusIconState.Error
                 : finding.Severity == TelemetrySignalSeverity.Medium
@@ -1007,7 +1062,7 @@ public sealed partial class InspectorViewModel
                     : StatusIconState.Neutral,
             Metadata = fields,
             DetectionRuleId = finding.RuleId,
-            DetectionRuleLayer = FormatRuleLayerLabel(finding.Layer),
+            DetectionRuleLayer = packLabel,
             DetectionGroupTitle = finding.GroupTitle,
             DetectionDescription = finding.Detail,
             DetectionBenignContext = finding.BenignContext,
@@ -1033,11 +1088,17 @@ public sealed partial class InspectorViewModel
         }
 
         _selectedDetailSourceRecord = driver;
+        string packId = ResolveCanonicalPackId(driver.RuleId, driver.Layer, driver.PackId);
+        string packLabel = FormatRulePackLabel(packId);
+        bool isModelDriver = string.Equals(packId, DetectionSliceDriverPacks.DecisionModel, StringComparison.OrdinalIgnoreCase);
+        string deltaValue = InspectorAnalysisDriverRow.FormatDriverDeltaText(driver.WeightDelta, isModelDriver);
+        string resolvedTitle = isModelDriver && string.Equals(driver.RuleId, "Model.Probabilities", StringComparison.OrdinalIgnoreCase)
+            ? InspectorAnalysisDriverRow.FormatLocalizedModelProbabilitySummary(driver.Title)
+            : (!string.IsNullOrWhiteSpace(driver.Title) ? driver.Title : driver.RuleId);
         List<InspectorDetailField> fields =
         [
             new(Loc.Instance.InspectorColSignalSeverity, FormatSeverityLabel(driver.Severity)),
-            new(Loc.Instance.InspectorDetailRuleLayerLabel, FormatRuleLayerLabel(driver.Layer)),
-            new(Loc.Instance.InspectorAnalysisSafetyScore, string.Create(CultureInfo.InvariantCulture, $"-{Math.Round(driver.WeightDelta):0}"), IsMonospace: true),
+            new(Loc.Instance.InspectorAnalysisSafetyScore, deltaValue, IsMonospace: true),
         ];
 
         SelectedGraphNodeId = null;
@@ -1046,8 +1107,8 @@ public sealed partial class InspectorViewModel
             Kind = BehaviorGraphNodeKind.Finding,
             ItemKey = $"driver:{driver.RuleId}",
             HeaderTitle = Loc.Instance.InspectorDetailFindingTitle,
-            Title = !string.IsNullOrWhiteSpace(driver.Title) ? driver.Title : driver.RuleId,
-            HeaderIcon = IconKind.Shield,
+            Title = resolvedTitle,
+            HeaderIcon = FormatRulePackIcon(packId),
             IconState = driver.Severity >= TelemetrySignalSeverity.High
                 ? StatusIconState.Error
                 : driver.Severity == TelemetrySignalSeverity.Medium
@@ -1055,7 +1116,7 @@ public sealed partial class InspectorViewModel
                     : StatusIconState.Neutral,
             Metadata = fields,
             DetectionRuleId = driver.RuleId,
-            DetectionRuleLayer = FormatRuleLayerLabel(driver.Layer),
+            DetectionRuleLayer = packLabel,
         };
 
         UpdateRowSelectionFlags();
@@ -1105,60 +1166,6 @@ public sealed partial class InspectorViewModel
         UpdateRowSelectionFlags();
     }
 
-    private void OpenTimelineEventDetail(TimelineEventDto ev)
-    {
-        string key = $"tl:{ev.Sequence}";
-        _selectedDetailSourceRecord = ev;
-        List<InspectorDetailField> fields =
-        [
-            new(Loc.Instance.InspectorColSeq, ev.Sequence.ToString(CultureInfo.InvariantCulture), IsMonospace: true),
-            new(Loc.Instance.InspectorColTime, ev.TimestampUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture), IsMonospace: true),
-            new(Loc.Instance.InspectorColSignalCategory, FormatTimelineCategoryLabel(ev.Category)),
-            new(Loc.Instance.InspectorColAction, ev.Action),
-            new(Loc.Instance.InspectorColSourceProcess, FormatSourceProcess(ev.ProcessName, ev.ProcessId, ev.Source)),
-        ];
-
-        string? procPath = ResolveProcessImagePath(ev.ProcessId);
-        if (!string.IsNullOrWhiteSpace(procPath))
-        {
-            fields.Add(new(Loc.Instance.InspectorDetailProcessPathLabel, procPath, IsMonospace: true));
-        }
-
-        var monoSb = new StringBuilder(ev.Target);
-        if (!string.IsNullOrWhiteSpace(ev.Detail))
-        {
-            monoSb.AppendLine();
-            monoSb.AppendLine();
-            monoSb.Append(ev.Detail);
-        }
-
-        SelectedGraphNodeId = null;
-        SelectedDetail = new InspectorDetailViewModel
-        {
-            Kind = BehaviorGraphNodeKind.TimelineEvent,
-            ItemKey = key,
-            HeaderTitle = Loc.Instance.InspectorDetailTimelineEventTitle,
-            Title = !string.IsNullOrWhiteSpace(ev.Action) ? $"{ev.Action}: {ev.Target}" : ev.Target,
-            HeaderIcon = IconKind.Clock,
-            IconState = ev.Severity >= TelemetrySignalSeverity.High
-                ? StatusIconState.Error
-                : ev.Severity == TelemetrySignalSeverity.Medium
-                    ? StatusIconState.Warning
-                    : StatusIconState.Neutral,
-            Metadata = fields,
-            MonospaceLabel = Loc.Instance.InspectorDetailApiDetailLabel,
-            MonospaceText = monoSb.ToString(),
-            CanViewProcessApiCalls = ev.ProcessId > 0,
-            CanLocateProcessInTree = ev.ProcessId > 0,
-            CanLocateProcessInGraph = ev.ProcessId > 0,
-            TargetProcessId = ev.ProcessId > 0 ? ev.ProcessId : null,
-            TargetProcessStartKey = ev.ProcessStartKey,
-            TargetProcessName = ev.ProcessName,
-        };
-
-        UpdateRowSelectionFlags();
-    }
-
     public async Task LocateGraphNodeInEventsAsync(BehaviorGraphNode node)
     {
         SelectGraphNode(node);
@@ -1167,8 +1174,27 @@ public sealed partial class InspectorViewModel
 
     public async Task CopyGraphNodeDetailAsync(BehaviorGraphNode node)
     {
-        SelectGraphNode(node);
-        await CopySelectedDetailAsync();
+        ArgumentNullException.ThrowIfNull(node);
+
+        string text = node.Payload switch
+        {
+            TelemetryProcessRecord proc => !string.IsNullOrWhiteSpace(proc.CommandLine)
+                ? $"{proc.ImageName} (PID {proc.ProcessId})\n{proc.CommandLine}"
+                : !string.IsNullOrWhiteSpace(proc.ImagePath)
+                    ? $"{proc.ImageName} (PID {proc.ProcessId})\n{proc.ImagePath}"
+                    : $"{proc.ImageName} (PID {proc.ProcessId})",
+            TelemetryFileEvent file => $"{file.Action}: {file.Path}",
+            TelemetryRegistryEvent reg => !string.IsNullOrWhiteSpace(reg.ValueName)
+                ? $"{reg.Action}: {reg.KeyPath}\\{reg.ValueName}"
+                : $"{reg.Action}: {reg.KeyPath}",
+            TelemetryNetworkEvent net => !string.IsNullOrWhiteSpace(net.DomainName)
+                ? $"{net.Protocol} {net.DomainName} ({net.RemoteEndpoint}:{net.RemotePort})"
+                : $"{net.Protocol} {net.RemoteEndpoint}:{net.RemotePort}",
+            _ => !string.IsNullOrWhiteSpace(node.SubLabel)
+                ? $"{node.Label}\n{node.SubLabel}"
+                : node.Label,
+        };
+        await CopyTextWithToastAsync(text, node.Label);
     }
 
     private void RebuildSelectedDetailIfOpen()
@@ -1242,10 +1268,6 @@ public sealed partial class InspectorViewModel
 
             case DetectionAttckHitDto hit:
                 OpenAttckHitDetailCore(hit);
-                break;
-
-            case TimelineEventDto tlEv:
-                OpenTimelineEventDetail(tlEv);
                 break;
         }
     }
@@ -1411,6 +1433,24 @@ public sealed partial class InspectorViewModel
             return null;
         }
 
+        if (key.StartsWith("finding:", StringComparison.Ordinal))
+        {
+            if (SelectedDetectionListRow is { } detSel && string.Equals(detSel.RowKey, key, StringComparison.Ordinal))
+            {
+                return detSel;
+            }
+
+            for (int i = 0; i < DetectionListRows.Count; i++)
+            {
+                if (string.Equals(DetectionListRows[i].RowKey, key, StringComparison.Ordinal))
+                {
+                    return DetectionListRows[i];
+                }
+            }
+
+            return null;
+        }
+
         if (TryParsePrefixedSequence(key, "sig:") is long sigSeq)
         {
             if (SelectedSignalRow is { } sel && sel.Sequence == sigSeq)
@@ -1423,24 +1463,6 @@ public sealed partial class InspectorViewModel
                 if (PagedSignals[i].Sequence == sigSeq)
                 {
                     return PagedSignals[i];
-                }
-            }
-
-            return null;
-        }
-
-        if (TryParsePrefixedSequence(key, "tl:") is long tlSeq)
-        {
-            if (SelectedTimelineEventRow is { } sel && sel.Sequence == tlSeq)
-            {
-                return sel;
-            }
-
-            for (int i = 0; i < TimelineEvents.Count; i++)
-            {
-                if (TimelineEvents[i].Sequence == tlSeq)
-                {
-                    return TimelineEvents[i];
                 }
             }
 
@@ -1520,6 +1542,354 @@ public sealed partial class InspectorViewModel
             out long parsed)
             ? parsed
             : null;
+    }
+
+    [RelayCommand]
+    private void OpenDrawerDetectionFinding(InspectorDetailDetectionItem? item)
+    {
+        if (item is null)
+        {
+            return;
+        }
+
+        OpenFindingDetail(item.Finding);
+    }
+
+    private static void AppendStaticProfileMetadataFields(
+        List<InspectorDetailField> fields,
+        TelemetryStaticProfileDto? sp)
+    {
+        if (sp is null)
+        {
+            return;
+        }
+
+        // Signature row (always truthful: publisher / unsigned / tampered / revoked / untrusted root — never "mixed trust")
+        var sigAnomalies = (HostAuthenticodeAnomalies)sp.SignatureAnomalies;
+        bool hasSignificantSigAnomaly = (sigAnomalies & HostAuthenticodeAnomalyMasks.SecuritySignificantMask) != 0;
+        bool hasSigInfo = !string.IsNullOrWhiteSpace(sp.SignatureTrustTier)
+            && !string.Equals(sp.SignatureTrustTier, "Unknown", StringComparison.OrdinalIgnoreCase);
+        if (hasSigInfo || hasSignificantSigAnomaly)
+        {
+            if ((sigAnomalies & HostAuthenticodeAnomalies.ToctouMismatch) != 0)
+            {
+                fields.Add(new InspectorDetailField(
+                    Loc.Instance.InspectorDetailSignatureLabel,
+                    Loc.Instance.InspectorSigMemoryTampered,
+                    Icon: IconKind.AlertTriangle,
+                    IsDanger: true,
+                    Tooltip: Loc.Instance.InspectorDetailSignatureTooltipTampered));
+            }
+            else if ((sigAnomalies & HostAuthenticodeAnomalyMasks.TamperMask) != 0
+                || string.Equals(sp.SignatureTrustTier, "Tampered", StringComparison.OrdinalIgnoreCase))
+            {
+                fields.Add(new InspectorDetailField(
+                    Loc.Instance.InspectorDetailSignatureLabel,
+                    Loc.Instance.InspectorSigTampered,
+                    Icon: IconKind.AlertTriangle,
+                    IsDanger: true,
+                    Tooltip: Loc.Instance.InspectorDetailSignatureTooltipTampered));
+            }
+            else if ((sigAnomalies & HostAuthenticodeAnomalies.RevokedCert) != 0
+                || string.Equals(sp.SignatureTrustTier, "Revoked", StringComparison.OrdinalIgnoreCase))
+            {
+                fields.Add(new InspectorDetailField(
+                    Loc.Instance.InspectorDetailSignatureLabel,
+                    Loc.Instance.InspectorSigRevoked,
+                    Icon: IconKind.AlertTriangle,
+                    IsDanger: true,
+                    Tooltip: Loc.Instance.InspectorDetailSignatureTooltipTampered));
+            }
+            else if ((sigAnomalies & HostAuthenticodeAnomalies.UntrustedChain) != 0
+                || string.Equals(sp.SignatureTrustTier, "UntrustedRoot", StringComparison.OrdinalIgnoreCase))
+            {
+                fields.Add(new InspectorDetailField(
+                    Loc.Instance.InspectorDetailSignatureLabel,
+                    Loc.Instance.InspectorSigUntrustedRoot,
+                    Icon: IconKind.AlertTriangle,
+                    IsWarn: true,
+                    Tooltip: Loc.Instance.InspectorDetailSignatureTooltipTampered));
+            }
+            else if (sp.SignatureValid)
+            {
+                string orgDisplay = !string.IsNullOrWhiteSpace(sp.VerifiedPublisherOrg)
+                    ? sp.VerifiedPublisherOrg.Trim()
+                    : Loc.Instance.InspectorSigTrusted;
+                fields.Add(new InspectorDetailField(
+                    Loc.Instance.InspectorDetailSignatureLabel,
+                    orgDisplay,
+                    Icon: IconKind.Shield,
+                    IsAccent: true,
+                    Tooltip: Loc.Instance.InspectorDetailSignatureTooltipVerified));
+            }
+            else
+            {
+                fields.Add(new InspectorDetailField(
+                    Loc.Instance.InspectorDetailSignatureLabel,
+                    Loc.Instance.InspectorSigUnsigned,
+                    Icon: IconKind.Shield,
+                    IsMuted: true,
+                    Tooltip: Loc.Instance.InspectorDetailSignatureTooltipUnsigned));
+            }
+        }
+
+        // Flat inline static attributes right below Signature (only emit non-empty real values, zero "—" placeholders).
+        string? formatDisplay = FormatStaticFormatLabel(sp.FormatKind, sp.Architecture);
+        if (!string.IsNullOrWhiteSpace(formatDisplay))
+        {
+            fields.Add(new InspectorDetailField(
+                Loc.Instance.InspectorDetailStaticFormatLabel,
+                formatDisplay,
+                IsMonospace: true));
+        }
+
+        string? runtimeDisplay = FormatRuntimeOrInstallerLabel(sp);
+        if (!string.IsNullOrWhiteSpace(runtimeDisplay))
+        {
+            fields.Add(new InspectorDetailField(
+                Loc.Instance.InspectorDetailRuntimeLabel,
+                runtimeDisplay));
+        }
+
+        if (sp.MaxEntropy > 0.01)
+        {
+            bool isEntropyDanger = sp.MaxEntropy >= 7.4;
+            bool isEntropyWarn = !isEntropyDanger && sp.MaxEntropy >= 7.0;
+            fields.Add(new InspectorDetailField(
+                Loc.Instance.InspectorDetailStaticEntropyLabel,
+                sp.MaxEntropy.ToString("0.00", CultureInfo.InvariantCulture),
+                IsMonospace: true,
+                IsDanger: isEntropyDanger,
+                IsWarn: isEntropyWarn));
+        }
+
+        if (sp.ImportCount > 0)
+        {
+            // Guest Tag 13 bounded IAT scanner caps at 512 APIs (SourceKind == 1 == GuestHint).
+            string importsDisplay = sp.SourceKind == 1 && sp.ImportCount >= 512
+                ? "512+"
+                : sp.ImportCount.ToString(CultureInfo.InvariantCulture);
+            fields.Add(new InspectorDetailField(
+                Loc.Instance.InspectorDetailStaticImportsLabel,
+                importsDisplay,
+                IsMonospace: true));
+        }
+    }
+
+    private static string? FormatRuntimeOrInstallerLabel(TelemetryStaticProfileDto sp)
+    {
+        if (!string.IsNullOrWhiteSpace(sp.PackerOrRuntimeTag))
+        {
+            return sp.PackerOrRuntimeTag.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(sp.InstallerMarker)
+            && !string.Equals(sp.InstallerMarker, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            return sp.InstallerMarker switch
+            {
+                "Nsis" => "NSIS Installer",
+                "Inno" or "InnoSetup" => "Inno Setup",
+                "Wix" or "WixBurn" => "WiX Burn",
+                "InstallShield" => "InstallShield",
+                "DotNet" => ".NET",
+                "Go" => "Go",
+                "Electron" => "Electron",
+                "PyInstaller" => "PyInstaller",
+                "Squirrel" => "Squirrel",
+                _ => sp.InstallerMarker,
+            };
+        }
+
+        return null;
+    }
+
+    private static void ExtractStaticProfilePresentation(
+        TelemetryStaticProfileDto? sp,
+        out List<InspectorStaticAnomalyBadge> anomalies,
+        out List<InspectorStaticCapabilityItem> capabilities)
+    {
+        anomalies = [];
+        capabilities = [];
+
+        if (sp is null)
+        {
+            return;
+        }
+
+        var flags = (StaticStructuralAnomalies)sp.StructuralFlags;
+        if ((flags & StaticStructuralAnomalies.PackedHighEntropy) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyPacked, IsDanger: false, IsWarn: true));
+        }
+
+        if ((flags & StaticStructuralAnomalies.RwxSection) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyRwx, IsDanger: true, IsWarn: false));
+        }
+
+        // Only surface TLS callbacks when paired with packed/RWX/suspicious-section/sparse-import structure
+        // (clean Go/C++/CRT binaries routinely contain benign TLS initializers).
+        if ((flags & StaticStructuralAnomalies.TlsCallbacks) != 0
+            && (flags & (StaticStructuralAnomalies.PackedHighEntropy
+                | StaticStructuralAnomalies.RwxSection
+                | StaticStructuralAnomalies.SuspiciousSectionName
+                | StaticStructuralAnomalies.SparseImports)) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyTls, IsDanger: false, IsWarn: true));
+        }
+
+        if ((flags & StaticStructuralAnomalies.LargeHighEntropyOverlay) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyOverlay, IsDanger: false, IsWarn: true));
+        }
+
+        if ((flags & StaticStructuralAnomalies.Tier2DirectSyscall) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyDirectSyscall, IsDanger: true, IsWarn: false));
+        }
+
+        if ((flags & StaticStructuralAnomalies.Tier2PebAccess) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyPebWalk, IsDanger: true, IsWarn: false));
+        }
+
+        if ((flags & StaticStructuralAnomalies.ScriptAmsiOrEtwBypass) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyScriptBypass, IsDanger: true, IsWarn: false));
+        }
+
+        if ((flags & StaticStructuralAnomalies.OfficeMacroPresent) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyMacro, IsDanger: false, IsWarn: true));
+        }
+
+        if ((flags & StaticStructuralAnomalies.LnkIconMasquerade) != 0)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorStaticAnomalyLnkMasquerade, IsDanger: true, IsWarn: false));
+        }
+
+        if (sp.IsLolBin)
+        {
+            anomalies.Add(new(Loc.Instance.InspectorSigLolBinTag, IsDanger: false, IsWarn: true));
+        }
+
+        if (sp.Capabilities is { Count: > 0 } caps)
+        {
+            int limit = Math.Min(caps.Count, 12);
+            for (int i = 0; i < limit; i++)
+            {
+                TelemetryStaticCapabilityDto cap = caps[i];
+                string attck = cap.AttckIds is { Count: > 0 } ids ? ids[0] : string.Empty;
+                capabilities.Add(new InspectorStaticCapabilityItem(
+                    Icon: MapCapabilityNamespaceIcon(cap.Namespace, cap.IsHighSpecificityMalicious),
+                    Title: cap.Title,
+                    AttckId: attck,
+                    IsHighRisk: cap.IsHighSpecificityMalicious));
+            }
+        }
+        else if (sp.CapabilityBits != 0UL)
+        {
+            IReadOnlyList<string> compact = StaticCapabilityProfile.FormatCompactCapabilityTags(
+                (StaticCapabilityBits)sp.CapabilityBits,
+                flags,
+                maxTags: 8);
+            for (int i = 0; i < compact.Count; i++)
+            {
+                string rawTag = compact[i].StartsWith("cap:", StringComparison.OrdinalIgnoreCase)
+                    ? compact[i][4..]
+                    : compact[i];
+                string readable = rawTag.Replace('_', ' ');
+                if (readable.Length > 0)
+                {
+                    readable = char.ToUpperInvariant(readable[0]) + readable[1..];
+                }
+
+                bool highRisk = rawTag is "direct_syscall" or "peb_walk" or "api_hash_loop"
+                    or "xor_decrypt_loop" or "amsi_etw_bypass" or "process_injection"
+                    or "lsass_access" or "shadow_inhibit" or "credential_access" or "keylog_hooks";
+                capabilities.Add(new InspectorStaticCapabilityItem(
+                    Icon: highRisk ? IconKind.AlertTriangle : IconKind.Code,
+                    Title: readable,
+                    AttckId: string.Empty,
+                    IsHighRisk: highRisk));
+            }
+        }
+    }
+
+    private static string? FormatStaticFormatLabel(string? formatKind, string? architecture)
+    {
+        string arch = !string.IsNullOrWhiteSpace(architecture) && !architecture.Equals("unknown", StringComparison.OrdinalIgnoreCase)
+            ? architecture.Trim()
+            : string.Empty;
+        return formatKind switch
+        {
+            "PeNative" => arch.ToLowerInvariant() switch
+            {
+                "x86" => "PE32",
+                "x64" => "PE64",
+                "arm64" => "PE ARM64",
+                _ => "PE",
+            },
+            "PeDotNet" => "PE .NET",
+            "PeGo" => "PE Go",
+            "RawShellcode" => "Shellcode",
+            "PowerShell" => "PowerShell",
+            "Batch" => "Batch",
+            "VbScript" => "VBScript",
+            "JScript" => "JScript",
+            "HtaWsf" => "HTA/WSF",
+            "LnkShortcut" => "LNK",
+            "MsiPackage" => "MSI",
+            "OfficeDocument" => "Office",
+            "PdfDocument" => "PDF",
+            _ => arch.Length > 0 ? arch : null,
+        };
+    }
+
+    private static IconKind MapCapabilityNamespaceIcon(string? ns, bool isHighRisk)
+    {
+        if (string.IsNullOrWhiteSpace(ns))
+        {
+            return isHighRisk ? IconKind.AlertTriangle : IconKind.Code;
+        }
+
+        if (ns.StartsWith("communication", StringComparison.OrdinalIgnoreCase)
+            || ns.StartsWith("c2", StringComparison.OrdinalIgnoreCase))
+        {
+            return IconKind.Globe;
+        }
+
+        if (ns.StartsWith("persistence", StringComparison.OrdinalIgnoreCase)
+            || ns.StartsWith("host-interaction/registry", StringComparison.OrdinalIgnoreCase))
+        {
+            return IconKind.Lock;
+        }
+
+        if (ns.StartsWith("anti-analysis", StringComparison.OrdinalIgnoreCase)
+            || ns.StartsWith("defense-evasion", StringComparison.OrdinalIgnoreCase))
+        {
+            return IconKind.Shield;
+        }
+
+        if (ns.StartsWith("collection", StringComparison.OrdinalIgnoreCase)
+            || ns.StartsWith("credential", StringComparison.OrdinalIgnoreCase))
+        {
+            return IconKind.Eye;
+        }
+
+        if (ns.StartsWith("host-interaction/process", StringComparison.OrdinalIgnoreCase)
+            || ns.StartsWith("load-code", StringComparison.OrdinalIgnoreCase))
+        {
+            return IconKind.Cpu;
+        }
+
+        if (ns.StartsWith("host-interaction/file", StringComparison.OrdinalIgnoreCase))
+        {
+            return IconKind.File;
+        }
+
+        return isHighRisk ? IconKind.AlertTriangle : IconKind.Code;
     }
 
     internal IReadOnlyList<TelemetrySecuritySignal> GetSignalsForProcess(TelemetryProcessRecord proc)

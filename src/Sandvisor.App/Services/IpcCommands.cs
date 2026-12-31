@@ -61,6 +61,7 @@ public static class IpcCommands
     public const string GetUserAiPreferences = IpcCommandNames.GetUserAiPreferences;
     public const string SaveUserAiPreferences = IpcCommandNames.SaveUserAiPreferences;
     public const string RunOfflineDiskScan = IpcCommandNames.RunOfflineDiskScan;
+    public const string EndSandboxAnalysis = IpcCommandNames.EndSandboxAnalysis;
     public const string ExtractArtifacts = IpcCommandNames.ExtractArtifacts;
     public const string DumpProcessMemory = IpcCommandNames.DumpProcessMemory;
     public const string DeleteSandboxTelemetry = IpcCommandNames.DeleteSandboxTelemetry;

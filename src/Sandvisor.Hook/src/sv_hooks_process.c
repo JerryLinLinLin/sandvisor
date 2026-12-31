@@ -49,12 +49,94 @@ enum {
 enum {
   kSvWow64ContextControl = 0x00010001u,
   kSvWow64ContextInteger = 0x00010002u,
+  kSvWow64ContextDebugRegisters = 0x00010010u,
 };
 _Static_assert(kSvWow64ContextControl == WOW64_CONTEXT_CONTROL,
                "kSvWow64ContextControl must match WOW64_CONTEXT_CONTROL");
 _Static_assert(kSvWow64ContextInteger == WOW64_CONTEXT_INTEGER,
                "kSvWow64ContextInteger must match WOW64_CONTEXT_INTEGER");
+_Static_assert(kSvWow64ContextDebugRegisters == WOW64_CONTEXT_DEBUG_REGISTERS,
+               "kSvWow64ContextDebugRegisters must match WOW64_CONTEXT_DEBUG_REGISTERS");
 #endif
+
+enum {
+  kSvCreateProcSlots = 64u,
+  kSvMaxOsCreateProcInitWriteBytes = 65536u,
+};
+static const uint32_t kSvCreateProcSlotInvalid = 0xFFFFFFFFu;
+
+typedef struct SvCreateProcSlot {
+  volatile uint32_t tid;
+  volatile uint32_t child_pid;
+  volatile uint32_t depth;
+} SvCreateProcSlot;
+
+static SvCreateProcSlot g_create_proc_slots[kSvCreateProcSlots];
+
+static uint32_t CreateProcSlotEnter(_In_ uint32_t tid, _Out_ uint32_t* out_prev_child_pid) {
+  *out_prev_child_pid = 0u;
+  if (tid == 0u) {
+    return kSvCreateProcSlotInvalid;
+  }
+  for (uint32_t i = 0u; i < kSvCreateProcSlots; ++i) {
+    if (SvAtomicLoadU32(&g_create_proc_slots[i].tid) == tid) {
+      *out_prev_child_pid = SvAtomicLoadU32(&g_create_proc_slots[i].child_pid);
+      SvAtomicStoreU32(&g_create_proc_slots[i].child_pid, 0u);
+      const uint32_t d = SvAtomicLoadU32(&g_create_proc_slots[i].depth);
+      SvAtomicStoreU32(&g_create_proc_slots[i].depth, d + 1u);
+      return i;
+    }
+  }
+  for (uint32_t i = 0u; i < kSvCreateProcSlots; ++i) {
+    if (SvAtomicCompareExchangeU32(&g_create_proc_slots[i].tid, tid, 0u) == 0u) {
+      SvAtomicStoreU32(&g_create_proc_slots[i].child_pid, 0u);
+      SvAtomicStoreU32(&g_create_proc_slots[i].depth, 1u);
+      return i;
+    }
+  }
+  return kSvCreateProcSlotInvalid;
+}
+
+static void CreateProcSlotSetChildPid(_In_ uint32_t tid, _In_ uint32_t child_pid) {
+  if (tid == 0u || child_pid == 0u) {
+    return;
+  }
+  for (uint32_t i = 0u; i < kSvCreateProcSlots; ++i) {
+    if (SvAtomicLoadU32(&g_create_proc_slots[i].tid) == tid) {
+      SvAtomicStoreU32(&g_create_proc_slots[i].child_pid, child_pid);
+      return;
+    }
+  }
+}
+
+static bool CreateProcSlotMatchesChild(_In_ uint32_t tid, _In_ uint32_t target_pid) {
+  if (tid == 0u || target_pid == 0u) {
+    return false;
+  }
+  for (uint32_t i = 0u; i < kSvCreateProcSlots; ++i) {
+    if (SvAtomicLoadU32(&g_create_proc_slots[i].tid) == tid &&
+        SvAtomicLoadU32(&g_create_proc_slots[i].child_pid) == target_pid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void CreateProcSlotLeave(_In_ uint32_t slot_idx, _In_ uint32_t prev_child_pid) {
+  if (slot_idx >= kSvCreateProcSlots) {
+    return;
+  }
+  const uint32_t d = SvAtomicLoadU32(&g_create_proc_slots[slot_idx].depth);
+  if (d > 1u) {
+    SvAtomicStoreU32(&g_create_proc_slots[slot_idx].child_pid, prev_child_pid);
+    SvAtomicStoreU32(&g_create_proc_slots[slot_idx].depth, d - 1u);
+    return;
+  }
+  SvAtomicStoreU32(&g_create_proc_slots[slot_idx].child_pid, 0u);
+  SvAtomicStoreU32(&g_create_proc_slots[slot_idx].depth, 0u);
+  SvAtomicMemoryBarrier();
+  SvAtomicStoreU32(&g_create_proc_slots[slot_idx].tid, 0u);
+}
 
 typedef enum SvPoolPartyObjectType {
   kSvPoolPartyObjNone = 0u,
@@ -1057,6 +1139,9 @@ static NTSTATUS NTAPI HookNtCreateUserProcess(
     (void)SvSafeReadPtr(thread_handle, &child_thread);
 
     uint32_t child_pid = SvHookQueryPidFromProcessHandle(child_proc);
+    if (child_pid != 0u) {
+      CreateProcSlotSetChildPid(SvGetCurrentThreadId(), child_pid);
+    }
     uint32_t child_tid = 0u;
     uint32_t unused_pid = 0u;
     SvHookQueryPidTidFromThreadHandle(child_thread, &unused_pid, &child_tid);
@@ -1361,7 +1446,20 @@ static NTSTATUS NTAPI HookNtWriteVirtualMemory(_In_ HANDLE process_handle,
       orig(process_handle, base_address, buffer, number_of_bytes_to_write, number_of_bytes_written);
 
   SvCallerInfo caller = {0};
-  SvClassifyCallerAddress(ret_addr, &caller);
+  bool is_os_create_proc_init = false;
+  if (is_remote && target_pid != 0u && !looks_like_pe && !is_early_cascade &&
+      number_of_bytes_to_write <= kSvMaxOsCreateProcInitWriteBytes &&
+      CreateProcSlotMatchesChild(SvGetCurrentThreadId(), target_pid)) {
+    SvCallerInfo direct_caller = {0};
+    SvClassifyCallerAddressNoWalk(ret_addr, &direct_caller);
+    if (direct_caller.trust_tier == kSvCallerTrustSystemUi) {
+      caller = direct_caller;
+      is_os_create_proc_init = true;
+    }
+  }
+  if (!is_os_create_proc_init) {
+    SvClassifyCallerAddress(ret_addr, &caller);
+  }
   uint16_t flags = 0u;
   bool payload_dumped = false;
 
@@ -1436,7 +1534,7 @@ static NTSTATUS NTAPI HookNtWriteVirtualMemory(_In_ HANDLE process_handle,
     }
   }
 
-  if (is_remote || caller.trust_tier >= kSvCallerTrustApp) {
+  if ((is_remote && !is_os_create_proc_init) || caller.trust_tier >= kSvCallerTrustApp) {
     const uint64_t aux =
         ((uint64_t)target_pid << 32) | (uint64_t)(number_of_bytes_to_write & 0xFFFFFFFFu);
     SvTlvBuilder tlv;
@@ -2036,6 +2134,7 @@ static NTSTATUS NTAPI HookNtSetContextThread(_In_ HANDLE thread_handle,
   uint32_t ctx_flags = 0u;
   uint64_t set_pc_rip = 0u;
   uint64_t set_pc_rcx = 0u;
+  bool has_active_hwbp = false;
   if (context != NULL && SvSafeReadU32(&context->ContextFlags, &ctx_flags)) {
 #if defined(_M_AMD64)
     if ((ctx_flags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
@@ -2043,6 +2142,12 @@ static NTSTATUS NTAPI HookNtSetContextThread(_In_ HANDLE thread_handle,
     }
     if ((ctx_flags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
       (void)SvSafeReadU64(&context->Rcx, &set_pc_rcx);
+    }
+    if ((ctx_flags & (uint32_t)CONTEXT_DEBUG_REGISTERS) == (uint32_t)CONTEXT_DEBUG_REGISTERS) {
+      uint64_t dr7 = 0u;
+      if (SvSafeReadU64(&context->Dr7, &dr7) && (dr7 & 0xFFULL) != 0ULL) {
+        has_active_hwbp = true;
+      }
     }
 #else
     if ((ctx_flags & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
@@ -2057,6 +2162,12 @@ static NTSTATUS NTAPI HookNtSetContextThread(_In_ HANDLE thread_handle,
         set_pc_rcx = (uint64_t)eax;
       }
     }
+    if ((ctx_flags & (uint32_t)CONTEXT_DEBUG_REGISTERS) == (uint32_t)CONTEXT_DEBUG_REGISTERS) {
+      uint32_t dr7_32 = 0u;
+      if (SvSafeReadU32(&context->Dr7, &dr7_32) && (dr7_32 & 0xFFu) != 0u) {
+        has_active_hwbp = true;
+      }
+    }
 #endif
   }
   const NTSTATUS status = orig(thread_handle, context);
@@ -2068,14 +2179,15 @@ static NTSTATUS NTAPI HookNtSetContextThread(_In_ HANDLE thread_handle,
   PVOID pc = (PVOID)(uintptr_t)set_pc_rip;
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
+  const uint16_t event_flags = has_active_hwbp ? (uint16_t)kSvEventFlagHwbpContext : 0u;
   const uint64_t aux = ((uint64_t)pid << 32) | (uint64_t)tid;
   SvTlvBuilder tlv;
   SvTlvInit(&tlv);
   (void)SvTlvAddHandlePid(&tlv, 0u, thread_handle, pid);
   (void)SvTlvAddU32(&tlv, 1u, tid);
   (void)SvTlvAddPtr(&tlv, 2u, pc);
-  SvHookPublishTlvWithCaller(kSvApiNtSetContextThread, kSvApiCatProcess, 0u, (int32_t)status,
-                             &caller, aux, &tlv);
+  SvHookPublishTlvWithCaller(kSvApiNtSetContextThread, kSvApiCatProcess, event_flags,
+                             (int32_t)status, &caller, aux, &tlv);
   SvReentrancyLeave(slot);
   return status;
 }
@@ -2096,12 +2208,19 @@ static NTSTATUS NTAPI HookRtlWow64SetThreadContext(_In_ HANDLE thread_handle,
   uint32_t ctx_flags = 0u;
   uint32_t eip = 0u;
   uint32_t eax = 0u;
+  bool has_active_hwbp = false;
   if (context != NULL && SvSafeReadU32(&context->ContextFlags, &ctx_flags)) {
     if ((ctx_flags & kSvWow64ContextControl) == kSvWow64ContextControl) {
       (void)SvSafeReadU32(&context->Eip, &eip);
     }
     if ((ctx_flags & kSvWow64ContextInteger) == kSvWow64ContextInteger) {
       (void)SvSafeReadU32(&context->Eax, &eax);
+    }
+    if ((ctx_flags & kSvWow64ContextDebugRegisters) == kSvWow64ContextDebugRegisters) {
+      uint32_t dr7_32 = 0u;
+      if (SvSafeReadU32(&context->Dr7, &dr7_32) && (dr7_32 & 0xFFu) != 0u) {
+        has_active_hwbp = true;
+      }
     }
   }
   const NTSTATUS status = orig(thread_handle, context);
@@ -2112,14 +2231,15 @@ static NTSTATUS NTAPI HookRtlWow64SetThreadContext(_In_ HANDLE thread_handle,
   }
   SvCallerInfo caller = {0};
   SvClassifyCallerAddress(ret_addr, &caller);
+  const uint16_t event_flags = has_active_hwbp ? (uint16_t)kSvEventFlagHwbpContext : 0u;
   const uint64_t aux = ((uint64_t)pid << 32) | (uint64_t)tid;
   SvTlvBuilder tlv;
   SvTlvInit(&tlv);
   (void)SvTlvAddHandlePid(&tlv, 0u, thread_handle, pid);
   (void)SvTlvAddU32(&tlv, 1u, tid);
   (void)SvTlvAddU32(&tlv, 2u, eip);
-  SvHookPublishTlvWithCaller(kSvApiRtlWow64SetThreadContext, kSvApiCatProcess, 0u, (int32_t)status,
-                             &caller, aux, &tlv);
+  SvHookPublishTlvWithCaller(kSvApiRtlWow64SetThreadContext, kSvApiCatProcess, event_flags,
+                             (int32_t)status, &caller, aux, &tlv);
   SvReentrancyLeave(slot);
   return status;
 }
@@ -2620,8 +2740,17 @@ static BOOL WINAPI HookCreateProcessInternalW(
   }
 
   // Call original WITHOUT holding reentrancy so ntdll!NtCreateUserProcess performs B2 handoff!
-  const BOOL ok = orig(token, app_name, cmd_line, proc_attrs, thread_attrs, inherit_handles,
-                       creation_flags, env, current_dir, startup_info, proc_info, new_token);
+  // Track this thread's active CreateProcessInternalW child PID under SEH __try/__finally so
+  // caller access violations or VEH unwinds never leak or arm stale per-TID suppression slots.
+  uint32_t prev_cp_child_pid = 0u;
+  const uint32_t cp_slot = CreateProcSlotEnter(SvGetCurrentThreadId(), &prev_cp_child_pid);
+  BOOL ok = FALSE;
+  __try {
+    ok = orig(token, app_name, cmd_line, proc_attrs, thread_attrs, inherit_handles,
+              creation_flags, env, current_dir, startup_info, proc_info, new_token);
+  } __finally {
+    CreateProcSlotLeave(cp_slot, prev_cp_child_pid);
+  }
 
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {
     uint32_t child_pid = 0u;

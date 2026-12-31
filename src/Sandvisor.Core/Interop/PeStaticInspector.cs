@@ -29,12 +29,30 @@ public static class PeStaticInspector
     public const int YieldIntervalBytes = 1024 * 1024;
 
     /// <summary>
-    /// Bounded (&lt;= 64 KiB) static PE structural anomaly and capability bitmasks suitable for
-    /// lightweight in-guest SVE2 Tag 12 extraction.
+    /// Bounded (&lt;= 64 KiB) static PE structural anomaly, capability bitmasks, and scalar metrics
+    /// suitable for lightweight in-guest SVE2 Tag 12 / Tag 13 extraction.
     /// </summary>
     public readonly record struct LightweightStaticHints(
         StaticStructuralAnomalies StructuralAnomalies,
-        StaticCapabilityBits CapabilityBits);
+        StaticCapabilityBits CapabilityBits,
+        byte ArchitectureCode = 0,
+        ushort MaxEntropyCenti = 0,
+        ushort ImportCount = 0,
+        byte StaticMetricsFlags = 0);
+
+    [Flags]
+    private enum PeImportComboFlags : uint
+    {
+        None = 0,
+        RemoteAlloc = 1u << 0,
+        RemoteWrite = 1u << 1,
+        RemoteThread = 1u << 2,
+        UnmapSection = 1u << 3,
+        ThreadContext = 1u << 4,
+        ApcQueue = 1u << 5,
+        MapSection = 1u << 6,
+        OpenProcess = 1u << 7,
+    }
 
     private readonly record struct LightSectionInfo(
         uint VirtualAddress,
@@ -486,6 +504,14 @@ public static class PeStaticInspector
             }
 
             const int coffOffset = 4;
+            ushort coffMachine = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset, 2));
+            byte architectureCode = coffMachine switch
+            {
+                0x8664 => 1, // x64
+                0x014C => 2, // x86
+                0xAA64 => 3, // arm64
+                _ => 0,
+            };
             ushort rawSectionCount = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 2, 2));
             ushort sizeOfOptionalHeader = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 16, 2));
             ushort coffCharacteristics = BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(coffOffset + 18, 2));
@@ -681,6 +707,7 @@ public static class PeStaticInspector
             ReadOnlySpan<LightSectionInfo> secSpan = sections[..parsedSections];
 
             // Bounded executable section entropy sample (<= 16 KiB).
+            ushort maxEntropyCenti = 0;
             int codeSecIdx = entrySectionIdx >= 0 ? entrySectionIdx : largestExecIdx;
             if (codeSecIdx >= 0 && remainingBudget > 0)
             {
@@ -695,6 +722,8 @@ public static class PeStaticInspector
                         if (actual >= 1024)
                         {
                             double entropy = ComputeShannonEntropy(sampleBuf.AsSpan(0, actual));
+                            int centi = (int)Math.Round(Math.Clamp(entropy, 0.0, 8.0) * 100.0, MidpointRounding.AwayFromZero);
+                            maxEntropyCenti = (ushort)Math.Clamp(centi, 0, 800);
                             if (entropy >= 7.20 || (hasSuspiciousExpansion && entropy >= 6.80))
                             {
                                 structural |= StaticStructuralAnomalies.PackedHighEntropy;
@@ -787,21 +816,30 @@ public static class PeStaticInspector
             // Bounded IAT inspection within remaining 64 KiB read budget.
             int totalImports = 0;
             bool sawGetProcAddress = false;
-            if (importDirRva != 0u && importDirSize >= 20u && remainingBudget >= 64)
+            bool importCountTruncated = false;
+            if (importDirRva != 0u && importDirSize >= 20u)
             {
-                InspectBoundedIat(
-                    stream,
-                    fileLength,
-                    secSpan,
-                    isPe32Plus,
-                    importDirRva,
-                    MaxIatWindowBytes,
-                    ref remainingBudget,
-                    ref capabilities,
-                    ref isDotNet,
-                    ref isGo,
-                    out totalImports,
-                    out sawGetProcAddress);
+                if (remainingBudget >= 64)
+                {
+                    InspectBoundedIat(
+                        stream,
+                        fileLength,
+                        secSpan,
+                        isPe32Plus,
+                        importDirRva,
+                        MaxIatWindowBytes,
+                        ref remainingBudget,
+                        ref capabilities,
+                        ref isDotNet,
+                        ref isGo,
+                        out totalImports,
+                        out sawGetProcAddress,
+                        out importCountTruncated);
+                }
+                else
+                {
+                    importCountTruncated = true;
+                }
             }
 
             if (!isGo && !isDotNet && remainingBudget >= 1024)
@@ -817,6 +855,7 @@ public static class PeStaticInspector
                 && !isGo
                 && !isNativeDriver
                 && !isDll
+                && !importCountTruncated
                 && fileLength >= 4096
                 && totalImports <= 6)
             {
@@ -827,7 +866,15 @@ public static class PeStaticInspector
                 }
             }
 
-            return new LightweightStaticHints(structural, capabilities);
+            ushort clampedImports = (ushort)Math.Clamp(totalImports, 0, ushort.MaxValue);
+            byte metricsFlags = importCountTruncated ? (byte)0x01 : (byte)0x00;
+            return new LightweightStaticHints(
+                structural,
+                capabilities,
+                architectureCode,
+                maxEntropyCenti,
+                clampedImports,
+                metricsFlags);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
         {
@@ -1080,10 +1127,12 @@ public static class PeStaticInspector
         ref bool isDotNet,
         ref bool isGo,
         out int totalImports,
-        out bool sawGetProcAddress)
+        out bool sawGetProcAddress,
+        out bool importCountTruncated)
     {
         totalImports = 0;
         sawGetProcAddress = false;
+        importCountTruncated = false;
 
         if (!TryLightRvaToFileOffset(sections, importDirRva, fileLength, out long importFileOffset, out long importAvail)
             || importAvail < 20
@@ -1132,9 +1181,17 @@ public static class PeStaticInspector
 
             Span<byte> scratch = stackalloc byte[80];
             int thunkStride = isPe32Plus ? 8 : 4;
+            PeImportComboFlags comboFlags = PeImportComboFlags.None;
 
-            for (int d = 0; d < MaxDllDescriptors && totalImports < MaxTotalApis; d++)
+            bool reachedNullDescriptor = false;
+            for (int d = 0; d < MaxDllDescriptors; d++)
             {
+                if (totalImports >= MaxTotalApis)
+                {
+                    importCountTruncated = true;
+                    break;
+                }
+
                 long descFileOffset = importFileOffset + (d * 20L);
                 scoped ReadOnlySpan<byte> descSpan;
                 if (descFileOffset >= windowStart && descFileOffset + 20L <= windowStart + windowLen)
@@ -1145,12 +1202,14 @@ public static class PeStaticInspector
                 {
                     if (fallbackReads >= MaxFallbackReads || remainingBudget < 20)
                     {
+                        importCountTruncated = true;
                         break;
                     }
 
                     fallbackReads++;
                     if (ReadBounded(stream, descFileOffset, fileLength, scratch[..20], ref remainingBudget) < 20)
                     {
+                        importCountTruncated = true;
                         break;
                     }
 
@@ -1163,6 +1222,7 @@ public static class PeStaticInspector
 
                 if (origFirstThunk == 0u && nameRva == 0u && firstThunk == 0u)
                 {
+                    reachedNullDescriptor = true;
                     break;
                 }
 
@@ -1190,8 +1250,15 @@ public static class PeStaticInspector
                     continue;
                 }
 
-                for (int t = 0; t < 256 && totalImports < MaxTotalApis; t++)
+                bool reachedNullThunk = false;
+                for (int t = 0; t < 256; t++)
                 {
+                    if (totalImports >= MaxTotalApis)
+                    {
+                        importCountTruncated = true;
+                        break;
+                    }
+
                     long entryOff = thunkFileOff + ((long)t * thunkStride);
                     scoped ReadOnlySpan<byte> thunkBytes;
                     if (entryOff >= windowStart && entryOff + thunkStride <= windowStart + windowLen)
@@ -1202,12 +1269,14 @@ public static class PeStaticInspector
                     {
                         if (fallbackReads >= MaxFallbackReads || remainingBudget < thunkStride)
                         {
+                            importCountTruncated = true;
                             break;
                         }
 
                         fallbackReads++;
                         if (ReadBounded(stream, entryOff, fileLength, scratch[..thunkStride], ref remainingBudget) < thunkStride)
                         {
+                            importCountTruncated = true;
                             break;
                         }
 
@@ -1219,6 +1288,7 @@ public static class PeStaticInspector
                         : BinaryPrimitives.ReadUInt32LittleEndian(thunkBytes);
                     if (thunkVal == 0ul)
                     {
+                        reachedNullThunk = true;
                         break;
                     }
 
@@ -1249,9 +1319,36 @@ public static class PeStaticInspector
                         MaxFallbackReads);
                     if (!apiName.IsEmpty)
                     {
-                        ClassifyImportedApi(apiName, ref capabilities, ref sawGetProcAddress);
+                        ClassifyImportedApi(apiName, ref capabilities, ref sawGetProcAddress, ref comboFlags);
                     }
                 }
+
+                if (!reachedNullThunk)
+                {
+                    importCountTruncated = true;
+                }
+            }
+
+            if (!reachedNullDescriptor)
+            {
+                importCountTruncated = true;
+            }
+
+            // Require multi-API injection conjunctions matching StaticCapabilityRuleCatalog so
+            // benign runtimes (e.g. Go importing SetThreadContext/QueueUserAPC) never raise
+            // ProcessInjection from a single generic API import.
+            bool hasWriteAndExecute = (comboFlags & PeImportComboFlags.RemoteWrite) != 0
+                && (comboFlags & (PeImportComboFlags.RemoteThread | PeImportComboFlags.ApcQueue | PeImportComboFlags.ThreadContext)) != 0;
+            bool hasAllocAndRemoteThread = (comboFlags & PeImportComboFlags.RemoteAlloc) != 0
+                && (comboFlags & PeImportComboFlags.RemoteThread) != 0;
+            bool hasHollowingPair = (comboFlags & PeImportComboFlags.UnmapSection) != 0
+                && (comboFlags & (PeImportComboFlags.ThreadContext | PeImportComboFlags.RemoteWrite)) != 0;
+            bool hasSectionInjectTriple = (comboFlags & PeImportComboFlags.MapSection) != 0
+                && (comboFlags & PeImportComboFlags.RemoteThread) != 0
+                && (comboFlags & PeImportComboFlags.OpenProcess) != 0;
+            if (hasWriteAndExecute || hasAllocAndRemoteThread || hasHollowingPair || hasSectionInjectTriple)
+            {
+                capabilities |= StaticCapabilityBits.ProcessInjection;
             }
         }
         finally
@@ -1349,7 +1446,8 @@ public static class PeStaticInspector
     private static void ClassifyImportedApi(
         ReadOnlySpan<byte> api,
         ref StaticCapabilityBits capabilities,
-        ref bool sawGetProcAddress)
+        ref bool sawGetProcAddress,
+        ref PeImportComboFlags comboFlags)
     {
         if (EqualsAsciiIgnoreCase(api, "GetProcAddress"u8))
         {
@@ -1447,27 +1545,68 @@ public static class PeStaticInspector
 
         if (EqualsAsciiIgnoreCase(api, "WriteProcessMemory"u8)
             || EqualsAsciiIgnoreCase(api, "NtWriteVirtualMemory"u8)
-            || EqualsAsciiIgnoreCase(api, "ZwWriteVirtualMemory"u8)
-            || EqualsAsciiIgnoreCase(api, "CreateRemoteThread"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwWriteVirtualMemory"u8))
+        {
+            comboFlags |= PeImportComboFlags.RemoteWrite;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "CreateRemoteThread"u8)
             || EqualsAsciiIgnoreCase(api, "CreateRemoteThreadEx"u8)
             || EqualsAsciiIgnoreCase(api, "NtCreateThreadEx"u8)
-            || EqualsAsciiIgnoreCase(api, "QueueUserAPC"u8)
-            || EqualsAsciiIgnoreCase(api, "NtQueueApcThread"u8)
-            || EqualsAsciiIgnoreCase(api, "SetThreadContext"u8)
-            || EqualsAsciiIgnoreCase(api, "NtSetContextThread"u8)
-            || EqualsAsciiIgnoreCase(api, "NtUnmapViewOfSection"u8)
-            || EqualsAsciiIgnoreCase(api, "ZwUnmapViewOfSection"u8)
-            || EqualsAsciiIgnoreCase(api, "NtMapViewOfSection"u8))
+            || EqualsAsciiIgnoreCase(api, "RtlCreateUserThread"u8))
         {
-            capabilities |= StaticCapabilityBits.ProcessInjection;
+            comboFlags |= PeImportComboFlags.RemoteThread;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "QueueUserAPC"u8)
+            || EqualsAsciiIgnoreCase(api, "NtQueueApcThread"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwQueueApcThread"u8))
+        {
+            comboFlags |= PeImportComboFlags.ApcQueue;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "SetThreadContext"u8)
+            || EqualsAsciiIgnoreCase(api, "NtSetContextThread"u8))
+        {
+            comboFlags |= PeImportComboFlags.ThreadContext;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "NtUnmapViewOfSection"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwUnmapViewOfSection"u8))
+        {
+            comboFlags |= PeImportComboFlags.UnmapSection;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "NtMapViewOfSection"u8)
+            || EqualsAsciiIgnoreCase(api, "ZwMapViewOfSection"u8))
+        {
+            comboFlags |= PeImportComboFlags.MapSection;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "OpenProcess"u8)
+            || EqualsAsciiIgnoreCase(api, "NtOpenProcess"u8))
+        {
+            comboFlags |= PeImportComboFlags.OpenProcess;
+            return;
+        }
+
+        if (EqualsAsciiIgnoreCase(api, "VirtualAllocEx"u8)
+            || EqualsAsciiIgnoreCase(api, "NtAllocateVirtualMemory"u8))
+        {
+            comboFlags |= PeImportComboFlags.RemoteAlloc;
+            capabilities |= StaticCapabilityBits.MemoryExecution;
             return;
         }
 
         if (EqualsAsciiIgnoreCase(api, "VirtualAlloc"u8)
-            || EqualsAsciiIgnoreCase(api, "VirtualAllocEx"u8)
             || EqualsAsciiIgnoreCase(api, "VirtualProtect"u8)
             || EqualsAsciiIgnoreCase(api, "VirtualProtectEx"u8)
-            || EqualsAsciiIgnoreCase(api, "NtAllocateVirtualMemory"u8)
             || EqualsAsciiIgnoreCase(api, "NtProtectVirtualMemory"u8))
         {
             capabilities |= StaticCapabilityBits.MemoryExecution;

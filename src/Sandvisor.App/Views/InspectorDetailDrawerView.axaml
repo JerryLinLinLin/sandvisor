@@ -126,32 +126,53 @@
           </Border>
         </StackPanel>
 
-        <!-- Structured Key-Value Metadata -->
+        <!-- Structured Key-Value Metadata (Includes Signature & Runtime with Semantic Icons) -->
         <Border Classes="FlatListHeader">
           <ItemsControl ItemsSource="{Binding SelectedDetail.Metadata}">
             <ItemsControl.ItemTemplate>
               <DataTemplate x:DataType="vm:InspectorDetailField">
                 <Border BorderBrush="{DynamicResource LineBrush}"
                         BorderThickness="0,0,0,1"
-                        Padding="0,7">
+                        Padding="0,7"
+                        ToolTip.Tip="{Binding Tooltip}">
                   <Grid ColumnDefinitions="92,*">
                     <TextBlock Grid.Column="0"
                                Classes="PropSub"
                                Text="{Binding Label}"
                                VerticalAlignment="Center" />
-                    <Panel Grid.Column="1" VerticalAlignment="Center">
-                      <SelectableTextBlock Text="{Binding Value}"
-                                           FontFamily="{StaticResource MonoFontFamily}"
-                                           FontSize="12"
-                                           Foreground="{DynamicResource InkBrush}"
-                                           TextWrapping="Wrap"
-                                           IsVisible="{Binding IsMonospace}" />
-                      <SelectableTextBlock Text="{Binding Value}"
-                                           FontSize="12.5"
-                                           Foreground="{DynamicResource InkBrush}"
-                                           TextWrapping="Wrap"
-                                           IsVisible="{Binding !IsMonospace}" />
-                    </Panel>
+                    <Grid Grid.Column="1" ColumnDefinitions="Auto,*" ColumnSpacing="6" VerticalAlignment="Center">
+                      <controls:SvgIcon Grid.Column="0"
+                                        Classes="DetailFieldIcon"
+                                        Classes.Accent="{Binding IsAccent}"
+                                        Classes.Danger="{Binding IsDanger}"
+                                        Classes.Warn="{Binding IsWarn}"
+                                        Classes.Muted="{Binding IsMuted}"
+                                        Kind="{Binding ResolvedIcon}"
+                                        IconSize="14"
+                                        IsVisible="{Binding HasIcon}"
+                                        VerticalAlignment="Center" />
+                      <Panel Grid.Column="1" VerticalAlignment="Center">
+                        <SelectableTextBlock Classes="DetailFieldVal"
+                                             Classes.Accent="{Binding IsAccent}"
+                                             Classes.Danger="{Binding IsDanger}"
+                                             Classes.Warn="{Binding IsWarn}"
+                                             Classes.Muted="{Binding IsMuted}"
+                                             Text="{Binding Value}"
+                                             FontFamily="{StaticResource MonoFontFamily}"
+                                             FontSize="12"
+                                             TextWrapping="Wrap"
+                                             IsVisible="{Binding IsMonospace}" />
+                        <SelectableTextBlock Classes="DetailFieldVal"
+                                             Classes.Accent="{Binding IsAccent}"
+                                             Classes.Danger="{Binding IsDanger}"
+                                             Classes.Warn="{Binding IsWarn}"
+                                             Classes.Muted="{Binding IsMuted}"
+                                             Text="{Binding Value}"
+                                             FontSize="12.5"
+                                             TextWrapping="Wrap"
+                                             IsVisible="{Binding !IsMonospace}" />
+                      </Panel>
+                    </Grid>
                   </Grid>
                 </Border>
               </DataTemplate>
@@ -159,43 +180,124 @@
           </ItemsControl>
         </Border>
 
-        <!-- Clickable Security Signals List (for Process details) -->
-        <StackPanel Spacing="6"
-                    IsVisible="{Binding SelectedDetail.HasSignals, FallbackValue=False}">
+        <!-- Structural Anomaly Badges (Shown Only When Static Anomalies Exist) -->
+        <ItemsControl x:Name="DrawerStaticAnomaliesPanel"
+                      ItemsSource="{Binding SelectedDetail.StaticAnomalies}"
+                      IsVisible="{Binding SelectedDetail.HasStaticAnomalies, FallbackValue=False}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:InspectorStaticAnomalyBadge">
+              <Border Classes="ProvenanceBadge"
+                      Classes.Danger="{Binding IsDanger}"
+                      Classes.Warn="{Binding IsWarn}"
+                      Margin="0,0,6,6">
+                <TextBlock Text="{Binding Label}" FontSize="11" FontWeight="Medium" />
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <!-- Flat Static Capabilities List (Process & Artifact Drawers) -->
+        <StackPanel x:Name="DrawerStaticCapabilitiesSection"
+                    Spacing="6"
+                    IsVisible="{Binding SelectedDetail.HasStaticCapabilities, FallbackValue=False}">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <TextBlock Classes="SecTitle"
+                       Text="{Binding InspectorDetailStaticCapabilitiesSection, Source={x:Static loc:Loc.Instance}}"
+                       VerticalAlignment="Center" />
+            <controls:InfoTip Tip="{Binding InspectorDetailStaticCapabilitiesTip, Source={x:Static loc:Loc.Instance}}"
+                              VerticalAlignment="Center" />
+          </StackPanel>
+          <Border BorderBrush="{DynamicResource LineBrush}"
+                  BorderThickness="1,1,1,0"
+                  CornerRadius="8"
+                  ClipToBounds="True">
+            <ItemsControl ItemsSource="{Binding SelectedDetail.StaticCapabilities}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate x:DataType="vm:InspectorStaticCapabilityItem">
+                  <Border Background="{DynamicResource SubtleBgBrush}"
+                          BorderBrush="{DynamicResource LineBrush}"
+                          BorderThickness="0,0,0,1"
+                          Padding="10,7">
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                      <controls:SvgIcon Grid.Column="0"
+                                        Classes="StaticCapIcon"
+                                        Classes.HighRisk="{Binding IsHighRisk}"
+                                        Kind="{Binding Icon}"
+                                        IconSize="13.5"
+                                        VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding Title}"
+                                 FontSize="12"
+                                 Foreground="{DynamicResource InkBrush}"
+                                 TextTrimming="CharacterEllipsis"
+                                 ToolTip.Tip="{Binding Title}"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="2"
+                                 Text="{Binding AttckId}"
+                                 IsVisible="{Binding HasAttckId}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 VerticalAlignment="Center" />
+                    </Grid>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </Border>
+        </StackPanel>
+
+        <!-- Synced Detection v4 Findings List (for Process Details) -->
+        <StackPanel x:Name="DrawerDetectionsSection"
+                    Spacing="6"
+                    IsVisible="{Binding SelectedDetail.HasDetections, FallbackValue=False}">
           <TextBlock Classes="SecTitle"
                      Text="{Binding InspectorDetailSignalsSection, Source={x:Static loc:Loc.Instance}}" />
           <Border BorderBrush="{DynamicResource LineBrush}"
                   BorderThickness="1,1,1,0"
                   CornerRadius="8"
                   ClipToBounds="True">
-            <ItemsControl ItemsSource="{Binding SelectedDetail.Signals}">
+            <ItemsControl ItemsSource="{Binding SelectedDetail.Detections}">
               <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:InspectorDetailSignalItem">
+                <DataTemplate x:DataType="vm:InspectorDetailDetectionItem">
                   <Button Classes="DrawerSignalRow"
-                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).JumpToSignalApiCommand}"
+                          Command="{Binding $parent[UserControl].((vm:InspectorViewModel)DataContext).OpenDrawerDetectionFindingCommand}"
                           CommandParameter="{Binding}"
-                          ToolTip.Tip="{Binding Summary}">
-                    <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+                          ToolTip.Tip="{Binding PackLabel}">
+                    <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto">
                       <Panel Grid.Column="0" Margin="0,0,8,0" VerticalAlignment="Center">
                         <Ellipse Classes="StatusDot Danger" IsVisible="{Binding IsDanger}" />
                         <Ellipse Classes="StatusDot Warn" IsVisible="{Binding IsWarn}" />
                       </Panel>
                       <TextBlock Grid.Column="1"
-                                 Text="{Binding Label}"
+                                 Text="{Binding Title}"
                                  FontSize="12.5"
                                  FontWeight="Medium"
                                  Foreground="{DynamicResource InkBrush}"
                                  TextTrimming="CharacterEllipsis"
                                  VerticalAlignment="Center" />
                       <TextBlock Grid.Column="2"
-                                 Text="{Binding AttackId}"
+                                 Text="{Binding CountText}"
+                                 IsVisible="{Binding HasCount}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="11"
+                                 Foreground="{DynamicResource InkMutedBrush}"
+                                 Margin="6,0,0,0"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="3"
+                                 Text="{Binding AttckId}"
                                  FontFamily="{StaticResource MonoFontFamily}"
                                  FontSize="11"
                                  Foreground="{DynamicResource InkMutedBrush}"
                                  Margin="8,0,6,0"
-                                 IsVisible="{Binding HasAttackId}"
+                                 IsVisible="{Binding HasAttckId}"
                                  VerticalAlignment="Center" />
-                      <controls:SvgIcon Grid.Column="3"
+                      <controls:SvgIcon Grid.Column="4"
                                         Kind="ChevronRight"
                                         IconSize="13"
                                         Foreground="{DynamicResource AccentTextBrush}"

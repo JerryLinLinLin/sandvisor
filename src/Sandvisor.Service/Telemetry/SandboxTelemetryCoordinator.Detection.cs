@@ -363,6 +363,18 @@ internal sealed partial class SandboxTelemetryCoordinator
             });
 
         pipeline.UpdateMetadata(sandboxName, ownerSid);
+        if (_runtime.TryGetRunningSession(trimmedId, out ActiveSandboxSession? runningSession) && runningSession is not null)
+        {
+            IReadOnlyList<string> infraPrefixes = GuestEnvironmentLayoutGenerator.GetGuestInfrastructureExclusionPrefixes(
+                runningSession.Template,
+                runningSession.BaseImage,
+                runningSession.HookStagingDirectory);
+            if (infraPrefixes.Count > 0)
+            {
+                pipeline.SyncExcludedInfrastructurePrefixes(infraPrefixes);
+            }
+        }
+
         if (created)
         {
             List<string>? runningPrefixes = CollectRunningSessionMappedHostPathPrefixes(trimmedId);
@@ -1170,8 +1182,16 @@ internal sealed partial class SandboxTelemetryCoordinator
         if (detectionOutput.AsyncDecisionPlan is not null
             && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
         {
-            db.SaveDetectionSessionState(dispatchState!);
-            reservedPlan = detectionOutput.AsyncDecisionPlan;
+            try
+            {
+                db.SaveDetectionSessionState(dispatchState!);
+                reservedPlan = detectionOutput.AsyncDecisionPlan;
+            }
+            catch
+            {
+                pipeline.ReleaseReservedDecisionDispatchSlot();
+                throw;
+            }
         }
 
         if (reservedPlan is not null)
@@ -1421,8 +1441,16 @@ internal sealed partial class SandboxTelemetryCoordinator
                     if (detectionOutput.AsyncDecisionPlan is not null
                         && pipeline.TryReserveDecisionDispatch(detectionOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
                     {
-                        db.SaveDetectionSessionState(dispatchState!);
-                        reservedPlan = detectionOutput.AsyncDecisionPlan;
+                        try
+                        {
+                            db.SaveDetectionSessionState(dispatchState!);
+                            reservedPlan = detectionOutput.AsyncDecisionPlan;
+                        }
+                        catch
+                        {
+                            pipeline.ReleaseReservedDecisionDispatchSlot();
+                            throw;
+                        }
                     }
 
                     return true;
@@ -2097,7 +2125,9 @@ internal sealed partial class SandboxTelemetryCoordinator
 
                 lock (GetIngestLock(sandboxId))
                 {
-                    if (!_pipelines.TryGetValue(sandboxId, out SandboxDetectionPipeline? activePipeline)
+                    if (Volatile.Read(ref _disposed) != 0
+                        || ct.IsCancellationRequested
+                        || !_pipelines.TryGetValue(sandboxId, out SandboxDetectionPipeline? activePipeline)
                         || !ReferenceEquals(activePipeline, pipeline)
                         || activePipeline.IsFinalized)
                     {
@@ -2121,7 +2151,8 @@ internal sealed partial class SandboxTelemetryCoordinator
                                 modelAnswer,
                                 isFinalEvaluationBackfill: false,
                                 preTargetLowestSafetyScore: preLowest,
-                                preTargetLowestElapsedSec: preLowestElapsed);
+                                preTargetLowestElapsedSec: preLowestElapsed,
+                                completedPlan: plan);
                             if (backfill is null)
                             {
                                 return false;
@@ -2362,8 +2393,16 @@ internal sealed partial class SandboxTelemetryCoordinator
                     if (output.AsyncDecisionPlan is not null
                         && pipeline.TryReserveDecisionDispatch(output.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
                     {
-                        db.SaveDetectionSessionState(dispatchState!);
-                        reservedPlan = output.AsyncDecisionPlan;
+                        try
+                        {
+                            db.SaveDetectionSessionState(dispatchState!);
+                            reservedPlan = output.AsyncDecisionPlan;
+                        }
+                        catch
+                        {
+                            pipeline.ReleaseReservedDecisionDispatchSlot();
+                            throw;
+                        }
                     }
 
                     return true;
@@ -2389,8 +2428,16 @@ internal sealed partial class SandboxTelemetryCoordinator
                         if (capturedHostOnlyOutput.AsyncDecisionPlan is not null
                             && pipeline.TryReserveDecisionDispatch(capturedHostOnlyOutput.AsyncDecisionPlan, out JuliusStateSnapshot? dispatchState))
                         {
-                            db.SaveDetectionSessionState(dispatchState!);
-                            reservedPlan = capturedHostOnlyOutput.AsyncDecisionPlan;
+                            try
+                            {
+                                db.SaveDetectionSessionState(dispatchState!);
+                                reservedPlan = capturedHostOnlyOutput.AsyncDecisionPlan;
+                            }
+                            catch
+                            {
+                                pipeline.ReleaseReservedDecisionDispatchSlot();
+                                throw;
+                            }
                         }
 
                         return true;

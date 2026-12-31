@@ -21,7 +21,6 @@ public enum BehaviorGraphNodeKind
     Api = 4,
     Signal = 5,
     Finding = 6,
-    TimelineEvent = 7,
 }
 
 public sealed class BehaviorGraphNode
@@ -562,13 +561,9 @@ public sealed class BehaviorGraphCanvas : Control
         if (props.IsRightButtonPressed)
         {
             BehaviorGraphNode? rightHit = HitTestNode(pos);
-            if (rightHit is not null)
-            {
-                SelectedNodeId = rightHit.Id;
-                NodeSelected?.Invoke(rightHit);
-                InvalidateVisual();
-            }
-
+            // Do not mutate SelectedNodeId on right-click: SelectedNodeId is OneWay-bound
+            // to ViewModel.SelectedGraphNodeId, and mutating it locally would leave a stale
+            // selection ring after dismissing the menu or invoking Copy.
             OpenContextMenu(rightHit);
             e.Handled = true;
             return;

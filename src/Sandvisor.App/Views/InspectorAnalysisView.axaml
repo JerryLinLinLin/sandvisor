@@ -214,8 +214,8 @@
                 Command="{Binding SelectTabGraphCommand}"
                 Content="{Binding InspectorTabGraph, Source={x:Static loc:Loc.Instance}}" />
         <Button Classes="BtnSecondary Compact"
-                Command="{Binding SelectTabEventsCommand}"
-                Content="{Binding InspectorTabEvents, Source={x:Static loc:Loc.Instance}}" />
+                Command="{Binding SelectTabProcessTreeCommand}"
+                Content="{Binding InspectorEventsSubProcess, Source={x:Static loc:Loc.Instance}}" />
       </StackPanel>
     </StackPanel>
 
@@ -538,6 +538,16 @@
                       </Border>
                       <TextBlock Grid.Column="4"
                                  Text="{Binding DeltaText}"
+                                 IsVisible="{Binding IsPositiveRescue}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource DotOnBrush}"
+                                 Width="36"
+                                 TextAlignment="Right"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="4"
+                                 Text="{Binding DeltaText}"
                                  IsVisible="{Binding IsHeavyDrop}"
                                  FontFamily="{StaticResource MonoFontFamily}"
                                  FontSize="12"
@@ -548,7 +558,17 @@
                                  VerticalAlignment="Center" />
                       <TextBlock Grid.Column="4"
                                  Text="{Binding DeltaText}"
-                                 IsVisible="{Binding !IsHeavyDrop}"
+                                 IsVisible="{Binding IsWarnDrop}"
+                                 FontFamily="{StaticResource MonoFontFamily}"
+                                 FontSize="12"
+                                 FontWeight="SemiBold"
+                                 Foreground="{DynamicResource DotWarnBrush}"
+                                 Width="36"
+                                 TextAlignment="Right"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="4"
+                                 Text="{Binding DeltaText}"
+                                 IsVisible="{Binding IsNeutralDelta}"
                                  FontFamily="{StaticResource MonoFontFamily}"
                                  FontSize="12"
                                  FontWeight="Medium"

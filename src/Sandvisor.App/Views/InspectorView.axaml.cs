@@ -8,6 +8,7 @@ using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Sandvisor.App.Controls;
+using Sandvisor.App.Localization;
 using Sandvisor.App.ViewModels;
 using Sandvisor.Core.Models;
 using Sandvisor.UI.Controls;
@@ -16,8 +17,15 @@ namespace Sandvisor.App.Views;
 
 public sealed partial class InspectorView : UserControl
 {
+    private readonly record struct PrimaryTabEntry(
+        InspectorTab Tab,
+        Button Button,
+        IconKind Icon,
+        Func<string> LabelSelector);
+
     private readonly EntranceTransitionRunner _stageTransitionRunner = new();
     private readonly EntranceTransitionRunner _tabTransitionRunner = new();
+    private readonly PrimaryTabEntry[] _primaryTabEntries;
 
     private InspectorViewModel? _wiredViewModel;
     private bool _hasSyncedInitialState;
@@ -25,13 +33,30 @@ public sealed partial class InspectorView : UserControl
     private bool _lastShowDetailStage;
     private InspectorTab _lastSelectedTab;
     private bool _suppressTabAnimationThisTurn;
+    private bool _locSubscribed;
 
     public InspectorView()
     {
         InitializeComponent();
+        _primaryTabEntries =
+        [
+            new(InspectorTab.Analysis, TabAnalysisButton, IconKind.Activity, () => Loc.Instance.InspectorTabAnalysis),
+            new(InspectorTab.Report, TabReportButton, IconKind.FileText, () => Loc.Instance.InspectorTabReport),
+            new(InspectorTab.Graph, TabGraphButton, IconKind.Network, () => Loc.Instance.InspectorTabGraph),
+            new(InspectorTab.Artifacts, TabArtifactsButton, IconKind.Package, () => Loc.Instance.InspectorTabArtifacts),
+            new(InspectorTab.ProcessTree, TabProcessTreeButton, IconKind.Cpu, () => Loc.Instance.InspectorEventsSubProcess),
+            new(InspectorTab.Files, TabFilesButton, IconKind.Folder, () => Loc.Instance.InspectorEventsSubFiles),
+            new(InspectorTab.Registry, TabRegistryButton, IconKind.Layers, () => Loc.Instance.InspectorEventsSubRegistry),
+            new(InspectorTab.Network, TabNetworkButton, IconKind.Globe, () => Loc.Instance.InspectorEventsSubNetwork),
+            new(InspectorTab.Api, TabApiButton, IconKind.Code, () => Loc.Instance.InspectorEventsSubApi),
+            new(InspectorTab.Signals, TabSignalsButton, IconKind.Shield, () => Loc.Instance.InspectorEventsSubSignals),
+        ];
+
         DataContextChanged += OnDataContextChanged;
 
         SizeChanged += (_, e) => UpdateCompactTopBar(e.NewSize.Width);
+        PrimaryTabsBarHost.SizeChanged += (_, _) => UpdatePrimaryTabsOverflow();
+        WorkspaceStageHost.SizeChanged += (_, e) => UpdateFloatingSheetWidth(e.NewSize.Width);
 
         AddHandler(PointerPressedEvent, OnInspectorPointerPressed, RoutingStrategies.Tunnel);
         AddHandler(InspectorColumnHeader.FilterClickEvent, OnColumnHeaderFilterClick);
@@ -52,12 +77,39 @@ public sealed partial class InspectorView : UserControl
             && DataContext is InspectorViewModel
             {
                 ShowDetailStage: true,
+                IsEndAnalysisConfirmOpen: false,
                 IsFilterDialogOpen: false,
                 IsColumnFilterPopoverOpen: false,
             } vm)
         {
-            vm.ReturnToOverviewCommand.Execute(null);
+            if (vm.HasDetailDrawer)
+            {
+                vm.CloseDetailDrawerCommand.Execute(null);
+            }
+            else
+            {
+                vm.ReturnToOverviewCommand.Execute(null);
+            }
+
             e.Handled = true;
+        }
+    }
+
+    private void OnDetailOverlayScrimPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, InspectorDetailOverlayScrim)
+            && DataContext is InspectorViewModel { HasDetailDrawer: true } vm)
+        {
+            vm.CloseDetailDrawerCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void UpdateFloatingSheetWidth(double stageWidth)
+    {
+        if (stageWidth > 0)
+        {
+            InspectorDetailDrawer.Width = Math.Clamp(stageWidth - 44.0, 300.0, 380.0);
         }
     }
 
@@ -73,6 +125,12 @@ public sealed partial class InspectorView : UserControl
             vm.ScrollTableToTopRequested += OnScrollTableToTopRequested;
             vm.DetailInlineRenameStarted += OnDetailInlineRenameStarted;
             vm.PropertyChanged += OnViewModelPropertyChanged;
+            if (!_locSubscribed)
+            {
+                Loc.Instance.PropertyChanged += OnLocalizationChanged;
+                _locSubscribed = true;
+            }
+
             UpdateCompactTopBar(Bounds.Width);
 
             SyncMountedHosts(vm, allowStageAnimation: false, allowTabAnimation: false);
@@ -80,6 +138,7 @@ public sealed partial class InspectorView : UserControl
             _lastShowDetailStage = vm.ShowDetailStage;
             _lastSelectedTab = vm.SelectedTab;
             _hasSyncedInitialState = true;
+            SchedulePrimaryTabsOverflowUpdate();
         }
         else
         {
@@ -89,6 +148,12 @@ public sealed partial class InspectorView : UserControl
 
     private void UnwireViewModel()
     {
+        if (_locSubscribed)
+        {
+            Loc.Instance.PropertyChanged -= OnLocalizationChanged;
+            _locSubscribed = false;
+        }
+
         if (_wiredViewModel is not null)
         {
             _wiredViewModel.CopyTextToClipboardAsync = null;
@@ -98,6 +163,11 @@ public sealed partial class InspectorView : UserControl
             _wiredViewModel.PropertyChanged -= OnViewModelPropertyChanged;
             _wiredViewModel = null;
         }
+    }
+
+    private void OnLocalizationChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        SchedulePrimaryTabsOverflowUpdate();
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -113,14 +183,26 @@ public sealed partial class InspectorView : UserControl
             case nameof(InspectorViewModel.ShowDetailStage):
             case nameof(InspectorViewModel.IsOverviewMode):
                 SyncMountedHosts(vm, allowStageAnimation: _hasSyncedInitialState, allowTabAnimation: false);
+                SchedulePrimaryTabsOverflowUpdate();
                 break;
 
             case nameof(InspectorViewModel.SelectedTab):
                 SyncMountedHosts(vm, allowStageAnimation: false, allowTabAnimation: _hasSyncedInitialState);
+                UpdatePrimaryTabsOverflow();
                 break;
 
             case nameof(InspectorViewModel.HasDetailDrawer):
                 SyncDetailDrawerHost(vm);
+                if (vm.HasDetailDrawer)
+                {
+                    UpdateFloatingSheetWidth(WorkspaceStageHost.Bounds.Width);
+                }
+
+                break;
+
+            case nameof(InspectorViewModel.DetectionBadgeCount):
+            case nameof(InspectorViewModel.IsDetectionBadgeWarn):
+                SchedulePrimaryTabsOverflowUpdate();
                 break;
 
             case nameof(InspectorViewModel.IsFilterDialogOpen):
@@ -150,7 +232,11 @@ public sealed partial class InspectorView : UserControl
         bool enteredOverview = showOverview && !_lastShowOverviewStage;
         bool enteredDetail = showDetail && !_lastShowDetailStage;
         bool returnedFromDetail = enteredOverview && _lastShowDetailStage;
-        bool tabChanged = selectedTab != _lastSelectedTab;
+        InspectorTab previousTab = _lastSelectedTab;
+        bool tabChanged = selectedTab != previousTab;
+        bool switchedBetweenPromotedEventsTabs = tabChanged
+            && IsPromotedEventsTab(previousTab)
+            && IsPromotedEventsTab(selectedTab);
 
         if (showOverview && OverviewViewHost.Content is null)
         {
@@ -207,12 +293,28 @@ public sealed partial class InspectorView : UserControl
 
         if (showDetail && tabChanged && allowTabAnimation && !_suppressTabAnimationThisTurn && activeTabHost is not null)
         {
-            _tabTransitionRunner.Run(
-                activeTabHost,
-                EntranceTransitionKind.PrimaryTabReveal,
-                () => vm.IsAnimationEnabled);
+            if (switchedBetweenPromotedEventsTabs)
+            {
+                // InspectorEventsView already runs SubTabFade on the inner table host.
+                _tabTransitionRunner.Cancel();
+            }
+            else
+            {
+                _tabTransitionRunner.Run(
+                    activeTabHost,
+                    EntranceTransitionKind.PrimaryTabReveal,
+                    () => vm.IsAnimationEnabled);
+            }
         }
     }
+
+    private static bool IsPromotedEventsTab(InspectorTab tab) => tab is
+        InspectorTab.ProcessTree
+        or InspectorTab.Files
+        or InspectorTab.Registry
+        or InspectorTab.Network
+        or InspectorTab.Api
+        or InspectorTab.Signals;
 
     private void SuppressTabAnimationForCurrentTurn()
     {
@@ -232,11 +334,15 @@ public sealed partial class InspectorView : UserControl
         ContentControl host = tab switch
         {
             InspectorTab.Analysis => AnalysisTabHost,
-            InspectorTab.Graph => GraphTabHost,
-            InspectorTab.Timeline => TimelineTabHost,
-            InspectorTab.Artifacts => ArtifactsTabHost,
             InspectorTab.Report => ReportTabHost,
-            InspectorTab.Events => EventsTabHost,
+            InspectorTab.Graph => GraphTabHost,
+            InspectorTab.Artifacts => ArtifactsTabHost,
+            InspectorTab.ProcessTree
+                or InspectorTab.Files
+                or InspectorTab.Registry
+                or InspectorTab.Network
+                or InspectorTab.Api
+                or InspectorTab.Signals => EventsTabHost,
             _ => AnalysisTabHost,
         };
 
@@ -245,11 +351,15 @@ public sealed partial class InspectorView : UserControl
             host.Content = tab switch
             {
                 InspectorTab.Analysis => new InspectorAnalysisView(),
-                InspectorTab.Graph => new InspectorGraphView(),
-                InspectorTab.Timeline => new InspectorTimelineView(),
-                InspectorTab.Artifacts => new InspectorArtifactsView(),
                 InspectorTab.Report => new InspectorReportView(),
-                InspectorTab.Events => new InspectorEventsView(),
+                InspectorTab.Graph => new InspectorGraphView(),
+                InspectorTab.Artifacts => new InspectorArtifactsView(),
+                InspectorTab.ProcessTree
+                    or InspectorTab.Files
+                    or InspectorTab.Registry
+                    or InspectorTab.Network
+                    or InspectorTab.Api
+                    or InspectorTab.Signals => new InspectorEventsView(),
                 _ => new InspectorAnalysisView(),
             };
         }
@@ -287,6 +397,7 @@ public sealed partial class InspectorView : UserControl
 
         ColumnFilterPopover.IsOpen = false;
         ColumnFilterPopover.PlacementTarget = null;
+        PrimaryTabsOverflowPopup.IsOpen = false;
 
         if (EventsTabHost.Content is InspectorEventsView eventsView)
         {
@@ -296,7 +407,6 @@ public sealed partial class InspectorView : UserControl
         ReleaseHost(OverviewViewHost);
         ReleaseHost(AnalysisTabHost);
         ReleaseHost(GraphTabHost);
-        ReleaseHost(TimelineTabHost);
         ReleaseHost(ArtifactsTabHost);
         ReleaseHost(ReportTabHost);
         ReleaseHost(EventsTabHost);
@@ -393,6 +503,200 @@ public sealed partial class InspectorView : UserControl
             vm.CloseGlobalFilterDialogCommand.Execute(null);
             e.Handled = true;
         }
+    }
+
+    private void OnEndAnalysisBackdropPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, EndAnalysisConfirmBackdrop)
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.CancelEndAnalysisCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void OnPrimaryTabsOverflowClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is InspectorViewModel { OverflowTabs.Count: > 0 })
+        {
+            PrimaryTabsOverflowPopup.IsOpen = !PrimaryTabsOverflowPopup.IsOpen;
+        }
+    }
+
+    private void OnOverflowTabItemClick(object? sender, RoutedEventArgs e)
+    {
+        PrimaryTabsOverflowPopup.IsOpen = false;
+        if (sender is Button { DataContext: InspectorOverflowTabItem item }
+            && DataContext is InspectorViewModel vm)
+        {
+            vm.SelectInspectorTabCommand.Execute(item.Tab);
+        }
+    }
+
+    private void SchedulePrimaryTabsOverflowUpdate()
+    {
+        Dispatcher.UIThread.Post(UpdatePrimaryTabsOverflow, DispatcherPriority.Render);
+    }
+
+    internal void UpdatePrimaryTabsOverflow()
+    {
+        if (DataContext is not InspectorViewModel vm || !vm.ShowDetailStage)
+        {
+            return;
+        }
+
+        double availableWidth = PrimaryTabsBarHost.Bounds.Width;
+        if (availableWidth <= 0)
+        {
+            return;
+        }
+
+        const double TabSpacing = 13.0;
+        const double DividerWidth = 3.0; // 1px divider + 2px horizontal margin
+        const double OverflowButtonMarginAndSlack = 10.0; // 8px left margin + 2px layout slack
+        const int GroupDividerBeforeIndex = 4; // Separates Analysis/Report/Graph/Artifacts from ProcessTree..Detections
+
+        double[] itemWidths = new double[_primaryTabEntries.Length];
+        double totalNeeded = 0;
+        int activeTabIndex = -1;
+        for (int i = 0; i < _primaryTabEntries.Length; i++)
+        {
+            if (_primaryTabEntries[i].Tab == vm.SelectedTab)
+            {
+                activeTabIndex = i;
+            }
+
+            Button btn = _primaryTabEntries[i].Button;
+            if (!btn.IsVisible)
+            {
+                btn.IsVisible = true;
+            }
+
+            btn.Measure(new Size(double.PositiveInfinity, 40));
+            double w = Math.Ceiling(btn.DesiredSize.Width);
+            itemWidths[i] = w;
+            if (i > 0)
+            {
+                totalNeeded += TabSpacing;
+            }
+
+            if (i == GroupDividerBeforeIndex)
+            {
+                totalNeeded += DividerWidth + TabSpacing;
+            }
+
+            totalNeeded += w;
+        }
+
+        double MeasureOverflowReserve(string candidateLabel, bool isActive)
+        {
+            PrimaryTabsOverflowButton.IsVisible = true;
+            PrimaryTabsOverflowButton.Classes.Set("Active", isActive);
+            PrimaryTabsOverflowLabel.Text = candidateLabel;
+            PrimaryTabsOverflowButton.Measure(new Size(double.PositiveInfinity, 40));
+            return Math.Ceiling(PrimaryTabsOverflowButton.DesiredSize.Width) + OverflowButtonMarginAndSlack;
+        }
+
+        int ComputeVisibleCount(double reserveWidth)
+        {
+            double budget = Math.Max(140.0, availableWidth - reserveWidth);
+            double used = 0;
+            int count = 0;
+            for (int i = 0; i < _primaryTabEntries.Length; i++)
+            {
+                double extra = itemWidths[i];
+                if (i > 0)
+                {
+                    extra += TabSpacing;
+                }
+
+                if (i == GroupDividerBeforeIndex)
+                {
+                    extra += DividerWidth + TabSpacing;
+                }
+
+                if (used + extra <= budget || count < 2)
+                {
+                    used += extra;
+                    count++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            return count;
+        }
+
+        int visibleCount = _primaryTabEntries.Length;
+        if (totalNeeded > availableWidth + 0.5)
+        {
+            double initialReserve = MeasureOverflowReserve(
+                Loc.FormatApp("Inspector.TabsMoreCountFormat", _primaryTabEntries.Length),
+                isActive: false);
+            visibleCount = ComputeVisibleCount(initialReserve);
+
+            if (visibleCount < _primaryTabEntries.Length)
+            {
+                bool activeHidden = activeTabIndex >= visibleCount;
+                string exactLabel = activeHidden
+                    ? _primaryTabEntries[activeTabIndex].LabelSelector()
+                    : Loc.FormatApp("Inspector.TabsMoreCountFormat", _primaryTabEntries.Length - visibleCount);
+                double exactReserve = MeasureOverflowReserve(exactLabel, isActive: activeHidden);
+                int refinedCount = ComputeVisibleCount(exactReserve);
+                if (refinedCount != visibleCount)
+                {
+                    visibleCount = refinedCount;
+                    if (visibleCount < _primaryTabEntries.Length)
+                    {
+                        bool refinedActiveHidden = activeTabIndex >= visibleCount;
+                        string refinedLabel = refinedActiveHidden
+                            ? _primaryTabEntries[activeTabIndex].LabelSelector()
+                            : Loc.FormatApp("Inspector.TabsMoreCountFormat", _primaryTabEntries.Length - visibleCount);
+                        double refinedReserve = MeasureOverflowReserve(refinedLabel, isActive: refinedActiveHidden);
+                        visibleCount = Math.Min(visibleCount, ComputeVisibleCount(refinedReserve));
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < _primaryTabEntries.Length; i++)
+        {
+            _primaryTabEntries[i].Button.IsVisible = i < visibleCount;
+        }
+
+        PrimaryTabsGroupDivider.IsVisible = visibleCount > GroupDividerBeforeIndex;
+
+        vm.OverflowTabs.Clear();
+        if (visibleCount >= _primaryTabEntries.Length)
+        {
+            PrimaryTabsOverflowButton.IsVisible = false;
+            PrimaryTabsOverflowButton.Classes.Set("Active", false);
+            PrimaryTabsOverflowPopup.IsOpen = false;
+            return;
+        }
+
+        InspectorOverflowTabItem? activeOverflowItem = null;
+        for (int i = visibleCount; i < _primaryTabEntries.Length; i++)
+        {
+            PrimaryTabEntry entry = _primaryTabEntries[i];
+            bool isActive = vm.SelectedTab == entry.Tab;
+            int badge = entry.Tab == InspectorTab.Signals ? vm.DetectionBadgeCount : 0;
+            bool isBadgeWarn = entry.Tab == InspectorTab.Signals && vm.IsDetectionBadgeWarn;
+            var overflowItem = new InspectorOverflowTabItem(entry.Tab, entry.Icon, entry.LabelSelector, isActive, badge, isBadgeWarn);
+            vm.OverflowTabs.Add(overflowItem);
+            if (isActive)
+            {
+                activeOverflowItem = overflowItem;
+            }
+        }
+
+        PrimaryTabsOverflowButton.IsVisible = true;
+        PrimaryTabsOverflowButton.Classes.Set("Active", activeOverflowItem is not null);
+        PrimaryTabsOverflowLabel.Text = activeOverflowItem is not null
+            ? activeOverflowItem.Label
+            : Loc.FormatApp("Inspector.TabsMoreCountFormat", vm.OverflowTabs.Count);
     }
 
     private void OnColumnFilterValueKeyDown(object? sender, KeyEventArgs e)
@@ -555,7 +859,7 @@ public sealed partial class InspectorView : UserControl
         }
         else
         {
-            ContentControl host = EnsureTabHostMounted(InspectorTab.Events);
+            ContentControl host = EnsureTabHostMounted(InspectorTab.ProcessTree);
             if (host.Content is InspectorEventsView eventsView)
             {
                 eventsView.ScrollToRow(tab, rowIndexOnPage);

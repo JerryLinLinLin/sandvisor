@@ -167,7 +167,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NavigateHome,
             OpenSandboxGeneralSettings,
             launchIconCache,
-            OpenAiModelsModal);
+            OpenAiModelsModal,
+            () => RefreshStateAsync());
 
         Library = new LibraryViewModel(
             _backend,

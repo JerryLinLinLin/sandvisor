@@ -655,10 +655,23 @@ public sealed partial class InspectorViewModel
                     new InspectorFilterEnumOption("ScheduledTask", () => Loc.Instance.InspectorProvScheduledTask),
                     new InspectorFilterEnumOption("PpidSpoofed", () => Loc.Instance.InspectorProvPpidSpoofed),
                 ]),
+            new InspectorFilterFieldOption(
+                "Detections",
+                InspectorFilterFieldKind.Enum,
+                () => Loc.Instance.InspectorEventsSubSignals,
+                [
+                    new InspectorFilterEnumOption("WithDetections", () => Loc.Instance.InspectorProcessFilterWithSignals),
+                ]),
         ];
 
         _tabFilterPresets[TelemetryPageTab.ProcessTree] =
         [
+            new InspectorFilterPresetItem(
+                "WithDetections",
+                IconKind.AlertTriangle,
+                () => Loc.Instance.InspectorProcessFilterWithSignals,
+                TelemetryFilterLogic.And,
+                [new TelemetryFilterCondition("Detections", TelemetryFilterOperator.Equals, "WithDetections")]),
             new InspectorFilterPresetItem(
                 "Running",
                 IconKind.Activity,
@@ -899,11 +912,25 @@ public sealed partial class InspectorViewModel
                     new InspectorFilterEnumOption("1", () => Loc.Instance.InspectorApiCallerTierApp),
                     new InspectorFilterEnumOption("2", () => Loc.Instance.InspectorApiCallerTierUnbacked),
                 ]),
+            new InspectorFilterFieldOption(
+                "Flagged",
+                InspectorFilterFieldKind.Enum,
+                () => Loc.Instance.InspectorApiFlaggedFilter,
+                [
+                    new InspectorFilterEnumOption("true", () => Loc.Instance.InspectorApiFlaggedFilter),
+                    new InspectorFilterEnumOption("false", () => Loc.Instance.InspectorFilterNormalTag),
+                ]),
             new InspectorFilterFieldOption("Time", InspectorFilterFieldKind.Text, () => Loc.Instance.InspectorColTime),
         ];
 
         _tabFilterPresets[TelemetryPageTab.Api] =
         [
+            new InspectorFilterPresetItem(
+                "FlaggedOnly",
+                IconKind.AlertTriangle,
+                () => Loc.Instance.InspectorApiFlaggedFilter,
+                TelemetryFilterLogic.And,
+                [new TelemetryFilterCondition("Flagged", TelemetryFilterOperator.Equals, "true")]),
             new InspectorFilterPresetItem(
                 "Crypto",
                 IconKind.Lock,
@@ -1104,6 +1131,12 @@ public sealed partial class InspectorViewModel
 
         ResetPageForTab(tab);
         SyncActiveTabFilterState();
+        if (tab == TelemetryPageTab.SecuritySignals)
+        {
+            RebuildDetectionListRows();
+            return;
+        }
+
         if (!_suppressTableQuery && ActiveTableTab == tab)
         {
             _activePageQueryTask = LoadTabPageAsync(tab);
@@ -1193,6 +1226,12 @@ public sealed partial class InspectorViewModel
                     break;
                 }
             }
+        }
+
+        if (condition.Operator == TelemetryFilterOperator.Equals
+            && string.Equals(fieldLabel, valueLabel, StringComparison.OrdinalIgnoreCase))
+        {
+            return valueLabel;
         }
 
         return $"{fieldLabel} {opLabel} {valueLabel}";

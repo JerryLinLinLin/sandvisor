@@ -1505,10 +1505,32 @@ static HHOOK WINAPI HookSetWindowsHookExA(_In_ int id_hook, _In_ HOOKPROC fn,
   return h;
 }
 
+static bool IsBenignUiMouseOrModifierVkey(_In_ int vkey) {
+  // Mouse buttons (VK_LBUTTON..VK_XBUTTON2), Shift/Ctrl/Alt/Pause/CapsLock,
+  // Windows keys, NumLock/ScrollLock, and left/right Shift/Ctrl/Menu modifiers.
+  if (vkey >= 0x01 && vkey <= 0x06) {
+    return true;
+  }
+  if (vkey >= 0x10 && vkey <= 0x14) {
+    return true;
+  }
+  if (vkey == 0x5B || vkey == 0x5C || vkey == 0x90 || vkey == 0x91) {
+    return true;
+  }
+  if (vkey >= 0xA0 && vkey <= 0xA5) {
+    return true;
+  }
+  return false;
+}
+
 static SHORT WINAPI HookGetAsyncKeyState(_In_ int vkey) {
   SvGetAsyncKeyStateFn orig = (SvGetAsyncKeyStateFn)g_orig_get_async_key_state;
   const void* ret_addr = _ReturnAddress();
   const SHORT res = orig(vkey);
+
+  if (IsBenignUiMouseOrModifierVkey(vkey)) {
+    return res;
+  }
 
   uint32_t slot = 0u;
   if (SvRingIsActive() && SvReentrancyEnter(&slot)) {

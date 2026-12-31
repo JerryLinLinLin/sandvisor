@@ -1,8 +1,11 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Sandvisor.Core.Models;
 using Sandvisor.Core.Protocols;
+using Sandvisor.Core.StaticAnalysis;
+using Sandvisor.Service.Detection;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -1570,6 +1573,7 @@ internal sealed partial class SandboxTelemetryDatabase
             }
         }
 
+        AttachStaticProfilesToProcessMapLocked(result);
         return result;
     }
 
@@ -1612,7 +1616,8 @@ internal sealed partial class SandboxTelemetryDatabase
             TelemetryPageTab.ProcessTree,
             filterGroup,
             filterGroupParameters,
-            out string filterGroupFragment);
+            out string filterGroupFragment,
+            hasStaticProfilesTable: HasStaticProfilesTable);
 
         bool isTreeMode = string.IsNullOrEmpty(sortColumn)
             && string.IsNullOrEmpty(searchText)
@@ -1722,15 +1727,9 @@ internal sealed partial class SandboxTelemetryDatabase
         }
         else if (string.Equals(filterKey, "WithSignals", StringComparison.OrdinalIgnoreCase))
         {
-            conditions.Add("""
-                EXISTS (
-                    SELECT 1 FROM security_signals s
-                    WHERE s.severity > 0
-                      AND UPPER(COALESCE(s.signal_code, '')) <> 'GOTLSCAPTURED'
-                      AND ((processes.process_start_key > 0 AND s.process_start_key = processes.process_start_key)
-                           OR ((processes.process_start_key = 0 OR s.process_start_key = 0) AND s.process_id = processes.process_id))
-                )
-                """);
+            // Synced to Detection v4 process_signal_rollups (max_severity > 0) + signature anomalies
+            // in static_profiles (gated on HasStaticProfilesTable for read-only v7 archives).
+            conditions.Add(TelemetryFilterSqlBuilder.BuildProcessWithDetectionsSqlPredicate(HasStaticProfilesTable));
         }
 
         if (!string.IsNullOrEmpty(searchText))
@@ -3341,6 +3340,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 BootSeq: reader.FieldCount > 15 && !reader.IsDBNull(15) ? Math.Max(1, reader.GetInt32(15)) : 1));
         }
 
+        AttachStaticProfilesToProcessListLocked(results);
         return results;
     }
 
@@ -3375,7 +3375,343 @@ internal sealed partial class SandboxTelemetryDatabase
             results.Add(ReadArtifactRecord(reader, hasDiskBacking));
         }
 
+        AttachStaticProfilesToArtifactListLocked(results);
         return results;
+    }
+
+    private void AttachStaticProfilesToProcessMapLocked(Dictionary<string, TelemetryProcessRecord> processMap)
+    {
+        if (!HasStaticProfilesTable || processMap.Count == 0)
+        {
+            return;
+        }
+
+        var keys = new List<string>(processMap.Count * 3);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, TelemetryProcessRecord> pair in processMap)
+        {
+            CollectProcessStaticProfileLookupKeys(pair.Key, pair.Value, keys, seen);
+        }
+
+        Dictionary<string, TelemetryStaticProfileDto> loaded = LoadStaticProfilesByKeysLocked(keys);
+        if (loaded.Count == 0)
+        {
+            return;
+        }
+
+        List<string> mapKeys = [.. processMap.Keys];
+        for (int i = 0; i < mapKeys.Count; i++)
+        {
+            string instKey = mapKeys[i];
+            TelemetryProcessRecord proc = processMap[instKey];
+            TelemetryStaticProfileDto? resolved = ResolveProcessStaticProfile(instKey, proc, loaded);
+            if (resolved is not null)
+            {
+                processMap[instKey] = proc with { StaticProfile = resolved };
+            }
+        }
+    }
+
+    private void AttachStaticProfilesToProcessListLocked(List<TelemetryProcessRecord> processes)
+    {
+        if (!HasStaticProfilesTable || processes.Count == 0)
+        {
+            return;
+        }
+
+        var keys = new List<string>(processes.Count * 3);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < processes.Count; i++)
+        {
+            CollectProcessStaticProfileLookupKeys(null, processes[i], keys, seen);
+        }
+
+        Dictionary<string, TelemetryStaticProfileDto> loaded = LoadStaticProfilesByKeysLocked(keys);
+        if (loaded.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < processes.Count; i++)
+        {
+            TelemetryProcessRecord proc = processes[i];
+            TelemetryStaticProfileDto? resolved = ResolveProcessStaticProfile(null, proc, loaded);
+            if (resolved is not null)
+            {
+                processes[i] = proc with { StaticProfile = resolved };
+            }
+        }
+    }
+
+    private void AttachStaticProfilesToArtifactListLocked(List<TelemetryArtifactRecord> artifacts)
+    {
+        if (!HasStaticProfilesTable || artifacts.Count == 0)
+        {
+            return;
+        }
+
+        var keys = new List<string>(artifacts.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < artifacts.Count; i++)
+        {
+            string normPath = TrustDampingPolicy.NormalizePath(artifacts[i].NormalizedPath);
+            if (normPath.Length > 0)
+            {
+                string artKey = "art:" + normPath;
+                if (seen.Add(artKey))
+                {
+                    keys.Add(artKey);
+                }
+            }
+        }
+
+        Dictionary<string, TelemetryStaticProfileDto> loaded = LoadStaticProfilesByKeysLocked(keys);
+        if (loaded.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < artifacts.Count; i++)
+        {
+            string normPath = TrustDampingPolicy.NormalizePath(artifacts[i].NormalizedPath);
+            if (normPath.Length > 0
+                && loaded.TryGetValue("art:" + normPath, out TelemetryStaticProfileDto? profile))
+            {
+                artifacts[i] = artifacts[i] with { StaticProfile = profile };
+            }
+        }
+    }
+
+    private static void CollectProcessStaticProfileLookupKeys(
+        string? knownInstanceKey,
+        TelemetryProcessRecord proc,
+        List<string> keys,
+        HashSet<string> seen)
+    {
+        static void AddKey(string key, List<string> target, HashSet<string> dedup)
+        {
+            if (key.Length > 0 && dedup.Add(key))
+            {
+                target.Add(key);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(knownInstanceKey))
+        {
+            AddKey("proc:" + knownInstanceKey, keys, seen);
+        }
+
+        int bootSeq = Math.Max(1, proc.BootSeq);
+        if (proc.ProcessStartKey != 0UL)
+        {
+            AddKey(string.Create(CultureInfo.InvariantCulture, $"proc:b:{bootSeq}:k:{proc.ProcessStartKey}"), keys, seen);
+            AddKey(string.Create(CultureInfo.InvariantCulture, $"proc:k:{proc.ProcessStartKey}"), keys, seen);
+        }
+        else if (proc.ProcessId > 0)
+        {
+            long ticks = proc.StartedAtUtc.UtcTicks;
+            AddKey(string.Create(CultureInfo.InvariantCulture, $"proc:b:{bootSeq}:p:{proc.ProcessId}:{ticks}"), keys, seen);
+            AddKey(string.Create(CultureInfo.InvariantCulture, $"proc:p:{proc.ProcessId}:{ticks}"), keys, seen);
+        }
+
+        string normPath = TrustDampingPolicy.NormalizePath(proc.ImagePath);
+        if (normPath.Length > 0)
+        {
+            AddKey("art:" + normPath, keys, seen);
+        }
+    }
+
+    private static TelemetryStaticProfileDto? ResolveProcessStaticProfile(
+        string? knownInstanceKey,
+        TelemetryProcessRecord proc,
+        Dictionary<string, TelemetryStaticProfileDto> loaded)
+    {
+        TelemetryStaticProfileDto? procProfile = null;
+        if (!string.IsNullOrEmpty(knownInstanceKey))
+        {
+            _ = loaded.TryGetValue("proc:" + knownInstanceKey, out procProfile);
+        }
+
+        int bootSeq = Math.Max(1, proc.BootSeq);
+        if (procProfile is null && proc.ProcessStartKey != 0UL)
+        {
+            if (!loaded.TryGetValue(string.Create(CultureInfo.InvariantCulture, $"proc:b:{bootSeq}:k:{proc.ProcessStartKey}"), out procProfile))
+            {
+                _ = loaded.TryGetValue(string.Create(CultureInfo.InvariantCulture, $"proc:k:{proc.ProcessStartKey}"), out procProfile);
+            }
+        }
+        else if (procProfile is null && proc.ProcessId > 0)
+        {
+            long ticks = proc.StartedAtUtc.UtcTicks;
+            if (!loaded.TryGetValue(string.Create(CultureInfo.InvariantCulture, $"proc:b:{bootSeq}:p:{proc.ProcessId}:{ticks}"), out procProfile))
+            {
+                _ = loaded.TryGetValue(string.Create(CultureInfo.InvariantCulture, $"proc:p:{proc.ProcessId}:{ticks}"), out procProfile);
+            }
+        }
+
+        TelemetryStaticProfileDto? artProfile = null;
+        string normPath = TrustDampingPolicy.NormalizePath(proc.ImagePath);
+        if (normPath.Length > 0)
+        {
+            _ = loaded.TryGetValue("art:" + normPath, out artProfile);
+        }
+
+        if (procProfile is null)
+        {
+            return artProfile;
+        }
+
+        if (artProfile is null)
+        {
+            return procProfile;
+        }
+
+        // Merge richer artifact static metrics into live process row while preserving
+        // live process anomalies, mixed-trust lineage, and signature status.
+        bool artHasRicherStatic = artProfile.SourceKind > procProfile.SourceKind
+            || (procProfile.ImportCount == 0 && artProfile.ImportCount > 0)
+            || (procProfile.MaxEntropy <= 0 && artProfile.MaxEntropy > 0);
+        if (!artHasRicherStatic)
+        {
+            return procProfile;
+        }
+
+        return procProfile with
+        {
+            FormatKind = !string.IsNullOrWhiteSpace(artProfile.FormatKind) ? artProfile.FormatKind : procProfile.FormatKind,
+            Architecture = !string.IsNullOrWhiteSpace(artProfile.Architecture) ? artProfile.Architecture : procProfile.Architecture,
+            FileSizeBytes = artProfile.FileSizeBytes > 0 ? artProfile.FileSizeBytes : procProfile.FileSizeBytes,
+            MaxEntropy = artProfile.MaxEntropy > 0 ? artProfile.MaxEntropy : procProfile.MaxEntropy,
+            OverlaySizeBytes = artProfile.OverlaySizeBytes > 0 ? artProfile.OverlaySizeBytes : procProfile.OverlaySizeBytes,
+            OverlayEntropy = artProfile.OverlayEntropy ?? procProfile.OverlayEntropy,
+            ImportCount = artProfile.ImportCount > 0 ? artProfile.ImportCount : procProfile.ImportCount,
+            ExportCount = artProfile.ExportCount > 0 ? artProfile.ExportCount : procProfile.ExportCount,
+            ImphashMd5 = !string.IsNullOrWhiteSpace(artProfile.ImphashMd5) ? artProfile.ImphashMd5 : procProfile.ImphashMd5,
+            PackerOrRuntimeTag = !string.IsNullOrWhiteSpace(artProfile.PackerOrRuntimeTag) ? artProfile.PackerOrRuntimeTag : procProfile.PackerOrRuntimeTag,
+            StructuralFlags = procProfile.StructuralFlags | artProfile.StructuralFlags,
+            CapabilityBits = procProfile.CapabilityBits | artProfile.CapabilityBits,
+            Capabilities = artProfile.Capabilities is { Count: > 0 } ? artProfile.Capabilities : procProfile.Capabilities,
+            AttckIds = artProfile.AttckIds is { Count: > 0 } ? artProfile.AttckIds : procProfile.AttckIds,
+            Sha256 = !string.IsNullOrWhiteSpace(artProfile.Sha256) ? artProfile.Sha256 : procProfile.Sha256,
+            SourceKind = Math.Max(procProfile.SourceKind, artProfile.SourceKind),
+        };
+    }
+
+    private Dictionary<string, TelemetryStaticProfileDto> LoadStaticProfilesByKeysLocked(List<string> keys)
+    {
+        var result = new Dictionary<string, TelemetryStaticProfileDto>(StringComparer.Ordinal);
+        if (!HasStaticProfilesTable || keys.Count == 0)
+        {
+            return result;
+        }
+
+        const int ChunkSize = 250;
+        for (int start = 0; start < keys.Count; start += ChunkSize)
+        {
+            int count = Math.Min(ChunkSize, keys.Count - start);
+            using SqliteCommand cmd = _readConnection.CreateCommand();
+            var inClause = new StringBuilder(count * 6);
+            for (int i = 0; i < count; i++)
+            {
+                if (i > 0)
+                {
+                    inClause.Append(", ");
+                }
+
+                string pName = string.Create(CultureInfo.InvariantCulture, $"@sp{i}");
+                inClause.Append(pName);
+                cmd.Parameters.AddWithValue(pName, keys[start + i]);
+            }
+
+            cmd.CommandText = $"""
+                SELECT profile_key, source_kind, signature_trust_tier, signature_valid,
+                       verified_publisher_org, signature_anomalies, is_lolbin, is_mixed_trust_lineage,
+                       installer_marker, format_kind, architecture, file_size_bytes, max_entropy,
+                       overlay_size_bytes, overlay_entropy, import_count, export_count, imphash_md5,
+                       packer_or_runtime_tag, structural_flags, capability_bits, capabilities_json,
+                       attck_ids_json, sha256
+                FROM static_profiles
+                WHERE profile_key IN ({inClause});
+                """;
+
+            using SqliteDataReader reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                string key = reader.GetString(0);
+                int sourceKind = reader.GetInt32(1);
+                var trustTier = (ImageSignatureTrustTier)reader.GetInt32(2);
+                bool sigValid = reader.GetInt32(3) != 0;
+                string? pubOrg = reader.IsDBNull(4) ? null : reader.GetString(4);
+                uint sigAnomalies = unchecked((uint)reader.GetInt64(5));
+                bool isLolBin = reader.GetInt32(6) != 0;
+                bool isMixedTrust = reader.GetInt32(7) != 0;
+                var marker = (PeInstallerRuntimeMarker)reader.GetInt32(8);
+                var fmtKind = (StaticArtifactFormatKind)reader.GetInt32(9);
+                string? arch = reader.IsDBNull(10) ? null : reader.GetString(10);
+                long fileSize = reader.GetInt64(11);
+                double maxEntropy = reader.GetDouble(12);
+                long overlaySize = reader.GetInt64(13);
+                double? overlayEntropy = reader.IsDBNull(14) ? null : reader.GetDouble(14);
+                int importCount = reader.GetInt32(15);
+                int exportCount = reader.GetInt32(16);
+                string? imphash = reader.IsDBNull(17) ? null : reader.GetString(17);
+                string? packerTag = reader.IsDBNull(18) ? null : reader.GetString(18);
+                uint structFlags = unchecked((uint)reader.GetInt64(19));
+                ulong capBits = unchecked((ulong)reader.GetInt64(20));
+                string? capsJson = reader.IsDBNull(21) ? null : reader.GetString(21);
+                string? attckJson = reader.IsDBNull(22) ? null : reader.GetString(22);
+                string? sha256 = reader.IsDBNull(23) ? null : reader.GetString(23);
+
+                IReadOnlyList<TelemetryStaticCapabilityDto>? caps = TryDeserializeStaticCapabilities(capsJson);
+                IReadOnlyList<string>? attckIds = TryDeserializeStringList(attckJson);
+
+                result[key] = new TelemetryStaticProfileDto(
+                    SignatureTrustTier: trustTier.ToString(),
+                    SignatureValid: sigValid,
+                    VerifiedPublisherOrg: pubOrg,
+                    SignatureAnomalies: sigAnomalies,
+                    IsLolBin: isLolBin,
+                    IsMixedTrustLineage: isMixedTrust,
+                    InstallerMarker: marker != PeInstallerRuntimeMarker.None ? marker.ToString() : null,
+                    FormatKind: fmtKind != StaticArtifactFormatKind.Unknown ? fmtKind.ToString() : null,
+                    Architecture: arch,
+                    FileSizeBytes: fileSize,
+                    MaxEntropy: maxEntropy,
+                    OverlaySizeBytes: overlaySize,
+                    OverlayEntropy: overlayEntropy,
+                    ImportCount: importCount,
+                    ExportCount: exportCount,
+                    ImphashMd5: imphash,
+                    PackerOrRuntimeTag: packerTag,
+                    StructuralFlags: structFlags,
+                    CapabilityBits: capBits,
+                    Capabilities: caps,
+                    AttckIds: attckIds,
+                    Sha256: sha256,
+                    SourceKind: sourceKind);
+            }
+        }
+
+        return result;
+    }
+
+    private static IReadOnlyList<TelemetryStaticCapabilityDto>? TryDeserializeStaticCapabilities(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize(
+                json,
+                ServiceDetectionStorageJsonContext.Default.IReadOnlyListTelemetryStaticCapabilityDto);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private List<TelemetryArtifactRecord> ReadArtifactsLocked(string sql, long cursor, bool hasDiskBacking = true)
@@ -3983,7 +4319,8 @@ internal sealed partial class SandboxTelemetryDatabase
 
     private static int EstimateProcessJsonBytes(TelemetryProcessRecord p) =>
         256 + EstimateJsonUtf8Bytes(p.ImageName) + EstimateJsonUtf8Bytes(p.ImagePath)
-            + EstimateJsonUtf8Bytes(p.CommandLine) + EstimateJsonUtf8Bytes(p.CreationMethod);
+            + EstimateJsonUtf8Bytes(p.CommandLine) + EstimateJsonUtf8Bytes(p.CreationMethod)
+            + EstimateStaticProfileJsonBytes(p.StaticProfile);
 
     private static int EstimateFileEventJsonBytes(TelemetryFileEvent e) =>
         220 + EstimateJsonUtf8Bytes(e.Action) + EstimateJsonUtf8Bytes(e.Path)
@@ -4000,7 +4337,27 @@ internal sealed partial class SandboxTelemetryDatabase
     private static int EstimateArtifactJsonBytes(TelemetryArtifactRecord a) =>
         256 + EstimateJsonUtf8Bytes(a.ItemKey) + EstimateJsonUtf8Bytes(a.FileName)
             + EstimateJsonUtf8Bytes(a.NormalizedPath) + EstimateJsonUtf8Bytes(a.InitialAction)
-            + EstimateJsonUtf8Bytes(a.Sha256) + EstimateJsonUtf8Bytes(a.ProcessName);
+            + EstimateJsonUtf8Bytes(a.Sha256) + EstimateJsonUtf8Bytes(a.ProcessName)
+            + EstimateStaticProfileJsonBytes(a.StaticProfile);
+
+    private static int EstimateStaticProfileJsonBytes(TelemetryStaticProfileDto? sp)
+    {
+        if (sp is null)
+        {
+            return 0;
+        }
+
+        int bytes = 320 + EstimateJsonUtf8Bytes(sp.VerifiedPublisherOrg)
+            + EstimateJsonUtf8Bytes(sp.PackerOrRuntimeTag)
+            + EstimateJsonUtf8Bytes(sp.ImphashMd5)
+            + EstimateJsonUtf8Bytes(sp.Sha256);
+        if (sp.Capabilities is { Count: > 0 } caps)
+        {
+            bytes += caps.Count * 120;
+        }
+
+        return bytes;
+    }
 
     private static int EstimateApiEventJsonBytes(TelemetryApiEvent a) =>
         256 + EstimateJsonUtf8Bytes(a.Category) + EstimateJsonUtf8Bytes(a.ApiName)

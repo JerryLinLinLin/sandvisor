@@ -1514,34 +1514,42 @@ internal sealed partial class SandboxRuntimeCoordinator
                         Source: TelemetrySource.HostAudit));
             }
 
-            bool hasPersistenceChanges = diff.GuestAgentServiceTampered
-                || (diff.RegistryChanges is { Count: > 0 }
-                    && diff.RegistryChanges.Any(static e => e.IsPersistence && e.Action is "Added" or "Modified" or "Deleted"));
-            if (hasPersistenceChanges)
+            // Emit OfflinePersistenceMismatch strictly for non-agent-service offline persistence
+            // mutations that were never reported by live kernel ETW (GuestAgentServiceTampered is
+            // already attributed to SV.Host.Agent.ServiceTampered via DetectionEventAdapter).
+            if (diff.RegistryChanges is { Count: > 0 })
             {
-                int changeCount = diff.RegistryChanges?.Count ?? 0;
-                string detail = diff.GuestAgentServiceTampered
-                    ? (diff.GuestAgentServiceTamperDetail ?? "GuestAgent service tampered in offline SYSTEM hive.")
-                    : string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Detected {changeCount} offline registry persistence change(s) in guest hives (first: {diff.RegistryChanges![0].Action} {diff.RegistryChanges[0].KeyPath}\\{diff.RegistryChanges[0].ValueName ?? "(Key)"}).");
+                List<OfflineRegistryDiffEntry> persistenceEntries = diff.RegistryChanges
+                    .Where(static e => e.IsPersistence && !e.IsAgentServiceTamper && e.Action is "Added" or "Modified" or "Deleted")
+                    .ToList();
+                if (persistenceEntries.Count > 0)
+                {
+                    int unreportedRegCount = _countUnreportedOfflineRegistryPersistence?.Invoke(session.SandboxId, persistenceEntries)
+                        ?? persistenceEntries.Count;
+                    if (unreportedRegCount > 0)
+                    {
+                        string detail = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Detected {unreportedRegCount} unreported offline registry persistence change(s) out of {persistenceEntries.Count} candidate(s) (first: {persistenceEntries[0].Action} {persistenceEntries[0].KeyPath}\\{persistenceEntries[0].ValueName ?? "(Key)"}).");
 
-                InvokeHostSecuritySignalSinkBestEffort(
-                    session.SandboxId,
-                    new TelemetrySecuritySignal(
-                        Sequence: 0,
-                        TimestampUtc: DateTimeOffset.UtcNow,
-                        SignalCode: "OfflinePersistenceMismatch",
-                        Category: "Persistence",
-                        Severity: TelemetrySignalSeverity.Critical,
-                        TrustLevel: TelemetryTrustLevel.HostVerified,
-                        Score: 95,
-                        Summary: "Offline registry hive audit detected hidden persistence or agent service tampering",
-                        Detail: detail,
-                        ProcessName: null,
-                        ProcessId: 0,
-                        ProcessStartKey: 0,
-                        Source: TelemetrySource.HostAudit));
+                        InvokeHostSecuritySignalSinkBestEffort(
+                            session.SandboxId,
+                            new TelemetrySecuritySignal(
+                                Sequence: 0,
+                                TimestampUtc: DateTimeOffset.UtcNow,
+                                SignalCode: "OfflinePersistenceMismatch",
+                                Category: "Persistence",
+                                Severity: TelemetrySignalSeverity.High,
+                                TrustLevel: TelemetryTrustLevel.HostVerified,
+                                Score: 85,
+                                Summary: "Offline registry hive audit detected unreported persistence changes",
+                                Detail: detail,
+                                ProcessName: null,
+                                ProcessId: 0,
+                                ProcessStartKey: 0,
+                                Source: TelemetrySource.HostAudit));
+                    }
+                }
             }
 
             if (diff.Files.Count > 0)

@@ -15,6 +15,8 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly HostAuthenticodeVerifier? _authenticodeVerifier;
     private readonly Dictionary<string, OfflineDiskSignatureSnapshot> _offlineFileSignaturesByPath =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _persistedStaticProfileHashes =
+        new(StringComparer.Ordinal);
 
     internal ProcessTrustTable ProcessTrustTable => _processTrustTable;
 
@@ -179,7 +181,10 @@ internal sealed partial class SandboxDetectionPipeline
 
             if (sigEvent.StaticCapabilityBits != StaticCapabilityBits.None
                 || sigEvent.StaticStructuralAnomalies != StaticStructuralAnomalies.None
-                || sigEvent.Marker != PeInstallerRuntimeMarker.None)
+                || sigEvent.Marker != PeInstallerRuntimeMarker.None
+                || sigEvent.ArchitectureCode != 0
+                || sigEvent.MaxEntropyCenti != 0
+                || sigEvent.ImportCount != 0)
             {
                 StaticCapabilityProfile tag12Profile = StaticIntentAnalyzer.FromGuestTag12Hint(sigEvent);
                 _processTrustTable.RecordStaticCapabilityProfile(tag12Profile);
@@ -298,18 +303,17 @@ internal sealed partial class SandboxDetectionPipeline
         StaticCapabilityBits bits = trust.StaticCapabilityBits | (profile?.CapabilityBits ?? StaticCapabilityBits.None);
         StaticStructuralAnomalies flags = trust.StaticStructuralFlags | (profile?.StructuralFlags ?? StaticStructuralAnomalies.None);
 
-        bool hasHighSpecificity = profile is not null
-            ? profile.HasHighSpecificityMaliciousPrimitive
-            : ((flags & (StaticStructuralAnomalies.Tier2PebAccess
-                    | StaticStructuralAnomalies.Tier2DirectSyscall
-                    | StaticStructuralAnomalies.Tier2ApiHashLoop
-                    | StaticStructuralAnomalies.Tier2NzxorLoop
-                    | StaticStructuralAnomalies.Tier2StackStrings
-                    | StaticStructuralAnomalies.ScriptAmsiOrEtwBypass)) != 0
-                || (flags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
-                    == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow)
-                || (bits & (StaticCapabilityBits.ShadowCopyInhibit
-                    | StaticCapabilityBits.ScriptAmsiOrEtwBypass)) != 0);
+        bool hasHighSpecificity = (profile?.HasHighSpecificityMaliciousPrimitive ?? false)
+            || (flags & (StaticStructuralAnomalies.Tier2PebAccess
+                | StaticStructuralAnomalies.Tier2DirectSyscall
+                | StaticStructuralAnomalies.Tier2ApiHashLoop
+                | StaticStructuralAnomalies.Tier2NzxorLoop
+                | StaticStructuralAnomalies.Tier2StackStrings
+                | StaticStructuralAnomalies.ScriptAmsiOrEtwBypass)) != 0
+            || (flags & (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow))
+                == (StaticStructuralAnomalies.LnkIconMasquerade | StaticStructuralAnomalies.LnkHiddenWindow)
+            || (bits & (StaticCapabilityBits.ShadowCopyInhibit
+                | StaticCapabilityBits.ScriptAmsiOrEtwBypass)) != 0;
 
         if (!hasHighSpecificity)
         {
@@ -619,7 +623,8 @@ internal sealed partial class SandboxDetectionPipeline
                 PrimaryTactic: "Defense Evasion",
                 RuleRole: "Observation",
                 IsRedline: true,
-                IsUntrustedOrLolBinActor: true);
+                IsUntrustedOrLolBinActor: true,
+                PackId: BuiltInRulePackRegistry.HostIntegrityPackId);
 
             _pendingSliceFindings.Add(juliusInput);
             _sessionJuliusFindings[findingId] = juliusInput with { Occurrences = dto.Occurrences };
@@ -707,6 +712,372 @@ internal sealed partial class SandboxDetectionPipeline
         }
 
         return result.Count > 0 ? result : null;
+    }
+
+    private List<StaticProfileDbRecord>? BuildDirtyStaticProfiles(DateTimeOffset updatedUtc)
+    {
+        DateTimeOffset ts = updatedUtc == default ? DateTimeOffset.UtcNow : updatedUtc.ToUniversalTime();
+        List<StaticProfileDbRecord>? dirty = null;
+
+        void TryEmit(StaticProfileDbRecord record)
+        {
+            int fingerprint = ComputeStaticProfileFingerprint(record);
+            if (_persistedStaticProfileHashes.TryGetValue(record.ProfileKey, out int existingHash)
+                && existingHash == fingerprint)
+            {
+                return;
+            }
+
+            _persistedStaticProfileHashes[record.ProfileKey] = fingerprint;
+            dirty ??= [];
+            dirty.Add(record);
+        }
+
+        // 1. Tracked processes with trust or static analyzer metadata.
+        IReadOnlyList<ProcessTrustSnapshot> procSnapshots = _processTrustTable.GetProcessTrustSnapshots(maxCount: 256);
+        for (int i = 0; i < procSnapshots.Count; i++)
+        {
+            ProcessTrustSnapshot p = procSnapshots[i];
+            bool hasStatic = p.StaticProfile is not null
+                || p.StaticCapabilityBits != StaticCapabilityBits.None
+                || p.StaticStructuralFlags != StaticStructuralAnomalies.None
+                || p.Marker != PeInstallerRuntimeMarker.None;
+            bool hasTrust = p.TrustTier != ImageSignatureTrustTier.Unknown
+                || p.Anomalies != HostAuthenticodeAnomalies.None
+                || p.IsMixedTrustLineage
+                || p.IsLolBin;
+            if (!hasStatic && !hasTrust)
+            {
+                continue;
+            }
+
+            ProcessTreeResolution tree = _adapter.ResolveTreeGroup(p.ProcessId, p.ProcessStartKey, EventTrustLevel.GuestReported);
+            string? instKey = tree.InstanceKey;
+            if (string.IsNullOrEmpty(instKey))
+            {
+                if (p.ProcessStartKey != 0UL)
+                {
+                    instKey = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"b:{_bootSeq}:k:{p.ProcessStartKey}");
+                }
+                else
+                {
+                    continue;
+                }
+            }
+
+            StaticCapabilityProfile? sp = p.StaticProfile;
+            StaticProfileSourcePriority priority = ResolveProcessSourcePriority(p, sp);
+            string normPath = TrustDampingPolicy.NormalizePath(p.ImagePath);
+            IReadOnlyList<TelemetryStaticCapabilityDto>? caps = ConvertStaticCapabilities(sp);
+
+            TryEmit(new StaticProfileDbRecord(
+                ProfileKey: "proc:" + instKey,
+                SubjectKind: StaticProfileSubjectKind.Process,
+                SourceKind: priority,
+                ProcessStartKey: p.ProcessStartKey,
+                NormalizedPath: normPath.Length > 0 ? normPath : null,
+                SignatureTrustTier: p.TrustTier,
+                SignatureValid: p.SignatureValid,
+                VerifiedPublisherOrg: p.SignatureValid ? p.VerifiedPublisherOrg : null,
+                SignatureAnomalies: p.Anomalies,
+                IsLolBin: p.IsLolBin,
+                IsMixedTrustLineage: p.IsMixedTrustLineage,
+                InstallerMarker: p.Marker,
+                FormatKind: sp is not null ? (int)sp.FormatKind : 0,
+                Architecture: sp?.Architecture,
+                FileSizeBytes: sp?.FileSizeBytes ?? 0L,
+                MaxEntropy: sp?.MaxCodeOrContentEntropy ?? 0.0,
+                OverlaySizeBytes: sp?.OverlaySizeBytes ?? 0L,
+                OverlayEntropy: sp?.OverlayEntropy,
+                ImportCount: sp?.ImportCount ?? 0,
+                ExportCount: sp?.ExportCount ?? 0,
+                ImphashMd5: sp?.ImphashMd5,
+                PackerOrRuntimeTag: sp?.PackerOrRuntimeTag,
+                StructuralFlags: (uint)(p.StaticStructuralFlags | (sp?.StructuralFlags ?? StaticStructuralAnomalies.None)),
+                CapabilityBits: (ulong)(p.StaticCapabilityBits | (sp?.CapabilityBits ?? StaticCapabilityBits.None)),
+                Capabilities: caps,
+                AttckIds: sp is { AttckIds.Count: > 0 } ? sp.AttckIds : null,
+                Sha256: sp?.Sha256Hex,
+                UpdatedUtc: ts));
+        }
+
+        // Merge Sections 2, 3, and 4 by artifact ProfileKey so each "art:" key is emitted at most once
+        // per batch with combined signature + static capability fields (avoiding hash ping-pong and
+        // needless _processRevision churn).
+        var mergedArtifacts = new Dictionary<string, StaticProfileDbRecord>(StringComparer.OrdinalIgnoreCase);
+
+        static StaticProfileDbRecord MergeArtifactProfiles(StaticProfileDbRecord existing, StaticProfileDbRecord incoming)
+        {
+            bool incomingSignificantAnomaly = (incoming.SignatureAnomalies & HostAuthenticodeAnomalyMasks.SecuritySignificantMask) != HostAuthenticodeAnomalies.None;
+            bool existingSignificantAnomaly = (existing.SignatureAnomalies & HostAuthenticodeAnomalyMasks.SecuritySignificantMask) != HostAuthenticodeAnomalies.None;
+            bool preferIncomingSig = incomingSignificantAnomaly
+                || (!existingSignificantAnomaly
+                    && incoming.SignatureTrustTier != ImageSignatureTrustTier.Unknown
+                    && (existing.SignatureTrustTier == ImageSignatureTrustTier.Unknown || incoming.SourceKind >= existing.SourceKind));
+            bool preferIncomingMetrics = incoming.FormatKind != 0
+                && (existing.FormatKind == 0 || incoming.SourceKind >= existing.SourceKind);
+
+            return existing with
+            {
+                SourceKind = incoming.SourceKind > existing.SourceKind ? incoming.SourceKind : existing.SourceKind,
+                SignatureTrustTier = preferIncomingSig ? incoming.SignatureTrustTier : existing.SignatureTrustTier,
+                SignatureValid = preferIncomingSig ? incoming.SignatureValid : existing.SignatureValid,
+                VerifiedPublisherOrg = preferIncomingSig ? incoming.VerifiedPublisherOrg : existing.VerifiedPublisherOrg,
+                SignatureAnomalies = existing.SignatureAnomalies | incoming.SignatureAnomalies,
+                IsLolBin = existing.IsLolBin || incoming.IsLolBin,
+                IsMixedTrustLineage = existing.IsMixedTrustLineage || incoming.IsMixedTrustLineage,
+                InstallerMarker = existing.InstallerMarker != PeInstallerRuntimeMarker.None ? existing.InstallerMarker : incoming.InstallerMarker,
+                FormatKind = preferIncomingMetrics ? incoming.FormatKind : existing.FormatKind,
+                Architecture = preferIncomingMetrics ? (incoming.Architecture ?? existing.Architecture) : (existing.Architecture ?? incoming.Architecture),
+                FileSizeBytes = preferIncomingMetrics ? (incoming.FileSizeBytes > 0 ? incoming.FileSizeBytes : existing.FileSizeBytes) : (existing.FileSizeBytes > 0 ? existing.FileSizeBytes : incoming.FileSizeBytes),
+                MaxEntropy = preferIncomingMetrics ? (incoming.MaxEntropy > 0 ? incoming.MaxEntropy : existing.MaxEntropy) : (existing.MaxEntropy > 0 ? existing.MaxEntropy : incoming.MaxEntropy),
+                OverlaySizeBytes = preferIncomingMetrics ? (incoming.OverlaySizeBytes > 0 ? incoming.OverlaySizeBytes : existing.OverlaySizeBytes) : (existing.OverlaySizeBytes > 0 ? existing.OverlaySizeBytes : incoming.OverlaySizeBytes),
+                OverlayEntropy = preferIncomingMetrics ? (incoming.OverlayEntropy ?? existing.OverlayEntropy) : (existing.OverlayEntropy ?? incoming.OverlayEntropy),
+                ImportCount = preferIncomingMetrics ? (incoming.ImportCount > 0 ? incoming.ImportCount : existing.ImportCount) : (existing.ImportCount > 0 ? existing.ImportCount : incoming.ImportCount),
+                ExportCount = preferIncomingMetrics ? (incoming.ExportCount > 0 ? incoming.ExportCount : existing.ExportCount) : (existing.ExportCount > 0 ? existing.ExportCount : incoming.ExportCount),
+                ImphashMd5 = preferIncomingMetrics ? (incoming.ImphashMd5 ?? existing.ImphashMd5) : (existing.ImphashMd5 ?? incoming.ImphashMd5),
+                PackerOrRuntimeTag = preferIncomingMetrics ? (incoming.PackerOrRuntimeTag ?? existing.PackerOrRuntimeTag) : (existing.PackerOrRuntimeTag ?? incoming.PackerOrRuntimeTag),
+                StructuralFlags = existing.StructuralFlags | incoming.StructuralFlags,
+                CapabilityBits = existing.CapabilityBits | incoming.CapabilityBits,
+                Capabilities = preferIncomingMetrics ? (incoming.Capabilities ?? existing.Capabilities) : (existing.Capabilities ?? incoming.Capabilities),
+                AttckIds = preferIncomingMetrics ? (incoming.AttckIds ?? existing.AttckIds) : (existing.AttckIds ?? incoming.AttckIds),
+                Sha256 = preferIncomingMetrics ? (incoming.Sha256 ?? existing.Sha256) : (existing.Sha256 ?? incoming.Sha256),
+            };
+        }
+
+        void AddOrMergeArtifact(StaticProfileDbRecord rec)
+        {
+            mergedArtifacts[rec.ProfileKey] = mergedArtifacts.TryGetValue(rec.ProfileKey, out StaticProfileDbRecord? existing)
+                ? MergeArtifactProfiles(existing, rec)
+                : rec;
+        }
+
+        // 2. Pre-seeded Host-verified launch files (Plan 9 mapped / copied-in).
+        IReadOnlyList<PreVerifiedLaunchFileSignature> preSeeded = _processTrustTable.GetPreSeededLaunchFilesSnapshot(maxCount: 128);
+        for (int i = 0; i < preSeeded.Count; i++)
+        {
+            PreVerifiedLaunchFileSignature pre = preSeeded[i];
+            string normPath = TrustDampingPolicy.NormalizePath(pre.GuestPath);
+            if (normPath.Length == 0)
+            {
+                continue;
+            }
+
+            HostAuthenticodeVerificationResult ver = pre.VerificationResult;
+            StaticCapabilityProfile? sp = pre.StaticProfile;
+            AddOrMergeArtifact(new StaticProfileDbRecord(
+                ProfileKey: "art:" + normPath,
+                SubjectKind: StaticProfileSubjectKind.Artifact,
+                SourceKind: StaticProfileSourcePriority.HostVerified,
+                ProcessStartKey: 0UL,
+                NormalizedPath: normPath,
+                SignatureTrustTier: ver.TrustTier,
+                SignatureValid: ver.SignatureValid,
+                VerifiedPublisherOrg: ver.SignatureValid ? ver.VerifiedPublisherOrg : null,
+                SignatureAnomalies: ver.Anomalies,
+                IsLolBin: TrustDampingPolicy.IsLolBin(pre.GuestPath),
+                IsMixedTrustLineage: false,
+                InstallerMarker: ver.Marker,
+                FormatKind: sp is not null ? (int)sp.FormatKind : 0,
+                Architecture: sp?.Architecture,
+                FileSizeBytes: sp?.FileSizeBytes ?? pre.ExpectedSizeBytes,
+                MaxEntropy: sp?.MaxCodeOrContentEntropy ?? 0.0,
+                OverlaySizeBytes: sp?.OverlaySizeBytes ?? 0L,
+                OverlayEntropy: sp?.OverlayEntropy,
+                ImportCount: sp?.ImportCount ?? 0,
+                ExportCount: sp?.ExportCount ?? 0,
+                ImphashMd5: sp?.ImphashMd5,
+                PackerOrRuntimeTag: sp?.PackerOrRuntimeTag,
+                StructuralFlags: (uint)(sp?.StructuralFlags ?? StaticStructuralAnomalies.None),
+                CapabilityBits: (ulong)(sp?.CapabilityBits ?? StaticCapabilityBits.None),
+                Capabilities: ConvertStaticCapabilities(sp),
+                AttckIds: sp is { AttckIds.Count: > 0 } ? sp.AttckIds : null,
+                Sha256: sp?.Sha256Hex,
+                UpdatedUtc: ts));
+        }
+
+        // 3. Host-analyzed & offline static capability profiles (artifacts, memory captures, scripts, PE drops).
+        IReadOnlyList<StaticCapabilityProfile> staticProfiles = _processTrustTable.GetStaticCapabilityProfiles(maxCount: 128);
+        for (int i = 0; i < staticProfiles.Count; i++)
+        {
+            StaticCapabilityProfile sp = staticProfiles[i];
+            if (sp.SourceKind == StaticArtifactSourceKind.GuestLaunchedPeHint)
+            {
+                continue;
+            }
+
+            string normPath = TrustDampingPolicy.NormalizePath(sp.GuestPathOrArtifactRef);
+            if (normPath.Length == 0)
+            {
+                continue;
+            }
+
+            _offlineFileSignaturesByPath.TryGetValue(sp.GuestPathOrArtifactRef, out OfflineDiskSignatureSnapshot? offSig);
+            ImageSignatureTrustTier tier = ImageSignatureTrustTier.Unknown;
+            bool sigValid = false;
+            string? pubOrg = null;
+            if (offSig is not null)
+            {
+                _ = Enum.TryParse(offSig.SignatureStatus, ignoreCase: true, out tier);
+                sigValid = offSig.SignatureValid;
+                pubOrg = offSig.SignatureValid ? offSig.Signer : null;
+            }
+
+            StaticProfileSourcePriority priority = sp.SourceKind == StaticArtifactSourceKind.OfflineDiskDrop
+                ? StaticProfileSourcePriority.HostOffline
+                : StaticProfileSourcePriority.HostVerified;
+
+            AddOrMergeArtifact(new StaticProfileDbRecord(
+                ProfileKey: "art:" + normPath,
+                SubjectKind: StaticProfileSubjectKind.Artifact,
+                SourceKind: priority,
+                ProcessStartKey: 0UL,
+                NormalizedPath: normPath,
+                SignatureTrustTier: tier,
+                SignatureValid: sigValid,
+                VerifiedPublisherOrg: pubOrg,
+                SignatureAnomalies: HostAuthenticodeAnomalies.None,
+                IsLolBin: TrustDampingPolicy.IsLolBin(sp.GuestPathOrArtifactRef),
+                IsMixedTrustLineage: false,
+                InstallerMarker: PeInstallerRuntimeMarker.None,
+                FormatKind: (int)sp.FormatKind,
+                Architecture: sp.Architecture,
+                FileSizeBytes: sp.FileSizeBytes,
+                MaxEntropy: sp.MaxCodeOrContentEntropy,
+                OverlaySizeBytes: sp.OverlaySizeBytes,
+                OverlayEntropy: sp.OverlayEntropy,
+                ImportCount: sp.ImportCount,
+                ExportCount: sp.ExportCount,
+                ImphashMd5: sp.ImphashMd5,
+                PackerOrRuntimeTag: sp.PackerOrRuntimeTag,
+                StructuralFlags: (uint)sp.StructuralFlags,
+                CapabilityBits: (ulong)sp.CapabilityBits,
+                Capabilities: ConvertStaticCapabilities(sp),
+                AttckIds: sp.AttckIds is { Count: > 0 } ? sp.AttckIds : null,
+                Sha256: sp.Sha256Hex,
+                UpdatedUtc: ts));
+        }
+
+        // 4. Offline disk signatures for dropped PEs (merged cleanly with any Section 2/3 profile).
+        foreach (KeyValuePair<string, OfflineDiskSignatureSnapshot> pair in _offlineFileSignaturesByPath)
+        {
+            string normPath = TrustDampingPolicy.NormalizePath(pair.Key);
+            if (normPath.Length == 0 || pair.Value is null)
+            {
+                continue;
+            }
+
+            _ = Enum.TryParse(pair.Value.SignatureStatus, ignoreCase: true, out ImageSignatureTrustTier tier);
+            AddOrMergeArtifact(new StaticProfileDbRecord(
+                ProfileKey: "art:" + normPath,
+                SubjectKind: StaticProfileSubjectKind.Artifact,
+                SourceKind: StaticProfileSourcePriority.HostOffline,
+                ProcessStartKey: 0UL,
+                NormalizedPath: normPath,
+                SignatureTrustTier: tier,
+                SignatureValid: pair.Value.SignatureValid,
+                VerifiedPublisherOrg: pair.Value.SignatureValid ? pair.Value.Signer : null,
+                SignatureAnomalies: HostAuthenticodeAnomalies.None,
+                IsLolBin: TrustDampingPolicy.IsLolBin(pair.Key),
+                IsMixedTrustLineage: false,
+                InstallerMarker: PeInstallerRuntimeMarker.None,
+                FormatKind: 0,
+                Architecture: null,
+                FileSizeBytes: 0L,
+                MaxEntropy: 0.0,
+                OverlaySizeBytes: 0L,
+                OverlayEntropy: null,
+                ImportCount: 0,
+                ExportCount: 0,
+                ImphashMd5: null,
+                PackerOrRuntimeTag: null,
+                StructuralFlags: 0u,
+                CapabilityBits: 0UL,
+                Capabilities: null,
+                AttckIds: null,
+                Sha256: null,
+                UpdatedUtc: ts));
+        }
+
+        foreach (StaticProfileDbRecord artRec in mergedArtifacts.Values)
+        {
+            TryEmit(artRec);
+        }
+
+        return dirty;
+    }
+
+    private static StaticProfileSourcePriority ResolveProcessSourcePriority(
+        ProcessTrustSnapshot trust,
+        StaticCapabilityProfile? sp)
+    {
+        if (trust.IsHostPreVerified)
+        {
+            return StaticProfileSourcePriority.HostVerified;
+        }
+
+        if (sp is not null)
+        {
+            if (sp.SourceKind == StaticArtifactSourceKind.OfflineDiskDrop)
+            {
+                return StaticProfileSourcePriority.HostOffline;
+            }
+
+            if (sp.SourceKind != StaticArtifactSourceKind.GuestLaunchedPeHint)
+            {
+                return StaticProfileSourcePriority.HostVerified;
+            }
+        }
+
+        return StaticProfileSourcePriority.GuestHint;
+    }
+
+    private static List<TelemetryStaticCapabilityDto>? ConvertStaticCapabilities(StaticCapabilityProfile? sp)
+    {
+        if (sp is null || sp.Capabilities.Count == 0)
+        {
+            return null;
+        }
+
+        int count = Math.Min(sp.Capabilities.Count, 32);
+        var list = new List<TelemetryStaticCapabilityDto>(count);
+        for (int i = 0; i < count; i++)
+        {
+            StaticCapabilityHit hit = sp.Capabilities[i];
+            list.Add(new TelemetryStaticCapabilityDto(
+                CapabilityId: hit.CapabilityId,
+                Namespace: hit.Namespace,
+                Title: hit.Title,
+                AttckIds: hit.AttckIds,
+                IsHighSpecificityMalicious: hit.IsHighSpecificityMalicious));
+        }
+
+        return list;
+    }
+
+    private static int ComputeStaticProfileFingerprint(StaticProfileDbRecord r)
+    {
+        var hash = new HashCode();
+        hash.Add((int)r.SubjectKind);
+        hash.Add((int)r.SourceKind);
+        hash.Add((int)r.SignatureTrustTier);
+        hash.Add(r.SignatureValid);
+        hash.Add(r.VerifiedPublisherOrg, StringComparer.Ordinal);
+        hash.Add((uint)r.SignatureAnomalies);
+        hash.Add(r.IsLolBin);
+        hash.Add(r.IsMixedTrustLineage);
+        hash.Add((int)r.InstallerMarker);
+        hash.Add(r.FormatKind);
+        hash.Add(r.Architecture, StringComparer.Ordinal);
+        hash.Add(r.ImportCount);
+        hash.Add(r.ExportCount);
+        hash.Add((int)Math.Round(r.MaxEntropy * 100.0));
+        hash.Add(r.StructuralFlags);
+        hash.Add(r.CapabilityBits);
+        hash.Add(r.Capabilities?.Count ?? 0);
+        hash.Add(r.PackerOrRuntimeTag, StringComparer.Ordinal);
+        hash.Add(r.Sha256, StringComparer.Ordinal);
+        return hash.ToHashCode();
     }
 
     private static int ComputeContextPriority(ProcessTrustSnapshot p)

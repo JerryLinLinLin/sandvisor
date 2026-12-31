@@ -289,7 +289,6 @@ SvGoDispatchUnwindHandler(PEXCEPTION_RECORD exception_record, PVOID establisher_
 
 static uint8_t g_go_slot_variant[kSvGoHookSlotCount];
 static volatile uint32_t g_go_hooks_attempted = 0u;
-static volatile uint32_t g_go_tls_signal_emitted = 0u;
 
 static void* const kSvGoStubs[kSvGoHookSlotCount] = {
     (void*)SvGoStub0, (void*)SvGoStub1, (void*)SvGoStub2,
@@ -389,12 +388,6 @@ __declspec(noinline) static void HandleGoTlsWrite(_In_ const SvGoRegSnapshot* re
 
   SvHookPublishTlvWithCaller(kSvApiGoTlsConnWrite, kSvApiCatGoRuntime, kSvEventFlagNone, 0, caller,
                              (uint64_t)total_len, &tlv);
-
-  if (preview_ptr != NULL && SvAtomicCompareExchangeU32(&g_go_tls_signal_emitted, 1u, 0u) == 0u) {
-    (void)SvRingPublishSecuritySignal(kSvSignalGoTlsCaptured, kSvSeverityMedium, 55u,
-                                      caller->trust_tier, caller->caller_rva, (uint64_t)total_len,
-                                      NULL, 0u);
-  }
 }
 
 __declspec(noinline) static void HandleGoTlsRead(_In_ const SvGoRegSnapshot* regs,

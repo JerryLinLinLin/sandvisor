@@ -821,13 +821,17 @@ public sealed partial class NeroReportEngine
         }
 
         // Reject recommended actions containing external URLs or executable shell command injections.
-        if (ExternalUrlInActionRegex().IsMatch(prose) || ShellCommandInActionRegex().IsMatch(prose))
+        if (ContainsUnsafeActionContent(prose))
         {
             return string.Empty;
         }
 
         return prose;
     }
+
+    internal static bool ContainsUnsafeActionContent(string text) =>
+        !string.IsNullOrEmpty(text)
+        && (ExternalUrlInActionRegex().IsMatch(text) || ShellCommandInActionRegex().IsMatch(text));
 
     [GeneratedRegex("(?i)\\b(?:https?|ftp|file)://\\S+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, matchTimeoutMilliseconds: 500)]
     private static partial Regex ExternalUrlInActionRegex();

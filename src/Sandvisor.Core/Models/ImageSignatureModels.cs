@@ -100,6 +100,31 @@ public enum HostAuthenticodeAnomalies : uint
 }
 
 /// <summary>
+/// Shared bitmasks over <see cref="HostAuthenticodeAnomalies"/> separating real tamper/trust failures
+/// from non-security resource-budget flags such as <see cref="HostAuthenticodeAnomalies.OversizedDigestSkipped"/>.
+/// </summary>
+public static class HostAuthenticodeAnomalyMasks
+{
+    public const HostAuthenticodeAnomalies TamperMask =
+        HostAuthenticodeAnomalies.SignatureHashMismatch
+        | HostAuthenticodeAnomalies.InvalidCryptographicSignature
+        | HostAuthenticodeAnomalies.CertPaddingAnomaly
+        | HostAuthenticodeAnomalies.UnverifiedTrailingOverlay
+        | HostAuthenticodeAnomalies.MalformedEmbeddedCertTable;
+
+    public const HostAuthenticodeAnomalies SecuritySignificantMask =
+        TamperMask
+        | HostAuthenticodeAnomalies.ToctouMismatch
+        | HostAuthenticodeAnomalies.RevokedCert
+        | HostAuthenticodeAnomalies.UntrustedChain;
+
+    /// <summary>
+    /// Decimal integer literal equal to <see cref="SecuritySignificantMask"/> (0x0C3F = 3135) for SQLite bitmask queries.
+    /// </summary>
+    public const uint SecuritySignificantMaskValue = (uint)SecuritySignificantMask;
+}
+
+/// <summary>
 /// Compact PE header identity triplet used to verify live mapped image headers against disk headers.
 /// </summary>
 public readonly record struct PeHeaderIdentity(
@@ -172,7 +197,11 @@ public sealed record GuestProcessImageSignatureEvent(
     DateTimeOffset ObservedAtUtc,
     GuestImageKind ImageKind = GuestImageKind.ProcessExe,
     StaticStructuralAnomalies StaticStructuralAnomalies = StaticStructuralAnomalies.None,
-    StaticCapabilityBits StaticCapabilityBits = StaticCapabilityBits.None);
+    StaticCapabilityBits StaticCapabilityBits = StaticCapabilityBits.None,
+    byte ArchitectureCode = 0,
+    ushort MaxEntropyCenti = 0,
+    ushort ImportCount = 0,
+    byte StaticMetricsFlags = 0);
 
 /// <summary>
 /// Result of independent Host-side Authenticode PKCS#7, digest, timestamp, chain, and revocation verification.

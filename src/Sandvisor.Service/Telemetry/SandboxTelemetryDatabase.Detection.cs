@@ -12,6 +12,50 @@ using DetectionAstaRuleLayer = Sandvisor.Core.Detection.AstaRuleLayer;
 
 namespace Sandvisor.Service.Orchestration;
 
+internal enum StaticProfileSubjectKind
+{
+    Process = 0,
+    Artifact = 1,
+}
+
+internal enum StaticProfileSourcePriority
+{
+    Unknown = 0,
+    GuestHint = 1,
+    HostOffline = 2,
+    HostVerified = 3,
+}
+
+internal sealed record StaticProfileDbRecord(
+    string ProfileKey,
+    StaticProfileSubjectKind SubjectKind,
+    StaticProfileSourcePriority SourceKind,
+    ulong ProcessStartKey,
+    string? NormalizedPath,
+    ImageSignatureTrustTier SignatureTrustTier,
+    bool SignatureValid,
+    string? VerifiedPublisherOrg,
+    HostAuthenticodeAnomalies SignatureAnomalies,
+    bool IsLolBin,
+    bool IsMixedTrustLineage,
+    PeInstallerRuntimeMarker InstallerMarker,
+    int FormatKind,
+    string? Architecture,
+    long FileSizeBytes,
+    double MaxEntropy,
+    long OverlaySizeBytes,
+    double? OverlayEntropy,
+    int ImportCount,
+    int ExportCount,
+    string? ImphashMd5,
+    string? PackerOrRuntimeTag,
+    uint StructuralFlags,
+    ulong CapabilityBits,
+    IReadOnlyList<TelemetryStaticCapabilityDto>? Capabilities,
+    IReadOnlyList<string>? AttckIds,
+    string? Sha256,
+    DateTimeOffset UpdatedUtc);
+
 internal sealed record ProcessSignalRollupRecord(
     string InstanceKey,
     TelemetrySignalSeverity MaxSeverity,
@@ -41,7 +85,9 @@ internal sealed record StoredDetectionStateExt(
     Dictionary<string, JuliusClusterRiskState>? ClusterStates = null,
     Dictionary<string, string>? ClusterAliases = null,
     int SemanticMilestoneStreak = 0,
-    double? LastSemanticMilestoneElapsedSec = null);
+    double? LastSemanticMilestoneElapsedSec = null,
+    int? LastModelDetScore = null,
+    int? BenignFastDecayStartNonQuietCount = null);
 
 internal sealed record StoredFindingEvidenceEnvelope(
     bool IsStrong = false,
@@ -73,6 +119,10 @@ internal sealed record StoredReportBodyEnvelope(
 [JsonSerializable(typeof(List<DetectionReportSectionDto>))]
 [JsonSerializable(typeof(List<string>))]
 [JsonSerializable(typeof(List<double>))]
+[JsonSerializable(typeof(TelemetryStaticCapabilityDto))]
+[JsonSerializable(typeof(IReadOnlyList<TelemetryStaticCapabilityDto>))]
+[JsonSerializable(typeof(List<TelemetryStaticCapabilityDto>))]
+[JsonSerializable(typeof(TelemetryStaticProfileDto))]
 [JsonSerializable(typeof(Dictionary<string, double>))]
 internal sealed partial class ServiceDetectionStorageJsonContext : JsonSerializerContext;
 
@@ -525,7 +575,8 @@ internal sealed partial class SandboxTelemetryDatabase
                     UPDATE detection_slices
                     SET safety_score = @safetyScore,
                         safety_delta = @safetyDelta,
-                        source = @source
+                        source = @source,
+                        drivers_json = @driversJson
                     WHERE boot_seq = @bootSeq AND slice_index = @sliceIndex;
                     """;
 
@@ -534,6 +585,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 SqliteParameter pScore = updateCmd.Parameters.Add("@safetyScore", SqliteType.Integer);
                 SqliteParameter pDelta = updateCmd.Parameters.Add("@safetyDelta", SqliteType.Integer);
                 SqliteParameter pSource = updateCmd.Parameters.Add("@source", SqliteType.Text);
+                SqliteParameter pDrivers = updateCmd.Parameters.Add("@driversJson", SqliteType.Text);
                 pBootSeq.Value = effectiveBootSeq;
 
                 for (int i = 0; i < updatedSlices.Count; i++)
@@ -543,6 +595,10 @@ internal sealed partial class SandboxTelemetryDatabase
                     pScore.Value = Math.Clamp(slice.SafetyScore, 0, 100);
                     pDelta.Value = slice.SafetyDelta;
                     pSource.Value = TruncateNonNull(string.IsNullOrWhiteSpace(slice.Source) ? "offline" : slice.Source.Trim(), MaxCreationMethodChars);
+                    string? driversJson = slice.Drivers is { Count: > 0 }
+                        ? JsonSerializer.Serialize(slice.Drivers, DetectionJsonContext.Default.IReadOnlyListDetectionSliceDriverDto)
+                        : null;
+                    pDrivers.Value = (object?)driversJson ?? DBNull.Value;
                     int updated = updateCmd.ExecuteNonQuery();
                     if (updated == 0)
                     {
@@ -708,6 +764,163 @@ internal sealed partial class SandboxTelemetryDatabase
 
             tx.Commit();
             _ = Interlocked.Increment(ref _analysisRevision);
+        }
+    }
+
+    public void UpsertStaticProfiles(IReadOnlyList<StaticProfileDbRecord> profiles)
+    {
+        ArgumentNullException.ThrowIfNull(profiles);
+        if (profiles.Count == 0)
+        {
+            return;
+        }
+
+        lock (_syncLock)
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            ThrowIfReadOnly();
+
+            using SqliteTransaction tx = _connection.BeginTransaction();
+            using SqliteCommand cmd = _connection.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO static_profiles (
+                    profile_key, subject_kind, source_kind, process_start_key, normalized_path,
+                    signature_trust_tier, signature_valid, verified_publisher_org, signature_anomalies,
+                    is_lolbin, is_mixed_trust_lineage, installer_marker, format_kind, architecture,
+                    file_size_bytes, max_entropy, overlay_size_bytes, overlay_entropy, import_count,
+                    export_count, imphash_md5, packer_or_runtime_tag, structural_flags, capability_bits,
+                    capabilities_json, attck_ids_json, sha256, updated_utc)
+                VALUES (
+                    @profileKey, @subjectKind, @sourceKind, @processStartKey, @normalizedPath,
+                    @sigTier, @sigValid, @publisherOrg, @sigAnomalies,
+                    @isLolBin, @isMixedTrust, @installerMarker, @formatKind, @architecture,
+                    @fileSizeBytes, @maxEntropy, @overlaySizeBytes, @overlayEntropy, @importCount,
+                    @exportCount, @imphashMd5, @packerTag, @structuralFlags, @capabilityBits,
+                    @capabilitiesJson, @attckIdsJson, @sha256, @updatedUtc)
+                ON CONFLICT(profile_key) DO UPDATE SET
+                    source_kind = MAX(static_profiles.source_kind, excluded.source_kind),
+                    process_start_key = CASE WHEN excluded.process_start_key <> 0 THEN excluded.process_start_key ELSE static_profiles.process_start_key END,
+                    normalized_path = COALESCE(excluded.normalized_path, static_profiles.normalized_path),
+                    signature_anomalies = (static_profiles.signature_anomalies | excluded.signature_anomalies),
+                    is_lolbin = (static_profiles.is_lolbin OR excluded.is_lolbin),
+                    is_mixed_trust_lineage = (static_profiles.is_mixed_trust_lineage OR excluded.is_mixed_trust_lineage),
+                    structural_flags = (static_profiles.structural_flags | excluded.structural_flags),
+                    capability_bits = (static_profiles.capability_bits | excluded.capability_bits),
+                    signature_trust_tier = CASE
+                        WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.signature_trust_tier
+                        WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.signature_trust_tier
+                        WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.signature_trust_tier
+                        ELSE static_profiles.signature_trust_tier
+                    END,
+                    signature_valid = CASE
+                        WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.signature_valid
+                        WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.signature_valid
+                        WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.signature_valid
+                        ELSE static_profiles.signature_valid
+                    END,
+                    verified_publisher_org = CASE
+                        WHEN (excluded.signature_anomalies & 3135) <> 0 THEN excluded.verified_publisher_org
+                        WHEN (static_profiles.signature_anomalies & 3135) <> 0 THEN static_profiles.verified_publisher_org
+                        WHEN excluded.signature_trust_tier <> 0 AND (static_profiles.signature_trust_tier = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.verified_publisher_org
+                        ELSE static_profiles.verified_publisher_org
+                    END,
+                    installer_marker = CASE WHEN excluded.installer_marker <> 0 THEN excluded.installer_marker ELSE static_profiles.installer_marker END,
+                    format_kind = CASE WHEN excluded.format_kind <> 0 AND (static_profiles.format_kind = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.format_kind ELSE static_profiles.format_kind END,
+                    architecture = CASE WHEN excluded.architecture IS NOT NULL AND (static_profiles.architecture IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.architecture ELSE static_profiles.architecture END,
+                    file_size_bytes = CASE WHEN excluded.file_size_bytes > 0 AND (static_profiles.file_size_bytes = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.file_size_bytes ELSE static_profiles.file_size_bytes END,
+                    max_entropy = CASE WHEN excluded.max_entropy > 0 AND (static_profiles.max_entropy = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.max_entropy ELSE static_profiles.max_entropy END,
+                    overlay_size_bytes = CASE WHEN excluded.overlay_size_bytes > 0 AND (static_profiles.overlay_size_bytes = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.overlay_size_bytes ELSE static_profiles.overlay_size_bytes END,
+                    overlay_entropy = CASE WHEN excluded.overlay_entropy IS NOT NULL AND (static_profiles.overlay_entropy IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.overlay_entropy ELSE static_profiles.overlay_entropy END,
+                    import_count = CASE WHEN excluded.import_count > 0 AND (static_profiles.import_count = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.import_count ELSE static_profiles.import_count END,
+                    export_count = CASE WHEN excluded.export_count > 0 AND (static_profiles.export_count = 0 OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.export_count ELSE static_profiles.export_count END,
+                    imphash_md5 = CASE WHEN excluded.imphash_md5 IS NOT NULL AND (static_profiles.imphash_md5 IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.imphash_md5 ELSE static_profiles.imphash_md5 END,
+                    packer_or_runtime_tag = CASE WHEN excluded.packer_or_runtime_tag IS NOT NULL AND (static_profiles.packer_or_runtime_tag IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.packer_or_runtime_tag ELSE static_profiles.packer_or_runtime_tag END,
+                    capabilities_json = CASE WHEN excluded.capabilities_json IS NOT NULL AND (static_profiles.capabilities_json IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.capabilities_json ELSE static_profiles.capabilities_json END,
+                    attck_ids_json = CASE WHEN excluded.attck_ids_json IS NOT NULL AND (static_profiles.attck_ids_json IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.attck_ids_json ELSE static_profiles.attck_ids_json END,
+                    sha256 = CASE WHEN excluded.sha256 IS NOT NULL AND (static_profiles.sha256 IS NULL OR excluded.source_kind >= static_profiles.source_kind) THEN excluded.sha256 ELSE static_profiles.sha256 END,
+                    updated_utc = excluded.updated_utc;
+                """;
+
+            SqliteParameter pKey = cmd.Parameters.Add("@profileKey", SqliteType.Text);
+            SqliteParameter pSubject = cmd.Parameters.Add("@subjectKind", SqliteType.Integer);
+            SqliteParameter pSource = cmd.Parameters.Add("@sourceKind", SqliteType.Integer);
+            SqliteParameter pStartKey = cmd.Parameters.Add("@processStartKey", SqliteType.Integer);
+            SqliteParameter pNormPath = cmd.Parameters.Add("@normalizedPath", SqliteType.Text);
+            SqliteParameter pSigTier = cmd.Parameters.Add("@sigTier", SqliteType.Integer);
+            SqliteParameter pSigValid = cmd.Parameters.Add("@sigValid", SqliteType.Integer);
+            SqliteParameter pPubOrg = cmd.Parameters.Add("@publisherOrg", SqliteType.Text);
+            SqliteParameter pSigAnom = cmd.Parameters.Add("@sigAnomalies", SqliteType.Integer);
+            SqliteParameter pLolBin = cmd.Parameters.Add("@isLolBin", SqliteType.Integer);
+            SqliteParameter pMixed = cmd.Parameters.Add("@isMixedTrust", SqliteType.Integer);
+            SqliteParameter pMarker = cmd.Parameters.Add("@installerMarker", SqliteType.Integer);
+            SqliteParameter pFmt = cmd.Parameters.Add("@formatKind", SqliteType.Integer);
+            SqliteParameter pArch = cmd.Parameters.Add("@architecture", SqliteType.Text);
+            SqliteParameter pSize = cmd.Parameters.Add("@fileSizeBytes", SqliteType.Integer);
+            SqliteParameter pEnt = cmd.Parameters.Add("@maxEntropy", SqliteType.Real);
+            SqliteParameter pOvSize = cmd.Parameters.Add("@overlaySizeBytes", SqliteType.Integer);
+            SqliteParameter pOvEnt = cmd.Parameters.Add("@overlayEntropy", SqliteType.Real);
+            SqliteParameter pImp = cmd.Parameters.Add("@importCount", SqliteType.Integer);
+            SqliteParameter pExp = cmd.Parameters.Add("@exportCount", SqliteType.Integer);
+            SqliteParameter pImphash = cmd.Parameters.Add("@imphashMd5", SqliteType.Text);
+            SqliteParameter pPacker = cmd.Parameters.Add("@packerTag", SqliteType.Text);
+            SqliteParameter pStructFlags = cmd.Parameters.Add("@structuralFlags", SqliteType.Integer);
+            SqliteParameter pCapBits = cmd.Parameters.Add("@capabilityBits", SqliteType.Integer);
+            SqliteParameter pCapsJson = cmd.Parameters.Add("@capabilitiesJson", SqliteType.Text);
+            SqliteParameter pAttckJson = cmd.Parameters.Add("@attckIdsJson", SqliteType.Text);
+            SqliteParameter pSha = cmd.Parameters.Add("@sha256", SqliteType.Text);
+            SqliteParameter pUpdated = cmd.Parameters.Add("@updatedUtc", SqliteType.Text);
+
+            for (int i = 0; i < profiles.Count; i++)
+            {
+                StaticProfileDbRecord item = profiles[i];
+                if (string.IsNullOrWhiteSpace(item.ProfileKey))
+                {
+                    continue;
+                }
+
+                string? capsJson = item.Capabilities is { Count: > 0 }
+                    ? JsonSerializer.Serialize(item.Capabilities, ServiceDetectionStorageJsonContext.Default.IReadOnlyListTelemetryStaticCapabilityDto)
+                    : null;
+                string? attckJson = item.AttckIds is { Count: > 0 }
+                    ? JsonSerializer.Serialize(item.AttckIds, DetectionJsonContext.Default.IReadOnlyListString)
+                    : null;
+
+                pKey.Value = TruncateNonNull(item.ProfileKey.Trim(), MaxPathChars);
+                pSubject.Value = (int)item.SubjectKind;
+                pSource.Value = (int)item.SourceKind;
+                pStartKey.Value = unchecked((long)item.ProcessStartKey);
+                pNormPath.Value = ToDbValue(TruncateNullable(item.NormalizedPath, MaxPathChars));
+                pSigTier.Value = (int)item.SignatureTrustTier;
+                pSigValid.Value = item.SignatureValid ? 1 : 0;
+                pPubOrg.Value = ToDbValue(TruncateNullable(item.VerifiedPublisherOrg, MaxImageNameChars));
+                pSigAnom.Value = (long)(uint)item.SignatureAnomalies;
+                pLolBin.Value = item.IsLolBin ? 1 : 0;
+                pMixed.Value = item.IsMixedTrustLineage ? 1 : 0;
+                pMarker.Value = (int)item.InstallerMarker;
+                pFmt.Value = item.FormatKind;
+                pArch.Value = ToDbValue(TruncateNullable(item.Architecture, 32));
+                pSize.Value = Math.Max(0L, item.FileSizeBytes);
+                pEnt.Value = double.IsFinite(item.MaxEntropy) ? Math.Clamp(item.MaxEntropy, 0.0, 8.0) : 0.0;
+                pOvSize.Value = Math.Max(0L, item.OverlaySizeBytes);
+                pOvEnt.Value = item.OverlayEntropy.HasValue && double.IsFinite(item.OverlayEntropy.Value)
+                    ? Math.Clamp(item.OverlayEntropy.Value, 0.0, 8.0)
+                    : DBNull.Value;
+                pImp.Value = Math.Max(0, item.ImportCount);
+                pExp.Value = Math.Max(0, item.ExportCount);
+                pImphash.Value = ToDbValue(TruncateNullable(item.ImphashMd5, 64));
+                pPacker.Value = ToDbValue(TruncateNullable(item.PackerOrRuntimeTag, 128));
+                pStructFlags.Value = (long)item.StructuralFlags;
+                pCapBits.Value = unchecked((long)item.CapabilityBits);
+                pCapsJson.Value = ToDbValue(capsJson);
+                pAttckJson.Value = ToDbValue(attckJson);
+                pSha.Value = ToDbValue(TruncateNullable(item.Sha256, 128));
+                pUpdated.Value = FormatUtc(item.UpdatedUtc);
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            _ = Interlocked.Increment(ref _processRevision);
         }
     }
 
@@ -1186,6 +1399,7 @@ internal sealed partial class SandboxTelemetryDatabase
                           DELETE FROM timeline_density_1s;
                           DELETE FROM unified_events;
                           DELETE FROM unified_event_links;
+                          DELETE FROM static_profiles;
                           DELETE FROM meta WHERE key IN (
                               'last_event_utc',
                               'last_offline_scan_utc',
@@ -1217,6 +1431,7 @@ internal sealed partial class SandboxTelemetryDatabase
                           DELETE FROM timeline_density_1s;
                           DELETE FROM unified_events;
                           DELETE FROM unified_event_links;
+                          DELETE FROM static_profiles;
                           DELETE FROM meta WHERE key IN (
                               'last_event_utc',
                               'last_offline_scan_utc',
@@ -1386,7 +1601,9 @@ internal sealed partial class SandboxTelemetryDatabase
                 ? new Dictionary<string, string>(state.ClusterAliases, StringComparer.OrdinalIgnoreCase)
                 : null,
             SemanticMilestoneStreak: state.SemanticMilestoneStreak,
-            LastSemanticMilestoneElapsedSec: state.LastSemanticMilestoneElapsedSec);
+            LastSemanticMilestoneElapsedSec: state.LastSemanticMilestoneElapsedSec,
+            LastModelDetScore: state.LastModelDetScore,
+            BenignFastDecayStartNonQuietCount: state.BenignFastDecayStartNonQuietCount);
 
         string extKey = string.Create(CultureInfo.InvariantCulture, $"{MetaKeyDetectionStateExtPrefix}{bootSeq}");
         string extJson = JsonSerializer.Serialize(ext, ServiceDetectionStorageJsonContext.Default.StoredDetectionStateExt);
@@ -1497,7 +1714,9 @@ internal sealed partial class SandboxTelemetryDatabase
             ClusterStates: ext?.ClusterStates,
             ClusterAliases: ext?.ClusterAliases,
             SemanticMilestoneStreak: ext?.SemanticMilestoneStreak ?? 0,
-            LastSemanticMilestoneElapsedSec: ext?.LastSemanticMilestoneElapsedSec);
+            LastSemanticMilestoneElapsedSec: ext?.LastSemanticMilestoneElapsedSec,
+            LastModelDetScore: ext?.LastModelDetScore,
+            BenignFastDecayStartNonQuietCount: ext?.BenignFastDecayStartNonQuietCount);
     }
 
     private static void LocalizeFindingsInPlace(
@@ -1550,17 +1769,26 @@ internal sealed partial class SandboxTelemetryDatabase
                 OpenRule? customRule = driver.Layer == DetectionAstaRuleLayer.Custom
                     ? customRuleResolver?.Invoke(driver.RuleId)
                     : null;
-                if (RuleLocalizationCatalog.TryGetRuleText(
-                        driver.RuleId,
-                        languageCode,
-                        out LocalizedRuleText? localized,
-                        customRule: customRule)
-                    && localized is not null
-                    && !string.IsNullOrWhiteSpace(localized.Title)
-                    && !string.Equals(localized.Title, driver.Title, StringComparison.Ordinal))
+                _ = RuleLocalizationCatalog.TryGetRuleText(
+                    driver.RuleId,
+                    languageCode,
+                    out LocalizedRuleText? localized,
+                    customRule: customRule);
+                string canonicalPackId = ResolveCanonicalPackIdForDto(driver.RuleId, driver.Layer, driver.PackId);
+                bool packChanged = !string.Equals(canonicalPackId, driver.PackId, StringComparison.Ordinal);
+                if ((localized is not null
+                        && !string.IsNullOrWhiteSpace(localized.Title)
+                        && !string.Equals(localized.Title, driver.Title, StringComparison.Ordinal))
+                    || packChanged)
                 {
                     updatedDrivers ??= [.. drivers];
-                    updatedDrivers[j] = driver with { Title = localized.Title };
+                    updatedDrivers[j] = driver with
+                    {
+                        Title = localized is not null && !string.IsNullOrWhiteSpace(localized.Title)
+                            ? localized.Title
+                            : driver.Title,
+                        PackId = canonicalPackId,
+                    };
                 }
             }
 
@@ -1703,7 +1931,8 @@ internal sealed partial class SandboxTelemetryDatabase
             last_utc = CASE WHEN excluded.last_utc > detection_findings.last_utc THEN excluded.last_utc ELSE detection_findings.last_utc END,
             lead_actor = COALESCE(excluded.lead_actor, detection_findings.lead_actor),
             lead_pid = CASE WHEN excluded.lead_pid > 0 THEN excluded.lead_pid ELSE detection_findings.lead_pid END,
-            evidence_json = COALESCE(excluded.evidence_json, detection_findings.evidence_json)
+            evidence_json = COALESCE(excluded.evidence_json, detection_findings.evidence_json),
+            pack_id = COALESCE(excluded.pack_id, detection_findings.pack_id)
             """;
 
         using (SqliteCommand cmd = _connection.CreateCommand())
@@ -1713,11 +1942,11 @@ internal sealed partial class SandboxTelemetryDatabase
                 INSERT INTO detection_findings (
                     finding_id, boot_seq, layer, rule_id, group_key, execution_tree_group,
                     severity, trust_level, title, detail, attck_ids_json,
-                    occurrences, first_utc, last_utc, lead_actor, lead_pid, evidence_json)
+                    occurrences, first_utc, last_utc, lead_actor, lead_pid, evidence_json, pack_id)
                 VALUES (
                     @findingId, @bootSeq, @layer, @ruleId, @groupKey, @treeGroup,
                     @severity, @trustLevel, @title, @detail, @attckJson,
-                    @occurrences, @firstUtc, @lastUtc, @leadActor, @leadPid, @evidenceJson)
+                    @occurrences, @firstUtc, @lastUtc, @leadActor, @leadPid, @evidenceJson, @packId)
                 ON CONFLICT(finding_id) DO UPDATE SET
                     {updateAssignments}
                 ON CONFLICT(boot_seq, layer, group_key, execution_tree_group) DO UPDATE SET
@@ -1741,6 +1970,7 @@ internal sealed partial class SandboxTelemetryDatabase
             SqliteParameter pLeadActor = cmd.Parameters.Add("@leadActor", SqliteType.Text);
             SqliteParameter pLeadPid = cmd.Parameters.Add("@leadPid", SqliteType.Integer);
             SqliteParameter pEvidence = cmd.Parameters.Add("@evidenceJson", SqliteType.Text);
+            SqliteParameter pPackId = cmd.Parameters.Add("@packId", SqliteType.Text);
 
             for (int i = 0; i < findings.Count; i++)
             {
@@ -1759,6 +1989,7 @@ internal sealed partial class SandboxTelemetryDatabase
                     ? JsonSerializer.Serialize(finding.AttckIds, DetectionJsonContext.Default.IReadOnlyListString)
                     : null;
                 string? evidenceJson = SerializeFindingEvidence(finding.IsStrong, finding.EvidenceSummaries);
+                string resolvedPackId = ResolveCanonicalPackIdForDto(finding.RuleId, finding.Layer, finding.PackId);
 
                 pFindingId.Value = TruncateNonNull(findingId, MaxImageNameChars);
                 pBootSeq.Value = Math.Max(1, finding.BootSeq);
@@ -1777,6 +2008,7 @@ internal sealed partial class SandboxTelemetryDatabase
                 pLeadActor.Value = ToDbValue(TruncateNullable(finding.LeadActor, MaxImageNameChars));
                 pLeadPid.Value = Math.Max(0, finding.LeadPid);
                 pEvidence.Value = ToDbValue(evidenceJson);
+                pPackId.Value = ToDbValue(TruncateNullable(resolvedPackId, 64));
                 cmd.ExecuteNonQuery();
             }
         }
@@ -1838,13 +2070,23 @@ internal sealed partial class SandboxTelemetryDatabase
     private List<DetectionFindingDto> LoadDetectionFindingsLocked(int? bootSeq, int limit)
     {
         var results = new List<DetectionFindingDto>();
+        string selectCols = HasFindingsPackIdColumn
+            ? """
+              finding_id, boot_seq, layer, rule_id, group_key, execution_tree_group,
+              severity, trust_level, title, detail, attck_ids_json,
+              occurrences, first_utc, last_utc, lead_actor, lead_pid, evidence_json, pack_id
+              """
+            : """
+              finding_id, boot_seq, layer, rule_id, group_key, execution_tree_group,
+              severity, trust_level, title, detail, attck_ids_json,
+              occurrences, first_utc, last_utc, lead_actor, lead_pid, evidence_json
+              """;
+
         using SqliteCommand cmd = _readConnection.CreateCommand();
         if (bootSeq.HasValue)
         {
-            cmd.CommandText = """
-                SELECT finding_id, boot_seq, layer, rule_id, group_key, execution_tree_group,
-                       severity, trust_level, title, detail, attck_ids_json,
-                       occurrences, first_utc, last_utc, lead_actor, lead_pid, evidence_json
+            cmd.CommandText = $"""
+                SELECT {selectCols}
                 FROM detection_findings
                 WHERE boot_seq = @bootSeq
                 ORDER BY severity DESC, trust_level ASC, last_utc DESC, finding_id ASC
@@ -1854,10 +2096,8 @@ internal sealed partial class SandboxTelemetryDatabase
         }
         else
         {
-            cmd.CommandText = """
-                SELECT finding_id, boot_seq, layer, rule_id, group_key, execution_tree_group,
-                       severity, trust_level, title, detail, attck_ids_json,
-                       occurrences, first_utc, last_utc, lead_actor, lead_pid, evidence_json
+            cmd.CommandText = $"""
+                SELECT {selectCols}
                 FROM detection_findings
                 ORDER BY boot_seq DESC, severity DESC, trust_level ASC, last_utc DESC, finding_id ASC
                 LIMIT @limit;
@@ -1871,15 +2111,21 @@ internal sealed partial class SandboxTelemetryDatabase
         {
             string? attckRaw = reader.IsDBNull(10) ? null : reader.GetString(10);
             string? evidenceRaw = reader.IsDBNull(16) ? null : reader.GetString(16);
+            string? rawPackId = HasFindingsPackIdColumn && reader.FieldCount > 17 && !reader.IsDBNull(17)
+                ? reader.GetString(17)
+                : null;
             IReadOnlyList<string> attckIds = TryDeserializeStringList(attckRaw) ?? [];
             (bool isStrong, IReadOnlyList<string>? evidenceSummaries) = TryDeserializeFindingEvidence(evidenceRaw);
             string detailText = reader.IsDBNull(9) ? string.Empty : reader.GetString(9);
+            var layer = (DetectionAstaRuleLayer)reader.GetInt32(2);
+            string ruleId = reader.GetString(3);
+            string resolvedPackId = ResolveCanonicalPackIdForDto(ruleId, layer, rawPackId);
 
             results.Add(new DetectionFindingDto(
                 FindingId: reader.GetString(0),
                 BootSeq: Math.Max(1, reader.GetInt32(1)),
-                Layer: (DetectionAstaRuleLayer)reader.GetInt32(2),
-                RuleId: reader.GetString(3),
+                Layer: layer,
+                RuleId: ruleId,
                 GroupKey: reader.GetString(4),
                 ExecutionTreeGroup: reader.IsDBNull(5) ? string.Empty : reader.GetString(5),
                 Severity: (TelemetrySignalSeverity)reader.GetInt32(6),
@@ -1893,10 +2139,32 @@ internal sealed partial class SandboxTelemetryDatabase
                 LeadActor: reader.IsDBNull(14) ? null : reader.GetString(14),
                 LeadPid: reader.GetInt32(15),
                 IsStrong: isStrong,
-                EvidenceSummaries: evidenceSummaries));
+                EvidenceSummaries: evidenceSummaries,
+                PackId: resolvedPackId));
         }
 
         return results;
+    }
+
+    internal static string ResolveCanonicalPackIdForDto(
+        string? ruleId,
+        DetectionAstaRuleLayer layer,
+        string? explicitPackId = null)
+    {
+        if (string.Equals(explicitPackId?.Trim(), DetectionSliceDriverPacks.DecisionModel, StringComparison.OrdinalIgnoreCase)
+            || (!string.IsNullOrWhiteSpace(ruleId) && ruleId.Trim().StartsWith("Model.", StringComparison.OrdinalIgnoreCase)))
+        {
+            return DetectionSliceDriverPacks.DecisionModel;
+        }
+
+        Sandvisor.Matcher.OpenRules.AstaRuleLayer matcherLayer = layer switch
+        {
+            DetectionAstaRuleLayer.ApiHook => Sandvisor.Matcher.OpenRules.AstaRuleLayer.ApiHook,
+            DetectionAstaRuleLayer.Specific => Sandvisor.Matcher.OpenRules.AstaRuleLayer.Specific,
+            DetectionAstaRuleLayer.Custom => Sandvisor.Matcher.OpenRules.AstaRuleLayer.Custom,
+            _ => Sandvisor.Matcher.OpenRules.AstaRuleLayer.Generic,
+        };
+        return RuleCatalogMetadata.ResolveCanonicalPackId(ruleId, matcherLayer, explicitPackId);
     }
 
     private void UpsertDetectionSliceLocked(SqliteTransaction tx, int bootSeq, DetectionSliceDto slice)
