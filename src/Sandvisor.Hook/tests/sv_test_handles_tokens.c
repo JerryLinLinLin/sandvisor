@@ -179,6 +179,7 @@ enum {
 };
 
 enum {
+  kObjectBasicQuery = 0u,
   kObjectNameQuery = 1u,
   kObjectTypeQuery = 2u,
   kAllObjectTypesQuery = 3u,
@@ -515,6 +516,16 @@ static HANDLE TagHandle(HANDLE handle, uint32_t tag) {
   return (HANDLE)((ULONG_PTR)handle | tag);
 }
 
+// True when `handle` is the only handle to its object, in this process and in all others.
+static bool IsOnlyHandle(HANDLE handle) {
+  const TestNtQueryObjectFn query_object =
+      (TestNtQueryObjectFn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryObject");
+  PUBLIC_OBJECT_BASIC_INFORMATION info = {0};
+  return query_object != NULL &&
+         query_object(handle, kObjectBasicQuery, &info, (ULONG)sizeof(info), NULL) == 0 &&
+         info.HandleCount == 1u;
+}
+
 // Creates local ports until one gets `value`, the value of a handle that was just closed.
 static HANDLE CreatePortWithValue(HANDLE value) {
   HANDLE port = NULL;
@@ -832,7 +843,8 @@ static int RunDupPort(const wchar_t* scenario) {
   } else if (wcscmp(scenario, L"dup-direct-closed") == 0) {
     port = CopyFrom(a.process, remote_port, 0u, DUPLICATE_SAME_ACCESS);
     (void)g_dup(a.process, remote_port, NULL, NULL, 0u, 0u, DUPLICATE_CLOSE_SOURCE);
-    if (CopyFrom(a.process, remote_port, 0u, DUPLICATE_SAME_ACCESS) != NULL) {
+    // The value proves nothing: the child may still be starting and use it for a new handle.
+    if (!IsOnlyHandle(port)) {
       return 38;
     }
   } else if (wcscmp(scenario, L"dup-raise-twice") == 0) {
