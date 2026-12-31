@@ -13,6 +13,7 @@ using Sandvisor.App.Tray;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Skills;
 
@@ -83,7 +84,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SoftwareCatalogService? softwareCatalog = null,
         Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null,
         SandboxLaunchIconCache? launchIconCache = null,
-        AppShortcutService? appShortcutService = null)
+        AppShortcutService? appShortcutService = null,
+        Action<HostProxySettingsSnapshot>? syncHostProxyMirror = null)
     {
         _ownsBackend = backend is null;
         _ownsRailController = railController is null;
@@ -211,7 +213,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             uiCallbacks,
             _contextMenuService,
             shellLanguageService: shellLanguageService,
-            agentSkillEnvironmentFactory: resolvedSkillEnvFactory);
+            agentSkillEnvironmentFactory: resolvedSkillEnvFactory,
+            syncHostProxyMirror: syncHostProxyMirror);
 
         AgentSkillModal = new AgentSkillModalViewModel(
             resolvedSkillEnvFactory,

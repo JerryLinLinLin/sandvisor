@@ -202,11 +202,22 @@ public sealed class SandvisorConfigStore : IDisposable
                     resolvedDataRoot = currentRootNormalized;
                 }
 
+                SandvisorStateNormalizer.NormalizeHostProxySettings(
+                    settings.HostProxyMode,
+                    settings.HostCustomProxyUrl,
+                    settings.AllowPrivateLanHostProxy,
+                    out HostProxyMode callerProxyMode,
+                    out string? callerCustomProxyUrl,
+                    out bool callerAllowPrivateLanProxy);
+
                 SandvisorGlobalSettings normalized = SandvisorStateNormalizer.NormalizeSettings(
                     settings with
                     {
                         DataRootPath = resolvedDataRoot,
                         HomeSelectedSandboxId = null,
+                        HostProxyMode = HostProxyMode.System,
+                        HostCustomProxyUrl = null,
+                        AllowPrivateLanHostProxy = false,
                     },
                     DataRootPath);
 
@@ -222,8 +233,15 @@ public sealed class SandvisorConfigStore : IDisposable
                 if (normalizedSid is not null)
                 {
                     // Admin update sets machine-wide settings, clears overlapping admin overrides,
-                    // and keeps HomeSelectedSandboxId isolated strictly in UserSettings[adminSid].
-                    if (!string.IsNullOrWhiteSpace(selectedSandboxId))
+                    // and keeps strictly per-SID state (HomeSelectedSandboxId + host proxy) isolated
+                    // in UserSettings[adminSid] so an admin's personal proxy never contaminates other users.
+                    var adminPerSidOverride = new UserSettingsOverride(
+                        HomeSelectedSandboxId: selectedSandboxId,
+                        HostProxyMode: callerProxyMode != HostProxyMode.System ? callerProxyMode : null,
+                        HostCustomProxyUrl: callerCustomProxyUrl,
+                        AllowPrivateLanHostProxy: callerCustomProxyUrl is not null && callerAllowPrivateLanProxy ? true : null);
+
+                    if (!adminPerSidOverride.IsEmpty())
                     {
                         updatedUserSettings ??= new Dictionary<string, UserSettingsOverride>(StringComparer.OrdinalIgnoreCase);
                         if (!updatedUserSettings.ContainsKey(normalizedSid) && updatedUserSettings.Count >= MaxUserSettingsEntries)
@@ -232,7 +250,7 @@ public sealed class SandvisorConfigStore : IDisposable
                                 $"Maximum per-user settings capacity ({MaxUserSettingsEntries} users) has been reached.");
                         }
 
-                        updatedUserSettings[normalizedSid] = new UserSettingsOverride(HomeSelectedSandboxId: selectedSandboxId);
+                        updatedUserSettings[normalizedSid] = adminPerSidOverride;
                     }
                     else if (updatedUserSettings is not null)
                     {
@@ -307,6 +325,70 @@ public sealed class SandvisorConfigStore : IDisposable
 
                 SandvisorStateDocument updated = state with { UserSettings = updatedUserSettings };
                 return (updated, updated.GetEffectiveSettingsForUser(normalizedSid));
+            },
+            cancellationToken);
+    }
+
+    public Task<bool> TryMigrateUserHostProxyAsync(
+        string userSid,
+        HostProxyMode mode,
+        string? customProxyUrl,
+        bool allowPrivateLanHostProxy,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(userSid);
+
+        string normalizedSid = SandvisorStateNormalizer.TryNormalizeUserSid(userSid)
+            ?? throw new ArgumentException($"User SID '{userSid}' is not a valid Windows SID.", nameof(userSid));
+
+        SandvisorStateNormalizer.NormalizeHostProxySettings(
+            mode,
+            customProxyUrl,
+            allowPrivateLanHostProxy,
+            out HostProxyMode normalizedMode,
+            out string? normalizedUrl,
+            out bool normalizedAllowPrivateLan);
+
+        if (normalizedMode == HostProxyMode.System && normalizedUrl is null)
+        {
+            return Task.FromResult(false);
+        }
+
+        return MutateStateAsync(
+            state =>
+            {
+                if (state.TryGetUserSettingsOverride(normalizedSid, out UserSettingsOverride? existing)
+                    && existing is not null
+                    && (existing.HostProxyMode.HasValue || !string.IsNullOrWhiteSpace(existing.HostCustomProxyUrl)))
+                {
+                    // User already has an explicit host proxy configuration in state.json; never overwrite it.
+                    return (null, false);
+                }
+
+                Dictionary<string, UserSettingsOverride> updatedUserSettings = state.UserSettings is not null
+                    ? new Dictionary<string, UserSettingsOverride>(state.UserSettings, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, UserSettingsOverride>(StringComparer.OrdinalIgnoreCase);
+
+                if (!updatedUserSettings.ContainsKey(normalizedSid) && updatedUserSettings.Count >= MaxUserSettingsEntries)
+                {
+                    return (null, false);
+                }
+
+                UserSettingsOverride baseOverride = existing ?? new UserSettingsOverride();
+                UserSettingsOverride merged = baseOverride with
+                {
+                    HostProxyMode = normalizedMode != HostProxyMode.System ? normalizedMode : null,
+                    HostCustomProxyUrl = normalizedUrl,
+                    AllowPrivateLanHostProxy = normalizedUrl is not null && normalizedAllowPrivateLan ? true : null,
+                };
+
+                if (merged.IsEmpty())
+                {
+                    return (null, false);
+                }
+
+                updatedUserSettings[normalizedSid] = merged;
+                return (state with { UserSettings = updatedUserSettings }, true);
             },
             cancellationToken);
     }

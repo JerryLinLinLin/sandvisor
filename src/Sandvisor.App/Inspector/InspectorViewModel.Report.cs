@@ -533,7 +533,7 @@ public sealed partial class InspectorViewModel
                     : [];
             UserAiPreferencesDto prefs = prefsTask.Result.Success && prefsTask.Result.UserAiPreferences is not null
                 ? prefsTask.Result.UserAiPreferences
-                : new UserAiPreferencesDto(null, null, StrictRedaction: false, ModelProxyUrl: null);
+                : new UserAiPreferencesDto(null, null, StrictRedaction: false);
             SyncAiModelOptionsFromSettings(prefs, profiles);
         }
         catch (OperationCanceledException)

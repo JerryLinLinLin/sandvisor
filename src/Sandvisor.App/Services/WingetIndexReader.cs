@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Software;
 
 namespace Sandvisor.App.Services;
@@ -38,6 +39,7 @@ public sealed class WingetIndexReader : IDisposable
     private readonly string _cacheDirectory;
     private readonly bool _requireMicrosoftSignature;
     private readonly bool _allowInsecureLoopbackForTesting;
+    private readonly Func<HostProxySettingsSnapshot>? _proxySettingsProvider;
     private readonly SemaphoreSlim _syncGate = new(1, 1);
     private int _disposed;
 
@@ -45,7 +47,8 @@ public sealed class WingetIndexReader : IDisposable
         string? sourceMsixUrl = null,
         string? cacheDirectory = null,
         bool requireMicrosoftSignature = true,
-        bool allowInsecureLoopbackForTesting = false)
+        bool allowInsecureLoopbackForTesting = false,
+        Func<HostProxySettingsSnapshot>? proxySettingsProvider = null)
     {
         _sourceMsixUrl = string.IsNullOrWhiteSpace(sourceMsixUrl)
             ? DefaultSourceMsixUrl
@@ -55,6 +58,7 @@ public sealed class WingetIndexReader : IDisposable
             : Path.GetFullPath(cacheDirectory);
         _requireMicrosoftSignature = requireMicrosoftSignature;
         _allowInsecureLoopbackForTesting = allowInsecureLoopbackForTesting;
+        _proxySettingsProvider = proxySettingsProvider;
     }
 
     public string IndexDbPath => Path.Combine(_cacheDirectory, CachedDbFileName);
@@ -1191,19 +1195,19 @@ public sealed class WingetIndexReader : IDisposable
         return Path.Combine(ManifestCacheDirectory, $"{safeKey}_{shortHash}.yaml");
     }
 
-    private static HttpClient CreateEphemeralHttpClient() => CreateEphemeralHttpClient(TimeSpan.FromMinutes(3));
+    private HttpClient CreateEphemeralHttpClient() => CreateEphemeralHttpClient(TimeSpan.FromMinutes(3));
 
-    private static HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
+    private HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
     {
         var handler = new SocketsHttpHandler
         {
             AllowAutoRedirect = false,
-            UseProxy = true,
             SslOptions = new System.Net.Security.SslClientAuthenticationOptions
             {
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             },
         };
+        SandvisorHostWebProxy.ConfigureUserProxy(handler, _proxySettingsProvider);
 
         var client = new HttpClient(handler, disposeHandler: true)
         {

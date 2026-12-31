@@ -66,6 +66,14 @@ public enum NetworkIsolationMode
     VpnTunnel = 4,
 }
 
+[JsonConverter(typeof(ResilientJsonStringEnumConverter<HostProxyMode>))]
+public enum HostProxyMode
+{
+    System = 0,
+    Custom = 1,
+    Direct = 2,
+}
+
 [JsonConverter(typeof(ResilientJsonStringEnumConverter<ClipboardMode>))]
 public enum ClipboardMode
 {
@@ -457,7 +465,10 @@ public sealed record SandvisorGlobalSettings(
     bool TemplateTrimBackgroundServices = true,
     bool TemplateDisableSmartAppControl = true,
     int MaxRetainedEphemeralTelemetryCount = 50,
-    bool KeepSandboxWindowsInBackground = false);
+    bool KeepSandboxWindowsInBackground = false,
+    HostProxyMode HostProxyMode = HostProxyMode.System,
+    string? HostCustomProxyUrl = null,
+    bool AllowPrivateLanHostProxy = false);
 
 public sealed record UserSettingsOverride(
     string? DefaultTemplateId = null,
@@ -484,7 +495,10 @@ public sealed record UserSettingsOverride(
     bool? EnableSidebarMica = null,
     FileDeliveryMode? HomeFileDeliveryMode = null,
     bool? DefaultDisableWindowsSecurity = null,
-    bool? KeepSandboxWindowsInBackground = null)
+    bool? KeepSandboxWindowsInBackground = null,
+    HostProxyMode? HostProxyMode = null,
+    string? HostCustomProxyUrl = null,
+    bool? AllowPrivateLanHostProxy = null)
 {
     public bool IsEmpty() =>
         DefaultTemplateId is null
@@ -511,7 +525,10 @@ public sealed record UserSettingsOverride(
         && EnableSidebarMica is null
         && HomeFileDeliveryMode is null
         && DefaultDisableWindowsSecurity is null
-        && KeepSandboxWindowsInBackground is null;
+        && KeepSandboxWindowsInBackground is null
+        && HostProxyMode is null
+        && HostCustomProxyUrl is null
+        && AllowPrivateLanHostProxy != true;
 }
 
 public sealed record SandvisorStateDocument(
@@ -589,6 +606,10 @@ public sealed record SandvisorStateDocument(
             HomeFileDeliveryMode = ov.HomeFileDeliveryMode ?? Settings.HomeFileDeliveryMode,
             DefaultDisableWindowsSecurity = ov.DefaultDisableWindowsSecurity ?? Settings.DefaultDisableWindowsSecurity,
             KeepSandboxWindowsInBackground = ov.KeepSandboxWindowsInBackground ?? Settings.KeepSandboxWindowsInBackground,
+            // Host proxy preferences are strictly per-SID (never inherited from machine-wide Settings).
+            HostProxyMode = ov.HostProxyMode ?? HostProxyMode.System,
+            HostCustomProxyUrl = string.IsNullOrWhiteSpace(ov.HostCustomProxyUrl) ? null : ov.HostCustomProxyUrl,
+            AllowPrivateLanHostProxy = !string.IsNullOrWhiteSpace(ov.HostCustomProxyUrl) && ov.AllowPrivateLanHostProxy == true,
         };
     }
 }
@@ -620,6 +641,7 @@ public sealed record SandvisorStateDocument(
 [JsonSerializable(typeof(IReadOnlyList<IsoEditionInfo>))]
 [JsonSerializable(typeof(IReadOnlyList<RunningSandboxInfo>))]
 [JsonSerializable(typeof(FileDeliveryMode))]
+[JsonSerializable(typeof(HostProxyMode))]
 [JsonSerializable(typeof(TargetDeliveryEntry))]
 [JsonSerializable(typeof(IReadOnlyList<TargetDeliveryEntry>))]
 [JsonSerializable(typeof(SessionMountInfo))]

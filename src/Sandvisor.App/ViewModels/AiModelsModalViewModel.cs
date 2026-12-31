@@ -182,7 +182,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     private readonly Dictionary<string, (bool Verified, int LatencyMs, bool Failed, string? Error)> _testStatusById =
         new(StringComparer.OrdinalIgnoreCase);
     private List<ModelProfileSummaryDto> _lastProfiles = [];
-    private UserAiPreferencesDto _loadedPreferences = new(null, null, StrictRedaction: false, ModelProxyUrl: null);
+    private UserAiPreferencesDto _loadedPreferences = new(null, null, StrictRedaction: false);
     private bool _suppressFormPresetSync;
     private bool _suppressPreferenceSideEffects;
     private bool _hasUserEditedEndpoint;
@@ -233,7 +233,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
     public partial bool IsTestingForm { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSaveProxy))]
     public partial bool IsSavingPreferences { get; set; }
 
     [ObservableProperty]
@@ -356,31 +355,13 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
 
     public bool ShowClearApiKeyOption => FormHasStoredApiKey && string.IsNullOrEmpty(FormApiKey);
 
-    // ---------- Collapsed-By-Default Network & Privacy Disclosure ----------
+    // ---------- Collapsed-By-Default Privacy Disclosure ----------
 
     [ObservableProperty]
     public partial bool IsNetworkPrivacyExpanded { get; set; }
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsProxyDirty))]
-    [NotifyPropertyChangedFor(nameof(CanSaveProxy))]
-    public partial string ProxyUrl { get; set; } = string.Empty;
-
-    [ObservableProperty]
     public partial bool StrictRedaction { get; set; } = false;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasProxyError))]
-    public partial string ProxyErrorMessage { get; set; } = string.Empty;
-
-    public bool HasProxyError => !string.IsNullOrWhiteSpace(ProxyErrorMessage);
-
-    public bool IsProxyDirty => !string.Equals(
-        NormalizeOptionalText(ProxyUrl),
-        NormalizeOptionalText(_loadedPreferences.ModelProxyUrl),
-        StringComparison.Ordinal);
-
-    public bool CanSaveProxy => IsProxyDirty && !IsSavingPreferences;
 
     public async Task OpenAsync()
     {
@@ -392,7 +373,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         IsEditingModelForm = false;
         IsNetworkPrivacyExpanded = false;
         ClearFormTestState();
-        ProxyErrorMessage = string.Empty;
 
         await ReloadFromServiceAsync();
     }
@@ -486,17 +466,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         }
 
         IsEditingModelForm = false;
-        ProxyErrorMessage = string.Empty;
-        _suppressPreferenceSideEffects = true;
-        try
-        {
-            ProxyUrl = _loadedPreferences.ModelProxyUrl ?? string.Empty;
-        }
-        finally
-        {
-            _suppressPreferenceSideEffects = false;
-        }
-
         _closeModal();
     }
 
@@ -651,8 +620,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                 Protocol: row.Protocol,
                 BaseUrl: row.IsBuiltIn ? null : row.BaseUrl,
                 ModelId: row.IsBuiltIn ? null : row.ModelId,
-                AllowPrivateLanGateway: row.Profile.AllowPrivateLanGateway,
-                ProxyUrlOverride: null);
+                AllowPrivateLanGateway: row.Profile.AllowPrivateLanGateway);
 
             IpcResponse response = await _backend.TestModelConnectionAsync(request);
             if (!response.Success)
@@ -733,8 +701,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                 BaseUrl: normalizedUrl,
                 ModelId: normalizedModelId,
                 ApiKey: explicitApiKey,
-                AllowPrivateLanGateway: FormAllowPrivateLanGateway,
-                ProxyUrlOverride: null);
+                AllowPrivateLanGateway: FormAllowPrivateLanGateway);
 
             IpcResponse response = await _backend.TestModelConnectionAsync(request);
             if (!response.Success)
@@ -883,32 +850,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         }
     }
 
-    [RelayCommand]
-    private async Task SaveProxyUrlAsync()
-    {
-        if (!CanSaveProxy)
-        {
-            return;
-        }
-
-        string? normalizedProxy = NormalizeOptionalText(ProxyUrl);
-        if (!string.IsNullOrEmpty(normalizedProxy))
-        {
-            try
-            {
-                _ = HardenedModelHttpHandler.ValidateProxyUri(normalizedProxy, allowPrivateLanGateway: true);
-            }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-            {
-                ProxyErrorMessage = ex.Message;
-                return;
-            }
-        }
-
-        ProxyErrorMessage = string.Empty;
-        await SavePreferencesCoreAsync(StrictRedaction, normalizedProxy, revertStrictRedactionOnFailure: false);
-    }
-
     partial void OnFormSelectedProtocolChanged(ModelProtocolOptionItem? value)
     {
         if (_suppressFormPresetSync || value is null)
@@ -953,14 +894,6 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
         _lastFormTestLatencyMs = 0;
     }
 
-    partial void OnProxyUrlChanged(string value)
-    {
-        if (!_suppressPreferenceSideEffects)
-        {
-            ProxyErrorMessage = string.Empty;
-        }
-    }
-
     partial void OnStrictRedactionChanged(bool value)
     {
         if (_suppressPreferenceSideEffects || _disposed)
@@ -968,13 +901,10 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             return;
         }
 
-        _ = SavePreferencesCoreAsync(value, NormalizeOptionalText(_loadedPreferences.ModelProxyUrl), revertStrictRedactionOnFailure: true);
+        _ = SaveStrictRedactionAsync(value);
     }
 
-    private async Task SavePreferencesCoreAsync(
-        bool strictRedaction,
-        string? proxyUrl,
-        bool revertStrictRedactionOnFailure)
+    private async Task SaveStrictRedactionAsync(bool strictRedaction)
     {
         IsSavingPreferences = true;
         try
@@ -982,16 +912,12 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
             var request = new SaveUserAiPreferencesRequest(
                 ActiveDecisionModelProfileId: _loadedPreferences.ActiveDecisionModelProfileId,
                 ActiveAnalysisModelProfileId: _loadedPreferences.ActiveAnalysisModelProfileId,
-                StrictRedaction: strictRedaction,
-                ModelProxyUrl: proxyUrl);
+                StrictRedaction: strictRedaction);
 
             IpcResponse response = await _backend.SaveUserAiPreferencesAsync(request);
             if (!response.Success)
             {
-                if (revertStrictRedactionOnFailure)
-                {
-                    SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
-                }
+                SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
 
                 if (IsElevationCancelled(response))
                 {
@@ -999,15 +925,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                     return;
                 }
 
-                if (!revertStrictRedactionOnFailure)
-                {
-                    ProxyErrorMessage = response.ErrorMessage ?? Loc.Instance.CommonError;
-                }
-                else
-                {
-                    _ui.ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
-                }
-
+                _ui.ShowErrorDialog(response.ErrorMessage ?? Loc.Instance.CommonError);
                 return;
             }
 
@@ -1015,48 +933,24 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
                 ?? new UserAiPreferencesDto(
                     _loadedPreferences.ActiveDecisionModelProfileId,
                     _loadedPreferences.ActiveAnalysisModelProfileId,
-                    strictRedaction,
-                    proxyUrl);
+                    strictRedaction);
 
             _loadedPreferences = updated;
-            _suppressPreferenceSideEffects = true;
-            try
-            {
-                StrictRedaction = updated.StrictRedaction;
-                ProxyUrl = updated.ModelProxyUrl ?? string.Empty;
-            }
-            finally
-            {
-                _suppressPreferenceSideEffects = false;
-            }
-
-            ProxyErrorMessage = string.Empty;
-            OnPropertyChanged(nameof(IsProxyDirty));
-            OnPropertyChanged(nameof(CanSaveProxy));
+            SetStrictRedactionWithoutSideEffects(updated.StrictRedaction);
             _onSynced(_lastProfiles, updated);
             _ui.ShowInfoToast(Loc.Instance.AiModelsModalTitle, Loc.Instance.AiModelsToastPreferencesSaved);
         }
         catch (OperationCanceledException)
         {
-            if (revertStrictRedactionOnFailure)
-            {
-                SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
-            }
+            SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppDiagnostics.Warning("AiModels", $"Failed to save AI preferences: {ex.Message}");
-            if (revertStrictRedactionOnFailure)
+            SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
+            if (!_disposed)
             {
-                SetStrictRedactionWithoutSideEffects(_loadedPreferences.StrictRedaction);
-                if (!_disposed)
-                {
-                    _ui.ShowErrorDialog(ex.Message);
-                }
-            }
-            else
-            {
-                ProxyErrorMessage = ex.Message;
+                _ui.ShowErrorDialog(ex.Message);
             }
         }
         finally
@@ -1087,19 +981,7 @@ public sealed partial class AiModelsModalViewModel : ObservableObject, IDisposab
 
         void ApplyOnUi()
         {
-            _suppressPreferenceSideEffects = true;
-            try
-            {
-                StrictRedaction = preferences.StrictRedaction;
-                ProxyUrl = preferences.ModelProxyUrl ?? string.Empty;
-            }
-            finally
-            {
-                _suppressPreferenceSideEffects = false;
-            }
-
-            OnPropertyChanged(nameof(IsProxyDirty));
-            OnPropertyChanged(nameof(CanSaveProxy));
+            SetStrictRedactionWithoutSideEffects(preferences.StrictRedaction);
 
             Models.Clear();
 

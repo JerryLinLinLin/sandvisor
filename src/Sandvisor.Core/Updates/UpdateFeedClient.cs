@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Sandvisor.Core.Interop;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Versioning;
 
 namespace Sandvisor.Core.Updates;
@@ -52,17 +53,20 @@ public sealed partial class UpdateFeedClient
     private readonly string _downloadBaseUrl;
     private readonly string _releaseApiBaseUrl;
     private readonly bool _allowInsecureLoopbackForTesting;
+    private readonly Func<HostProxySettingsSnapshot>? _proxySettingsProvider;
 
     public UpdateFeedClient(
         string? feedBaseUrl = null,
         string? downloadBaseUrl = null,
         bool allowInsecureLoopbackForTesting = false,
-        string? releaseApiBaseUrl = null)
+        string? releaseApiBaseUrl = null,
+        Func<HostProxySettingsSnapshot>? proxySettingsProvider = null)
     {
         _feedBaseUrl = EnsureTrailingSlash(string.IsNullOrWhiteSpace(feedBaseUrl) ? DefaultFeedBaseUrl : feedBaseUrl.Trim());
         _downloadBaseUrl = EnsureTrailingSlash(string.IsNullOrWhiteSpace(downloadBaseUrl) ? DefaultReleaseDownloadBaseUrl : downloadBaseUrl.Trim());
         _releaseApiBaseUrl = EnsureTrailingSlash(string.IsNullOrWhiteSpace(releaseApiBaseUrl) ? DefaultReleaseApiBaseUrl : releaseApiBaseUrl.Trim());
         _allowInsecureLoopbackForTesting = allowInsecureLoopbackForTesting;
+        _proxySettingsProvider = proxySettingsProvider;
     }
 
     public static string BuildReleaseNotesUrl(string verifiedVersion)
@@ -563,7 +567,7 @@ public sealed partial class UpdateFeedClient
         throw new InvalidOperationException($"Download host '{uri.Host}' is not in the Sandvisor update host allowlist.");
     }
 
-    private static HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
+    private HttpClient CreateEphemeralHttpClient(TimeSpan timeout)
     {
         var handler = new SocketsHttpHandler
         {
@@ -577,6 +581,7 @@ public sealed partial class UpdateFeedClient
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
             },
         };
+        SandvisorHostWebProxy.ConfigureUserProxy(handler, _proxySettingsProvider);
 
         var client = new HttpClient(handler, disposeHandler: true)
         {

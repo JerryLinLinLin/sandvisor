@@ -140,8 +140,9 @@ internal static class UpdateCommand
             ? new UpdateFeedClient(
                 feedBaseUrl: ctx.Env.GetEnvironmentVariable(UpdateCoordinator.DevFeedBaseUrlEnvVar),
                 downloadBaseUrl: ctx.Env.GetEnvironmentVariable(UpdateCoordinator.DevDownloadBaseUrlEnvVar),
-                allowInsecureLoopbackForTesting: true)
-            : new UpdateFeedClient();
+                allowInsecureLoopbackForTesting: true,
+                proxySettingsProvider: ctx.Env.GetHostProxySettings)
+            : new UpdateFeedClient(proxySettingsProvider: ctx.Env.GetHostProxySettings);
 
         FeedFetchResult fetchResult;
         try

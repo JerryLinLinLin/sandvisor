@@ -8,8 +8,10 @@ using Sandvisor.Core.Detection;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.StaticAnalysis;
 using Sandvisor.Matcher.OpenRules;
+using Sandvisor.Service.Networking;
 using Sandvisor.Service.Orchestration;
 using CoreAstaRuleLayer = Sandvisor.Core.Detection.AstaRuleLayer;
 using MatcherAstaRuleLayer = Sandvisor.Matcher.OpenRules.AstaRuleLayer;
@@ -131,6 +133,7 @@ internal sealed partial class SandboxDetectionPipeline
     private readonly ModelVaultStore _modelVaultStore;
     private readonly ModelProtocolClients _protocolClients;
     private readonly NeroReportEngine _neroReportEngine;
+    private readonly ServiceHostProxyResolver? _hostProxyResolver;
     private readonly ILogger _logger;
     private readonly Func<long> _timestampProvider;
     private readonly DetectionEventAdapter _adapter;
@@ -220,7 +223,8 @@ internal sealed partial class SandboxDetectionPipeline
         ILogger? logger = null,
         Func<long>? timestampProvider = null,
         ProcessTrustTable? processTrustTable = null,
-        HostAuthenticodeVerifier? authenticodeVerifier = null)
+        HostAuthenticodeVerifier? authenticodeVerifier = null,
+        ServiceHostProxyResolver? hostProxyResolver = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sandboxId);
         ArgumentNullException.ThrowIfNull(rulePackManager);
@@ -235,6 +239,7 @@ internal sealed partial class SandboxDetectionPipeline
         _modelVaultStore = modelVaultStore;
         _protocolClients = protocolClients;
         _neroReportEngine = neroReportEngine;
+        _hostProxyResolver = hostProxyResolver;
         _logger = logger ?? NullLogger.Instance;
         _timestampProvider = timestampProvider ?? Stopwatch.GetTimestamp;
         _processTrustTable = processTrustTable ?? new ProcessTrustTable();
@@ -908,12 +913,18 @@ internal sealed partial class SandboxDetectionPipeline
                                     return null;
                                 }
 
+                                ServiceResolvedHostProxy resolvedProxy = _hostProxyResolver is not null
+                                    ? await _hostProxyResolver
+                                        .ResolveForModelProfileAsync(capturedOwnerSid, profile, ct)
+                                        .ConfigureAwait(false)
+                                    : ServiceResolvedHostProxy.Direct;
+
                                 return await _protocolClients
                                     .QueryDecisionAsync(
                                         profile,
                                         plan.ZeroGuestStringPrompt,
-                                        prefs.ModelProxyUrl,
-                                        prefs.AllowPrivateLanProxy,
+                                        resolvedProxy.ProxyUri is null ? null : HostProxyPolicy.NormalizeForStorage(resolvedProxy.ProxyUri),
+                                        resolvedProxy.AllowPrivateLanProxy,
                                         capturedOwnerSid,
                                         ct)
                                     .ConfigureAwait(false);
@@ -973,12 +984,18 @@ internal sealed partial class SandboxDetectionPipeline
                             return null;
                         }
 
+                        ServiceResolvedHostProxy resolvedProxy = _hostProxyResolver is not null
+                            ? await _hostProxyResolver
+                                .ResolveForModelProfileAsync(_ownerSid, profile, ct)
+                                .ConfigureAwait(false)
+                            : ServiceResolvedHostProxy.Direct;
+
                         return await _protocolClients
                             .QueryDecisionAsync(
                                 profile,
                                 plan.ZeroGuestStringPrompt,
-                                prefs.ModelProxyUrl,
-                                prefs.AllowPrivateLanProxy,
+                                resolvedProxy.ProxyUri is null ? null : HostProxyPolicy.NormalizeForStorage(resolvedProxy.ProxyUri),
+                                resolvedProxy.AllowPrivateLanProxy,
                                 _ownerSid,
                                 ct)
                             .ConfigureAwait(false);
@@ -1220,7 +1237,7 @@ internal sealed partial class SandboxDetectionPipeline
                 .ExecuteWithOwnerAnalysisProfileAsync(
                     effectiveOwnerSid,
                     modelProfileIdOverride,
-                    (analysisProfile, prefs, ct) =>
+                    async (analysisProfile, prefs, ct) =>
                     {
                         var neroInput = new NeroReportInput(
                             SandboxId: _sandboxId,
@@ -1249,13 +1266,34 @@ internal sealed partial class SandboxDetectionPipeline
                             MappedHostPathPrefixes: effectiveMappedPrefixes,
                             StaticProfiles: staticProfiles.Count > 0 ? staticProfiles : null);
 
-                        return _neroReportEngine.GenerateReportAsync(
+                        ServiceResolvedHostProxy resolvedProxy = ServiceResolvedHostProxy.Direct;
+                        if (analysisProfile is not null
+                            && analysisProfile.Protocol != ModelProtocolKind.BuiltinOffline
+                            && _hostProxyResolver is not null)
+                        {
+                            try
+                            {
+                                resolvedProxy = await _hostProxyResolver
+                                    .ResolveForModelProfileAsync(effectiveOwnerSid, analysisProfile, ct)
+                                    .ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                            {
+                                return NeroReportEngine.BuildDeterministicFallbackReport(
+                                    neroInput,
+                                    fallbackReason: DiagnosticRedactor.SanitizeModelErrorMessage(ex.Message, maxLength: 280),
+                                    modelDisplayName: analysisProfile.DisplayName,
+                                    modelProfileId: analysisProfile.ProfileId);
+                            }
+                        }
+
+                        return await _neroReportEngine.GenerateReportAsync(
                             neroInput,
                             analysisProfile,
-                            prefs.ModelProxyUrl,
-                            prefs.AllowPrivateLanProxy,
+                            resolvedProxy.ProxyUri is null ? null : HostProxyPolicy.NormalizeForStorage(resolvedProxy.ProxyUri),
+                            resolvedProxy.AllowPrivateLanProxy,
                             effectiveOwnerSid,
-                            ct);
+                            ct).ConfigureAwait(false);
                     },
                     cancellationToken)
                 .ConfigureAwait(false);

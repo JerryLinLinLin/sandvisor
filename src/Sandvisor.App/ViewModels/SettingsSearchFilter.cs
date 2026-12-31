@@ -10,7 +10,7 @@ namespace Sandvisor.App.ViewModels;
 /// </summary>
 public sealed partial class SettingsSearchFilter : ObservableObject
 {
-    private const int TotalSettingsRowCount = 43;
+    private const int TotalSettingsRowCount = 44;
 
     // Section 1: General & Appearance
     [ObservableProperty] public partial bool ShowLanguage { get; set; } = true;
@@ -20,6 +20,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
     [ObservableProperty] public partial bool ShowAnimations { get; set; } = true;
     [ObservableProperty] public partial bool ShowAutoStart { get; set; } = true;
     [ObservableProperty] public partial bool ShowKeepWindowsInBackground { get; set; } = true;
+    [ObservableProperty] public partial bool ShowNetworkProxy { get; set; } = true;
     [ObservableProperty] public partial bool ShowSectionGeneral { get; set; } = true;
 
     // Section 1B: Integrations
@@ -121,7 +122,8 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowAnimations = Matches(terms, secGeneral, loc.SettingsAnimationsLabel, $"{loc.TipSettingsAnimations} animation transition motion 界面动画 过渡");
         ShowAutoStart = Matches(terms, secGeneral, loc.SettingsAutoStartLabel, $"{loc.TipSettingsAutoStart} startup autostart auto-start auto start sign in login tray boot 开机 自启 启动 托盘 登录 スタートアップ 自動起動 サインイン");
         ShowKeepWindowsInBackground = Matches(terms, secGeneral, loc.SettingsKeepWindowsInBackgroundLabel, $"{loc.TipSettingsKeepWindowsInBackground} background focus steal foreground window automation 后台 焦点 抢焦 窗口 背景 焦點 視窗 バックグラウンド フォーカス 背面");
-        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart || ShowKeepWindowsInBackground;
+        ShowNetworkProxy = Matches(terms, secGeneral, loc.SettingsNetworkProxyLabel, $"{loc.TipSettingsNetworkProxy} {loc.SettingsNetworkProxySystem} {loc.SettingsNetworkProxyCustom} {loc.SettingsNetworkProxyDirect} network proxy http https socks5 system custom direct 代理 网络代理 跟随系统 自定义 直连 網路代理 自訂 ネットワーク プロキシ システム カスタム 直接");
+        ShowSectionGeneral = ShowLanguage || ShowAppearance || ShowSidebarMica || ShowToastPosition || ShowAnimations || ShowAutoStart || ShowKeepWindowsInBackground || ShowNetworkProxy;
 
         // Section 1B: Integrations
         string secIntegrations = $"{loc.SettingsSectionIntegrations} integrations integration 集成 整合 連携";
@@ -210,7 +212,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
             terms,
             secBehavior,
             $"{loc.SettingsAiModelsLabel} {loc.SettingsConfigureAiModelsButton}",
-            $"{loc.TipSettingsAiModels} ai models llm endpoint api key provider openai gemini anthropic ollama dpapi proxy redaction lan 模型 配置 端点 密钥 代理 脱敏 端點 金鑰 脫敏 モデル エンドポイント プロキシ マスキング");
+            $"{loc.TipSettingsAiModels} ai models llm endpoint api key provider openai gemini anthropic ollama dpapi redaction lan 模型 配置 端点 密钥 脱敏 端點 金鑰 脫敏 モデル エンドポイント マスキング");
         ShowSectionBehaviorAnalysis = ShowBehaviorMonitoring
             || ShowApiHooking
             || ShowMaxTelemetryStorage
@@ -274,6 +276,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         if (ShowAnimations) { matches++; }
         if (ShowAutoStart) { matches++; }
         if (ShowKeepWindowsInBackground) { matches++; }
+        if (ShowNetworkProxy) { matches++; }
         if (ShowAgentSkills) { matches++; }
         if (ShowExplorerMenu) { matches++; }
         if (ShowDefaultLifecycle) { matches++; }
@@ -329,6 +332,7 @@ public sealed partial class SettingsSearchFilter : ObservableObject
         ShowAnimations = true;
         ShowAutoStart = true;
         ShowKeepWindowsInBackground = true;
+        ShowNetworkProxy = true;
         ShowSectionGeneral = true;
 
         ShowAgentSkills = true;

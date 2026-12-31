@@ -20,6 +20,7 @@ using Sandvisor.Core.Storage;
 using Sandvisor.Core.Virtualization;
 using Sandvisor.Service.Detection;
 using Sandvisor.Service.Diagnostics;
+using Sandvisor.Service.Networking;
 
 namespace Sandvisor.Service.Orchestration;
 
@@ -79,6 +80,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
     private readonly SandboxStorageCoordinator _storageCoordinator;
 
     private readonly ModelProtocolClients _modelProtocolClients;
+
+    private readonly ServiceHostProxyResolver _hostProxyResolver;
 
     private readonly ModelVaultStore _modelVaultStore;
 
@@ -167,7 +170,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             guestControlClient: null,
             templateSoftwareExecutionDriver: null,
             gpuDriverCacheManager: null,
-            modelProtocolClients: null)
+            modelProtocolClients: null,
+            systemProxyReaderOverride: null)
     {
     }
 
@@ -190,7 +194,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         GuestControlClient? guestControlClient = null,
         ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver = null,
         GpuDriverCacheManager? gpuDriverCacheManager = null,
-        ModelProtocolClients? modelProtocolClients = null)
+        ModelProtocolClients? modelProtocolClients = null,
+        Func<string?, WindowsSystemProxyConfig>? systemProxyReaderOverride = null)
         : this(
             configStore,
             hcsComputeManager,
@@ -210,7 +215,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             guestControlClient,
             templateSoftwareExecutionDriver,
             gpuDriverCacheManager,
-            modelProtocolClients)
+            modelProtocolClients,
+            systemProxyReaderOverride)
     {
     }
 
@@ -233,7 +239,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         GuestControlClient? guestControlClient,
         ITemplateSoftwareExecutionDriver? templateSoftwareExecutionDriver,
         GpuDriverCacheManager? gpuDriverCacheManager,
-        ModelProtocolClients? modelProtocolClients)
+        ModelProtocolClients? modelProtocolClients,
+        Func<string?, WindowsSystemProxyConfig>? systemProxyReaderOverride)
     {
         ArgumentNullException.ThrowIfNull(configStore);
         ArgumentNullException.ThrowIfNull(hcsComputeManager);
@@ -265,6 +272,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _prerequisiteProbe,
             hostRemediationExecutor,
             OnHostPrerequisiteReportUpdatedAsync);
+        _hostProxyResolver = new ServiceHostProxyResolver(_configStore, _logger, systemProxyReaderOverride);
         _templateProvisioningService = new TemplateProvisioningService(
             _configStore,
             _vhdxManager,
@@ -275,7 +283,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _orchestratorCts.Token,
             _activityLog,
             templateProvisioningHook,
-            onTemplateSealed: OnManualTemplateSealed);
+            onTemplateSealed: OnManualTemplateSealed,
+            hostProxyResolver: _hostProxyResolver);
         _provisioningService = new BaseImageProvisioningService(
             _configStore,
             _vhdxManager,
@@ -306,7 +315,12 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             _logger,
             isEffectiveAdmin: c => _adminLeases.IsEffectiveAdmin(c, touchLease: false));
         _modelProtocolClients = modelProtocolClients ?? new ModelProtocolClients();
-        _modelVaultStore = new ModelVaultStore(_configStore.DataRootPath, _modelProtocolClients, _logger);
+        _modelVaultStore = new ModelVaultStore(
+            _configStore.DataRootPath,
+            _modelProtocolClients,
+            _logger,
+            hostProxyResolver: _hostProxyResolver);
+        _hostProxyResolver.AttachModelVaultStore(_modelVaultStore);
         _rulePackManager = new RulePackManager(_configStore.DataRootPath, _logger);
         _neroReportEngine = new NeroReportEngine(_modelProtocolClients);
         _telemetryCoordinator = new SandboxTelemetryCoordinator(
@@ -320,7 +334,8 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             rulePackManager: _rulePackManager,
             modelVaultStore: _modelVaultStore,
             modelProtocolClients: _modelProtocolClients,
-            neroReportEngine: _neroReportEngine);
+            neroReportEngine: _neroReportEngine,
+            hostProxyResolver: _hostProxyResolver);
         _runtimeCoordinator.AttachTelemetryPoller(_telemetryCoordinator.PollRunningSessionAsync);
         _runtimeCoordinator.AttachTelemetryStreamRunner(_telemetryCoordinator.RunTelemetryStreamSessionAsync);
         _runtimeCoordinator.AttachHostTelemetrySinks(
@@ -735,17 +750,17 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                     ? _rulePackManager.HandleDeleteCustomRulePack(requestId, request.DeleteCustomRulePack)
                     : ServiceRequestHelpers.ElevationRequiredResponse(requestId),
                 "LISTMODELPROFILES" =>
-                    _modelVaultStore.HandleListModelProfiles(requestId, caller),
+                    await HandleListModelProfilesAsync(requestId, caller, cancellationToken).ConfigureAwait(false),
                 "SAVEMODELPROFILE" =>
                     _modelVaultStore.HandleSaveModelProfile(requestId, request.SaveModelProfile, caller, isAdmin),
                 "DELETEMODELPROFILE" =>
                     _modelVaultStore.HandleDeleteModelProfile(requestId, request.DeleteModelProfile, caller),
                 "TESTMODELCONNECTION" =>
-                    await _modelVaultStore.HandleTestModelConnectionAsync(requestId, request.TestModelConnection, caller, isAdmin, cancellationToken).ConfigureAwait(false),
+                    await HandleTestModelConnectionAsync(requestId, request.TestModelConnection, caller, isAdmin, cancellationToken).ConfigureAwait(false),
                 "GETUSERAIPREFERENCES" =>
-                    _modelVaultStore.HandleGetUserAiPreferences(requestId, caller),
+                    await HandleGetUserAiPreferencesAsync(requestId, caller, cancellationToken).ConfigureAwait(false),
                 "SAVEUSERAIPREFERENCES" =>
-                    _modelVaultStore.HandleSaveUserAiPreferences(requestId, request.SaveUserAiPreferences, caller, isAdmin),
+                    await HandleSaveUserAiPreferencesAsync(requestId, request.SaveUserAiPreferences, caller, isAdmin, cancellationToken).ConfigureAwait(false),
                 "RUNOFFLINEDISKSCAN" =>
                     await _telemetryCoordinator.HandleRunOfflineDiskScanAsync(requestId, request.SandboxId, caller, cancellationToken).ConfigureAwait(false),
                 "EXTRACTARTIFACTS" =>
@@ -896,6 +911,7 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
         await _runtimeCoordinator.StopAllSessionsBestEffortAsync().ConfigureAwait(false);
         await _warmStandbyPool.DisposeAsync().ConfigureAwait(false);
         _telemetryCoordinator.Dispose();
+        _hostProxyResolver.Dispose();
         _updateStagingCoordinator.Dispose();
         _activityLog.Dispose();
 
@@ -1215,12 +1231,55 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
             LatestActivityRevision: Math.Max(latestRevision, remaining.LatestRevision));
     }
 
+    private async Task<IpcResponse> HandleListModelProfilesAsync(
+        string requestId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        await _hostProxyResolver.EnsureLegacyProxyMigratedAsync(caller.Sid, cancellationToken).ConfigureAwait(false);
+        return _modelVaultStore.HandleListModelProfiles(requestId, caller);
+    }
+
+    private async Task<IpcResponse> HandleGetUserAiPreferencesAsync(
+        string requestId,
+        CallerIdentityInfo caller,
+        CancellationToken cancellationToken)
+    {
+        await _hostProxyResolver.EnsureLegacyProxyMigratedAsync(caller.Sid, cancellationToken).ConfigureAwait(false);
+        return _modelVaultStore.HandleGetUserAiPreferences(requestId, caller);
+    }
+
+    private async Task<IpcResponse> HandleSaveUserAiPreferencesAsync(
+        string requestId,
+        SaveUserAiPreferencesRequest? request,
+        CallerIdentityInfo caller,
+        bool isAdmin,
+        CancellationToken cancellationToken)
+    {
+        await _hostProxyResolver.EnsureLegacyProxyMigratedAsync(caller.Sid, cancellationToken).ConfigureAwait(false);
+        return _modelVaultStore.HandleSaveUserAiPreferences(requestId, request, caller, isAdmin);
+    }
+
+    private async Task<IpcResponse> HandleTestModelConnectionAsync(
+        string requestId,
+        TestModelConnectionRequest? request,
+        CallerIdentityInfo caller,
+        bool isAdmin,
+        CancellationToken cancellationToken)
+    {
+        await _hostProxyResolver.EnsureLegacyProxyMigratedAsync(caller.Sid, cancellationToken).ConfigureAwait(false);
+        return await _modelVaultStore
+            .HandleTestModelConnectionAsync(requestId, request, caller, isAdmin, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     private async Task<IpcResponse> HandleGetStatusAsync(
         string requestId,
         CallerIdentityInfo caller,
         bool isAdmin,
         CancellationToken cancellationToken)
     {
+        await _hostProxyResolver.EnsureLegacyProxyMigratedAsync(caller.Sid, cancellationToken).ConfigureAwait(false);
         SandvisorStateDocument state = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
         IReadOnlyList<RunningSandboxInfo> running = _runtimeCoordinator.GetRunningSandboxesSnapshotForCaller(
             caller,
@@ -1474,7 +1533,72 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 ErrorCode: IpcErrorCodes.InvalidArgument);
         }
 
+        await _hostProxyResolver.EnsureLegacyProxyMigratedAsync(caller.Sid, cancellationToken).ConfigureAwait(false);
         SandvisorStateDocument currentState = await _configStore.GetStateAsync(cancellationToken).ConfigureAwait(false);
+        SandvisorGlobalSettings previousUserSettings = currentState.GetEffectiveSettingsForUser(caller.Sid);
+
+        // Enforce server-authoritative host proxy privilege rules (never trust client AllowPrivateLanHostProxy).
+        bool hasNonDefaultHostProxy = sanitizedSettings.HostProxyMode != HostProxyMode.System
+            || !string.IsNullOrWhiteSpace(sanitizedSettings.HostCustomProxyUrl);
+        if (hasNonDefaultHostProxy && string.IsNullOrWhiteSpace(caller.Sid))
+        {
+            return new IpcResponse(
+                requestId,
+                Success: false,
+                ErrorMessage: SandvisorLocalizer.Get("ServiceErr.AccessDenied"),
+                ErrorCode: IpcErrorCodes.AccessDenied);
+        }
+
+        bool effectiveAllowPrivateLanHostProxy = false;
+        if (!string.IsNullOrWhiteSpace(sanitizedSettings.HostCustomProxyUrl))
+        {
+            if (!HostProxyPolicy.TryNormalizeAndValidateCustomProxyUrl(
+                sanitizedSettings.HostCustomProxyUrl,
+                allowPrivateLanProxy: true,
+                out Uri? parsedCustomProxy,
+                out _,
+                out string? proxyError)
+                || parsedCustomProxy is null)
+            {
+                return new IpcResponse(
+                    requestId,
+                    Success: false,
+                    ErrorMessage: proxyError ?? "Invalid host custom proxy URL.",
+                    ErrorCode: IpcErrorCodes.InvalidArgument);
+            }
+
+            string canonicalCustomProxy = HostProxyPolicy.NormalizeForStorage(parsedCustomProxy);
+            bool proxyUrlUnchanged = HostProxyPolicy.AreSameProxyUrl(
+                previousUserSettings.HostCustomProxyUrl,
+                canonicalCustomProxy);
+            bool requiresAdminAuth = HostProxyPolicy.RequiresAdminAuthorization(parsedCustomProxy);
+            bool isLiteralPrivateLan = HostProxyPolicy.IsLiteralPrivateLanProxy(parsedCustomProxy);
+            bool canAuthorizePrivateLan = isAdmin
+                || (proxyUrlUnchanged && previousUserSettings.AllowPrivateLanHostProxy);
+
+            // Preserve unchanged legacy/non-admin hostname proxies with AllowPrivateLanHostProxy = false
+            // across unrelated Settings edits (while requiring elevation for literal private-LAN IPs or
+            // any newly set/changed private-LAN/hostname proxy).
+            if (requiresAdminAuth && !canAuthorizePrivateLan && (isLiteralPrivateLan || !proxyUrlUnchanged))
+            {
+                return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
+            }
+
+            effectiveAllowPrivateLanHostProxy = requiresAdminAuth && canAuthorizePrivateLan;
+            sanitizedSettings = sanitizedSettings with
+            {
+                HostCustomProxyUrl = canonicalCustomProxy,
+                AllowPrivateLanHostProxy = effectiveAllowPrivateLanHostProxy,
+            };
+        }
+        else
+        {
+            sanitizedSettings = sanitizedSettings with
+            {
+                HostCustomProxyUrl = null,
+                AllowPrivateLanHostProxy = false,
+            };
+        }
 
         if (!isAdmin)
         {
@@ -1488,7 +1612,6 @@ public sealed partial class SandboxOrchestrator : IAsyncDisposable
                 return ServiceRequestHelpers.ElevationRequiredResponse(requestId);
             }
 
-            SandvisorGlobalSettings previousUserSettings = currentState.GetEffectiveSettingsForUser(caller.Sid);
             SandvisorGlobalSettings updatedUserSettings = await _configStore
                 .UpdateUserSettingsAsync(caller.Sid, sanitizedSettings, cancellationToken)
                 .ConfigureAwait(false);

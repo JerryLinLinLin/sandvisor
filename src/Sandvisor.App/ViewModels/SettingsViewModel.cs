@@ -13,6 +13,7 @@ using Sandvisor.App.Services;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 using Sandvisor.Core.Protocols;
 using Sandvisor.Core.Shell;
 using Sandvisor.Core.Skills;
@@ -35,15 +36,23 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private readonly Action<string> _showErrorDialog;
     private readonly IModernContextMenuService _contextMenuService;
     private readonly IShellLanguagePreferenceService _shellLanguageService;
+    private readonly Action<HostProxySettingsSnapshot> _syncHostProxyMirror;
     private IAutoStartService _autoStartService;
     private readonly string _installDirectory;
     private readonly CoalescedAutoSaver _autoSaver;
     private readonly SemaphoreSlim _contextMenuLock = new(1, 1);
     private readonly Lock _adminFieldsSync = new();
     private readonly Lock _contextMenuSync = new();
+    private readonly Lock _proxyCommitLock = new();
     private readonly HashSet<string> _userEditedAdminFields = new(StringComparer.Ordinal);
 
+    private sealed record PendingHostProxyCommit(
+        HostProxyMode Mode,
+        string? CustomProxyUrl,
+        bool UpdateCustomProxyUrl);
+
     private SandvisorGlobalSettings _loadedSettings = new(SandvisorConstants.DefaultDataRoot);
+    private PendingHostProxyCommit? _pendingProxyCommit;
     private string _homeTargetMode = "new";
     private string? _homeSelectedSandboxId;
     private FileDeliveryMode _homeFileDeliveryMode = FileDeliveryMode.Auto;
@@ -67,7 +76,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         IModernContextMenuService? contextMenuService = null,
         IAutoStartService? autoStartService = null,
         IShellLanguagePreferenceService? shellLanguageService = null,
-        Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null)
+        Func<AgentSkillEnvironment>? agentSkillEnvironmentFactory = null,
+        Action<HostProxySettingsSnapshot>? syncHostProxyMirror = null)
     {
         ArgumentNullException.ThrowIfNull(ui);
 
@@ -78,6 +88,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _contextMenuService = contextMenuService ?? new ModernContextMenuService();
         _autoStartService = autoStartService ?? new AutoStartService();
         _shellLanguageService = shellLanguageService ?? ShellLanguagePreferenceService.NoOp;
+        _syncHostProxyMirror = syncHostProxyMirror ?? (static _ => { });
         _installDirectory = AppContext.BaseDirectory;
         _autoSaver = new CoalescedAutoSaver(
             persistAsync: _ => PersistSettingsSnapshotAsync(),
@@ -312,6 +323,41 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     public partial bool KeepSandboxWindowsInBackground { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHostProxySystem))]
+    [NotifyPropertyChangedFor(nameof(IsHostProxyCustom))]
+    [NotifyPropertyChangedFor(nameof(IsHostProxyDirect))]
+    [NotifyPropertyChangedFor(nameof(IsCustomProxyDirty))]
+    [NotifyPropertyChangedFor(nameof(CanSaveCustomHostProxy))]
+    public partial HostProxyMode SelectedHostProxyMode { get; set; } = HostProxyMode.System;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsCustomProxyDirty))]
+    [NotifyPropertyChangedFor(nameof(CanSaveCustomHostProxy))]
+    public partial string HostCustomProxyUrl { get; set; } = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasHostProxyError))]
+    public partial string HostProxyErrorMessage { get; set; } = string.Empty;
+
+    public bool IsHostProxySystem => SelectedHostProxyMode == HostProxyMode.System;
+
+    public bool IsHostProxyCustom => SelectedHostProxyMode == HostProxyMode.Custom;
+
+    public bool IsHostProxyDirect => SelectedHostProxyMode == HostProxyMode.Direct;
+
+    public bool HasHostProxyError => !string.IsNullOrWhiteSpace(HostProxyErrorMessage);
+
+    public bool IsCustomProxyDirty =>
+        SelectedHostProxyMode == HostProxyMode.Custom
+        && (_loadedSettings.HostProxyMode != HostProxyMode.Custom
+            || !HostProxyPolicy.AreSameProxyUrl(HostCustomProxyUrl, _loadedSettings.HostCustomProxyUrl));
+
+    public bool CanSaveCustomHostProxy =>
+        SelectedHostProxyMode == HostProxyMode.Custom
+        && !string.IsNullOrWhiteSpace(HostCustomProxyUrl)
+        && IsCustomProxyDirty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLogLevelStandard))]
@@ -614,9 +660,11 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            bool preserveProxyDraft = IsCustomProxyDirty;
             _loadedSettings = settings;
             _hasSyncedSettings = true;
-            ApplyLoadedSettingsToProperties(settings);
+            _syncHostProxyMirror(new HostProxySettingsSnapshot(settings.HostProxyMode, settings.HostCustomProxyUrl));
+            ApplyLoadedSettingsToProperties(settings, preserveProxyDraft: preserveProxyDraft);
         }
         finally
         {
@@ -1133,6 +1181,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         TriggerAutoSave(debounce: false);
     }
 
+    partial void OnHostCustomProxyUrlChanged(string value)
+    {
+        if (!_suppressAutoSave)
+        {
+            HostProxyErrorMessage = string.Empty;
+        }
+    }
+
     partial void OnEnableAutoStartChanged(bool value)
     {
         if (_suppressAutoSave || _suppressAutoStartSideEffects || _disposed)
@@ -1620,6 +1676,90 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private void SetHostProxySystem()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        HostProxyErrorMessage = string.Empty;
+        SelectedHostProxyMode = HostProxyMode.System;
+        HostCustomProxyUrl = _loadedSettings.HostCustomProxyUrl ?? string.Empty;
+        CommitHostProxySetting(new PendingHostProxyCommit(HostProxyMode.System, CustomProxyUrl: null, UpdateCustomProxyUrl: false));
+    }
+
+    [RelayCommand]
+    private void SetHostProxyDirect()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        HostProxyErrorMessage = string.Empty;
+        SelectedHostProxyMode = HostProxyMode.Direct;
+        HostCustomProxyUrl = _loadedSettings.HostCustomProxyUrl ?? string.Empty;
+        CommitHostProxySetting(new PendingHostProxyCommit(HostProxyMode.Direct, CustomProxyUrl: null, UpdateCustomProxyUrl: false));
+    }
+
+    [RelayCommand]
+    private void SetHostProxyCustom()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        HostProxyErrorMessage = string.Empty;
+        SelectedHostProxyMode = HostProxyMode.Custom;
+
+        // If a valid custom proxy URL is already persisted and matches the input, commit immediately;
+        // otherwise keep Custom as a local draft until the user enters a URL and clicks Apply.
+        if (!string.IsNullOrWhiteSpace(_loadedSettings.HostCustomProxyUrl)
+            && HostProxyPolicy.AreSameProxyUrl(HostCustomProxyUrl, _loadedSettings.HostCustomProxyUrl))
+        {
+            CommitHostProxySetting(new PendingHostProxyCommit(HostProxyMode.Custom, CustomProxyUrl: null, UpdateCustomProxyUrl: false));
+        }
+    }
+
+    [RelayCommand]
+    private void SaveCustomHostProxy()
+    {
+        if (_disposed || SelectedHostProxyMode != HostProxyMode.Custom)
+        {
+            return;
+        }
+
+        if (!HostProxyPolicy.TryNormalizeAndValidateCustomProxyUrl(
+            HostCustomProxyUrl,
+            allowPrivateLanProxy: true,
+            out Uri? parsed,
+            out _,
+            out string? errorMessage)
+            || parsed is null)
+        {
+            HostProxyErrorMessage = errorMessage ?? Loc.Instance.CommonError;
+            return;
+        }
+
+        string normalized = HostProxyPolicy.NormalizeForStorage(parsed);
+        HostProxyErrorMessage = string.Empty;
+        HostCustomProxyUrl = normalized;
+        CommitHostProxySetting(new PendingHostProxyCommit(HostProxyMode.Custom, normalized, UpdateCustomProxyUrl: true));
+    }
+
+    private void CommitHostProxySetting(PendingHostProxyCommit commit)
+    {
+        lock (_proxyCommitLock)
+        {
+            _pendingProxyCommit = commit;
+        }
+
+        TriggerAutoSave(debounce: false);
+    }
+
+    [RelayCommand]
     private async Task ExportDiagnosticsAsync()
     {
         if (IsExportingDiagnostics)
@@ -1885,18 +2025,37 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     private async Task PersistSettingsSnapshotAsync()
     {
-        SandvisorGlobalSettings snapshot = BuildSettingsSnapshot();
+        PendingHostProxyCommit? attemptedProxyCommit;
+        lock (_proxyCommitLock)
+        {
+            attemptedProxyCommit = _pendingProxyCommit;
+        }
+
+        SandvisorGlobalSettings snapshot = BuildSettingsSnapshot(attemptedProxyCommit);
         if (AreSettingsEquivalent(snapshot, _loadedSettings))
         {
+            ClearPendingProxyCommitIfUnchanged(attemptedProxyCommit);
             _autoSaver.TryRunIfIdle(ClearUserEditedAdminFields);
             return;
         }
 
-        IpcResponse response = await _backend.SendAsync(
-            new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.UpdateSettings, Settings: snapshot));
+        IpcResponse response;
+        try
+        {
+            response = await _backend.SendAsync(
+                new IpcRequest(Guid.NewGuid().ToString("N"), IpcCommands.UpdateSettings, Settings: snapshot));
+        }
+        catch (Exception)
+        {
+            ClearPendingProxyCommitIfUnchanged(attemptedProxyCommit);
+            RunOnUiThread(RevertToLoadedSettings);
+            throw;
+        }
 
         if (!response.Success)
         {
+            ClearPendingProxyCommitIfUnchanged(attemptedProxyCommit);
+
             if (string.Equals(response.ErrorCode, IpcErrorCodes.ElevationRequired, StringComparison.OrdinalIgnoreCase))
             {
                 AppDiagnostics.Info("Settings", "UpdateSettings elevation prompt was cancelled; reverting settings.");
@@ -1911,15 +2070,49 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _loadedSettings = snapshot;
+        SandvisorGlobalSettings effectiveSettings = response.State?.Settings ?? snapshot;
+        _loadedSettings = effectiveSettings;
         _hasSyncedSettings = true;
-        _shellLanguageService.SyncLanguage(snapshot.UiLanguage);
-        SettingsPersisted?.Invoke(snapshot);
+        ClearPendingProxyCommitIfUnchanged(attemptedProxyCommit);
+        _shellLanguageService.SyncLanguage(effectiveSettings.UiLanguage);
+        _syncHostProxyMirror(new HostProxySettingsSnapshot(effectiveSettings.HostProxyMode, effectiveSettings.HostCustomProxyUrl));
+        RunOnUiThread(() =>
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (SelectedHostProxyMode != HostProxyMode.Custom)
+            {
+                HostCustomProxyUrl = effectiveSettings.HostCustomProxyUrl ?? string.Empty;
+            }
+
+            OnPropertyChanged(nameof(IsCustomProxyDirty));
+            OnPropertyChanged(nameof(CanSaveCustomHostProxy));
+        });
+        SettingsPersisted?.Invoke(effectiveSettings);
 
         // Refresh only when no newer user edit is already queued, keeping warm standby status fresh.
         if (_autoSaver.TryRunIfIdle(ClearUserEditedAdminFields))
         {
             await _refreshStateAsync();
+        }
+    }
+
+    private void ClearPendingProxyCommitIfUnchanged(PendingHostProxyCommit? attempted)
+    {
+        if (attempted is null)
+        {
+            return;
+        }
+
+        lock (_proxyCommitLock)
+        {
+            if (Equals(_pendingProxyCommit, attempted))
+            {
+                _pendingProxyCommit = null;
+            }
         }
     }
 
@@ -1933,7 +2126,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         _suppressAutoSave = true;
         try
         {
-            ApplyLoadedSettingsToProperties(_loadedSettings);
+            ApplyLoadedSettingsToProperties(_loadedSettings, preserveProxyDraft: false);
         }
         finally
         {
@@ -1943,7 +2136,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         SettingsReverted?.Invoke(_loadedSettings);
     }
 
-    private void ApplyLoadedSettingsToProperties(SandvisorGlobalSettings settings, bool notifyPreferenceListeners = true)
+    private void ApplyLoadedSettingsToProperties(
+        SandvisorGlobalSettings settings,
+        bool notifyPreferenceListeners = true,
+        bool preserveProxyDraft = false)
     {
         ClearUserEditedAdminFields();
 
@@ -1992,6 +2188,15 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         EnableAnimations = settings.EnableAnimations;
         EnableSidebarMica = settings.EnableSidebarMica;
         KeepSandboxWindowsInBackground = settings.KeepSandboxWindowsInBackground;
+        if (!preserveProxyDraft)
+        {
+            SelectedHostProxyMode = settings.HostProxyMode;
+            HostCustomProxyUrl = settings.HostCustomProxyUrl ?? string.Empty;
+            HostProxyErrorMessage = string.Empty;
+        }
+
+        OnPropertyChanged(nameof(IsCustomProxyDirty));
+        OnPropertyChanged(nameof(CanSaveCustomHostProxy));
         EnableBehaviorMonitoring = settings.EnableBehaviorMonitoring;
         EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking;
         SelectedMaxTelemetryStorage = FindNearestStorageQuotaOption(TelemetryStorageQuotaOptions, settings.MaxTelemetryStorageMb);
@@ -2049,13 +2254,20 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
-    private SandvisorGlobalSettings BuildSettingsSnapshot()
+    private SandvisorGlobalSettings BuildSettingsSnapshot(PendingHostProxyCommit? pendingProxyCommit = null)
     {
         HashSet<string> editedFields;
         lock (_adminFieldsSync)
         {
             editedFields = new HashSet<string>(_userEditedAdminFields, StringComparer.Ordinal);
         }
+
+        HostProxyMode effectiveProxyMode = pendingProxyCommit is not null
+            ? pendingProxyCommit.Mode
+            : _loadedSettings.HostProxyMode;
+        string? effectiveCustomProxyUrl = pendingProxyCommit is { UpdateCustomProxyUrl: true }
+            ? pendingProxyCommit.CustomProxyUrl
+            : _loadedSettings.HostCustomProxyUrl;
 
         string dataRoot = editedFields.Contains(nameof(SandvisorGlobalSettings.DataRootPath))
             ? (string.IsNullOrWhiteSpace(DataRootPath)
@@ -2143,6 +2355,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             EnableSidebarMica = EnableSidebarMica,
             KeepSandboxWindowsInBackground = KeepSandboxWindowsInBackground,
             HomeFileDeliveryMode = _homeFileDeliveryMode,
+            HostProxyMode = effectiveProxyMode,
+            HostCustomProxyUrl = effectiveCustomProxyUrl,
         };
     }
 
@@ -2190,7 +2404,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             && string.Equals(NormalizeOptionalId(left.HomeSelectedSandboxId), NormalizeOptionalId(right.HomeSelectedSandboxId), StringComparison.OrdinalIgnoreCase)
             && left.EnableSidebarMica == right.EnableSidebarMica
             && left.KeepSandboxWindowsInBackground == right.KeepSandboxWindowsInBackground
-            && left.HomeFileDeliveryMode == right.HomeFileDeliveryMode;
+            && left.HomeFileDeliveryMode == right.HomeFileDeliveryMode
+            && left.HostProxyMode == right.HostProxyMode
+            && HostProxyPolicy.AreSameProxyUrl(left.HostCustomProxyUrl, right.HostCustomProxyUrl)
+            && left.AllowPrivateLanHostProxy == right.AllowPrivateLanHostProxy;
     }
 
     private static void RunOnUiThread(Action action)

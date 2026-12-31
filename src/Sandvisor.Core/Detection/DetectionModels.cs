@@ -363,8 +363,7 @@ public sealed record TestModelConnectionRequest(
     string? BaseUrl = null,
     string? ModelId = null,
     string? ApiKey = null,
-    bool AllowPrivateLanGateway = false,
-    string? ProxyUrlOverride = null);
+    bool AllowPrivateLanGateway = false);
 
 public sealed record TestModelConnectionResponse(
     bool Success,
@@ -377,6 +376,7 @@ public sealed record UserAiPreferences(
     string? ActiveDecisionModelProfileId = null,
     string? ActiveAnalysisModelProfileId = null,
     bool StrictRedaction = false,
+    // Legacy persisted vault fields retained strictly for one-time migration into state.json host proxy settings.
     string? ModelProxyUrl = null,
     bool AllowPrivateLanProxy = false)
 {
@@ -384,21 +384,18 @@ public sealed record UserAiPreferences(
         new(
             ActiveDecisionModelProfileId,
             ActiveAnalysisModelProfileId,
-            StrictRedaction,
-            ModelProxyUrl);
+            StrictRedaction);
 }
 
 public sealed record UserAiPreferencesDto(
     string? ActiveDecisionModelProfileId,
     string? ActiveAnalysisModelProfileId,
-    bool StrictRedaction,
-    string? ModelProxyUrl);
+    bool StrictRedaction);
 
 public sealed record SaveUserAiPreferencesRequest(
     string? ActiveDecisionModelProfileId,
     string? ActiveAnalysisModelProfileId,
-    bool StrictRedaction = false,
-    string? ModelProxyUrl = null);
+    bool StrictRedaction = false);
 
 public sealed record ModelCredentialVaultDocument(
     int SchemaVersion,

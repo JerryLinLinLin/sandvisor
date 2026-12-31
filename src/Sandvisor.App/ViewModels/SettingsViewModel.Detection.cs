@@ -62,7 +62,7 @@ public sealed partial class AiModelOptionItem : ObservableObject
 public sealed partial class SettingsViewModel
 {
     private readonly List<ModelProfileSummaryDto> _loadedModelProfiles = [];
-    private UserAiPreferencesDto _loadedAiPreferences = new(null, null, StrictRedaction: false, ModelProxyUrl: null);
+    private UserAiPreferencesDto _loadedAiPreferences = new(null, null, StrictRedaction: false);
     private bool _hasLoadedRulePacksSummary;
     private bool _hasLoadedDetectionModels;
     private int _enabledRulePackCount;
@@ -453,8 +453,7 @@ public sealed partial class SettingsViewModel
             var request = new SaveUserAiPreferencesRequest(
                 ActiveDecisionModelProfileId: decisionProfileId,
                 ActiveAnalysisModelProfileId: analysisProfileId,
-                StrictRedaction: _loadedAiPreferences.StrictRedaction,
-                ModelProxyUrl: _loadedAiPreferences.ModelProxyUrl);
+                StrictRedaction: _loadedAiPreferences.StrictRedaction);
 
             IpcResponse response = await _backend.SaveUserAiPreferencesAsync(request);
             if (_disposed)
@@ -482,8 +481,7 @@ public sealed partial class SettingsViewModel
                 ?? new UserAiPreferencesDto(
                     decisionProfileId,
                     analysisProfileId,
-                    _loadedAiPreferences.StrictRedaction,
-                    _loadedAiPreferences.ModelProxyUrl);
+                    _loadedAiPreferences.StrictRedaction);
 
             _loadedAiPreferences = updated;
             RunOnUiThread(() => DetectionAiPreferencesChanged?.Invoke(_loadedAiPreferences, _loadedModelProfiles));

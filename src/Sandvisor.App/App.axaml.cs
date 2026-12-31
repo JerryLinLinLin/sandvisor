@@ -14,6 +14,7 @@ using Sandvisor.App.Views;
 using Sandvisor.Core.Diagnostics;
 using Sandvisor.Core.Localization;
 using Sandvisor.Core.Models;
+using Sandvisor.Core.Networking;
 
 namespace Sandvisor.App;
 
@@ -275,7 +276,8 @@ public sealed partial class App : Application, IDisposable
                     notificationService,
                     updateService: updateService,
                     ownsUpdateService: ownsUpdateService,
-                    shellLanguageService: new ShellLanguagePreferenceService());
+                    shellLanguageService: new ShellLanguagePreferenceService(),
+                    syncHostProxyMirror: HostProxyLocalStore.WriteCurrent);
                 _mainViewModel = mainViewModel;
                 CurrentMainViewModel = mainViewModel;
                 mainViewModel.RequestRestoreWindow += OnRequestRestoreWindow;
@@ -594,7 +596,8 @@ public sealed partial class App : Application, IDisposable
                 notificationService,
                 updateService: updateService,
                 ownsUpdateService: ownsUpdateService,
-                shellLanguageService: new ShellLanguagePreferenceService());
+                shellLanguageService: new ShellLanguagePreferenceService(),
+                syncHostProxyMirror: HostProxyLocalStore.WriteCurrent);
             _mainViewModel = mainViewModel;
             CurrentMainViewModel = mainViewModel;
             mainViewModel.RequestRestoreWindow += OnRequestRestoreWindow;

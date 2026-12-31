@@ -49,6 +49,8 @@ internal static class SettingsCommand
         "sidebar-mica",
         "keep-windows-in-background",
         "home-file-delivery",
+        "host-proxy-mode",
+        "host-custom-proxy-url",
         "context-menu-installed",
     ];
 
@@ -87,6 +89,7 @@ internal static class SettingsCommand
         IpcResponse status = await ResourceResolver.FetchStatusAsync(ctx.Ipc, "settings get", cancellationToken)
             .ConfigureAwait(false);
         SandvisorGlobalSettings settings = status.State?.Settings ?? new SandvisorGlobalSettings(SandvisorConstants.DefaultDataRoot);
+        ctx.Env.WriteHostProxySettings(new HostProxySettingsSnapshot(settings.HostProxyMode, settings.HostCustomProxyUrl));
 
         List<CliSettingEntryDto> allEntries = BuildEntries(settings);
         List<CliSettingEntryDto> selected;
@@ -196,6 +199,7 @@ internal static class SettingsCommand
         }
 
         SandvisorGlobalSettings effective = response.State?.Settings ?? updated;
+        ctx.Env.WriteHostProxySettings(new HostProxySettingsSnapshot(effective.HostProxyMode, effective.HostCustomProxyUrl));
         string effectiveValue = BuildEntries(effective)
             .Find(e => string.Equals(e.Key, key, StringComparison.OrdinalIgnoreCase))?.Value ?? rawValue;
 
@@ -545,6 +549,69 @@ internal static class SettingsCommand
                 return current with { HomeFileDeliveryMode = mode };
             }
 
+            case "host-proxy-mode":
+            {
+                scope = "user";
+                string normalized = rawValue.Trim().ToLowerInvariant();
+                HostProxyMode mode = normalized switch
+                {
+                    "system" => HostProxyMode.System,
+                    "custom" => HostProxyMode.Custom,
+                    "direct" or "off" => HostProxyMode.Direct,
+                    _ => throw CliException.Usage(
+                        $"Invalid 'host-proxy-mode' value '{rawValue}'. Valid values: system, custom, direct.",
+                        command: "settings set"),
+                };
+
+                if (mode == HostProxyMode.Custom && string.IsNullOrWhiteSpace(current.HostCustomProxyUrl))
+                {
+                    throw CliException.PreconditionFailed(
+                        "ProxyUrlRequired",
+                        "Cannot switch 'host-proxy-mode' to 'custom' before configuring a proxy URL.",
+                        hint: "Set a proxy URL first with: sandvisor settings set host-custom-proxy-url http://127.0.0.1:7890",
+                        command: "settings set");
+                }
+
+                return current with { HostProxyMode = mode };
+            }
+
+            case "host-custom-proxy-url":
+            {
+                scope = "user";
+                if (IsClearToken(rawValue))
+                {
+                    HostProxyMode nextMode = current.HostProxyMode == HostProxyMode.Custom
+                        ? HostProxyMode.System
+                        : current.HostProxyMode;
+                    return current with
+                    {
+                        HostProxyMode = nextMode,
+                        HostCustomProxyUrl = null,
+                        AllowPrivateLanHostProxy = false,
+                    };
+                }
+
+                if (!HostProxyPolicy.TryNormalizeAndValidateCustomProxyUrl(
+                    rawValue,
+                    allowPrivateLanProxy: true,
+                    out Uri? parsedProxy,
+                    out _,
+                    out string? proxyError)
+                    || parsedProxy is null)
+                {
+                    throw CliException.Usage(
+                        proxyError ?? $"Invalid 'host-custom-proxy-url' value '{rawValue}'.",
+                        hint: "Use an unauthenticated http, https, or socks5 proxy URL such as http://127.0.0.1:7890 or socks5://127.0.0.1:10808.",
+                        command: "settings set");
+                }
+
+                return current with
+                {
+                    HostProxyMode = HostProxyMode.Custom,
+                    HostCustomProxyUrl = HostProxyPolicy.NormalizeForStorage(parsedProxy),
+                };
+            }
+
             default:
                 throw UnknownSettingKey(key, "settings set");
         }
@@ -588,6 +655,8 @@ internal static class SettingsCommand
         new("sidebar-mica", s.EnableSidebarMica ? "true" : "false", "user", true),
         new("keep-windows-in-background", s.KeepSandboxWindowsInBackground ? "true" : "false", "user", true),
         new("home-file-delivery", DesktopAppActivator.FormatDeliveryModeCliValue(s.HomeFileDeliveryMode), "user", true),
+        new("host-proxy-mode", s.HostProxyMode.ToString().ToLowerInvariant(), "user", true),
+        new("host-custom-proxy-url", s.HostCustomProxyUrl ?? "", "user", true),
         new("context-menu-installed", s.ModernContextMenuInstalled ? "true" : "false", "readonly", false),
     ];
 

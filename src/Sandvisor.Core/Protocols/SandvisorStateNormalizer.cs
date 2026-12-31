@@ -447,6 +447,37 @@ public static class SandvisorStateNormalizer
             return false;
         }
 
+        if (!Enum.IsDefined(settings.HostProxyMode))
+        {
+            errorMessage = $"Unsupported host proxy mode '{settings.HostProxyMode}'.";
+            return false;
+        }
+
+        string? normalizedHostCustomProxyUrl = null;
+        if (!string.IsNullOrWhiteSpace(settings.HostCustomProxyUrl))
+        {
+            // Validate syntax, scheme, port, no credentials, and hard-forbidden IPs here while
+            // deferring private-LAN privilege enforcement (ElevationRequired) to SandboxOrchestrator.
+            if (!HostProxyPolicy.TryNormalizeAndValidateCustomProxyUrl(
+                settings.HostCustomProxyUrl,
+                allowPrivateLanProxy: true,
+                out Uri? parsedProxy,
+                out _,
+                out string? proxyError)
+                || parsedProxy is null)
+            {
+                errorMessage = proxyError ?? "Invalid host custom proxy URL.";
+                return false;
+            }
+
+            normalizedHostCustomProxyUrl = HostProxyPolicy.NormalizeForStorage(parsedProxy);
+        }
+        else if (settings.HostProxyMode == HostProxyMode.Custom)
+        {
+            errorMessage = "Custom proxy URL is required when host proxy mode is set to Custom.";
+            return false;
+        }
+
         sanitized = settings with
         {
             UiTheme = uiTheme,
@@ -469,6 +500,8 @@ public static class SandvisorStateNormalizer
                 ? FileDeliveryMode.Auto
                 : settings.HomeFileDeliveryMode,
             EnableApiHooking = settings.EnableBehaviorMonitoring && settings.EnableApiHooking,
+            HostCustomProxyUrl = normalizedHostCustomProxyUrl,
+            AllowPrivateLanHostProxy = normalizedHostCustomProxyUrl is not null && settings.AllowPrivateLanHostProxy,
         };
         return true;
     }
@@ -478,6 +511,18 @@ public static class SandvisorStateNormalizer
         string fallbackDataRootPath)
     {
         SandvisorGlobalSettings normalizedSettings = NormalizeSettings(loaded.Settings, fallbackDataRootPath);
+        // Machine-wide Settings must never hold per-user proxy preferences.
+        if (normalizedSettings.HostProxyMode != HostProxyMode.System
+            || normalizedSettings.HostCustomProxyUrl is not null
+            || normalizedSettings.AllowPrivateLanHostProxy)
+        {
+            normalizedSettings = normalizedSettings with
+            {
+                HostProxyMode = HostProxyMode.System,
+                HostCustomProxyUrl = null,
+                AllowPrivateLanHostProxy = false,
+            };
+        }
         IReadOnlyList<BaseImageRecord> normalizedBaseImages = NormalizeBaseImages(loaded.BaseImages);
         IReadOnlyList<SoftwareTemplateRecord> normalizedTemplates = NormalizeTemplates(loaded.Templates);
         IReadOnlyList<SandboxProfile> normalizedSandboxes = NormalizeSandboxes(loaded.Sandboxes, normalizedSettings);
@@ -587,6 +632,13 @@ public static class SandvisorStateNormalizer
         NetworkProfileConfig? resolvedTemplateCustomNetwork = settings.TemplateCustomNetworkProfile is null
             ? null
             : NetworkProfilePolicyValidator.SanitizeNetworkProfileForLoad(settings.TemplateCustomNetworkProfile);
+        NormalizeHostProxySettings(
+            settings.HostProxyMode,
+            settings.HostCustomProxyUrl,
+            settings.AllowPrivateLanHostProxy,
+            out HostProxyMode resolvedHostProxyMode,
+            out string? resolvedHostCustomProxyUrl,
+            out bool resolvedAllowPrivateLanHostProxy);
 
         if (ReferenceEquals(resolvedDataRoot, settings.DataRootPath)
             && string.Equals(resolvedAccent, settings.DefaultBorderAccentHex, StringComparison.Ordinal)
@@ -609,7 +661,10 @@ public static class SandvisorStateNormalizer
             && string.Equals(resolvedHomeSelectedSandboxId, settings.HomeSelectedSandboxId, StringComparison.Ordinal)
             && resolvedHomeFileDeliveryMode == settings.HomeFileDeliveryMode
             && ReferenceEquals(resolvedDefaultCustomNetwork, settings.DefaultCustomNetworkProfile)
-            && ReferenceEquals(resolvedTemplateCustomNetwork, settings.TemplateCustomNetworkProfile))
+            && ReferenceEquals(resolvedTemplateCustomNetwork, settings.TemplateCustomNetworkProfile)
+            && resolvedHostProxyMode == settings.HostProxyMode
+            && string.Equals(resolvedHostCustomProxyUrl, settings.HostCustomProxyUrl, StringComparison.Ordinal)
+            && resolvedAllowPrivateLanHostProxy == settings.AllowPrivateLanHostProxy)
         {
             return settings;
         }
@@ -638,6 +693,9 @@ public static class SandvisorStateNormalizer
             HomeFileDeliveryMode = resolvedHomeFileDeliveryMode,
             DefaultCustomNetworkProfile = resolvedDefaultCustomNetwork,
             TemplateCustomNetworkProfile = resolvedTemplateCustomNetwork,
+            HostProxyMode = resolvedHostProxyMode,
+            HostCustomProxyUrl = resolvedHostCustomProxyUrl,
+            AllowPrivateLanHostProxy = resolvedAllowPrivateLanHostProxy,
         };
     }
 
@@ -747,6 +805,15 @@ public static class SandvisorStateNormalizer
                 : null,
             KeepSandboxWindowsInBackground: incoming.KeepSandboxWindowsInBackground != machineBase.KeepSandboxWindowsInBackground
                 ? incoming.KeepSandboxWindowsInBackground
+                : null,
+            HostProxyMode: incoming.HostProxyMode != HostProxyMode.System
+                ? incoming.HostProxyMode
+                : null,
+            HostCustomProxyUrl: string.IsNullOrWhiteSpace(incoming.HostCustomProxyUrl)
+                ? null
+                : incoming.HostCustomProxyUrl.Trim(),
+            AllowPrivateLanHostProxy: !string.IsNullOrWhiteSpace(incoming.HostCustomProxyUrl) && incoming.AllowPrivateLanHostProxy
+                ? true
                 : null);
     }
 
@@ -932,6 +999,21 @@ public static class SandvisorStateNormalizer
             ? FileDeliveryMode.Auto
             : ov.HomeFileDeliveryMode;
 
+        NormalizeHostProxySettings(
+            ov.HostProxyMode ?? HostProxyMode.System,
+            ov.HostCustomProxyUrl,
+            ov.AllowPrivateLanHostProxy == true,
+            out HostProxyMode normalizedProxyMode,
+            out string? normalizedProxyUrl,
+            out bool normalizedAllowPrivateLan);
+
+        HostProxyMode? overrideProxyMode = normalizedProxyMode != HostProxyMode.System
+            ? normalizedProxyMode
+            : null;
+        bool? overrideAllowPrivateLan = normalizedProxyUrl is not null && normalizedAllowPrivateLan
+            ? true
+            : null;
+
         if (string.Equals(defaultTemplateId, ov.DefaultTemplateId, StringComparison.Ordinal)
             && clearDefaultTemplateId == ov.ClearDefaultTemplateId
             && string.Equals(borderAccentHex, ov.DefaultBorderAccentHex, StringComparison.Ordinal)
@@ -947,7 +1029,10 @@ public static class SandvisorStateNormalizer
             && string.Equals(toastPosition, ov.ToastPosition, StringComparison.Ordinal)
             && string.Equals(homeTargetMode, ov.HomeTargetMode, StringComparison.Ordinal)
             && string.Equals(homeSelectedSandboxId, ov.HomeSelectedSandboxId, StringComparison.Ordinal)
-            && homeFileDelivery == ov.HomeFileDeliveryMode)
+            && homeFileDelivery == ov.HomeFileDeliveryMode
+            && overrideProxyMode == ov.HostProxyMode
+            && string.Equals(normalizedProxyUrl, ov.HostCustomProxyUrl, StringComparison.Ordinal)
+            && overrideAllowPrivateLan == ov.AllowPrivateLanHostProxy)
         {
             return ov;
         }
@@ -970,7 +1055,41 @@ public static class SandvisorStateNormalizer
             HomeTargetMode = homeTargetMode,
             HomeSelectedSandboxId = homeSelectedSandboxId,
             HomeFileDeliveryMode = homeFileDelivery,
+            HostProxyMode = overrideProxyMode,
+            HostCustomProxyUrl = normalizedProxyUrl,
+            AllowPrivateLanHostProxy = overrideAllowPrivateLan,
         };
+    }
+
+    internal static void NormalizeHostProxySettings(
+        HostProxyMode rawMode,
+        string? rawCustomProxyUrl,
+        bool rawAllowPrivateLan,
+        out HostProxyMode normalizedMode,
+        out string? normalizedCustomProxyUrl,
+        out bool normalizedAllowPrivateLan)
+    {
+        normalizedMode = Enum.IsDefined(rawMode) ? rawMode : HostProxyMode.System;
+        normalizedCustomProxyUrl = null;
+
+        if (!string.IsNullOrWhiteSpace(rawCustomProxyUrl)
+            && HostProxyPolicy.TryNormalizeAndValidateCustomProxyUrl(
+                rawCustomProxyUrl,
+                allowPrivateLanProxy: true,
+                out Uri? parsed,
+                out _,
+                out _)
+            && parsed is not null)
+        {
+            normalizedCustomProxyUrl = HostProxyPolicy.NormalizeForStorage(parsed);
+        }
+
+        if (normalizedMode == HostProxyMode.Custom && normalizedCustomProxyUrl is null)
+        {
+            normalizedMode = HostProxyMode.System;
+        }
+
+        normalizedAllowPrivateLan = normalizedCustomProxyUrl is not null && rawAllowPrivateLan;
     }
 
     private static bool AreNetworkProfilesEquivalent(NetworkProfileConfig? left, NetworkProfileConfig? right)

@@ -265,7 +265,7 @@
                   Background="{DynamicResource LineBrush}"
                   Margin="8,8,8,4" />
 
-          <!-- Collapsed-by-Default Network & Privacy Disclosure (Per-SID Proxy & Strict Redaction) -->
+          <!-- Collapsed-by-Default Privacy Disclosure (Per-SID Strict Redaction) -->
           <StackPanel Spacing="8" Margin="4,0">
             <Button x:Name="AiModelsNetworkPrivacyToggleButton"
                     Classes="AiModelDiscloseBtn"
@@ -298,55 +298,21 @@
                     Background="{DynamicResource SubtleBgBrush}"
                     BorderBrush="{DynamicResource LineBrush}"
                     BorderThickness="1">
-              <StackPanel Spacing="12">
-                <!-- Per-SID Model Proxy URL -->
-                <StackPanel Spacing="5">
-                  <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding AiModelsProxyUrlLabel, Source={x:Static loc:Loc.Instance}}"
-                               FontSize="12"
-                               Foreground="{DynamicResource InkSecondaryBrush}"
-                               VerticalAlignment="Center" />
-                    <controls:InfoTip Tip="{Binding AiModelsProxyUrlTip, Source={x:Static loc:Loc.Instance}}" />
-                  </StackPanel>
-                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-                    <TextBox x:Name="AiModelsProxyUrlTextBox"
-                             Grid.Column="0"
-                             Classes="Field"
-                             FontFamily="{StaticResource MonoFontFamily}"
-                             PlaceholderText="{Binding AiModelsProxyUrlPlaceholder, Source={x:Static loc:Loc.Instance}}"
-                             Text="{Binding ProxyUrl}"
-                             KeyDown="OnProxyUrlKeyDown" />
-                    <Button x:Name="AiModelsProxySaveButton"
-                            Grid.Column="1"
-                            Classes="BtnSecondary Compact"
-                            Height="29"
-                            IsEnabled="{Binding CanSaveProxy}"
-                            Command="{Binding SaveProxyUrlCommand}"
-                            Content="{Binding AiModelsProxySaveButton, Source={x:Static loc:Loc.Instance}}" />
-                  </Grid>
-                  <TextBlock IsVisible="{Binding HasProxyError}"
-                             Text="{Binding ProxyErrorMessage}"
-                             FontSize="11.5"
-                             Foreground="{DynamicResource DangerBrush}"
-                             TextWrapping="Wrap" />
+              <!-- Per-SID Strict Redaction Toggle -->
+              <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                  <TextBlock Text="{Binding AiModelsStrictRedactionLabel, Source={x:Static loc:Loc.Instance}}"
+                             FontSize="12.5"
+                             Foreground="{DynamicResource InkBrush}"
+                             VerticalAlignment="Center" />
+                  <controls:InfoTip Tip="{Binding AiModelsStrictRedactionTip, Source={x:Static loc:Loc.Instance}}" />
                 </StackPanel>
-
-                <!-- Per-SID Strict Redaction Toggle -->
-                <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
-                  <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding AiModelsStrictRedactionLabel, Source={x:Static loc:Loc.Instance}}"
-                               FontSize="12.5"
-                               Foreground="{DynamicResource InkBrush}"
-                               VerticalAlignment="Center" />
-                    <controls:InfoTip Tip="{Binding AiModelsStrictRedactionTip, Source={x:Static loc:Loc.Instance}}" />
-                  </StackPanel>
-                  <ToggleButton x:Name="AiModelsStrictRedactionToggle"
-                                Grid.Column="1"
-                                Classes="FlatToggle"
-                                IsEnabled="{Binding !IsSavingPreferences}"
-                                IsChecked="{Binding StrictRedaction}" />
-                </Grid>
-              </StackPanel>
+                <ToggleButton x:Name="AiModelsStrictRedactionToggle"
+                              Grid.Column="1"
+                              Classes="FlatToggle"
+                              IsEnabled="{Binding !IsSavingPreferences}"
+                              IsChecked="{Binding StrictRedaction}" />
+              </Grid>
             </Border>
           </StackPanel>
         </StackPanel>
