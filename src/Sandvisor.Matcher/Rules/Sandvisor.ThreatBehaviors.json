@@ -132,6 +132,18 @@
       "viragt64.sys",
       "winring0x64.sys",
       "zam64.sys"
+    ],
+    "switchedOn": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1"
+    ],
+    "switchedOff": [
+      "0x00000000 (0)",
+      "0x0000000000000000 (0)",
+      "00000000",
+      "0"
     ]
   },
   "rules": [
@@ -853,23 +865,35 @@
       "maliciousContext": "Detects known ransomware file extensions, .bak/.tmp rename evasion, password-encrypted archive deletion, ransom wallpaper changes, and database/backup service termination.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Windows NT\\SystemRestore",
-        "value": [
-          "DisableConfig",
-          "DisableSR"
-        ],
-        "data": [
-          "1",
-          "0x1",
-          "0x00000001",
-          "0x00000001 (1)"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Windows NT\\SystemRestore",
+              "\\Windows NT\\CurrentVersion\\SystemRestore"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableConfig",
+              "DisableSR"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
         ]
       }
     },
     {
       "id": "SV.Ransomware.Rename.WallpaperChange",
-      "title": "Desktop wallpaper redirected to image in Temp, AppData, or Public",
-      "description": "A process modified Control Panel\\Desktop\\Wallpaper pointing to an image dropped under Temp or Public.",
+      "title": "Desktop wallpaper set to an image in a temporary or shared folder",
+      "description": "The desktop wallpaper was set to an image in Temp, ProgramData, or the Public folder.",
       "group": "SV.Ransomware.Rename.Evasion",
       "groupTitle": "Ransomware extension renaming, evasion, and service stopping",
       "severity": "suspicious",
@@ -2119,14 +2143,14 @@
       "radarAxes": [
         {
           "axis": "stealer",
-          "points": 40,
-          "isStrong": false,
+          "points": 50,
+          "isStrong": true,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "stealer.wdigest_plaintext"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 24.0,
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
@@ -2134,13 +2158,22 @@
       "maliciousContext": "Stealers target WDigest plaintext caching, DPAPI master keys, SSH/AWS/Kubernetes keys, cryptocurrency wallets, and Discord/Telegram token stores.",
       "event": "registry.set",
       "where": {
-        "key|endsWith": "\\CurrentControlSet\\Control\\SecurityProviders\\WDigest",
-        "value": "UseLogonCredential",
-        "data": [
-          "1",
-          "0x1",
-          "0x00000001",
-          "0x00000001 (1)"
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": "\\CurrentControlSet\\Control\\SecurityProviders\\WDigest"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "UseLogonCredential"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
         ]
       }
     },
@@ -5831,16 +5864,25 @@
       "maliciousContext": "Detects VBA macro security downgrade, Protected View disabling, remote template fetches, Office Startup/XLL/WLL add-in drops, COM add-in hijacks, and macro executable drops.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Software\\Microsoft\\Office\\",
-        "value": [
-          "AccessVBOM",
-          "VBAWarnings"
-        ],
-        "data": [
-          "1",
-          "0x1",
-          "0x00000001",
-          "0x00000001 (1)"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Software\\Microsoft\\Office\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "AccessVBOM",
+              "VBAWarnings"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
         ]
       }
     },
@@ -5876,17 +5918,26 @@
       "maliciousContext": "Detects VBA macro security downgrade, Protected View disabling, remote template fetches, Office Startup/XLL/WLL add-in drops, COM add-in hijacks, and macro executable drops.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Security\\ProtectedView",
-        "value": [
-          "DisableAttachmentsInPV",
-          "DisableInternetFilesInPV",
-          "DisableUnsafeLocationsInPV"
-        ],
-        "data": [
-          "1",
-          "0x1",
-          "0x00000001",
-          "0x00000001 (1)"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Security\\ProtectedView"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableAttachmentsInPV",
+              "DisableInternetFilesInPV",
+              "DisableUnsafeLocationsInPV"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
         ]
       }
     },
@@ -6074,8 +6125,8 @@
     },
     {
       "id": "SV.Office.Tamper.ComAddinRegistry",
-      "title": "Office COM Add-in or Outlook HomePage persistence registered",
-      "description": "A process registered an Office Addins LoadBehavior or Outlook WebView HomePage URL for persistence.",
+      "title": "Office add-in registered",
+      "description": "An add-in was registered for Excel or Word.",
       "group": "SV.Office.Tamper.Persistence",
       "groupTitle": "Office macro security weakening and add-in persistence",
       "severity": "suspicious",
@@ -6089,17 +6140,17 @@
       "radarAxes": [
         {
           "axis": "backdoor",
-          "points": 35,
+          "points": 20,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.office_com_addin"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 8.0,
       "hardCeiling": 100,
       "isRedline": false,
-      "isLowConfidenceNoise": false,
+      "isLowConfidenceNoise": true,
       "benignContext": "Enterprise IT deploys signed Office add-ins via managed installers rather than disabling VBA warnings or dropping XLL/WLL/Startup files from untrusted processes.",
       "maliciousContext": "Detects VBA macro security downgrade, Protected View disabling, remote template fetches, Office Startup/XLL/WLL add-in drops, COM add-in hijacks, and macro executable drops.",
       "event": "registry.set",
@@ -6109,7 +6160,6 @@
             "field": "key",
             "op": "contains",
             "value": [
-              "\\Outlook\\WebView\\Inbox",
               "\\Software\\Microsoft\\Office\\Excel\\Addins\\",
               "\\Software\\Microsoft\\Office\\Word\\Addins\\"
             ]
@@ -6117,10 +6167,7 @@
           {
             "field": "value",
             "op": "equals",
-            "value": [
-              "LoadBehavior",
-              "URL"
-            ]
+            "value": "LoadBehavior"
           },
           {
             "field": "data",
@@ -6133,12 +6180,7 @@
           {
             "field": "data",
             "op": "equals",
-            "value": [
-              "0",
-              "0x0",
-              "0x00000000",
-              "0x00000000 (0)"
-            ]
+            "list": "switchedOff"
           },
           {
             "field": "process",
@@ -6148,7 +6190,6 @@
               "msiexec.exe",
               "outlook.exe",
               "powerpnt.exe",
-              "setup.exe",
               "winword.exe"
             ]
           }
@@ -6825,8 +6866,8 @@
     },
     {
       "id": "SV.Browser.Session.PolicyHijack",
-      "title": "Browser security policy weakened (SafeBrowsing/DeveloperTools/ExtensionSettings)",
-      "description": "A process disabled Chrome/Edge SafeBrowsingProtectionLevel or altered ExtensionSettings policies.",
+      "title": "Browser protection against dangerous sites switched off by policy",
+      "description": "A policy that turns off Safe Browsing in Chrome or SmartScreen in Edge was written.",
       "group": "SV.Browser.Abuse.Session",
       "groupTitle": "Browser profile theft, spoofing, and policy hijacking",
       "severity": "suspicious",
@@ -6855,21 +6896,29 @@
       "maliciousContext": "Detects copying browser databases to Temp, masquerading executables with browser names outside Program Files, browser process access, and homepage/policy hijacking.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Policies\\Google\\Chrome",
-          "\\Policies\\Microsoft\\Edge"
-        ],
-        "value": [
-          "ExtensionSettings",
-          "SafeBrowsingEnabled",
-          "SafeBrowsingProtectionLevel",
-          "SmartScreenEnabled"
-        ],
-        "data": [
-          "0",
-          "0x0",
-          "0x00000000",
-          "0x00000000 (0)"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Policies\\Google\\Chrome",
+              "\\Policies\\Microsoft\\Edge"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "SafeBrowsingEnabled",
+              "SafeBrowsingProtectionLevel",
+              "SmartScreenEnabled"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
         ]
       }
     },

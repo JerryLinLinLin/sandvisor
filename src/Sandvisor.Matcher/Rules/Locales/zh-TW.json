@@ -217,6 +217,11 @@
       "benignContext": "正常應用不會全域關閉 Windows 防火牆，更不會停用使用者的工作管理員、登錄編輯程式或控制台。",
       "maliciousContext": "關閉防火牆暴露後門連接埠，而停用系統管理工具（常見於勒索或流氓軟體）用於阻止使用者中止惡意程序。"
     },
+    "SV.Defense.Policy.Weakened": {
+      "groupTitle": "保護功能或系統工具被關閉",
+      "benignContext": "共用電腦的系統管理員會鎖定系統工具，使用其他防毒軟體的使用者也會自行關閉 Microsoft Defender。",
+      "maliciousContext": "惡意軟體會關閉 Microsoft Defender 以免被發現，並鎖定工作管理員和登錄編輯程式，使人無法停止它。"
+    },
     "SV.Defense.Masquerade.Program": {
       "groupTitle": "程式偽裝成其他程式",
       "benignContext": "Windows 會把這些程式放在自己的資料夾中。除了測試環境和少數可攜式工具，其他位置很少出現同名複本。",
@@ -541,6 +546,16 @@
       "groupTitle": "可疑程式或隱藏命令被設為每次登入時執行",
       "benignContext": "正常安裝的應用程式會登記 Program Files 或 AppData\\Local\\Programs 中自己的程式，很少從 Temp 啟動、使用 Windows 程式的名稱，或隱藏一條編碼命令。",
       "maliciousContext": "惡意軟體會登記 Temp 中的程式、與 Windows 程式同名的複本，或一條隱藏的編碼命令，如此每次重新啟動後都會再次執行。"
+    },
+    "SV.Chain.Persist.ServiceCode": {
+      "groupTitle": "Windows 服務被設為執行暫存資料夾或使用者資料夾中的程式碼",
+      "benignContext": "安裝程式會把服務程式放在 Program Files、System32 或 ProgramData 下自己的資料夾中。只執行一次的支援工具可能從 Temp 登記一個服務，用完後再刪除。",
+      "maliciousContext": "惡意軟體會登記一個服務，從使用者資料夾或透過命令列啟動自己的程式，如此每次重新啟動後都能以完整的系統權限執行。"
+    },
+    "SV.Chain.Persist.StartRedirect": {
+      "groupTitle": "程式或 Windows 元件的啟動被重新導向",
+      "benignContext": "開發人員會為自己的程式附加偵錯工具，有些編輯器會取代記事本。它們指向已安裝的程式，而不是暫存資料夾或命令列殼層。",
+      "maliciousContext": "惡意軟體會取代另一個程式，或取代其他程式要載入的元件，讓自己的程式碼代為執行。同樣的設定也能讓安全程式無法啟動。"
     },
     "SV.Chain.Persist.AdminAccount": {
       "groupTitle": "新帳戶擁有系統管理員或遠端桌面存取權",
@@ -978,20 +993,20 @@
       "description": "sc.exe 使用 config 與 binPath= 修改既有服務的執行路徑，常用於服務劫持。"
     },
     "SV.Persist.Service.UserPathImagePath": {
-      "title": "服務 ImagePath 指向使用者可寫目錄或命令列直譯器",
-      "description": "程序將 Services\\*\\ImagePath 設定為 Temp、AppData、Public、cmd.exe 或 PowerShell 路徑。"
+      "title": "服務啟動使用者資料夾中的程式或命令列殼層",
+      "description": "某個服務被設為啟動使用者資料夾、Temp 或 ProgramData 中的程式，或啟動命令列殼層。"
     },
     "SV.Persist.Service.KernelDriverType": {
-      "title": "登錄核心驅動類型服務路徑（.sys）",
-      "description": "程序在 Services 登錄檔中寫入指向使用者目錄或暫存目錄 .sys 檔案的驅動服務設定。"
+      "title": "從使用者資料夾登記驅動程式",
+      "description": "某個驅動程式從使用者資料夾、Temp 或 ProgramData 登記，而不是從 Windows 驅動程式資料夾。"
     },
     "SV.Persist.Service.FailureCommand": {
       "title": "設定服務失敗復原命令（FailureCommand）持久化",
       "description": "程序設定服務的 FailureCommand 或 sc failure command=，借服務異常退出時自動觸發命令。"
     },
     "SV.Persist.Service.ServiceDllHijack": {
-      "title": "修改 Svchost ServiceDll 參數指向非系統目錄",
-      "description": "程序將 Services\\*\\Parameters\\ServiceDll 指向非 System32 路徑，用於借 svchost 載入惡意 DLL。"
+      "title": "服務程式庫設在 System32 之外",
+      "description": "某個共用的 Windows 服務被設為載入並非直接位於 System32 資料夾中的程式庫。"
     },
     "SV.Persist.Service.EtwSuspiciousCreate": {
       "title": "核心 ETW 擷取可疑 Windows 服務安裝事件",
@@ -1074,8 +1089,8 @@
       "description": "程序修改 CryptSIPDllVerifyIndirectData 登錄設定，可能用於劫持或偽造程式碼簽章校驗。"
     },
     "SV.Persist.DllHijack.ComInprocHkcu": {
-      "title": "HKCU COM 元件劫持指向使用者可寫目錄",
-      "description": "程序在 HKCU\\Software\\Classes\\CLSID 中寫入指向 Temp、AppData 或 Public 的 InprocServer32/LocalServer32。"
+      "title": "為單一使用者登記了位於使用者資料夾的元件",
+      "description": "為目前使用者登記了供程式載入的元件，其檔案位於使用者資料夾，或該元件被另一個元件取代。僅為單一使用者安裝的應用程式也會這樣做。"
     },
     "SV.Persist.DllHijack.SilentProcessExit": {
       "title": "設定 SilentProcessExit 程序退出監控持久化",
@@ -1378,8 +1393,8 @@
       "description": "程序執行 Set-MpPreference 關閉即時監控/雲端保護或呼叫 MpCmdRun 清除特徵碼庫。"
     },
     "SV.Defense.Defender.RegistryDisable": {
-      "title": "透過登錄檔停用 Windows Defender 或寫入排除項",
-      "description": "程序修改 Windows Defender 登錄機碼以關閉反間諜/即時監控或直接新增排除目錄。"
+      "title": "在登錄檔中變更了 Microsoft Defender 設定",
+      "description": "程序寫入了排除項目，或寫入了決定 Microsoft Defender 是否保護電腦的設定。"
     },
     "SV.Defense.Defender.SmartScreenDisable": {
       "title": "透過登錄檔停用 Windows SmartScreen 篩選工具",
@@ -1446,8 +1461,12 @@
       "description": "程序啟用 DisableCMD、NoControlPanel 或 NoDesktop 原則限制使用者排查與復原操作。"
     },
     "SV.Defense.Lockout.PairedToolsRestrict": {
-      "title": "1 分鐘內連續停用多項系統管理工具",
-      "description": "同一程序在 60 秒內連續啟用至少 2 項系統工具停用原則，高度符合勒索或鎖定型惡意軟體特徵。"
+      "title": "一分鐘內鎖定了多個系統工具",
+      "description": "程序在一分鐘內鎖定了工作管理員、登錄編輯程式和命令提示字元中的至少兩個。"
+    },
+    "SV.Defense.Defender.ProtectionOff": {
+      "title": "透過登錄檔關閉 Microsoft Defender 保護",
+      "description": "用於關閉 Microsoft Defender 或其某項即時保護的設定已被啟用。"
     },
     "SV.Defense.Masquerade.WindowsName": {
       "title": "程式使用 Windows 程式的名稱，但從其他資料夾執行",
@@ -1570,8 +1589,8 @@
       "description": "程序將 SystemRestore\\DisableSR 或 DisableConfig 設為 1 以阻斷系統還原點復原。"
     },
     "SV.Ransomware.Rename.WallpaperChange": {
-      "title": "將桌面桌布修改為暫存或公共目錄圖片",
-      "description": "程序竄改 Desktop\\Wallpaper 指向 Temp/Public 目錄圖片，常見於勒索軟體展示勒索提示桌面。"
+      "title": "桌面桌布設為暫存或共用資料夾中的圖片",
+      "description": "桌面桌布被設為 Temp、ProgramData 或公用資料夾中的圖片。"
     },
     "SV.Ransomware.Rename.StopBackupDbService": {
       "title": "停止、停用或刪除資料庫、備份或陰影相關服務",
@@ -1982,8 +2001,8 @@
       "description": "程序在 Downloads、Temp 或 AppData 寫入原生可執行 Office 外掛 .xll/.wll（常被惡意郵件投遞）。"
     },
     "SV.Office.Tamper.ComAddinRegistry": {
-      "title": "登錄 Office COM 增益集或 Outlook 首頁指令碼持久化",
-      "description": "程序寫入 Office Addins LoadBehavior 或 Outlook WebView URL 登錄項實現持久化。"
+      "title": "登記了 Office 增益集",
+      "description": "為 Excel 或 Word 登記了一個增益集。"
     },
     "SV.Office.Tamper.MacroDropExecutable": {
       "title": "辦公軟體向磁碟寫入可執行檔或指令碼酬載",
@@ -2026,8 +2045,8 @@
       "description": "chrome.exe、msedge.exe 或 firefox.exe 從 Temp、AppData\\Roaming 或 Public 等異常目錄啟動。"
     },
     "SV.Browser.Session.PolicyHijack": {
-      "title": "削弱瀏覽器安全原則（關閉 SafeBrowsing 或竄改擴充原則）",
-      "description": "程序透過登錄檔關閉 Chrome/Edge 安全瀏覽保護或竄改 ExtensionSettings 原則。"
+      "title": "透過原則關閉瀏覽器對危險網站的防護",
+      "description": "寫入了關閉 Chrome 安全瀏覽或 Edge SmartScreen 的原則。"
     },
     "SV.Browser.Session.BrowserKillBeforeTheft": {
       "title": "透過 taskkill 強行結束瀏覽器程序以解除資料庫檔案鎖定",
@@ -2774,6 +2793,34 @@
     "SV.Chain.Persist.RunKeyHiddenCommand": {
       "title": "Run 登錄機碼啟動隱藏的編碼命令或網頁指令碼",
       "description": "某個 Run 或 RunOnce 登錄值被設為帶有編碼命令的隱藏視窗，或透過 mshta 執行內嵌指令碼或網頁位址。"
+    },
+    "SV.Chain.Persist.ServiceTempProgram": {
+      "title": "服務啟動命令列殼層，或暫存資料夾、個人資料夾中的程式",
+      "description": "某個服務被設為啟動命令列殼層，或啟動位於 Temp、AppData、公用資料夾或直接位於 ProgramData 下的程式。"
+    },
+    "SV.Chain.Persist.ServiceUserLibrary": {
+      "title": "共用的 Windows 服務從使用者資料夾載入程式庫",
+      "description": "某個共用的 Windows 服務被設為從所有使用者都能寫入的資料夾載入程式庫，或使用了會離開所示資料夾的路徑。"
+    },
+    "SV.Chain.Persist.DebuggerRedirect": {
+      "title": "程式啟動或結束時執行命令列殼層或暫存資料夾中的程式",
+      "description": "另一個程式的偵錯工具或結束監視程式被設為命令列殼層、Windows 主控處理程序或暫存資料夾中的程式。"
+    },
+    "SV.Chain.Persist.WindowsToolRedirect": {
+      "title": "登入畫面工具或 Microsoft Defender 的啟動被重新導向",
+      "description": "另一個程式被設為代替登入畫面的協助工具或 Microsoft Defender 的某個部分啟動。"
+    },
+    "SV.Chain.Persist.LibraryRedirect": {
+      "title": "其他程式被設為載入暫存資料夾中的程式碼或指令碼",
+      "description": "其他程式會載入的某個元件被設為暫存資料夾中的程式庫、指令碼或命令列殼層。"
+    },
+    "SV.Chain.Persist.ScriptedLibrary": {
+      "title": "指令碼或命令列登記了使用者資料夾中的元件",
+      "description": "指令碼或命令列（而不是安裝程式）登記了供其他程式載入的元件，其檔案位於使用者資料夾。"
+    },
+    "SV.Chain.Persist.OutlookFolderPage": {
+      "title": "Outlook 資料夾被設為顯示網頁",
+      "description": "某個 Outlook 資料夾被設為開啟一個網頁。每次開啟該資料夾時，網頁中的程式碼都可能執行。"
     },
     "SV.Chain.Persist.AdminAccountCreated": {
       "title": "同一程式建立帳戶並授予系統管理員或遠端桌面存取權",

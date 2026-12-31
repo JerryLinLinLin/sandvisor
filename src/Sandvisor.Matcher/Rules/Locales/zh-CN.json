@@ -217,6 +217,11 @@
       "benignContext": "正常应用不会全局关闭 Windows 防火墙，更不会禁用用户的任务管理器、注册表编辑器或控制面板。",
       "maliciousContext": "关闭防火墙暴露后门端口，而禁用系统管理工具（常见于勒索或流氓软件）用于阻止用户中止恶意进程。"
     },
+    "SV.Defense.Policy.Weakened": {
+      "groupTitle": "保护功能或系统工具被关闭",
+      "benignContext": "共用电脑的管理员会锁定系统工具，使用其他杀毒软件的用户也会自行关闭 Microsoft Defender。",
+      "maliciousContext": "恶意软件会关闭 Microsoft Defender 以免被发现，并锁定任务管理器和注册表编辑器，使人无法停止它。"
+    },
     "SV.Defense.Masquerade.Program": {
       "groupTitle": "程序伪装成其他程序",
       "benignContext": "Windows 会把这些程序放在自己的文件夹中。除测试环境和少数便携工具外，其他位置很少出现同名副本。",
@@ -541,6 +546,16 @@
       "groupTitle": "可疑程序或隐藏命令被设为每次登录时运行",
       "benignContext": "正常安装的应用会登记 Program Files 或 AppData\\Local\\Programs 中自己的程序，很少从 Temp 启动、使用 Windows 程序的名称，或隐藏一条编码命令。",
       "maliciousContext": "恶意软件会登记 Temp 中的程序、与 Windows 程序同名的副本，或一条隐藏的编码命令，这样每次重启后都会再次运行。"
+    },
+    "SV.Chain.Persist.ServiceCode": {
+      "groupTitle": "Windows 服务被设为运行临时文件夹或用户文件夹中的代码",
+      "benignContext": "安装程序会把服务程序放在 Program Files、System32 或 ProgramData 下自己的文件夹中。只运行一次的支持工具可能从 Temp 登记一个服务，用完后再删除。",
+      "maliciousContext": "恶意软件会登记一个服务，从用户文件夹或通过命令行启动自己的程序，这样每次重启后都能以完整的系统权限运行。"
+    },
+    "SV.Chain.Persist.StartRedirect": {
+      "groupTitle": "程序或 Windows 组件的启动被重定向",
+      "benignContext": "开发人员会为自己的程序附加调试器，有些编辑器会替换记事本。它们指向已安装的程序，而不是临时文件夹或命令行外壳。",
+      "maliciousContext": "恶意软件会取代另一个程序，或取代其他程序要加载的组件，让自己的代码代为运行。同样的设置也能让安全程序无法启动。"
     },
     "SV.Chain.Persist.AdminAccount": {
       "groupTitle": "新账户拥有管理员或远程桌面访问权限",
@@ -978,20 +993,20 @@
       "description": "sc.exe 使用 config 与 binPath= 修改既有服务的执行路径，常用于服务劫持。"
     },
     "SV.Persist.Service.UserPathImagePath": {
-      "title": "服务 ImagePath 指向用户可写目录或命令行解释器",
-      "description": "进程将 Services\\*\\ImagePath 设置为 Temp、AppData、Public、cmd.exe 或 PowerShell 路径。"
+      "title": "服务启动用户文件夹中的程序或命令行外壳",
+      "description": "某个服务被设为启动用户文件夹、Temp 或 ProgramData 中的程序，或启动命令行外壳。"
     },
     "SV.Persist.Service.KernelDriverType": {
-      "title": "注册内核驱动类型服务路径（.sys）",
-      "description": "进程在 Services 注册表中写入指向用户目录或临时目录 .sys 文件的驱动服务配置。"
+      "title": "从用户文件夹登记驱动程序",
+      "description": "某个驱动程序从用户文件夹、Temp 或 ProgramData 登记，而不是从 Windows 驱动程序文件夹。"
     },
     "SV.Persist.Service.FailureCommand": {
       "title": "配置服务失败恢复命令（FailureCommand）持久化",
       "description": "进程设置服务的 FailureCommand 或 sc failure command=，借服务异常退出时自动触发命令。"
     },
     "SV.Persist.Service.ServiceDllHijack": {
-      "title": "修改 Svchost ServiceDll 参数指向非系统目录",
-      "description": "进程将 Services\\*\\Parameters\\ServiceDll 指向非 System32 路径，用于借 svchost 加载恶意 DLL。"
+      "title": "服务库文件设在 System32 之外",
+      "description": "某个共享的 Windows 服务被设为加载并非直接位于 System32 文件夹中的库文件。"
     },
     "SV.Persist.Service.EtwSuspiciousCreate": {
       "title": "内核 ETW 捕获可疑 Windows 服务安装事件",
@@ -1074,8 +1089,8 @@
       "description": "进程修改 CryptSIPDllVerifyIndirectData 注册表配置，可能用于劫持或伪造代码签名校验。"
     },
     "SV.Persist.DllHijack.ComInprocHkcu": {
-      "title": "HKCU COM 组件劫持指向用户可写目录",
-      "description": "进程在 HKCU\\Software\\Classes\\CLSID 中写入指向 Temp、AppData 或 Public 的 InprocServer32/LocalServer32。"
+      "title": "为单个用户登记了位于用户文件夹的组件",
+      "description": "为当前用户登记了供程序加载的组件，其文件位于用户文件夹，或该组件被另一个组件替换。仅为单个用户安装的应用也会这样做。"
     },
     "SV.Persist.DllHijack.SilentProcessExit": {
       "title": "配置 SilentProcessExit 进程退出监控持久化",
@@ -1378,8 +1393,8 @@
       "description": "进程运行 Set-MpPreference 关闭实时监控/云保护或调用 MpCmdRun 清除特征库。"
     },
     "SV.Defense.Defender.RegistryDisable": {
-      "title": "通过注册表禁用 Windows Defender 或写入排除项",
-      "description": "进程修改 Windows Defender 注册表键以关闭反间谍/实时监控或直接添加排除目录。"
+      "title": "在注册表中更改了 Microsoft Defender 设置",
+      "description": "进程写入了排除项，或写入了决定 Microsoft Defender 是否保护电脑的设置。"
     },
     "SV.Defense.Defender.SmartScreenDisable": {
       "title": "通过注册表禁用 Windows SmartScreen 筛选器",
@@ -1446,8 +1461,12 @@
       "description": "进程启用 DisableCMD、NoControlPanel 或 NoDesktop 策略限制用户排查与恢复操作。"
     },
     "SV.Defense.Lockout.PairedToolsRestrict": {
-      "title": "1 分钟内连续禁用多项系统管理工具",
-      "description": "同一进程在 60 秒内连续启用至少 2 项系统工具禁用策略，高度符合勒索或锁定型恶意软件特征。"
+      "title": "一分钟内锁定了多个系统工具",
+      "description": "进程在一分钟内锁定了任务管理器、注册表编辑器和命令提示符中的至少两个。"
+    },
+    "SV.Defense.Defender.ProtectionOff": {
+      "title": "通过注册表关闭 Microsoft Defender 保护",
+      "description": "用于关闭 Microsoft Defender 或其某项实时保护的设置已被启用。"
     },
     "SV.Defense.Masquerade.WindowsName": {
       "title": "程序使用 Windows 程序的名称，但从其他文件夹运行",
@@ -1570,8 +1589,8 @@
       "description": "进程将 SystemRestore\\DisableSR 或 DisableConfig 设为 1 以阻断系统还原点恢复。"
     },
     "SV.Ransomware.Rename.WallpaperChange": {
-      "title": "将桌面壁纸修改为临时或公共目录图片",
-      "description": "进程篡改 Desktop\\Wallpaper 指向 Temp/Public 目录图片，常见于勒索软件展示勒索提示桌面。"
+      "title": "桌面壁纸设为临时或共享文件夹中的图片",
+      "description": "桌面壁纸被设为 Temp、ProgramData 或公用文件夹中的图片。"
     },
     "SV.Ransomware.Rename.StopBackupDbService": {
       "title": "停止、禁用或删除数据库、备份或卷影相关服务",
@@ -1982,8 +2001,8 @@
       "description": "进程在 Downloads、Temp 或 AppData 写入原生可执行 Office 插件 .xll/.wll（常被恶意邮件投递）。"
     },
     "SV.Office.Tamper.ComAddinRegistry": {
-      "title": "注册 Office COM 加载项或 Outlook 主页脚本持久化",
-      "description": "进程写入 Office Addins LoadBehavior 或 Outlook WebView URL 注册表项实现持久化。"
+      "title": "登记了 Office 加载项",
+      "description": "为 Excel 或 Word 登记了一个加载项。"
     },
     "SV.Office.Tamper.MacroDropExecutable": {
       "title": "办公软件向磁盘写入可执行文件或脚本载荷",
@@ -2026,8 +2045,8 @@
       "description": "chrome.exe、msedge.exe 或 firefox.exe 从 Temp、AppData\\Roaming 或 Public 等异常目录启动。"
     },
     "SV.Browser.Session.PolicyHijack": {
-      "title": "削弱浏览器安全策略（关闭 SafeBrowsing 或篡改扩展策略）",
-      "description": "进程通过注册表关闭 Chrome/Edge 安全浏览保护或篡改 ExtensionSettings 策略。"
+      "title": "通过策略关闭浏览器对危险网站的防护",
+      "description": "写入了关闭 Chrome 安全浏览或 Edge SmartScreen 的策略。"
     },
     "SV.Browser.Session.BrowserKillBeforeTheft": {
       "title": "通过 taskkill 强行结束浏览器进程以解除数据库文件锁",
@@ -2774,6 +2793,34 @@
     "SV.Chain.Persist.RunKeyHiddenCommand": {
       "title": "Run 注册表项启动隐藏的编码命令或网页脚本",
       "description": "某个 Run 或 RunOnce 注册表值被设为带编码命令的隐藏窗口，或通过 mshta 运行内嵌脚本或网页地址。"
+    },
+    "SV.Chain.Persist.ServiceTempProgram": {
+      "title": "服务启动命令行外壳，或临时文件夹、个人文件夹中的程序",
+      "description": "某个服务被设为启动命令行外壳，或启动位于 Temp、AppData、公用文件夹或直接位于 ProgramData 下的程序。"
+    },
+    "SV.Chain.Persist.ServiceUserLibrary": {
+      "title": "共享的 Windows 服务从用户文件夹加载库文件",
+      "description": "某个共享的 Windows 服务被设为从所有用户都能写入的文件夹加载库文件，或使用了会离开所示文件夹的路径。"
+    },
+    "SV.Chain.Persist.DebuggerRedirect": {
+      "title": "程序启动或结束时运行命令行外壳或临时文件夹中的程序",
+      "description": "另一个程序的调试器或退出监视程序被设为命令行外壳、Windows 宿主进程或临时文件夹中的程序。"
+    },
+    "SV.Chain.Persist.WindowsToolRedirect": {
+      "title": "登录屏幕工具或 Microsoft Defender 的启动被重定向",
+      "description": "另一个程序被设为代替登录屏幕的辅助功能工具或 Microsoft Defender 的某个部分启动。"
+    },
+    "SV.Chain.Persist.LibraryRedirect": {
+      "title": "其他程序被设为加载临时文件夹中的代码或脚本",
+      "description": "其他程序会加载的某个组件被设为临时文件夹中的库文件、脚本或命令行外壳。"
+    },
+    "SV.Chain.Persist.ScriptedLibrary": {
+      "title": "脚本或命令行登记了用户文件夹中的组件",
+      "description": "脚本或命令行（而不是安装程序）登记了供其他程序加载的组件，其文件位于用户文件夹。"
+    },
+    "SV.Chain.Persist.OutlookFolderPage": {
+      "title": "Outlook 文件夹被设为显示网页",
+      "description": "某个 Outlook 文件夹被设为打开一个网页。每次打开该文件夹时，网页中的代码都可能运行。"
     },
     "SV.Chain.Persist.AdminAccountCreated": {
       "title": "同一程序创建账户并授予管理员或远程桌面访问权限",

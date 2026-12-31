@@ -178,6 +178,21 @@
       "vbs",
       "wsf",
       "wsh"
+    ],
+    "switchedOn": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1"
+    ],
+    "toolLocked": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1",
+      "0x00000002 (2)",
+      "02000000",
+      "2"
     ]
   },
   "rules": [
@@ -3172,12 +3187,26 @@
         {
           "event": "registry.set",
           "where": {
-            "key|contains": "\\Policies\\System",
-            "value": [
-              "DisableRegistryTools",
-              "DisableTaskMgr"
-            ],
-            "data|contains": "1"
+            "all": [
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\Policies\\System"
+              },
+              {
+                "field": "value",
+                "op": "equals",
+                "value": [
+                  "DisableRegistryTools",
+                  "DisableTaskMgr"
+                ]
+              },
+              {
+                "field": "data",
+                "op": "equals",
+                "list": "toolLocked"
+              }
+            ]
           }
         }
       ],
@@ -5957,6 +5986,491 @@
       }
     },
     {
+      "id": "SV.Chain.Persist.ServiceTempProgram",
+      "title": "Service starts a command shell or a program from a temporary or personal folder",
+      "description": "A service was set to start a command shell, or a program in Temp, in AppData, in the Public folder, or directly in ProgramData.",
+      "group": "SV.Chain.Persist.ServiceCode",
+      "groupTitle": "Windows service set to run code from a temporary or user folder",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1543.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.service_temp_program"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers put service programs in Program Files, System32, or their own folder in ProgramData. A support tool that runs once may register a service from Temp and remove it again.",
+      "maliciousContext": "Malware registers a service that starts its program from a user folder or through a command line, so it runs with full system rights after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ImagePath"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+              "^\\s*\"[^\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+              "^\\s*[^\\s\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+              "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\":]+\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+              "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
+              "^\\s*\"?%comspec%",
+              "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"\\'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)",
+              "(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+              "^\\s*\"[^\"]*(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])",
+              "^\\s*[^\\s\"]*(?:[\\\\/]appdata[\\\\/]|(?:%|env:)(?:local)?appdata[%\\\\/])"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "regex",
+        "value": [
+          "^\\S*\\.sys\"?\\s*$",
+          "^\\s*\"?(?:\\\\\\?\\?\\\\)?[a-z]:[\\\\/]users[\\\\/][^\\\\/\"]+[\\\\/]\\S*\\.sys\"?\\s*$"
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.ServiceUserLibrary",
+      "title": "Shared Windows service loads a library from a user folder",
+      "description": "A shared Windows service was set to load its library from a folder that every user can write to, or through a path that leaves the folder it names.",
+      "group": "SV.Chain.Persist.ServiceCode",
+      "groupTitle": "Windows service set to run code from a temporary or user folder",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1543.003"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.service_user_library"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Installers put service programs in Program Files, System32, or their own folder in ProgramData. A support tool that runs once may register a service from Temp and remove it again.",
+      "maliciousContext": "Malware registers a service that starts its program from a user folder or through a command line, so it runs with full system rights after every restart.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ServiceDll"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+              "[\\\\/]\\.\\.[\\\\/]"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.DebuggerRedirect",
+      "title": "Start or end of a program runs a command shell or a program from a temporary folder",
+      "description": "The debugger or exit monitor of another program was set to a command shell, a Windows host process, or a program in a temporary folder.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.012"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.debugger_redirect"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "Debugger"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Windows NT\\CurrentVersion\\SilentProcessExit\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "MonitorProcess"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+              "^\\s*\"[^\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+              "^\\s*[^\\s\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+              "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\":]+\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+              "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta|regsvr32|rundll32|svchost)(?:\\.exe)?(?:[\"\\s]|$)",
+              "^\\s*\"?%comspec%",
+              "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"\\'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.WindowsToolRedirect",
+      "title": "Start of a sign-in screen tool or of Microsoft Defender redirected",
+      "description": "Another program was set to start in place of an accessibility tool of the sign-in screen or of a part of Microsoft Defender.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.008",
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 55,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.windows_tool_redirect"
+        }
+      ],
+      "baseWeight": 26.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Debugger"
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Windows NT\\CurrentVersion\\Image File Execution Options\\"
+          },
+          {
+            "field": "key",
+            "op": "regex",
+            "value": "\\\\(?:atbroker|displayswitch|magnify|mpcmdrun|mpdefendercoreservice|msmpeng|narrator|nissrv|osk|securityhealthservice|securityhealthsystray|sethc|smartscreen|utilman)\\.exe(?:\\\\|$)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.LibraryRedirect",
+      "title": "Other programs set to load code from a temporary folder or a script",
+      "description": "A component that other programs load was set to a library in a temporary folder, to a script, or to a command shell.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.010",
+        "T1546.015"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.library_redirect"
+        }
+      ],
+      "baseWeight": 22.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "any": [
+          {
+            "all": [
+              {
+                "field": "key",
+                "op": "startsWith",
+                "value": [
+                  "HKCU\\Software\\Classes\\CLSID\\",
+                  "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
+                ]
+              },
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\InprocServer32"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+                  "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\":]+\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+                  "(?:^|[\"\\\\/])scrobj(?:\\.dll)?[\"\\s]*$"
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "key",
+                "op": "startsWith",
+                "value": [
+                  "HKCU\\Software\\Classes\\CLSID\\",
+                  "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
+                ]
+              },
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\LocalServer32"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
+                  "^\\s*\"?%comspec%",
+                  "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"\\'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)"
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              {
+                "field": "key",
+                "op": "endsWith",
+                "value": "\\Windows NT\\CurrentVersion\\Windows"
+              },
+              {
+                "field": "value",
+                "op": "equals",
+                "value": "AppInit_DLLs"
+              },
+              {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+                  "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\":]+\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.ScriptedLibrary",
+      "title": "Script or command line registered a component from a user folder",
+      "description": "A script or a command line, not an installer, registered a component that other programs load, with a file in a user folder.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1546.015"
+      ],
+      "radarAxes": [
+        {
+          "axis": "loader",
+          "points": 35,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "loader.scripted_library"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "startsWith",
+            "value": [
+              "HKCU\\Software\\Classes\\CLSID\\",
+              "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
+            ]
+          },
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\InprocServer32"
+          },
+          {
+            "field": "process",
+            "op": "equals",
+            "value": [
+              "cmd.exe",
+              "cscript.exe",
+              "mshta.exe",
+              "powershell.exe",
+              "pwsh.exe",
+              "reg.exe",
+              "wscript.exe"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])"
+          }
+        ]
+      }
+    },
+    {
+      "id": "SV.Chain.Persist.OutlookFolderPage",
+      "title": "Outlook folder set to show a web page",
+      "description": "An Outlook folder was set to open a web page. Code on that page can run each time the folder is opened.",
+      "group": "SV.Chain.Persist.StartRedirect",
+      "groupTitle": "Start of a program or Windows component redirected",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Persistence",
+      "attackIds": [
+        "T1137.004"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": false,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.outlook_folder_page"
+        }
+      ],
+      "baseWeight": 24.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Developers attach a debugger to their own program, and some editors replace Notepad. They point to an installed program, not to a temporary folder or a command shell.",
+      "maliciousContext": "Malware takes the place of another program, or of a component that other programs load, so its own code runs instead. The same setting can stop a security program from starting.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Outlook\\WebView\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "URL"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
+      }
+    },
+    {
       "id": "SV.Chain.Persist.AdminAccountCreated",
       "title": "One program created an account and gave it administrator or remote desktop access",
       "description": "The same program or script used the net command to create an account and to add an account to Administrators or Remote Desktop Users.",
@@ -6582,15 +7096,38 @@
             {
               "event": "registry.set",
               "where": {
-                "key|contains": "\\CurrentControlSet\\Services\\",
-                "value": "ImagePath",
-                "data|contains": [
-                  "\\AppData\\",
-                  "\\ProgramData\\",
-                  "\\Temp\\",
-                  "\\Users\\Public\\",
-                  "cmd.exe",
-                  "powershell"
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\CurrentControlSet\\Services\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "ImagePath"
+                  },
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "value": [
+                      "(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+                      "^\\s*\"[^\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+                      "^\\s*[^\\s\"]*(?:[\\\\/](?:te?mp|users[\\\\/]public)[\\\\/]|(?:%|env:)(?:te?mp|public)[%\\\\/])",
+                      "(?:[\\\\/](?:programdata|progra~3|appdata[\\\\/](?:local|locallow|roaming))|%(?:(?:local)?appdata|programdata|allusersprofile)%)[\\\\/][^\\\\/\":]+\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+                      "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
+                      "^\\s*\"?%comspec%",
+                      "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"\\'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)"
+                    ]
+                  }
+                ]
+              },
+              "except": {
+                "field": "data",
+                "op": "regex",
+                "value": [
+                  "^\\S*\\.sys\"?\\s*$",
+                  "^\\s*\"?(?:\\\\\\?\\?\\\\)?[a-z]:[\\\\/]users[\\\\/][^\\\\/\"]+[\\\\/]\\S*\\.sys\"?\\s*$"
                 ]
               }
             },
@@ -6669,9 +7206,23 @@
         {
           "event": "registry.set",
           "where": {
-            "key|contains": "\\Policies\\Microsoft\\Windows\\Installer",
-            "value": "AlwaysInstallElevated",
-            "data|contains": "1"
+            "all": [
+              {
+                "field": "key",
+                "op": "contains",
+                "value": "\\Policies\\Microsoft\\Windows\\Installer"
+              },
+              {
+                "field": "value",
+                "op": "equals",
+                "value": "AlwaysInstallElevated"
+              },
+              {
+                "field": "data",
+                "op": "equals",
+                "list": "switchedOn"
+              }
+            ]
           }
         },
         {
@@ -8183,9 +8734,23 @@
             {
               "event": "registry.set",
               "where": {
-                "key|contains": "\\Windows Defender\\Real-Time Protection",
-                "value": "DisableRealtimeMonitoring",
-                "data|contains": "1"
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Windows Defender\\Real-Time Protection"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "DisableRealtimeMonitoring"
+                  },
+                  {
+                    "field": "data",
+                    "op": "equals",
+                    "list": "switchedOn"
+                  }
+                ]
               }
             }
           ]

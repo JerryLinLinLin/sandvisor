@@ -232,10 +232,10 @@ public sealed class DetectionV4IntegrationTests : IDisposable
     [Fact]
     public void MatcherV3SixPacks544Rules4LangI18nCustomStrictnessDynamicHopsLane0AndMigration()
     {
-        // 2a. Structural invariants across all 6 built-in packs (606 rules, zero singletons, all 6 benign axes).
+        // 2a. Structural invariants across all 6 built-in packs (614 rules, zero singletons, all 6 benign axes).
         BuiltInRulePackRegistry.ValidateAll();
         Assert.Equal(6, BuiltInRulePackRegistry.AllDescriptors.Count);
-        Assert.Equal(606, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
+        Assert.Equal(614, BuiltInRulePackRegistry.AllRuleSets.Sum(static r => r.TotalCount));
 
         var allGroupCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var observedBenignAxes = new HashSet<BehaviorAxis>();
@@ -260,7 +260,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             }
         }
 
-        Assert.Equal(115, allGroupCounts.Count);
+        Assert.Equal(118, allGroupCounts.Count);
         Assert.All(allGroupCounts, kv => Assert.True(kv.Value >= 2, $"Singleton group '{kv.Key}' has only {kv.Value} rule."));
         Assert.Contains(BehaviorAxis.Installer, observedBenignAxes);
         Assert.Contains(BehaviorAxis.Updater, observedBenignAxes);
@@ -3207,6 +3207,215 @@ public sealed class DetectionV4IntegrationTests : IDisposable
     }
 
     [Fact]
+    public void SecuritySettingsCountOnlyWhenTheWrittenNumberWeakensThem()
+    {
+        const int Pid = 5460;
+        const string Policies = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\";
+        const string MachinePolicies = @"HKLM\SOFTWARE\Policies\Microsoft\";
+        const string Control = @"HKLM\SYSTEM\CurrentControlSet\Control\";
+        const string Channels = @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\";
+        const string OfficeSecurity = @"HKCU\Software\Microsoft\Office\16.0\Word\Security";
+        const string AppInit = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
+
+        (int Weakens, string Key, string Value, string[] Rules)[] settings =
+        [
+            (0, Control + @"DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", ["SV.Defense.Defender.HvciIntegrityOff"]),
+            (0, Control + @"CI\Config", "VulnerableDriverBlocklistEnable", ["SV.Defense.Defender.DriverBlocklistOff"]),
+            (0, MachinePolicies + @"Windows\System", "EnableSmartScreen", ["SV.Defense.Defender.SmartScreenDisable"]),
+            (0, Channels + "Microsoft-Windows-Sysmon/Operational", "Enabled", ["SV.Defense.Logging.SysmonChannelDisable"]),
+            (0, Control + @"WMI\Autologger\DefenderApiLogger", "Start", ["SV.Defense.Logging.EtwChannelDisable"]),
+            (0, MachinePolicies + @"Windows\PowerShell\ScriptBlockLogging", "EnableScriptBlockLogging", ["SV.Defense.Logging.PowerShellLoggingOff"]),
+            (0, @"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile", "EnableFirewall", ["SV.Defense.Firewall.ProfileRegistryOff"]),
+            (0, @"HKLM\SOFTWARE\Policies\Google\Chrome", "SafeBrowsingProtectionLevel", ["SV.Browser.Session.PolicyHijack"]),
+            (0, AppInit, "RequireSignedAppInit_DLLs", ["SV.Persist.DllHijack.AppInitDlls"]),
+            (1, AppInit, "LoadAppInit_DLLs", ["SV.Persist.DllHijack.AppInitDlls"]),
+            (1, @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore", "DisableSR", ["SV.Ransomware.Rename.SystemRestoreDisable"]),
+            (1, Control + @"SecurityProviders\WDigest", "UseLogonCredential", ["SV.Creds.Secrets.WdigestPlaintext"]),
+            (1, OfficeSecurity, "VBAWarnings", ["SV.Office.Tamper.VbaSecurityOff"]),
+            (1, OfficeSecurity + @"\ProtectedView", "DisableInternetFilesInPV", ["SV.Office.Tamper.ProtectedViewOff"]),
+            (1, Policies + "System", "DisableTaskMgr", ["SV.Defense.Lockout.TaskMgrRestrict", "SV.Defense.Lockout.PairedToolsRestrict", "SV.Chain.Ransomware.NoteAndToolLockout"]),
+            (1, Policies + "System", "DisableRegistryTools", ["SV.Defense.Lockout.RegeditRestrict", "SV.Defense.Lockout.PairedToolsRestrict"]),
+            (1, Policies + "Explorer", "NoControlPanel", ["SV.Defense.Lockout.ShellDesktopRestrict"]),
+            (1, MachinePolicies + @"Windows\Installer", "AlwaysInstallElevated", ["SV.PrivEsc.Uac.AlwaysInstallElevated", "SV.Chain.PrivEsc.AlwaysInstallElevatedMsi"]),
+            (1, MachinePolicies + @"Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", ["SV.Defense.Defender.ProtectionOff", "SV.Chain.Backdoor.DefenderDisableThenC2"]),
+        ];
+
+        // A number arrives as hexadecimal and decimal text, so every one of these contains the digit 0 and most the digit 1.
+        foreach (int number in (int[])[0, 1, 10, 16, 21])
+        {
+            using var session = new GuestSession(_tempRoot);
+            session.Start(Pid, @"C:\Users\u\Downloads\setup.exe", "setup.exe");
+            session.File(Pid, "Created", @"C:\Users\u\Desktop\HOW_TO_RECOVER_YOUR_FILES.txt");
+            foreach ((_, string key, string value, _) in settings)
+            {
+                session.Registry(Pid, key, value, $"0x{number:X8} ({number})");
+            }
+
+            session.Flush();
+            session.Start(Pid + 1, @"C:\Windows\System32\msiexec.exe", "msiexec.exe /i setup.msi", Pid);
+            session.Network(Pid, "203.0.113.9", 443);
+            session.Flush();
+
+            string[] fired = [.. session.RuleIds.Where(id => settings.Any(setting => setting.Rules.Contains(id)))];
+            IEnumerable<string> expected = settings.Where(setting => setting.Weakens == number).SelectMany(static setting => setting.Rules);
+            Assert.True(expected.ToHashSet().SetEquals(fired), $"{number}: {string.Join(", ", fired)}");
+        }
+    }
+
+    [Fact]
+    public void RegistryWritesOfOrdinaryInstallersStaySafe()
+    {
+        const int Pid = 5470;
+        const string Services = @"HKLM\SYSTEM\CurrentControlSet\Services\";
+        const string Classes = @"HKCU\Software\Classes\CLSID\{0C1D2E3F-0000-4000-8000-0000000000";
+        const string Ifeo = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\";
+        const string Policies = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\";
+        const string App = @"C:\Users\u\AppData\Local\Contoso";
+
+        (string Name, (string Key, string Value, string? Data)[] Writes)[] cases =
+        [
+            ("app for one user", [
+                (Classes + @"01}\InprocServer32", "", App + @"\overlay64.dll"),
+                (Classes + @"02}\InprocServer32", "", @"%LOCALAPPDATA%\Contoso\preview64.dll"),
+                (Classes + @"03}\LocalServer32", "", $@"""{App}\contoso.exe"" -ToastActivated"),
+                (@"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "Contoso", $@"""{App}\contoso.exe"" /background"),
+                (@"HKCU\Software\Microsoft\Office\Excel\Addins\Contoso.Addin", "LoadBehavior", "0x00000003 (3)")]),
+            ("file sync client", [.. Enumerable.Range(10, 30).Select(static id =>
+                (Classes + id + @"}\InprocServer32", "", (string?)(App + @"\24.1.2\FileSync64.dll")))]),
+            ("agent in ProgramData", [
+                (Services + "ContosoAgent", "ImagePath", @"""C:\ProgramData\Contoso\Agent\agent.exe"" --service"),
+                (Classes + @"01}\InprocServer32", "", App + @"\overlay64.dll")]),
+            ("services in their usual folders", [
+                (Services + "ContosoSvc", "ImagePath", @"""C:\Program Files\PowerShellHost\svc.exe"" --log C:\Windows\Temp\svc.log"),
+                (Services + "ContosoDrv", "ImagePath", @"\??\C:\Program Files\Contoso\contoso64.sys"),
+                (Services + @"ContosoNet\Parameters", "ServiceDll", @"%SystemRoot%\System32\contosonet.dll"),
+                (Services + @"ContosoWeb\Parameters", "ServiceDll", @"C:\Program Files\Contoso\web.dll")]),
+            ("hardware monitor", [(Services + "hwmon154", "ImagePath", @"\??\C:\Users\u\AppData\Local\Temp\hwmon154_x64.sys")]),
+            ("editor and debugger", [
+                (Ifeo + "notepad.exe", "Debugger", @"""C:\Program Files\Contoso Editor\contoso.exe"" /z"),
+                (Ifeo + "contoso.exe", "Debugger", @"C:\Windows\System32\vsjitdebugger.exe")]),
+            ("wallpaper tool", [(@"HKCU\Control Panel\Desktop", "Wallpaper", @"C:\ProgramData\Contoso\wall.jpg")]),
+            ("public computer", [
+                (Policies + "Explorer", "NoControlPanel", "0x00000001 (1)"),
+                (Policies + "Explorer", "NoDesktop", "0x00000001 (1)"),
+                (Policies + "Explorer", "NoRun", "0x00000001 (1)")]),
+            ("protection turned on", [
+                (@"HKLM\SOFTWARE\Policies\Microsoft\Windows\System", "EnableSmartScreen", "0x00000001 (1)"),
+                (@"HKLM\SOFTWARE\Policies\Microsoft\Windows\System", "ShellSmartScreenLevel", "Warn"),
+                (@"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection", "DisableRealtimeMonitoring", "0x00000000 (0)")]),
+        ];
+        foreach ((string name, (string Key, string Value, string? Data)[] writes) in cases)
+        {
+            using var session = new GuestSession(_tempRoot);
+            session.Start(Pid, @"C:\Users\u\Downloads\setup.exe", "setup.exe");
+            foreach ((string key, string value, string? data) in writes)
+            {
+                session.Registry(Pid, key, value, data);
+            }
+
+            session.Flush();
+            session.Api(Pid, "Service", "StartServiceW", "service=Contoso");
+            session.Flush();
+
+            Assert.True(session.Score >= JuliusScoringEngine.SafeThreshold, $"{name}: score {session.Score}, {string.Join(", ", session.RuleIds)}");
+            Assert.True(session.StrongFindingIds.Count == 0, $"{name}: {string.Join(", ", session.StrongFindingIds)}");
+        }
+    }
+
+    [Fact]
+    public void RegistryWritesThatHandWindowsToAnotherProgramAreHeavyWhoeverSignedTheWriter()
+    {
+        const int Pid = 5480;
+        const string Setup = @"C:\Users\u\Downloads\setup.exe";
+        const string ServiceProgram = "SV.Chain.Persist.ServiceTempProgram";
+        const string ServiceLibrary = "SV.Chain.Persist.ServiceUserLibrary";
+        const string DebuggerRedirect = "SV.Chain.Persist.DebuggerRedirect";
+        const string WindowsToolRedirect = "SV.Chain.Persist.WindowsToolRedirect";
+        const string LibraryRedirect = "SV.Chain.Persist.LibraryRedirect";
+        const string Service = @"HKLM\SYSTEM\CurrentControlSet\Services\Updater";
+        const string TermService = @"HKLM\SYSTEM\CurrentControlSet\Services\TermService\Parameters";
+        const string Class = @"\CLSID\{0C1D2E3F-0000-4000-8000-000000000001}\";
+        const string WindowsNt = @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\";
+        const string Ifeo = WindowsNt + @"Image File Execution Options\";
+        const string InstallerPolicy = @"Software\Policies\Microsoft\Windows\Installer";
+        const string ToolPolicy = @"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\System";
+        const string Temp = @"C:\Users\u\AppData\Local\Temp\";
+        const string On = "0x00000001 (1)";
+
+        (string Rule, (string Key, string Value, string? Data)[] Writes)[] cases =
+        [
+            (ServiceProgram, [(Service, "ImagePath", Temp + "x.exe")]),
+            (ServiceProgram, [(Service, "ImagePath", @"%PUBLIC%\x.tmp -k")]),
+            (ServiceProgram, [(Service, "ImagePath", @"C:\ProgramData\x.exe")]),
+            (ServiceProgram, [(Service, "ImagePath", @"C:\Users\u\AppData\Roaming\Contoso\x.exe")]),
+            (ServiceProgram, [(Service, "ImagePath", @"C:\Windows\System32\conhost.exe cmd.exe /c x")]),
+            (ServiceProgram, [(Service, "ImagePath", @"%COMSPEC% /c echo x > \\.\pipe\y")]),
+            (ServiceProgram, [(Service, "ImagePath", "powershell.exe -nop -w hidden -enc VwByAGkAdABlAC0ASABvAHMAdAA=")]),
+            (ServiceLibrary, [(TermService, "ServiceDll", @"C:\Windows\System32\..\Temp\x.dll")]),
+            (ServiceLibrary, [(TermService, "ServiceDll", @"C:\Users\Public\System32\x.dll")]),
+
+            // Neither needs the value itself: these programs have no reason to start through another one.
+            (WindowsToolRedirect, [(Ifeo + "utilman.exe", "Debugger", null)]),
+            (WindowsToolRedirect, [(Ifeo + "MsMpEng.exe", "Debugger", "ntsd -d")]),
+            (DebuggerRedirect, [(Ifeo + "contoso-agent.exe", "Debugger", "svchost.exe")]),
+            (DebuggerRedirect, [(WindowsNt + @"SilentProcessExit\notepad.exe", "MonitorProcess", Temp + "x.exe")]),
+            (LibraryRedirect, [(@"HKCU\Software\Classes\WOW6432Node" + Class + "InprocServer32", "", Temp + "x.dll")]),
+            (LibraryRedirect, [(@"HKCU\Software\Classes" + Class + "InprocServer32", "", @"C:\Windows\System32\scrobj.dll")]),
+            (LibraryRedirect, [(@"HKCU\Software\Classes" + Class + "LocalServer32", "", "powershell.exe -w hidden -c x")]),
+            (LibraryRedirect, [(WindowsNt + "Windows", "AppInit_DLLs", Temp + "x.dll")]),
+            ("SV.Chain.Persist.OutlookFolderPage", [(@"HKCU\Software\Microsoft\Office\16.0\Outlook\WebView\Calendar", "URL", "https://x.example/a.html")]),
+            ("SV.Creds.Secrets.WdigestPlaintext", [(@"HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest", "UseLogonCredential", On)]),
+            ("SV.PrivEsc.Uac.AlwaysInstallElevated", [(@"HKLM\" + InstallerPolicy, "AlwaysInstallElevated", On), (@"HKCU\" + InstallerPolicy, "AlwaysInstallElevated", On)]),
+            ("SV.Defense.Lockout.PairedToolsRestrict", [(ToolPolicy, "DisableTaskMgr", On), (ToolPolicy, "DisableRegistryTools", "0x00000002 (2)")]),
+            ("SV.Defense.Defender.ProtectionOff", [(@"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender", "DisableAntiSpyware", On)]),
+        ];
+        foreach ((string rule, (string Key, string Value, string? Data)[] writes) in cases)
+        {
+            foreach (bool isSigned in (bool[])[false, true])
+            {
+                using GuestSession session = Run(Setup, writes, isSigned);
+                string label = $"{writes[0].Data ?? writes[0].Key}, signed {isSigned}";
+                Assert.True(session.RuleIds.Contains(rule), $"{label}: {string.Join(", ", session.RuleIds)}");
+                Assert.True(session.Score < JuliusScoringEngine.SafeThreshold, $"{label}: score {session.Score}");
+            }
+        }
+
+        // An installer registers its own components like this. A script or a command line has less reason to.
+        using GuestSession scripted = Run(
+            @"C:\Windows\System32\reg.exe",
+            [(@"HKCU\Software\Classes" + Class + "InprocServer32", "", @"C:\Users\u\AppData\Roaming\Contoso\x.dll")],
+            isSigned: true);
+        Assert.Contains("SV.Chain.Persist.ScriptedLibrary", scripted.RuleIds);
+        Assert.True(scripted.Score < JuliusScoringEngine.SafeThreshold, $"score {scripted.Score}");
+
+        // Starting the service right away makes it worse.
+        using GuestSession started = Run(Setup, [(Service, "ImagePath", Temp + "x.exe")], isSigned: true);
+        started.Api(Pid, "Service", "StartServiceW", "service=Updater");
+        started.Flush();
+        Assert.Contains("SV.Chain.PrivEsc.ServiceBinPathAndStart", started.StrongFindingIds);
+
+        GuestSession Run(string writer, (string Key, string Value, string? Data)[] writes, bool isSigned)
+        {
+            ProcessTrustTable? trust = null;
+            if (isSigned)
+            {
+                trust = new ProcessTrustTable();
+                RecordVendorSignature(trust, Pid, writer);
+            }
+
+            var session = new GuestSession(_tempRoot, trust);
+            session.Start(Pid, writer, Path.GetFileName(writer));
+            foreach ((string key, string value, string? data) in writes)
+            {
+                session.Registry(Pid, key, value, data);
+            }
+
+            session.Flush();
+            return session;
+        }
+    }
+
+    [Fact]
     public void ScriptInStartupFolderIsOneFindingHoweverItGetsThere()
     {
         const int Pid = 5450;
@@ -4105,7 +4314,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             var session = new GuestSession(_tempRoot);
             session.Start(Pid, @"C:\Users\user\Downloads\setup.exe", "setup.exe");
             session.File(Pid, "Created", $@"C:\Users\user\Desktop\{fileName}");
-            session.Registry(Pid, PolicyKey, "DisableTaskMgr", "1");
+            session.Registry(Pid, PolicyKey, "DisableTaskMgr", "0x00000001 (1)");
             session.Flush();
             return session;
         }
@@ -4296,7 +4505,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
             _files.Add(new TelemetryFileEvent(
                 ++_sequence, Next(), action, path, NameOf(pid), pid, SizeBytes: 4_096, OldPath: oldPath, ProcessStartKey: KeyOf(pid)));
 
-        public void Registry(int pid, string key, string valueName, string data) =>
+        public void Registry(int pid, string key, string valueName, string? data) =>
             _registry.Add(new TelemetryRegistryEvent(
                 ++_sequence, Next(), "SetValue", key, valueName, data, NameOf(pid), pid, ProcessStartKey: KeyOf(pid)));
 
@@ -5193,7 +5402,7 @@ public sealed class DetectionV4IntegrationTests : IDisposable
                     RuleRole: JuliusScoringEngine.DescriptorRuleRole,
                     IsSignedCleanActor: true)),
         ];
-        Assert.Equal(14, descriptors.Count);
+        Assert.Equal(15, descriptors.Count);
 
         var benignAnswer = new JuliusModelAnswer(0.9, 0.1, 0.0, 0.0, new Dictionary<string, double>(), new Dictionary<string, double>());
         List<string> plain = Run([]);

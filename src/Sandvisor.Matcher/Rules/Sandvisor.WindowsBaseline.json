@@ -48,6 +48,27 @@
       "powershell.exe",
       "pwsh.exe",
       "wscript.exe"
+    ],
+    "switchedOn": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1"
+    ],
+    "switchedOff": [
+      "0x00000000 (0)",
+      "0x0000000000000000 (0)",
+      "00000000",
+      "0"
+    ],
+    "toolLocked": [
+      "0x00000001 (1)",
+      "0x0000000000000001 (1)",
+      "01000000",
+      "1",
+      "0x00000002 (2)",
+      "02000000",
+      "2"
     ]
   },
   "rules": [
@@ -852,8 +873,8 @@
     },
     {
       "id": "SV.Persist.Service.UserPathImagePath",
-      "title": "Service ImagePath set to user-writable folder or command shell",
-      "description": "A process wrote a Services\\*\\ImagePath value pointing to Temp, AppData, Public, cmd.exe, or PowerShell.",
+      "title": "Service starts a program from a user folder or a command shell",
+      "description": "A service was set to start a program in a user folder, Temp, or ProgramData, or to start a command shell.",
       "group": "SV.Persist.Service.Suspicious",
       "groupTitle": "Suspicious Windows service creation or modification",
       "severity": "suspicious",
@@ -867,14 +888,14 @@
       "radarAxes": [
         {
           "axis": "backdoor",
-          "points": 35,
+          "points": 25,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "backdoor.service_user_path"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 10.0,
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
@@ -882,23 +903,45 @@
       "maliciousContext": "Adversaries create or reconfigure services pointing to Temp/AppData, command shells, ServiceDll hijacks, failure recovery commands, or unsigned drivers.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\CurrentControlSet\\Services\\",
-        "value": "ImagePath",
-        "data|contains": [
-          "\\AppData\\",
-          "\\ProgramData\\",
-          "\\Temp\\",
-          "\\Users\\Public\\",
-          "cmd.exe",
-          "mshta",
-          "powershell"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ImagePath"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": [
+              "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])(?:[^\":]|:[^\\\\/])*\\.(?:exe|scr|com|pif|dll|bat|cmd|ps1|vb[se]|jse?|ws[fh]|hta)(?:[\"\\'\\s,;]|$)",
+              "^\\s*\"[^\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+              "^\\s*[^\\s\"]*(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])",
+              "^\\s*(?:\"[^\"]*[\\\\/]|[^\\s\"]*[\\\\/]|\"|[a-z]:[\\\\/]program files[\\\\/]powershell[\\\\/]\\d+[\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\s]|$)",
+              "^\\s*\"?%comspec%",
+              "^\\s*\"?(?:(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/][^\\s\"]*|[^\\s\"\\\\/]+)\"?\\s(?:.*[\\s\"\\'\\\\/])?(?:cmd|powershell|pwsh|[cw]script|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)",
+              "[\\s\"\\'\\\\/](?:cmd|powershell|pwsh|mshta)(?:\\.exe)?(?:[\"\\'\\s,]|$)"
+            ]
+          }
+        ]
+      },
+      "except": {
+        "field": "data",
+        "op": "regex",
+        "value": [
+          "^\\S*\\.sys\"?\\s*$",
+          "^\\s*\"?(?:\\\\\\?\\?\\\\)?[a-z]:[\\\\/]users[\\\\/][^\\\\/\"]+[\\\\/]\\S*\\.sys\"?\\s*$"
         ]
       }
     },
     {
       "id": "SV.Persist.Service.KernelDriverType",
-      "title": "Kernel driver service Type or ImagePath registered",
-      "description": "A process registered a kernel-mode driver service pointing to a .sys binary outside standard signed flows.",
+      "title": "Driver registered from a user folder",
+      "description": "A driver was registered from a user folder, Temp, or ProgramData instead of the Windows driver folder.",
       "group": "SV.Persist.Service.Suspicious",
       "groupTitle": "Suspicious Windows service creation or modification",
       "severity": "suspicious",
@@ -928,14 +971,22 @@
       "maliciousContext": "Adversaries create or reconfigure services pointing to Temp/AppData, command shells, ServiceDll hijacks, failure recovery commands, or unsigned drivers.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\CurrentControlSet\\Services\\",
-        "value": "ImagePath",
-        "data|endsWith": ".sys",
-        "data|contains": [
-          "\\AppData\\",
-          "\\ProgramData\\",
-          "\\Temp\\",
-          "\\Users\\"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ImagePath"
+          },
+          {
+            "field": "data",
+            "op": "regex",
+            "value": "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])[^\"]*\\.sys\"?\\s*$"
+          }
         ]
       }
     },
@@ -977,8 +1028,8 @@
     },
     {
       "id": "SV.Persist.Service.ServiceDllHijack",
-      "title": "Svchost ServiceDll parameter set to non-System32 path",
-      "description": "A process wrote a Services\\*\\Parameters\\ServiceDll value outside System32, enabling svchost DLL persistence.",
+      "title": "Service library set outside System32",
+      "description": "A shared Windows service was set to load a library that is not directly in the System32 folder.",
       "group": "SV.Persist.Service.Suspicious",
       "groupTitle": "Suspicious Windows service creation or modification",
       "severity": "suspicious",
@@ -1008,14 +1059,27 @@
       "maliciousContext": "Adversaries create or reconfigure services pointing to Temp/AppData, command shells, ServiceDll hijacks, failure recovery commands, or unsigned drivers.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\CurrentControlSet\\Services\\",
-        "value": "ServiceDll"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\CurrentControlSet\\Services\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "ServiceDll"
+          },
+          {
+            "field": "data",
+            "op": "notEmpty"
+          }
+        ]
       },
       "except": {
-        "data|contains": [
-          "\\System32\\",
-          "%SystemRoot%\\System32\\"
-        ]
+        "field": "data",
+        "op": "regex",
+        "value": "^\\s*\"?(?:%(?:systemroot|windir)%|[a-z]:[\\\\/]windows)[\\\\/]system32[\\\\/][^\\\\/\"]+\"?\\s*$"
       }
     },
     {
@@ -1737,10 +1801,7 @@
                   {
                     "field": "data",
                     "op": "equals",
-                    "value": [
-                      "0x00000001 (1)",
-                      "1"
-                    ]
+                    "list": "switchedOn"
                   }
                 ]
               },
@@ -1754,10 +1815,7 @@
                   {
                     "field": "data",
                     "op": "equals",
-                    "value": [
-                      "0x00000000 (0)",
-                      "0"
-                    ]
+                    "list": "switchedOff"
                   }
                 ]
               }
@@ -1984,8 +2042,8 @@
     },
     {
       "id": "SV.Persist.DllHijack.ComInprocHkcu",
-      "title": "HKCU COM InprocServer32 or LocalServer32 hijacked to user folder",
-      "description": "A process registered an HKCU\\Software\\Classes\\CLSID COM server pointing to Temp, AppData, or Public.",
+      "title": "Component registered for one user from a user folder",
+      "description": "A component that programs load was registered for the current user with a file in a user folder, or was replaced by another component. Apps installed for one user do this too.",
       "group": "SV.Persist.DllHijack.Registry",
       "groupTitle": "Registry-based DLL injection and execution hijack",
       "severity": "suspicious",
@@ -1999,7 +2057,7 @@
       "radarAxes": [
         {
           "axis": "loader",
-          "points": 35,
+          "points": 10,
           "isStrong": false,
           "isPrimary": true,
           "isBenign": false,
@@ -2007,17 +2065,17 @@
         },
         {
           "axis": "backdoor",
-          "points": 30,
+          "points": 8,
           "isStrong": false,
           "isPrimary": false,
           "isBenign": false,
           "featureId": "backdoor.com_hijack"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 5.0,
       "hardCeiling": 100,
       "isRedline": false,
-      "isLowConfidenceNoise": false,
+      "isLowConfidenceNoise": true,
       "benignContext": "Debuggers and compatibility shims occasionally configure IFEO or AppVerifier during software troubleshooting.",
       "maliciousContext": "Writing AppInit_DLLs, KnownDLLs, IFEO Debugger, SilentProcessExit, BITS NotifyCmdLine, SIP providers, or HKCU COM InprocServer32 hijacks execution flow.",
       "event": "registry.set",
@@ -2026,25 +2084,43 @@
           {
             "field": "key",
             "op": "startsWith",
-            "value": "HKCU\\Software\\Classes\\CLSID\\"
-          },
-          {
-            "field": "key",
-            "op": "contains",
             "value": [
-              "\\InprocServer32",
-              "\\LocalServer32",
-              "\\TreatAs"
+              "HKCU\\Software\\Classes\\CLSID\\",
+              "HKCU\\Software\\Classes\\WOW6432Node\\CLSID\\"
             ]
           },
           {
-            "field": "data",
-            "op": "contains",
-            "value": [
-              "\\AppData\\",
-              "\\ProgramData\\",
-              "\\Temp\\",
-              "\\Users\\Public\\"
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": [
+                      "\\InprocServer32",
+                      "\\LocalServer32"
+                    ]
+                  },
+                  {
+                    "field": "data",
+                    "op": "regex",
+                    "value": "(?:[\\\\/](?:users|programdata|progra~3|te?mp)[\\\\/]|(?:%|env:)(?:te?mp|public|(?:local)?appdata|programdata|allusersprofile|userprofile)[%\\\\/])"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\TreatAs"
+                  },
+                  {
+                    "field": "data",
+                    "op": "notEmpty"
+                  }
+                ]
+              }
             ]
           }
         ]
@@ -2121,10 +2197,7 @@
                   {
                     "field": "data",
                     "op": "equals",
-                    "value": [
-                      "0x00000001 (1)",
-                      "1"
-                    ]
+                    "list": "switchedOn"
                   }
                 ]
               }
@@ -2343,14 +2416,14 @@
       "radarAxes": [
         {
           "axis": "loader",
-          "points": 35,
-          "isStrong": false,
+          "points": 50,
+          "isStrong": true,
           "isPrimary": true,
           "isBenign": false,
           "featureId": "loader.always_install_elevated"
         }
       ],
-      "baseWeight": 14.0,
+      "baseWeight": 24.0,
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
@@ -2358,9 +2431,23 @@
       "maliciousContext": "Classic Windows UAC bypass primitives targeting auto-elevating system binaries or elevated MSI installation policies.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Policies\\Microsoft\\Windows\\Installer",
-        "value": "AlwaysInstallElevated",
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Policies\\Microsoft\\Windows\\Installer"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "AlwaysInstallElevated"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
+        ]
       }
     },
     {
@@ -5788,8 +5875,8 @@
     },
     {
       "id": "SV.Defense.Defender.RegistryDisable",
-      "title": "Windows Defender disabled or excluded via registry write",
-      "description": "A process wrote DisableAntiSpyware, DisableRealtimeMonitoring, or Defender Exclusions directly in the registry.",
+      "title": "Microsoft Defender settings changed in the registry",
+      "description": "A process wrote an exclusion, or a setting that decides whether Microsoft Defender protects the computer.",
       "group": "SV.Defense.Defender.Tamper",
       "groupTitle": "Windows Defender, SmartScreen, and HVCI tampering",
       "severity": "suspicious",
@@ -5830,7 +5917,7 @@
           {
             "field": "key",
             "op": "contains",
-            "value": "\\Microsoft\\Windows Defender\\"
+            "value": "\\Microsoft\\Windows Defender"
           },
           {
             "any": [
@@ -5908,17 +5995,21 @@
             "op": "equals",
             "value": [
               "EnableSmartScreen",
-              "ShellSmartScreenLevel",
               "SmartScreenEnabled"
             ]
           },
           {
-            "field": "data",
-            "op": "contains",
-            "value": [
-              "0",
-              "Off",
-              "Warn"
+            "any": [
+              {
+                "field": "data",
+                "op": "equals",
+                "list": "switchedOff"
+              },
+              {
+                "field": "data",
+                "op": "equals",
+                "value": "Off"
+              }
             ]
           }
         ]
@@ -5964,9 +6055,23 @@
       "maliciousContext": "Adding Defender exclusions, disabling real-time monitoring, turning off SmartScreen, HVCI, or the Vulnerable Driver Blocklist directly impairs host defenses.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
-        "value": "Enabled",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Enabled"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6009,9 +6114,23 @@
       "maliciousContext": "Adding Defender exclusions, disabling real-time monitoring, turning off SmartScreen, HVCI, or the Vulnerable Driver Blocklist directly impairs host defenses.",
       "event": "registry.set",
       "where": {
-        "key|endsWith": "\\CurrentControlSet\\Control\\CI\\Config",
-        "value": "VulnerableDriverBlocklistEnable",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "endsWith",
+            "value": "\\CurrentControlSet\\Control\\CI\\Config"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "VulnerableDriverBlocklistEnable"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6229,9 +6348,23 @@
       "maliciousContext": "Clearing event logs via wevtutil, deleting .evtx files, disabling Sysmon/ETW channels, turning off PowerShell logging, or clearing audit policies blinds incident response.",
       "event": "registry.set",
       "where": {
-        "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational",
-        "value": "Enabled",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "equals",
+            "value": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Sysmon/Operational"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "Enabled"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6322,19 +6455,46 @@
       "maliciousContext": "Clearing event logs via wevtutil, deleting .evtx files, disabling Sysmon/ETW channels, turning off PowerShell logging, or clearing audit policies blinds incident response.",
       "event": "registry.set",
       "where": {
-        "any": [
+        "all": [
           {
-            "key|equals": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin",
-            "value": "Enabled",
-            "data|contains": "0"
+            "any": [
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "equals",
+                    "value": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels\\Microsoft-Windows-Kernel-EventTracing/Admin"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": "Enabled"
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {
+                    "field": "key",
+                    "op": "contains",
+                    "value": "\\Control\\WMI\\Autologger\\"
+                  },
+                  {
+                    "field": "value",
+                    "op": "equals",
+                    "value": [
+                      "Enabled",
+                      "Start"
+                    ]
+                  }
+                ]
+              }
+            ]
           },
           {
-            "key|contains": "\\Control\\WMI\\Autologger\\",
-            "value": [
-              "Enabled",
-              "Start"
-            ],
-            "data|contains": "0"
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
           }
         ]
       }
@@ -6379,12 +6539,26 @@
       "maliciousContext": "Clearing event logs via wevtutil, deleting .evtx files, disabling Sysmon/ETW channels, turning off PowerShell logging, or clearing audit policies blinds incident response.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Policies\\Microsoft\\Windows\\PowerShell\\",
-        "value": [
-          "EnableModuleLogging",
-          "EnableScriptBlockLogging"
-        ],
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Policies\\Microsoft\\Windows\\PowerShell\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "EnableModuleLogging",
+              "EnableScriptBlockLogging"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6517,9 +6691,23 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\FirewallPolicy\\",
-        "value": "EnableFirewall",
-        "data|contains": "0"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\FirewallPolicy\\"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "EnableFirewall"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOff"
+          }
+        ]
       }
     },
     {
@@ -6554,9 +6742,23 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-        "value": "DisableTaskMgr",
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "DisableTaskMgr"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       }
     },
     {
@@ -6591,9 +6793,23 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-        "value": "DisableRegistryTools",
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": "DisableRegistryTools"
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       }
     },
     {
@@ -6628,25 +6844,39 @@
       "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Policies\\Microsoft\\Windows\\System",
-          "\\Policies\\Explorer"
-        ],
-        "value": [
-          "DisableCMD",
-          "NoControlPanel",
-          "NoDesktop",
-          "NoRun"
-        ],
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Policies\\Microsoft\\Windows\\System",
+              "\\Policies\\Explorer"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableCMD",
+              "NoControlPanel",
+              "NoDesktop",
+              "NoRun"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       }
     },
     {
       "id": "SV.Defense.Lockout.PairedToolsRestrict",
-      "title": "Multiple system administration tools disabled within one minute",
-      "description": "A single process enabled at least two distinct operator lockout policies (TaskMgr, Regedit, CMD, ControlPanel) within sixty seconds.",
-      "group": "SV.Defense.Firewall.Lockout",
-      "groupTitle": "Firewall disabling and operator tool lockout",
+      "title": "Several system tools locked within one minute",
+      "description": "A process locked at least two of Task Manager, Registry Editor, and Command Prompt within one minute.",
+      "group": "SV.Defense.Policy.Weakened",
+      "groupTitle": "Protection or system tools switched off",
       "severity": "suspicious",
       "enabled": true,
       "role": "observation",
@@ -6658,38 +6888,108 @@
       "radarAxes": [
         {
           "axis": "ransomware",
-          "points": 30,
-          "isStrong": false,
-          "isPrimary": false,
+          "points": 40,
+          "isStrong": true,
+          "isPrimary": true,
           "isBenign": false,
           "featureId": "ransomware.operator_lockout"
         }
       ],
-      "baseWeight": 13.0,
+      "baseWeight": 16.0,
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": false,
-      "benignContext": "Network diagnostic tools rarely disable Windows Firewall globally, and normal software never locks users out of Task Manager or Registry Editor.",
-      "maliciousContext": "Disabling Windows Firewall profiles exposes backdoor listeners, while disabling Task Manager, Regedit, or Control Panel impedes incident containment.",
+      "benignContext": "Administrators of shared computers lock system tools, and people who use another antivirus program turn Microsoft Defender off themselves.",
+      "maliciousContext": "Malware turns off Microsoft Defender so that it is not found, and locks Task Manager and Registry Editor so that it cannot be stopped.",
       "event": "registry.set",
       "where": {
-        "key|contains": [
-          "\\Policies\\Explorer",
-          "\\Policies\\Microsoft\\Windows\\System",
-          "\\Policies\\System"
-        ],
-        "value": [
-          "DisableCMD",
-          "DisableRegistryTools",
-          "DisableTaskMgr",
-          "NoControlPanel",
-          "NoDesktop"
-        ],
-        "data|contains": "1"
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": [
+              "\\Policies\\Microsoft\\Windows\\System",
+              "\\Policies\\System"
+            ]
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableCMD",
+              "DisableRegistryTools",
+              "DisableTaskMgr"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "toolLocked"
+          }
+        ]
       },
       "count": 2,
       "withinSeconds": 60,
       "distinctBy": "value"
+    },
+    {
+      "id": "SV.Defense.Defender.ProtectionOff",
+      "title": "Microsoft Defender protection switched off in the registry",
+      "description": "A setting that turns off Microsoft Defender or one of its live protections was switched on.",
+      "group": "SV.Defense.Policy.Weakened",
+      "groupTitle": "Protection or system tools switched off",
+      "severity": "suspicious",
+      "enabled": true,
+      "role": "observation",
+      "trust": "guest_reported",
+      "primaryTactic": "Defense Evasion",
+      "attackIds": [
+        "T1562.001"
+      ],
+      "radarAxes": [
+        {
+          "axis": "backdoor",
+          "points": 45,
+          "isStrong": true,
+          "isPrimary": true,
+          "isBenign": false,
+          "featureId": "backdoor.defender_protection_off"
+        }
+      ],
+      "baseWeight": 16.0,
+      "hardCeiling": 100,
+      "isRedline": false,
+      "isLowConfidenceNoise": false,
+      "benignContext": "Administrators of shared computers lock system tools, and people who use another antivirus program turn Microsoft Defender off themselves.",
+      "maliciousContext": "Malware turns off Microsoft Defender so that it is not found, and locks Task Manager and Registry Editor so that it cannot be stopped.",
+      "event": "registry.set",
+      "where": {
+        "all": [
+          {
+            "field": "key",
+            "op": "contains",
+            "value": "\\Microsoft\\Windows Defender"
+          },
+          {
+            "field": "value",
+            "op": "equals",
+            "value": [
+              "DisableAntiSpyware",
+              "DisableAntiVirus",
+              "DisableBehaviorMonitoring",
+              "DisableIOAVProtection",
+              "DisableOnAccessProtection",
+              "DisableRealtimeMonitoring",
+              "DisableScanOnRealtimeEnable"
+            ]
+          },
+          {
+            "field": "data",
+            "op": "equals",
+            "list": "switchedOn"
+          }
+        ]
+      }
     },
     {
       "id": "SV.Defense.Masquerade.WindowsName",

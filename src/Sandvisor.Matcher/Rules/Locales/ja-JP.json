@@ -217,6 +217,11 @@
       "benignContext": "通常アプリがファイアウォール全体停止やタスクマネージャー・レジストリエディター無効化を行うことはありません。",
       "maliciousContext": "バックドア通信許可のためのファイアウォール無効化や、対処妨害のための管理ツール無効化を検出します。"
     },
+    "SV.Defense.Policy.Weakened": {
+      "groupTitle": "保護機能やシステムツールの無効化",
+      "benignContext": "共用コンピューターの管理者はシステムツールをロックし、別のウイルス対策ソフトを使う人は Microsoft Defender を自分で無効にします。",
+      "maliciousContext": "マルウェアは検出を避けるために Microsoft Defender を無効にし、停止されないようにタスクマネージャーとレジストリエディターをロックします。"
+    },
     "SV.Defense.Masquerade.Program": {
       "groupTitle": "別のものに見せかけたプログラム",
       "benignContext": "Windows はこれらのプログラムを自身のフォルダーに置きます。テスト環境や一部のポータブルツールを除き、他の場所に同名のコピーがあることはまれです。",
@@ -541,6 +546,16 @@
       "groupTitle": "不審なプログラムまたは隠されたコマンドをサインインのたびに実行",
       "benignContext": "通常のアプリは Program Files や AppData\\Local\\Programs にある自身のプログラムを登録します。Temp からの起動、Windows プログラムと同じ名前の使用、エンコードされたコマンドの隠蔽はまれです。",
       "maliciousContext": "マルウェアは Temp 内のプログラム、Windows プログラムと同名のコピー、隠されたエンコード済みコマンドを登録し、再起動のたびに動くようにします。"
+    },
+    "SV.Chain.Persist.ServiceCode": {
+      "groupTitle": "Windows サービスが一時フォルダーやユーザーフォルダーのコードを実行する設定",
+      "benignContext": "インストーラーはサービスのプログラムを Program Files、System32、または ProgramData 内の専用フォルダーに置きます。一度だけ使うサポートツールは、Temp からサービスを登録して後で削除することがあります。",
+      "maliciousContext": "マルウェアは、ユーザーフォルダーやコマンドラインから自身を起動するサービスを登録し、再起動のたびに完全なシステム権限で動くようにします。"
+    },
+    "SV.Chain.Persist.StartRedirect": {
+      "groupTitle": "プログラムや Windows コンポーネントの起動先の変更",
+      "benignContext": "開発者は自分のプログラムにデバッガーを割り当て、一部のエディターはメモ帳を置き換えます。その参照先はインストール済みのプログラムで、一時フォルダーやコマンドシェルではありません。",
+      "maliciousContext": "マルウェアは、別のプログラムや、他のプログラムが読み込むコンポーネントに成り代わり、自身のコードを実行させます。同じ設定でセキュリティプログラムの起動を妨げることもできます。"
     },
     "SV.Chain.Persist.AdminAccount": {
       "groupTitle": "管理者またはリモートデスクトップのアクセス権を持つ新しいアカウント",
@@ -978,20 +993,20 @@
       "description": "既存サービスの binPath を書き換える sc.exe config が実行されました。"
     },
     "SV.Persist.Service.UserPathImagePath": {
-      "title": "サービス ImagePath にユーザー領域・シェルを設定",
-      "description": "サービスの ImagePath に Temp/AppData/Public または cmd/PowerShell が設定されました。"
+      "title": "サービスがユーザーフォルダーのプログラムまたはコマンドシェルを起動",
+      "description": "サービスが、ユーザーフォルダー、Temp、ProgramData 内のプログラム、またはコマンドシェルを起動するように設定されました。"
     },
     "SV.Persist.Service.KernelDriverType": {
-      "title": "不審パスのカーネルドライバーサービス登録",
-      "description": "ユーザー領域や一時フォルダーの .sys を指すドライバーサービスが登録されました。"
+      "title": "ユーザーフォルダーからのドライバー登録",
+      "description": "ドライバーが Windows のドライバーフォルダーではなく、ユーザーフォルダー、Temp、ProgramData から登録されました。"
     },
     "SV.Persist.Service.FailureCommand": {
       "title": "サービス障害時回復コマンド（FailureCommand）の設定",
       "description": "サービス異常終了時に任意コマンドを実行させる FailureCommand が設定されました。"
     },
     "SV.Persist.Service.ServiceDllHijack": {
-      "title": "非 System32 パスへの Svchost ServiceDll 設定",
-      "description": "svchost 経由で不正 DLL を実行させる非標準パスの ServiceDll 値が設定されました。"
+      "title": "サービスのライブラリを System32 以外に設定",
+      "description": "共有 Windows サービスが、System32 フォルダー直下にないライブラリを読み込むように設定されました。"
     },
     "SV.Persist.Service.EtwSuspiciousCreate": {
       "title": "ETW で不審パスの Windows サービス作成を検出",
@@ -1074,8 +1089,8 @@
       "description": "Authenticode 検証をバイパスし得る CryptSIPDllVerifyIndirectData 設定が書き込まれました。"
     },
     "SV.Persist.DllHijack.ComInprocHkcu": {
-      "title": "HKCU COM InprocServer32 によるユーザー領域ハイジャック",
-      "description": "HKCU\\Software\\Classes\\CLSID の COM サーバー参照先が Temp/AppData/Public に書き換えられました。"
+      "title": "ユーザーフォルダーのコンポーネントを現在のユーザー用に登録",
+      "description": "プログラムが読み込むコンポーネントが、ユーザーフォルダー内のファイルで現在のユーザー用に登録されたか、別のコンポーネントに置き換えられました。一人のユーザー向けにインストールされたアプリも同じことを行います。"
     },
     "SV.Persist.DllHijack.SilentProcessExit": {
       "title": "SilentProcessExit MonitorProcess 永続化の設定",
@@ -1378,8 +1393,8 @@
       "description": "Set-MpPreference でのリアルタイム保護停止や MpCmdRun での定義削除が実行されました。"
     },
     "SV.Defense.Defender.RegistryDisable": {
-      "title": "レジストリ操作による Windows Defender 無効化・除外",
-      "description": "DisableAntiSpyware・DisableRealtimeMonitoring・Exclusions へのレジストリ書込を検出しました。"
+      "title": "レジストリでの Microsoft Defender 設定の変更",
+      "description": "除外項目、または Microsoft Defender がコンピューターを保護するかどうかを決める設定が書き込まれました。"
     },
     "SV.Defense.Defender.SmartScreenDisable": {
       "title": "レジストリによる Windows SmartScreen 無効化",
@@ -1446,8 +1461,12 @@
       "description": "DisableCMD・NoControlPanel・NoDesktop により操作環境がロックアウトされました。"
     },
     "SV.Defense.Lockout.PairedToolsRestrict": {
-      "title": "1 分以内の複数システム管理ツール連続無効化",
-      "description": "同一プロセスが 60 秒以内に複数の管理ツール無効化ポリシーを連続設定しました。"
+      "title": "1 分以内に複数のシステムツールをロック",
+      "description": "プロセスが 1 分以内に、タスクマネージャー、レジストリエディター、コマンドプロンプトのうち 2 つ以上をロックしました。"
+    },
+    "SV.Defense.Defender.ProtectionOff": {
+      "title": "レジストリによる Microsoft Defender 保護の無効化",
+      "description": "Microsoft Defender またはそのリアルタイム保護の一つを無効にする設定が有効になりました。"
     },
     "SV.Defense.Masquerade.WindowsName": {
       "title": "Windows プログラムと同じ名前のプログラムが別のフォルダーから実行",
@@ -1570,8 +1589,8 @@
       "description": "復元ポイント利用を阻止する SystemRestore\\DisableSR=1 が設定されました。"
     },
     "SV.Ransomware.Rename.WallpaperChange": {
-      "title": "一時領域画像へのデスクトップ壁紙変更",
-      "description": "身代金告知に使われる一時・公共領域画像への Wallpaper レジストリ変更を検出しました。"
+      "title": "デスクトップの壁紙を一時フォルダーまたは共有フォルダーの画像に設定",
+      "description": "デスクトップの壁紙が Temp、ProgramData、またはパブリックフォルダーの画像に設定されました。"
     },
     "SV.Ransomware.Rename.StopBackupDbService": {
       "title": "データベース・バックアップ・VSS サービスの停止・無効化・削除",
@@ -1982,8 +2001,8 @@
       "description": "ネイティブコードを実行する .xll/.wll アドインが一時・ユーザー領域に作成されました。"
     },
     "SV.Office.Tamper.ComAddinRegistry": {
-      "title": "Office COM アドイン・Outlook WebView 永続化登録",
-      "description": "Office Addins LoadBehavior または Outlook WebView URL による永続化が設定されました。"
+      "title": "Office アドインの登録",
+      "description": "Excel または Word 用のアドインが登録されました。"
     },
     "SV.Office.Tamper.MacroDropExecutable": {
       "title": "Office アプリによる実行ファイル・スクリプトの書出",
@@ -2026,8 +2045,8 @@
       "description": "Temp・Roaming・Public 配下から chrome.exe・msedge.exe・firefox.exe が起動されました。"
     },
     "SV.Browser.Session.PolicyHijack": {
-      "title": "ブラウザー保護ポリシー（SafeBrowsing 等）の弱体化",
-      "description": "SafeBrowsing 無効化や ExtensionSettings 改ざんのレジストリ変更を検出しました。"
+      "title": "ポリシーによるブラウザーの危険サイト保護の無効化",
+      "description": "Chrome のセーフブラウジングまたは Edge の SmartScreen を無効にするポリシーが書き込まれました。"
     },
     "SV.Browser.Session.BrowserKillBeforeTheft": {
       "title": "DB ロック解除を狙った taskkill によるブラウザー強制終了",
@@ -2774,6 +2793,34 @@
     "SV.Chain.Persist.RunKeyHiddenCommand": {
       "title": "Run キーが隠されたエンコード済みコマンドまたは Web のスクリプトを起動",
       "description": "Run または RunOnce のレジストリ値に、エンコード済みコマンドを使う非表示ウィンドウ、またはインラインスクリプトや Web アドレスを指定した mshta が設定されました。"
+    },
+    "SV.Chain.Persist.ServiceTempProgram": {
+      "title": "サービスがコマンドシェル、または一時フォルダーや個人フォルダーのプログラムを起動",
+      "description": "サービスが、コマンドシェル、または Temp、AppData、パブリックフォルダー、ProgramData 直下のプログラムを起動するように設定されました。"
+    },
+    "SV.Chain.Persist.ServiceUserLibrary": {
+      "title": "共有 Windows サービスがユーザーフォルダーのライブラリを読み込み",
+      "description": "共有 Windows サービスが、すべてのユーザーが書き込めるフォルダー、または表記とは別のフォルダーに出るパスからライブラリを読み込むように設定されました。"
+    },
+    "SV.Chain.Persist.DebuggerRedirect": {
+      "title": "プログラムの起動時または終了時にコマンドシェルや一時フォルダーのプログラムを実行",
+      "description": "別のプログラムのデバッガーまたは終了監視に、コマンドシェル、Windows のホストプロセス、または一時フォルダーのプログラムが設定されました。"
+    },
+    "SV.Chain.Persist.WindowsToolRedirect": {
+      "title": "サインイン画面のツールまたは Microsoft Defender の起動先を変更",
+      "description": "サインイン画面のアクセシビリティツールまたは Microsoft Defender の一部の代わりに、別のプログラムが起動するように設定されました。"
+    },
+    "SV.Chain.Persist.LibraryRedirect": {
+      "title": "他のプログラムが一時フォルダーのコードやスクリプトを読み込む設定",
+      "description": "他のプログラムが読み込むコンポーネントに、一時フォルダーのライブラリ、スクリプト、またはコマンドシェルが設定されました。"
+    },
+    "SV.Chain.Persist.ScriptedLibrary": {
+      "title": "スクリプトまたはコマンドラインがユーザーフォルダーのコンポーネントを登録",
+      "description": "インストーラーではなくスクリプトまたはコマンドラインが、他のプログラムが読み込むコンポーネントをユーザーフォルダー内のファイルで登録しました。"
+    },
+    "SV.Chain.Persist.OutlookFolderPage": {
+      "title": "Outlook フォルダーに Web ページを表示する設定",
+      "description": "Outlook のフォルダーが Web ページを開くように設定されました。フォルダーを開くたびに、そのページのコードが実行される可能性があります。"
     },
     "SV.Chain.Persist.AdminAccountCreated": {
       "title": "1 つのプログラムがアカウントを作成し、管理者またはリモートデスクトップのアクセス権を付与",
