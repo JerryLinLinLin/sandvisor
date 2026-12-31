@@ -1,0 +1,114 @@
+name: Sync Release Notes to Update Manifests
+
+on:
+  release:
+    types: [edited]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published release version whose notes should be synced (e.g., 1.8.0-rc.3 or 1.8.0)'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  sync-release-notes:
+    name: Sync Release Notes to Update Manifests (GitHub Pages)
+    if: github.repository == 'JerryLinLinLin/sandvisor'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Shared with publish-update-manifest in release.yml. queue: max keeps a burst of edits from
+    # cancelling a manifest publish that is still waiting in this group.
+    concurrency:
+      group: publish-update-manifests
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve Version
+        id: resolve-version
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_VERSION: ${{ github.event.release.tag_name || inputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $version = ($env:RAW_VERSION ?? '').Trim() -replace '^[vV]', ''
+          if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z') {
+            if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+              throw "Invalid release version '$env:RAW_VERSION'. Expected SemVer format such as 1.8.0 or 1.8.0-rc.3."
+            }
+            Write-Host "Release tag '$env:RAW_VERSION' is not an app version; nothing to sync."
+            exit 0
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout Sync Script
+        if: steps.resolve-version.outputs.version != ''
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Checkout gh-pages Branch
+        if: steps.resolve-version.outputs.version != ''
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: gh-pages-work
+          fetch-depth: 1
+
+      - name: Update Release Notes & Push
+        if: steps.resolve-version.outputs.version != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.resolve-version.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          # Read the live release instead of the event payload so the newest edit always wins.
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/v$env:RELEASE_VERSION" `
+            -Headers @{
+              Authorization          = "Bearer $env:GH_TOKEN"
+              Accept                 = 'application/vnd.github+json'
+              'X-GitHub-Api-Version' = '2022-11-28'
+              'User-Agent'           = 'Sandvisor-Release-Workflow'
+            } `
+            -TimeoutSec 15 -MaximumRetryCount 2 -RetryIntervalSec 2
+
+          git -C gh-pages-work config user.name 'github-actions[bot]'
+          git -C gh-pages-work config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $changed = @(./scripts/Sync-ReleaseNotesManifest.ps1 `
+              -Version $env:RELEASE_VERSION `
+              -ReleaseNotes ([string]$release.body) `
+              -UpdatesDir 'gh-pages-work/updates')
+            if ($changed.Count -eq 0) {
+              Write-Host 'No update manifests needed updating.'
+              exit 0
+            }
+
+            git -C gh-pages-work add updates/
+            git -C gh-pages-work commit -m "chore(updates): sync curated v$($env:RELEASE_VERSION) release notes"
+
+            $PSNativeCommandUseErrorActionPreference = $false
+            git -C gh-pages-work push origin HEAD:gh-pages
+            $pushExitCode = $LASTEXITCODE
+            $PSNativeCommandUseErrorActionPreference = $true
+            if ($pushExitCode -eq 0) { exit 0 }
+
+            # The daily catalog sync also pushes to gh-pages: reapply the notes on its latest commit.
+            git -C gh-pages-work fetch --depth 1 origin gh-pages
+            git -C gh-pages-work reset --hard FETCH_HEAD
+          }
+          throw 'Failed to push updated release notes to gh-pages after 3 attempts.'
