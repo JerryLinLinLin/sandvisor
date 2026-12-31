@@ -1413,7 +1413,7 @@
   "Inspector.EventsSubRegistry": "登錄檔",
   "Inspector.EventsSubNetwork": "網路",
   "Inspector.EventsSubApi": "API",
-  "Inspector.EventsSubSignals": "偵測",
+  "Inspector.EventsSubSignals": "行為偵測",
   "Inspector.AnalysisSafetyScore": "安全評分",
   "Inspector.AnalysisSafetyScoreTip": "根據結構化行為特徵與規則命中即時評估；未設定遠端決策模型或離線時自動退回至內建離線基線。",
   "Inspector.AnalysisBehaviorProfile": "行為畫像",

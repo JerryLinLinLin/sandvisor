@@ -24,16 +24,16 @@ public enum SandboxDetailTab
 
 public enum InspectorTab
 {
-    Analysis = 0,
-    Report = 1,
-    Graph = 2,
-    Artifacts = 3,
-    ProcessTree = 4,
-    Files = 5,
-    Registry = 6,
-    Network = 7,
-    Api = 8,
-    Signals = 9,
+    Signals = 0,
+    Analysis = 1,
+    Report = 2,
+    Graph = 3,
+    Artifacts = 4,
+    ProcessTree = 5,
+    Files = 6,
+    Registry = 7,
+    Network = 8,
+    Api = 9,
 }
 
 public enum HomeTargetMode
