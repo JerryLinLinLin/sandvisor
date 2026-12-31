@@ -414,7 +414,7 @@
     },
     "SV.Hook.PrivEsc.RoutinePrivilege": {
       "groupTitle": "管理者として動くプログラムが強い権限を有効化",
-      "benignContext": "PowerShell、Git for Windows、ディスクや USB のツール、バックアップソフト、デバッガーなど、管理者として動く多くのプログラムが起動時にいずれかの権限を有効にします。これだけなら通常の動作です。",
+      "benignContext": "Git for Windows、ディスクや USB のツール、バックアップソフト、デバッガーなど、管理者として動く多くのプログラムが起動時にいずれかの権限を有効にします。これだけなら通常の動作です。",
       "maliciousContext": "パスワードを盗んだり他のプログラムを改ざんしたりするツールは、まずいずれかの権限を必要とします。LSASS や SAM レジストリハイブを開くなど、その後の動作を確認してください。"
     },
     "SV.Hook.PrivEsc.TokenUse": {

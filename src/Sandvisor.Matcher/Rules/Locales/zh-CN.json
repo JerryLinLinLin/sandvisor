@@ -414,7 +414,7 @@
     },
     "SV.Hook.PrivEsc.RoutinePrivilege": {
       "groupTitle": "以管理员身份运行的程序启用了高级权限",
-      "benignContext": "许多以管理员身份运行的程序会在启动时启用其中一项权限，例如 PowerShell、Git for Windows、磁盘和 U 盘工具、备份软件和调试器。仅凭这一点属于正常情况。",
+      "benignContext": "许多以管理员身份运行的程序会在启动时启用其中一项权限，例如 Git for Windows、磁盘和 U 盘工具、备份软件和调试器。仅凭这一点属于正常情况。",
       "maliciousContext": "窃取密码或改动其他程序的工具需要先启用其中一项权限。请留意程序接下来的行为，例如打开 LSASS 或 SAM 注册表配置单元。"
     },
     "SV.Hook.PrivEsc.TokenUse": {

@@ -414,7 +414,7 @@
     },
     "SV.Hook.PrivEsc.RoutinePrivilege": {
       "groupTitle": "以系統管理員身分執行的程式啟用了進階權限",
-      "benignContext": "許多以系統管理員身分執行的程式會在啟動時啟用其中一項權限，例如 PowerShell、Git for Windows、磁碟與 USB 工具、備份軟體和偵錯工具。僅憑這一點屬於正常情況。",
+      "benignContext": "許多以系統管理員身分執行的程式會在啟動時啟用其中一項權限，例如 Git for Windows、磁碟與 USB 工具、備份軟體和偵錯工具。僅憑這一點屬於正常情況。",
       "maliciousContext": "竊取密碼或更動其他程式的工具需要先啟用其中一項權限。請留意程式接下來的行為，例如開啟 LSASS 或 SAM 登錄區。"
     },
     "SV.Hook.PrivEsc.TokenUse": {

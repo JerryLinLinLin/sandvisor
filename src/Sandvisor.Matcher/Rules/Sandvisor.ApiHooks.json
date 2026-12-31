@@ -1731,7 +1731,7 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": true,
-      "benignContext": "Many elevated programs turn on one of these privileges at startup, including PowerShell, Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
+      "benignContext": "Many elevated programs turn on one of these privileges at startup, including Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
       "maliciousContext": "Tools that steal passwords or tamper with other programs need one of these privileges first. Look for what the program does next, such as opening LSASS or the SAM registry hive.",
       "event": "api.call",
       "where": {
@@ -1771,7 +1771,7 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": true,
-      "benignContext": "Many elevated programs turn on one of these privileges at startup, including PowerShell, Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
+      "benignContext": "Many elevated programs turn on one of these privileges at startup, including Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
       "maliciousContext": "Tools that steal passwords or tamper with other programs need one of these privileges first. Look for what the program does next, such as opening LSASS or the SAM registry hive.",
       "event": "api.call",
       "where": {
@@ -1811,7 +1811,7 @@
       "hardCeiling": 100,
       "isRedline": false,
       "isLowConfidenceNoise": true,
-      "benignContext": "Many elevated programs turn on one of these privileges at startup, including PowerShell, Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
+      "benignContext": "Many elevated programs turn on one of these privileges at startup, including Git for Windows, disk and USB tools, backup software, and debuggers. By itself this is normal.",
       "maliciousContext": "Tools that steal passwords or tamper with other programs need one of these privileges first. Look for what the program does next, such as opening LSASS or the SAM registry hive.",
       "event": "api.call",
       "where": {
