@@ -522,6 +522,20 @@ internal sealed partial class SandboxRuntimeCoordinator
             ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
     }
 
+    private void RecordSandboxStopFailedActivity(ActiveSandboxSession session, string message)
+    {
+        _activityLog?.Record(
+            session.IsTemplateMaintenance ? ActivityCategory.Template : ActivityCategory.Sandbox,
+            ActivitySeverity.Error,
+            SandvisorLocalizer.Format("Activity.SandboxStopFailed", session.Name),
+            message,
+            session.SandboxId,
+            titleKey: "Activity.SandboxStopFailed",
+            titleArgs: [session.Name],
+            diagnosticTrace: $"vmId={session.ComputeSystemId}\nsandboxId={session.SandboxId}",
+            ownerSid: session.IsTemplateMaintenance ? null : session.OwnerSid);
+    }
+
     internal async Task CleanupExitedSessionAsync(
         ActiveSandboxSession session,
         CancellationToken watcherToken)
@@ -2172,6 +2186,22 @@ internal sealed partial class SandboxRuntimeCoordinator
         string sandboxId,
         string computeSystemId,
         string exitData);
+
+    [LoggerMessage(
+        EventId = 2068,
+        Level = LogLevel.Information,
+        Message = "VM {ComputeSystemId} of sandbox {SandboxId} ended.")]
+    private static partial void LogVmEnded(ILogger logger, string computeSystemId, string sandboxId);
+
+    [LoggerMessage(
+        EventId = 2069,
+        Level = LogLevel.Error,
+        Message = "VM {ComputeSystemId} of sandbox {SandboxId} did not end and still uses memory; trying again later.")]
+    private static partial void LogVmDidNotEnd(
+        ILogger logger,
+        string computeSystemId,
+        string sandboxId,
+        Exception exception);
 
     [LoggerMessage(
         EventId = 2012,

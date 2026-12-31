@@ -70,6 +70,12 @@ internal sealed partial class SandboxRuntimeCoordinator
 
     private static readonly TimeSpan s_gracefulShutdownTimeout = TimeSpan.FromSeconds(15);
 
+    private static readonly TimeSpan s_vmResourceReleaseTimeout = TimeSpan.FromSeconds(15);
+
+    private static readonly TimeSpan s_leftoverVmFirstRetryDelay = TimeSpan.FromSeconds(5);
+
+    private static readonly TimeSpan s_leftoverVmMaxRetryDelay = TimeSpan.FromMinutes(10);
+
     private static readonly TimeSpan s_templateUnlockWaitTimeout = TimeSpan.FromSeconds(5);
 
     private static readonly TimeSpan s_templateUnlockPollInterval = TimeSpan.FromMilliseconds(200);
@@ -1707,6 +1713,7 @@ internal sealed partial class SandboxRuntimeCoordinator
 
             string? forensicHoldDir = null;
             string? emergencyVmrsPath = null;
+            bool isVmLeftOver = false;
             if (!session.HasReleasedOldRuntimeHandles)
             {
                 await StopWatcherBestEffortAsync(session, calledFromWatcher).ConfigureAwait(false);
@@ -1767,13 +1774,19 @@ internal sealed partial class SandboxRuntimeCoordinator
                             session.ComputeSystemId,
                             session.RuntimeVmId,
                             gracefulGuestShutdown: gracefulGuestShutdown).ConfigureAwait(false);
+                        LogVmEnded(_logger, session.ComputeSystemId, session.SandboxId);
                     }
+                }
+                catch (HcsOperationException ex)
+                {
+                    isVmLeftOver = true;
+                    LogVmDidNotEnd(_logger, session.ComputeSystemId, session.SandboxId, ex);
                 }
                 finally
                 {
                     ReleaseVmAdmission(session.SandboxId);
                     _guestControlClient.UnregisterVmSessionKey(session.RuntimeVmId);
-                    session.SystemHandle.Dispose();
+                    await CloseVmHandleAsync(session).ConfigureAwait(false);
 
                     if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
                     {
@@ -1810,8 +1823,11 @@ internal sealed partial class SandboxRuntimeCoordinator
                         await beforeStoppedTelemetryFinalizationAsync(session, CancellationToken.None).ConfigureAwait(false);
                     }
 
-                    HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
-                    HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
+                    if (!isVmLeftOver)
+                    {
+                        DeleteEphemeralDisks(session);
+                    }
+
                     if (_onSandboxTelemetryArchive is not null)
                     {
                         InvokeTelemetryArchiveBestEffort(session);
@@ -1826,7 +1842,7 @@ internal sealed partial class SandboxRuntimeCoordinator
             {
                 bool blockedBySoftwareJob = !string.IsNullOrWhiteSpace(session.MaintenanceTemplateId)
                     && _hasActiveSoftwareJobForTemplate?.Invoke(session.MaintenanceTemplateId) == true;
-                if (sealMaintenanceTemplate && !blockedBySoftwareJob)
+                if (sealMaintenanceTemplate && !blockedBySoftwareJob && !isVmLeftOver)
                 {
                     await SealMaintenanceTemplateBestEffortAsync(session).ConfigureAwait(false);
                 }
@@ -1872,6 +1888,14 @@ internal sealed partial class SandboxRuntimeCoordinator
                 _onBackgroundDiskMutation?.Invoke();
             }
 
+            if (isVmLeftOver)
+            {
+                string message = SandvisorLocalizer.Format("ServiceErr.SandboxStillUsesMemory", session.Name);
+                RecordSandboxStopFailedActivity(session, message);
+                _ = Task.Run(() => EndLeftoverVmAsync(session), CancellationToken.None);
+                throw new InvalidOperationException(message);
+            }
+
             LogSandboxStopped(_logger, session.SandboxId, session.LifecycleMode);
             RecordSandboxStoppedActivity(session);
             return shouldReconcileWarmStandby;
@@ -1886,6 +1910,69 @@ internal sealed partial class SandboxRuntimeCoordinator
                 session.WatcherCts.Dispose();
                 session.SessionLock.Dispose();
             }
+        }
+    }
+
+    /// <summary>
+    /// Keeps trying to end a virtual machine that did not end when its sandbox was stopped. Nothing else would do it
+    /// before the next start of the service, and no list shows it, since the sandbox is gone already.
+    /// </summary>
+    private async Task EndLeftoverVmAsync(ActiveSandboxSession session)
+    {
+        TimeSpan delay = s_leftoverVmFirstRetryDelay;
+        while (true)
+        {
+            await Task.Delay(delay).ConfigureAwait(false);
+            try
+            {
+                using SafeHcsSystemHandle handle = _hcsComputeManager.OpenVm(session.ComputeSystemId);
+                await _hcsComputeManager
+                    .TerminateVmAsync(handle, session.ComputeSystemId, CancellationToken.None)
+                    .ConfigureAwait(false);
+                break;
+            }
+            catch (HcsOperationException ex) when (ex.HResult == ComputeCore.HcsErrorSystemNotFound)
+            {
+                break;
+            }
+            catch (HcsOperationException ex)
+            {
+                LogVmDidNotEnd(_logger, session.ComputeSystemId, session.SandboxId, ex);
+            }
+
+            delay = delay * 2 < s_leftoverVmMaxRetryDelay ? delay * 2 : s_leftoverVmMaxRetryDelay;
+        }
+
+        LogVmEnded(_logger, session.ComputeSystemId, session.SandboxId);
+        if (!string.IsNullOrWhiteSpace(session.GpuDriverDiffVhdxPath))
+        {
+            HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.GpuDriverDiffVhdxPath, _logger);
+        }
+
+        if (session.LifecycleMode == LifecycleMode.Ephemeral && !session.IsForensicHoldActive)
+        {
+            DeleteEphemeralDisks(session);
+        }
+    }
+
+    private void DeleteEphemeralDisks(ActiveSandboxSession session)
+    {
+        HostEnvironmentService.TryDeleteDiskBestEffort(_vhdxManager, session.VhdxPath);
+        HostEnvironmentService.TryDeleteFileBestEffort(session.VmgsPath);
+    }
+
+    /// <summary>
+    /// Closes the handle without letting Windows hold up the rest of the teardown.
+    /// </summary>
+    private async Task CloseVmHandleAsync(ActiveSandboxSession session)
+    {
+        try
+        {
+            await Task.Run(session.SystemHandle.Dispose).WaitAsync(s_vmResourceReleaseTimeout).ConfigureAwait(false);
+        }
+        catch (TimeoutException ex)
+        {
+            LogShutdownCleanupError(_logger, session.SandboxId, ex);
         }
     }
 
@@ -2117,17 +2204,9 @@ internal sealed partial class SandboxRuntimeCoordinator
             // Ephemeral sandboxes discard their temporary differencing VHDX immediately on stop,
             // so terminating directly releases host vmmem RAM in sub-second time without waiting
             // for a disposable guest OS ACPI shutdown.
-            try
-            {
-                await _hcsComputeManager
-                    .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
-                    .ConfigureAwait(false);
-            }
-            catch (HcsOperationException)
-            {
-                // VM already terminated.
-            }
-
+            await _hcsComputeManager
+                .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
+                .ConfigureAwait(false);
             return;
         }
 
@@ -2181,16 +2260,9 @@ internal sealed partial class SandboxRuntimeCoordinator
             }
         }
 
-        try
-        {
-            await _hcsComputeManager
-                .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
-                .ConfigureAwait(false);
-        }
-        catch (HcsOperationException)
-        {
-            // VM already terminated.
-        }
+        await _hcsComputeManager
+            .TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None)
+            .ConfigureAwait(false);
     }
 
     private static async Task StopWatcherAsync(ActiveSandboxSession session, bool calledFromWatcher)
@@ -2356,6 +2428,7 @@ internal sealed partial class SandboxRuntimeCoordinator
         {
             await _hcnNetworkManager
                 .DeleteEndpointAsync(endpointId, CancellationToken.None)
+                .WaitAsync(s_vmResourceReleaseTimeout)
                 .ConfigureAwait(false);
         }
         catch (ObjectDisposedException)

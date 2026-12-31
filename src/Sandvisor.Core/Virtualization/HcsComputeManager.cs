@@ -66,6 +66,10 @@ public sealed class HcsComputeManager
     private const uint DefaultVideoHorizontalResolution = 1920;
     private const uint DefaultVideoVerticalResolution = 1080;
 
+    // Windows usually needs about a second to end a virtual machine, and needed half a minute on a busy PC. Now and
+    // then it never answers.
+    private static readonly TimeSpan s_terminateTimeout = TimeSpan.FromSeconds(45);
+
     private static readonly SchemaVersion s_hcsSchemaVersion = new(2, 5);
     private static readonly string[] s_defaultPropertyTypes = ["Memory"];
     private static readonly string[] s_virtualMachineTypes = ["VirtualMachine"];
@@ -443,10 +447,7 @@ public sealed class HcsComputeManager
             _diagnosticSink?.LogWarning("HcsComputeManager", $"HcsStartComputeSystem failed for '{computeSystemId}'.", ex);
             try
             {
-                await ComputeCore.TerminateComputeSystemAsync(
-                    systemHandle,
-                    optionsJson: null,
-                    CancellationToken.None).ConfigureAwait(false);
+                await TerminateVmAsync(systemHandle, computeSystemId, CancellationToken.None).ConfigureAwait(false);
             }
             catch (HcsOperationException)
             {
@@ -502,16 +503,27 @@ public sealed class HcsComputeManager
     {
         ArgumentNullException.ThrowIfNull(computeSystem);
 
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(s_terminateTimeout);
         try
         {
             await ComputeCore.TerminateComputeSystemAsync(
                 computeSystem,
                 optionsJson: null,
-                cancellationToken).ConfigureAwait(false);
+                timeoutCts.Token).ConfigureAwait(false);
         }
-        catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped or ComputeCore.HcsErrorTerminated)
+        catch (HcsOperationException ex) when (ex.HResult is ComputeCore.HcsErrorSystemAlreadyStopped
+            or ComputeCore.HcsErrorTerminated
+            or ComputeCore.HcsErrorSystemNotFound)
         {
             // Compute system already terminated.
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new HcsOperationException(
+                nameof(ComputeCore.TerminateComputeSystemAsync),
+                ComputeCore.HcsErrorOperationTimeout,
+                resultDocument: null);
         }
         finally
         {

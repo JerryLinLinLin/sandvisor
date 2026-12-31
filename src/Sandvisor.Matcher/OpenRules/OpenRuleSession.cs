@@ -956,7 +956,8 @@ public sealed class OpenRuleSession
         }
 
         // Every start is a process of its own, so starts are counted for the program that made them.
-        (int pid, ulong startKey) = item.Event == "process.start" && rule.After is null
+        bool countsStarts = item.Event == "process.start" && rule.After is null;
+        (int pid, ulong startKey) = countsStarts
             ? (item.ParentProcessId, item.ParentProcessStartKey)
             : (item.ProcessId, item.ProcessStartKey);
         if (!hostAudit && (pid == 0 || startKey == 0))
@@ -981,7 +982,14 @@ public sealed class OpenRuleSession
             if (now < node.Value.LastTicks)
             {
                 long skew = node.Value.LastTicks - now;
-                if (skew <= MaxBoundedClockSkewTicks)
+                if (countsStarts && skew > length)
+                {
+                    // A start can be reported long after later ones of the same parent. This one is too old to count.
+                    _recent.AddLast(node);
+                    return false;
+                }
+
+                if (countsStarts || skew <= MaxBoundedClockSkewTicks)
                 {
                     // Bounded cross-stream skew (ETW Bulk 1s flush vs immediate Hook/Critical):
                     // preserve the active temporal window and clamp to the high-water timestamp.

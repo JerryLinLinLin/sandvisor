@@ -7174,7 +7174,12 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
         Assert.Equal(0, CountBursts(four, isSameParent: true, TimeSpan.FromSeconds(15)));
         Assert.Equal(0, CountBursts(four, isSameParent: false, TimeSpan.FromSeconds(2)));
 
-        int CountBursts(string[] commands, bool isSameParent, TimeSpan between)
+        // A start can be reported after later ones. One within the 30 seconds counts, and an older one changes nothing.
+        Assert.Equal(1, CountBursts(four, isSameParent: true, TimeSpan.FromSeconds(6), thirdIsLateBy: TimeSpan.FromSeconds(11)));
+        Assert.Equal(0, CountBursts(four, isSameParent: true, TimeSpan.FromSeconds(6), thirdIsLateBy: TimeSpan.FromSeconds(50)));
+        Assert.Equal(1, CountBursts([.. four, "netstat.exe"], isSameParent: true, TimeSpan.FromSeconds(6), thirdIsLateBy: TimeSpan.FromSeconds(50)));
+
+        int CountBursts(string[] commands, bool isSameParent, TimeSpan between, TimeSpan thirdIsLateBy = default)
         {
             using var lab = new PipelineLab(_tempRoot);
             LabProgram explorer = lab.Start(1000, ExplorerPath);
@@ -7188,12 +7193,14 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                 [
                     lab.Process(5000 + (i * 4), 50_000ul + (ulong)i, @"C:\Windows\System32\" + commands[i]) with
                     {
+                        StartedAtUtc = lab.Now - (i == 2 ? thirdIsLateBy : TimeSpan.Zero),
                         ParentProcessId = parent.Pid,
                         ParentProcessStartKey = parent.StartKey,
                     },
                 ]));
             }
 
+            Assert.False(outputs[^1].HasCoverageGap);
             return outputs.Sum(static output => output.Findings.Where(static f => f.RuleId == Burst).Sum(static f => f.Occurrences));
         }
     }
