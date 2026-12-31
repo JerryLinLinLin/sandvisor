@@ -684,6 +684,7 @@ public sealed partial class KernelTelemetryCollector
         // A program that ends at once is gone before the event about its start arrives, and without the key nothing
         // that it did could be told from what the next process with its ID does.
         ulong liveStartKey = isAliveNow ? TryQueryLiveProcessIdentity(processId).StartKey : 0ul;
+        (int Pid, ulong StartKey) liveParent = TryQueryLiveParent(processId, liveStartKey);
         string? liveCommandLine = string.IsNullOrWhiteSpace(commandLine) && isAliveNow
             ? GuestSystemNative.TryQueryProcessCommandLine(processId)
             : null;
@@ -724,6 +725,7 @@ public sealed partial class KernelTelemetryCollector
             _ = _knownUntrackedMetadata.Remove(processId, out UntrackedProcessSnapshot? priorSnapshot);
 
             TelemetryProcessRecord? existing = null;
+            bool isStartPending = false;
             ulong targetKey = syntheticKey;
             if (hasActiveInstance && _processesByInstanceKey.TryGetValue(existingInstanceKey, out TelemetryProcessRecord? activeRec))
             {
@@ -737,12 +739,7 @@ public sealed partial class KernelTelemetryCollector
             else if (liveStartKey != 0ul)
             {
                 targetKey = liveStartKey;
-                if (_keysKnownBeforeStart.Count >= MaxTrackedProcesses)
-                {
-                    _keysKnownBeforeStart.Clear();
-                }
-
-                _keysKnownBeforeStart.Add(liveStartKey);
+                isStartPending = true;
             }
 
             int knownParentPid = overrideParentPid > 0
@@ -758,6 +755,10 @@ public sealed partial class KernelTelemetryCollector
             ulong effectiveParentStartKey = existing?.ParentProcessStartKey is > 0
                 ? existing.ParentProcessStartKey
                 : (priorSnapshot?.ParentProcessStartKey ?? 0ul);
+            if (isStartPending && liveParent.Pid > 0 && (overrideParentPid <= 0 || overrideParentPid == liveParent.Pid))
+            {
+                (knownParentPid, effectiveParentStartKey) = liveParent;
+            }
 
             int effectiveCreatorPid = existing?.CreatorProcessId is > 0
                 ? existing.CreatorProcessId
@@ -883,7 +884,8 @@ public sealed partial class KernelTelemetryCollector
                     ProcessStartKey: effectiveStartKey,
                     ParentProcessStartKey: effectiveParentStartKey,
                     CreatorProcessId: effectiveCreatorPid,
-                    CreationMethod: effectiveCreationMethod);
+                    CreationMethod: effectiveCreationMethod,
+                    IsStartPending: isStartPending);
             }
 
             _processesDirty = true;
@@ -1066,6 +1068,21 @@ public sealed partial class KernelTelemetryCollector
         return parentPid == processId
             && ResolveProcessImagePath(childPid) is { } imagePath
             && string.Equals(imagePath, ResolveProcessImagePath(processId), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Reads the parent that a running process names, or nothing when that parent has ended. Its ID can belong to
+    /// another process by then, which is newer than the child.
+    /// </summary>
+    private static (int Pid, ulong StartKey) TryQueryLiveParent(int processId, ulong processStartKey)
+    {
+        if (processStartKey == 0ul || TryQueryLiveParentProcessId(processId) is not (> 4 and int parentPid))
+        {
+            return default;
+        }
+
+        ulong parentStartKey = TryQueryLiveProcessIdentity(parentPid).StartKey;
+        return IsOlderProcessStartKey(parentStartKey, processStartKey) ? (parentPid, parentStartKey) : default;
     }
 
     private static unsafe int? TryQueryLiveParentProcessId(int processId)
@@ -1428,8 +1445,14 @@ public sealed partial class KernelTelemetryCollector
             }
 
             _newestProcessStartKey = Math.Max(_newestProcessStartKey, processStartKey);
-            if (_keysKnownBeforeStart.Remove(processStartKey))
+            if (processStartKey != 0ul
+                && _processesByInstanceKey.TryGetValue(processStartKey, out TelemetryProcessRecord? early)
+                && early.IsStartPending)
             {
+                // Its image is checked a second time, because a program that hides in another one replaces the image
+                // only after creating it.
+                _processesByInstanceKey[processStartKey] = early with { IsStartPending = false };
+                _processesDirty = true;
                 _ = _enqueuedImageSigKeys.Remove(processStartKey);
             }
 

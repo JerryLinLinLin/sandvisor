@@ -119,7 +119,8 @@ internal sealed partial class SandboxDetectionPipeline
                     effectiveParentStartKey,
                     proc.ImagePath ?? proc.ImageName,
                     declaredParentProcessId: hasOtherCreator ? proc.ParentProcessId : 0,
-                    declaredParentProcessStartKey: hasOtherCreator ? proc.ParentProcessStartKey : 0ul);
+                    declaredParentProcessStartKey: hasOtherCreator ? proc.ParentProcessStartKey : 0ul,
+                    isStartPending: proc.IsStartPending);
             }
         }
 

@@ -6495,18 +6495,23 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         string imagePath = Path.Combine(Environment.SystemDirectory, "sort.exe");
         using var collector = new KernelTelemetryCollector(enableEtwSession: false);
         collector.SetTelemetryEnabled(true);
+        using var self = Process.GetCurrentProcess();
+        ulong ownStartKey = ApiHookInjector.TryQueryProcessStartKey(self.Handle);
         using Process program = StartWaitingSort(imagePath);
         try
         {
             ulong startKey = ApiHookInjector.TryQueryProcessStartKey(program.Handle);
 
-            // The agent registers a program that it starts at once. The kernel event about the start comes later.
+            // The agent registers a program that it starts at once. The kernel event about the start comes later. Until
+            // then the host has to know that the parent is only the one that the program names.
             collector.RegisterTrackedRootProcess(program.Id, imagePath, "sort.exe", suppressLateAttach: true);
             Assert.Equal(GuestImageHeaderMatchState.LiveHeaderMatched, WaitForCheck());
+            Assert.Equal((Environment.ProcessId, ownStartKey, true), ReadParent());
 
             OverwriteLiveTimeDateStamp(program, 0x01020304u);
             collector.RecordProcessStart(program.Id, Environment.ProcessId, imagePath, commandLine: null, processStartKey: startKey);
             Assert.Equal(GuestImageHeaderMatchState.ToctouMismatch, WaitForCheck());
+            Assert.Equal((Environment.ProcessId, ownStartKey, false), ReadParent());
 
             // The start can be reported by more than one source. It is checked again only once.
             collector.RecordProcessStart(program.Id, Environment.ProcessId, imagePath, commandLine: null, processStartKey: startKey);
@@ -6516,6 +6521,15 @@ public sealed partial class GuestAgentIntegrationTests : IAsyncDisposable
         finally
         {
             await StopAsync(program, ct);
+        }
+
+        (int Pid, ulong StartKey, bool IsStartPending) ReadParent()
+        {
+            var frame = new TelemetryStreamFrame(
+                TelemetryStreamFrameKind.Batch, TelemetryStreamBatchFlags.None, Batch: collector.DrainOrGetSince(0));
+            TelemetryProcessRecord record = Assert.Single(
+                TelemetryStreamProtocol.DecodePayload(TelemetryStreamFrameKind.Batch, TelemetryStreamProtocol.EncodePayload(frame)).Batch!.Processes);
+            return (record.ParentProcessId, record.ParentProcessStartKey, record.IsStartPending);
         }
 
         GuestImageHeaderMatchState WaitForCheck()

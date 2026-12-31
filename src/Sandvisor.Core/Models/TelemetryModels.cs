@@ -75,6 +75,10 @@ public sealed record TelemetryStaticProfileDto(
     string? Sha256 = null,
     int SourceKind = 0);
 
+/// <param name="IsStartPending">
+/// The guest agent knows the process, but the kernel has not reported its start yet. Until then the parent is the one
+/// that the process names, which a program can forge, and the creator is unknown.
+/// </param>
 public sealed record TelemetryProcessRecord(
     int ProcessId,
     int ParentProcessId,
@@ -92,7 +96,8 @@ public sealed record TelemetryProcessRecord(
     int CreatorProcessId = 0,
     string? CreationMethod = null,
     int BootSeq = 1,
-    TelemetryStaticProfileDto? StaticProfile = null);
+    TelemetryStaticProfileDto? StaticProfile = null,
+    bool IsStartPending = false);
 
 public sealed record TelemetryArtifactRecord(
     string ItemKey,

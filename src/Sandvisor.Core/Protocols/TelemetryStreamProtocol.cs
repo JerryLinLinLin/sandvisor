@@ -83,6 +83,7 @@ public static class TelemetryStreamProtocol
         ImageSignatureExtensions = 12,
         ImageSignatureStaticMetrics = 13,
         ImageSignatureLiveHeaders = 14,
+        PendingProcessStarts = 15,
     }
 
     public const int ProtocolVersion = 1;
@@ -722,6 +723,7 @@ public static class TelemetryStreamProtocol
             }
         }
 
+        int pendingStartCount = processes.Count(static process => process.IsStartPending);
         int subBlockCount = (hasDropDelta ? 1 : 0)
             + (hasFileExtensions ? 1 : 0)
             + (hasRegistryStartKeys ? 1 : 0)
@@ -735,7 +737,8 @@ public static class TelemetryStreamProtocol
             + (hasScriptBlobs ? 1 : 0)
             + (hasImageSignatureExtensions ? 1 : 0)
             + (hasImageSignatureStaticMetrics ? 1 : 0)
-            + (liveHeaderCount > 0 ? 1 : 0);
+            + (liveHeaderCount > 0 ? 1 : 0)
+            + (pendingStartCount > 0 ? 1 : 0);
 
         if (subBlockCount > 0)
         {
@@ -1078,6 +1081,20 @@ public static class TelemetryStreamProtocol
                         WriteUInt32(body, liveHeader.TimeDateStamp);
                         WriteUInt32(body, liveHeader.SizeOfImage);
                         WriteUInt32(body, liveHeader.CheckSum);
+                    }
+                }
+            }
+
+            if (pendingStartCount > 0)
+            {
+                WriteByte(body, (byte)ExtensionSubBlockKind.PendingProcessStarts);
+                WriteInt32(body, sizeof(int) + (pendingStartCount * sizeof(int)));
+                WriteInt32(body, pendingStartCount);
+                for (int i = 0; i < processes.Count; i++)
+                {
+                    if (processes[i].IsStartPending)
+                    {
+                        WriteInt32(body, i);
                     }
                 }
             }
@@ -1736,6 +1753,23 @@ public static class TelemetryStreamProtocol
                                     subReader.ReadUInt32(),
                                     subReader.ReadUInt32()),
                             };
+                        }
+
+                        break;
+                    }
+
+                    case ExtensionSubBlockKind.PendingProcessStarts:
+                    {
+                        int pendingCount = subReader.ReadBoundedCount(processes.Count, "pending_process_starts");
+                        for (int i = 0; i < pendingCount; i++)
+                        {
+                            int processIndex = subReader.ReadInt32();
+                            if ((uint)processIndex >= (uint)processes.Count)
+                            {
+                                throw new InvalidDataException($"Invalid pending process start index {processIndex}.");
+                            }
+
+                            processes[processIndex] = processes[processIndex] with { IsStartPending = true };
                         }
 
                         break;

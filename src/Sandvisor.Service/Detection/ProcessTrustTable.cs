@@ -1294,7 +1294,8 @@ internal sealed partial class ProcessTrustTable
     /// Records process creation lineage and immediately attaches any active pre-Slice-0 host-verified
     /// launch file trust record for <paramref name="imagePath"/>. <paramref name="parentProcessId"/> is the
     /// process that really created this one; <paramref name="declaredParentProcessId"/> is given when the
-    /// process names a different parent.
+    /// process names a different parent. With <paramref name="isStartPending"/> only the parent that the process names
+    /// is known, and who really created it is reported later.
     /// </summary>
     public ProcessTrustSnapshot RecordProcessLineage(
         int processId,
@@ -1303,7 +1304,8 @@ internal sealed partial class ProcessTrustTable
         ulong parentProcessStartKey,
         string? imagePath,
         int declaredParentProcessId = 0,
-        ulong declaredParentProcessStartKey = 0ul)
+        ulong declaredParentProcessStartKey = 0ul,
+        bool isStartPending = false)
     {
         string normalizedPath = TrustDampingPolicy.NormalizePath(imagePath);
         string imageName = TrustDampingPolicy.ExtractFileName(imagePath);
@@ -1312,7 +1314,7 @@ internal sealed partial class ProcessTrustTable
         lock (_lock)
         {
             ProcessTrustRecord rec = GetOrCreateRecordLocked(processId, processStartKey);
-            rec.HasStartRecord = true;
+            rec.HasStartRecord |= !isStartPending;
             if (parentProcessId > 0)
             {
                 // The creator can become known after the declared parent; its start key belongs to that parent only.
