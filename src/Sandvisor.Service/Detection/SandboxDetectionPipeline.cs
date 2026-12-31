@@ -315,6 +315,7 @@ internal sealed partial class SandboxDetectionPipeline
             || _pendingHasHostVerifiedTamper
             || _pendingHostEgressSubstantive
             || HasPendingSemanticDeltaActivity()
+            || _adapter.HasOverdueStart
             || _heldMatches.Count > 0
             || _heldConditionalMatches.Count > 0
             || _adapter.HasPendingHostNetworkAttribution);

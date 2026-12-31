@@ -1353,6 +1353,19 @@ internal sealed class DetectionEventAdapter
         }
     }
 
+    /// <summary>Whether <see cref="DrainUnconfirmedStarts"/> has a start to add although the session goes on.</summary>
+    public bool HasOverdueStart
+    {
+        get
+        {
+            long now = _timestampProvider();
+            return _unconfirmedStarts.Values.Any(held => IsOverdue(held.HeldSince, now));
+        }
+    }
+
+    private static bool IsOverdue(long heldSince, long now) =>
+        Stopwatch.GetElapsedTime(heldSince, now) >= ProcessTrustTable.VerdictWaitLimit;
+
     /// <summary>
     /// Adds the starts that the kernel did not confirm in time, so that a lost event does not hide a program.
     /// </summary>
@@ -1362,7 +1375,7 @@ internal sealed class DetectionEventAdapter
         long now = _timestampProvider();
         foreach ((TrackedProcessNode node, (TelemetryProcessRecord record, long heldSince)) in _unconfirmedStarts)
         {
-            if ((flushAll || Stopwatch.GetElapsedTime(heldSince, now) >= ProcessTrustTable.VerdictWaitLimit)
+            if ((flushAll || IsOverdue(heldSince, now))
                 && _unconfirmedStarts.Remove(node)
                 && BuildProcessStartEvent(record, node) is { } started)
             {

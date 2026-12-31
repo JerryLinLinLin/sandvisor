@@ -6953,7 +6953,12 @@ public sealed class DetectionPipelineIntegrationTests : IDisposable
                     output = lab.StartLate(dropped, shell);
                     break;
                 case "no start event":
+                    // Nothing else happens in the sandbox, and an idle one is only looked at again when work is due.
+                    lab.Advance(TimeSpan.FromSeconds(6));
+                    _ = lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out _);
+                    Assert.False(lab.Pipeline.HasPendingSliceWork);
                     lab.Advance(ProcessTrustTable.VerdictWaitLimit);
+                    Assert.True(lab.Pipeline.HasPendingSliceWork);
                     Assert.True(lab.Pipeline.TryFlushPendingSliceIfDue(lab.Now, out output));
                     break;
                 default:
