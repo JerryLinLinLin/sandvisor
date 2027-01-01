@@ -11,15 +11,22 @@ This document describes the supported silent command-line parameters and exit co
 | `--no-launch` | Does not launch `Sandvisor.App.exe` after installation or upgrade completes. |
 | `--no-autostart` | Skips registering the per-user `HKCU\...\Run\Sandvisor` sign-in entry on a fresh install. Existing installations preserve user preference. |
 | `--no-desktop-shortcut` | Skips creating a Desktop shortcut (explicitly takes precedence on upgrades as well). |
+| `--store` | Same as `--silent --no-launch --no-autostart --no-desktop-shortcut`. Used by the Microsoft Store package, because the Store submission API accepts at most 40 characters of installer parameters. Requires a version later than 1.8.0. |
 | `--no-context-menu` | Skips registering the Windows 11 File Explorer context menu package. |
 | `--uninstall` | Uninstalls Sandvisor. When run silently from inside the install directory, executes synchronously and returns only after removal finishes. |
 | `--purge-data` | Used with `--uninstall`: deletes all local sandboxes, templates, base images, and configuration under `C:\ProgramData\Sandvisor`. |
 | `--keep-data` | Used with `--uninstall`: preserves `C:\ProgramData\Sandvisor` even when no user-created sandboxes or images exist. Cannot be combined with `--purge-data`. |
 
-Recommended Microsoft Store / WinGet silent install switches:
+Recommended silent install switches:
 
 ```text
 --silent --no-launch --no-autostart --no-desktop-shortcut
+```
+
+Microsoft Store package (versions later than 1.8.0):
+
+```text
+--store
 ```
 
 Registered `QuietUninstallString` in `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Sandvisor`:

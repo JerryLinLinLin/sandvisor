@@ -2,6 +2,8 @@
 
 Use the text below when completing the **Notes for certification** field in Microsoft Partner Center for Sandvisor (`Win32 EXE` / Policy `10.2.9`).
 
+The text applies to versions later than `1.8.0`. For `1.8.0` and earlier, replace `--store` with `/S --no-autostart --no-desktop-shortcut`.
+
 ---
 
 ## Paste-Ready Certification Notes
@@ -16,7 +18,7 @@ Sandvisor is an open-source (Apache-2.0) Windows 11 x64 desktop application that
 
 **Policy 10.2.9 — Standalone Win32 Installer, Code Signing & Self-Update**
 - `Sandvisor-Setup-<version>-win-x64.exe` and every PE binary inside its payload carry valid Authenticode digital signatures with RFC 3161 timestamps (third-party vendor binaries `wintun.dll` and `winfsp-*.msi` retain their original vendor signatures).
-- Recommended silent install switches: `--silent --no-launch --no-autostart --no-desktop-shortcut`
+- Silent install switch: `--store` (same as `--silent --no-launch --no-autostart --no-desktop-shortcut`)
 - Silent uninstall (`QuietUninstallString`): `"C:\Program Files\Sandvisor\Sandvisor-Setup.exe" --uninstall --silent`
   - Executes synchronously (returns exit code `0` only after `SandvisorService`, registry entries, shortcuts, `C:\Program Files\Sandvisor`, per-user `%LOCALAPPDATA%\Sandvisor` cache/logs, and empty `C:\ProgramData\Sandvisor` are completely removed; returns `3010` if a locked file required reboot-deferred cleanup).
 - Sandvisor includes an opt-outable, Authenticode-verified in-app updater (including a non-blocking first-run onboarding update check and Settings -> Software Updates) in compliance with Policy `10.2.9` / `10.2.5`.
@@ -26,7 +28,7 @@ Sandvisor is an open-source (Apache-2.0) Windows 11 x64 desktop application that
 
 **Testing Steps for Certification Reviewers**
 1. **Silent Install & Launch (Windows 11 x64)**:
-   - Install silently with `--silent --no-launch --no-autostart --no-desktop-shortcut` (exits `0`).
+   - Install silently with `--store` (exits `0`).
    - Verify no auto-start entry is created on Store fresh install (`HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Sandvisor` is absent until the user enables it in Settings -> General).
    - Launch **Sandvisor** from the Start Menu.
    - If the test machine has Virtual Machine Platform enabled: the onboarding/main workspace opens cleanly; Settings -> General shows the per-user sign-in toggle and Settings -> About shows the Privacy Policy link and Licenses viewer.

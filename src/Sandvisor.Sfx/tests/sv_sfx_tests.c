@@ -323,6 +323,7 @@ static void TestCommandLineParsing(void) {
   EXPECT_TRUE(SvSfxHasSilentFlag(L"/s"), "Detect /s case-insensitive");
   EXPECT_TRUE(SvSfxHasSilentFlag(L"--update /SILENT --wait-pid 42"), "Detect /SILENT");
   EXPECT_TRUE(SvSfxHasSilentFlag(L"/VERYSILENT --no-launch"), "Detect /VERYSILENT");
+  EXPECT_TRUE(SvSfxHasSilentFlag(L"--store"), "Detect --store");
   EXPECT_TRUE(!SvSfxHasSilentFlag(L"--update --wait-pid 42 --relaunch-ui"), "Non-silent update");
   EXPECT_TRUE(!SvSfxHasSilentFlag(L"--dir \"C:\\--silent\""), "Quoted --silent is not standalone");
   EXPECT_TRUE(wcscmp(SvSfxExtractArgsTail(L"\"C:\\Path With Trailing Backslash\\setup.exe\""), L"") == 0,

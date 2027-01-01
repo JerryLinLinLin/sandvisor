@@ -61,6 +61,17 @@ internal sealed record SetupOptions(
                 continue;
             }
 
+            // The Microsoft Store submission API accepts at most 40 characters of installer parameters, so the
+            // Store package uses this switch for --silent --no-launch --no-autostart --no-desktop-shortcut.
+            if (string.Equals(arg, "--store", StringComparison.OrdinalIgnoreCase))
+            {
+                silent = true;
+                noLaunch = true;
+                noAutoStart = true;
+                noDesktopShortcut = true;
+                continue;
+            }
+
             if (string.Equals(arg, "--no-autostart", StringComparison.OrdinalIgnoreCase))
             {
                 noAutoStart = true;
