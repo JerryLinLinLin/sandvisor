@@ -47,8 +47,6 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
 
     private static readonly string[] s_silentFlags = ["/S", "/SILENT", "/VERYSILENT", "--silent"];
     private static readonly string[] s_mutuallyExclusivePurgeKeepArgs = ["--uninstall", "--purge-data", "--keep-data"];
-    private static readonly string[] s_storeArgs = ["--store"];
-    private static readonly string[] s_fullStoreSilentArgs = ["--silent", "--no-launch", "--no-autostart", "--no-desktop-shortcut"];
     private static readonly string[] s_storeUpgradeSilentArgs = ["--silent", "--no-launch", "--no-autostart"];
     private static readonly string[] s_explicitDisableSilentArgs = ["--silent", "--no-context-menu", "--no-desktop-shortcut"];
     private static readonly string[] s_freshSilentArgs = ["--silent"];
@@ -1374,11 +1372,6 @@ public sealed partial class SetupAndCliSecurityIntegrationTests : IDisposable
             Assert.True((bool)optionsType.GetProperty("KeepData")!.GetValue(parsed)!);
             Assert.True((bool)optionsType.GetProperty("ParentWaits")!.GetValue(parsed)!);
         }
-
-        // --store must stay equivalent to the full Microsoft Store switch set, which is too long for the submission API.
-        Assert.Equal(
-            InvokeUnwrapping(parseMethod, [s_fullStoreSilentArgs]),
-            InvokeUnwrapping(parseMethod, [s_storeArgs]));
 
         Assert.Throws<ArgumentException>(() => InvokeUnwrapping(parseMethod, [s_mutuallyExclusivePurgeKeepArgs]));
 

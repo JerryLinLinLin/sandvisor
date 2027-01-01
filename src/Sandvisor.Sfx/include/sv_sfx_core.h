@@ -27,7 +27,7 @@ _Ret_notnull_ const wchar_t* SvSfxExtractArgsTail(_In_z_ const wchar_t* cmd_line
 
 // Tokenizes an argument tail per Windows CommandLineToArgvW rules without mutating
 // the input string and reports whether any standalone token is /S, /SILENT,
-// /VERYSILENT, --silent, or --store (ASCII case-insensitive).
+// /VERYSILENT, or --silent (ASCII case-insensitive).
 _Check_return_ bool SvSfxHasSilentFlag(_In_z_ const wchar_t* raw_args);
 
 // Streaming LZMA2 decompression + SVPK parsing + dual SHA-256 verification

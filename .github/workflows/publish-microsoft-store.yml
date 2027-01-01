@@ -705,15 +705,6 @@ jobs:
           $targetPkg = $matchedPackages[0]
           $currentPackageUrl = (Get-JsonString $targetPkg 'PackageUrl').Trim()
           $originalPackageCount = $packagesNode.Count
-
-          # Installers up to v1.8.0 exit with code 2 on the unknown switch --store, so never submit them with it.
-          $supportsStoreSwitch = [version]($env:TAG -replace '^v', '') -gt [version]'1.8.0'
-          $recommendedSwitches = if ($supportsStoreSwitch) { '--store' } else { '/S --no-autostart --no-desktop-shortcut' }
-          if (-not $supportsStoreSwitch -and ((Get-JsonString $targetPkg 'InstallerParameters') -split '\s+') -contains '--store') {
-            Write-Host "::error::The Partner Center draft uses '--store', which the $($env:TAG) installer does not support. Change the silent install switches to '$recommendedSwitches' in the draft, then re-run 'Publish Release to Microsoft Store' for tag '$($env:TAG)'."
-            exit 1
-          }
-
           $origErrorDetailsNode = Get-JsonProp $targetPkg 'ErrorDetails'
           $origErrorDetailsJson = if ($null -ne $origErrorDetailsNode) { $origErrorDetailsNode.ToJsonString() } else { $null }
 
@@ -784,7 +775,7 @@ jobs:
             # The submission API rejects the package update with HTTP 400 when this field is longer than 40 characters. The Partner Center web form accepts more.
             $vParamsLength = (Get-JsonString $verifiedTarget 'InstallerParameters').Length
             if ($vParamsLength -gt 40) {
-              Write-Host "::error::The silent install switches saved in the Partner Center draft are $vParamsLength characters long ('$vParams'), but the submission API accepts at most 40. Change them to '$recommendedSwitches' in the draft, then re-run 'Publish Release to Microsoft Store' for tag '$($env:TAG)'. See docs/store/release-checklist.md."
+              Write-Host "::error::The silent install switches saved in the Partner Center draft are $vParamsLength characters long ('$vParams'), but the submission API accepts at most 40. Change them to '/S --no-autostart --no-desktop-shortcut' in the draft, then re-run 'Publish Release to Microsoft Store' for tag '$($env:TAG)'. See docs/store/release-checklist.md."
               exit 1
             }
             if ([string]::IsNullOrEmpty($vDocUrl) -or -not $vPkgType.Equals('exe', [System.StringComparison]::OrdinalIgnoreCase)) {

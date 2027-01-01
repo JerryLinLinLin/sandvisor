@@ -393,9 +393,7 @@ _Use_decl_annotations_ bool SvSfxHasSilentFlag(const wchar_t* raw_args) {
     }
 
     if (!overflowed) {
-      // --store is the Microsoft Store switch; Sandvisor.Setup expands it to a silent install.
       if (WideEqualsAsciiIgnoreCase(token, tok_len, "--silent") ||
-          WideEqualsAsciiIgnoreCase(token, tok_len, "--store") ||
           WideEqualsAsciiIgnoreCase(token, tok_len, "/S") ||
           WideEqualsAsciiIgnoreCase(token, tok_len, "/SILENT") ||
           WideEqualsAsciiIgnoreCase(token, tok_len, "/VERYSILENT")) {
